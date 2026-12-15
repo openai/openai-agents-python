@@ -97,6 +97,7 @@ from .tool_context import ToolContext
 from .tool_guardrails import ToolInputGuardrail, ToolOutputGuardrail
 from .tracing import SpanError
 from .util import _error_tracing
+from .util._asyncio_tasks import _TaskDeadlineExceeded, _wait_for_owned_task
 from .util._tool_errors import get_trace_tool_error
 from .util._types import MaybeAwaitable
 
@@ -2315,29 +2316,46 @@ async def _invoke_function_tool_with_metadata(
     function_tool: FunctionTool,
     context: ToolContext[Any],
     arguments: str,
+    check_active: Callable[[], Awaitable[None]] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
     invoke_context = _get_function_tool_invoke_context(function_tool, context)
     timeout_seconds = function_tool.timeout_seconds
+
+    async def invoke_checked(check: Callable[[], Awaitable[None]]) -> Any:
+        # Recheck inside the scheduled invocation, after hooks and tool validation.
+        await check()
+        return await function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+
+    invocation = (
+        invoke_checked(check_active)
+        if check_active is not None
+        else function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+    )
     if timeout_seconds is None:
-        output = await function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+        output = await invocation
         return _FunctionToolInvocationResult(
             output,
             is_sdk_generated_error=_consume_function_tool_default_failure(context),
         )
 
-    tool_task: asyncio.Future[Any] = asyncio.ensure_future(
-        function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
-    )
+    tool_task: asyncio.Future[Any] = asyncio.ensure_future(invocation)
     try:
-        output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
+        if check_active is not None:
+            output = await _wait_for_owned_task(tool_task, timeout_seconds)
+        else:
+            output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
         return _FunctionToolInvocationResult(
             output,
             is_sdk_generated_error=_consume_function_tool_default_failure(context),
         )
     except asyncio.TimeoutError as exc:
-        if tool_task.done() and not tool_task.cancelled():
+        if (
+            not isinstance(exc, _TaskDeadlineExceeded)
+            and tool_task.done()
+            and not tool_task.cancelled()
+        ):
             tool_exception = tool_task.exception()
             if tool_exception is None:
                 return _FunctionToolInvocationResult(
@@ -2346,6 +2364,8 @@ async def _invoke_function_tool_with_metadata(
                 )
             raise tool_exception from None
 
+        if check_active is not None:
+            await check_active()
         timeout_error = ToolTimeoutError(
             tool_name=function_tool.name,
             timeout_seconds=timeout_seconds,

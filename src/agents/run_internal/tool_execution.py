@@ -13,7 +13,6 @@ import inspect
 import json
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from openai.types.responses import ResponseFunctionToolCall
@@ -107,7 +106,7 @@ from ..tracing import Span, SpanError, function_span, get_current_trace
 from ..tracing.provider import _function_tool_id_callback
 from ..util import _coro, _error_tracing
 from ..util._approvals import evaluate_function_tool_approval
-from ..util._asyncio_tasks import _consume_future_exception, gather_with_cancel
+from ..util._asyncio_tasks import _consume_future_exception, _run_tasks, gather_with_cancel
 from ..util._custom_data import maybe_extract_custom_data, merge_custom_data
 from ..util._tool_errors import get_trace_tool_error
 from ..util._types import MaybeAwaitable
@@ -115,6 +114,7 @@ from ._asyncio_progress import get_function_tool_task_progress_deadline
 from .agent_bindings import AgentBindings, bind_public_agent
 from .approvals import append_approval_error_output
 from .guardrails import (
+    _check_run_active,
     cancel_tools_on_input_guardrail_rejection,
     raise_if_input_guardrail_rejected,
 )
@@ -329,21 +329,15 @@ def _merge_late_function_tool_failure(
     return current_failure
 
 
-# A background run can own deferred cleanup without delaying ordinary parent cancellation.
-_deferred_function_tool_tasks: ContextVar[set[asyncio.Task[Any]] | None] = ContextVar(
-    "deferred_function_tool_tasks", default=None
-)
-
-
 def _attach_function_tool_task_result_callbacks(
     tasks: set[asyncio.Task[Any]],
     *,
     message_for_exception: _FunctionToolBackgroundExceptionMessage,
 ) -> None:
     """Attach a shared loop-level reporter to a set of background function-tool tasks."""
-    deferred = _deferred_function_tool_tasks.get()
-    if deferred is not None:
-        deferred.update(tasks)
+    owner = _run_tasks.get()
+    if owner is not None:
+        owner.deferred.update(tasks)
     callback = functools.partial(
         _consume_function_tool_task_result,
         message_for_exception=message_for_exception,
@@ -2204,12 +2198,15 @@ class _FunctionToolBatchExecutor:
                 function_tool=func_tool,
                 context=tool_context,
                 arguments=tool_call.arguments,
+                check_active=_check_run_active if _run_tasks.get() is not None else None,
             )
             real_result = invocation_result.output
             bypass_output_schema = invocation_result.is_sdk_generated_error
         except asyncio.CancelledError as e:
             if outer_task in self.teardown_cancelled_tasks:
                 raise
+            # Denied admission is not a tool failure for the application to format.
+            await _check_run_active()
 
             result = await maybe_invoke_function_tool_failure_error_function(
                 function_tool=func_tool,

@@ -2,7 +2,7 @@ import asyncio
 import json
 import traceback
 from collections.abc import AsyncIterator
-from contextlib import closing
+from contextlib import closing, suppress
 from typing import Any
 
 import pytest
@@ -12,18 +12,23 @@ from agents import (
     Agent,
     AgentHooks,
     GuardrailFunctionOutput,
+    InputGuardrailTripwireTriggered,
     ModelBehaviorError,
+    ModelRetrySettings,
     ModelSettings,
     OutputGuardrailTripwireTriggered,
     RunConfig,
     RunContextWrapper,
     Runner,
     SQLiteSession,
+    ToolGuardrailFunctionOutput,
+    ToolTimeoutError,
     TResponseInputItem,
     UserError,
+    retry_policies,
     tool_namespace,
 )
-from agents.decorators import input_guardrail, output_guardrail, tool
+from agents.decorators import input_guardrail, output_guardrail, tool, tool_input_guardrail
 from agents.extensions import background
 from agents.extensions.background import run_chat
 from agents.models.multi_provider import MultiProvider
@@ -84,6 +89,77 @@ async def test_background_runs_close_only_providers_they_create(
     )
     assert reply == "Paid."
     assert len(closed) == (2 if owned else 0)
+
+
+@pytest.mark.parametrize("case", ["internal", "deadline", "late_return", "custom"])
+async def test_background_tool_keeps_its_timeout_policy(case: str) -> None:
+    @tool(
+        timeout=0.05,
+        failure_error_function=None,
+        timeout_behavior="raise_exception" if case == "deadline" else "error_as_result",
+        timeout_error_function=(lambda ctx, error: "Still checking.") if case == "custom" else None,
+    )
+    async def lookup() -> str:
+        if case == "internal":
+            raise asyncio.TimeoutError("Upstream timeout")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if case == "late_return":
+                return "Too late"
+            raise
+        return "unreachable"
+
+    agent = Agent(
+        name="billing",
+        tools=[lookup],
+        tool_use_behavior="stop_on_first_tool",
+        model=ScriptedModel([[function_call("lookup", {}, call_id="one")]]),
+    )
+    async with background.BackgroundAgents([agent]) as jobs:
+        handle = jobs.start("billing", "Check")
+        assert await asyncio.wait_for(jobs.next_completed(), 3) is handle
+        if case == "internal":
+            with pytest.raises(UserError, match="Upstream timeout") as caught:
+                handle.result()
+            assert isinstance(caught.value.__cause__, asyncio.TimeoutError)
+        elif case == "deadline":
+            with pytest.raises(ToolTimeoutError):
+                handle.result()
+        elif case == "late_return":
+            assert "timed out" in handle.result().final_output
+        else:
+            assert handle.result().final_output == "Still checking."
+
+
+async def test_provider_cleanup_preserves_the_first_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, closing_provider, release, closed = (asyncio.Event() for _ in range(4))
+
+    async def close(provider: MultiProvider) -> None:
+        closing_provider.set()
+        await release.wait()
+        closed.set()
+
+    monkeypatch.setattr(MultiProvider, "aclose", close)
+
+    async def conversation() -> None:
+        async with background.BackgroundAgents([Agent(name="billing")]):
+            entered.set()
+            await asyncio.Event().wait()
+
+    owner = asyncio.create_task(conversation())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        owner.cancel("disconnect")
+        await asyncio.wait_for(closing_provider.wait(), 3)
+        owner.cancel("shutdown")
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="disconnect"):
+            await asyncio.wait_for(owner, 3)
+    assert closed.is_set()
 
 
 async def test_prepare_reply_reads_a_saved_result_without_writing_history() -> None:
@@ -537,11 +613,472 @@ async def test_no_text_escapes_a_rejected_reply(mode: str) -> None:
     assert not channel.parts
 
 
-@pytest.mark.parametrize("cancel_write", [False, True])
-async def test_broken_channel_stops_a_stalled_stream_and_surfaces_failure(
-    cancel_write: bool,
+async def test_late_input_check_failure_survives_stream_cleanup() -> None:
+    ready = asyncio.Event()
+
+    @input_guardrail(run_in_parallel=True)
+    async def reject(ctx, agent, items):
+        await ready.wait()
+        # Let the producer reach the input check before saving its final answer.
+        await asyncio.sleep(0.02)
+        raise RuntimeError("Input check failed")
+
+    async def answer(call: ModelCall):
+        ready.set()
+        return [assistant_message("Must not be saved.")]
+
+    agent = Agent(
+        name="assistant",
+        model=ScriptedModel([ModelStep.respond(answer)]),
+        input_guardrails=[reject],
+    )
+    channel = Channel(1)
+    with closing(SQLiteSession("late")) as session:
+        with pytest.raises(RuntimeError, match="Input check failed"):
+            await asyncio.wait_for(
+                run_chat(
+                    agent,
+                    [Agent(name="billing")],
+                    session=session,
+                    incoming=channel.incoming(),
+                    send_text=channel.send_text,
+                    finish_reply=channel.finish_reply,
+                    max_tasks=1,
+                ),
+                3,
+            )
+        assert await session.get_items() == [{"role": "user", "content": "Check my bill."}]
+    assert not channel.parts and not channel.replies
+
+
+@pytest.mark.parametrize("during_write", [False, True])
+async def test_parallel_input_tripwire_stops_the_stream_and_keeps_only_the_user_turn(
+    during_write: bool,
 ) -> None:
-    blocked, stopped = asyncio.Event(), asyncio.Event()
+    started, rejected, closed, release = (asyncio.Event() for _ in range(4))
+
+    class Session(SQLiteSession):
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            if during_write:
+                started.set()
+                await release.wait()
+            await super().add_items(items)
+
+    @input_guardrail(run_in_parallel=True)
+    async def reject(ctx, agent, items):
+        await started.wait()
+        rejected.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    async def wait_for_cancel(call: ModelCall):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    model = ScriptedModel([ModelStep.respond(wait_for_cancel)])
+    agent = Agent(name="assistant", model=model, input_guardrails=[reject])
+    channel = Channel(1)
+    with closing(Session("guarded")) as session:
+        chat = asyncio.create_task(
+            run_chat(
+                agent,
+                [Agent(name="billing")],
+                session=session,
+                incoming=channel.incoming(),
+                send_text=channel.send_text,
+                finish_reply=channel.finish_reply,
+                max_tasks=1,
+            )
+        )
+        try:
+            await asyncio.wait_for(rejected.wait(), 3)
+            if during_write:
+                await asyncio.wait({chat}, timeout=0.05)
+        finally:
+            release.set()
+            with pytest.raises(InputGuardrailTripwireTriggered):
+                await asyncio.wait_for(chat, 3)
+        assert await session.get_items() == [{"role": "user", "content": "Check my bill."}]
+    assert closed.is_set() != during_write and len(model.calls) == (0 if during_write else 1)
+    assert not channel.parts and not channel.replies
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("provider", [False, True])
+async def test_disconnect_during_input_guardrail_rejection_finishes_cleanup(
+    stream: bool, provider: bool
+) -> None:
+    started, cleaning, release, closed = (asyncio.Event() for _ in range(4))
+
+    async def block() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            closed.set()
+
+    @input_guardrail(run_in_parallel=False)
+    async def pending(ctx, agent, text):
+        await block()
+
+    async def respond(call: ModelCall):
+        await block()
+        return [assistant_message("Should not be sent.")]
+
+    @input_guardrail(run_in_parallel=provider)
+    async def reject(ctx, agent, text):
+        await started.wait()
+        if provider:
+            raise RuntimeError("Input check failed")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    model = ScriptedModel([ModelStep.respond(respond)])
+    agent = Agent(
+        name="assistant", model=model, input_guardrails=[reject] if provider else [pending, reject]
+    )
+    channel = Channel(1)
+    with closing(SQLiteSession("guarded")) as session:
+        job = (
+            run_chat(
+                agent,
+                [Agent(name="billing")],
+                session=session,
+                incoming=channel.incoming(),
+                send_text=channel.send_text,
+                finish_reply=channel.finish_reply,
+                max_tasks=1,
+            )
+            if stream
+            else background.prepare_reply(agent, history=[], agent_name="billing", output="Paid.")
+        )
+        owner = asyncio.create_task(job)
+        try:
+            await asyncio.wait_for(cleaning.wait(), 3)
+            owner.cancel("disconnect")
+            done, _ = await asyncio.wait({owner}, timeout=0.05)
+            assert not done
+        finally:
+            release.set()
+            if not cleaning.is_set():
+                owner.cancel("disconnect")
+            with pytest.raises(asyncio.CancelledError, match="disconnect"):
+                await asyncio.wait_for(owner, 3)
+    assert closed.is_set() and not channel.replies
+    assert len(model.calls) == (1 if provider else 0)
+
+
+@pytest.mark.parametrize(
+    "mode", ["task", "failed_guard", "chat", "saved", "guard_cleanup", "stream_cleanup"]
+)
+@pytest.mark.parametrize("late", ["tool", "timeout"])
+async def test_cancelled_run_cannot_use_a_late_model_response(mode: str, late: str) -> None:
+    started = asyncio.Event()
+    dispatched = asyncio.Event()
+    during_cleanup = mode in ("guard_cleanup", "stream_cleanup")
+    pending, cleaning, returned = (asyncio.Event() for _ in range(3))
+
+    @input_guardrail(run_in_parallel=True)
+    async def sibling(ctx, agent, text):
+        pending.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await asyncio.wait_for(returned.wait(), 3)
+            # Hold cleanup open through the late response. A tool or retry would wake us.
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(dispatched.wait(), 0.05)
+
+    @input_guardrail(run_in_parallel=True)
+    async def unavailable(ctx, agent, text):
+        await started.wait()
+        if during_cleanup:
+            await pending.wait()
+        raise RuntimeError("Input check failed")
+
+    @tool
+    async def reserve() -> str:
+        dispatched.set()
+        return "Reserved."
+
+    async def late_response(call: ModelCall):
+        started.set()
+        try:
+            await cleaning.wait()
+        except asyncio.CancelledError:
+            pass
+        returned.set()
+        if late == "timeout":
+            raise TimeoutError("Transport shut down")
+        name = "read_background_result" if mode == "saved" else "reserve"
+        return [function_call(name, {}, call_id="late")]
+
+    async def retry(call: ModelCall):
+        dispatched.set()
+        return [assistant_message("Reserved.")]
+
+    guards = [unavailable] if mode == "failed_guard" else []
+    if during_cleanup:
+        guards = [unavailable, sibling]
+    model = ScriptedModel([ModelStep.respond(late_response), ModelStep.respond(retry)])
+    agent = Agent(
+        name="shop",
+        model=model,
+        tools=[reserve],
+        input_guardrails=guards,
+        model_settings=ModelSettings(
+            retry=ModelRetrySettings(
+                max_retries=1, policy=retry_policies.network_error(), backoff={"initial_delay": 0}
+            )
+        ),
+    )
+    if mode in ("task", "failed_guard", "guard_cleanup"):
+        async with background.BackgroundAgents([agent]) as jobs:
+            handle = jobs.start("shop", "Check")
+            await asyncio.wait_for(started.wait(), 3)
+            if mode == "task":
+                assert handle.cancel()
+            assert await asyncio.wait_for(jobs.next_completed(), 3) is handle
+            if mode == "task":
+                assert handle.status == "cancelled"
+            else:
+                with pytest.raises(RuntimeError, match="Input check failed"):
+                    handle.result()
+    else:
+        channel = Channel(1)
+        with closing(SQLiteSession("customer")) as session:
+            work = (
+                run_chat(
+                    agent,
+                    [Agent(name="stock")],
+                    session=session,
+                    incoming=channel.incoming(),
+                    send_text=channel.send_text,
+                    finish_reply=channel.finish_reply,
+                    max_tasks=1,
+                )
+                if mode in ("chat", "stream_cleanup")
+                else background.prepare_reply(
+                    agent, history=[], agent_name="stock", output="Ready."
+                )
+            )
+            owner = asyncio.create_task(work)
+            await asyncio.wait_for(started.wait(), 3)
+            if during_cleanup:
+                with pytest.raises(RuntimeError, match="Input check failed"):
+                    await asyncio.wait_for(owner, 3)
+            else:
+                owner.cancel("disconnect")
+                with pytest.raises(asyncio.CancelledError, match="disconnect"):
+                    await asyncio.wait_for(owner, 3)
+            assert not channel.replies
+    assert len(model.calls) == 1 and not dispatched.is_set()
+
+
+@pytest.mark.parametrize("timeout", [None, 2.0])
+async def test_input_failure_while_a_tool_start_hook_is_pending_blocks_invocation(
+    timeout: float | None,
+) -> None:
+    checking, hook, cleanup, returned, release = (asyncio.Event() for _ in range(5))
+    dispatched = asyncio.Event()
+
+    @input_guardrail(run_in_parallel=True)
+    async def pending(ctx, agent, text):
+        checking.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleanup.set()
+            await asyncio.wait_for(release.wait(), 3)
+
+    @input_guardrail(run_in_parallel=True)
+    async def unavailable(ctx, agent, text):
+        await hook.wait()
+        raise RuntimeError("Input check failed")
+
+    class Hooks(AgentHooks):
+        async def on_tool_start(self, context, agent, tool):
+            await checking.wait()
+            hook.set()
+            await cleanup.wait()
+            returned.set()
+
+    def on_error(ctx, error):
+        dispatched.set()
+        return "Error"
+
+    @tool(timeout=timeout, failure_error_function=on_error)
+    async def buy() -> str:
+        dispatched.set()
+        return "Bought"
+
+    model = ScriptedModel([[function_call("buy", {}, call_id="action")]])
+    agent = Agent(
+        name="shop",
+        model=model,
+        tools=[buy],
+        hooks=Hooks(),
+        input_guardrails=[pending, unavailable],
+    )
+    async with background.BackgroundAgents([agent]) as jobs:
+        handle = jobs.start("shop", "Buy")
+        try:
+            await asyncio.wait_for(returned.wait(), 3)
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(dispatched.wait(), 0.05)
+        finally:
+            release.set()
+        assert await asyncio.wait_for(jobs.next_completed(), 3) is handle
+        with pytest.raises(RuntimeError, match="Input check failed"):
+            handle.result()
+    assert not dispatched.is_set()
+
+
+@pytest.mark.parametrize("timeout", [None, 1.0])
+async def test_no_new_tool_after_handle_cancellation_during_validation(
+    timeout: float | None,
+) -> None:
+    checked = asyncio.Event()
+    calls: list[str] = []
+
+    @tool_input_guardrail
+    async def validate(data):
+        checked.set()
+        return ToolGuardrailFunctionOutput.allow()
+
+    @tool(timeout=timeout, tool_input_guardrails=[validate])
+    async def buy() -> str:
+        calls.append("buy")
+        return "Bought"
+
+    model = ScriptedModel([[function_call("buy", {}, call_id="action")]])
+    agent = Agent(name="shop", model=model, tools=[buy])
+    async with background.BackgroundAgents([agent]) as jobs:
+        handle = jobs.start("shop", "Buy")
+        await asyncio.wait_for(checked.wait(), 3)
+        await asyncio.sleep(0)
+        calls.append("cancel")
+        assert handle.cancel()
+        assert await asyncio.wait_for(jobs.next_completed(), 3) is handle
+        assert handle.status == "cancelled"
+    assert calls[-1] == "cancel"
+
+
+@pytest.mark.parametrize("timeout", [None, 1.0])
+async def test_model_waiting_for_input_failure_does_not_start_late(timeout: float | None) -> None:
+    started, checking = asyncio.Event(), asyncio.Event()
+    order: list[str] = []
+
+    @input_guardrail(run_in_parallel=True)
+    async def reject(ctx, agent, text):
+        checking.set()
+        await started.wait()
+        await asyncio.sleep(0)
+        order.append("failed")
+        raise RuntimeError("Input check failed")
+
+    class Hooks(AgentHooks):
+        async def on_llm_start(self, *args, **kwargs):
+            await checking.wait()
+            started.set()
+
+    async def respond(call: ModelCall):
+        order.append("model")
+        return [assistant_message("Hello")]
+
+    agent = Agent(
+        name="shop",
+        model=ScriptedModel([ModelStep.respond(respond)]),
+        model_settings=ModelSettings(timeout=timeout),
+        hooks=Hooks(),
+        input_guardrails=[reject],
+    )
+    async with background.BackgroundAgents([agent]) as jobs:
+        handle = jobs.start("shop", "Hi")
+        assert await asyncio.wait_for(jobs.next_completed(), 3) is handle
+        with pytest.raises(RuntimeError, match="Input check failed"):
+            handle.result()
+    # Parallel checks may race the first request, but a failed check prevents a later one.
+    assert order[-1] == "failed"
+
+
+@pytest.mark.parametrize("stage", ["write", "playback"])
+async def test_disconnect_stops_billing_before_channel_cleanup_finishes(stage: str) -> None:
+    started, ready, closed, release = (asyncio.Event() for _ in range(4))
+    calls: list[str] = []
+
+    @tool
+    async def lookup() -> str:
+        calls.append("lookup")
+        return "Paid."
+
+    async def billing(call: ModelCall):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            closed.set()
+            return [function_call("lookup", {}, call_id="late")]
+
+    async def incoming() -> AsyncIterator[str]:
+        yield "Check my bill."
+        calls.append("read")
+
+    async def channel(step: str) -> None:
+        calls.append(step)
+        if stage == step:
+            await started.wait()
+            ready.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # A write or playback acknowledgment can finish during disconnect.
+                await release.wait()
+
+    async def send(text: str) -> None:
+        await channel("write")
+
+    async def finish() -> None:
+        await channel("playback")
+
+    supervisor = ScriptedModel([[start()], [assistant_message("Checking.")]])
+    specialist = ScriptedModel([ModelStep.respond(billing), [assistant_message("Paid.")]])
+    with closing(SQLiteSession("customer")) as session:
+        owner = asyncio.create_task(
+            run_chat(
+                Agent(name="assistant", model=supervisor),
+                [Agent(name="billing", model=specialist, tools=[lookup])],
+                session=session,
+                incoming=incoming(),
+                send_text=send,
+                finish_reply=finish,
+                max_tasks=1,
+            )
+        )
+        try:
+            await asyncio.wait_for(ready.wait(), 3)
+            owner.cancel("disconnect")
+            await asyncio.wait_for(closed.wait(), 3)
+            assert not owner.done()
+        finally:
+            release.set()
+            if not ready.is_set():
+                owner.cancel("disconnect")
+            with pytest.raises(asyncio.CancelledError, match="disconnect"):
+                await asyncio.wait_for(owner, 3)
+    assert calls == (["write"] if stage == "write" else ["write", "playback"])
+    assert len(specialist.calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["write", "cancel", "disconnect_during_cleanup"])
+async def test_broken_channel_stops_a_stalled_stream_and_surfaces_failure(
+    failure: str,
+) -> None:
+    blocked, stopping, release, stopped = (asyncio.Event() for _ in range(4))
 
     async def stream(call: ModelCall):
         try:
@@ -557,22 +1094,21 @@ async def test_broken_channel_stops_a_stalled_stream_and_surfaces_failure(
             blocked.set()
             await asyncio.Event().wait()
         finally:
+            stopping.set()
+            await release.wait()
             stopped.set()
 
     async def offline(part: str) -> None:
         assert part == "Yes, "
         await blocked.wait()
-        if cancel_write:
+        if failure == "cancel":
             raise asyncio.CancelledError
         raise BrokenPipeError("Disconnected")
 
     model = ScriptedModel([ModelStep.stream(stream)])
     channel = Channel(1)
-    with (
-        closing(SQLiteSession("customer")) as session,
-        pytest.raises(ConnectionError if cancel_write else BrokenPipeError),
-    ):
-        await asyncio.wait_for(
+    with closing(SQLiteSession("customer")) as session:
+        owner = asyncio.create_task(
             run_chat(
                 Agent(name="assistant", model=model),
                 [Agent(name="billing")],
@@ -581,15 +1117,30 @@ async def test_broken_channel_stops_a_stalled_stream_and_surfaces_failure(
                 send_text=offline,
                 finish_reply=channel.finish_reply,
                 max_tasks=1,
-            ),
-            timeout=5,
+            )
         )
+        try:
+            await asyncio.wait_for(stopping.wait(), 5)
+            if failure == "disconnect_during_cleanup":
+                owner.cancel()
+                done, _ = await asyncio.wait({owner}, timeout=0.05)
+                assert not done
+        finally:
+            release.set()
+            with pytest.raises(
+                asyncio.CancelledError
+                if failure == "disconnect_during_cleanup"
+                else ConnectionError
+                if failure == "cancel"
+                else BrokenPipeError
+            ):
+                await asyncio.wait_for(owner, 5)
     assert stopped.is_set()
 
 
-@pytest.mark.parametrize("foreground", [True, False], ids=["supervisor", "specialist"])
-async def test_disconnect_waits_for_function_tool_cleanup_even_on_repeat_cancel(
-    foreground: bool,
+@pytest.mark.parametrize("stage", ["supervisor", "specialist", "playback", "tool_timeout"])
+async def test_disconnect_waits_for_cleanup_even_on_repeat_cancel(
+    stage: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     started, cleaning, release, cleaned = (asyncio.Event() for _ in range(4))
@@ -600,26 +1151,31 @@ async def test_disconnect_waits_for_function_tool_cleanup_even_on_repeat_cancel(
 
     monkeypatch.setattr(MultiProvider, "aclose", close)
 
-    @tool
-    async def lookup() -> str:
-        """Release the account resource on cancellation."""
+    async def wait_for_disconnect() -> None:
         started.set()
         try:
             await asyncio.Event().wait()
-            return "unreachable"
         finally:
             cleaning.set()
             await release.wait()
             cleaned.set()
 
+    @tool(timeout=0.05 if stage == "tool_timeout" else None)
+    async def lookup() -> str:
+        """Release the account resource on cancellation."""
+        await wait_for_disconnect()
+        return "unreachable"
+
     model = ScriptedModel([[function_call("lookup", {}, call_id="lookup")]])
     supervisor = (
         Agent(name="assistant", tools=[lookup], model=model)
-        if foreground
+        if stage in ("supervisor", "tool_timeout")
         else Agent(
             name="assistant", model=ScriptedModel([[start()], [assistant_message("Checking.")]])
         )
     )
+    if stage == "playback":
+        supervisor = Agent(name="assistant", model=ScriptedModel([[assistant_message("Ready.")]]))
     channel = Channel(2)
     with closing(SQLiteSession("customer")) as session:
         owner = asyncio.create_task(
@@ -629,18 +1185,23 @@ async def test_disconnect_waits_for_function_tool_cleanup_even_on_repeat_cancel(
                 session=session,
                 incoming=channel.incoming(),
                 send_text=channel.send_text,
-                finish_reply=channel.finish_reply,
+                finish_reply=wait_for_disconnect if stage == "playback" else channel.finish_reply,
                 max_tasks=1,
             )
         )
         try:
             await asyncio.wait_for(started.wait(), timeout=5)
-            owner.cancel()
+            if stage == "tool_timeout":
+                await asyncio.wait_for(cleaning.wait(), timeout=5)
+            owner.cancel("disconnect")
             await asyncio.wait_for(cleaning.wait(), timeout=5)
+            await asyncio.sleep(0)
             assert not owner.done()
-            owner.cancel()
+            owner.cancel("shutdown")
+            done, _ = await asyncio.wait({owner}, timeout=0.05)
+            assert not done
             release.set()
-            with pytest.raises(asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError, match="disconnect"):
                 await asyncio.wait_for(owner, timeout=5)
             assert cleaned.is_set()
             assert closed_after_cleanup == [True]

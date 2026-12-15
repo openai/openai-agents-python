@@ -22,10 +22,13 @@ from agents._tool_identity import (
 )
 from agents.decorators import tool
 from agents.exceptions import AgentsException
-from agents.models._response_terminal import _TRANSIENT_RESPONSE_CODES
+from agents.memory.session import await_session_mutation
+from agents.models._response_terminal import _response_retry_hint
+from agents.models._retry_runtime import get_error_code
 from agents.retry import ModelRetryAdvice
 from agents.run_internal.model_retry import _FailureHandler, _normalize_retry_error
 from agents.tool_context import ToolContext
+from agents.util._asyncio_tasks import _wait_for_owned_task
 
 from . import background
 from ._background_jobs import (
@@ -81,11 +84,15 @@ def _retry_after(error: Exception, advice: ModelRetryAdvice | None) -> float | N
     if advice is not None and (advice.suggested is False or advice.replay_safety == "unsafe"):
         return None
     hint = error._terminal_retry if isinstance(error, ModelBehaviorError) else None
-    if hint is False:
+    # Adapter overrides cannot erase a definitive rejection from the provider.
+    if hint is False or _response_retry_hint(get_error_code(error)) is False:
         return None
     # Model errors can quote user text. Match structured transport evidence only.
     normalized = _normalize_retry_error(error, advice, match_network_message=False)
     status = normalized.status_code
+    code_hint = _response_retry_hint(normalized.error_code)
+    if code_hint is False:
+        return None
     if not (
         hint
         or (advice is not None and advice.suggested is True)
@@ -93,7 +100,7 @@ def _retry_after(error: Exception, advice: ModelRetryAdvice | None) -> float | N
         or normalized.is_timeout
         or status in (408, 429)
         or (status is not None and 500 <= status < 600)
-        or (status is None and normalized.error_code in _TRANSIENT_RESPONSE_CODES)
+        or (status is None and code_hint)
     ):
         return None
     delay = normalized.retry_after or 0
@@ -117,6 +124,7 @@ class BackgroundChat:
         _require_text(key.session_id)
         self._service = service
         self._key = key
+        self._access_denied = False
 
     async def _access(self) -> None:
         try:
@@ -124,6 +132,7 @@ class BackgroundChat:
         except PermissionError:
             allowed = False
         if allowed is not True:
+            self._access_denied = True
             raise _AccessDenied("This conversation is unavailable.")
 
     async def _change(self, operation: Callable[[Queue], _T]) -> _T:
@@ -134,7 +143,36 @@ class BackgroundChat:
     async def _read(self, operation: Callable[[Queue], _T]) -> _T:
         await self._access()
         value = await self._service._store.transact(self._key, lambda r: operation(Queue(r)))
-        return cast(_T, value)
+        # Waiting for a row can outlast the original permission. Keep the
+        # private result out of traceback locals if the check fails.
+        try:
+            await self._access()
+            return cast(_T, value)
+        finally:
+            del value
+
+    async def _check_owner(self, claim: Claim) -> None:
+        await self._service._store.transact(self._key, lambda r: Queue(r).owned(claim))
+
+    async def _confirm_dispatch(self, claim: Claim) -> None:
+        # A local policy can finish in this turn. An asynchronous lookup can
+        # outlive cancellation, interruption or a takeover on another host.
+        suspended = asyncio.Event()
+        handle = asyncio.get_running_loop().call_soon(suspended.set)
+        try:
+            await self._access()
+        finally:
+            handle.cancel()
+        if suspended.is_set():
+            # The grant covers this final claim check, never a later attempt.
+            await self._check_owner(claim)
+        if claim.stopping.is_set():
+            raise LostClaim
+
+    async def _admit(self, claim: Claim) -> None:
+        await self._access()
+        await self._check_owner(claim)
+        await self._confirm_dispatch(claim)
 
     @background._preserve_redaction
     async def send(self, text: str, *, request_id: str) -> str:
@@ -271,7 +309,12 @@ class BackgroundChat:
             raise ValueError("Use a nonnegative cursor and a positive page size.")
         await self._access()
         rows = await self._service._store.read_events(self._key, after=after, limit=limit)
-        return [BackgroundEvent(cursor, **json.loads(data)) for cursor, data in rows]
+        try:
+            if rows:
+                await self._access()
+            return [BackgroundEvent(cursor, **json.loads(data)) for cursor, data in rows]
+        finally:
+            del rows
 
     async def stream(self, *, after: int = 0) -> AsyncGenerator[BackgroundEvent, None]:
         """Replay events after a saved cursor, then follow newly committed events.
@@ -283,10 +326,14 @@ class BackgroundChat:
             events = await self.events(after=after)
             if not events:
                 await asyncio.sleep(self._service._poll_interval)
-            for event in events:
-                await self._access()
-                yield event
-                after = event.cursor
+            try:
+                for i in range(len(events)):
+                    await self._access()
+                    after = events[i].cursor
+                    yield events[i]
+            finally:
+                # Do not retain the rest of a private page on revocation.
+                del events
 
     def _tools(self, owner: Claim) -> list[Tool]:
         agents = "\n".join(
@@ -384,7 +431,12 @@ class DurableBackgroundAgents:
 
     Run workers with the same trusted deployment and policy for one store.
     The application authenticates every client before choosing account_id
-    and session_id. authorize rechecks access for clients and autonomous work.
+    and session_id. authorize rechecks access after private reads and before
+    starting model, tool and delivery calls. A permission grant covers
+    one attempt. If the policy lookup suspends, the worker checks its
+    claim again before dispatch. Cancel or interrupt the task to invalidate
+    a pending claim. An external policy change alone cannot revoke a grant
+    during that last check. Cancellation cannot recall an admitted request.
     Bind sensitive tools to BackgroundContext and recheck their own domain
     permissions. Tools must be safe to retry with a stable invocation key.
 
@@ -513,19 +565,34 @@ class DurableBackgroundAgents:
         """Bind a client to the authenticated account and its authorized chat."""
         return BackgroundChat(self, Conversation(account_id, session_id))
 
-    async def _execute(self, claim: Claim, observe: _FailureHandler) -> None:
-        chat = BackgroundChat(self, claim.key)
+    async def _settle(self, claim: Claim, record: Callable[[Queue, Job], None]) -> None:
+        """Record a receipt or failure under the lease, even during local shutdown.
+
+        This may only settle work already attempted. New work and successful
+        model output also require access and a live local attempt.
+        """
+
+        def commit(q: Queue) -> None:
+            record(q, q.leased(claim))
+
+        # A backend can otherwise roll back while waiting to lock the row.
+        await await_session_mutation(self._store.transact(claim.key, lambda r: change(r, commit)))
+
+    async def _execute(self, chat: BackgroundChat, claim: Claim, observe: _FailureHandler) -> None:
         job = claim.job
         if job.delivery is not None:
             if self._deliver is None:
                 raise UserError("All workers must use the same delivery configuration.")
-            await chat._read(lambda q: q.owned(claim))
-            await self._deliver(claim.key, job.delivery)
-            # The receiver already acknowledged this send. A subsequent change
-            # in permissions cannot turn that receipt into another attempt.
-            await self._store.transact(
-                claim.key, lambda r: change(r, lambda q: q.delivered(q.owned(claim), success=True))
-            )
+            # A refusal, like an acknowledgment, is final even when it arrives
+            # while the worker is stopping. An unknown outcome can still retry.
+            try:
+                await chat._admit(claim)
+                await self._deliver(claim.key, job.delivery)
+            except PermissionError:
+                accepted = False
+            else:
+                accepted = True
+            await self._settle(claim, lambda q, delivery: q.delivered(delivery, success=accepted))
             return
         agent = self._agents[job.agent] if job.agent is not None else self._supervisor
         if job.agent is None and job.task_id is None:
@@ -545,25 +612,35 @@ class DurableBackgroundAgents:
             failure = error
             retry_after = _retry_after(error, advice)
 
+        # A parallel guardrail can be the error the runner reports even if
+        # access was denied. Keep that decision local to this attempt.
+        chat = BackgroundChat(self, claim.key)
         try:
-            await asyncio.wait_for(self._execute(claim, observe), timeout=self._run_timeout)
+            attempt = asyncio.create_task(self._execute(chat, claim, observe))
+            await _wait_for_owned_task(attempt, self._run_timeout, stopping=claim.stopping)
         except LostClaim:
             return
         except BackgroundStoreError:
             # A failed commit can be ambiguous. Let the lease expire.
             raise
+        except asyncio.CancelledError:
+            # An interrupted check can hide a denial. Settle it before a new
+            # worker can retry the job, even when the current worker is stopping.
+            if chat._access_denied:
+                with suppress(LostClaim, asyncio.CancelledError):
+                    await self._settle(
+                        claim, lambda q, job: q.finish(job, None, allow_notice=False)
+                    )
+            raise
         except Exception as error:
-            denied = isinstance(error, _AccessDenied) or (
-                claim.job.delivery is not None and isinstance(error, PermissionError)
-            )
+            denied = chat._access_denied
             timed_out = isinstance(error, asyncio.TimeoutError)
             # A tool or permission callback can raise the same exception class as a model.
             delay = retry_after if error is failure else None
             logging.getLogger(__name__).warning("Background run failed (%s).", type(error).__name__)
 
             # Never persist exceptions, raw provider data or rejected output as a result.
-            def fail(q: Queue) -> None:
-                job = q.owned(claim)
+            def fail(q: Queue, job: Job) -> None:
                 if not denied and (
                     job.delivery is not None
                     or (delay is not None and job.attempts < self._max_attempts)
@@ -573,13 +650,13 @@ class DurableBackgroundAgents:
                 q.finish(job, None, timed_out=timed_out, allow_notice=not denied)
 
             with suppress(LostClaim):
-                await self._store.transact(claim.key, lambda r: change(r, fail))
+                await self._settle(claim, fail)
         finally:
             failure = None
 
     async def _maintain(self, claim: Claim) -> None:
         def renew(q: Queue) -> None:
-            q.owned(claim).until = q.record.now + self._lease
+            q.leased(claim).until = q.record.now + self._lease
 
         while True:
             await asyncio.sleep(min(1.0, self._lease / 3))
@@ -603,7 +680,7 @@ class DurableBackgroundAgents:
             return False
         work = asyncio.create_task(self._work(claim))
         heartbeat = asyncio.create_task(self._maintain(claim))
-        try:
+        async with background._own_tasks((work, heartbeat)):
             done, _ = await asyncio.wait({work, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 # A cancelled provider or acknowledgment abandons this lease only.
@@ -611,10 +688,6 @@ class DurableBackgroundAgents:
                 if not task.cancelled():
                     with suppress(LostClaim):
                         task.result()
-        finally:
-            work.cancel()
-            heartbeat.cancel()
-            await asyncio.gather(work, heartbeat, return_exceptions=True)
         return True
 
     async def run_worker(self, *, concurrency: int = 4) -> None:
@@ -639,9 +712,7 @@ class DurableBackgroundAgents:
         if concurrency > 1:
             slots[:2] = ["foreground", "background"]
         workers = [asyncio.create_task(consume(queue)) for queue in slots]
-        try:
-            await asyncio.gather(*workers)
-        finally:
-            for worker in workers:
-                worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+        async with background._own_tasks(workers):
+            done, _ = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
+            for worker in done:
+                worker.result()

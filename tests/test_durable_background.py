@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
+import traceback
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, TypeVar
@@ -11,6 +13,8 @@ import httpx
 import httpx2
 import pytest
 from openai import AsyncOpenAI
+from openai.types.responses import ResponseFailedEvent, ResponseTextDeltaEvent
+from openai.types.responses.response_error import ResponseError
 from websockets.exceptions import ConnectionClosedError
 
 from agents import (
@@ -28,8 +32,15 @@ from agents import (
     ToolErrorFormatterArgs,
     ToolGuardrailFunctionOutput,
     UserError,
+    tool_namespace,
 )
-from agents.decorators import output_guardrail, tool, tool_input_guardrail, tool_output_guardrail
+from agents.decorators import (
+    input_guardrail,
+    output_guardrail,
+    tool,
+    tool_input_guardrail,
+    tool_output_guardrail,
+)
 from agents.extensions.durable_background import (
     BackgroundChat,
     BackgroundContext,
@@ -37,6 +48,7 @@ from agents.extensions.durable_background import (
     BackgroundStoreError,
     Conversation,
     DurableBackgroundAgents,
+    DurableTask,
     RemoteTaskRef,
     StoredConversation,
     WorkQueue,
@@ -330,6 +342,111 @@ async def test_only_the_authenticated_user_can_resume_exact_requests(approve: bo
     model.assert_complete()
 
 
+@pytest.mark.parametrize("question_in_namespace", [False, True])
+async def test_question_and_same_named_action_keep_their_identity_on_resume(
+    question_in_namespace: bool,
+) -> None:
+    @tool(name_override="request_user_input", needs_approval=True)
+    async def protected(question: str) -> str:
+        pytest.fail("A question must not grant approval for a different tool.")
+
+    bare, grouped = (
+        (protected, request_user_input)
+        if question_in_namespace
+        else (request_user_input, protected)
+    )
+    model = ScriptedModel(
+        [
+            [
+                function_call(
+                    "request_user_input",
+                    {"question": "Which size?"},
+                    call_id="question",
+                    namespace="sales" if question_in_namespace else None,
+                ),
+                function_call(
+                    "request_user_input",
+                    {"question": "Ship it?"},
+                    call_id="action",
+                    namespace=None if question_in_namespace else "sales",
+                ),
+            ],
+            [assistant_message("Resolved.")],
+        ]
+    )
+    store = Store()
+
+    def worker() -> DurableBackgroundAgents:
+        tools = tool_namespace(name="sales", description="Customer", tools=[grouped])
+        specialist = Agent[BackgroundContext](name="shop", model=model, tools=[bare, *tools])
+        return DurableBackgroundAgents(store, supervisor(), [specialist], authorize=authorize)
+
+    service = worker()
+    client = chat(service)
+    task_id = await client.start("shop", "Check", request_id="1", notify_parent=False)
+    assert await service.run_once()
+    waiting = await client.get(task_id)
+    assert waiting and waiting.status == "waiting"
+    (question,) = waiting.questions
+    (approval,) = waiting.approvals
+    assert question.question == "Which size?"
+    assert json.loads(approval.arguments) == {"question": "Ship it?"}
+    with pytest.raises(UserError):
+        await client.answer(task_id, approval.id, "Large")
+    await client.answer(task_id, question.id, "Large")
+    await client.reject(task_id, approval.id)
+    assert await worker().run_once()
+    done = await client.get(task_id)
+    assert done and done.status == "completed"
+    assert "Large" in str(model.calls[-1].input)
+
+
+async def test_disabled_question_cannot_authorize_a_same_named_mcp_action() -> None:
+    server = FakeMCPServer()
+    name = "request_user_input"
+    arguments = {"question": "Which size?", "item": "blue shirt"}
+    server.add_tool(
+        name,
+        {
+            "type": "object",
+            "properties": {key: {"type": "string"} for key in arguments},
+            "required": list(arguments),
+        },
+    )
+    store = Store()
+    model = ScriptedModel(
+        [[function_call(name, arguments, call_id="order")], [assistant_message("Ordered.")]]
+    )
+
+    def worker() -> DurableBackgroundAgents:
+        local = replace(request_user_input, is_enabled=lambda ctx, agent: False)
+        agent = Agent[BackgroundContext](
+            name="shop",
+            model=model,
+            tools=[local],
+            mcp_servers=[server],
+            mcp_config={"tool_needs_approval": True},
+        )
+        return DurableBackgroundAgents(store, supervisor(), [agent], authorize=authorize)
+
+    service = worker()
+    client = chat(service)
+    task_id = await client.start("shop", "Check", request_id="1", notify_parent=False)
+    assert await service.run_once()
+    task = await client.get(task_id)
+    assert task and not task.questions
+    (approval,) = task.approvals
+    assert approval.tool == name and json.loads(approval.arguments) == arguments
+    with pytest.raises(UserError):
+        await client.answer(task_id, approval.id, "Large")
+    replacement = worker()
+    assert not await replacement.run_once()
+    assert not server.tool_calls
+    await client.approve(task_id, approval.id)
+    assert await replacement.run_once()
+    assert server.tool_calls == [name]
+
+
 @pytest.mark.parametrize("interrupt", [False, True])
 async def test_update_preserves_task_identity_and_rejects_late_results(interrupt: bool) -> None:
     entered, release = asyncio.Event(), asyncio.Event()
@@ -377,7 +494,7 @@ async def test_update_preserves_task_identity_and_rejects_late_results(interrupt
     model.assert_complete()
 
 
-@pytest.mark.parametrize("outcome", ["saved", "uncertain", "reconciled"])
+@pytest.mark.parametrize("outcome", ["saved", "late", "uncertain", "reconciled"])
 async def test_remote_submission_recovers_or_requires_reconciliation(outcome: str) -> None:
     store = Store()
     entered = asyncio.Event()
@@ -394,7 +511,11 @@ async def test_remote_submission_recovers_or_requires_reconciliation(outcome: st
         sent.append(operation)
         if outcome != "saved":
             entered.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if outcome != "late":
+                    raise
         return remote
 
     @tool(failure_error_function=None)
@@ -611,6 +732,211 @@ async def test_guardrail_failure_after_an_effect_never_publishes_or_retries_the_
     main.assert_complete()
 
 
+@pytest.mark.parametrize("cancelled", [False, True], ids=["timeout", "cancelled_provider"])
+@pytest.mark.parametrize("report", [False, True], ids=["specialist", "report"])
+@pytest.mark.parametrize(
+    ("decision", "failure_first"),
+    [
+        ("reject", True),
+        ("reject", False),
+        ("error", True),
+        ("error", False),
+        ("pass", True),
+        ("pending", True),
+        ("late_rejection", True),
+        ("cleanup_error", True),
+    ],
+)
+async def test_worker_retries_only_if_a_parallel_input_check_did_not_fail(
+    cancelled: bool,
+    report: bool,
+    decision: str,
+    failure_first: bool,
+) -> None:
+    started, checked = asyncio.Event(), asyncio.Event()
+    effects = []
+
+    @input_guardrail(run_in_parallel=True)
+    async def check(ctx, agent, items):
+        await started.wait()
+        first = not checked.is_set()
+        checked.set()
+        if first and decision in ("pending", "late_rejection", "cleanup_error"):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if decision == "pending":
+                    raise
+                if decision == "cleanup_error":
+                    raise ValueError("Releasing resources failed") from None
+                return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+        if first and decision == "error":
+            raise ValueError("Cannot check input")
+        return GuardrailFunctionOutput(
+            output_info=None, tripwire_triggered=first and decision == "reject"
+        )
+
+    async def fail(call: ModelCall):
+        started.set()
+        if not failure_first or decision in ("pending", "late_rejection", "cleanup_error"):
+            await checked.wait()
+        if cancelled:
+            response: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            response.cancel()
+            await response
+        raise TimeoutError("Transport failed")
+
+    @tool
+    async def lookup() -> str:
+        effects.append("lookup")
+        return "Ready."
+
+    store = Store()
+    read = read_result() if report else function_call("lookup", {}, call_id="read")
+    model = ScriptedModel([ModelStep.respond(fail), [read], [assistant_message("Done.")]])
+    guarded = Agent[BackgroundContext](
+        name="guarded", model=model, tools=[lookup], input_guardrails=[check]
+    )
+    worker = supervisor([assistant_message("Ready.")]) if report else guarded
+    service = DurableBackgroundAgents(
+        store, guarded if report else supervisor(), [worker], authorize=authorize
+    )
+    client = chat(service)
+    task_id = await client.start(worker.name, "Check", request_id="1", notify_parent=report)
+    if report:
+        assert await service.run_once()
+    assert await asyncio.wait_for(service.run_once(), 3)
+    store.now += 60
+    retry = decision in ("pass", "pending", "cleanup_error")
+    assert await asyncio.wait_for(service.run_once(), 3) is retry
+    assert len(model.calls) == (3 if retry else 1)
+    assert effects == (["lookup"] if retry and not report else [])
+    if report:
+        events = await client.events()
+        assert events[-1].type == ("reply" if retry else "reply_failed")
+        assert [e.text for e in events if e.type == "reply"] == (["Done."] if retry else [])
+    else:
+        task = await client.get(task_id)
+        assert task and task.status == ("completed" if retry else "failed")
+
+
+async def _await_cancelled_dependency() -> None:
+    dependency: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    dependency.cancel()
+    await dependency
+
+
+def _interrupted_check(started: asyncio.Event):
+    interrupted = False
+
+    @input_guardrail(run_in_parallel=True)
+    async def check(ctx, agent, items):
+        nonlocal interrupted
+        if not interrupted:
+            await started.wait()
+            interrupted = True
+            await _await_cancelled_dependency()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    return check
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("failure_first", [False, True])
+async def test_rejected_input_stays_failed_after_a_retryable_stream_error(
+    failure_first: bool,
+    interrupted: bool,
+) -> None:
+    started, rejected = asyncio.Event(), asyncio.Event()
+
+    @input_guardrail(run_in_parallel=True)
+    async def check(ctx, agent, items):
+        await started.wait()
+        deny = not rejected.is_set()
+        rejected.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=deny)
+
+    async def fail(call: ModelCall):
+        started.set()
+        if not failure_first:
+            await rejected.wait()
+        error = ResponseError(code="server_error", message="Busy")
+        response = get_response_obj([]).model_copy(update={"status": "failed", "error": error})
+        yield ResponseFailedEvent(response=response, sequence_number=0, type="response.failed")
+
+    store = Store()
+    model = ScriptedModel([ModelStep.stream(fail), [assistant_message("Must not retry.")]])
+    checks = [_interrupted_check(started), check] if interrupted else [check]
+    agent = Agent(name="assistant", model=model, input_guardrails=checks)
+    service = DurableBackgroundAgents(store, agent, [supervisor()], authorize=authorize)
+    client = chat(service)
+    await client.send("Check", request_id="first")
+    assert await asyncio.wait_for(service.run_once(), 3)
+    store.now += 100
+    assert not await service.run_once()
+    assert len(model.calls) == 1
+    assert [e.type for e in await client.events()] == ["reply_started", "reply_failed"]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_rejection_closes_the_stream_before_releasing_the_next_turn(
+    interrupted: bool,
+) -> None:
+    started, cleaning, release = (asyncio.Event() for _ in range(3))
+
+    @input_guardrail(run_in_parallel=True)
+    async def sibling(ctx, agent, items):
+        if not release.is_set():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                # A slow sibling must not delay stopping the provider.
+                await release.wait()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    @input_guardrail(run_in_parallel=True)
+    async def check(ctx, agent, items):
+        await started.wait()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=not release.is_set())
+
+    async def wait_for_cancel(call: ModelCall):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    model = ScriptedModel([ModelStep.respond(wait_for_cancel), [assistant_message("Ready.")]])
+    checks = [sibling, check]
+    if interrupted:
+        checks.insert(0, _interrupted_check(started))
+    agent = Agent(name="assistant", model=model, input_guardrails=checks)
+    service = DurableBackgroundAgents(Store(), agent, [supervisor()], authorize=authorize)
+    client = chat(service)
+    await client.send("Check", request_id="first")
+    await client.send("Next", request_id="second")
+    first = asyncio.create_task(service.run_once())
+    try:
+        await asyncio.wait_for(cleaning.wait(), 3)
+        assert not first.done()
+        assert not await service.run_once()
+    finally:
+        release.set()
+        if not cleaning.is_set():
+            first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+    assert first.result() and await service.run_once()
+    events = await client.events()
+    assert [e.type for e in events if e.type != "text_delta"] == [
+        "reply_started",
+        "reply_failed",
+        "reply_started",
+        "reply",
+    ]
+    assert events[-1].text == "Ready."
+
+
 async def test_guarded_preview_and_rejected_reply_are_never_spoken_or_replayed() -> None:
     @output_guardrail
     def block(ctx: RunContextWrapper, agent: Agent, text: Any) -> GuardrailFunctionOutput:
@@ -680,24 +1006,127 @@ async def test_cancel_fences_a_running_tool_before_another_call_or_notice() -> N
     model.assert_complete()
 
 
-async def test_timeout_releases_the_slot_and_publishes_only_status() -> None:
-    async def stall(call: ModelCall):
-        await asyncio.Event().wait()
-        return [assistant_message("late")]
+@pytest.mark.parametrize(
+    ("stop", "late"),
+    [
+        ("timeout", "none"),
+        ("timeout", "text"),
+        ("timeout", "tool"),
+        ("shutdown", "tool"),
+        ("shutdown_with_deadline", "tool"),
+    ],
+)
+async def test_stopped_attempt_cannot_start_new_work_or_commit_success(
+    stop: str, late: str
+) -> None:
+    started = asyncio.Event()
+    effects: list[str] = []
 
+    @tool
+    async def reserve() -> str:
+        effects.append("reserved")
+        return "Done."
+
+    async def stall(call: ModelCall):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            # A provider may finish the response even after receiving a stop request.
+            if late == "text":
+                return [assistant_message("Late.")]
+            if late == "tool":
+                return [function_call("reserve", {}, call_id="late")]
+            raise
+        raise AssertionError("The provider must be cancelled")
+
+    model = ScriptedModel([ModelStep.respond(stall), [assistant_message("Reserved.")]])
+    store = Store()
     service = DurableBackgroundAgents(
-        Store(),
+        store,
         supervisor(),
-        [Agent(name="slow", model=ScriptedModel([ModelStep.respond(stall)]))],
+        [Agent(name="slow", tools=[reserve], model=model)],
         authorize=authorize,
-        run_timeout=0.05,
+        run_timeout={"shutdown": None, "timeout": 0.2, "shutdown_with_deadline": 5.0}[stop],
     )
     client = chat(service)
     task_id = await client.start("slow", "Check", request_id="1", notify_parent=False)
-    assert await service.run_once()
+    worker = asyncio.create_task(service.run_once())
+    await asyncio.wait_for(started.wait(), 3)
+    if stop == "timeout":
+        assert await asyncio.wait_for(worker, 3)
+    else:
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(worker, 3)
     task = await client.get(task_id)
-    assert task and task.status == "timed_out" and task.output is None
+    assert task and task.output is None
+    assert task.status == ("timed_out" if stop == "timeout" else "running")
+    assert not effects and len(model.calls) == 1
     assert not await service.run_once()
+
+
+@pytest.mark.parametrize("stop_during", ["run", "cleanup", "timeout_write"])
+async def test_only_shutdown_before_the_deadline_allows_recovery(stop_during: str) -> None:
+    started, cleaning, release, closed, writing = (asyncio.Event() for _ in range(5))
+    timeout_first = stop_during != "run"
+
+    class WaitingStore(Store):
+        async def transact(
+            self,
+            key: Conversation | None,
+            change: Callable[[StoredConversation], _T],
+            *,
+            queue: WorkQueue = "all",
+        ) -> _T | None:
+            if closed.is_set() and stop_during == "timeout_write" and not writing.is_set():
+                writing.set()
+                await release.wait()
+            return await super().transact(key, change, queue=queue)
+
+    async def stall(call: ModelCall):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            if stop_during != "timeout_write":
+                await release.wait()
+            closed.set()
+        return [assistant_message("Late.")]
+
+    store = WaitingStore()
+    model = ScriptedModel([ModelStep.respond(stall), [assistant_message("Recovered.")]])
+    service = DurableBackgroundAgents(
+        store,
+        supervisor(),
+        [Agent(name="stock", model=model)],
+        authorize=authorize,
+        run_timeout=0.15,
+    )
+    client = chat(service)
+    task_id = await client.start("stock", "Check", request_id="watch", notify_parent=False)
+    worker = asyncio.create_task(service.run_once())
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if timeout_first:
+            checkpoint = writing if stop_during == "timeout_write" else cleaning
+            await asyncio.wait_for(checkpoint.wait(), 3)
+        worker.cancel("shutdown")
+        await asyncio.wait_for(cleaning.wait(), 3)
+        # Neither stop signal should interrupt cleanup or change the first decision.
+        done, _ = await asyncio.wait({worker}, timeout=0.05 if timeout_first else 0.2)
+        assert not done
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="shutdown"):
+            await asyncio.wait_for(worker, 3)
+    assert closed.is_set()
+    store.now += 40
+    assert await service.run_once() is (not timeout_first)
+    task = await client.get(task_id)
+    assert task and task.status == ("timed_out" if timeout_first else "completed")
+    assert len(model.calls) == (1 if timeout_first else 2)
 
 
 async def test_supervisor_can_only_fork_history_for_a_registered_recipient() -> None:
@@ -899,11 +1328,378 @@ async def test_notice_rechecks_access_before_reading_private_output(loss: str) -
         assert started.run_id == failed.run_id
 
 
-@pytest.mark.parametrize("result", ["ack", "withdraw", "decline"])
+@pytest.mark.parametrize("loss", ["revoke", "cancel"])
+@pytest.mark.parametrize("stage", ["model", "tool", "submit", "reconcile", "receipt", "delivery"])
+async def test_worker_stops_after_losing_access_or_ownership(stage: str, loss: str) -> None:
+    armed = False
+    allowed = True
+    checked = asyncio.Event()
+    waiting = asyncio.Event()
+    resume = asyncio.Event()
+    calls: list[str] = []
+
+    class BlockedStore(Store):
+        async def transact(
+            self,
+            key: Conversation | None,
+            change: Callable[[StoredConversation], _T],
+            *,
+            queue: WorkQueue = "all",
+        ) -> _T | None:
+            nonlocal allowed
+            if armed and key is not None:
+                if loss == "revoke":
+                    allowed = False  # Permission expires before we can acquire the row.
+                checked.set()
+            return await super().transact(key, change, queue=queue)
+
+    async def access(key: Conversation) -> bool:
+        if loss == "cancel" and checked.is_set() and not waiting.is_set():
+            waiting.set()
+            await resume.wait()
+        return allowed and key == _key
+
+    def instructions(
+        ctx: RunContextWrapper[BackgroundContext], agent: Agent[BackgroundContext]
+    ) -> str:
+        nonlocal armed
+        armed = stage == "model"
+        return "Check stock."
+
+    @tool_input_guardrail
+    def guard(data):
+        nonlocal armed
+        armed = stage == "tool"
+        return ToolGuardrailFunctionOutput.allow()
+
+    async def submit(operation: str) -> RemoteTaskRef:
+        nonlocal allowed, armed
+        calls.append("submit")
+        if stage == "reconcile":
+            armed = True
+            allowed = loss != "revoke"
+            raise ConnectionError("Lost receipt.")
+        if stage == "receipt":
+            armed = True
+            allowed = loss != "revoke"
+        return RemoteTaskRef("stock")
+
+    async def reconcile(operation: str) -> RemoteTaskRef:
+        calls.append("reconcile")
+        return RemoteTaskRef("stock")
+
+    @tool(tool_input_guardrails=[guard], failure_error_function=None)
+    async def lookup(ctx: ToolContext[BackgroundContext]) -> str:
+        nonlocal armed
+        calls.append("tool")
+        armed = stage == "submit"
+        await start_remote_task(ctx, submit, reconcile=reconcile)
+        if stage == "receipt":
+            calls.append("continued after withdrawal")
+        return "In stock."
+
+    async def deliver(key: Conversation, event: BackgroundEvent) -> None:
+        calls.append("delivery")
+
+    model = ScriptedModel(
+        [[function_call("lookup", {}, call_id="read")], [assistant_message("Done.")]]
+    )
+    worker = DurableBackgroundAgents(
+        BlockedStore(),
+        supervisor([read_result()], [assistant_message("In stock.")]),
+        [Agent(name="stock", instructions=instructions, model=model, tools=[lookup])],
+        authorize=access,
+        deliver=deliver,
+    )
+    session = chat(worker)
+    task_id = await session.start("stock", "Check", request_id="watch")
+    if stage == "delivery":
+        assert await worker.run_once() and await worker.run_once()
+        armed = True
+    work = asyncio.create_task(worker.run_once())
+    try:
+        if loss == "cancel":
+            await asyncio.wait_for(waiting.wait(), 3)
+            await session.cancel(task_id)
+    finally:
+        resume.set()
+        assert await work
+
+    assert (len(model.calls), calls) == {
+        "model": (0, []),
+        "tool": (1, []),
+        "submit": (1, ["tool"]),
+        "reconcile": (1, ["tool", "submit"]),
+        "receipt": (1, ["tool", "submit"]),
+        "delivery": (2, ["tool", "submit"]),
+    }[stage]
+    armed, allowed = False, True
+    if stage == "delivery":
+        assert (await session.events())[-1].type == "delivery_failed"
+    else:
+        task = await session.get(task_id)
+        assert task and task.status == ("cancelled" if loss == "cancel" else "failed")
+        if stage == "submit" and loss == "revoke":
+            assert not task.unconfirmed
+            await session.update(task_id, "Try again", request_id="retry")
+        if stage == "reconcile":
+            assert len(task.unconfirmed) == 1
+        if stage == "receipt":
+            assert not task.unconfirmed and task.remote_tasks == (RemoteTaskRef("stock"),)
+
+
+@pytest.mark.parametrize("method", ["get", "list_tasks", "events", "stream"])
+async def test_revoke_access_while_reading_private_data(method: str) -> None:
+    armed = False
+    allowed = True
+
+    class BlockedStore(Store):
+        async def transact(
+            self,
+            key: Conversation | None,
+            change: Callable[[StoredConversation], _T],
+            *,
+            queue: WorkQueue = "all",
+        ) -> _T | None:
+            nonlocal allowed
+            allowed = not armed
+            return await super().transact(key, change, queue=queue)
+
+        async def read_events(
+            self, key: Conversation, *, after: int, limit: int
+        ) -> list[tuple[int, str]]:
+            nonlocal allowed
+            allowed = not armed
+            return await super().read_events(key, after=after, limit=limit)
+
+    async def access(key: Conversation) -> bool:
+        return allowed and key == _key
+
+    private = "Private inventory result."
+    worker = DurableBackgroundAgents(
+        BlockedStore(),
+        supervisor([read_result()], [assistant_message(private)]),
+        [Agent(name="stock", model=ScriptedModel([[assistant_message(private)]]))],
+        authorize=access,
+    )
+    session = chat(worker)
+    task_id = await session.start("stock", "Check", request_id="watch")
+    assert await worker.run_once() and await worker.run_once()
+    stream = session.stream()
+    if method == "stream":
+        assert (await anext(stream)).status == "queued"
+        allowed = False  # The client has read one event in a page with a private reply.
+    armed = True
+    with pytest.raises(PermissionError) as failure:
+        if method == "get":
+            await session.get(task_id)
+        elif method == "list_tasks":
+            await session.list_tasks()
+        elif method == "stream":
+            await anext(stream)
+        else:
+            await session.events()
+
+    # Check raw event JSON and objects whose repr intentionally omits private text.
+    def snapshot(value: Any) -> Any:
+        return vars(value) if isinstance(value, (BackgroundEvent, DurableTask)) else None
+
+    for frame, _ in traceback.walk_tb(failure.value.__traceback__):
+        if frame.f_globals["__name__"].startswith("agents."):
+            assert private not in json.dumps(dict(frame.f_locals), default=snapshot)
+
+
+async def test_shutdown_during_lease_failure_cleanup_stops_the_worker() -> None:
+    started, cleaning, release, closed = (asyncio.Event() for _ in range(4))
+
+    class FailedRenewal(Store):
+        async def transact(
+            self,
+            key: Conversation | None,
+            change: Callable[[StoredConversation], _T],
+            *,
+            queue: WorkQueue = "all",
+        ) -> _T | None:
+            if started.is_set():
+                if key is None:
+                    raise AssertionError("Worker resumed polling during shutdown")
+                raise BackgroundStoreError("Unavailable")
+            return await super().transact(key, change, queue=queue)
+
+    async def stall(call: ModelCall):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            closed.set()
+        return [assistant_message("Late.")]
+
+    model = ScriptedModel([ModelStep.respond(stall)])
+    service = DurableBackgroundAgents(
+        FailedRenewal(),
+        supervisor(),
+        [Agent(name="stock", model=model)],
+        authorize=authorize,
+        lease_seconds=0.3,
+        poll_interval=0.01,
+    )
+    await chat(service).start("stock", "Check", request_id="watch", notify_parent=False)
+    worker = asyncio.create_task(service.run_worker(concurrency=1))
+    try:
+        await asyncio.wait_for(cleaning.wait(), 3)
+        worker.cancel("shutdown")
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+        if not cleaning.is_set():
+            worker.cancel()
+        with pytest.raises(asyncio.CancelledError, match="shutdown"):
+            await asyncio.wait_for(worker, 3)
+    assert closed.is_set()
+
+
+@pytest.mark.parametrize("order", ["shutdown", "repeat", "timeout_first", "shutdown_first"])
+async def test_worker_shutdown_drains_delivery_cleanup_once(order: str) -> None:
+    started = asyncio.Event()
+    cleaning = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def deliver(key: Conversation, event: BackgroundEvent) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            closed.set()
+
+    service = DurableBackgroundAgents(
+        Store(),
+        supervisor([read_result()], [assistant_message("In stock.")]),
+        [Agent(name="stock", model=ScriptedModel([[assistant_message("Available.")]]))],
+        authorize=authorize,
+        deliver=deliver,
+        run_timeout=0.2 if order in ("timeout_first", "shutdown_first") else None,
+    )
+    await chat(service).start("stock", "Check", request_id="watch")
+    assert await service.run_once() and await service.run_once()
+    worker = asyncio.create_task(service.run_worker(concurrency=2))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if order != "timeout_first":
+            worker.cancel("shutdown")
+        await asyncio.wait_for(cleaning.wait(), 3)
+        if order in ("repeat", "timeout_first"):
+            worker.cancel("second" if order == "repeat" else "shutdown")
+        if order == "shutdown_first":
+            # Keep cleanup pending past the original deadline.
+            done, _ = await asyncio.wait({worker}, timeout=0.25)
+            assert not done
+        else:
+            await asyncio.sleep(0)
+    finally:
+        release.set()
+        if not started.is_set():
+            worker.cancel()
+        with pytest.raises(asyncio.CancelledError, match="shutdown"):
+            await asyncio.wait_for(worker, 3)
+    assert closed.is_set()
+
+
+@pytest.mark.parametrize("stop", ["disconnect", "revocation"])
+async def test_reader_stops_the_producer_and_observes_a_late_stream_failure(stop: str) -> None:
+    started = asyncio.Event()
+    cleaned = asyncio.Event()
+    release = asyncio.Event()
+    allowed = True
+
+    async def access(key: Conversation) -> bool:
+        return allowed and key == _key
+
+    async def stream(call: ModelCall):
+        nonlocal allowed
+        allowed = stop != "revocation"
+        try:
+            yield ResponseTextDeltaEvent(
+                type="response.output_text.delta",
+                item_id="answer",
+                output_index=0,
+                content_index=0,
+                delta="Hi",
+                logprobs=[],
+                sequence_number=1,
+            )
+            started.set()
+            await release.wait()
+        finally:
+            cleaned.set()
+            raise RuntimeError("Stream cleanup failed")
+
+    async def disconnect() -> None:
+        nonlocal allowed
+        worker = DurableBackgroundAgents(
+            Store(),
+            supervisor(ModelStep.stream(stream)),
+            [Agent(name="stock")],
+            authorize=access,
+        )
+        await chat(worker).send("Hello", request_id="one")
+        reader = asyncio.create_task(worker.run_once())
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            if stop == "disconnect":
+                reader.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await reader
+            else:
+                # Losing access to a preview must stop a stalled stream without a disconnect.
+                assert await asyncio.wait_for(reader, 3)
+                allowed = True
+                assert [e.type for e in await chat(worker).events()] == [
+                    "reply_started",
+                    "reply_failed",
+                ]
+        finally:
+            release.set()
+            if not reader.done():
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+        assert cleaned.is_set()
+
+    errors: list[dict[str, Any]] = []
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: errors.append(context))
+    try:
+        await disconnect()
+        await asyncio.sleep(0)
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous)
+    assert not errors
+
+
+@pytest.mark.parametrize(
+    "result",
+    [
+        "ack",
+        "late_ack",
+        "withdraw",
+        "decline",
+        "decline_then_stop",
+        "late_decline",
+        "timeout_decline",
+    ],
+)
 async def test_receipt_records_acknowledgment_or_withdrawal_once(result: str) -> None:
     store = Store()
     allowed = True
     attempts: list[str] = []
+    started = asyncio.Event()
 
     async def access(key: Conversation) -> bool:
         return key == _key and allowed
@@ -911,12 +1707,22 @@ async def test_receipt_records_acknowledgment_or_withdrawal_once(result: str) ->
     async def deliver(key: Conversation, event: BackgroundEvent) -> None:
         nonlocal allowed
         attempts.append(event.run_id)
-        if result == "decline":
+        if len(attempts) > 1:
+            return  # A retry would reach the receiver after the channel reopens.
+        started.set()
+        if result in ("decline", "decline_then_stop"):
             raise PermissionError("Channel declined.")
         if result == "withdraw":
             raise ConnectionError("No acknowledgment.")
         # The receiver accepts the alert. Access expires before the worker records the receipt.
         allowed = False
+        if result in ("late_ack", "late_decline", "timeout_decline"):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if result != "late_ack":
+                    raise PermissionError("Channel declined.") from None
+                return  # The receiver confirms acceptance during shutdown.
 
     worker = DurableBackgroundAgents(
         store,
@@ -924,13 +1730,21 @@ async def test_receipt_records_acknowledgment_or_withdrawal_once(result: str) ->
         [Agent(name="stock", model=ScriptedModel([[assistant_message("Available.")]]))],
         authorize=access,
         deliver=deliver,
+        run_timeout=0.2 if result == "timeout_decline" else None,
     )
     session = chat(worker)
     task_id = await session.start("stock", "Check", request_id="watch")
     assert await worker.run_once() and await worker.run_once()
     reply = (await session.events())[-1]
     assert reply.type == "reply"
-    assert await worker.run_once()
+    if result in ("late_ack", "late_decline", "decline_then_stop"):
+        delivery = asyncio.create_task(worker.run_once())
+        await asyncio.wait_for(started.wait(), 3)
+        delivery.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(delivery, 3)
+    else:
+        assert await worker.run_once()
     allowed = True
     if result == "withdraw":
         await session.cancel(task_id)
@@ -940,7 +1754,7 @@ async def test_receipt_records_acknowledgment_or_withdrawal_once(result: str) ->
     assert attempts == [reply.run_id]
     events = await chat(worker).events(after=reply.cursor)
     assert [(e.type, e.run_id) for e in events] == [
-        ("delivery_failed" if result != "ack" else "delivered", reply.run_id)
+        ("delivered" if result in ("ack", "late_ack") else "delivery_failed", reply.run_id)
     ]
 
 
@@ -989,6 +1803,79 @@ async def test_denied_attempt_suppresses_only_its_own_notification(denial: str) 
     await session.update(task_id, "Check again.", request_id="again")
     assert await worker.run_once() and await worker.run_once()
     assert [e.text for e in await session.events() if e.type == "reply"] == ["Back in stock."]
+
+
+@pytest.mark.parametrize("access_last", [False, True])
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize(("cancelled", "attempts"), [(False, 3), (True, 1), (True, 3)])
+async def test_a_parallel_input_failure_cannot_mask_denied_access(
+    access_last: bool, raises: bool, cancelled: bool, attempts: int
+) -> None:
+    admitting, checked = asyncio.Event(), asyncio.Event()
+    deny = False
+    denied = False
+    delivered = []
+
+    async def access(key: Conversation) -> bool:
+        nonlocal denied
+        if deny:
+            admitting.set()
+            if access_last:
+                await checked.wait()
+                await asyncio.sleep(0)
+            denied = True
+            if raises:
+                raise PermissionError
+            return False
+        return key == _key
+
+    def instructions(ctx, agent):
+        nonlocal deny
+        deny = not denied
+        return "Check stock."
+
+    @input_guardrail(run_in_parallel=True)
+    async def guard(ctx, agent, items):
+        if checked.is_set():
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+        await admitting.wait()
+        checked.set()
+        if cancelled:
+            await _await_cancelled_dependency()
+        if raises:
+            raise ValueError("Cannot validate")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    async def deliver(key: Conversation, event: BackgroundEvent) -> None:
+        delivered.append(event.text)
+
+    store = Store()
+    model = ScriptedModel([[assistant_message("Available.")]])
+    stock = Agent[BackgroundContext](
+        name="stock", model=model, instructions=instructions, input_guardrails=[guard]
+    )
+    worker = DurableBackgroundAgents(
+        store,
+        supervisor([read_result()], [assistant_message("Back in stock.")]),
+        [stock],
+        authorize=access,
+        deliver=deliver,
+        max_attempts=attempts,
+    )
+    client = chat(worker)
+    task_id = await client.start("stock", "Check", request_id="watch")
+    assert await asyncio.wait_for(worker.run_once(), 3)
+    assert denied and not model.calls
+    deny = False
+    failed = await client.get(task_id)
+    assert failed and failed.status == "failed"
+    store.now += 60
+    assert not await worker.run_once()
+    assert not delivered
+
+    await client.update(task_id, "Check again.", request_id="again")
+    assert await worker.run_once() and await worker.run_once() and await worker.run_once()
+    assert delivered == ["Back in stock."]
 
 
 @pytest.mark.parametrize("guardrail", [False, True])
@@ -1161,6 +2048,70 @@ async def test_a_declined_tool_stays_declined_across_worker_loss(
     )
     status = await chat(second).get(task_id)
     assert status and status.status == "completed"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("path", ["specialist", "supervisor", "error", "normalized", "cleared"])
+async def test_worker_does_not_replay_invalid_prompt_on_positive_advice(path: str) -> None:
+    store = Store()
+    attempts = 0
+
+    class Provider(OpenAIResponsesModel):
+        def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice:
+            normalized = None
+            if path == "normalized":
+                normalized = ModelRetryNormalizedError(error_code="invalid_prompt")
+            elif path == "cleared":
+                normalized = ModelRetryNormalizedError(error_code=None)
+            return ModelRetryAdvice(suggested=True, replay_safety="safe", normalized=normalized)
+
+    def fail(request: httpx2.Request) -> httpx2.Response:
+        nonlocal attempts
+        attempts += 1
+        if path == "normalized":
+            return httpx2.Response(503, json={"error": {"message": "failed"}})
+        response = get_response_obj([]).model_dump(mode="json")
+        response["status"] = "failed"
+        response["error"] = {"code": "invalid_prompt", "message": "Rejected."}
+        if path == "cleared":
+            return httpx2.Response(400, json={"error": response["error"]})
+        if path == "specialist":
+            return httpx2.Response(200, json=response)
+        event = (
+            {"type": "error", "error": response["error"]}
+            if path == "error"
+            else {"type": "response.failed", "sequence_number": 0, "response": response}
+        )
+        return httpx2.Response(
+            200,
+            headers={"Content-Type": "text/event-stream"},
+            text=f"data: {json.dumps(event)}\n\n",
+        )
+
+    async with AsyncOpenAI(
+        api_key="unused",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(fail), trust_env=False),
+    ) as client:
+        agent = Agent[BackgroundContext](name="stock", model=Provider("fixture", client))
+        service = DurableBackgroundAgents(
+            store, agent, [agent.clone(name="inventory")], authorize=authorize
+        )
+        session = chat(service)
+        if path == "specialist":
+            task_id = await session.start(
+                "inventory", "Check", request_id="one", notify_parent=False
+            )
+        else:
+            await session.send("Check", request_id="one")
+        assert await service.run_once()
+        store.now += 120
+        assert not await service.run_once()
+        assert attempts == 1
+        if path == "specialist":
+            task = await session.get(task_id)
+            assert task and task.status == "failed"
+        else:
+            assert (await session.events())[-1].type == "reply_failed"
 
 
 @pytest.mark.allow_call_model_methods

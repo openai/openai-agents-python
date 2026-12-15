@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable
@@ -187,6 +188,8 @@ class Claim:
     key: Conversation
     job: Job = field(repr=False)
     history: list[Any] = field(repr=False)
+    # Never persisted. A callback may suppress cancellation and return after its owner stopped.
+    stopping: asyncio.Event = field(default_factory=asyncio.Event, compare=False, repr=False)
 
 
 class LostClaim(Exception):
@@ -269,6 +272,13 @@ class Queue:
         return None
 
     def owned(self, claim: Claim) -> Job:
+        """Require a running local attempt and a valid lease for new work or output."""
+        if claim.stopping.is_set():
+            raise LostClaim
+        return self.leased(claim)
+
+    def leased(self, claim: Claim) -> Job:
+        """Cleanup can still record a timeout or an existing receipt under the same lease."""
         if claim.job.delivery is not None:
             job = next(iter(self.state.deliveries), None)
         elif claim.job.agent is not None:

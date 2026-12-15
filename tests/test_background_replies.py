@@ -7,7 +7,8 @@ from dataclasses import replace
 
 import pytest
 
-from agents import Agent, OutputGuardrailTripwireTriggered, UserError
+from agents import Agent, GuardrailFunctionOutput, OutputGuardrailTripwireTriggered, UserError
+from agents.decorators import input_guardrail, output_guardrail
 from agents.extensions import background
 from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
 
@@ -179,6 +180,70 @@ async def test_cancellation_releases_only_the_callers_claim() -> None:
     assert (
         await background.get_or_prepare_reply(other, transaction=watch.transaction) == "It's back."
     )
+
+
+@pytest.mark.parametrize("stage", ["model", "guardrail", "missing_read", "input_trip"])
+async def test_repeat_cancel_holds_the_reply_claim_until_cleanup_finishes(stage: str) -> None:
+    watch = Watch()
+    started, cleaning, release, closed = (asyncio.Event() for _ in range(4))
+
+    async def block() -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cleaning.set()
+            await release.wait()
+            closed.set()
+
+    async def respond(call: ModelCall):
+        if stage in ("model", "input_trip"):
+            await block()
+        return [assistant_message("It's back.")]
+
+    @input_guardrail(run_in_parallel=True)
+    async def reject(ctx, agent, text):
+        await started.wait()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    @output_guardrail
+    async def check(ctx, agent, output) -> GuardrailFunctionOutput:
+        await block()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    # Skipping the required read makes the extension reject output before the disconnect.
+    model = (
+        ScriptedModel([[assistant_message("Skipped read.")]])
+        if stage == "missing_read"
+        else ScriptedModel(
+            [
+                [function_call("read_background_result", {}, call_id="read")],
+                ModelStep.respond(respond),
+            ]
+        )
+    )
+    agent = Agent(name="Assistant", model=model, output_guardrails=[check])
+    if stage == "input_trip":
+        agent = agent.clone(
+            model=ScriptedModel([ModelStep.respond(respond)]), input_guardrails=[reject]
+        )
+    owner = asyncio.create_task(
+        background.get_or_prepare_reply(agent, transaction=watch.transaction)
+    )
+    try:
+        await asyncio.wait_for(
+            (cleaning if stage in ("missing_read", "input_trip") else started).wait(), 3
+        )
+        owner.cancel("disconnect")
+        await asyncio.wait_for(cleaning.wait(), 3)
+        owner.cancel("shutdown")
+        done, _ = await asyncio.wait({owner}, timeout=0.05)
+        assert not done and watch.state.claim is not None
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError, match="disconnect"):
+            await asyncio.wait_for(owner, 3)
+    assert closed.is_set() and watch.state.claim is None and watch.state.reply is None
 
 
 @pytest.mark.parametrize("stage", ["claim", "save"])

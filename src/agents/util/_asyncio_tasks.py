@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any, TypeVar, cast, overload
 
 T = TypeVar("T")
@@ -21,6 +24,83 @@ def _consume_future_exception(future: asyncio.Future[Any]) -> None:
         future.exception()
     except asyncio.CancelledError:
         pass
+
+
+@dataclass
+class _RunTasks:
+    """An opt-in owner for nested work that must finish before a run releases resources."""
+
+    stopping: asyncio.Event
+    deferred: set[asyncio.Task[Any]] = field(default_factory=set)
+    cancelled: set[asyncio.Task[Any]] = field(default_factory=set)
+
+
+_run_tasks: ContextVar[_RunTasks | None] = ContextVar("run_tasks", default=None)
+
+
+def _cancel_run_task(task: asyncio.Task[Any]) -> None:
+    """A guardrail, stream consumer and shutdown can all stop the same producer."""
+    owner = _run_tasks.get()
+    if owner is not None:
+        if task in owner.cancelled:
+            return
+        owner.cancelled.add(task)
+        owner.deferred.add(task)
+    task.cancel()
+
+
+async def _cancel_and_drain(*tasks: asyncio.Task[Any]) -> None:
+    """Settle a failed run's siblings without interrupting cleanup on a second stop."""
+    for task in tasks:
+        if not task.done():
+            _cancel_run_task(task)
+    if _run_tasks.get() is None:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    else:
+        await _drain(set(tasks))
+
+
+async def _drain(tasks: set[asyncio.Task[Any]]) -> None:
+    """Wait for cleanup and completion callbacks before propagating owner cancellation."""
+    cancelled = None
+    while tasks:
+        try:
+            # A nested tool can register more cleanup while its parent is stopping.
+            done, _ = await asyncio.wait(tasks)
+            # A cancelled reader may never return to the stream's error check.
+            for task in done:
+                if not task.cancelled():
+                    task.exception()
+            tasks.difference_update(done)
+        except asyncio.CancelledError as error:
+            cancelled = cancelled or error
+    if cancelled is not None:
+        raise cancelled
+
+
+class _TaskDeadlineExceeded(asyncio.TimeoutError):
+    """The owner's deadline expired, as distinct from a timeout raised inside the task."""
+
+
+async def _wait_for_owned_task(
+    task: asyncio.Future[T], timeout: float | None = None, *, stopping: asyncio.Event | None = None
+) -> T:
+    """Cancel once on timeout or shutdown. Settle cleanup before raising the first error."""
+    try:
+        done, _ = await asyncio.wait((task,), timeout=timeout)
+        if not done:
+            raise _TaskDeadlineExceeded
+    except BaseException:
+        if stopping is not None:
+            stopping.set()
+        # A second cancellation of the owner must not interrupt the child's finally block.
+        task.cancel()
+        while not task.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait((task,))
+        _consume_future_exception(task)
+        raise
+    return task.result()
 
 
 @overload

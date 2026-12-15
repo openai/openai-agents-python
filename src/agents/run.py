@@ -106,7 +106,11 @@ from .run_internal.error_handlers import (
     build_run_error_data,
     resolve_run_error_handler_result,
 )
-from .run_internal.guardrails import input_guardrail_tool_gate_scope, track_input_guardrail_task
+from .run_internal.guardrails import (
+    _settle_parallel_input_guardrails,
+    input_guardrail_tool_gate_scope,
+    track_input_guardrail_task,
+)
 from .run_internal.items import (
     copy_input_items,
     ensure_nested_history_run_item_occurrence_key,
@@ -187,7 +191,7 @@ from .tracing.config import include_task_and_turn_spans
 from .tracing.context import TraceCtxManager, create_trace_for_run
 from .tracing.span_data import AgentSpanData, TaskSpanData
 from .util import _error_tracing
-from .util._asyncio_tasks import _consume_future_exception
+from .util._asyncio_tasks import _cancel_and_drain, _consume_future_exception
 
 DEFAULT_AGENT_RUNNER: AgentRunner = None  # type: ignore
 # the value is set at the end of the module
@@ -1874,6 +1878,10 @@ class AgentRunner:
                                         # Waiting on the future separates cancellation of this
                                         # runner from a cancelled child reported by result().
                                         await asyncio.wait((guardrail_model_future,))
+                                        if not tool_error_selected and not partial_tool_results:
+                                            await _settle_parallel_input_guardrails(
+                                                input_guardrail_results
+                                            )
                                     except asyncio.CancelledError:
                                         parent_cancelled = True
                                         raise
@@ -1883,8 +1891,7 @@ class AgentRunner:
                                     if not guardrail_task.done() and not input_guardrails_triggered(
                                         _attempt_input_guardrail_results()
                                     ):
-                                        guardrail_task.cancel()
-                                        await asyncio.gather(guardrail_task, return_exceptions=True)
+                                        await _cancel_and_drain(guardrail_task)
                                         raise
 
                                     # Tool scheduling can now observe rejection before the
@@ -1897,13 +1904,9 @@ class AgentRunner:
                                         try:
                                             await model_task
                                         finally:
-                                            if not model_task.done():
-                                                model_task.cancel()
-                                            await asyncio.gather(model_task, return_exceptions=True)
+                                            await _cancel_and_drain(model_task)
                                     if should_cancel_parallel_model_task_on_input_guardrail_trip():
-                                        if not model_task.done():
-                                            model_task.cancel()
-                                        await asyncio.gather(model_task, return_exceptions=True)
+                                        await _cancel_and_drain(model_task)
                                     session_input_items_for_persistence = (
                                         await persist_session_items_for_guardrail_trip(
                                             session,
@@ -1935,12 +1938,7 @@ class AgentRunner:
                                             await asyncio.wait((guardrail_task,))
                                     finally:
                                         # Parent cancellation still cancels and drains both tasks.
-                                        for pending_task in (guardrail_task, model_task):
-                                            if not pending_task.done():
-                                                pending_task.cancel()
-                                        await asyncio.gather(
-                                            guardrail_task, model_task, return_exceptions=True
-                                        )
+                                        await _cancel_and_drain(guardrail_task, model_task)
                                     raise
                             else:
                                 turn_result = await model_task

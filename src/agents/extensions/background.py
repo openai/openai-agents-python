@@ -18,6 +18,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Coroutine,
     Sequence,
 )
@@ -36,9 +37,11 @@ from agents import (
     Agent,
     FunctionTool,
     GuardrailFunctionOutput,
+    ModelResponse,
     ModelSettings,
     RunConfig,
     RunContextWrapper,
+    RunHooks,
     Runner,
     RunResult,
     RunResultStreaming,
@@ -56,13 +59,19 @@ from agents._tool_identity import (
 from agents.decorators import output_guardrail, tool
 from agents.exceptions import _await_data_redacted_error_boundary
 from agents.run_config import CallModelData, ModelInputData
+from agents.run_internal.guardrails import _check_run_active
 from agents.run_internal.items import apply_reasoning_item_id_policy
 from agents.run_internal.model_provider_lifecycle import (
     _close_runner_owned_model_provider,
     _normalize_run_config_for_runner,
 )
 from agents.run_internal.run_loop import _has_hosted_mcp
-from agents.run_internal.tool_execution import _deferred_function_tool_tasks
+from agents.util._asyncio_tasks import (
+    _drain,
+    _run_tasks,
+    _RunTasks,
+    _wait_for_owned_task,
+)
 from agents.util._json import json_dumps
 
 __all__ = [
@@ -100,43 +109,102 @@ def _positive_limit(value: int) -> bool:
 
 
 @asynccontextmanager
+async def _cleanup_on_exit(cleanup: Callable[[], Awaitable[None]]) -> AsyncIterator[None]:
+    """Keep the first cancellation, including one received during cleanup of a retryable error."""
+    cancelled = False
+    try:
+        yield
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    finally:
+        try:
+            await cleanup()
+        except asyncio.CancelledError:
+            if not cancelled:
+                raise
+
+
+@asynccontextmanager
 async def _run_config(value: RunConfig | dict[str, Any] | None) -> AsyncIterator[RunConfig]:
     # Runner borrows a concrete config. Keep its provider open until all our runs settle.
     config, owns_provider = _normalize_run_config_for_runner(
         {"tracing_disabled": True} if value is None else value
     )
-    provider = config.model_provider
-    try:
+    if not owns_provider:
         yield config
-    finally:
-        if owns_provider:
-            await _close_runner_owned_model_provider(provider)
+        return
+    async with _cleanup_on_exit(partial(_close_runner_owned_model_provider, config.model_provider)):
+        yield config
 
 
-async def _drain(tasks: set[asyncio.Task[Any]]) -> None:
-    """Wait for cleanup and completion callbacks before propagating owner cancellation."""
-    cancelled = None
-    while tasks:
-        try:
-            # A nested tool can register more cleanup while its parent is stopping.
-            done, _ = await asyncio.wait(tasks)
-            tasks.difference_update(done)
-        except asyncio.CancelledError as error:
-            cancelled = error
-    if cancelled is not None:
-        raise cancelled
+def _own_tasks(tasks: Collection[asyncio.Task[None]]) -> AbstractAsyncContextManager[None]:
+    async def stop() -> None:
+        for task in tasks:
+            task.cancel()
+        await _drain(set(tasks))
+
+    return _cleanup_on_exit(stop)
 
 
 @asynccontextmanager
-async def _own_tool_cleanup() -> AsyncIterator[set[asyncio.Task[Any]]]:
-    """Retain deferred SDK function tools until they finish releasing resources."""
-    deferred: set[asyncio.Task[Any]] = set()
-    token = _deferred_function_tool_tasks.set(deferred)
-    try:
-        yield deferred
-    finally:
-        _deferred_function_tool_tasks.reset(token)
-        await _drain(deferred)
+async def _own_run_tasks(stopping: asyncio.Event) -> AsyncIterator[set[asyncio.Task[Any]]]:
+    """Keep the stop signals and cleanup of one run local to its task tree."""
+    owner = _RunTasks(stopping)
+    async with _cleanup_on_exit(partial(_drain, owner.deferred)):
+        token = _run_tasks.set(owner)
+        try:
+            yield owner.deferred
+        finally:
+            _run_tasks.reset(token)
+
+
+class _BackgroundHooks(RunHooks[TContext]):
+    """Stop at the next model or tool boundary even if a provider ignores cancellation."""
+
+    async def check(self) -> None:
+        await _check_run_active()
+
+    async def on_llm_start(
+        self,
+        context: RunContextWrapper[TContext],
+        agent: Agent[TContext],
+        system_prompt: str | None,
+        input_items: list[TResponseInputItem],
+    ) -> None:
+        await self.check()
+
+    async def on_llm_end(
+        self, context: RunContextWrapper[TContext], agent: Agent[TContext], response: ModelResponse
+    ) -> None:
+        await _check_run_active()
+
+    async def on_tool_start(
+        self, context: RunContextWrapper[TContext], agent: Agent[Any], tool: Tool
+    ) -> None:
+        await self.check()
+
+
+async def _run_owned(
+    agent: Agent[TContext],
+    message: str | list[TResponseInputItem],
+    context: TContext | None,
+    config: RunConfig,
+    stopping: asyncio.Event | None = None,
+) -> RunResult:
+    if stopping is None:
+        stopping = asyncio.Event()
+    async with _own_run_tasks(stopping):
+        task = asyncio.create_task(
+            Runner.run(
+                agent,
+                message,
+                context=context,
+                run_config=config,
+                hooks=_BackgroundHooks(),
+            )
+        )
+        return await _wait_for_owned_task(task, stopping=stopping)
 
 
 @dataclass(eq=False)
@@ -147,7 +215,7 @@ class BackgroundTask:
     agent_name: str
     _worker: asyncio.Task[RunResult] = field(repr=False)
     _updates: deque[str] = field(repr=False)
-    _cancelling: bool = field(default=False, init=False, repr=False)
+    _stopping: asyncio.Event = field(default_factory=asyncio.Event, repr=False, kw_only=True)
     _notice: Literal["pending", "confirmed", "suppressed"] | None = field(
         default=None, init=False, repr=False
     )
@@ -156,7 +224,7 @@ class BackgroundTask:
     def status(self) -> _Status:
         """Report cancellation only after the worker has actually stopped."""
         if not self._worker.done():
-            return "cancelling" if self._cancelling else "running"
+            return "cancelling" if self._stopping.is_set() else "running"
         if self._worker.cancelled():
             return "cancelled"
         if self._worker.exception() is not None:
@@ -174,9 +242,9 @@ class BackgroundTask:
 
     def cancel(self) -> bool:
         """Request cancellation once and discard queued updates. Side effects may have run."""
-        if self._cancelling or not self._worker.cancel():
+        if self._stopping.is_set() or not self._worker.cancel():
             return False
-        self._cancelling = True
+        self._stopping.set()
         self._updates.clear()
         return True
 
@@ -248,12 +316,12 @@ class BackgroundAgents(Generic[TContext]):
         if max_runs is not None and not _positive_limit(max_runs):
             raise UserError("max_runs must be a positive integer or None.")
         self._context = context
-        self._config_scope = _run_config(run_config)
+        self._config_scope = self._scope(run_config)
         self._remaining = max_runs
         self._tasks: dict[str, BackgroundTask] = {}
         self._completed: asyncio.Queue[BackgroundTask | None] = asyncio.Queue()
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._closed = False
+        self._closed = asyncio.Event()
 
     async def __aenter__(self) -> BackgroundAgents[TContext]:
         if self._loop is not None:
@@ -268,17 +336,33 @@ class BackgroundAgents(Generic[TContext]):
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        self._closed = True
-        for task in self._tasks.values():
-            task.cancel()
+        await self._config_scope.__aexit__(exc_type, exc, tb)
+
+    @asynccontextmanager
+    async def _scope(self, config: RunConfig | dict[str, Any] | None) -> AsyncIterator[RunConfig]:
+        async with _run_config(config) as base, _cleanup_on_exit(self._stop):
+            yield base
+
+    def _begin_close(self) -> None:
+        # Stop admission and dispatch before awaiting any channel or tool cleanup.
+        if not self._closed.is_set():
+            self._closed.set()
+            for task in self._tasks.values():
+                task.cancel()
+
+    async def _stop(self) -> None:
+        self._begin_close()
         try:
             await _drain({t._worker for t in self._tasks.values()})
         finally:
             self._completed.put_nowait(None)
-            await self._config_scope.__aexit__(exc_type, exc, tb)
 
     def _reserve_run(self) -> None:
-        if self._closed or self._loop is None or self._loop is not asyncio.get_running_loop():
+        if (
+            self._closed.is_set()
+            or self._loop is None
+            or self._loop is not asyncio.get_running_loop()
+        ):
             raise UserError("Start and update tasks inside the active BackgroundAgents scope.")
         if self._remaining is not None:
             if self._remaining == 0:
@@ -293,8 +377,9 @@ class BackgroundAgents(Generic[TContext]):
         self._reserve_run()
         updates: deque[str] = deque()
         # A detached run must not inherit the initiating tool's span or run-local state.
-        worker = Context().run(asyncio.create_task, self._run(subagent, task, updates))
-        handle = BackgroundTask(uuid4().hex, agent, worker, updates)
+        stopping = asyncio.Event()
+        worker = Context().run(asyncio.create_task, self._run(subagent, task, updates, stopping))
+        handle = BackgroundTask(uuid4().hex, agent, worker, updates, _stopping=stopping)
         self._tasks[handle.id] = handle
 
         def finished(done: asyncio.Task[RunResult]) -> None:
@@ -307,13 +392,12 @@ class BackgroundAgents(Generic[TContext]):
         return handle
 
     @_preserve_redaction
-    async def _run(self, agent: Agent[TContext], task: str, updates: deque[str]) -> RunResult:
+    async def _run(
+        self, agent: Agent[TContext], task: str, updates: deque[str], stopping: asyncio.Event
+    ) -> RunResult:
         message: str | list[TResponseInputItem] = task
         while True:
-            async with _own_tool_cleanup():
-                result = await Runner.run(
-                    agent, message, context=self._context, run_config=self._config
-                )
+            result = await _run_owned(agent, message, self._context, self._config, stopping)
             # A follow-up can arrive while a nested function tool finishes cleanup.
             if result.interruptions or not updates:
                 return result
@@ -560,10 +644,10 @@ async def prepare_reply(
     if not isinstance(output, str) or not output.strip():
         raise UserError("Supply the accepted, nonempty final text of a completed task.")
     report = json_dumps({"agent": agent_name, "status": "completed", "output": output})
-    async with _run_config(run_config) as config, _own_tool_cleanup():
+    async with _run_config(run_config) as config:
         agent, options = _completion_turn(supervisor, report, _chat_config(supervisor, config))
         items = apply_reasoning_item_id_policy(history, options.reasoning_item_id_policy)
-        reply = await Runner.run(agent, items, context=context, run_config=options)
+        reply = await _run_owned(agent, items, context, options)
     return _reply_text(reply)
 
 
@@ -736,6 +820,7 @@ async def _drain_reply(
     reply: RunResultStreaming,
     owned: set[asyncio.Task[Any]],
     send_text: Callable[[str], Awaitable[None]] | None,
+    stop: Callable[[], None],
 ) -> bool:
     """Drain through the SDK cleanup boundary and forward only visible text."""
     # Queue-wait cancellation can return before the run loop registers tool cleanup.
@@ -764,7 +849,12 @@ async def _drain_reply(
                     streamed = True
                 except BaseException:
                     # Closing the iterator alone can wait forever on a stalled producer.
+                    stop()
                     reply.cancel()
+                    # Close in one task. Otherwise a disconnect during aclose()
+                    # can forward a second cancellation to the producer.
+                    with suppress(asyncio.CancelledError):
+                        await _drain({asyncio.create_task(events.aclose())})
                     raise
     return streamed
 
@@ -777,6 +867,7 @@ async def _send_reply(
     finish_reply: Callable[[], Awaitable[None]],
     context: TContext | None,
     config: RunConfig,
+    jobs: BackgroundAgents[TContext],
 ) -> None:
     """Finish one foreground or automatic reply through the channel acknowledgment."""
     buffered = bool(
@@ -785,15 +876,29 @@ async def _send_reply(
         or config.input_guardrails
         or config.output_guardrails
     )
-    async with _own_tool_cleanup() as owned:
+
+    async def write(text: str) -> None:
+        await _check_run_active()
+        await send_text(text)
+        # A channel may settle a pending write instead of propagating cancellation.
+        await _check_run_active()
+
+    async with _own_run_tasks(jobs._closed) as owned:
         reply = Runner.run_streamed(
-            agent, message, context=context, session=session, run_config=config
+            agent,
+            message,
+            context=context,
+            session=session,
+            run_config=config,
+            hooks=_BackgroundHooks(),
         )
-        streamed = await _drain_reply(reply, owned, None if buffered else send_text)
+        streamed = await _drain_reply(reply, owned, None if buffered else write, jobs._begin_close)
         text = _reply_text(reply)
         if not streamed:
-            await send_text(text)
+            await write(text)
+        await _check_run_active()
         await finish_reply()
+        await _check_run_active()
 
 
 @_preserve_redaction
@@ -850,55 +955,57 @@ async def run_chat(
             raise UserError("The supervisor tool name read_background_result is reserved.")
         assistant = supervisor.clone(tools=tools)
         turns = asyncio.Lock()
-        stopped = False
 
         async def receive() -> None:
-            nonlocal stopped
             try:
                 async for message in incoming:
                     if not isinstance(message, str):
                         raise UserError("Background chat accepts only text messages.")
                     async with turns:
-                        if stopped:
+                        if jobs._closed.is_set():
                             return
                         await _send_reply(
-                            assistant, message, session, send_text, finish_reply, context, config
+                            assistant,
+                            message,
+                            session,
+                            send_text,
+                            finish_reply,
+                            context,
+                            config,
+                            jobs,
                         )
             finally:
-                stopped = True
+                jobs._begin_close()
 
         async def on_ready() -> None:
-            nonlocal stopped
             try:
                 while (task := await jobs.next_completed()) is not None:
                     async with turns:
-                        if stopped:
+                        if jobs._closed.is_set():
                             return
                         if task._notice != "pending":
                             continue
                         agent, options = _completion_turn(supervisor, task._report(), config)
                         await _send_reply(
-                            agent, [], session, send_text, finish_reply, context, options
+                            agent, [], session, send_text, finish_reply, context, options, jobs
                         )
                         task._notice = "confirmed"
             finally:
-                stopped = True
+                jobs._begin_close()
 
         async with jobs:
             participants = (asyncio.create_task(receive()), asyncio.create_task(on_ready()))
-            try:
-                done, _ = await asyncio.wait(participants, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                stopped = True
-                for participant in participants:
-                    participant.cancel()
-                results = await asyncio.gather(*participants, return_exceptions=True)
+            async with _own_tasks(participants):
+                try:
+                    done, _ = await asyncio.wait(participants, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    jobs._begin_close()
 
-            for participant, result in zip(participants, results, strict=True):
-                if isinstance(result, asyncio.CancelledError):
+            for participant in participants:
+                try:
+                    participant.result()
+                except asyncio.CancelledError as error:
                     if participant in done:
                         raise ConnectionError(
                             "Background chat was interrupted by the channel or model."
-                        ) from result
-                elif isinstance(result, BaseException):
-                    raise result
+                        ) from error

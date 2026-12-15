@@ -54,6 +54,7 @@ from .stream_events import StreamEvent
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import Trace
 from .tracing.traces import TraceState
+from .util._asyncio_tasks import _cancel_run_task
 from .util._pretty_print import (
     pretty_print_result,
     pretty_print_run_result_streaming,
@@ -1286,16 +1287,16 @@ class RunResultStreaming(RunResultBase):
 
     def _cleanup_tasks(self):
         if self.run_loop_task and not self.run_loop_task.done():
-            self.run_loop_task.cancel()
+            _cancel_run_task(self.run_loop_task)
 
         if self._sandbox_wrapped_run_loop_task and not self._sandbox_wrapped_run_loop_task.done():
-            self._sandbox_wrapped_run_loop_task.cancel()
+            _cancel_run_task(self._sandbox_wrapped_run_loop_task)
 
         if self._input_guardrails_task and not self._input_guardrails_task.done():
-            self._input_guardrails_task.cancel()
+            _cancel_run_task(self._input_guardrails_task)
 
         if self._output_guardrails_task and not self._output_guardrails_task.done():
-            self._output_guardrails_task.cancel()
+            _cancel_run_task(self._output_guardrails_task)
 
     def __str__(self) -> str:
         return pretty_print_run_result_streaming(self)
@@ -1311,7 +1312,7 @@ class RunResultStreaming(RunResultBase):
                 # Waiting directly would conflate child cancellation with consumer cancellation.
                 await asyncio.wait((task,))
             except asyncio.CancelledError:
-                task.cancel()
+                _cancel_run_task(task)
                 # Preserve direct-await settlement before the consumer releases owned resources.
                 await asyncio.wait((task,))
                 raise

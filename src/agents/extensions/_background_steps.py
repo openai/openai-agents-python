@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, cast
@@ -14,17 +15,19 @@ from agents import (
     ModelSettings,
     RunConfig,
     RunContextWrapper,
-    RunHooks,
     Runner,
     RunResult,
     RunResultStreaming,
     RunState,
-    Tool,
     ToolApprovalItem,
+    ToolOriginType,
     TResponseInputItem,
     UserError,
 )
-from agents._tool_identity import get_tool_call_qualified_name
+from agents._tool_identity import (
+    get_function_tool_lookup_key_for_tool,
+    get_tool_call_qualified_name,
+)
 from agents.decorators import tool
 from agents.run_config import ToolExecutionConfig
 from agents.run_internal.model_retry import _FailureHandler, _ModelFailureObserver
@@ -39,6 +42,8 @@ from ._background_jobs import (
     Claim,
     Decision,
     InputRequest,
+    Job,
+    LostClaim,
     Queue,
     RemoteTaskRef,
     new_id,
@@ -79,6 +84,10 @@ async def start_remote_task(
         except Exception:
             if reconcile is None:
                 raise
+            # The submission may have outlived the lease or the caller's access.
+            _, saved = await record(operation, None)
+            if saved is not None:
+                return saved
             ref = await reconcile(operation)
     elif reconcile is not None:
         ref = await reconcile(operation)
@@ -101,7 +110,18 @@ def _pending(item: ToolApprovalItem, request_id: str) -> Decision:
     if not name or not item.call_id or item.arguments is None:
         raise UserError("A durable approval requires a named function call with arguments.")
     request: ApprovalRequest | InputRequest
-    if name == request_user_input.name and any(t is request_user_input for t in item.agent.tools):
+    # An enabled MCP tool can share a name with a disabled local registration.
+    # For local functions, tool_namespace preserves the original wrapped callable.
+    if (
+        item.tool_origin is not None
+        and item.tool_origin.type == ToolOriginType.FUNCTION
+        and item.tool_lookup_key is not None
+        and any(
+            get_function_tool_lookup_key_for_tool(t) == item.tool_lookup_key
+            and getattr(t, "__wrapped__", None) is request_user_input.__wrapped__
+            for t in item.agent.tools
+        )
+    ):
         question = json.loads(item.arguments)["question"]
         if not isinstance(question, str) or not question.strip():
             raise UserError("Ask a nonempty question.")
@@ -116,7 +136,7 @@ def _snapshot(state: RunState[Any]) -> str:
     return state.to_string(context_serializer=lambda _: {}, strict_context=True)
 
 
-class _Access(RunHooks[BackgroundContext], _ModelFailureObserver):
+class _Access(background._BackgroundHooks[BackgroundContext], _ModelFailureObserver):
     """Apply the same access checks to all turns, including automatic replies."""
 
     def __init__(self, chat: BackgroundChat, claim: Claim, observe: _FailureHandler) -> None:
@@ -126,21 +146,7 @@ class _Access(RunHooks[BackgroundContext], _ModelFailureObserver):
         self.model_attempt = claim.job.attempts
 
     async def check(self) -> None:
-        await self.chat._read(lambda q: q.owned(self.claim))
-
-    async def on_llm_start(
-        self,
-        context: RunContextWrapper[BackgroundContext],
-        agent: Agent[BackgroundContext],
-        system_prompt: str | None,
-        input_items: list[TResponseInputItem],
-    ) -> None:
-        await self.check()
-
-    async def on_tool_start(
-        self, context: RunContextWrapper[BackgroundContext], agent: Agent[Any], tool: Tool
-    ) -> None:
-        await self.check()
+        await self.chat._admit(self.claim)
 
 
 class _Steps(_Access, _CheckpointBeforeTools[BackgroundContext]):
@@ -153,17 +159,39 @@ class _Steps(_Access, _CheckpointBeforeTools[BackgroundContext]):
     async def record_remote(
         self, operation: str, ref: RemoteTaskRef | None
     ) -> tuple[bool, RemoteTaskRef | None]:
-        def commit(q: Queue) -> tuple[bool, RemoteTaskRef | None]:
+        if ref is not None:
+            # A returned reference acknowledges an existing submission. Losing access
+            # after the peer accepted it must not turn it into an unknown outcome.
+            def acknowledge(q: Queue, job: Job) -> None:
+                if operation not in job.remote or job.remote[operation] not in (None, ref):
+                    raise UserError("Remote task reference changed for the same invocation.")
+                job.remote[operation] = ref
+
+            await self.chat._service._settle(self.claim, acknowledge)
+            # Returning to the tool may start more work, such as polling the peer.
+            await self.check()
+            return False, ref
+
+        def reserve(q: Queue) -> tuple[bool, RemoteTaskRef | None]:
             receipts = q.owned(self.claim).remote
             fresh = operation not in receipts
-            saved = receipts.setdefault(operation, None)
-            if ref is not None:
-                if saved is not None and saved != ref:
-                    raise UserError("Remote task reference changed for the same invocation.")
-                receipts[operation] = ref
-            return fresh, saved
+            return fresh, receipts.setdefault(operation, None)
 
-        return await self.chat._change(commit)
+        def discard(q: Queue, job: Job) -> None:
+            if job.remote.get(operation) is None:
+                job.remote.pop(operation, None)
+
+        fresh, saved = await self.chat._change(reserve)
+        try:
+            await self.chat._confirm_dispatch(self.claim)
+        except (Exception, asyncio.CancelledError):
+            # Only this fresh intent is known to precede submit(). A lost
+            # receipt from an earlier attempt still requires reconciliation.
+            if fresh:
+                with suppress(LostClaim):
+                    await self.chat._service._settle(self.claim, discard)
+            raise
+        return fresh, saved
 
     async def checkpoint_outputs(self) -> None:
         if self.state is not None:
@@ -248,12 +276,14 @@ class _Steps(_Access, _CheckpointBeforeTools[BackgroundContext]):
                     await self.save(request)
             self.state = request if isinstance(request, RunState) else None
             result: RunResult | RunResultStreaming
-            async with background._own_tool_cleanup() as owned:
+            async with background._own_run_tasks(self.claim.stopping) as owned:
                 if job.agent is None:
                     result = Runner.run_streamed(
                         agent, request, context=context, run_config=config, hooks=self
                     )
-                    await background._drain_reply(result, owned, self.delta if preview else None)
+                    await background._drain_reply(
+                        result, owned, self.delta if preview else None, self.claim.stopping.set
+                    )
                     await self.flush()
                 else:
                     result = await Runner.run(
@@ -315,7 +345,7 @@ async def run_job(
             return json_dumps(data)
 
         reader, options = background._completion_turn(agent, await chat._read(report), config)
-        async with background._own_tool_cleanup():
+        async with background._own_run_tasks(claim.stopping):
             result = await Runner.run(
                 reader,
                 cast(list[TResponseInputItem], claim.history),

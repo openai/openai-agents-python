@@ -50,7 +50,13 @@ def format_response_error_event(event_type: str, event: Any) -> str:
     return message
 
 
-_TRANSIENT_RESPONSE_CODES = ("server_error", "server_is_overloaded", "rate_limit_exceeded")
+def _response_retry_hint(code: str | None) -> bool | None:
+    """Leave unknown codes to the provider. Retrying cannot repair an invalid prompt."""
+    if code == "invalid_prompt":
+        return False
+    if code in ("server_error", "server_is_overloaded", "rate_limit_exceeded"):
+        return True
+    return None
 
 
 def response_terminal_failure_error(
@@ -60,8 +66,10 @@ def response_terminal_failure_error(
     error = ModelBehaviorError(format_response_terminal_failure(event_type, response))
     if event_type == "response.incomplete":
         error._terminal_retry = False
-    elif getattr(getattr(response, "error", None), "code", None) in _TRANSIENT_RESPONSE_CODES:
-        error._terminal_retry = True
+    else:
+        error._terminal_retry = _response_retry_hint(
+            getattr(getattr(response, "error", None), "code", None)
+        )
     if response is not None and response.usage is not None:
         error._terminal_usage = _response_usage_to_usage(response.usage)
     _mark_error_to_drain_stream_events(error)
@@ -70,7 +78,6 @@ def response_terminal_failure_error(
 
 def response_error_event_failure_error(event_type: str, event: Any) -> ModelBehaviorError:
     error = ModelBehaviorError(format_response_error_event(event_type, event))
-    if getattr(event, "code", None) in _TRANSIENT_RESPONSE_CODES:
-        error._terminal_retry = True
+    error._terminal_retry = _response_retry_hint(getattr(event, "code", None))
     _mark_error_to_drain_stream_events(error)
     return error
