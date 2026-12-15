@@ -1,6 +1,6 @@
 openai-agents
 httpx2>=2.13.1; python_version < "3.11"
-httpx2>=2.17.0; python_version >= "3.11"
+httpx2>=2.18.1; python_version >= "3.11"
 pyjwt>=2.15.1
 python-multipart>=0.0.32; python_version < "3.11"
 python-multipart>=0.0.34; python_version >= "3.11"
@@ -11,4 +11,4 @@ starlette>=1.10.0; python_version >= "3.11"
 uvicorn[standard]
 websockets
 python-dotenv>=1.2.4
-twilio>=9.13.0,<10
+twilio>=9.14.0,<10
