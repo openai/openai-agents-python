@@ -31,7 +31,7 @@
     
     
       
-        <title>Realtime エージェントガイド - OpenAI Agents SDK</title>
+        <title>リアルタイムエージェントガイド - OpenAI Agents SDK</title>
       
     
     
@@ -86,7 +86,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#realtime" class="md-skip">
+        <a href="#_1" class="md-skip">
           コンテンツにスキップ
         </a>
       
@@ -121,7 +121,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Realtime エージェントガイド
+              リアルタイムエージェントガイド
             
           </span>
         </div>
@@ -733,7 +733,7 @@
   <span class="md-ellipsis">
     
   
-    Realtime エージェントガイド
+    リアルタイムエージェントガイド
   
 
     
@@ -751,7 +751,7 @@
   <span class="md-ellipsis">
     
   
-    Realtime エージェントガイド
+    リアルタイムエージェントガイド
   
 
     
@@ -814,7 +814,7 @@
   <a href="#input-transcription-settings" class="md-nav__link">
     <span class="md-ellipsis">
       
-        入力文字起こし設定
+        入力音声の文字起こし設定
       
     </span>
   </a>
@@ -830,12 +830,12 @@
   <a href="#inputs-and-outputs" class="md-nav__link">
     <span class="md-ellipsis">
       
-        入出力
+        入力と出力
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="入出力">
+    <nav class="md-nav" aria-label="入力と出力">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -864,7 +864,7 @@
   <a href="#manual-response-control" class="md-nav__link">
     <span class="md-ellipsis">
       
-        手動レスポンス制御
+        手動での応答制御
       
     </span>
   </a>
@@ -880,12 +880,12 @@
   <a href="#events-history-and-interruptions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        イベント、履歴、中断
+        イベント、履歴、割り込み
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="イベント、履歴、中断">
+    <nav class="md-nav" aria-label="イベント、履歴、割り込み">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -903,7 +903,7 @@
   <a href="#interruptions-and-playback-tracking" class="md-nav__link">
     <span class="md-ellipsis">
       
-        中断と再生追跡
+        割り込みと再生位置の追跡
       
     </span>
   </a>
@@ -980,7 +980,7 @@
   <a href="#sip-and-telephony" class="md-nav__link">
     <span class="md-ellipsis">
       
-        SIP とテレフォニー
+        SIP と電話連携
       
     </span>
   </a>
@@ -1002,7 +1002,7 @@
   <a href="#further-reading" class="md-nav__link">
     <span class="md-ellipsis">
       
-        関連情報
+        関連資料
       
     </span>
   </a>
@@ -1883,7 +1883,7 @@
   <a href="#input-transcription-settings" class="md-nav__link">
     <span class="md-ellipsis">
       
-        入力文字起こし設定
+        入力音声の文字起こし設定
       
     </span>
   </a>
@@ -1899,12 +1899,12 @@
   <a href="#inputs-and-outputs" class="md-nav__link">
     <span class="md-ellipsis">
       
-        入出力
+        入力と出力
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="入出力">
+    <nav class="md-nav" aria-label="入力と出力">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1933,7 +1933,7 @@
   <a href="#manual-response-control" class="md-nav__link">
     <span class="md-ellipsis">
       
-        手動レスポンス制御
+        手動での応答制御
       
     </span>
   </a>
@@ -1949,12 +1949,12 @@
   <a href="#events-history-and-interruptions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        イベント、履歴、中断
+        イベント、履歴、割り込み
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="イベント、履歴、中断">
+    <nav class="md-nav" aria-label="イベント、履歴、割り込み">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1972,7 +1972,7 @@
   <a href="#interruptions-and-playback-tracking" class="md-nav__link">
     <span class="md-ellipsis">
       
-        中断と再生追跡
+        割り込みと再生位置の追跡
       
     </span>
   </a>
@@ -2049,7 +2049,7 @@
   <a href="#sip-and-telephony" class="md-nav__link">
     <span class="md-ellipsis">
       
-        SIP とテレフォニー
+        SIP と電話連携
       
     </span>
   </a>
@@ -2071,7 +2071,7 @@
   <a href="#further-reading" class="md-nav__link">
     <span class="md-ellipsis">
       
-        関連情報
+        関連資料
       
     </span>
   </a>
@@ -2164,55 +2164,55 @@
   
 
 
-<h1 id="realtime">Realtime エージェントガイド</h1>
-<p>このガイドでは、OpenAI Agents SDK の Realtime レイヤーと OpenAI Realtime API の対応関係、および Python SDK が追加する動作について説明します。</p>
+<h1 id="_1">リアルタイムエージェントガイド</h1>
+<p>このガイドでは、OpenAI Agents SDK のリアルタイム層が Realtime API にどう対応し、Python SDK がその上にどのような動作を追加するかを説明します。</p>
 <div class="admonition note">
 <p class="admonition-title">はじめに</p>
-<p>デフォルトの Python の利用方法については、まず <a href="../quickstart/">クイックスタート</a>を参照してください。アプリでサーバーサイド WebSocket と SIP のどちらを使用すべきか検討している場合は、<a href="../transport/">Realtime トランスポート</a>を参照してください。ブラウザーの WebRTC トランスポートは Python SDK に含まれていません。</p>
+<p>Python の標準的な使い方を知りたい場合は、まず <a href="../quickstart/">クイックスタート</a> をお読みください。アプリでサーバー側 WebSocket と SIP のどちらを使うか検討している場合は、<a href="../transport/">リアルタイムトランスポート</a> をお読みください。ブラウザーの WebRTC トランスポートは Python SDK に含まれていません。</p>
 </div>
 <h2 id="overview">概要</h2>
-<p>Realtime エージェントは Realtime API への長時間接続を維持するため、モデルはテキストと音声を増分処理し、音声出力をストリーミングし、ツールを呼び出し、ターンごとに新しいリクエストを開始し直すことなく中断を処理できます。</p>
+<p>リアルタイムエージェントは Realtime API への接続を維持します。これにより、モデルはターンごとに新たなリクエストを開始することなく、テキストと音声を逐次処理し、音声出力をストリーミングし、ツールを呼び出し、割り込みに対応できます。</p>
 <p>SDK の主なコンポーネントは次のとおりです。</p>
 <ul>
-<li><strong>RealtimeAgent</strong>: 1 つの Realtime スペシャリスト向けの指示、ツール、出力ガードレール、ハンドオフ</li>
-<li><strong>RealtimeRunner</strong>: 開始エージェントを Realtime トランスポートに接続するセッションファクトリー</li>
-<li><strong>RealtimeSession</strong>: 入力の送信、イベントの受信、履歴の追跡、ツールの実行を行うライブセッション</li>
-<li><strong>RealtimeModel</strong>: トランスポートの抽象化。デフォルトは OpenAI のサーバーサイド WebSocket 実装です。</li>
+<li><strong>RealtimeAgent</strong>: 特定の役割を担うリアルタイムエージェントの指示、ツール、出力ガードレール、ハンドオフ</li>
+<li><strong>RealtimeRunner</strong>: 開始エージェントをリアルタイムトランスポートに接続するセッションファクトリー</li>
+<li><strong>RealtimeSession</strong>: 入力を送信し、イベントを受信し、履歴を管理してツールを実行するライブセッション</li>
+<li><strong>RealtimeModel</strong>: トランスポートの抽象化です。デフォルトは OpenAI のサーバー側 WebSocket 実装です。</li>
 </ul>
 <h2 id="session-lifecycle">セッションのライフサイクル</h2>
-<p>一般的な Realtime セッションは次のようになります。</p>
+<p>一般的なリアルタイムセッションの手順は次のとおりです。</p>
 <ol>
-<li>1 つ以上の <code>RealtimeAgent</code> を作成します。</li>
+<li><code>RealtimeAgent</code> を 1 つ以上作成します。</li>
 <li>開始エージェントを指定して <code>RealtimeRunner</code> を作成します。</li>
 <li><code>await runner.run()</code> を呼び出して <code>RealtimeSession</code> を取得します。</li>
 <li><code>async with session:</code> または <code>await session.enter()</code> でセッションに入ります。</li>
 <li><code>send_message()</code> または <code>send_audio()</code> でユーザー入力を送信します。</li>
-<li>会話が終了するまでセッションイベントを反復処理します。</li>
+<li>会話が終了するまで、セッションイベントを順に処理します。</li>
 </ol>
-<p>テキストのみの実行とは異なり、<code>runner.run()</code> は最終的な実行結果をすぐには生成しません。代わりに、ローカル履歴、バックグラウンドでのツール実行、ガードレールの状態、アクティブなエージェント設定をトランスポートレイヤーと同期し続けるライブセッションオブジェクトを返します。</p>
-<p>デフォルトでは、<code>RealtimeRunner</code> は <code>OpenAIRealtimeWebSocketModel</code> を使用するため、デフォルトの Python の利用方法では Realtime API へのサーバーサイド WebSocket 接続になります。別の <code>RealtimeModel</code> を渡しても、接続の仕組みは変更できますが、同じセッションライフサイクルとエージェント機能が引き続き適用されます。</p>
+<p>テキストのみの実行とは異なり、<code>runner.run()</code> は最終的な実行結果をすぐには返しません。代わりに、ローカル履歴、バックグラウンドでのツール実行、ガードレールの状態、アクティブなエージェントの設定をトランスポート層と同期させるライブセッションオブジェクトを返します。</p>
+<p>デフォルトでは <code>RealtimeRunner</code> が <code>OpenAIRealtimeWebSocketModel</code> を使用するため、Python の標準構成では、サーバー側 WebSocket で Realtime API に接続します。別の <code>RealtimeModel</code> を渡した場合も、セッションのライフサイクルとエージェント機能は同じですが、接続の仕組みは変わることがあります。</p>
 <p>Realtime API サーバーがデフォルトの WebSocket 接続を正常に閉じると、モデルトランスポートは <code>disconnected</code> の <a class="autorefs autorefs-internal" title="RealtimeModelConnectionStatusEvent
 
 
   
       dataclass
-  " href="../../../ref/realtime/model_events/#agents.realtime.model_events.RealtimeModelConnectionStatusEvent"><code>RealtimeModelConnectionStatusEvent</code></a> を発行し、続いて <a class="autorefs autorefs-internal" title="RealtimeModelEndOfStreamEvent
+  " href="../../../ref/realtime/model_events/#agents.realtime.model_events.RealtimeModelConnectionStatusEvent"><code>RealtimeModelConnectionStatusEvent</code></a> を発行し、続けて <a class="autorefs autorefs-internal" title="RealtimeModelEndOfStreamEvent
 
 
   
       dataclass
-  " href="../../../ref/realtime/model_events/#agents.realtime.model_events.RealtimeModelEndOfStreamEvent"><code>RealtimeModelEndOfStreamEvent</code></a> を発行します。<code>RealtimeSession</code> は両方を <code>raw_model_event</code> 内で転送し、すでにキューに入っているイベントを処理してから、例外を発生させずに非同期反復を終了します。呼び出し元が開始した <code>session.close()</code> では、これらのサーバー切断イベントは生成されません。予期しない WebSocket 障害は、正常なサーバー切断として反復を終了するのではなく、引き続きセッションの例外処理経路を通ります。</p>
+  " href="../../../ref/realtime/model_events/#agents.realtime.model_events.RealtimeModelEndOfStreamEvent"><code>RealtimeModelEndOfStreamEvent</code></a> を発行します。<code>RealtimeSession</code> は両方を <code>raw_model_event</code> 内で転送し、すでにキューに入っているイベントをすべて処理してから、例外を発生させずに非同期イテレーションを終了します。呼び出し元が <code>session.close()</code> を実行した場合、これらのサーバー切断イベントは生成されません。予期しない WebSocket 障害は、サーバーによる正常な切断としてイテレーションを終了するのではなく、引き続きセッションの例外処理経路で処理されます。</p>
 <h2 id="agent-and-session-configuration">エージェントとセッションの設定</h2>
-<p><code>RealtimeAgent</code> は、通常の <code>Agent</code> 型よりも意図的に対象範囲が限定されています。</p>
+<p><code>RealtimeAgent</code> は、通常の <code>Agent</code> 型よりも意図的に機能を絞っています。</p>
 <ul>
-<li>モデルの選択はエージェント単位ではなく、セッションレベルで設定します。</li>
-<li>structured outputs はサポートされていません。</li>
-<li>音声は設定できますが、セッションが音声を生成した後は変更できません。</li>
-<li>Realtime エージェントは、指示、関数ツール、ハンドオフ、出力ガードレールをサポートします。</li>
+<li>モデルはエージェントごとではなく、セッション単位で設定します。</li>
+<li>structured outputs には対応していません。</li>
+<li>音声の種類は設定できますが、セッションで一度でも音声が出力された後は変更できません。</li>
+<li>リアルタイムエージェントは、指示、関数ツール、ハンドオフ、出力ガードレールに対応しています。</li>
 <li><code>RealtimeSession</code> は、<code>RealtimeAgent</code> に渡したライフサイクルフックを呼び出しません。<code>RealtimeRunner</code> は実行フックを受け付けません。</li>
 </ul>
-<p>モデルのレスポンス、ツール呼び出し、ハンドオフを監視するには、<a href="#events-history-and-interruptions">セッションイベント</a>を反復処理します。関数ツールを実行できるかどうかを判断するには、<a href="#tool-approvals">ツールの承認</a>を使用します。<code>tool_start</code> イベントによって実行が一時停止することはありません。</p>
-<p><code>RealtimeSessionModelSettings</code> は、新しいネスト形式の <code>audio</code> 設定と、従来のフラットなエイリアスの両方をサポートします。新しいコードではネスト形式を使用し、新しい Realtime エージェントでは <code>gpt-realtime-2.1</code> から始めることを推奨します。</p>
+<p>モデルの応答、ツール呼び出し、ハンドオフを確認するには、<a href="#events-history-and-interruptions">セッションイベント</a>を順に処理します。関数ツールの実行可否を判断するには、<a href="#tool-approvals">ツールの承認</a>を使用します。<code>tool_start</code> イベントでは実行は一時停止しません。</p>
+<p><code>RealtimeSessionModelSettings</code> は、新しいネスト形式の <code>audio</code> 設定と、従来のフラット形式のエイリアスの両方に対応しています。新しいコードではネスト形式を推奨します。新しいリアルタイムエージェントでは、まず <code>gpt-realtime-2.1</code> を使用してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">runner</span> <span class="o">=</span> <span class="n">RealtimeRunner</span><span class="p">(</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">starting_agent</span><span class="o">=</span><span class="n">agent</span><span class="p">,</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">config</span><span class="o">=</span><span class="p">{</span>
@@ -2221,7 +2221,7 @@
 </span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>            <span class="s2">&quot;audio&quot;</span><span class="p">:</span> <span class="p">{</span>
 </span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>                <span class="s2">&quot;input&quot;</span><span class="p">:</span> <span class="p">{</span>
 </span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>                    <span class="s2">&quot;format&quot;</span><span class="p">:</span> <span class="s2">&quot;pcm16&quot;</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>                    <span class="s2">&quot;transcription&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;model&quot;</span><span class="p">:</span> <span class="s2">&quot;gpt-4o-mini-transcribe&quot;</span><span class="p">},</span>
+</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>                    <span class="s2">&quot;transcription&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;model&quot;</span><span class="p">:</span> <span class="s2">&quot;gpt-live-transcribe&quot;</span><span class="p">},</span>
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>                    <span class="s2">&quot;turn_detection&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;type&quot;</span><span class="p">:</span> <span class="s2">&quot;semantic_vad&quot;</span><span class="p">,</span> <span class="s2">&quot;interrupt_response&quot;</span><span class="p">:</span> <span class="kc">True</span><span class="p">},</span>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>                <span class="p">},</span>
 </span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>                <span class="s2">&quot;output&quot;</span><span class="p">:</span> <span class="p">{</span><span class="s2">&quot;format&quot;</span><span class="p">:</span> <span class="s2">&quot;pcm16&quot;</span><span class="p">,</span> <span class="s2">&quot;voice&quot;</span><span class="p">:</span> <span class="s2">&quot;ash&quot;</span><span class="p">},</span>
@@ -2231,7 +2231,7 @@
 </span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>    <span class="p">},</span>
 </span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>便利なセッションレベルの設定は次のとおりです。</p>
+<p>セッション単位の主な設定項目は次のとおりです。</p>
 <ul>
 <li><code>audio.input.format</code>、<code>audio.output.format</code></li>
 <li><code>audio.input.transcription</code></li>
@@ -2242,7 +2242,7 @@
 <li><code>tool_choice</code></li>
 <li><code>tracing</code></li>
 </ul>
-<p><code>RealtimeRunner(config=...)</code> で利用できる便利な実行レベルの設定は次のとおりです。</p>
+<p><code>RealtimeRunner(config=...)</code> で指定できる実行単位の主な設定項目は次のとおりです。</p>
 <ul>
 <li><code>async_tool_calls</code></li>
 <li><code>output_guardrails</code></li>
@@ -2250,9 +2250,9 @@
 <li><code>tool_error_formatter</code></li>
 <li><code>tracing_disabled</code></li>
 </ul>
-<p>型付けされたすべての設定項目については、<a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.config.RealtimeRunConfig"><code>RealtimeRunConfig</code></a> および <a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.config.RealtimeSessionModelSettings"><code>RealtimeSessionModelSettings</code></a> を参照してください。</p>
-<h3 id="input-transcription-settings">入力文字起こし設定</h3>
-<p>入力文字起こしは <code>audio.input.transcription</code> で設定します。低レイテンシーの増分文字起こしには <code>gpt-live-transcribe</code> を使用します。音声ターンのコミット後に文字起こしを開始する場合や、アプリケーションで検出言語の出力が必要な場合は、WebSocket 経由で <code>gpt-transcribe</code> を使用します。Agents SDK は、モデル固有の GA 文字起こし設定をネストされたセッション設定で転送します。</p>
+<p>型付きの設定項目の全容については、<a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.config.RealtimeRunConfig"><code>RealtimeRunConfig</code></a> と <a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.config.RealtimeSessionModelSettings"><code>RealtimeSessionModelSettings</code></a> を参照してください。</p>
+<h3 id="input-transcription-settings">入力音声の文字起こし設定</h3>
+<p>入力音声の文字起こしは、<code>audio.input.transcription</code> の下で設定します。低レイテンシーで逐次文字起こしを行うには <code>gpt-live-transcribe</code> を使用します。音声ターンのコミット後に文字起こしを開始する場合や、アプリケーションで検出された言語の出力が必要な場合は、WebSocket 経由で <code>gpt-transcribe</code> を使用します。Agents SDK は、ネストされたセッション設定内のモデル固有の GA 文字起こし設定を転送します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">runner</span> <span class="o">=</span> <span class="n">RealtimeRunner</span><span class="p">(</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>    <span class="n">starting_agent</span><span class="o">=</span><span class="n">agent</span><span class="p">,</span>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>    <span class="n">config</span><span class="o">=</span><span class="p">{</span>
@@ -2272,8 +2272,8 @@
 </span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a>    <span class="p">},</span>
 </span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a><span class="p">)</span>
 </span></code></pre></div>
-<p><code>gpt-live-transcribe</code> では、<code>prompt</code> で自由形式の録音コンテキストを指定し、<code>keywords</code> で音声内に現れる可能性があるリテラル用語を列挙し、<code>languages</code> で想定される入力言語を列挙します。このモデルでは、単数形の <code>language</code> ではなく複数形の <code>languages</code> を使用します。両方のフィールドを送信しないでください。</p>
-<p>この SDK で固定されている OpenAI クライアントのバージョンでは、<code>delay</code> は <code>gpt-realtime-whisper</code> との組み合わせでのみサポートされます。このモデルにおけるレイテンシーと精度のトレードオフは、次のように設定します。</p>
+<p><code>gpt-live-transcribe</code> では、<code>prompt</code> に録音の背景情報を自由形式で指定でき、<code>keywords</code> には音声に含まれる可能性がある語句をそのまま列挙し、<code>languages</code> には想定される入力言語を列挙します。このモデルでは、単数形の <code>language</code> ではなく、複数形の <code>languages</code> を使用します。両方のフィールドを送信しないでください。</p>
+<p>この SDK がバージョンを固定している OpenAI クライアントでは、<code>delay</code> は <code>gpt-realtime-whisper</code> との組み合わせでのみサポートされます。このモデルのレイテンシーと精度のバランスは、次のように設定します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">runner</span> <span class="o">=</span> <span class="n">RealtimeRunner</span><span class="p">(</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>    <span class="n">starting_agent</span><span class="o">=</span><span class="n">agent</span><span class="p">,</span>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="n">config</span><span class="o">=</span><span class="p">{</span>
@@ -2291,12 +2291,12 @@
 </span><span id="__span-2-15"><a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>    <span class="p">},</span>
 </span><span id="__span-2-16"><a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a><span class="p">)</span>
 </span></code></pre></div>
-<p><code>delay</code> 設定には、<code>minimal</code>、<code>low</code>、<code>medium</code>、<code>high</code>、または <code>xhigh</code> を指定できます。値を小さくすると部分的なテキストが早く生成される可能性があり、値を大きくすると文字起こしモデルにより多くの音声コンテキストが与えられ、認識精度が向上する可能性があります。各レベルのタイミングを固定的に想定するのではなく、代表的な音声でベンチマークしてください。</p>
-<p>WebSocket 経由の Realtime セッションで <code>gpt-transcribe</code> を使用するのは、コミット済みの音声ターンの後に文字起こしを開始する場合、またはアプリケーションで検出言語の出力が必要な場合に限ります。モデルは、それ以前に文字起こしされたターンをコンテキストとして自動的に使用します。<code>gpt-transcribe</code> 完了イベントでは、検出された言語が <code>languages</code> 出力フィールドで報告されます。この出力フィールドは、上記の想定言語入力である <code>gpt-live-transcribe</code> とは異なります。</p>
-<p><code>audio.input.turn_detection</code> を <code>None</code> に設定すると、自動ターン検出が無効になります。その場合、アプリケーションは<a href="#manual-response-control">手動レスポンス制御</a>で説明するように、音声ターンをコミットしてレスポンスの作成を制御する必要があります。モデルの動作、検証ルール、レイテンシーに関するガイダンスについては、OpenAI API の <a href="https://developers.openai.com/api/docs/guides/realtime-transcription">Realtime 文字起こしガイド</a>を参照してください。</p>
-<h2 id="inputs-and-outputs">入出力</h2>
+<p><code>delay</code> に指定できる値は、<code>minimal</code>、<code>low</code>、<code>medium</code>、<code>high</code>、<code>xhigh</code> です。値が低いほど部分的な文字起こし結果が早く得られる場合があります。一方、値が高いほど文字起こしモデルが参照できる音声の範囲が広がり、認識精度が向上する場合があります。各レベルの処理時間を固定値とみなさず、実際の利用を代表する音声で測定してください。</p>
+<p>WebSocket 経由の Realtime セッションでは、音声ターンのコミット後に文字起こしを開始する場合、またはアプリケーションで検出された言語の出力が必要な場合にのみ、<code>gpt-transcribe</code> を使用します。このモデルは、以前のターンの文字起こしをコンテキストとして自動的に使用します。<code>gpt-transcribe</code> が生成する完了イベントでは、検出された言語が出力フィールド <code>languages</code> に報告されます。この出力フィールドは、上に示した <code>gpt-live-transcribe</code> モデルへの入力として想定される言語を指定するものとは異なります。</p>
+<p><code>audio.input.turn_detection</code> を <code>None</code> に設定すると、自動ターン検出が無効になります。その場合、アプリケーションは、<a href="#manual-response-control">手動での応答制御</a>の説明に従って、音声ターンをコミットし、応答の生成を制御する必要があります。モデルの動作、検証ルール、レイテンシーに関する指針については、OpenAI API の<a href="https://developers.openai.com/api/docs/guides/realtime-transcription">リアルタイム文字起こしガイド</a>を参照してください。</p>
+<h2 id="inputs-and-outputs">入力と出力</h2>
 <h3 id="text-and-structured-user-messages">テキストと構造化ユーザーメッセージ</h3>
-<p>プレーンテキストまたは構造化された Realtime メッセージには、<a class="autorefs autorefs-internal" title="send_message
+<p>プレーンテキストや構造化リアルタイムメッセージの送信には、<a class="autorefs autorefs-internal" title="send_message
 
 
   
@@ -2316,9 +2316,9 @@
 </span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="p">}</span>
 </span><span id="__span-3-13"><a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a><span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">send_message</span><span class="p">(</span><span class="n">message</span><span class="p">)</span>
 </span></code></pre></div>
-<p>構造化メッセージは、Realtime の会話に画像入力を含めるための主な方法です。<a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/app/server.py"><code>examples/realtime/app/server.py</code></a> の Web デモ例では、この方法で <code>input_image</code> メッセージを転送します。</p>
+<p>リアルタイムの会話に画像入力を含めるには、主に構造化メッセージを使用します。<a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/app/server.py"><code>examples/realtime/app/server.py</code></a> の Web デモのコード例では、この方法で <code>input_image</code> メッセージを転送しています。</p>
 <h3 id="audio-input">音声入力</h3>
-<p>raw 音声バイトをストリーミングするには、<a class="autorefs autorefs-internal" title="send_audio
+<p>生の音声バイト列をストリーミングするには、<a class="autorefs autorefs-internal" title="send_audio
 
 
   
@@ -2326,14 +2326,14 @@
   " href="../../../ref/realtime/session/#agents.realtime.session.RealtimeSession.send_audio"><code>session.send_audio()</code></a> を使用します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">send_audio</span><span class="p">(</span><span class="n">audio_bytes</span><span class="p">)</span>
 </span></code></pre></div>
-<p>サーバーサイドのターン検出が無効な場合、ターンの境界を指定するのはアプリケーション側の責任です。高レベルの便利な方法は次のとおりです。</p>
+<p>サーバー側のターン検出が無効な場合は、アプリケーションでターンの境界を指定する必要があります。高レベル API では、次のように簡単に指定できます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">send_audio</span><span class="p">(</span><span class="n">audio_bytes</span><span class="p">,</span> <span class="n">commit</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 </span></code></pre></div>
 <p>より低レベルの制御が必要な場合は、<code>input_audio_buffer.commit</code> などの Realtime API クライアントイベントを、基盤となるモデルトランスポート経由で直接送信することもできます。</p>
-<h3 id="manual-response-control">手動レスポンス制御</h3>
-<p><code>session.send_message()</code> は、高レベルの経路を使用してユーザー入力を送信し、レスポンスを開始します。一部の設定では、raw 音声のバッファリングだけでは、同じ処理が自動的に行われる<strong>わけではありません</strong>。</p>
-<p>Realtime API レベルで手動ターン制御を行うには、<code>turn_detection</code> を <code>null</code> に設定する <code>session.update</code> イベントを送信してから、<code>input_audio_buffer.commit</code> と <code>response.create</code> を自身で送信します。</p>
-<p>ターンを手動で管理する場合は、モデルトランスポート経由で raw クライアントイベントを送信できます。</p>
+<h3 id="manual-response-control">手動での応答制御</h3>
+<p><code>session.send_message()</code> は、高レベル API 経由でユーザー入力を送信し、自動的に応答の生成を開始します。設定によっては、<strong>生の音声をバッファーに追加するだけでは</strong>応答の生成は自動的に開始されません。</p>
+<p>Realtime API レベルでターンを手動制御するには、<code>turn_detection</code> を <code>null</code> に設定する <code>session.update</code> イベントを送信し、その後で <code>input_audio_buffer.commit</code> と <code>response.create</code> を自分で送信します。</p>
+<p>ターンを手動で管理する場合は、モデルトランスポート経由でクライアントイベントを直接送信できます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.realtime.model_inputs</span><span class="w"> </span><span class="kn">import</span> <span class="n">RealtimeModelSendRawMessage</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
 </span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">send_event</span><span class="p">(</span>
@@ -2346,14 +2346,14 @@
 </span></code></pre></div>
 <p>このパターンは、次の場合に役立ちます。</p>
 <ul>
-<li><code>turn_detection</code> が無効で、モデルが応答するタイミングを制御する場合</li>
-<li>レスポンスを開始する前にユーザー入力を確認または制限する場合</li>
-<li>帯域外レスポンスにカスタムプロンプトが必要な場合</li>
+<li><code>turn_detection</code> が無効で、モデルが応答するタイミングを自分で決めたい場合</li>
+<li>応答を開始する前にユーザー入力を検査したり、受け付けるかどうかを判定したりしたい場合</li>
+<li>帯域外応答にカスタムプロンプトが必要な場合</li>
 </ul>
-<p><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip/server.py"><code>examples/realtime/twilio_sip/server.py</code></a> の SIP コード例では、開始時の挨拶を強制するために raw <code>response.create</code> を使用しています。</p>
-<h2 id="events-history-and-interruptions">イベント、履歴、中断</h2>
-<p><code>RealtimeSession</code> は高レベルの SDK イベントを発行し、必要な場合には raw モデルイベントも引き続き転送します。</p>
-<p>特に重要なセッションイベントは次のとおりです。</p>
+<p><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip/server.py"><code>examples/realtime/twilio_sip/server.py</code></a> の SIP のコード例では、<code>response.create</code> を直接送信して、会話の最初に挨拶を生成させています。</p>
+<h2 id="events-history-and-interruptions">イベント、履歴、割り込み</h2>
+<p><code>RealtimeSession</code> は、高レベルの SDK イベントを発行する一方で、必要に応じて未加工のモデルイベントも転送します。</p>
+<p>主なセッションイベントは次のとおりです。</p>
 <ul>
 <li><code>audio</code>、<code>audio_end</code>、<code>audio_interrupted</code></li>
 <li><code>agent_start</code>、<code>agent_end</code></li>
@@ -2365,21 +2365,22 @@
 <li><code>error</code></li>
 <li><code>raw_model_event</code></li>
 </ul>
-<p>UI の状態管理に最も役立つイベントは、通常 <code>history_added</code> と <code>history_updated</code> です。これらは、ユーザーメッセージ、アシスタントメッセージ、ツール呼び出しを含むセッションのローカル履歴を <code>RealtimeItem</code> オブジェクトとして公開します。</p>
+<p>v0.27.0 以降では、<a class="autorefs autorefs-internal" href="../../../ref/realtime/events/#agents.realtime.events.RealtimeToolStart"><code>tool_start</code></a> と <a class="autorefs autorefs-internal" href="../../../ref/realtime/events/#agents.realtime.events.RealtimeToolEnd"><code>tool_end</code></a> に、オプションの <code>event.call_id</code> があります。同一セッション内に両方のイベントがある場合は、この ID を使って対応付けます。同じツール名と引数の呼び出しでも、開始順とは異なる順序で完了することがあります。ID がないイベントは推測で対応付けず、そのままにしてください。拒否された呼び出しでは <code>tool_start</code> が発行されず、<code>tool_end</code> だけが発行されることがあります。そのため、終了イベントだけでは、ツールが実行されたことも、成功したことも確認できません。イベントをシリアライズするときは、<code>call_id</code> を明示的にコピーしてください。<code>dataclasses.asdict()</code> と <code>dataclasses.astuple()</code> には含まれません。</p>
+<p>UI の状態管理で特に役立つイベントは、通常、<code>history_added</code> と <code>history_updated</code> です。これらのイベントは、ユーザーメッセージ、アシスタントメッセージ、ツール呼び出しなどを含むセッションのローカル履歴を、<code>RealtimeItem</code> オブジェクトとして公開します。</p>
 <h3 id="usage-accounting">使用量の集計</h3>
-<p>完了したモデルレスポンスに使用量が含まれている場合、SDK の OpenAI <code>RealtimeModel</code> トランスポートは、<code>raw_model_event</code> 内で <a class="autorefs autorefs-internal" title="RealtimeModelUsageEvent
+<p>完了したモデル応答に使用量が含まれる場合、SDK の OpenAI <code>RealtimeModel</code> トランスポートは、<a class="autorefs autorefs-internal" title="RealtimeModelUsageEvent
 
 
   
       dataclass
-  " href="../../../ref/realtime/model_events/#agents.realtime.model_events.RealtimeModelUsageEvent"><code>RealtimeModelUsageEvent</code></a> を発行します。その <code>usage</code> フィールドには、そのレスポンスのトークン数が含まれ、<code>input_tokens_details</code> と <code>output_tokens_details</code> には任意のモダリティ別内訳が含まれます。</p>
-<p>また、セッションは各レスポンスの使用量を共有の <a class="autorefs autorefs-internal" title="usage
+  " href="../../../ref/realtime/model_events/#agents.realtime.model_events.RealtimeModelUsageEvent"><code>RealtimeModelUsageEvent</code></a> を <code>raw_model_event</code> 内で発行します。その <code>usage</code> フィールドには、その応答のトークン数が含まれます。<code>input_tokens_details</code> と <code>output_tokens_details</code> には、モダリティ別の内訳が含まれる場合があります。</p>
+<p>セッションは、各応答の使用量を共有の <a class="autorefs autorefs-internal" title="usage
 
 
   
       class-attribute
       instance-attribute
-  " href="../../../ref/run_context/#agents.run_context.RunContextWrapper.usage"><code>RunContextWrapper.usage</code></a> に加算します。ライブセッションの累積使用量を確認するには、後続の <code>agent_end</code> などの高レベルイベントで <code>event.info.context.usage</code> から読み取ります。</p>
+  " href="../../../ref/run_context/#agents.run_context.RunContextWrapper.usage"><code>RunContextWrapper.usage</code></a> にも加算します。ライブセッションの累積使用量を確認するには、<code>agent_end</code> など、その後に発行される高レベルイベントの <code>event.info.context.usage</code> を読み取ります。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.realtime</span><span class="w"> </span><span class="kn">import</span> <span class="n">RealtimeModelUsageEvent</span>
 </span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
 </span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">session</span><span class="p">:</span>
@@ -2392,16 +2393,16 @@
 </span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a>        <span class="n">session_usage</span> <span class="o">=</span> <span class="n">event</span><span class="o">.</span><span class="n">info</span><span class="o">.</span><span class="n">context</span><span class="o">.</span><span class="n">usage</span>
 </span><span id="__span-7-11"><a id="__codelineno-7-11" name="__codelineno-7-11" href="#__codelineno-7-11"></a>        <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;Session tokens:&quot;</span><span class="p">,</span> <span class="n">session_usage</span><span class="o">.</span><span class="n">total_tokens</span><span class="p">)</span>
 </span></code></pre></div>
-<p>使用量が報告されるのは、モデルプロバイダーが完了レスポンスに使用量を含める場合に限られます。累積値の対象は、その <code>RealtimeSession</code> が受信したレスポンスです。複数セッションをまたぐ合計ではありません。</p>
-<h3 id="interruptions-and-playback-tracking">中断と再生追跡</h3>
-<p>組み込みの OpenAI Realtime トランスポートでは、<code>await session.interrupt()</code> はテキストのみのレスポンスを含むアクティブなモデルレスポンスのキャンセルを要求します。アプリが音声をバッファリングする場合は、セッションが <code>audio_interrupted</code> を発行した時点でローカル再生を停止してください。</p>
-<p>低レイテンシーのローカル再生では、通常はデフォルトの再生トラッカーで十分です。リモート再生や遅延再生、特にテレフォニーでは、<a class="autorefs autorefs-internal" title="RealtimePlaybackTracker" href="../../../ref/realtime/model/#agents.realtime.model.RealtimePlaybackTracker"><code>RealtimePlaybackTracker</code></a> を使用してください。これにより、生成された音声がすべてすでに再生されたと仮定するのではなく、実際の再生位置で中断されたレスポンスが切り詰められます。</p>
-<p><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio/twilio_handler.py"><code>examples/realtime/twilio/twilio_handler.py</code></a> の Twilio コード例では、このパターンを示しています。</p>
-<p>レスポンスを中断しても、実行中の関数ツールがキャンセルされたり、その効果が取り消されたりすることはありません。<code>async_tool_calls=True</code>（デフォルト）では、セッションはツールをバックグラウンドで実行します。SDK がツールの実行結果を送信する前に、モデルが後続のメッセージへ応答することがあります。ツールの実行中に、SDK がプレースホルダーの実行結果を送信することはありません。<code>async_tool_calls=False</code> では、セッションは関数呼び出しを処理しながらツールを待機するため、応答が遅延する可能性があります。</p>
-<p>たとえば、各返金処理に、アプリが決済サービスで検索できる ID を割り当てます。ユーザーが返金の停止を求めた場合は、停止要求をすぐに受け付けたことを伝えます。結果を報告したり再試行したりする前に、ID を使用して返金状況を確認してください。サービスにまだ記録がない場合でも、ツールが返金を送信する可能性があります。結果が不明な間は、確認中であることをユーザーに伝え、再試行しないでください。</p>
+<p>使用量が報告されるのは、モデルプロバイダーが完了した応答に使用量を含めた場合に限ります。累積値の対象は、該当する <code>RealtimeSession</code> が受信した応答です。複数のセッションにまたがる合計ではありません。</p>
+<h3 id="interruptions-and-playback-tracking">割り込みと再生位置の追跡</h3>
+<p>組み込みの OpenAI Realtime トランスポートでは、<code>await session.interrupt()</code> が、テキストのみの応答を含め、進行中のモデル応答のキャンセルを要求します。アプリが音声をバッファリングしている場合は、セッションが <code>audio_interrupted</code> を発行したときにローカル再生を停止してください。</p>
+<p>低レイテンシーのローカル再生では、多くの場合、デフォルトの再生トラッカーで十分です。リモート再生や遅延を伴う再生、特に電話での利用では、<a class="autorefs autorefs-internal" title="RealtimePlaybackTracker" href="../../../ref/realtime/model/#agents.realtime.model.RealtimePlaybackTracker"><code>RealtimePlaybackTracker</code></a> を使用してください。これにより、生成済みの音声がすべて聞かれたと仮定するのではなく、割り込まれた応答を実際の再生位置で切り詰められます。</p>
+<p><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio/twilio_handler.py"><code>examples/realtime/twilio/twilio_handler.py</code></a> の Twilio のコード例では、このパターンを示しています。</p>
+<p>応答に割り込んでも、実行中の関数ツールはキャンセルされず、その処理の結果も取り消されません。<code>async_tool_calls=True</code>（デフォルト）では、セッションはツールをバックグラウンドで実行します。SDK がツールの結果を送信する前に、モデルが後続のメッセージに応答することがあります。ツールの実行中、SDK は仮の結果を送信しません。<code>async_tool_calls=False</code> では、セッションは関数呼び出しの処理中にツールの完了を待つため、応答が遅れることがあります。</p>
+<p>たとえば、各返金処理に、アプリから決済サービスで照会できる ID を割り当てます。ユーザーが返金の中止を求めた場合は、すぐに中止の依頼を受け付けたことを伝えます。処理結果を報告したり再試行したりする前に、ID で返金の状況を確認してください。決済サービスにまだ記録がなくても、ツールがその後に返金リクエストを送信する可能性があります。結果が不明な間は、確認中であることをユーザーに伝え、再試行しないでください。</p>
 <h2 id="tools-approvals-handoffs-and-guardrails">ツール、承認、ハンドオフ、ガードレール</h2>
 <h3 id="function-tools">関数ツール</h3>
-<p>Realtime エージェントは、ライブ会話中の関数ツールをサポートします。</p>
+<p>リアルタイムエージェントは、ライブ会話中の関数ツールの使用に対応しています。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
 </span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>
 </span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
@@ -2418,15 +2419,15 @@
 </span><span id="__span-8-14"><a id="__codelineno-8-14" name="__codelineno-8-14" href="#__codelineno-8-14"></a><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="tool-approvals">ツールの承認</h3>
-<p>関数ツールでは、実行前に人間による承認を必須にできます。その場合、セッションは <code>tool_approval_required</code> を発行し、<code>approve_tool_call()</code> または <code>reject_tool_call()</code> が呼び出されるまでツールの実行を一時停止します。</p>
-<p>ツールに入力ガードレールも設定されている場合、承認後、実行直前にそのガードレールが実行されます。承認イベントが発行される前にガードレールを実行するには、<code>RealtimeRunner(..., config={"tool_execution": {"pre_approval_tool_input_guardrails": True}})</code> を指定して Runner を作成します。この事前承認チェックを通過した呼び出しも、承認後、実行前に再度チェックされます。</p>
+<p>関数ツールは、実行前に人による承認を必須にできます。その場合、セッションは <code>tool_approval_required</code> を発行し、<code>approve_tool_call()</code> または <code>reject_tool_call()</code> が呼び出されるまでツールの実行を保留します。</p>
+<p>ツールに入力ガードレールも設定されている場合、ガードレールは承認後、ツールの実行直前に適用されます。承認イベントを発行する前に適用するには、<code>RealtimeRunner(..., config={"tool_execution": {"pre_approval_tool_input_guardrails": True}})</code> を指定してランナーを作成します。この承認前のチェックを通過した呼び出しも、承認後、実行前に再度チェックされます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">session</span><span class="p">:</span>
 </span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a>    <span class="k">if</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;tool_approval_required&quot;</span><span class="p">:</span>
 </span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>        <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">approve_tool_call</span><span class="p">(</span><span class="n">event</span><span class="o">.</span><span class="n">call_id</span><span class="p">)</span>
 </span></code></pre></div>
-<p>具体的なサーバーサイド承認ループについては、<a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/app/server.py"><code>examples/realtime/app/server.py</code></a> を参照してください。Human-in-the-loop のドキュメントでも、<a href="../../human_in_the_loop/">Human in the loop</a>でこのフローを参照しています。</p>
+<p>サーバー側の具体的な承認ループについては、<a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/app/server.py"><code>examples/realtime/app/server.py</code></a> を参照してください。<a href="../../human_in_the_loop/">人による介入</a>のドキュメントでも、このフローを案内しています。</p>
 <h3 id="handoffs">ハンドオフ</h3>
-<p>Realtime ハンドオフを使用すると、あるエージェントから別のスペシャリストへライブ会話を引き継げます。</p>
+<p>リアルタイムのハンドオフにより、エージェントは進行中の会話を、別の役割を担うエージェントに引き継げます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.realtime</span><span class="w"> </span><span class="kn">import</span> <span class="n">RealtimeAgent</span><span class="p">,</span> <span class="n">realtime_handoff</span>
 </span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>
 </span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="n">billing_agent</span> <span class="o">=</span> <span class="n">RealtimeAgent</span><span class="p">(</span>
@@ -2445,9 +2446,9 @@
 </span><span id="__span-10-16"><a id="__codelineno-10-16" name="__codelineno-10-16" href="#__codelineno-10-16"></a>    <span class="p">],</span>
 </span><span id="__span-10-17"><a id="__codelineno-10-17" name="__codelineno-10-17" href="#__codelineno-10-17"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>ハンドオフとして直接使用される <code>RealtimeAgent</code> オブジェクトは自動的にラップされます。また、<code>realtime_handoff(...)</code> を使用すると、名前、説明、検証、コールバック、利用可否をカスタマイズできます。Realtime ハンドオフは、通常のハンドオフの <code>input_filter</code> をサポートして<strong>いません</strong>。</p>
+<p>ハンドオフとして直接指定された <code>RealtimeAgent</code> オブジェクトは、自動的にラップされます。<code>realtime_handoff(...)</code> を使用すると、名前、説明、検証、コールバック、利用可否をカスタマイズできます。リアルタイムのハンドオフは、通常のハンドオフの <code>input_filter</code> には <strong>対応していません</strong>。</p>
 <h3 id="guardrails">ガードレール</h3>
-<p>Realtime エージェントは、エージェントのレスポンスに対する出力ガードレールと、関数ツール呼び出しに対する入力ガードレールをサポートします。出力ガードレールのチェックはデバウンスされます。各チェックは、部分的なデルタごとではなく、累積された出力テキストと音声文字起こしのデルタに対して実行され、例外を発生させる代わりに <code>guardrail_tripped</code> を発行します。1 つのデルタがスケジュールするチェックは最大 1 回です。そのデルタが複数の <code>debounce_text_length</code> 境界を越えた場合、SDK は、後続の小さなデルタの後に追いつくためのチェックをスケジュールするのではなく、次の境界をそれらすべてより先へ進めます。</p>
+<p>リアルタイムエージェントは、エージェントの応答に対する出力ガードレールと、関数ツール呼び出しに対する入力ガードレールに対応しています。出力ガードレールのチェックにはデバウンスが適用されます。部分的な差分が届くたびにチェックするのではなく、蓄積された出力テキストと音声の文字起こしの差分を対象にチェックし、ガードレールに抵触すると例外を発生させる代わりに <code>guardrail_tripped</code> を発行します。1 つの差分につき、スケジュールされるチェックは最大 1 回です。その差分が <code>debounce_text_length</code> の境界を複数またいだ場合、SDK は次の境界をまたいだすべての境界より先に進め、後続の小さな差分を受信しても、飛ばした境界の分を補うチェックはスケジュールしません。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.guardrail</span><span class="w"> </span><span class="kn">import</span> <span class="n">GuardrailFunctionOutput</span><span class="p">,</span> <span class="n">OutputGuardrail</span>
 </span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a>
 </span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a>
@@ -2464,11 +2465,11 @@
 </span><span id="__span-11-14"><a id="__codelineno-11-14" name="__codelineno-11-14" href="#__codelineno-11-14"></a>    <span class="n">output_guardrails</span><span class="o">=</span><span class="p">[</span><span class="n">OutputGuardrail</span><span class="p">(</span><span class="n">guardrail_function</span><span class="o">=</span><span class="n">sensitive_data_check</span><span class="p">)],</span>
 </span><span id="__span-11-15"><a id="__codelineno-11-15" name="__codelineno-11-15" href="#__codelineno-11-15"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>Realtime 出力ガードレールが音声文字起こしでトリガーされると、セッションはアクティブなレスポンスを中断し、<code>response.cancel</code> を強制し、<code>guardrail_tripped</code> を発行します。さらに、トリガーされたガードレールの名前を含む後続のユーザーメッセージを送信し、モデルが代替レスポンスを生成できるようにします。トリップワイヤーが作動した時点ですでに一部の音声がバッファリングされている可能性があるため、音声プレーヤーでは引き続き <code>audio_interrupted</code> を監視し、ローカル再生を直ちに停止する必要があります。組み込みの OpenAI Realtime トランスポートでは、ガードレールのチェックが対象レスポンスの終了後に完了した場合、セッションはそのレスポンスのバッファリング済み再生のみを中断し、後から開始されたレスポンスはキャンセルしません。テキストのみの出力では、代わりにセッションがレスポンス単位の <code>response.cancel</code> を送信します。停止すべき音声再生がないため、<code>audio_interrupted</code> は発行しません。組み込みの OpenAI Realtime モデルを使用している場合、テキストのみの経路でも同じ <code>guardrail_tripped</code> イベントと後続のユーザーメッセージが発行されます。</p>
-<p>カスタム <code>RealtimeModel</code> トランスポートで同じ発生元レスポンス単位の音声中断動作を実現するには、<code>RealtimeModelSendInterrupt.response_id</code> と <code>playback_only</code> に従う必要があります。また、テキストのみの出力経路で復旧メッセージをサポートするには、<code>RealtimeModel.send_event_if()</code> をオーバーライドする必要があります。実装では、トランスポートが実際にイベントをコミットする境界で指定された条件を再チェックするか、条件チェックとイベントのコミットをまとめて直列化する必要があります。デフォルト実装では復旧メッセージを安全にスキップします。条件を一度確認してからイベントを別途送信すると、その確認とイベントのコミットの間に別のレスポンスが開始される可能性があるためです。レスポンスのキャンセルと <code>guardrail_tripped</code> イベントは引き続き発生します。</p>
-<h2 id="sip-and-telephony">SIP とテレフォニー</h2>
-<p>Python SDK には、<a class="autorefs autorefs-internal" title="OpenAIRealtimeSIPModel" href="../../../ref/realtime/openai_realtime/#agents.realtime.openai_realtime.OpenAIRealtimeSIPModel"><code>OpenAIRealtimeSIPModel</code></a> を介したファーストクラスの SIP 接続フローが含まれています。</p>
-<p>Realtime Calls API 経由で着信し、生成された <code>call_id</code> にエージェントセッションを接続する場合に使用します。</p>
+<p>音声の文字起こしがリアルタイムの出力ガードレールに抵触すると、セッションは進行中の応答に割り込み、<code>response.cancel</code> を強制し、<code>guardrail_tripped</code> を発行します。そのうえで、モデルが代わりの応答を生成できるよう、抵触したガードレールの名前を含む後続のユーザーメッセージを送信します。ガードレールに抵触した時点ですでに音声がバッファーに入っている可能性があるため、音声プレーヤーは引き続き <code>audio_interrupted</code> を監視し、受信したらすぐにローカル再生を停止してください。組み込みの OpenAI Realtime トランスポートでは、チェック対象の応答が終了してからガードレールのチェックが完了した場合、その応答のバッファー済み音声の再生だけを停止し、その後に開始した応答はキャンセルしません。テキストのみの出力の場合、セッションは代わりに、対象の応答に限定した <code>response.cancel</code> を送信します。停止すべき音声再生がないため、<code>audio_interrupted</code> は発行しません。組み込みの OpenAI Realtime モデルを使用している場合は、テキストのみの処理でも、音声の場合と同じ <code>guardrail_tripped</code> イベントが発行され、後続のユーザーメッセージが送信されます。</p>
+<p>カスタムの <code>RealtimeModel</code> トランスポートで、同様に対象の応答だけに音声の割り込みを適用するには、<code>RealtimeModelSendInterrupt.response_id</code> と <code>playback_only</code> に従う必要があります。テキストのみの出力でリカバリーメッセージをサポートするには、<code>RealtimeModel.send_event_if()</code> もオーバーライドする必要があります。実装では、トランスポートが実際にイベントをコミットする時点で、渡された条件を再確認するか、条件の確認とイベントのコミットをまとめて直列化する必要があります。デフォルト実装では、安全のためリカバリーメッセージを送信しません。条件を一度確認してから別の処理としてイベントを送信すると、確認からイベントのコミットまでの間に別の応答が開始される可能性があるためです。応答のキャンセルと <code>guardrail_tripped</code> イベントの発行は引き続き行われます。</p>
+<h2 id="sip-and-telephony">SIP と電話連携</h2>
+<p>Python SDK には、<a class="autorefs autorefs-internal" title="OpenAIRealtimeSIPModel" href="../../../ref/realtime/openai_realtime/#agents.realtime.openai_realtime.OpenAIRealtimeSIPModel"><code>OpenAIRealtimeSIPModel</code></a> を使って SIP 通話に接続するための標準フローが備わっています。</p>
+<p>Realtime Calls API 経由で着信した通話の <code>call_id</code> にエージェントセッションを接続するには、このフローを使用します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.realtime</span><span class="w"> </span><span class="kn">import</span> <span class="n">RealtimeRunner</span>
 </span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.realtime.openai_realtime</span><span class="w"> </span><span class="kn">import</span> <span class="n">OpenAIRealtimeSIPModel</span>
 </span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a>
@@ -2482,17 +2483,17 @@
 </span><span id="__span-12-11"><a id="__codelineno-12-11" name="__codelineno-12-11" href="#__codelineno-12-11"></a>    <span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">session</span><span class="p">:</span>
 </span><span id="__span-12-12"><a id="__codelineno-12-12" name="__codelineno-12-12" href="#__codelineno-12-12"></a>        <span class="o">...</span>
 </span></code></pre></div>
-<p>先に通話を受け付ける必要があり、受け付け時のペイロードをエージェントから導出されたセッション設定と一致させたい場合は、<code>OpenAIRealtimeSIPModel.build_initial_session_payload(...)</code> を使用します。完全なフローは <a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip/server.py"><code>examples/realtime/twilio_sip/server.py</code></a> で確認できます。</p>
+<p>先に通話を受け付ける必要があり、受け付け時のペイロードをエージェントから導出したセッション設定と一致させたい場合は、<code>OpenAIRealtimeSIPModel.build_initial_session_payload(...)</code> を使用します。フロー全体は、<a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip/server.py"><code>examples/realtime/twilio_sip/server.py</code></a> に示されています。</p>
 <h2 id="low-level-access-and-custom-endpoints">低レベルアクセスとカスタムエンドポイント</h2>
-<p>基盤となるトランスポートオブジェクトには、<code>session.model</code> を通じてアクセスできます。</p>
-<p>次の場合に使用します。</p>
+<p><code>session.model</code> を通じて、基盤となるトランスポートオブジェクトにアクセスできます。</p>
+<p>これは、次のような場合に使用します。</p>
 <ul>
-<li><code>session.model.add_listener(...)</code> によるカスタムリスナー</li>
-<li><code>response.create</code> や <code>session.update</code> などの raw クライアントイベント</li>
-<li><code>model_config</code> を通じたカスタムの <code>url</code>、<code>headers</code>、または <code>api_key</code> の処理</li>
-<li>既存の Realtime 通話への <code>call_id</code> の接続</li>
+<li><code>session.model.add_listener(...)</code> を使ったカスタムリスナー</li>
+<li><code>response.create</code> や <code>session.update</code> などの未加工のクライアントイベント</li>
+<li><code>model_config</code> を使った <code>url</code>、<code>headers</code>、または <code>api_key</code> の独自処理</li>
+<li><code>call_id</code> による既存のリアルタイム通話への接続</li>
 </ul>
-<p><code>RealtimeModelConfig</code> は次をサポートします。</p>
+<p><code>RealtimeModelConfig</code> は次の項目に対応しています。</p>
 <ul>
 <li><code>api_key</code></li>
 <li><code>url</code></li>
@@ -2501,8 +2502,8 @@
 <li><code>playback_tracker</code></li>
 <li><code>call_id</code></li>
 </ul>
-<p>このリポジトリに同梱されている <code>call_id</code> コード例は SIP です。より広範な Realtime API では、一部のサーバーサイド制御フローに <code>call_id</code> も使用しますが、ここでは Python のコード例としてパッケージ化されていません。</p>
-<p>Azure OpenAI に接続する場合は、GA Realtime エンドポイント URL と明示的なヘッダーを渡します。次に例を示します。</p>
+<p>このリポジトリに同梱されている <code>call_id</code> のコード例は、SIP を使用しています。Realtime API 全体では、一部のサーバー側制御フローで <code>call_id</code> も使用しますが、ここにはそれらの Python コード例は同梱されていません。</p>
+<p>Azure OpenAI に接続する場合は、GA 版のリアルタイムエンドポイントの URL と、明示的なヘッダーを渡してください。例を次に示します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="n">session</span> <span class="o">=</span> <span class="k">await</span> <span class="n">runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
 </span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a>    <span class="n">model_config</span><span class="o">=</span><span class="p">{</span>
 </span><span id="__span-13-3"><a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a>        <span class="s2">&quot;url&quot;</span><span class="p">:</span> <span class="s2">&quot;wss://&lt;your-resource&gt;.openai.azure.com/openai/v1/realtime?model=&lt;deployment-name&gt;&quot;</span><span class="p">,</span>
@@ -2510,7 +2511,7 @@
 </span><span id="__span-13-5"><a id="__codelineno-13-5" name="__codelineno-13-5" href="#__codelineno-13-5"></a>    <span class="p">}</span>
 </span><span id="__span-13-6"><a id="__codelineno-13-6" name="__codelineno-13-6" href="#__codelineno-13-6"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>トークンベース認証では、<code>headers</code> に Bearer トークンを使用します。</p>
+<p>トークンベースの認証では、<code>headers</code> にベアラートークンを指定します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="n">session</span> <span class="o">=</span> <span class="k">await</span> <span class="n">runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
 </span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a>    <span class="n">model_config</span><span class="o">=</span><span class="p">{</span>
 </span><span id="__span-14-3"><a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a>        <span class="s2">&quot;url&quot;</span><span class="p">:</span> <span class="s2">&quot;wss://&lt;your-resource&gt;.openai.azure.com/openai/v1/realtime?model=&lt;deployment-name&gt;&quot;</span><span class="p">,</span>
@@ -2518,13 +2519,13 @@
 </span><span id="__span-14-5"><a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a>    <span class="p">}</span>
 </span><span id="__span-14-6"><a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a><span class="p">)</span>
 </span></code></pre></div>
-<p><code>headers</code> を渡した場合、SDK は <code>Authorization</code> を自動的に追加しません。Realtime エージェントでは、従来のベータ版パス（<code>/openai/realtime?api-version=...</code>）を使用しないでください。</p>
-<h2 id="further-reading">関連情報</h2>
+<p><code>headers</code> を渡す場合、SDK は <code>Authorization</code> を自動で追加しません。リアルタイムエージェントでは、旧ベータ版のパス（<code>/openai/realtime?api-version=...</code>）を使用しないでください。</p>
+<h2 id="further-reading">関連資料</h2>
 <ul>
-<li><a href="../transport/">Realtime トランスポート</a></li>
+<li><a href="../transport/">リアルタイムトランスポート</a></li>
 <li><a href="../quickstart/">クイックスタート</a></li>
-<li><a href="https://developers.openai.com/api/docs/guides/realtime-conversations/">OpenAI Realtime の会話</a></li>
-<li><a href="https://developers.openai.com/api/docs/guides/realtime-server-controls/">OpenAI Realtime のサーバーサイド制御</a></li>
+<li><a href="https://developers.openai.com/api/docs/guides/realtime-conversations/">OpenAI のリアルタイム会話</a></li>
+<li><a href="https://developers.openai.com/api/docs/guides/realtime-server-controls/">OpenAI のリアルタイムサーバー側制御</a></li>
 <li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime"><code>examples/realtime</code></a></li>
 </ul>
 
