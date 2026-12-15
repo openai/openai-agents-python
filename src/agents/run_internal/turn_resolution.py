@@ -1036,6 +1036,10 @@ async def execute_tools_and_side_effects(
         skipped_raw_item_ids=skipped_raw_item_ids,
     )
 
+    # The resume plan cannot replay local shell calls. Reject the whole turn before any tool runs.
+    if isinstance(hooks, _CheckpointBeforeTools) and processed_response.local_shell_calls:
+        raise UserError("Background checkpoints do not support local shell calls.")
+
     if isinstance(hooks, _CheckpointBeforeTools) and (
         processed_response.functions or processed_response.function_tools_not_found
     ):

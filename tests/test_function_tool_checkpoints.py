@@ -5,10 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from openai.types.responses.response_output_item import LocalShellCall, LocalShellCallAction
 
 from agents import (
     Agent,
     GuardrailFunctionOutput,
+    LocalShellTool,
     ModelBehaviorError,
     RunConfig,
     Runner,
@@ -19,9 +21,12 @@ from agents import (
     UserError,
 )
 from agents.decorators import output_guardrail, tool, tool_input_guardrail, tool_output_guardrail
+from agents.items import TResponseOutputItem
 from agents.run_config import ToolExecutionConfig
 from agents.run_internal.tool_execution import _CheckpointBeforeTools
 from agents.testing import ScriptedModel, assistant_message, function_call
+
+from .model_test_helpers import get_exact_output_stream_step
 
 
 async def _run(
@@ -38,6 +43,35 @@ async def _run(
     async for _ in result.stream_events():
         pass
     return result
+
+
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "streamed"])
+async def test_checkpoint_rejects_mixed_local_shell_before_either_call(streamed: bool) -> None:
+    effects: list[str] = []
+
+    @tool
+    def lookup() -> str:
+        effects.append("lookup")
+        return "found"
+
+    def record_shell(_request: Any) -> str:
+        effects.append("shell")
+        return "done"
+
+    shell = LocalShellCall(
+        id="lsh_test",
+        action=LocalShellCallAction(command=["fixture"], env={}, type="exec"),
+        call_id="local",
+        status="completed",
+        type="local_shell_call",
+    )
+    calls: list[TResponseOutputItem] = [function_call("lookup", {}, call_id="lookup"), shell]
+    model = ScriptedModel([get_exact_output_stream_step(calls) if streamed else calls])
+    agent = Agent(name="worker", model=model, tools=[lookup, LocalShellTool(executor=record_shell)])
+
+    with pytest.raises(UserError, match="local shell"):
+        await _run(agent, "look up", streamed)
+    assert effects == []
 
 
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "streamed"])
