@@ -14,7 +14,7 @@ from ...models.openai_agent_registration import (
 )
 from ..model import STTModel, TTSModel, VoiceModelProvider
 from .openai_stt import OpenAISTTModel
-from .openai_tts import OpenAITTSModel
+from .openai_tts import REALTIME_TTS_MODEL, OpenAITTSModel
 
 _http_client: httpx2.AsyncClient | None = None
 
@@ -29,7 +29,7 @@ def shared_http_client() -> httpx2.AsyncClient:
 
 
 DEFAULT_STT_MODEL = "gpt-transcribe"
-DEFAULT_TTS_MODEL = "gpt-4o-mini-tts"
+DEFAULT_TTS_MODEL = REALTIME_TTS_MODEL
 
 
 class OpenAIVoiceModelProvider(VoiceModelProvider):
