@@ -102,7 +102,7 @@ async def responses_websocket_session(
 
     The helper returns a session object that injects one shared ``RunConfig`` backed by a
     websocket-configured ``MultiProvider`` with one shared ``OpenAIProvider``. This preserves
-    prefix-based model routing (for example ``openai/gpt-4.1``) while keeping websocket
+    prefix-based model routing (for example ``openai/gpt-5.4-mini``) while keeping websocket
     connections warm across turns and nested agent-as-tool runs that inherit the same
     ``run_config``.
 

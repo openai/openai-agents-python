@@ -62,15 +62,14 @@ class MultiProviderMap:
 class MultiProvider(ModelProvider):
     """This ModelProvider maps to a Model based on the prefix of the model name. By default, the
     mapping is:
-    - "openai/" prefix or no prefix -> OpenAIProvider. e.g. "openai/gpt-4.1", "gpt-4.1"
-    - "litellm/" prefix -> LitellmProvider. e.g. "litellm/openai/gpt-4.1"
-    - "any-llm/" prefix -> AnyLLMProvider. e.g. "any-llm/openrouter/openai/gpt-4.1"
+    - "openai/" prefix or no prefix -> OpenAIProvider. e.g. "openai/gpt-5.4-mini", "gpt-5.4-mini"
+    - "litellm/" prefix -> LitellmProvider. e.g. "litellm/openai/gpt-5.4-mini"
+    - "any-llm/" prefix -> AnyLLMProvider. e.g. "any-llm/openrouter/openai/gpt-5.4-mini"
 
-    You can override or customize this mapping. The ``openai`` prefix is ambiguous for some
-    OpenAI-compatible backends because a string like ``openai/gpt-4.1`` could mean either "route
-    to the OpenAI provider and use model ``gpt-4.1``" or "send the literal model ID
-    ``openai/gpt-4.1`` to the configured OpenAI-compatible endpoint." The prefix mode options let
-    callers opt into the second behavior without breaking the historical alias semantics.
+    You can override this mapping. Some OpenAI-compatible backends expect a literal
+    model ID such as ``openai/gpt-5.4-mini``. By default, the SDK routes this ID to the
+    OpenAI provider as ``gpt-5.4-mini``. Set ``openai_prefix_mode="model_id"`` to send
+    the full ID to the configured endpoint.
     """
 
     def __init__(
@@ -123,7 +122,7 @@ class MultiProvider(ModelProvider):
                 built-in fallbacks are handled. ``"error"`` preserves the historical fail-fast
                 behavior and raises ``UserError``. ``"model_id"`` passes the full string through to
                 the OpenAI provider so OpenAI-compatible endpoints can receive namespaced model IDs
-                such as ``openrouter/openai/gpt-4o``.
+                such as ``openrouter/openai/gpt-5.4-mini``.
             openai_agent_registration: Optional agent registration configuration for the OpenAI
                 provider.
             openai_responses_websocket_options: Optional low-level websocket keepalive options for
