@@ -22,6 +22,7 @@ from agents.run import CallModelData, ModelInputData
 from agents.run_context import RunContextWrapper
 from agents.run_internal.oai_conversation import OpenAIServerConversationTracker
 from agents.run_internal.run_steps import NextStepInterruption, NextStepRunAgain
+from agents.run_internal.tool_execution import _CheckpointBeforeTools
 from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
 from agents.testing import ScriptedModel
 from agents.tool import Tool
@@ -808,8 +809,10 @@ async def test_server_filter_in_place_pending_rewrite_preserves_occurrence() -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed_failure", [False, True])
+@pytest.mark.parametrize("checkpoint", [False, True])
 async def test_server_response_acceptance_commits_before_hook_failure(
     streamed_failure: bool,
+    checkpoint: bool,
 ) -> None:
     class CountAgentResponseHook(AgentHooks[Any]):
         def __init__(self) -> None:
@@ -857,7 +860,11 @@ async def test_server_response_acceptance_commits_before_hook_failure(
     state = await RunState.from_json(agent, state.to_json())
     queued_outputs = model.remaining_steps
 
-    recovered = await Runner.run(agent, state)
+    calls_before_resume = len(model.calls)
+    recovered = await Runner.run(
+        agent, state, hooks=_CheckpointBeforeTools() if checkpoint else None
+    )
+    assert len(model.calls) == calls_before_resume
     assert recovered.final_output == "Accepted"
     assert agent_hooks.call_count == 1
     assert model.remaining_steps == queued_outputs

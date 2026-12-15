@@ -1487,9 +1487,15 @@ async def resolve_interrupted_turn(
     if (
         isinstance(current_step, NextStepInterruption)
         and current_step.response_accepted
-        # A durable worker must reconcile the original calls even when every
-        # registered function is unavailable by the time it restores the step.
-        and not isinstance(hooks, _CheckpointBeforeTools)
+        # Only a saved function call needs checkpoint reconciliation. Read the
+        # original response because the tool may be unavailable on resume.
+        and not (
+            isinstance(hooks, _CheckpointBeforeTools)
+            and any(
+                get_mapping_or_attr(output, "type") == "function_call"
+                for output in new_response.output
+            )
+        )
         and not any(
             get_mapping_or_attr(output, "type") == "custom_tool_call"
             and (
