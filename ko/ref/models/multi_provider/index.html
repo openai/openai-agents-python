@@ -2221,12 +2221,12 @@
 
         <p>This ModelProvider maps to a Model based on the prefix of the model name. By default, the
 mapping is:
-- "openai/" prefix or no prefix -&gt; OpenAIProvider. e.g. "openai/gpt-5.4-mini", "gpt-5.4-mini"
-- "litellm/" prefix -&gt; LitellmProvider. e.g. "litellm/openai/gpt-5.4-mini"
-- "any-llm/" prefix -&gt; AnyLLMProvider. e.g. "any-llm/openrouter/openai/gpt-5.4-mini"</p>
+- "openai/" prefix or no prefix -&gt; OpenAIProvider. e.g. "openai/gpt-6.2-sol", "gpt-6.2-sol"
+- "litellm/" prefix -&gt; LitellmProvider. e.g. "litellm/openai/gpt-6.2-sol"
+- "any-llm/" prefix -&gt; AnyLLMProvider. e.g. "any-llm/openrouter/openai/gpt-6.2-sol"</p>
 <p>You can override this mapping. Some OpenAI-compatible backends expect a literal
-model ID such as <code>openai/gpt-5.4-mini</code>. By default, the SDK routes this ID to the
-OpenAI provider as <code>gpt-5.4-mini</code>. Set <code>openai_prefix_mode="model_id"</code> to send
+model ID such as <code>openai/gpt-6.2-sol</code>. By default, the SDK routes this ID to the
+OpenAI provider as <code>gpt-6.2-sol</code>. Set <code>openai_prefix_mode="model_id"</code> to send
 the full ID to the configured endpoint.</p>
 
 
@@ -2457,13 +2457,13 @@ the full ID to the configured endpoint.</p>
 <span class="normal"><a href="#__codelineno-0-278">278</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="__span-0-62"><a id="__codelineno-0-62" name="__codelineno-0-62"></a><span class="k">class</span><span class="w"> </span><span class="nc">MultiProvider</span><span class="p">(</span><span class="n">ModelProvider</span><span class="p">):</span>
 </span><span id="__span-0-63"><a id="__codelineno-0-63" name="__codelineno-0-63"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;This ModelProvider maps to a Model based on the prefix of the model name. By default, the</span>
 </span><span id="__span-0-64"><a id="__codelineno-0-64" name="__codelineno-0-64"></a><span class="sd">    mapping is:</span>
-</span><span id="__span-0-65"><a id="__codelineno-0-65" name="__codelineno-0-65"></a><span class="sd">    - &quot;openai/&quot; prefix or no prefix -&gt; OpenAIProvider. e.g. &quot;openai/gpt-5.4-mini&quot;, &quot;gpt-5.4-mini&quot;</span>
-</span><span id="__span-0-66"><a id="__codelineno-0-66" name="__codelineno-0-66"></a><span class="sd">    - &quot;litellm/&quot; prefix -&gt; LitellmProvider. e.g. &quot;litellm/openai/gpt-5.4-mini&quot;</span>
-</span><span id="__span-0-67"><a id="__codelineno-0-67" name="__codelineno-0-67"></a><span class="sd">    - &quot;any-llm/&quot; prefix -&gt; AnyLLMProvider. e.g. &quot;any-llm/openrouter/openai/gpt-5.4-mini&quot;</span>
+</span><span id="__span-0-65"><a id="__codelineno-0-65" name="__codelineno-0-65"></a><span class="sd">    - &quot;openai/&quot; prefix or no prefix -&gt; OpenAIProvider. e.g. &quot;openai/gpt-6.2-sol&quot;, &quot;gpt-6.2-sol&quot;</span>
+</span><span id="__span-0-66"><a id="__codelineno-0-66" name="__codelineno-0-66"></a><span class="sd">    - &quot;litellm/&quot; prefix -&gt; LitellmProvider. e.g. &quot;litellm/openai/gpt-6.2-sol&quot;</span>
+</span><span id="__span-0-67"><a id="__codelineno-0-67" name="__codelineno-0-67"></a><span class="sd">    - &quot;any-llm/&quot; prefix -&gt; AnyLLMProvider. e.g. &quot;any-llm/openrouter/openai/gpt-6.2-sol&quot;</span>
 </span><span id="__span-0-68"><a id="__codelineno-0-68" name="__codelineno-0-68"></a>
 </span><span id="__span-0-69"><a id="__codelineno-0-69" name="__codelineno-0-69"></a><span class="sd">    You can override this mapping. Some OpenAI-compatible backends expect a literal</span>
-</span><span id="__span-0-70"><a id="__codelineno-0-70" name="__codelineno-0-70"></a><span class="sd">    model ID such as ``openai/gpt-5.4-mini``. By default, the SDK routes this ID to the</span>
-</span><span id="__span-0-71"><a id="__codelineno-0-71" name="__codelineno-0-71"></a><span class="sd">    OpenAI provider as ``gpt-5.4-mini``. Set ``openai_prefix_mode=&quot;model_id&quot;`` to send</span>
+</span><span id="__span-0-70"><a id="__codelineno-0-70" name="__codelineno-0-70"></a><span class="sd">    model ID such as ``openai/gpt-6.2-sol``. By default, the SDK routes this ID to the</span>
+</span><span id="__span-0-71"><a id="__codelineno-0-71" name="__codelineno-0-71"></a><span class="sd">    OpenAI provider as ``gpt-6.2-sol``. Set ``openai_prefix_mode=&quot;model_id&quot;`` to send</span>
 </span><span id="__span-0-72"><a id="__codelineno-0-72" name="__codelineno-0-72"></a><span class="sd">    the full ID to the configured endpoint.</span>
 </span><span id="__span-0-73"><a id="__codelineno-0-73" name="__codelineno-0-73"></a><span class="sd">    &quot;&quot;&quot;</span>
 </span><span id="__span-0-74"><a id="__codelineno-0-74" name="__codelineno-0-74"></a>
@@ -2517,7 +2517,7 @@ the full ID to the configured endpoint.</p>
 </span><span id="__span-0-122"><a id="__codelineno-0-122" name="__codelineno-0-122"></a><span class="sd">                built-in fallbacks are handled. ``&quot;error&quot;`` preserves the historical fail-fast</span>
 </span><span id="__span-0-123"><a id="__codelineno-0-123" name="__codelineno-0-123"></a><span class="sd">                behavior and raises ``UserError``. ``&quot;model_id&quot;`` passes the full string through to</span>
 </span><span id="__span-0-124"><a id="__codelineno-0-124" name="__codelineno-0-124"></a><span class="sd">                the OpenAI provider so OpenAI-compatible endpoints can receive namespaced model IDs</span>
-</span><span id="__span-0-125"><a id="__codelineno-0-125" name="__codelineno-0-125"></a><span class="sd">                such as ``openrouter/openai/gpt-5.4-mini``.</span>
+</span><span id="__span-0-125"><a id="__codelineno-0-125" name="__codelineno-0-125"></a><span class="sd">                such as ``openrouter/openai/gpt-6.2-sol``.</span>
 </span><span id="__span-0-126"><a id="__codelineno-0-126" name="__codelineno-0-126"></a><span class="sd">            openai_agent_registration: Optional agent registration configuration for the OpenAI</span>
 </span><span id="__span-0-127"><a id="__codelineno-0-127" name="__codelineno-0-127"></a><span class="sd">                provider.</span>
 </span><span id="__span-0-128"><a id="__codelineno-0-128" name="__codelineno-0-128"></a><span class="sd">            openai_responses_websocket_options: Optional low-level websocket keepalive options for</span>
@@ -2936,7 +2936,7 @@ useful for OpenAI-compatible endpoints that expect literal namespaced model IDs.
 built-in fallbacks are handled. <code>"error"</code> preserves the historical fail-fast
 behavior and raises <code>UserError</code>. <code>"model_id"</code> passes the full string through to
 the OpenAI provider so OpenAI-compatible endpoints can receive namespaced model IDs
-such as <code>openrouter/openai/gpt-5.4-mini</code>.</p>
+such as <code>openrouter/openai/gpt-6.2-sol</code>.</p>
               </div>
             </td>
             <td>
@@ -3128,7 +3128,7 @@ stream finishes.</p>
 </span><span id="__span-0-122"><a id="__codelineno-0-122" name="__codelineno-0-122"></a><span class="sd">            built-in fallbacks are handled. ``&quot;error&quot;`` preserves the historical fail-fast</span>
 </span><span id="__span-0-123"><a id="__codelineno-0-123" name="__codelineno-0-123"></a><span class="sd">            behavior and raises ``UserError``. ``&quot;model_id&quot;`` passes the full string through to</span>
 </span><span id="__span-0-124"><a id="__codelineno-0-124" name="__codelineno-0-124"></a><span class="sd">            the OpenAI provider so OpenAI-compatible endpoints can receive namespaced model IDs</span>
-</span><span id="__span-0-125"><a id="__codelineno-0-125" name="__codelineno-0-125"></a><span class="sd">            such as ``openrouter/openai/gpt-5.4-mini``.</span>
+</span><span id="__span-0-125"><a id="__codelineno-0-125" name="__codelineno-0-125"></a><span class="sd">            such as ``openrouter/openai/gpt-6.2-sol``.</span>
 </span><span id="__span-0-126"><a id="__codelineno-0-126" name="__codelineno-0-126"></a><span class="sd">        openai_agent_registration: Optional agent registration configuration for the OpenAI</span>
 </span><span id="__span-0-127"><a id="__codelineno-0-127" name="__codelineno-0-127"></a><span class="sd">            provider.</span>
 </span><span id="__span-0-128"><a id="__codelineno-0-128" name="__codelineno-0-128"></a><span class="sd">        openai_responses_websocket_options: Optional low-level websocket keepalive options for</span>
