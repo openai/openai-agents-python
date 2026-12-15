@@ -645,7 +645,7 @@ class ChatCmplStreamHandler:
         # behavior error instead of collapsing into an empty turn.
         content_filter_refusal: str | None = None
         saw_length = False
-        saw_finish_reason = False
+        finish_reasons: set[str] = set()
         async for chunk in stream:
             if not state.started:
                 state.started = True
@@ -689,7 +689,7 @@ class ChatCmplStreamHandler:
                 continue
 
             if choice.finish_reason is not None:
-                saw_finish_reason = True
+                finish_reasons.add(choice.finish_reason)
                 if choice.finish_reason == "length":
                     saw_length = True
                 elif refusal_text := ChatCmplHelpers.content_filter_refusal(
@@ -1196,7 +1196,7 @@ class ChatCmplStreamHandler:
                 sequence_number=sequence_number.get_and_increment(),
             )
 
-        if require_finish_reason and not saw_finish_reason:
+        if require_finish_reason and not finish_reasons:
             if usage is not None:
                 response.usage = cls._build_response_usage(usage)
             else:
@@ -1357,6 +1357,11 @@ class ChatCmplStreamHandler:
 
         final_response = response.model_copy()
         final_response.output = outputs
+        # The finish chunk can arrive separately from the call it completes.
+        if len(finish_reasons) != 1 or not ChatCmplHelpers._matches_finish_reason(
+            next(iter(finish_reasons)), outputs, filtered=content_filter_refusal is not None
+        ):
+            object.__setattr__(final_response, "_provider_incomplete", True)
 
         final_response.usage = cls._build_response_usage(usage)
         if preserve_raw_usage:

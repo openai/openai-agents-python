@@ -81,6 +81,7 @@ from .exceptions import (
     ModelBehaviorError,
     ToolTimeoutError,
     UserError,
+    _detach_data_redacted_error_traceback,
     _HandoffGuardrailConfigError,
     _mark_error_data_redacted,
 )
@@ -579,6 +580,9 @@ class FunctionTool:
 
     _is_agent_tool: bool = field(default=False, kw_only=True, repr=False)
     """Internal flag indicating if this tool is an agent-as-tool."""
+
+    _agent_tool_has_history: bool = field(default=False, kw_only=True, repr=False, compare=False)
+    """Whether the nested run has a session or server history outside its run config."""
 
     _agent_tool_default_identity: tuple[str, str] | None = field(
         default=None, kw_only=True, repr=False
@@ -2136,6 +2140,13 @@ async def maybe_invoke_function_tool_failure_error_function(
     failure_error_function = resolve_function_tool_failure_error_function(function_tool, context)
     if failure_error_function is None:
         return None
+
+    if isinstance(context, ToolContext) and context.run_config is not None:
+        from .run_internal.turn_preparation import _CheckedInputFilter
+
+        # A handled failure never reaches the outer runner's redaction boundary.
+        if isinstance(context.run_config.call_model_input_filter, _CheckedInputFilter):
+            _detach_data_redacted_error_traceback(error)
 
     formatter_error = _coerce_tool_error_for_failure_error_function(error)
     result = failure_error_function(context, formatter_error)

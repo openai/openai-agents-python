@@ -73,7 +73,7 @@ from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
-from ..models._run_context import model_run_context, model_run_context_stream
+from ..models._run_context import _CheckedModelError, model_run_context, model_run_context_stream
 from ..models.fake_id import normalize_response_id
 from ..result import RunResultStreaming
 from ..run_config import ReasoningItemIdPolicy, RunConfig
@@ -229,6 +229,8 @@ from .tool_use_tracker import (
     serialize_tool_use_tracker,
 )
 from .turn_preparation import (
+    _CheckedModelInput,
+    _has_opaque_history,
     get_all_tools,
     get_handoffs,
     get_model,
@@ -2452,7 +2454,16 @@ async def _record_stream_usage_on_error(
     except BaseException as error:
         retries = failed_attempts[0]
         terminal = reported_usage.get(retries + 1)
-        if terminal is not None and isinstance(error, ModelBehaviorError):
+        if (
+            retries
+            and terminal is None
+            and isinstance(error, _CheckedModelError)
+            and error._response_terminal_event
+        ):
+            # The check rejected a failed or incomplete event before the loop could
+            # count its attempts. Match the event path when the provider omitted usage.
+            terminal = Usage()
+        if terminal is not None and isinstance(error, (ModelBehaviorError, _CheckedModelError)):
             run_usage.add(apply_retry_attempt_usage(terminal, retries, reported_usage))
         else:
             for usage in reported_usage.values():
@@ -2486,22 +2497,7 @@ def _prepare_request_input(
         # A local filter can return one-shot content. Materialize it once for both consumers.
         prepared = ItemHelpers.input_to_new_input_list(prepared)
 
-    # Request overrides can supply a different conversation or replace the checked input.
-    extra_args = settings.extra_args or {}
-    overrides = (extra_args, settings.extra_body, extra_args.get("extra_body"))
-    history_keys = {"conversation", "previous_response_id", "input", "messages"}
-    opaque = any(
-        isinstance(body, Mapping) and not history_keys.isdisjoint(body) for body in overrides
-    )
-    # An item reference can omit its type. Its ID names content held on the server.
-    opaque = opaque or any(
-        isinstance(item, Mapping)
-        and (
-            item.get("type") == "item_reference"
-            or (item.get("type") is None and "id" in item and "role" not in item)
-        )
-        for item in prepared
-    )
+    opaque = _has_opaque_history(prepared, settings)
     if tracker is not None:
         # A later response can inherit an override or reference from any earlier source request.
         # Conflicting versions discarded here also cannot be reconstructed from the local run.
@@ -2687,6 +2683,8 @@ async def run_single_turn_streamed(
         input_items=input,
         system_instructions=system_prompt,
     )
+    if isinstance(filtered, _CheckedModelInput):
+        model_settings = filtered.prepare_settings(model, model_settings, all_tools)
     check_input = handoff_input_check(
         run_state=run_state,
         agent=public_agent,
@@ -2809,6 +2807,9 @@ async def run_single_turn_streamed(
         )
 
     retry_stream = stream_response_with_retry(
+        before_attempt=partial(filtered.before_attempt, filtered.input, model_settings)
+        if isinstance(filtered, _CheckedModelInput)
+        else None,
         get_stream=get_model_stream,
         rewind=rewind_model_request,
         retry_settings=model_settings.retry,
@@ -2833,7 +2834,15 @@ async def run_single_turn_streamed(
     # Raising out of this loop leaves the model stream suspended at its yield, so close it
     # explicitly instead of waiting for garbage collection to finalize the generator chain.
     async with (
-        aclosing(model_run_context_stream(retry_stream, tool_use_tracker)) as model_events,
+        aclosing(
+            model_run_context_stream(
+                retry_stream,
+                tool_use_tracker,
+                check_response=filtered.check_provider_response
+                if isinstance(filtered, _CheckedModelInput)
+                else None,
+            )
+        ) as model_events,
         _record_stream_usage_on_error(
             context_wrapper.usage, stream_failed_retry_attempts, reported_usage
         ),
@@ -2907,7 +2916,7 @@ async def run_single_turn_streamed(
                         if model_settings.preserve_raw_usage is True
                         else None
                     ),
-                )
+                )._with_provider_status(terminal_response)
 
             if isinstance(event, ResponseOutputItemDoneEvent):
                 streamed_response_output.append(event.item)
@@ -2927,6 +2936,9 @@ async def run_single_turn_streamed(
         session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy
     )
     context_wrapper.usage.add(final_response.usage)
+
+    if isinstance(filtered, _CheckedModelInput):
+        filtered.check_response(final_response)
 
     if server_conversation_tracker is not None:
         # Streaming uses the same rewind helper, so a successful retry must restore delivered
@@ -3196,6 +3208,8 @@ async def get_new_response(
     )
     model_settings = maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
 
+    if isinstance(filtered, _CheckedModelInput):
+        model_settings = filtered.prepare_settings(model, model_settings, all_tools)
     filtered.input = _prepare_request_input(
         filtered.input,
         model_settings,
@@ -3268,10 +3282,18 @@ async def get_new_response(
         session, context_wrapper, filtered.input
     )
     with (
-        model_run_context(tool_use_tracker),
+        model_run_context(
+            tool_use_tracker,
+            check_response=filtered.check_provider_response
+            if isinstance(filtered, _CheckedModelInput)
+            else None,
+        ),
         record_failed_attempt_usage_on_error(context_wrapper.usage) as reported_usage,
     ):
         new_response = await get_response_with_retry(
+            before_attempt=partial(filtered.before_attempt, filtered.input, model_settings)
+            if isinstance(filtered, _CheckedModelInput)
+            else None,
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
                 input=filtered.input,
@@ -3314,6 +3336,9 @@ async def get_new_response(
         reasoning_item_id_policy,
     )
     context_wrapper.usage.add(new_response.usage)
+
+    if isinstance(filtered, _CheckedModelInput):
+        filtered.check_response(new_response)
 
     if not defer_llm_end_hooks:
         await gather_with_cancel(

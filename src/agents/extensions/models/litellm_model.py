@@ -189,6 +189,13 @@ class LitellmModel(Model):
             ),
         )
 
+    def _validate_checked_request(self) -> None:
+        # LiteLLM can synthesize a successful finish at EOF, including for tool calls.
+        raise ValueError(
+            "LiteLLM can report incomplete responses as complete. "
+            "Use a native SDK model with the proactive extension."
+        )
+
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
         # LiteLLM exceptions mirror OpenAI-style status/header fields.
         # Reuse the same normalization to expose retry-after and explicit retry/no-retry hints.

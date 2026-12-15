@@ -300,6 +300,11 @@ class AnyLLMModel(Model):
             and self._selected_api() == "chat_completions",
         )
 
+    def _validate_checked_request(self) -> None:
+        # AnyLLM can lose message phases or log invalid tool arguments
+        # before returning the response to the SDK.
+        raise ValueError("Use a native SDK model instead of AnyLLM for proactive turns.")
+
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
         return get_openai_retry_advice(request)
 

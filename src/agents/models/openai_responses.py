@@ -31,6 +31,7 @@ from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
     ResponseIncludable,
+    ResponseOutputItemDoneEvent,
     ResponseStreamEvent,
     ResponseTextConfigParam,
     ToolParam as ResponsesToolParam,
@@ -105,6 +106,11 @@ from ._retry_runtime import (
     iter_error_chain,
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
+)
+from ._run_context import (
+    _CheckedModelError,
+    _stream_close_follows_rejection,
+    get_model_response_check,
 )
 from .default_models import _omit_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
@@ -647,6 +653,8 @@ class OpenAIResponsesModel(Model):
                     prompt=prompt,
                 )
 
+                if (check := get_model_response_check()) is not None:
+                    check(response)
                 if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                     logger.debug("LLM responded")
                 else:
@@ -684,7 +692,10 @@ class OpenAIResponsesModel(Model):
             except Exception as e:
                 if isinstance(self, OpenAIResponsesWSModel):
                     del model_settings
-                if isinstance(e, ModelBehaviorError) and e._terminal_usage is not None:
+                if (
+                    isinstance(e, (ModelBehaviorError, _CheckedModelError))
+                    and e._terminal_usage is not None
+                ):
                     span_response.span_data.usage = model_usage_to_span_usage(e._terminal_usage)
                 span_response.set_error(
                     SpanError(
@@ -713,7 +724,7 @@ class OpenAIResponsesModel(Model):
                 if model_settings.preserve_raw_usage is True
                 else None
             ),
-        )
+        )._with_provider_status(response)
 
     async def stream_response(
         self,
@@ -755,10 +766,16 @@ class OpenAIResponsesModel(Model):
                 terminal_failure_error: ModelBehaviorError | None = None
                 yielded_terminal_event = False
                 close_stream_in_background = False
+                check = get_model_response_check()
                 try:
                     async for chunk in stream:
+                        # Runner can use done items when the final output is empty.
+                        if check is not None and isinstance(chunk, ResponseOutputItemDoneEvent):
+                            check(chunk.item)
                         chunk_type = getattr(chunk, "type", None)
                         if isinstance(chunk, ResponseCompletedEvent):
+                            if check is not None:
+                                check(chunk.response)
                             final_response = chunk.response
                             if (
                                 redacted_response_id_endpoint_is_trusted
@@ -783,6 +800,8 @@ class OpenAIResponsesModel(Model):
                             "response.incomplete",
                         }:
                             terminal_response = getattr(chunk, "response", None)
+                            if check is not None:
+                                check(chunk)
                             terminal_failure_error = response_terminal_failure_error(
                                 cast(str, chunk_type),
                                 terminal_response
@@ -794,6 +813,8 @@ class OpenAIResponsesModel(Model):
                                     terminal_failure_error._terminal_usage
                                 )
                         elif chunk_type in {"error", "response.error"}:
+                            if check is not None:
+                                check(chunk)
                             terminal_failure_error = response_error_event_failure_error(
                                 cast(str, chunk_type),
                                 chunk,
@@ -831,7 +852,11 @@ class OpenAIResponsesModel(Model):
                         try:
                             await self._close_stream_allowing_background_completion(stream)
                         except Exception as exc:
-                            if yielded_terminal_event:
+                            if _stream_close_follows_rejection(exc):
+                                logger.debug(
+                                    "Ignoring stream cleanup error after a rejected response"
+                                )
+                            elif yielded_terminal_event:
                                 log_model_action_debug(
                                     logger,
                                     "Ignoring stream cleanup error after terminal event",
@@ -857,6 +882,8 @@ class OpenAIResponsesModel(Model):
             except Exception as e:
                 if isinstance(self, OpenAIResponsesWSModel):
                     del model_settings
+                if isinstance(e, _CheckedModelError) and e._terminal_usage is not None:
+                    span_response.span_data.usage = model_usage_to_span_usage(e._terminal_usage)
                 span_response.set_error(
                     SpanError(
                         message="Error streaming response",
@@ -930,7 +957,9 @@ class OpenAIResponsesModel(Model):
 
         if not stream:
             response = await client.responses.create(**create_kwargs)
-            if getattr(response, "status", None) in {"failed", "incomplete"}:
+            if getattr(response, "status", None) in ("failed", "incomplete"):
+                if (check := get_model_response_check()) is not None:
+                    check(response)
                 raise response_terminal_failure_error(f"response.{response.status}", response)
             _mark_transport_request_without_usage(response)
             return cast(Response, response)
@@ -1398,10 +1427,6 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             elif event_type in {"response.incomplete", "response.failed"}:
                 terminal_event_type = cast(str, event_type)
                 terminal_response = getattr(event, "response", None)
-                terminal_failure_error = response_terminal_failure_error(
-                    terminal_event_type,
-                    terminal_response if isinstance(terminal_response, Response) else None,
-                )
 
                 # Close the owned iterator without advancing past a failed terminal event.
                 try:
@@ -1410,7 +1435,12 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                     log_model_action_debug(
                         logger, "Ignoring stream cleanup error after terminal event", exc
                     )
-                raise terminal_failure_error
+                if (check := get_model_response_check()) is not None:
+                    check(event)
+                raise response_terminal_failure_error(
+                    terminal_event_type,
+                    terminal_response if isinstance(terminal_response, Response) else None,
+                )
 
         if final_response is None:
             terminal_event_hint = (

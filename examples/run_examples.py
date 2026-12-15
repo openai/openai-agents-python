@@ -59,6 +59,9 @@ COMMON_PATH_HINTS = (
 )
 
 DISCOVERY_EXCLUDE = {
+    # The console requires arguments and recovery starts a local Temporal server.
+    "examples/proactive/support.py",
+    "examples/proactive/temporal_recovery.py",
     "examples/run_examples.py",
     "examples/sandbox/tutorials/data/dataroom/setup.py",
 }

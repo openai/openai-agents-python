@@ -387,6 +387,10 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         self._request_lock: asyncio.Lock | None = None
         self._request_lock_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
 
+    def _validate_checked_request(self) -> None:
+        # Hosted agents share local tools and can continue via previous_response_id.
+        raise ValueError("Assistant turns do not support hosted multi-agent orchestration.")
+
     def _validate_beta_settings(
         self,
         model_settings: ModelSettings,

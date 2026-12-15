@@ -40,6 +40,7 @@ from ..util._error_tracing import model_span_errors
 from ..util._json import _to_dump_compatible
 from ._openai_retry import get_openai_retry_advice
 from ._retry_runtime import should_disable_provider_managed_retries
+from ._run_context import _stream_close_follows_rejection, get_model_response_check
 from ._trace import model_config_for_trace, populate_generation_span, record_generation_tools
 from .chatcmpl_converter import Converter
 from .chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
@@ -297,6 +298,8 @@ class OpenAIChatCompletionsModel(Model):
                 prompt=None,
             )
 
+            if (check := get_model_response_check()) is not None:
+                check(response)
             if not response.choices:
                 provider_error = getattr(response, "error", None)
                 error_details = f": {provider_error}" if provider_error is not None else ""
@@ -388,6 +391,8 @@ class OpenAIChatCompletionsModel(Model):
                 )
                 if response.usage is not None:
                     error._terminal_usage = usage
+                if check is not None:
+                    check(error)
                 raise error
 
             if tracing.include_data():
@@ -435,6 +440,12 @@ class OpenAIChatCompletionsModel(Model):
                     if model_settings.preserve_raw_usage is True
                     else None
                 ),
+            )._with_provider_status(
+                incomplete=not ChatCmplHelpers._matches_finish_reason(
+                    getattr(first_choice, "finish_reason", None),
+                    items,
+                    filtered=content_filter_refusal is not None,
+                )
             )
 
     @staticmethod
@@ -524,11 +535,20 @@ class OpenAIChatCompletionsModel(Model):
             self._attach_stream_request_id(response, stream)
 
             final_response: Response | None = None
-            stream_for_handler: AsyncIterator[ChatCompletionChunk]
+            stream_for_handler: AsyncIterator[ChatCompletionChunk] = stream
+            if (check := get_model_response_check()) is not None:
+                # Validate each original delta before buffering or concatenating
+                # arguments. The outer finally still owns the provider stream.
+                async def checked_chunks() -> AsyncIterator[ChatCompletionChunk]:
+                    async for raw in stream:
+                        check(raw)
+                        yield raw
+
+                stream_for_handler = checked_chunks()
             if self._buffer_streamed_tool_calls:
-                stream_for_handler = ChatCmplStreamHandler.buffer_tool_call_stream(stream)
-            else:
-                stream_for_handler = stream
+                stream_for_handler = ChatCmplStreamHandler.buffer_tool_call_stream(
+                    stream_for_handler
+                )
 
             raw_usage_options: dict[str, Any] = (
                 {"preserve_raw_usage": True} if model_settings.preserve_raw_usage is True else {}
@@ -557,11 +577,14 @@ class OpenAIChatCompletionsModel(Model):
                         )
 
                     yield chunk
-            except ModelBehaviorError:
+            except ModelBehaviorError as error:
                 # The handler preserves the request and any reported token usage on the
                 # base response before raising (e.g. a token-budget-exhausted empty
                 # completion). Attach it to the span before the error surfaces.
                 self._populate_stream_generation_span(span_generation, response, tracing)
+                # Buffered calls can fail assembly before a final response exists.
+                if check is not None:
+                    check(error)
                 raise
             except asyncio.CancelledError:
                 close_stream_in_background = True
@@ -572,7 +595,9 @@ class OpenAIChatCompletionsModel(Model):
                     try:
                         await self._close_stream_allowing_background_completion(stream)
                     except Exception as exc:
-                        if yielded_terminal_event:
+                        if _stream_close_follows_rejection(exc):
+                            logger.debug("Ignoring stream cleanup error after a rejected response")
+                        elif yielded_terminal_event:
                             log_model_action_debug(
                                 logger,
                                 "Ignoring stream cleanup error after terminal event",
@@ -832,6 +857,8 @@ class OpenAIChatCompletionsModel(Model):
                     "Configure the provider to return a non-streaming completion or use "
                     "Runner.run_streamed()."
                 )
+            if (check := get_model_response_check()) is not None:
+                check(error)
             raise error
 
         response = Response(

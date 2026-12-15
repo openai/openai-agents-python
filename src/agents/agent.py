@@ -32,7 +32,7 @@ from .agent_tool_state import (
     record_agent_tool_run_result,
     set_agent_tool_state_scope,
 )
-from .exceptions import ModelBehaviorError, UserError
+from .exceptions import ModelBehaviorError, UserError, _mark_error_data_redacted
 from .guardrail import InputGuardrail, OutputGuardrail
 from .handoffs import Handoff
 from .logger import log_model_and_tool_action_error, logger
@@ -787,10 +787,19 @@ class Agent(AgentBase, Generic[TContext]):
         async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
             from .result import RunResultBase
             from .run import DEFAULT_MAX_TURNS, Runner
+            from .run_internal.turn_preparation import _CheckedInputFilter
             from .tool_context import ToolContext
 
             tool_name = (
                 context.tool_name if isinstance(context, ToolContext) else tool_name_resolved
+            )
+            resolved_run_config = resolve_run_config(
+                context.run_config if isinstance(context, ToolContext) else None
+            )
+            input_filter = (
+                resolved_run_config.call_model_input_filter
+                if resolved_run_config is not None
+                else None
             )
             json_data = _parse_function_tool_json_input(
                 tool_name=tool_name,
@@ -808,7 +817,10 @@ class Agent(AgentBase, Generic[TContext]):
                 validation_failed = True
 
             if validation_failed:
-                raise ModelBehaviorError(base_message)
+                error = ModelBehaviorError(base_message)
+                if isinstance(input_filter, _CheckedInputFilter):
+                    _mark_error_data_redacted(error)
+                raise error
 
             params_data = _normalize_tool_input(parsed_params, tool_name)
             resolved_input = await resolve_agent_tool_input(
@@ -820,9 +832,6 @@ class Agent(AgentBase, Generic[TContext]):
                 raise ModelBehaviorError("Agent tool called with invalid input")
 
             resolved_max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
-            resolved_run_config = resolve_run_config(
-                context.run_config if isinstance(context, ToolContext) else None
-            )
             tool_state_scope_id = get_agent_tool_state_scope(context)
             if isinstance(context, ToolContext):
                 # Use a fresh ToolContext to avoid sharing approval state with parent runs.
@@ -1138,6 +1147,9 @@ class Agent(AgentBase, Generic[TContext]):
                     )
                 return run_result.final_output
 
+            if isinstance(input_filter, _CheckedInputFilter):
+                input_filter.check_agent_tool_result(run_result)
+
             if custom_output_extractor is not None:
                 if resume_state is not None and isinstance(run_result, RunResultBase):
                     run_result._restore_agent_tool_invocation(nested_context)
@@ -1190,6 +1202,9 @@ class Agent(AgentBase, Generic[TContext]):
             ),
         )
         run_agent_tool._is_agent_tool = True
+        run_agent_tool._agent_tool_has_history = (
+            session is not None or conversation_id is not None or previous_response_id is not None
+        )
         if not tool_name:
             run_agent_tool._agent_tool_default_identity = (self.name, tool_name_resolved)
         run_agent_tool._agent_instance = self

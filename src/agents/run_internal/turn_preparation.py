@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import inspect
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
@@ -9,7 +11,7 @@ from ..agent import Agent
 from ..agent_output import AgentOutputSchema, AgentOutputSchemaBase
 from ..exceptions import UserError
 from ..handoffs import Handoff, handoff
-from ..items import TResponseInputItem
+from ..items import ModelResponse, TResponseInputItem
 from ..lifecycle import AgentHooksBase, RunHooks, RunHooksBase
 from ..model_settings import ModelSettings
 from ..models.default_models import get_default_model_settings
@@ -20,6 +22,9 @@ from ..tool import Tool
 from ..tracing import SpanError
 from ..util import _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
+
+if TYPE_CHECKING:
+    from ..result import RunResultBase
 
 __all__ = [
     "validate_run_hooks",
@@ -48,6 +53,45 @@ def validate_run_hooks(
     if not isinstance(hooks, RunHooksBase):
         raise TypeError(f"Run hooks must be instances of RunHooks. Received {input_hook_type}.")
     return hooks
+
+
+@dataclass
+class _CheckedInputFilter:
+    """Carry a result check through inherited Agent.as_tool runs."""
+
+    apply: Callable[[CallModelData[Any]], Awaitable[ModelInputData]]
+    check_agent_tool_result: Callable[[RunResultBase], None]
+
+    def __call__(self, call: CallModelData[Any]) -> Awaitable[ModelInputData]:
+        return self.apply(call)
+
+
+@dataclass
+class _CheckedModelInput(ModelInputData):
+    """Prepare an opt-in request and validate it at each dispatch."""
+
+    prepare_settings: Callable[[Model, ModelSettings, list[Tool]], ModelSettings]
+    before_attempt: Callable[[list[TResponseInputItem], ModelSettings], Awaitable[None]]
+    check_provider_response: Callable[[object], None]
+    check_response: Callable[[ModelResponse], None]
+
+
+def _has_opaque_history(items: list[TResponseInputItem], settings: ModelSettings) -> bool:
+    """Check for input overrides or server references outside the prepared history."""
+    extra_args = settings.extra_args or {}
+    overrides = (extra_args, settings.extra_body, extra_args.get("extra_body"))
+    history_keys = {"conversation", "previous_response_id", "input", "messages"}
+    if any(isinstance(body, Mapping) and not history_keys.isdisjoint(body) for body in overrides):
+        return True
+    # An item reference can omit its type. Its ID names content held on the server.
+    return any(
+        isinstance(item, Mapping)
+        and (
+            item.get("type") == "item_reference"
+            or (item.get("type") is None and "id" in item and "role" not in item)
+        )
+        for item in items
+    )
 
 
 async def maybe_filter_model_input(

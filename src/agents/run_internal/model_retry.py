@@ -11,7 +11,11 @@ import httpx2
 from openai import APIConnectionError, APITimeoutError, BadRequestError
 
 from .._httpx_compat import is_legacy_httpx_instance
-from ..exceptions import ModelBehaviorError, ModelTimeoutError
+from ..exceptions import (
+    ModelBehaviorError,
+    ModelTimeoutError,
+    _detach_data_redacted_error_traceback,
+)
 from ..items import ModelResponse, TResponseStreamEvent
 from ..logger import log_model_action_debug, logger
 from ..models._retry_runtime import (
@@ -23,6 +27,7 @@ from ..models._retry_runtime import (
     provider_managed_retries_disabled,
     websocket_pre_event_retries_disabled,
 )
+from ..models._run_context import _CheckedModelError
 from ..retry import (
     ModelRetryAdvice,
     ModelRetryAdviceRequest,
@@ -603,6 +608,7 @@ async def get_response_with_retry(
     replay_unsafe_request: bool = False,
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
+    before_attempt: Callable[[], Awaitable[None]] | None = None,
 ) -> ModelResponse:
     request_attempt = 1
     policy_attempt = 1
@@ -619,6 +625,9 @@ async def get_response_with_retry(
     )
 
     while True:
+        # A stale input is not a provider failure and must bypass retry policy.
+        if before_attempt is not None:
+            await before_attempt()
         try:
             with (
                 provider_managed_retries_disabled(
@@ -637,7 +646,13 @@ async def get_response_with_retry(
             )
             return response
         except Exception as error:
-            if isinstance(error, ModelBehaviorError) and error._terminal_usage is not None:
+            # Provider advice and policy callbacks may retain the error even on success.
+            if before_attempt is not None:
+                _detach_data_redacted_error_traceback(error)
+            if (
+                isinstance(error, (ModelBehaviorError, _CheckedModelError))
+                and error._terminal_usage is not None
+            ):
                 reported_usage[request_attempt] = error._terminal_usage
             if (
                 not requires_explicit_retry
@@ -719,6 +734,7 @@ async def stream_response_with_retry(
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
     on_failure: Callable[[Exception], None] | None = None,
+    before_attempt: Callable[[], Awaitable[None]] | None = None,
 ) -> AsyncGenerator[TResponseStreamEvent, None]:
     request_attempt = 1
     policy_attempt = 1
@@ -733,6 +749,8 @@ async def stream_response_with_retry(
     )
 
     while True:
+        if before_attempt is not None:
+            await before_attempt()
         # An attempt can raise before yielding its first event.
         if failed_retry_attempts_out is not None:
             failed_retry_attempts_out[:] = [request_attempt - 1]
@@ -846,7 +864,7 @@ async def stream_response_with_retry(
         except BaseException as error:
             if (
                 reported_usage is not None
-                and isinstance(error, ModelBehaviorError)
+                and isinstance(error, (ModelBehaviorError, _CheckedModelError))
                 and error._terminal_usage is not None
             ):
                 # Keep a detached report only if it can be added without masking the error.
@@ -872,6 +890,8 @@ async def stream_response_with_retry(
                 raise
             if not isinstance(error, Exception):
                 raise
+            if before_attempt is not None:
+                _detach_data_redacted_error_traceback(error)
             if (
                 not requires_explicit_retry
                 and _is_conversation_locked_error(error)
