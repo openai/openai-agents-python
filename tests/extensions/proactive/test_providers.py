@@ -1795,6 +1795,48 @@ async def _parent_usage(tmp_path: Path, child: FunctionTool) -> Usage:
     return usage
 
 
+@pytest.mark.parametrize("source", ["negative", "reserved", "adapter", "valid"])
+async def test_child_stream_checks_usage_without_a_native_adapter(
+    tmp_path: Path, source: str
+) -> None:
+    errors: list[Exception] = []
+
+    def recover(context: RunContextWrapper[Any], error: Exception) -> str:
+        errors.append(error)
+        return "unavailable"
+
+    counts = Usage(requests=1, input_tokens=7, output_tokens=5, total_tokens=12)
+    if source == "adapter":
+        # An SDK adapter can report a batch. A provider payload cannot set its request count.
+        aggregate = Usage()
+        aggregate.add(counts)
+        aggregate.add(counts)
+        step = ModelStep(output=[assistant_message("answer")], usage=aggregate)
+    else:
+        response = get_response_obj([assistant_message("answer")], usage=counts)
+        response.status = "completed"
+        assert response.usage is not None
+        if source == "negative":
+            response.usage.output_tokens_details.reasoning_tokens = -1
+        if source == "reserved":
+            response.usage = response.usage.model_copy(update={"_agents_sdk_request_count": 77})
+        event = ResponseCompletedEvent(
+            type="response.completed", response=response, sequence_number=0
+        )
+        step = ModelStep.stream([event])
+    child = Agent[Any](name="Child", model=ScriptedModel([step])).as_tool(
+        "lookup", "Look up", on_stream=lambda _: None, failure_error_function=recover
+    )
+
+    usage = await _parent_usage(tmp_path, child)
+    expected = {"valid": [12], "adapter": [12, 12]}.get(source, [])
+    assert [type(error) for error in errors] == ([] if expected else [TurnRejected])
+    assert usage.requests == (4 if source == "adapter" else 3)
+    assert usage.total_tokens == sum(expected)
+    assert [entry.total_tokens for entry in usage.request_usage_entries] == expected
+    assert usage.output_tokens_details.reasoning_tokens == 0
+
+
 @pytest.mark.parametrize("source", ["http", "websocket", "scripted", "wrapper", "failed"])
 async def test_child_rejects_usage_for_a_different_response(tmp_path: Path, source: str) -> None:
     errors: list[Exception] = []

@@ -3,7 +3,7 @@
 import json
 import sys
 import traceback
-from typing import Any
+from typing import Any, cast
 
 import httpx2
 import pytest
@@ -23,6 +23,7 @@ from agents import (
 )
 from agents.decorators import tool
 from agents.exceptions import AgentsException, ModelBehaviorError
+from agents.models.chatcmpl_converter import Converter
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from tests.testing_processor import fetch_ordered_spans
 
@@ -341,8 +342,13 @@ async def test_third_party_stream_preserves_eof_completion(buffered: bool) -> No
     assert result.final_output == "Answer"
 
 
-@pytest.mark.parametrize("replay", [True, False])
-async def test_direct_chat_stream_replays_reasoning_after_tool_call(replay: bool) -> None:
+@pytest.mark.parametrize(
+    ("source", "replay"),
+    [("converted", True), ("converted", False), ("raw", True), ("raw", False), ("unrelated", True)],
+)
+async def test_direct_chat_stream_replays_reasoning_after_tool_call(
+    source: str, replay: bool
+) -> None:
     requests = []
 
     @tool
@@ -383,7 +389,13 @@ async def test_direct_chat_stream_replays_reasoning_after_tool_call(replay: bool
             if event.type == "response.completed"
         ]
         response = ModelResponse(output=completed.output, usage=Usage(), response_id=completed.id)
-        history.extend(response.to_input_items())
+        if source == "converted":
+            history.extend(response.to_input_items())
+        else:
+            records = [item.model_dump() for item in completed.output]
+            if source == "unrelated":
+                records[-1]["provider_data"]["response_id"] = "another-turn"
+            history.extend(cast(list[TResponseInputItem], records))
         history.append({"type": "function_call_output", "call_id": "call-1", "output": "available"})
         # Replay must not move items away from the indexes announced to stream listeners.
         assert [item.type for item in completed.output] == ["function_call", "reasoning"]
@@ -395,7 +407,51 @@ async def test_direct_chat_stream_replays_reasoning_after_tool_call(replay: bool
 
     _, assistant, result = requests[1]
     assert assistant["tool_calls"][0]["id"] == result["tool_call_id"] == "call-1"
-    assert assistant.get("reasoning_content") == ("check" if replay else None)
+    assert assistant.get("reasoning_content") == (
+        "check" if replay and source != "unrelated" else None
+    )
+
+
+@pytest.mark.parametrize("stored", [False, True])
+async def test_raw_chat_stream_keeps_late_reasoning_with_its_message(stored: bool) -> None:
+    ids = iter(["first", "second"])
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        source = next(ids)
+        body = _sse_body({"content": source}, None)
+        if source == "first":
+            body += _sse_body({"reasoning_content": "check"}, None)
+        body += _sse_body(None, "stop")
+        return httpx2.Response(
+            200,
+            content=body.replace(b"chatcmpl-synthetic", source.encode()) + b"data: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    history: list[dict[str, Any]] = []
+    async with AsyncOpenAI(
+        api_key="synthetic", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        model = OpenAIChatCompletionsModel("test", client)
+        for prompt in ("Check", "Continue"):
+            async for event in model.stream_response(
+                None, prompt, ModelSettings(), [], None, [], ModelTracing.DISABLED
+            ):
+                if event.type == "response.completed":
+                    history.extend(item.model_dump() for item in event.response.output)
+
+    if stored:
+        # A session can omit these fields from the next assistant message.
+        del history[-1]["provider_data"], history[-1]["id"]
+    messages = Converter.items_to_messages(
+        cast(list[TResponseInputItem], history),
+        model="test",
+        should_replay_reasoning_content=lambda _: True,
+    )
+    assert messages == [
+        {"role": "assistant", "content": "first", "reasoning_content": "check"},
+        {"role": "assistant", "content": "second"},
+    ]
 
 
 @pytest.mark.parametrize("buffered", [False, True])

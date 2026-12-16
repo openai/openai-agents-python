@@ -2945,8 +2945,10 @@ async def run_single_turn_streamed(
                 assert check is not None
                 try:
                     check.check_stream_id(event)
+                    if isinstance(event, ResponseCompletedEvent):
+                        check(event)
                 except _CheckedModelError as error:
-                    # A wrapper can switch IDs after the adapter confirmed the original usage.
+                    # A wrapper can change the ID or usage after the adapter confirmed the request.
                     if check.usage is not None:
                         reported_usage[stream_failed_retry_attempts[0] + 1] = copy.deepcopy(
                             check.usage

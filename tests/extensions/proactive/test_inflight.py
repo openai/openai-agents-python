@@ -727,6 +727,8 @@ async def test_unreplayed_result_reserves_its_id(tmp_path: Path, reuse: str) -> 
         ("changed_arguments", True),
         ("changed_call", False),
         ("call_before_request", False),
+        ("late_request", False),
+        ("external_approval", True),
         ("pending_call", False),
         ("pending_call", True),
         ("repeated_call", False),
@@ -793,7 +795,9 @@ async def test_hosted_approval_reserves_its_invocation_id(
             id="call",
             approval_request_id=request.id,
             server_label="pets",
-            name="write" if case == "call_before_request" else "read",
+            name="write"
+            if case in ("call_before_request", "late_request", "external_approval")
+            else "read",
             arguments='{"rate":1.0000000000000001}'
             if case == "changed_call"
             else request.arguments,
@@ -802,6 +806,11 @@ async def test_hosted_approval_reserves_its_invocation_id(
         )
         if case == "call_before_request":
             steps = [[call, request, sibling]]
+        elif case in ("late_request", "external_approval"):
+            # A provider may reference an external approval, but cannot ask for it later.
+            if case == "external_approval":
+                call = call.model_copy(update={"approval_request_id": "external"})
+            steps = [[call, function_call("record", {}, call_id="first")], [request, sibling]]
         elif case == "pending_call":
             steps = [[request, call, sibling]]
         elif case == "denied_call":
@@ -848,15 +857,19 @@ async def test_hosted_approval_reserves_its_invocation_id(
         channel="chat",
         request_id="one",
     )
-    if case in ("approved", "denied_failure"):
+    if case in ("approved", "denied_failure", "external_approval"):
         assert (await turn).output == "done"
-        assert effects == ["approval", "tool"]
+        if case == "external_approval":
+            assert sorted(effects) == ["approval", "tool", "tool"]
+        else:
+            assert effects == ["approval", "tool"]
         model.assert_complete()
         return
     with pytest.raises(ModelBehaviorError):
         await turn
     assert effects == {
         "result_first": ["tool"],
+        "late_request": ["tool"],
         "approval_first": ["approval"],
         "changed_call": ["approval"],
         "denied_call": ["approval"],

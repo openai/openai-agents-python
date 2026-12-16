@@ -397,7 +397,8 @@ def _check_mcp_call_references(response: ModelResponse, existing_items: Sequence
         for item in response.output
         if isinstance(item, McpCall) and item.approval_request_id is not None
     ]
-    if not linked:
+    incoming = {item.id: item for item in response.output if isinstance(item, McpApprovalRequest)}
+    if not linked and not incoming:
         return
 
     requests: dict[str, McpApprovalRequest] = {}
@@ -411,9 +412,9 @@ def _check_mcp_call_references(response: ModelResponse, existing_items: Sequence
         elif isinstance(item, ToolCallItem) and isinstance(item.raw_item, McpCall):
             if item.raw_item.approval_request_id is not None:
                 reported.add(item.raw_item.approval_request_id)
-    requests.update(
-        (item.id, item) for item in response.output if isinstance(item, McpApprovalRequest)
-    )
+    if reported.intersection(incoming):
+        raise ModelBehaviorError("The provider already reported a call for this approval ID.")
+    requests.update(incoming)
     for request_id, call in linked:
         request = requests.get(request_id)
         if request is None:

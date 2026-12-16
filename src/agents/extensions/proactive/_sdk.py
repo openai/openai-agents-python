@@ -19,6 +19,7 @@ from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from openai.types.completion_usage import CompletionUsage
 from openai.types.responses import (
     Response,
+    ResponseCompletedEvent,
     ResponseCustomToolCall,
     ResponseFunctionShellToolCall,
     ResponseFunctionToolCall,
@@ -143,10 +144,13 @@ def _check_token_counts(usage: BaseModel) -> None:
             raise ValueError("Invalid token count")
 
 
+_REQUEST_USAGE_FIELDS = ("_agents_sdk_request_usages", "_agents_sdk_request_count")
+
+
 def _fill_usage_defaults(usage: dict[str, Any]) -> None:
     # Aggregate request accounting belongs to SDK adapters. Their private
     # attributes never appear in the serialized provider usage.
-    if "_agents_sdk_request_usages" in usage or "_agents_sdk_request_count" in usage:
+    if any(field in usage for field in _REQUEST_USAGE_FIELDS):
         raise TurnRejected("The provider returned reserved usage fields.")
     # Accept the same null counts as the SDK. Rebuilding usage would discard
     # nested details that preserve_raw_usage can serialize later.
@@ -232,6 +236,10 @@ def _reported_usage(response: Response | ChatCompletion | ChatCompletionChunk) -
 
         report = ResponseUsage.model_validate(data, strict=True)
         _check_token_counts(report)
+        # An adapter can attach an aggregate or a per-request breakdown outside
+        # the wire payload. Keep that snapshot instead of normalizing it away.
+        if any(field in vars(raw) for field in _REQUEST_USAGE_FIELDS):
+            return _response_usage_to_usage(raw)
         usage = _response_usage_to_usage(report)
 
         # Only counters may enter a retry error, parent usage or a span. Keep the raw
@@ -556,6 +564,15 @@ class _ProviderCheck:
         ):
             raise _transport_error(response) from None
         try:
+            if isinstance(response, ResponseCompletedEvent):
+                # Custom streams can bypass the native response check. Validate a
+                # wrapper's report too, without replacing the adapter's own counters.
+                self.response_completed = True
+                if self.usage is None:
+                    self._record_usage(response.response)
+                else:
+                    _reported_usage(response.response)
+                return
             if isinstance(response, ChatCompletionChunk):
                 # Chat's wire ID is distinct from the Responses placeholder used by the converter.
                 self._chat_completion_id = self._stream_id(
