@@ -83,7 +83,14 @@ Use this when you want container isolation or want the sandbox image to match th
 
 On Windows, a Docker connection over a named pipe can return empty output from `pty_exec_start(tty=False)` even when the command ran. The built-in sandbox shell uses this path. Check for file changes or other effects before retrying a command.
 
-For short commands that do not need interactive input, use `await session.exec(command)` and inspect its `stdout`, `stderr`, and `exit_code`. The [workspace shell example](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/misc/workspace_shell.py) shows how to expose this call as a shell tool. This uses a separate Docker execution path. It does not change how the built-in shell runs commands.
+For a short, noninteractive command chosen by your application, call `session.exec()` on an existing Docker session prepared for your agent. Pass the agent's `run_as` identity. For example, this fixed command prints the session's workspace root:
+
+```python
+result = await session.exec("pwd", shell=False, user=agent.run_as)
+print(result.stdout, result.stderr, result.exit_code)
+```
+
+Direct calls to `session.exec()` use the session's workspace root, which can differ from the shell tool's working directory. They bypass the tool's approvals and output limits. Only run commands your application chooses and authorizes.
 
 ### Disable Docker networking
 
