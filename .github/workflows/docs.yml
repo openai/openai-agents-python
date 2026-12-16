@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+    # Examples can accompany a docs update. Example-only pushes don't trigger this workflow.
     paths:
       - "docs/**"
       - "mkdocs.yml"
@@ -31,6 +32,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      # The detector allows docs changes with examples and their example tests.
+      # Changes to uv.lock or this workflow refresh docs even in mixed pushes.
       - name: Determine docs deployment changes
         id: docs-deploy
         env:

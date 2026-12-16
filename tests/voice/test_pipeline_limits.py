@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import sys
+import weakref
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any, cast
 
 import numpy as np
 import pytest
 
+from agents import _debug
 from agents.voice import (
     AudioInput,
     StreamedAudioInput,
@@ -261,6 +264,61 @@ async def test_tts_failure_stops_admission(intro: bool) -> None:
         tts.release_all()
         result.text_generation_task.cancel()
         await asyncio.gather(result.text_generation_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("segments", [1, 2], ids=["gather", "waiting-admission"])
+@pytest.mark.parametrize("fails", [False, True], ids=["audio-control", "provider-error"])
+async def test_handled_tts_outcome_does_not_emit_unretrieved_exception(
+    segments: int, fails: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", True)
+    loop = asyncio.get_running_loop()
+    previous_handler = loop.get_exception_handler()
+    diagnostics: list[tuple[str, str]] = []
+
+    def record_diagnostic(loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        # Retain only diagnostic text so the handler cannot keep failed tasks alive.
+        diagnostics.append((context["message"], str(context.get("exception", ""))))
+
+    async def run_and_release() -> weakref.ReferenceType[Any]:
+        error = RuntimeError("synthetic private speech")
+        tts = ScriptedTTSModel(
+            [error] if fails else [[pcm16_samples([i + 1])] for i in range(segments)]
+        )
+        result = await pipeline(
+            ScriptedVoiceWorkflow([["synthetic speech"] * segments]),
+            tts,
+            max_concurrent_tts_calls=1,
+        ).run(audio())
+        assert result.text_generation_task is not None
+        # Awaiting the exposed producer is supported when audio buffering is unlimited.
+        if fails:
+            with pytest.raises(RuntimeError) as caught:
+                await asyncio.wait_for(result.text_generation_task, 5)
+            assert caught.value is error
+            assert len(tts.calls) == 1
+        else:
+            await asyncio.wait_for(result.text_generation_task, 5)
+            events, chunks = await extract_events(result)
+            assert events == ["turn_started", *["audio"] * segments, "turn_ended", "session_ended"]
+            assert b"".join(chunks) == pcm16_samples(list(range(1, segments + 1)))
+        await checkpoint()
+        return weakref.ref(result)
+
+    gc.collect()
+    loop.set_exception_handler(record_diagnostic)
+    try:
+        released = await run_and_release()
+        # Error tracebacks form cycles; collect them while our loop handler is installed.
+        gc.collect()
+        assert released() is None
+        assert diagnostics == []
+        assert "synthetic private speech" not in caplog.text
+        assert all(record.exc_info is None for record in caplog.records)
+    finally:
+        loop.set_exception_handler(previous_handler)
 
 
 @pytest.mark.asyncio

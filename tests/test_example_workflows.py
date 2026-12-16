@@ -25,13 +25,14 @@ from agents import (
     RawResponsesStreamEvent,
     RunContextWrapper,
     Runner,
+    RunResult,
     input_guardrail,
     output_guardrail,
 )
-from agents.agent import ToolsToFinalOutputResult
 from agents.items import TResponseInputItem
 from agents.testing import ScriptedModel
-from agents.tool import FunctionToolResult, function_tool
+from agents.tool import function_tool
+from examples.agent_patterns import forcing_tool_use, llm_as_a_judge
 from examples.financial_research_agent.agents.verifier_agent import (
     VerificationIssue,
     VerificationResult,
@@ -327,80 +328,56 @@ def test_sandbox_basic_direct_run_imports_external_docker_sdk(
 
 
 @dataclass
-class EvaluationFeedback:
-    feedback: str
-    score: Literal["pass", "needs_improvement"]
-
-
-@dataclass
 class OutlineCheckerOutput:
     good_quality: bool
     is_scifi: bool
 
 
 @pytest.mark.asyncio
-async def test_llm_as_judge_loop_handles_dataclass_feedback() -> None:
-    """Mimics the llm_as_a_judge example: loop until the evaluator passes the outline."""
+@pytest.mark.parametrize(
+    ("auto_mode", "rounds", "approved"),
+    [(False, 1, True), (False, 2, True), (False, 5, True), (False, 5, False), (True, 3, False)],
+)
+async def test_llm_as_judge_loop_handles_dataclass_feedback(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    auto_mode: bool,
+    rounds: int,
+    approved: bool,
+) -> None:
     outline_model = ScriptedModel()
-    outline_model.extend(
-        [
-            [get_text_message("Outline v1")],
-            [get_text_message("Outline v2")],
-        ]
-    )
-
     judge_model = ScriptedModel()
-    judge_model.extend(
-        [
-            [
-                get_final_output_message(
-                    json.dumps(
-                        {
-                            "response": {
-                                "feedback": "Add more suspense",
-                                "score": "needs_improvement",
-                            }
-                        }
-                    )
-                )
-            ],
-            [
-                get_final_output_message(
-                    json.dumps({"response": {"feedback": "Looks good", "score": "pass"}})
-                )
-            ],
-        ]
-    )
+    for number in range(1, rounds + 1):
+        outline_model.enqueue([get_text_message(f"Outline v{number}")])
+        score = "needs_improvement" if number == 1 else "fail"
+        if approved and number == rounds:
+            score = "pass"
+        feedback = {"score": score, "feedback": f"Revise draft {number}"}
+        judge_model.enqueue([get_final_output_message(json.dumps({"response": feedback}))])
 
-    outline_agent = Agent(name="outline", model=outline_model)
-    judge_agent = Agent(name="judge", model=judge_model, output_type=EvaluationFeedback)
+    monkeypatch.setattr(llm_as_a_judge.story_outline_generator, "model", outline_model)
+    monkeypatch.setattr(llm_as_a_judge.evaluator, "model", judge_model)
+    monkeypatch.setenv("EXAMPLES_INTERACTIVE_MODE", "auto" if auto_mode else "manual")
+    monkeypatch.setattr("builtins.input", lambda _: "Tell me a space story")
+    await llm_as_a_judge.main()
 
-    conversation: list[TResponseInputItem] = [get_text_input_item("Tell me a space story")]
-    latest_outline: str | None = None
-
-    for expected_outline, expected_score in [
-        ("Outline v1", "needs_improvement"),
-        ("Outline v2", "pass"),
-    ]:
-        outline_result = await Runner.run(outline_agent, conversation)
-        latest_outline = ItemHelpers.text_message_outputs(outline_result.new_items)
-        assert latest_outline == expected_outline
-
-        conversation = outline_result.to_input_list()
-
-        judge_result = await Runner.run(judge_agent, conversation)
-        feedback = judge_result.final_output
-        assert isinstance(feedback, EvaluationFeedback)
-        assert feedback.score == expected_score
-
-        if feedback.score == "pass":
-            break
-
-        conversation.append({"content": f"Feedback: {feedback.feedback}", "role": "user"})
-
-    assert latest_outline == "Outline v2"
-    assert len(conversation) == 4
-    assert judge_model.calls[-1].input == conversation
+    outline_model.assert_complete()
+    judge_model.assert_complete()
+    for number, call in enumerate(judge_model.calls, start=1):
+        assert call.input[-1] == get_text_message(f"Outline v{number}").model_dump(
+            exclude_unset=True
+        )
+    for number, call in enumerate(outline_model.calls[1:], start=1):
+        assert call.input[-1] == {"role": "user", "content": f"Feedback: Revise draft {number}"}
+    output = capsys.readouterr().out
+    assert output.count("Re-running with feedback") == rounds - 1
+    if approved:
+        assert f"Final story outline: Outline v{rounds}" in output
+        assert "not approved" not in output
+    else:
+        assert "Final story outline:" not in output
+        assert f"No outline passed after {rounds} rounds." in output
+        assert f"Last draft (not approved): Outline v{rounds}" in output
 
 
 @pytest.mark.asyncio
@@ -954,84 +931,42 @@ def test_docker_runner_formats_tool_output_as_readable_block() -> None:
 
 
 @pytest.mark.asyncio
-async def test_forcing_tool_use_behaviors_align_with_example() -> None:
-    """Mimics forcing_tool_use example: default vs first_tool vs custom behaviors."""
-
-    @function_tool
-    def get_weather(city: str) -> str:
-        return f"{city}: Sunny"
-
-    # default: run_llm_again -> model responds after tool call
-    default_model = ScriptedModel()
-    default_model.extend(
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("default", "Done after tool"),
+        ("first_tool", "14-20C"),
+        ("custom", "Tokyo is Sunny with wind."),
+    ],
+)
+async def test_forcing_tool_use_example(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: Literal["default", "first_tool", "custom"],
+    expected: str,
+) -> None:
+    model = ScriptedModel()
+    model.enqueue(
         [
-            [
-                get_text_message("Tool call coming"),
-                get_function_tool_call("get_weather", json.dumps({"city": "Tokyo"})),
-            ],
-            [get_text_message("Done after tool")],
+            get_text_message("Checking the weather."),
+            get_function_tool_call("get_weather", json.dumps({"city": "Tokyo"})),
         ]
     )
+    if mode == "default":
+        model.enqueue([get_text_message("Done after tool")])
 
-    default_agent = Agent(
-        name="default",
-        model=default_model,
-        tools=[get_weather],
-        tool_use_behavior="run_llm_again",
-        model_settings=ModelSettings(tool_choice=None),
-    )
+    real_run = Runner.run
 
-    default_result = await Runner.run(default_agent, "Weather?")
-    assert default_result.final_output == "Done after tool"
-    assert len(default_result.raw_responses) == 2
+    async def run(agent: Agent, input: str) -> RunResult:
+        return await real_run(agent.clone(model=model), input)
 
-    # first_tool: stop_on_first_tool -> final output from first tool result
-    first_model = ScriptedModel()
-    first_model.enqueue(
-        [
-            get_text_message("Tool call coming"),
-            get_function_tool_call("get_weather", json.dumps({"city": "Paris"})),
-        ]
-    )
+    monkeypatch.setattr(Runner, "run", run)
+    await forcing_tool_use.main(mode)
 
-    first_agent = Agent(
-        name="first",
-        model=first_model,
-        tools=[get_weather],
-        tool_use_behavior="stop_on_first_tool",
-        model_settings=ModelSettings(tool_choice="required"),
-    )
-
-    first_result = await Runner.run(first_agent, "Weather?")
-    assert first_result.final_output == "Paris: Sunny"
-    assert len(first_result.raw_responses) == 1
-
-    # custom: uses custom tool_use_behavior to format output, still with required tool choice
-    async def custom_tool_use_behavior(
-        context: RunContextWrapper[Any], results: list[FunctionToolResult]
-    ) -> ToolsToFinalOutputResult:
-        return ToolsToFinalOutputResult(
-            is_final_output=True, final_output=f"Custom:{results[0].output}"
-        )
-
-    custom_model = ScriptedModel()
-    custom_model.enqueue(
-        [
-            get_text_message("Tool call coming"),
-            get_function_tool_call("get_weather", json.dumps({"city": "Berlin"})),
-        ]
-    )
-
-    custom_agent = Agent(
-        name="custom",
-        model=custom_model,
-        tools=[get_weather],
-        tool_use_behavior=custom_tool_use_behavior,
-        model_settings=ModelSettings(tool_choice="required"),
-    )
-
-    custom_result = await Runner.run(custom_agent, "Weather?")
-    assert custom_result.final_output == "Custom:Berlin: Sunny"
+    model.assert_complete()
+    choices = [call.model_settings.tool_choice for call in model.calls]
+    assert choices == (["required", None] if mode == "default" else ["required"])
+    assert expected in capsys.readouterr().out.splitlines()[-1]
 
 
 @pytest.mark.asyncio

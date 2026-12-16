@@ -3621,6 +3621,13 @@ class TestSendEventAndConfig(TestOpenAIRealtimeWebSocketModel):
         out = model._tools_to_session_tools([], [h])
         assert out[0].name.startswith("transfer_to_")
 
+    def test_input_transcription_default_and_opt_out(self, model):
+        default = model._get_session_config({}).model_dump(exclude_unset=True)
+        assert default["audio"]["input"]["transcription"] == {"model": "gpt-live-transcribe"}
+
+        disabled = model._get_session_config({"audio": {"input": {"transcription": None}}})
+        assert disabled.model_dump(exclude_unset=True)["audio"]["input"]["transcription"] is None
+
     def test_get_and_update_session_config(self, model):
         settings = {
             "model_name": "gpt-realtime",

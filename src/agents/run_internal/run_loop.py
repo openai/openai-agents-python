@@ -3221,14 +3221,14 @@ async def run_single_turn_streamed(
     if check_input is not None:
         try:
             await check_input(filtered.input)
-        except Exception as error:
-            streamed_result._record_run_loop_failure(error, "input_guardrail")
-            raise
         except asyncio.CancelledError as error:
             # A cancelled task has no exception for stream_events() to retrieve.
             if streamed_result._cancel_mode != "immediate":
                 streamed_result._stored_exception = error
                 streamed_result._stored_failure_stage = None
+            raise
+        except Exception as error:
+            streamed_result._record_run_loop_failure(error, "input_guardrail")
             raise
 
     previous_response_id = (

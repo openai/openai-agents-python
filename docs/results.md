@@ -15,7 +15,7 @@ Most applications only need a few result properties or helpers:
 
 | If you need... | Use |
 | --- | --- |
-| The final answer to show the user | `final_output` |
+| The final output of one run | `final_output` |
 | A replay-ready next-turn input list with the full local transcript | `to_input_list()` |
 | Rich run items with agent, tool, handoff, and approval metadata | `new_items` |
 | The agent that should usually handle the next user turn | `last_agent` |
@@ -40,7 +40,61 @@ Output guardrails run before the run finishes. If an output guardrail expects a 
 
     `final_output` is typed as `Any`. Handoffs can change which agent finishes the run, so the SDK cannot statically know the full set of possible output types.
 
-In streaming mode, `final_output` stays `None` until the stream has finished processing. See [Streaming](streaming.md) for the event-by-event flow.
+For a streamed run, finish consuming `stream_events()` and check for pending approvals before you read `final_output`. See [Choose what to show users](streaming.md#choose-what-to-show-users).
+
+## Choose which messages to show in chat
+
+One user question can start several runs. A router might return `math` to select a tutor. The tutor answers the question in a second run. Each run has its own `final_output`. Neither the `assistant` role nor a message's `phase` tells you which output belongs in chat.
+
+Keep the visible chat in your app. In this example, the two runs share a [server-managed conversation](running_agents.md#server-managed-conversations). The tutor already has the question and the routing decision in its history, so the second run sends only a new instruction.
+
+```python
+import asyncio
+
+from openai import AsyncOpenAI
+
+from agents import Agent, Runner
+
+router = Agent(
+    name="Router",
+    instructions="Choose a tutor for the latest question. Reply with only 'math' or 'writing'.",
+)
+tutors = {
+    "math": Agent(name="Math tutor", instructions="Explain the calculation."),
+    "writing": Agent(name="Writing tutor", instructions="Help the user improve their prose."),
+}
+
+
+async def main():
+    async with AsyncOpenAI() as client:
+        conversation = await client.conversations.create()
+
+    question = "How many minutes are in two hours?"
+    route = await Runner.run(router, question, conversation_id=conversation.id)
+    tutor = tutors.get(route.final_output)
+    if tutor is None:
+        raise ValueError("Expected a tutor name")
+
+    answer = await Runner.run(
+        tutor,
+        [{"role": "developer", "content": "Answer the latest user question."}],
+        conversation_id=conversation.id,
+    )
+    if not isinstance(answer.final_output, str):
+        raise ValueError("Expected a text answer")
+
+    visible_chat = [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": answer.final_output},
+    ]
+    print(visible_chat)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Save the question and the tutor's answer from `visible_chat` in your app. Load those messages when the user reopens the chat. For the next turn, reuse the conversation ID and send only the new question. Sending `to_input_list()` would repeat items the server already has.
 
 ## Input, next-turn history, and new items
 
