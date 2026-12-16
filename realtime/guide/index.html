@@ -5560,10 +5560,12 @@
 <li><code>async_tool_calls</code></li>
 <li><code>output_guardrails</code></li>
 <li><code>guardrails_settings.debounce_text_length</code></li>
-<li><code>tool_error_formatter</code></li>
+<li><code>tool_error_formatter</code> for tool approval rejections</li>
 <li><code>tracing_disabled</code></li>
 </ul>
 <p>See <a class="autorefs autorefs-internal" href="../../ref/realtime/config/#agents.realtime.config.RealtimeRunConfig"><code>RealtimeRunConfig</code></a> and <a class="autorefs autorefs-internal" href="../../ref/realtime/config/#agents.realtime.config.RealtimeSessionModelSettings"><code>RealtimeSessionModelSettings</code></a> for the full typed surface.</p>
+<p>In Realtime, <code>tool_error_formatter</code> receives <code>kind="approval_rejected"</code> when a function tool call is rejected without an explicit rejection message. An explicit <code>rejection_message</code> takes precedence. Returning <code>None</code> or raising an exception in the formatter keeps the SDK's default rejection message.</p>
+<p><code>RealtimeRunConfig.tool_error_formatter</code> does not format function-tool exceptions or unknown-tool errors. The ordinary <code>Runner</code> supports broader error formatting through <code>RunConfig.tool_error_formatter</code>. To customize a function tool's error message in Realtime, set <code>failure_error_function</code> on <code>@tool</code> as shown in <a href="../../tools/#handling-errors-in-function-tools">function tool error handling</a>. Return only details your application approves for the model to see. For an expected business outcome, such as an order that does not exist, you can return a result directly from the tool.</p>
 <h3 id="input-transcription-settings">Input transcription settings</h3>
 <p>Configure input transcription under <code>audio.input.transcription</code>. Use <code>gpt-live-transcribe</code> for low-latency incremental transcripts, or use <code>gpt-transcribe</code> over WebSocket when transcription should begin after an audio turn is committed or when your application needs detected-language output. The Agents SDK forwards the model-specific GA transcription settings in the nested session configuration:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">runner</span> <span class="o">=</span> <span class="n">RealtimeRunner</span><span class="p">(</span>
