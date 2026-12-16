@@ -1791,6 +1791,47 @@ async def _parent_usage(tmp_path: Path, child: FunctionTool) -> Usage:
     return usage
 
 
+@pytest.mark.parametrize("deadline", [None, 5.0])
+async def test_nested_stream_overflow_keeps_reported_usage(
+    tmp_path: Path, deadline: float | None
+) -> None:
+    failures: list[str] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        # Chat can report usage before the SDK finishes emitting the converted events.
+        body = _chat_completion("answer").model_dump(mode="json")
+        body["usage"].update(prompt_tokens=7, completion_tokens=5, total_tokens=12)
+        return _as_stream(body)
+
+    async def block(payload: Any) -> None:
+        if payload["event"].type == "raw_response_event":
+            await asyncio.Event().wait()
+
+    def report(context: RunContextWrapper[Any], error: Exception) -> str:
+        failures.append(str(error))
+        return "unavailable"
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        child = Agent(
+            name="Child",
+            model=OpenAIChatCompletionsModel("test", client),
+            model_settings=ModelSettings(timeout=deadline),
+        ).as_tool(
+            "lookup",
+            "Look up",
+            on_stream=block,
+            on_stream_max_pending_events=1,
+            failure_error_function=report,
+        )
+        usage = await asyncio.wait_for(_parent_usage(tmp_path, child), timeout=10)
+
+    (failure,) = failures
+    assert "on_stream_max_pending_events=1" in failure
+    assert (usage.requests, usage.total_tokens) == (3, 12)
+
+
 @pytest.mark.parametrize("status", ["incomplete", "completed"])
 @pytest.mark.parametrize("adapter", [OpenAIResponsesModel, _CopyingResponses])
 async def test_partial_streamed_call_keeps_terminal_usage_without_dispatch(

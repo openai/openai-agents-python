@@ -358,6 +358,12 @@ def _wire_tool_ids(items: Iterable[Any]) -> Iterator[tuple[str, str]]:
     """Reserve every named call. Only program outputs can repeat as a program resumes."""
     for item in items:
         kind = get_mapping_or_attr(item, "type")
+        if kind == "mcp_approval_request":
+            # A hosted approval owns its request ID, not a separate call_id.
+            invocation = tool_invocation_call_id(item)
+            if invocation is not None and invocation[1] is not None:
+                yield invocation[1], kind
+            continue
         if kind == "program_output" or (
             kind not in _TOOL_CALL_TO_OUTPUT_TYPE and kind not in _TOOL_CALL_TO_OUTPUT_TYPE.values()
         ):
@@ -376,14 +382,17 @@ def _checked_provider_results(
     calls: dict[str, str] = {}
     results: dict[str, str] = {}
     for call_id, kind in _wire_tool_ids(response.output):
-        target = calls if kind in _TOOL_CALL_TO_OUTPUT_TYPE else results
+        if kind == "mcp_approval_request" and calls.get(call_id) == kind:
+            # Approval preflight coalesces exact siblings and rejects changed requests.
+            continue
+        target = results if kind in _TOOL_CALL_TO_OUTPUT_TYPE.values() else calls
         if call_id in target or call_id in prior_results:
             raise ModelBehaviorError("A tool call ID can have only one call and one result.")
         target[call_id] = kind
 
     if calls or results:
         for call_id, kind in _wire_tool_ids(item.raw_item for item in existing_items):
-            if call_id in results and kind not in _TOOL_CALL_TO_OUTPUT_TYPE:
+            if call_id in results and kind in _TOOL_CALL_TO_OUTPUT_TYPE.values():
                 raise ModelBehaviorError("The provider returned a second tool result.")
             if call_id in calls:
                 raise ModelBehaviorError("Use a new tool call ID in each model response.")
@@ -391,7 +400,7 @@ def _checked_provider_results(
                 calls[call_id] = kind
 
     for call_id, kind in calls.items():
-        if call_id in results and results[call_id] != _TOOL_CALL_TO_OUTPUT_TYPE[kind]:
+        if call_id in results and results[call_id] != _TOOL_CALL_TO_OUTPUT_TYPE.get(kind):
             raise ModelBehaviorError("The result does not match the type of the tool call.")
     return results
 
@@ -506,7 +515,7 @@ def _dedupe_processed_response_invocations(
             if call_identity[1] in historical_entries:
                 raise ModelBehaviorError("Use a new tool call ID in each model response.")
             # Use the wire ID because editor aliases change type during tool routing.
-            if call_identity[0] != "mcp_approval_request" and call_identity[1] in checked_results:
+            if call_identity[1] in checked_results:
                 raise ModelBehaviorError("The provider already returned a result for a local tool.")
         identity = tool_invocation_identity(
             raw_item,

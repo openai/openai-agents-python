@@ -294,6 +294,8 @@ If the final response has no output items, the SDK restores them by `output_inde
 
 Use a new call ID for each tool invocation. Give a program and each function it calls separate IDs. A program can report progress under its own ID as it pauses and resumes.
 
+A hosted MCP approval request reserves its `id`. An approved `mcp_call` can refer to that ID through `approval_request_id`.
+
 The assistant accepts server tool searches and their results. Handle client searches outside the runner. A named search keeps its ID while it waits for a result. A hosted shell can also return its result in a later response. Only the app can supply the result of a local tool. When a result names a known call, the assistant checks that the result type matches the call. A result reserves its ID for the rest of the run, even if the SDK omits it from history. A second result or a new call with that ID stops the batch.
 
 Supply one input in the format the tool declares. For shell actions, use the fields in the SDK's action type, including `timeout_ms` and, for `ShellTool`, `max_output_length`. A `local_shell_call` requires `LocalShellTool`.
@@ -307,6 +309,8 @@ A valid refusal follows the SDK's usual `ModelRefusalError` handling. A custom a
 With `Agent.as_tool()`, omit `run_config`, `session`, `conversation_id` and `previous_response_id`. The nested run must inherit the assistant's checks and start with local input. It cannot use handoffs or sandbox sessions. For nested streaming, supply `on_stream`. Omit `stream` from `extra_args` and `extra_body`. The runner selects the mode and closes the stream.
 
 Before each queued event, including a text delta, the extension reads the whole profile to check for changes. `memory_keys` limits model access but does not reduce this read. Bound the profile size and omit `on_stream` when you only need the answer. A change to the user's preferences stops later callbacks. It cannot retract data that your handler already received.
+
+`on_stream_max_pending_events` limits the queue for your callback. If the callback blocks and the queue stays full, the tool fails. The extension also pauses model reads when the separate queue of incoming events reaches the same limit. This wait counts toward the model timeout. Count the two queues separately. Events can also be in transit. The limit does not cap total memory. Set it to `None` to disable both checks.
 
 If the SDK cancels a child stream immediately, the child and its descendants cannot start another SDK model or tool call, even if a callback catches the cancellation.
 

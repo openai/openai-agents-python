@@ -1103,6 +1103,9 @@ class Agent(AgentBase, Generic[TContext]):
                         else None
                     )
 
+                    if handler_ready is not None:
+                        run_result_streaming._tool_stream_read_ahead = on_stream_max_pending_events
+
                     async def _run_handler(payload: AgentToolStreamEvent) -> None:
                         """Execute the user callback while capturing exceptions."""
                         try:

@@ -170,6 +170,7 @@ from .items import (
     run_items_to_input_items,
 )
 from .model_retry import (
+    _close_async_iterator_quietly,
     _StreamAttemptSkipped,
     add_failed_attempt_usage,
     apply_retry_attempt_usage,
@@ -2458,6 +2459,23 @@ async def start_streaming(
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
 
 
+async def _pace_tool_stream(
+    stream: AsyncIterator[TResponseStreamEvent], result: RunResultStreaming, limit: int
+) -> AsyncIterator[TResponseStreamEvent]:
+    """Pause model reads while the nested tool checks queued events for delivery."""
+    try:
+        async for event in stream:
+            yield event
+            # Wait inside the next model pull so deadlines and usage accounting still apply.
+            if (
+                not isinstance(event, ResponseCompletedEvent)
+                and result._event_queue.qsize() >= limit
+            ):
+                await result._wait_for_turn_event_consumption()
+    finally:
+        await _close_async_iterator_quietly(stream)
+
+
 def _stream_usage(response: Response, settings: ModelSettings) -> Usage:
     # Rebuilding a terminal event from its public fields drops the adapter's
     # normalized counters and its private marker for a request without usage.
@@ -2858,7 +2876,7 @@ async def run_single_turn_streamed(
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
-        return model.stream_response(
+        stream = model.stream_response(
             filtered.instructions,
             filtered.input,
             model_settings,
@@ -2872,6 +2890,9 @@ async def run_single_turn_streamed(
             conversation_id=conversation_id,
             prompt=prompt_config,
         )
+        if (limit := streamed_result._tool_stream_read_ahead) is not None:
+            return _pace_tool_stream(stream, streamed_result, limit)
+        return stream
 
     retry_stream = stream_response_with_retry(
         before_attempt=partial(filtered.before_attempt, filtered.input, model_settings)

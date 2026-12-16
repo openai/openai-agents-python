@@ -729,6 +729,7 @@ class RunResultStreaming(RunResultBase):
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
     _cancel_mode: Literal["none", "immediate", "after_turn"] = field(default="none", repr=False)
+    _tool_stream_read_ahead: int | None = field(default=None, init=False, repr=False, compare=False)
     _dispatch_cancelled: asyncio.Event | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -1062,7 +1063,9 @@ class RunResultStreaming(RunResultBase):
             for task in tasks:
                 if not task.done():
                     task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        # On cancellation, unwind directly into provider cleanup. Suspending here can
+        # consume the model deadline's second cancellation before it reaches aclose().
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def stream_events(self) -> AsyncIterator[StreamEvent]:
         """Stream deltas for new items as they are generated. We're using the types from the

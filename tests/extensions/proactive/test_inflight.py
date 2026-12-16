@@ -20,11 +20,13 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from openai.types.responses import (
+    ResponseCompletedEvent,
     ResponseComputerToolCall,
     ResponseCustomToolCall,
     ResponseFunctionShellToolCall,
     ResponseFunctionShellToolCallOutput,
     ResponseFunctionToolCallOutputItem,
+    ResponseTextDeltaEvent,
     ResponseToolSearchCall,
     ResponseToolSearchOutputItem,
 )
@@ -33,6 +35,7 @@ from openai.types.responses.response_output_item import (
     LocalShellCall,
     LocalShellCallOutput,
     McpApprovalRequest,
+    McpCall,
 )
 from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
 
@@ -86,7 +89,7 @@ from agents.extensions.proactive import (
 )
 from agents.extensions.proactive._sdk import SnapshotCheck, _ProviderCheck
 from agents.extensions.proactive._store import Store
-from agents.items import TResponseOutputItem
+from agents.items import TResponseOutputItem, TResponseStreamEvent
 from agents.mcp import MCPServer
 from agents.mcp._compat import MCP_V2, MCPError
 from agents.mcp.util import MCPToolMetaContext
@@ -101,6 +104,7 @@ from tests.mcp.helpers import FakeMCPServer
 from tests.mcp.model_compat import CallToolResult, ListToolsResult, Tool
 from tests.mcp.test_list_page_limits import list_page, make_server
 from tests.mcp.test_streamable_http_session_recovery import Peer
+from tests.model_test_helpers import get_response_obj
 from tests.test_computer_action import LoggingAsyncComputer
 from tests.test_native_tool_failure_history import _native_tool
 
@@ -710,6 +714,83 @@ async def test_unreplayed_result_reserves_its_id(tmp_path: Path, reuse: str) -> 
     with pytest.raises(ModelBehaviorError):
         await turn
     assert effects == ["first"] and len(model.calls) == 2
+    assert not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("case", ["result_first", "approval_first", "same_batch", "approved"])
+async def test_hosted_approval_reserves_its_invocation_id(tmp_path: Path, case: str) -> None:
+    effects: list[str] = []
+
+    @function_tool
+    def record() -> str:
+        effects.append("tool")
+        return "ok"
+
+    def approve(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
+        effects.append("approval")
+        return {"approve": True}
+
+    hosted = HostedMCPTool(
+        tool_config={
+            "type": "mcp",
+            "server_label": "pets",
+            "server_url": "https://example.com",
+            "require_approval": "always",
+        },
+        on_approval_request=approve,
+    )
+    request = McpApprovalRequest(
+        type="mcp_approval_request", id="reserved", server_label="pets", name="read", arguments="{}"
+    )
+    result = ResponseFunctionToolCallOutputItem(
+        type="function_call_output",
+        id="item",
+        call_id=request.id,
+        status="completed",
+        output="done",
+    )
+    sibling = function_call("record", {}, call_id="second")
+    steps: list[list[TResponseOutputItem]]
+    if case == "result_first":
+        # The SDK omits the provider result from history, but its ID stays reserved.
+        steps = [[result, function_call("record", {}, call_id="first")], [request, sibling]]
+    elif case == "approval_first":
+        steps = [[request], [result, sibling]]
+    elif case == "same_batch":
+        steps = [[sibling, request, result]]
+    else:
+        # An approved call can refer to the request. Identical siblings ask only once.
+        call = McpCall(
+            type="mcp_call",
+            id="call",
+            approval_request_id=request.id,
+            server_label="pets",
+            name="read",
+            arguments="{}",
+            status="completed",
+            output="ok",
+        )
+        steps = [[request, request.model_copy()], [call, sibling]]
+    model = ScriptedModel([*steps, [assistant_message("done")]])
+    app = Assistant(tmp_path / "state")
+    turn = app.run(
+        Agent(name="Worker", model=model, tools=[record, hosted]),
+        "Check status",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    if case == "approved":
+        assert (await turn).output == "done"
+        assert effects == ["approval", "tool"]
+        model.assert_complete()
+        return
+    with pytest.raises(ModelBehaviorError):
+        await turn
+    assert (
+        effects
+        == {"result_first": ["tool"], "approval_first": ["approval"], "same_batch": []}[case]
+    )
     assert not await app.history(OWNER, "chat")
 
 
@@ -2994,6 +3075,122 @@ async def test_parallel_guardrail_failure_stops_dispatch_during_sibling_cleanup(
         assert cancelled.is_set()
     assert len(model.calls) == (0 if boundary in ("listing", "model") else 1)
     assert effects == (["retry"] if boundary == "retry" else [])
+    assert not await app.history(OWNER, "chat")
+
+
+def _child_delta(index: int, part: str) -> ResponseTextDeltaEvent:
+    return ResponseTextDeltaEvent(
+        type="response.output_text.delta",
+        sequence_number=index,
+        output_index=0,
+        content_index=0,
+        item_id="message",
+        delta=part,
+        logprobs=[],
+    )
+
+
+async def test_checked_child_limits_stream_read_ahead(tmp_path: Path) -> None:
+    # A ready stream must not run to completion while the SDK checks the next callback.
+    parts = [str(n) for n in range(24)]
+    delivered: list[str] = []
+    pending: list[int] = []
+
+    async def events(_: ModelCall) -> AsyncGenerator[TResponseStreamEvent, None]:
+        for index, part in enumerate(parts):
+            pending.append(index + 1 - len(delivered))
+            yield _child_delta(index, part)
+        yield ResponseCompletedEvent(
+            type="response.completed",
+            sequence_number=len(parts),
+            response=get_response_obj([assistant_message("".join(parts), item_id="message")]),
+        )
+
+    def observe(payload: Any) -> None:
+        event = payload["event"]
+        if event.type == "raw_response_event" and isinstance(event.data, ResponseTextDeltaEvent):
+            delivered.append(event.data.delta)
+
+    child = Agent(name="Child", model=ScriptedModel([ModelStep.stream(events)])).as_tool(
+        "lookup",
+        "Look up",
+        on_stream=observe,
+        on_stream_max_pending_events=1,
+        failure_error_function=None,
+    )
+    model = ScriptedModel(
+        [[function_call("lookup", {"input": "go"}, call_id="child")], [assistant_message("done")]]
+    )
+    turn = Assistant(tmp_path / "state").run(
+        Agent(name="Parent", model=model, tools=[child]),
+        "Check status",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    assert (await asyncio.wait_for(turn, timeout=10)).output == "done"
+    assert delivered == parts
+    # Allow a callback in flight, a queued callback and a delta on either side of forwarding.
+    assert max(pending) <= 4
+
+
+async def test_checked_child_deadline_interrupts_blocked_stream_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = asyncio.Event()
+    interrupted = asyncio.Event()
+    pulls: list[int] = []
+    verify = SnapshotCheck.verify
+
+    async def slow_read(check: SnapshotCheck) -> None:
+        await release.wait()
+        await verify(check)
+
+    async def events(_: ModelCall) -> AsyncGenerator[TResponseStreamEvent, None]:
+        # Hold the callback's permission read until the model deadline stops the provider.
+        monkeypatch.setattr(SnapshotCheck, "verify", slow_read)
+        try:
+            for index in range(8):
+                pulls.append(index)
+                yield _child_delta(index, "a")
+        finally:
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                interrupted.set()
+                raise
+            finally:
+                release.set()
+
+    child = Agent(
+        name="Child",
+        model=ScriptedModel([ModelStep.stream(events)]),
+        model_settings={"timeout": 0.5},
+    ).as_tool(
+        "lookup",
+        "Look up",
+        on_stream=lambda _: None,
+        on_stream_max_pending_events=1,
+        failure_error_function=None,
+    )
+    model = ScriptedModel([[function_call("lookup", {"input": "go"}, call_id="child")]])
+    app = Assistant(tmp_path / "state")
+    turn = app.run(
+        Agent(name="Parent", model=model, tools=[child]),
+        "Check status",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    task = asyncio.create_task(turn)
+    try:
+        await asyncio.wait({task}, timeout=5)
+    finally:
+        release.set()
+    with pytest.raises(ModelTimeoutError):
+        await asyncio.wait_for(task, timeout=5)
+    assert interrupted.is_set()
+    assert 0 < len(pulls) <= 4
     assert not await app.history(OWNER, "chat")
 
 
