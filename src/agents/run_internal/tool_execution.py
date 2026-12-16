@@ -1952,7 +1952,7 @@ class _FunctionToolBatchExecutor:
             except Exception as e:
                 if task_state.rejection_reason is None:
                     task_state.status = (
-                        "cancelled" if isinstance(e, MCPToolCancellationError) else "failed"
+                        "cancelled" if issubclass(type(e), MCPToolCancellationError) else "failed"
                     )
                 trace_error = get_trace_tool_error(
                     trace_include_sensitive_data=self.config.trace_include_sensitive_data,

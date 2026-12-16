@@ -2375,7 +2375,6 @@ async def start_streaming(
                 tool_input_guardrail_results=streamed_result.tool_input_guardrail_results,
                 tool_output_guardrail_results=streamed_result.tool_output_guardrail_results,
             )
-            exc.run_data._set_tool_executions(streamed_result._tool_executions)
         raise
     except Exception as e:
         if _is_error_data_redacted(e):

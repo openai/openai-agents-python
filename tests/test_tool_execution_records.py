@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import pickle
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from typing import Any
 
 import pytest
@@ -55,6 +55,21 @@ async def _run(
     return stream
 
 
+async def _failed_stream(
+    agent: Agent[Any],
+    error: type[Exception],
+    match: str | None = None,
+    *,
+    input: str | RunState[Any] = "go",
+    **kwargs: Any,
+) -> RunResultStreaming:
+    stream = Runner.run_streamed(agent, input, **kwargs)
+    with pytest.raises(error, match=match):
+        async for _ in stream.stream_events():
+            pass
+    return stream
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True])
 async def test_records_distinguish_identical_outputs_without_storing_payloads(streamed: bool):
@@ -96,7 +111,7 @@ async def test_unknown_tool_on_result_and_error(streamed: bool):
     with pytest.raises(ModelBehaviorError) as error:
         await _run(missing(), streamed)
     assert error.value.run_data is not None
-    assert error.value.run_data.tool_executions == expected
+    assert not hasattr(error.value.run_data, "tool_executions")
     result = await _run(
         missing(), streamed, run_config=RunConfig(tool_not_found_behavior="return_error_to_model")
     )
@@ -104,7 +119,95 @@ async def test_unknown_tool_on_result_and_error(streamed: bool):
 
 
 @pytest.mark.asyncio
-async def test_error_copies_keep_observations_but_pickle_omits_them():
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("policy", ["copy", "redact", "discard"])
+async def test_tool_failure_respects_application_error_details(streamed: bool, policy: str):
+    class LimitedError(agents.AgentsException):
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name == "run_data" and value is not None:
+                if policy == "copy":
+                    value = RunErrorDetails(**vars(value))
+                elif policy == "redact":
+                    value = replace(value, input="", new_items=[], raw_responses=[])
+                else:
+                    value = None
+            super().__setattr__(name, value)
+
+    failure = LimitedError("service unavailable")
+    writes = []
+
+    @function_tool(failure_error_function=None)
+    async def save() -> str:
+        writes.append("saved")
+        raise failure
+
+    model = _model(get_function_tool_call("save", "{}", call_id="private-id"))
+    with pytest.raises(LimitedError) as error:
+        await _run(Agent(name="a", model=model, tools=[save]), streamed)
+
+    assert error.value is failure
+    assert writes == ["saved"]
+    if policy == "discard":
+        assert failure.run_data is None
+    else:
+        assert failure.run_data is not None
+        assert failure.run_data.input == ("" if policy == "redact" else "go")
+        assert not hasattr(failure.run_data, "tool_executions")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_tool_status_keeps_fallback_without_inspecting_exception(streamed: bool):
+    reads = []
+
+    class RestrictedError(Exception):
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__class__":
+                reads.append(name)
+                if len(reads) == 1:
+                    raise RuntimeError("unexpected class access")
+            return super().__getattribute__(name)
+
+    @function_tool(failure_error_function=lambda ctx, exc: "unavailable")
+    async def lookup() -> str:
+        raise RestrictedError
+
+    model = _model(get_function_tool_call("lookup", "{}", call_id="a"))
+    result = await _run(
+        Agent(name="a", model=model, tools=[lookup]),
+        streamed,
+        run_config=RunConfig(trace_include_sensitive_data=False),
+    )
+    assert reads == []
+    assert result.final_output == "done"
+    assert [item.output for item in result.new_items if item.type == "tool_call_output_item"] == [
+        "unavailable"
+    ]
+    assert result.tool_executions == (ToolExecutionRecord("a", "lookup", "failed"),)
+
+
+@pytest.mark.asyncio
+async def test_tool_status_reports_the_wrapper_result():
+    @function_tool(failure_error_function=lambda ctx, exc: "unavailable")
+    async def lookup(value: int) -> str:
+        pytest.fail("The inner tool should reject the invalid argument.")
+
+    invoke = lookup.on_invoke_tool
+
+    async def wrapper(context: ToolContext[Any], arguments: str) -> Any:
+        return await invoke(context, arguments)
+
+    lookup.on_invoke_tool = wrapper
+    model = _model(get_function_tool_call("lookup", "{}", call_id="a"))
+    result = await Runner.run(Agent(name="a", model=model, tools=[lookup]), "go")
+    assert [item.output for item in result.new_items if item.type == "tool_call_output_item"] == [
+        "unavailable"
+    ]
+    assert result.tool_executions == (ToolExecutionRecord("a", "lookup", "succeeded"),)
+
+
+@pytest.mark.asyncio
+async def test_worker_exception_omits_observations():
     agent = Agent(
         name="a", model=_model(get_function_tool_call("missing", "{}", call_id="private-id"))
     )
@@ -112,9 +215,7 @@ async def test_error_copies_keep_observations_but_pickle_omits_them():
         await Runner.run(agent, "go", run_config=RunConfig(tracing_disabled=True))
     details = error.value.run_data
     assert details is not None
-    expected = (ToolExecutionRecord("private-id", "missing", "rejected", "unknown_tool"),)
-    assert copy.copy(details).tool_executions == expected
-    assert copy.deepcopy(details).tool_executions == expected
+    assert set(vars(details)) == {field.name for field in fields(RunErrorDetails)}
 
     # A worker can send an exception to an older SDK that doesn't know the new types.
     payload = pickle.dumps(error.value)
@@ -123,13 +224,23 @@ async def test_error_copies_keep_observations_but_pickle_omits_them():
     assert b"private-id" not in payload
     restored = pickle.loads(payload)
     assert str(restored) == str(error.value)
-    assert restored.run_data.tool_executions == ()
+    assert not hasattr(restored.run_data, "tool_executions")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streamed", [False, True])
+async def test_result_copies_keep_observations():
+    agent = Agent(name="a", model=_model(get_function_tool_call("missing", "{}", call_id="m")))
+    result = await Runner.run(
+        agent, "go", run_config=RunConfig(tool_not_found_behavior="return_error_to_model")
+    )
+    expected = (ToolExecutionRecord("m", "missing", "rejected", "unknown_tool"),)
+    assert copy.copy(result).tool_executions == expected
+    assert copy.deepcopy(result).tool_executions == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("restore", [False, True])
-async def test_resume_missing_tool_accounts_for_siblings(streamed: bool, restore: bool):
+async def test_resume_missing_tool_accounts_for_siblings(restore: bool):
     @function_tool(needs_approval=True)
     def send() -> str:
         pytest.fail("The missing tool stops the batch before dispatch.")
@@ -155,10 +266,8 @@ async def test_resume_missing_tool_accounts_for_siblings(streamed: bool, restore
         elif item.call_id != "waiting":
             state.approve(item)
     agent.tools = [send]
-    with pytest.raises(ModelBehaviorError, match="Tool removed not found") as error:
-        await _run(agent, streamed, state)
-    assert error.value.run_data is not None
-    assert set(error.value.run_data.tool_executions) == {
+    failed = await _failed_stream(agent, ModelBehaviorError, "Tool removed not found", input=state)
+    assert set(failed.tool_executions) == {
         ToolExecutionRecord("approved", "send", "cancelled"),
         ToolExecutionRecord("missing", "removed", "rejected", "unknown_tool"),
         ToolExecutionRecord("denied", "send", "rejected", "approval"),
@@ -167,31 +276,28 @@ async def test_resume_missing_tool_accounts_for_siblings(streamed: bool, restore
     assert all(record.status == "awaiting_approval" for record in paused.tool_executions)
 
     # Restore the missing tool and change a decision. A second failure must
-    # describe this attempt and leave the first error's snapshot intact.
-    earlier = error.value.run_data.tool_executions
+    # describe this attempt and leave the first stream's snapshot intact.
+    earlier = failed.tool_executions
     agent.tools = [removed]
     decisions = {item.call_id: item for item in state.get_interruptions()}
     state.reject(decisions["approved"])
     state.approve(decisions["denied"])
-    with pytest.raises(ModelBehaviorError, match="Tool send not found") as retry:
-        await _run(agent, streamed, state)
-    assert retry.value.run_data is not None
-    assert set(retry.value.run_data.tool_executions) == {
+    retry = await _failed_stream(agent, ModelBehaviorError, "Tool send not found", input=state)
+    assert set(retry.tool_executions) == {
         ToolExecutionRecord("approved", "send", "rejected", "approval"),
         ToolExecutionRecord("missing", "removed", "cancelled"),
         ToolExecutionRecord("denied", "send", "rejected", "unknown_tool"),
         ToolExecutionRecord("waiting", "send", "awaiting_approval"),
     }
-    assert error.value.run_data.tool_executions == earlier
+    assert failed.tool_executions == earlier
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize("restore", [False, True])
 @pytest.mark.parametrize("removed", ["delegate", "other"])
 @pytest.mark.parametrize("decision", [None, True, False])
 async def test_missing_tool_during_child_approval(
-    streamed: bool, restore: bool, removed: str, decision: bool | None
+    restore: bool, removed: str, decision: bool | None
 ):
     @function_tool(needs_approval=True)
     def confirm() -> str:
@@ -225,18 +331,18 @@ async def test_missing_tool_during_child_approval(
         elif decision is False:
             state.reject(item)
     parent.tools = []
-    with pytest.raises(ModelBehaviorError, match="Tool delegate not found") as initial:
-        await _run(parent, streamed, state)
-    assert initial.value.run_data is not None
-    assert set(initial.value.run_data.tool_executions) == {
+    initial = await _failed_stream(
+        parent, ModelBehaviorError, "Tool delegate not found", input=state
+    )
+    assert set(initial.tool_executions) == {
         ToolExecutionRecord("shared", "delegate", "rejected", "unknown_tool"),
         ToolExecutionRecord("sibling", "other", "rejected", "unknown_tool"),
     }
     parent.tools = [other] if removed == "delegate" else [delegate]
-    with pytest.raises(ModelBehaviorError, match=f"Tool {removed} not found") as error:
-        await _run(parent, streamed, state)
-    assert error.value.run_data is not None
-    records = error.value.run_data.tool_executions
+    failed = await _failed_stream(
+        parent, ModelBehaviorError, f"Tool {removed} not found", input=state
+    )
+    records = failed.tool_executions
     assert len(records) == 2
     if removed == "delegate":
         assert set(records) == {
@@ -430,18 +536,15 @@ async def test_input_guardrail_rejection(tripwire: bool, pre_approval: bool):
     )
     expected = (ToolExecutionRecord("a", "send", "rejected", "input_guardrail"),)
     if tripwire:
-        with pytest.raises(ToolInputGuardrailTripwireTriggered) as exc:
-            await Runner.run(agent, "go", run_config=config)
-        assert exc.value.run_data is not None
-        assert exc.value.run_data.tool_executions == expected
+        stream = await _failed_stream(agent, ToolInputGuardrailTripwireTriggered, run_config=config)
+        assert stream.tool_executions == expected
     else:
         result = await Runner.run(agent, "go", run_config=config)
         assert result.tool_executions == expected
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streamed", [False, True])
-async def test_hook_failure_before_dispatch_keeps_validated_calls(streamed: bool):
+async def test_hook_failure_before_dispatch_keeps_validated_calls():
     class Stop(RunHooks):
         async def on_llm_end(self, context, agent, response):
             raise UserError("stopped")
@@ -455,12 +558,14 @@ async def test_hook_failure_before_dispatch_keeps_validated_calls(streamed: bool
         get_function_tool_call("missing", "{}", "b"),
     )
     config = RunConfig(tool_not_found_behavior="return_error_to_model")
-    with pytest.raises(UserError, match="stopped") as error:
-        await _run(
-            Agent(name="a", model=model, tools=[lookup]), streamed, hooks=Stop(), run_config=config
-        )
-    assert error.value.run_data is not None
-    assert error.value.run_data.tool_executions == (
+    failed = await _failed_stream(
+        Agent(name="a", model=model, tools=[lookup]),
+        UserError,
+        "stopped",
+        hooks=Stop(),
+        run_config=config,
+    )
+    assert failed.tool_executions == (
         ToolExecutionRecord("a", "lookup", "cancelled"),
         ToolExecutionRecord("b", "missing", "rejected", "unknown_tool"),
     )
@@ -511,12 +616,10 @@ async def test_stream_error_observes_parallel_guardrail_cleanup():
         input_guardrails=[broken],
     )
     stream = Runner.run_streamed(agent, "go")
-    with pytest.raises(UserError, match="check unavailable") as error:
+    with pytest.raises(UserError, match="check unavailable"):
         async for _ in stream.stream_events():
             pass
     assert stream.tool_executions == (ToolExecutionRecord("a", "slow", "cancelled"),)
-    assert error.value.run_data is not None
-    assert error.value.run_data.tool_executions == stream.tool_executions
 
 
 @pytest.mark.asyncio
@@ -543,12 +646,10 @@ async def test_input_rejection_between_validation_and_function_dispatch():
         input_guardrails=[reject],
     )
     stream = Runner.run_streamed(agent, "go", hooks=Hooks())
-    with pytest.raises(InputGuardrailTripwireTriggered) as error:
+    with pytest.raises(InputGuardrailTripwireTriggered):
         async for _ in stream.stream_events():
             pass
     assert stream.tool_executions == (ToolExecutionRecord("a", "lookup", "cancelled"),)
-    assert error.value.run_data is not None
-    assert error.value.run_data.tool_executions == stream.tool_executions
 
 
 @pytest.mark.asyncio
@@ -716,10 +817,10 @@ async def test_invalid_reuse_cannot_replace_an_earlier_outcome():
             [get_function_tool_call("missing", "{}", "1")],
         ]
     )
-    with pytest.raises(ModelBehaviorError, match="reused a tool call ID") as exc:
-        await Runner.run(Agent(name="a", model=model, tools=[ready]), "go")
-    assert exc.value.run_data is not None
-    assert exc.value.run_data.tool_executions == (ToolExecutionRecord("1", "ready", "succeeded"),)
+    failed = await _failed_stream(
+        Agent(name="a", model=model, tools=[ready]), ModelBehaviorError, "reused a tool call ID"
+    )
+    assert failed.tool_executions == (ToolExecutionRecord("1", "ready", "succeeded"),)
 
 
 @pytest.mark.asyncio
@@ -731,17 +832,14 @@ async def test_disabled_after_discovery_is_rejected_before_dispatch():
         pytest.fail("The disabled tool must never run")
 
     model = _model(get_function_tool_call("disabled", "{}", "1"))
-    with pytest.raises(ModelBehaviorError, match="currently disabled") as exc:
-        await Runner.run(Agent(name="a", model=model, tools=[disabled]), "go")
-    assert exc.value.run_data is not None
-    assert exc.value.run_data.tool_executions == (
-        ToolExecutionRecord("1", "disabled", "rejected", "disabled"),
+    failed = await _failed_stream(
+        Agent(name="a", model=model, tools=[disabled]), ModelBehaviorError, "currently disabled"
     )
+    assert failed.tool_executions == (ToolExecutionRecord("1", "disabled", "rejected", "disabled"),)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streamed", [False, True])
-async def test_unknown_tool_aborts_the_batch_before_any_function_runs(streamed: bool):
+async def test_unknown_tool_aborts_the_batch_before_any_function_runs():
     @function_tool
     def ready() -> str:
         pytest.fail("The whole batch must stop before invocation")
@@ -752,10 +850,10 @@ async def test_unknown_tool_aborts_the_batch_before_any_function_runs(streamed: 
         get_function_tool_call("ready", "{}", "3"),
         get_function_tool_call("other", "{}", "4"),
     )
-    with pytest.raises(ModelBehaviorError, match="Tool missing not found") as exc:
-        await _run(Agent(name="a", model=model, tools=[ready]), streamed)
-    assert exc.value.run_data is not None
-    assert exc.value.run_data.tool_executions == (
+    failed = await _failed_stream(
+        Agent(name="a", model=model, tools=[ready]), ModelBehaviorError, "Tool missing not found"
+    )
+    assert failed.tool_executions == (
         ToolExecutionRecord("1", "ready", "cancelled"),
         ToolExecutionRecord("2", "missing", "rejected", "unknown_tool"),
         ToolExecutionRecord("3", "ready", "cancelled"),
@@ -764,8 +862,7 @@ async def test_unknown_tool_aborts_the_batch_before_any_function_runs(streamed: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streamed", [False, True])
-async def test_failed_sibling_does_not_hide_unknown_tool(streamed: bool):
+async def test_failed_sibling_does_not_hide_unknown_tool():
     @function_tool(failure_error_function=None)
     def fail() -> str:
         raise ValueError("bad input")
@@ -775,12 +872,13 @@ async def test_failed_sibling_does_not_hide_unknown_tool(streamed: bool):
         get_function_tool_call("fail", "{}", "a"),
     )
     agent = Agent(name="a", model=model, tools=[fail])
-    with pytest.raises(UserError, match="bad input") as exc:
-        await _run(
-            agent, streamed, run_config=RunConfig(tool_not_found_behavior="return_error_to_model")
-        )
-    assert exc.value.run_data is not None
-    assert exc.value.run_data.tool_executions == (
+    failed = await _failed_stream(
+        agent,
+        UserError,
+        "bad input",
+        run_config=RunConfig(tool_not_found_behavior="return_error_to_model"),
+    )
+    assert failed.tool_executions == (
         ToolExecutionRecord("m", "missing", "rejected", "unknown_tool"),
         ToolExecutionRecord("a", "fail", "failed"),
     )

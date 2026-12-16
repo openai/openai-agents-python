@@ -737,7 +737,7 @@ class _FailureHandlingFunctionToolInvoker:
             self._on_handled_error(self._function_tool, e, input, ctx)
             if observation is not None:
                 observation.status = (
-                    "cancelled" if isinstance(e, MCPToolCancellationError) else "failed"
+                    "cancelled" if issubclass(type(e), MCPToolCancellationError) else "failed"
                 )
             return result
 

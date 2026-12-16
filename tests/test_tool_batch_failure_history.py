@@ -139,18 +139,19 @@ async def test_completed_sibling_survives_tool_batch_failure(failure: str, strea
         expected += ["function_call_output:ticket"]
         assert isinstance(caught.value, AgentsException)
         assert caught.value.run_data is not None
-        expected_email = {
-            "input": ToolExecutionRecord("email", "send_email", "rejected", "input_guardrail"),
-            "output": ToolExecutionRecord("email", "send_email", "rejected", "output_guardrail"),
-            "handler": ToolExecutionRecord("email", "send_email", "failed"),
-            "hook": ToolExecutionRecord("email", "send_email", "failed"),
-        }[failure]
-        assert caught.value.run_data.tool_executions == (
-            expected_email,
-            ToolExecutionRecord("ticket", "create_ticket", "succeeded"),
-        )
         if result is not None:
-            assert result.tool_executions == caught.value.run_data.tool_executions
+            expected_email = {
+                "input": ToolExecutionRecord("email", "send_email", "rejected", "input_guardrail"),
+                "output": ToolExecutionRecord(
+                    "email", "send_email", "rejected", "output_guardrail"
+                ),
+                "handler": ToolExecutionRecord("email", "send_email", "failed"),
+                "hook": ToolExecutionRecord("email", "send_email", "failed"),
+            }[failure]
+            assert result.tool_executions == (
+                expected_email,
+                ToolExecutionRecord("ticket", "create_ticket", "succeeded"),
+            )
         assert any(
             decision.output.output_info == "input accepted"
             for decision in caught.value.run_data.tool_input_guardrail_results

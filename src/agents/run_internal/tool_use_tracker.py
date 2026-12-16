@@ -62,7 +62,7 @@ class _ToolExecutions:
         )
 
     def __reduce__(self) -> tuple[type[None], tuple[()]]:
-        # An older SDK must be able to unpickle a worker's exception without these types.
+        # Older SDKs can unpickle run state without importing the record types.
         return type(None), ()
 
     def __copy__(self) -> _ToolExecutions:

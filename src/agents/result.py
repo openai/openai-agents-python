@@ -463,9 +463,12 @@ class RunResultBase(abc.ABC):
         """Return the latest observation for each function call in this run.
 
         The snapshot includes calls awaiting approval. It excludes calls made
-        by nested agents. Drain the stream before reading its final snapshot.
-        In-memory resumes keep earlier observations. JSON checkpoints and
-        pickled results omit them. Save this tuple separately if needed.
+        by nested agents. In-memory resumes keep earlier observations.
+        JSON checkpoints omit them. Save this tuple separately if needed.
+
+        For a streamed run, read the result after the stream ends or raises.
+        If `Runner.run()` raises, there is no result. Exceptions do not
+        include these records.
         """
         executions = getattr(self, "_tool_executions", None)
         return executions.snapshot() if executions is not None else ()
@@ -1239,7 +1242,7 @@ class RunResultStreaming(RunResultBase):
             last_agent = self.last_agent
         except AgentsException:
             return None
-        details = RunErrorDetails(
+        return RunErrorDetails(
             input=self.input,
             new_items=self.new_items,
             raw_responses=self.raw_responses,
@@ -1250,10 +1253,6 @@ class RunResultStreaming(RunResultBase):
             tool_input_guardrail_results=self.tool_input_guardrail_results,
             tool_output_guardrail_results=self.tool_output_guardrail_results,
         )
-        # A guardrail may build these details before the tool batch finishes cleanup.
-        if getattr(self, "_tool_executions", None) is not None:
-            details._set_tool_executions(self._tool_executions)
-        return details
 
     def _check_errors(self):
         if (

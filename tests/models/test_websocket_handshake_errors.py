@@ -15,11 +15,17 @@ from typing import Any
 
 import httpx2
 import pytest
-from openai import AsyncOpenAI
+from openai import AsyncAzureOpenAI, AsyncOpenAI
 from openai.types.responses import Response
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.client import ClientProtocol
-from websockets.exceptions import InvalidMessage, InvalidStatus, InvalidURI
+from websockets.exceptions import (
+    InvalidHeaderValue,
+    InvalidMessage,
+    InvalidProxy,
+    InvalidStatus,
+    InvalidURI,
+)
 from websockets.uri import parse_uri
 
 from agents import ModelSettings, ModelTracing
@@ -89,6 +95,12 @@ async def _call(surface: str, client: AsyncOpenAI, sessions: list[Any]) -> None:
             handoffs=[],
             tracing=ModelTracing.DISABLED,
         )
+    elif surface == "tts":
+        pytest.importorskip("numpy")
+        from agents.voice import OpenAIVoiceModelProvider, TTSModelSettings
+
+        model = OpenAIVoiceModelProvider(openai_client=client).get_tts_model(None)
+        _ = [chunk async for chunk in model.run("hello", TTSModelSettings())]
     elif surface == "realtime":
         await OpenAIRealtimeWebSocketModel().connect({"api_key": _LABEL})
     else:
@@ -153,7 +165,16 @@ def _assert_no_owned_handshake_material(error: BaseException) -> None:
         while traceback is not None:
             frame = traceback.tb_frame
             owner = frame.f_globals.get("__name__", "")
-            if owner.startswith(("agents.", "websockets.", "asyncio.")) or owner in (
+            if owner.startswith(
+                (
+                    "agents.",
+                    "websockets.",
+                    "asyncio.",
+                    "openai.resources.realtime.",
+                    "openai.lib.",
+                )
+            ) or owner in (
+                "collections.abc",
                 "ssl",
                 "socket",
             ):
@@ -162,7 +183,7 @@ def _assert_no_owned_handshake_material(error: BaseException) -> None:
             traceback = traceback.tb_next
 
 
-@pytest.mark.parametrize("surface", ["responses", "realtime", "stt"])
+@pytest.mark.parametrize("surface", ["responses", "realtime", "stt", "tts"])
 @pytest.mark.parametrize("mode", ["status", "eof", "malformed"])
 async def test_public_handshake_failures_preserve_errors_without_owned_credentials(
     surface, mode, client, monkeypatch
@@ -199,7 +220,7 @@ async def test_public_handshake_failures_preserve_errors_without_owned_credentia
     _assert_no_owned_handshake_material(error)
 
 
-@pytest.mark.parametrize("surface", ["responses", "realtime", "stt"])
+@pytest.mark.parametrize("surface", ["responses", "realtime", "stt", "tts"])
 async def test_public_handshake_cancellation_preserves_task_and_message(
     surface, client, monkeypatch
 ):
@@ -242,7 +263,7 @@ async def test_public_handshake_cancellation_preserves_task_and_message(
         await asyncio.gather(operation, ready, return_exceptions=True)
 
 
-@pytest.mark.parametrize("surface", ["responses", "realtime", "stt"])
+@pytest.mark.parametrize("surface", ["responses", "realtime", "stt", "tts"])
 async def test_public_handshake_timeout_preserves_native_cancellation_cause(
     surface, client, monkeypatch
 ):
@@ -282,7 +303,7 @@ async def test_public_handshake_timeout_preserves_native_cancellation_cause(
     _assert_no_owned_handshake_material(caught.value)
 
 
-@pytest.mark.parametrize("surface", ["responses", "realtime", "stt"])
+@pytest.mark.parametrize("surface", ["responses", "realtime", "stt", "tts"])
 async def test_public_tls_failure_preserves_native_diagnostics(surface, client, monkeypatch):
     error = ssl.SSLCertVerificationError(1, "SYNTHETIC certificate failure")
     error.verify_code = 62
@@ -307,7 +328,7 @@ async def test_public_tls_failure_preserves_native_diagnostics(surface, client, 
     _assert_no_owned_handshake_material(error)
 
 
-@pytest.mark.parametrize("surface", ["responses", "realtime", "stt"])
+@pytest.mark.parametrize("surface", ["responses", "realtime", "stt", "tts"])
 async def test_callback_failure_preserves_application_traceback_and_prior_cause(
     surface, client, monkeypatch
 ):
@@ -348,7 +369,7 @@ async def test_callback_failure_preserves_application_traceback_and_prior_cause(
     assert state == {"benign": "SYNTHETIC_CALLER_STATE"}
 
 
-@pytest.mark.parametrize("surface", ["responses", "realtime", "stt"])
+@pytest.mark.parametrize("surface", ["responses", "realtime", "stt", "tts"])
 async def test_connection_constructor_failure_has_no_owned_authorization_locals(surface, client):
     client.websocket_base_url = "ftp://example.invalid/synthetic"
     with pytest.raises(InvalidURI) as caught:
@@ -358,12 +379,62 @@ async def test_connection_constructor_failure_has_no_owned_authorization_locals(
             )
         else:
             await _call(surface, client, [])
-    if surface == "responses":
+    if surface in ("responses", "tts"):
         assert caught.value.uri == "<redacted endpoint>"
         assert caught.value.msg == "scheme isn't ws or wss"
         assert caught.value.args == (caught.value.uri, caught.value.msg)
     else:
         assert caught.value.uri.startswith("ftp://example.invalid/")
+    _assert_no_owned_handshake_material(caught.value)
+
+
+async def test_tts_rejected_header_redacts_credentials(client, monkeypatch):
+    async def acquire(_connector):
+        return _Handshake("status")
+
+    _replace_acquisition(monkeypatch, acquire)
+    # A lone surrogate fails header validation on websockets 17 or UTF-8 encoding on 15–16.
+    client.api_key = _LABEL + "\ud800"
+    with pytest.raises((InvalidHeaderValue, UnicodeEncodeError)) as caught:
+        await _call("tts", client, [])
+    error = caught.value
+    assert _LABEL not in str(error)
+    assert not _contains_label(error.args, set())
+    assert not _contains_label(vars(error), set())
+    _assert_no_owned_handshake_material(error)
+
+
+async def test_tts_invalid_azure_endpoint_drops_owned_auth_locals():
+    async with AsyncAzureOpenAI(
+        api_key=_LABEL,
+        azure_endpoint="https://example.invalid",
+        api_version="2025-04-01-preview",
+        websocket_base_url="wss://example.invalid:badport",
+        http_client=httpx2.AsyncClient(trust_env=False),
+    ) as client:
+        with pytest.raises(httpx2.InvalidURL) as caught:
+            await _call("tts", client, [])
+        _assert_no_owned_handshake_material(caught.value)
+
+
+async def test_tts_rejected_endpoint_redacts_query(client):
+    client.websocket_base_url = "wss://example.invalid/v1#invalid"
+    client = client.with_options(default_query={"token": _LABEL})
+    with pytest.raises(InvalidURI) as caught:
+        await _call("tts", client, [])
+    assert _LABEL not in str(caught.value)
+    assert caught.value.uri == "<redacted endpoint>"
+    _assert_no_owned_handshake_material(caught.value)
+
+
+async def test_tts_rejected_proxy_redacts_credentials(client, monkeypatch):
+    monkeypatch.setenv("wss_proxy", f"https://user:{_LABEL}@example.invalid/path")
+    monkeypatch.setenv("no_proxy", "")
+    with pytest.raises(InvalidProxy) as caught:
+        await _call("tts", client, [])
+    assert _LABEL not in str(caught.value)
+    assert caught.value.proxy == "<redacted proxy>"
+    assert caught.value.args == (caught.value.proxy, caught.value.msg)
     _assert_no_owned_handshake_material(caught.value)
 
 

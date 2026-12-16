@@ -574,13 +574,6 @@
   ],
   "public_properties": [
     {
-      "class_name": "RunErrorDetails",
-      "module": "agents.exceptions",
-      "names": [
-        "tool_executions"
-      ]
-    },
-    {
       "class_name": "RunResult",
       "module": "agents.result",
       "names": [
