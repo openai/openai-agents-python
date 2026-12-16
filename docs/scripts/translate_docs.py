@@ -727,23 +727,49 @@ def model_references(markdown: str) -> Counter[str]:
     return Counter(MODEL_ID.findall(markdown))
 
 
+# Keep the offline check bounded without limiting the pages that can be published.
+MODEL_CHECK_MAX_BYTES = 1024 * 1024
+
+
+def _warning_path(path: Path) -> str:
+    return str(path).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _reject_links(path: Path) -> None:
+    for part in (*reversed(path.parents), path):
+        if part.is_symlink():
+            raise SystemExit(f"Unsafe documentation path {str(part)!r}: unexpected symlink.")
+
+
+def _checked_model_references(path: Path) -> Counter[str] | None:
+    _reject_links(path)
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise SystemExit(f"Unsafe documentation path {str(path)!r}: expected a regular file.")
+    with path.open("rb") as page:
+        data = page.read(MODEL_CHECK_MAX_BYTES + 1)
+    if len(data) > MODEL_CHECK_MAX_BYTES:
+        print(f"::warning::Skipping model check for {_warning_path(path)}. Page exceeds 1 MiB.")
+        return None
+    return model_references(data.decode("utf-8"))
+
+
 def check_models() -> None:
     """Warn on drift in existing translations without delaying English publication."""
     root = Path(source_dir)
+    _reject_links(root)
     for source in sorted(root.rglob("*.md")):
         relative = source.relative_to(root)
         if relative.parts[0] in languages or "ref" in relative.parts:
             continue
-        expected = model_references(source.read_text(encoding="utf-8"))
+        expected = _checked_model_references(source)
         for lang in languages:
             target = root / lang / relative
-            if not target.is_file():
-                continue
-            actual = model_references(target.read_text(encoding="utf-8"))
-            if expected != actual:
-                label = str(target).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            actual = _checked_model_references(target)
+            if expected is not None and actual is not None and expected != actual:
                 print(
-                    f"::warning::Model drift in {label}. "
+                    f"::warning::Model drift in {_warning_path(target)}. "
                     f"Missing {dict(expected - actual)}, extra {dict(actual - expected)}."
                 )
 
