@@ -114,6 +114,10 @@ class SharedContext(Generic[TContext]):
         This method never reads memory. It includes each skill once, in order, and raises
         ValueError for an unknown name. An empty selection leaves the text unchanged.
 
+        If the lookup already determined the next step, select a skill that names the
+        action and says when to take it. Keep standing rules in the agent's instructions.
+        A skill guides the model. Enforce required steps and consent in application code.
+
         Unlike instructions, tool results can be shown to the user, saved and replayed.
         Return only text and skills safe to share. Recheck permissions before acting.
         """
