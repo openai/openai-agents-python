@@ -1,13 +1,24 @@
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from traceback import walk_tb
 from typing import Any
 
 import anyio
 import httpx2
 import pytest
-from a2a.types import AgentCard, AgentInterface, Message, Part, Task, TaskState
+from a2a.types import (
+    AgentCard,
+    AgentInterface,
+    CancelTaskRequest,
+    GetTaskRequest,
+    Message,
+    Part,
+    SendMessageRequest,
+    Task,
+    TaskState,
+)
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.struct_pb2 import Value
 
@@ -53,6 +64,106 @@ def envelope(request: httpx2.Request, result: dict[str, Any]) -> httpx2.Response
 
 def task(state: str = "INPUT_REQUIRED") -> dict[str, Any]:
     return {"id": "t", "contextId": "c", "status": {"state": f"TASK_STATE_{state}"}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["task", "message", "card"])
+async def test_nested_peer_data_preserves_long_keys_without_copying_each_level(kind: str) -> None:
+    import tracemalloc
+
+    key = "k" * 60_000
+    leaf: dict[str, Any] = {"items": [None, True, 3.5, "ok", {}, []]}
+    value: Any = leaf
+    for _ in range(400):
+        value = [value]
+    metadata = {key: value}
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "GET":
+            card = MessageToDict(CARD)
+            card["capabilities"] = {"extensions": [{"uri": "urn:test", "params": metadata}]}
+            return httpx2.Response(200, json=card)
+        if kind == "task":
+            return envelope(request, {**task(), "metadata": metadata})
+        part = {"data": [metadata]}
+        message = {"role": "ROLE_AGENT", "messageId": "r", "parts": [part]}
+        return envelope(request, {"message": message})
+
+    transport = httpx2.MockTransport(handle)
+    async with httpx2.AsyncClient(transport=transport) as http:
+        measure = not tracemalloc.is_tracing()
+        if measure:
+            tracemalloc.start()
+        try:
+            reply: AgentCard | Task | Message
+            if kind == "card":
+                client = A2AClient(rpc_url=URL, card_url=URL + "/card", card_http_client=http)
+                reply = await client.discover()
+            else:
+                client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+                reply = (
+                    await client.get_task("t")
+                    if kind == "task"
+                    else await client.send_message("stock")
+                )
+            if measure:
+                # A copy of the key at each level alone would use over 22 MiB for this 60 KiB reply.
+                assert tracemalloc.get_traced_memory()[1] < 4 * 1024 * 1024
+        finally:
+            if measure:
+                tracemalloc.stop()
+
+    if isinstance(reply, AgentCard):
+        result = reply.capabilities.extensions[0].params
+    elif isinstance(reply, Task):
+        result = reply.metadata
+    else:
+        result = reply.parts[0].data.list_value.values[0].struct_value
+    assert list(result) == [key]
+    nested = result.fields[key]
+    for _ in range(400):
+        assert len(nested.list_value.values) == 1
+        nested = nested.list_value.values[0]
+    assert MessageToDict(nested) == leaf
+
+
+@pytest.mark.asyncio
+async def test_structured_reply_rejects_conflicting_part_content() -> None:
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        part = {"text": "seven", "data": {"private": 7}}
+        message = {"role": "ROLE_AGENT", "messageId": "r", "parts": [part]}
+        return envelope(request, {"message": message})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        with pytest.raises(A2AError) as error:
+            await A2AClient(rpc_url=URL, card=CARD, http_client=http).send_message("stock")
+        assert error.value.reason == "protocol" and error.value.outcome_unknown
+        assert error.value.__context__ is None and "private" not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "last", "present"),
+    [(None, {}, True), (None, "", True), ({}, None, False)],
+)
+async def test_card_security_maps_keep_nested_values_and_field_aliases(
+    first: object, last: object, present: bool
+) -> None:
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        card = MessageToDict(CARD)
+        card["security_schemes"] = {"old": {}}
+        card["securitySchemes"] = {
+            "current": {"api_key_security_scheme": first, "apiKeySecurityScheme": last}
+        }
+        card["security_requirements"] = [{"schemes": {"current": {"list": ["read", "write"]}}}]
+        return httpx2.Response(200, json=card)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card_url=URL + "/card", card_http_client=http)
+        result = await client.discover()
+        assert list(result.security_schemes) == ["current"]
+        assert result.security_schemes["current"].HasField("api_key_security_scheme") is present
+        assert list(result.security_requirements[0].schemes["current"].list) == ["read", "write"]
 
 
 @pytest.mark.asyncio
@@ -188,6 +299,305 @@ async def test_deadline_and_request_bound() -> None:
             await client.send_message("stock")
         assert error.value.outcome_unknown
         assert calls == [0.05]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content, options",
+    [
+        pytest.param("\x00" * 65536 + "🐍", {}, id="text"),
+        pytest.param([Part(raw=b"x" * 1024)] * 64, {}, id="parts"),
+        pytest.param([Part(text="ok", metadata={"nested": ["x" * 1024] * 64})], {}, id="metadata"),
+        pytest.param("ok", {"accepted_output_modes": ["x" * 1024] * 64}, id="modes"),
+        pytest.param("x" * 32768, {"message_id": "y" * 32768}, id="message-id"),
+    ],
+)
+async def test_oversized_continuation_stops_before_preflight(
+    content: str | list[Part], options: dict[str, Any]
+) -> None:
+    calls = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        calls.append(json.loads(request.content)["method"])
+        return envelope(request, task())
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+        with pytest.raises(A2AError, match="exceeds 64 KiB") as error:
+            await client.continue_task(content, task_id="t", **options)
+        assert error.value.reason == "request" and not error.value.outcome_unknown
+        assert error.value.__context__ is None
+        assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_send_snapshots_each_part_before_advancing_the_sequence() -> None:
+    class ReusedPart(list[Part]):
+        visits = 0
+
+        def __iter__(self) -> Iterator[Part]:
+            current = Part()
+            for part in super().__iter__():
+                self.visits += 1
+                current.text = part.text
+                yield current
+
+    sent = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.extend(json.loads(request.content)["params"]["message"]["parts"])
+        return envelope(request, {"task": task()})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+        await client.send_message(ReusedPart([Part(text="one"), Part(text="two")]))
+        oversized = ReusedPart([Part(text=" " * 65536)] * 3 + [Part(text="ok")])
+        with pytest.raises(A2AError, match="exceeds 64 KiB"):
+            await client.send_message(oversized)
+        assert oversized.visits == 1
+        with pytest.raises(ValueError, match="nonempty message content") as error:
+            await client.send_message(ReusedPart([Part(text=" " * 65537)]))
+        # A saved validation error must not hold the extra Part generated during iteration.
+        assert not any(isinstance(item, Part) for item in _client_locals(error.value))
+        assert sent == [{"text": "one"}, {"text": "two"}]
+
+
+def _client_locals(error: BaseException) -> Iterator[Any]:
+    # A caller may retain the error, including every local variable on the traceback.
+    for frame, _ in walk_tb(error.__traceback__):
+        if frame.f_globals["__name__"] == A2AClient.__module__:
+            yield from frame.f_locals.values()
+
+
+@pytest.mark.asyncio
+async def test_saved_errors_release_the_copied_request() -> None:
+    stopped = asyncio.CancelledError()
+
+    class InterruptedParts(list[Part]):
+        def __iter__(self) -> Iterator[Part]:
+            yield from super().__iter__()
+            raise stopped
+
+    calls = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request)
+        return envelope(request, task())
+
+    value = Value()
+    value.list_value.values.add().struct_value.SetInParent()
+    value.list_value.values.add().list_value.extend([1, 2])
+    first = Part(data=value)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+        with pytest.raises(ValueError, match="nonempty message content") as invalid:
+            await client.send_message([first, Part()])
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await client.continue_task(InterruptedParts([first]), task_id="t")
+        with pytest.raises(A2AError, match="exceeds 64 KiB") as early:
+            await client.send_message([first, Part(text="x" * 65537)])
+        with pytest.raises(A2AError, match="exceeds 64 KiB") as encoded:
+            await client.send_message([first, Part(text="\x00" * 12000)])
+        with pytest.raises(A2AError, match="exceeds 64 KiB") as text:
+            await client.send_message("🐍" * 65536)
+        assert cancelled.value is stopped
+        assert not calls
+        assert first.data == value
+        for error in (invalid.value, cancelled.value, early.value, encoded.value, text.value):
+            assert not any(
+                isinstance(item, (Message, SendMessageRequest)) for item in _client_locals(error)
+            )
+        assert not any(
+            isinstance(item, list) and item and isinstance(item[0], Part)
+            for item in _client_locals(text.value)
+        )
+        for bad_task in (Task(id=" " * 65537), Task(id="t", context_id=" " * 65537)):
+            with pytest.raises(ValueError, match="nonempty identifier") as blank:
+                await client.refresh_task(bad_task)
+            assert not any(
+                isinstance(item, str) and len(item) > 65536 for item in _client_locals(blank.value)
+            )
+        assert not calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "methods"),
+    [
+        ("send", ["SendMessage"]),
+        ("read", ["GetTask"]),
+        ("preflight", ["GetTask"]),
+        ("continue", ["GetTask", "SendMessage"]),
+        ("refresh", ["GetTask"]),
+        ("cancel", ["CancelTask"]),
+    ],
+)
+async def test_transport_cancellation_releases_copies(operation: str, methods: list[str]) -> None:
+    calls = []
+    started = asyncio.Event()
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        calls.append(json.loads(request.content)["method"])
+        if operation == "continue" and len(calls) == 1:
+            return envelope(request, task())
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("The client should propagate cancellation")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+        if operation == "send":
+            call = client.send_message("stock")
+        elif operation == "read":
+            call = client.get_task("t")
+        elif operation == "refresh":
+            call = client.refresh_task(Task(id="🐍" * 16000, context_id="x" * 65537))
+        elif operation == "cancel":
+            call = client.cancel_task("t")
+        else:
+            assert operation in ("preflight", "continue")
+            call = client.continue_task("stock", task_id="t")
+        pending = asyncio.create_task(call)
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+        finally:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError) as cancelled:
+                await pending
+        assert calls == methods and not http.is_closed
+        for item in _client_locals(cancelled.value):
+            assert not isinstance(
+                item, (Message, SendMessageRequest, CancelTaskRequest, GetTaskRequest)
+            )
+            assert not (isinstance(item, str) and len(item) >= 16000)
+            if operation == "continue":
+                assert not isinstance(item, Task)
+
+
+@pytest.mark.asyncio
+async def test_send_checks_the_parts_yielded_when_a_sequence_changes_size() -> None:
+    class ShrinkingParts(list[Part]):
+        def __iter__(self) -> Iterator[Part]:
+            del self[1:]
+            return super().__iter__()
+
+    class GrowingParts(list[Part]):
+        def __iter__(self) -> Iterator[Part]:
+            if len(self) == 1:
+                self.append(Part(text="ok"))
+            return super().__iter__()
+
+    sent = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        rpc = json.loads(request.content)
+        if rpc["method"] == "GetTask":
+            return envelope(request, task())
+        sent.append(rpc["params"]["message"]["parts"])
+        return envelope(request, {"task": task()})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+        with pytest.raises(ValueError, match="nonempty message content"):
+            await client.send_message(ShrinkingParts([Part(text=" "), Part(text="ok")]))
+        await client.continue_task(ShrinkingParts([Part(text="ok")] * 16384), task_id="t")
+        await client.send_message(GrowingParts([Part(text=" ")]))
+        assert sent == [[{"text": "ok"}], [{"text": " "}, {"text": "ok"}]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(Part(text="x" * 65537), id="text"),
+        pytest.param(Part(raw=b"x" * 65537), id="raw"),
+        pytest.param(Part(text="ok", filename="x" * 65537), id="filename"),
+        pytest.param(Part(text="ok", media_type="x" * 65537), id="media-type"),
+        pytest.param(Part(text="ok", metadata={"x" * 65537: True}), id="key"),
+        pytest.param(Part(text="ok", metadata={"nested": ["x" * 65537]}), id="nested-value"),
+        pytest.param(Task(id="x" * 65537), id="task-id"),
+        pytest.param(Task(id="🐍" * 16384), id="encoded-task-id"),
+        pytest.param(AgentCard(default_output_modes=["x" * 65537]), id="output-mode"),
+    ],
+)
+async def test_oversized_protobuf_fields_are_released_on_error(
+    value: Part | Task | AgentCard,
+) -> None:
+    calls = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request)
+        return envelope(request, task())
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+        with pytest.raises(A2AError, match="exceeds 64 KiB") as error:
+            if isinstance(value, Task):
+                await client.refresh_task(value)
+            elif isinstance(value, AgentCard):
+                await client.send_message("ok", accepted_output_modes=value.default_output_modes)
+            else:
+                await client.send_message([value])
+        assert calls == []
+        assert error.value.reason == "request" and not error.value.outcome_unknown
+        assert error.value.__context__ is None and error.value.__cause__ is None
+        # Saving the exception must not keep a second copy of a large protobuf scalar alive.
+        assert not any(
+            isinstance(item, (str, bytes)) and len(item) >= 16384
+            for item in _client_locals(error.value)
+        )
+
+
+@pytest.mark.asyncio
+async def test_nested_part_omits_unknown_binary_fields_without_changing_input() -> None:
+    sent = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.extend(json.loads(request.content)["params"]["message"]["parts"])
+        return envelope(request, {"task": task()})
+
+    data = {"sites": [{"name": "east", "tags": []}, None, {}, False]}
+    part = Part(metadata={"priority": 1})
+    part.data.struct_value.update(data)
+    # Field 100 carries 65,536 bytes that have no representation in the JSON request.
+    unknown = b"\xa2\x06\x80\x80\x04" + b"x" * 65536
+    part.MergeFromString(unknown)
+    part.data.struct_value.fields["sites"].MergeFromString(unknown)
+    original = part.SerializeToString(deterministic=True)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+        await client.send_message([part])
+    assert sent == [{"data": data, "metadata": {"priority": 1}}]
+    assert part.SerializeToString(deterministic=True) == original
+
+
+@pytest.mark.asyncio
+async def test_request_limit_uses_serialized_json_bytes() -> None:
+    bodies = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(request.content)
+        return envelope(request, {"task": task()})
+
+    # The protobuf representation of these numbers is larger than the JSON request.
+    value = Value()
+    value.list_value.extend([0] * 10000)
+    assert value.ByteSize() > 65536
+    parts = [Part(data=value), Part(text="\x00🐍")]
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+        await client.send_message(parts)
+        parts[1].text += "x" * (65536 - len(bodies[0]))
+        await client.send_message(parts)
+        assert len(bodies[1]) == 65536
+        assert json.loads(bodies[1])["params"]["message"]["parts"] == [
+            {"data": [0] * 10000},
+            {"text": parts[1].text},
+        ]
+        parts[1].text += "x"
+        with pytest.raises(A2AError, match="exceeds 64 KiB"):
+            await client.send_message(parts)
+        assert len(bodies) == 2
 
 
 @pytest.mark.asyncio
