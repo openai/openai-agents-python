@@ -3597,6 +3597,39 @@ async def test_rejected_child_with_an_unreported_attempt(
     assert (usage.requests, [u.total_tokens for u in usage.request_usage_entries]) == expected
 
 
+async def test_stream_wrapper_omits_confirmed_usage(tmp_path: Path) -> None:
+    class Wrapper(OpenAIResponsesModel):
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            async for event in super().stream_response(*args, **kwargs):
+                if isinstance(event, ResponseCompletedEvent):
+                    event = ResponseCompletedEvent.model_validate(
+                        event.model_dump(exclude={"response": {"usage"}})
+                    )
+                yield event
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        counts = Usage(requests=1, input_tokens=7, output_tokens=5, total_tokens=12)
+        response = get_response_obj([assistant_message("answer")], usage=counts)
+        response.status = "completed"
+        return _as_stream(response.model_dump(mode="json"))
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        child = Agent[Any](name="Child", model=Wrapper("test", client)).as_tool(
+            "lookup", "Look up", on_stream=lambda _: None, failure_error_function=None
+        )
+        usage = await _parent_usage(tmp_path, child)
+
+    assert (usage.requests, usage.input_tokens, usage.output_tokens, usage.total_tokens) == (
+        3,
+        7,
+        5,
+        12,
+    )
+    assert [entry.total_tokens for entry in usage.request_usage_entries] == [12]
+
+
 @pytest.mark.parametrize("answer", ["arriving", "  "])
 @pytest.mark.parametrize("source", ["chat", "responses", "responses_extra", "synthetic"])
 async def test_copied_completion_without_usage_counts_only_confirmed_requests(
@@ -4378,6 +4411,8 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_refusal", True, False),
         ("terminal_summary_text", False, False),
         ("terminal_summary_part", True, False),
+        ("terminal_summary_interrupted", False, False),
+        ("terminal_summary_done", False, True),
         ("terminal_summary_snapshot", False, False),
         ("terminal_summary_item", False, False),
         ("terminal_summary_match", True, True),
@@ -4783,11 +4818,17 @@ async def test_child_stream_requires_one_consistent_tool_completion(
             variants[case] = [
                 {**slot, "type": "response.reasoning_summary_text.done", "text": first_part["text"]}
             ]
-        elif case == "terminal_summary_part":
-            variants[case] = [
-                {**slot, "type": "response.reasoning_summary_part.done", "part": next_part}
-            ]
-            reasoning["summary"] = [first_part]
+        elif case in (
+            "terminal_summary_part",
+            "terminal_summary_interrupted",
+            "terminal_summary_done",
+        ):
+            event = {**slot, "type": "response.reasoning_summary_part.done", "part": next_part}
+            if case == "terminal_summary_part":
+                reasoning["summary"] = [first_part]
+            elif case == "terminal_summary_interrupted":
+                event["status"] = "incomplete"
+            variants[case] = [event]
         elif case == "terminal_summary_snapshot":
             earlier = {**reasoning, "summary": [first_part]}
             variants[case] = [{**snapshot, "response": {**terminal, "output": [earlier]}}]

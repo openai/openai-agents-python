@@ -2490,7 +2490,7 @@ def _stream_usage(response: Response, settings: ModelSettings) -> Usage:
 
     if check is not None and _REQUEST_WITHOUT_USAGE_ATTR not in vars(response):
         # A same-named JSON extra is not an adapter's request count.
-        return Usage(requests=confirmed.requests if confirmed is not None else 0)
+        return copy.deepcopy(confirmed) if confirmed is not None else Usage()
     return Usage(requests=_requests_for_response_without_usage(response))
 
 

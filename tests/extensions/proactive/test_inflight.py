@@ -37,7 +37,7 @@ from openai.types.responses.response_output_item import (
     McpApprovalRequest,
     McpCall,
 )
-from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
+from pydantic import BaseModel, ConfigDict, TypeAdapter, field_serializer, field_validator
 
 from agents import (
     Agent,
@@ -945,6 +945,60 @@ async def test_late_shell_result_must_be_the_first_for_its_call(tmp_path: Path, 
     assert effects == (["waiting"] if hosted else ["shell"])
     assert len(model.calls) == 2
     assert caught.value.run_data is None and not await app.history(OWNER, "chat")
+
+
+@pytest.mark.parametrize("case", ["same_batch", "pending", "wrong_result", "delayed"])
+async def test_unreplayed_hosted_call_reserves_its_id(tmp_path: Path, case: str) -> None:
+    # Older OpenAI clients don't include clock and video records in ResponseOutputItem.
+    pytest.importorskip("openai.types.responses.response_clock_call")
+    item = TypeAdapter(TResponseOutputItem)
+    call = item.validate_python({"type": "clock_call", "id": "clock", "call_id": "time"})
+    result = item.validate_python(
+        {"type": "clock_call_output", "id": "answer", "call_id": "time", "output": "08:20"}
+    )
+    effects: list[str] = []
+
+    @function_tool
+    def record(step: str) -> str:
+        effects.append(step)
+        return "ok"
+
+    first = function_call("record", {"step": "first"}, call_id="one")
+    next_call = function_call("record", {"step": "next"}, call_id="two")
+    collision = function_call("record", {"step": "collision"}, call_id="time")
+    steps: list[list[TResponseOutputItem]] = [[call, first], [result, next_call]]
+    if case == "same_batch":
+        steps = [[result, collision]]
+    elif case == "pending":
+        steps[1] = [collision]
+    elif case == "wrong_result":
+        steps[1][0] = item.validate_python(
+            {
+                "type": "video_read_call_output",
+                "id": "video",
+                "call_id": "time",
+                "execution": "server",
+                "status": "completed",
+            }
+        )
+    model = ScriptedModel([*steps, [assistant_message("done")]])
+    app = Assistant(tmp_path / "state")
+    turn = app.run(
+        Agent(name="Worker", tools=[record], model=model),
+        "Check time",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+    )
+    if case == "delayed":
+        assert (await turn).output == "done"
+        assert effects == ["first", "next"]
+        model.assert_complete()
+        return
+    with pytest.raises(ModelBehaviorError):
+        await turn
+    assert effects == ([] if case == "same_batch" else ["first"])
+    assert not await app.history(OWNER, "chat")
 
 
 @pytest.mark.parametrize("reuse", ["result", "local", "pending", "search", "same_batch"])

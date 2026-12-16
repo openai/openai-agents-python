@@ -63,9 +63,9 @@ class AgentToolUseTracker:
         self.models: list[Model] = []
 
     @cached_property
-    def provider_result_ids(self) -> set[str]:
-        """Reserve named results only within this checked run, including items not replayed."""
-        return set()
+    def provider_tool_ids(self) -> dict[str, str]:
+        """Map call IDs to unreplayed calls or their results for this checked run only."""
+        return {}
 
     def record_model(self, model: Model) -> None:
         if not any(existing is model for existing in self.models):

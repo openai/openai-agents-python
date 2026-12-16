@@ -1134,6 +1134,8 @@ class _CheckedStreamOutput:
             if event.type == "response.reasoning_summary_text.done":
                 self._record_part(index, event.summary_index, ("summary_text", event.text))
             elif event.type == "response.reasoning_summary_part.done":
+                if getattr(event, "status", None) == "incomplete":
+                    self.incomplete = True
                 self._record_part(index, event.summary_index, ("summary_text", event.part.text))
             else:
                 part = _message_part(

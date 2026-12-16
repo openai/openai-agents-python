@@ -82,7 +82,7 @@ T = TypeVar("T")
 __all__ = [
     "execute_mcp_approval_requests",
     "_build_tool_output_index",
-    "_checked_provider_results",
+    "_checked_provider_items",
     "_dedupe_tool_call_items",
     "_dedupe_processed_response_invocations",
     "_register_tool_call_items",
@@ -369,6 +369,13 @@ def _validate_unresolved_function_calls(
         context_wrapper._tool_invocation_status(get_mapping_or_attr(run, "tool_call"))
 
 
+# The runner doesn't replay these hosted calls. Their wire IDs still belong to the call.
+_UNREPLAYED_CALLS = ("clock_call", "video_metadata_call", "video_read_call")
+_WIRE_OUTPUT_TYPES = _TOOL_CALL_TO_OUTPUT_TYPE | {
+    kind: f"{kind}_output" for kind in _UNREPLAYED_CALLS
+}
+
+
 def _wire_tool_ids(items: Iterable[Any]) -> Iterator[tuple[str, str]]:
     """Reserve every named call. Only program outputs can repeat as a program resumes."""
     for item in items:
@@ -380,7 +387,7 @@ def _wire_tool_ids(items: Iterable[Any]) -> Iterator[tuple[str, str]]:
                 yield invocation[1], kind
             continue
         if kind == "program_output" or (
-            kind not in _TOOL_CALL_TO_OUTPUT_TYPE and kind not in _TOOL_CALL_TO_OUTPUT_TYPE.values()
+            kind not in _WIRE_OUTPUT_TYPES and kind not in _WIRE_OUTPUT_TYPES.values()
         ):
             continue
         call_id = get_mapping_or_attr(item, "call_id")
@@ -431,8 +438,8 @@ def _check_mcp_call_references(response: ModelResponse, existing_items: Sequence
         reported.add(request_id)
 
 
-def _checked_provider_results(
-    response: ModelResponse, existing_items: Sequence[RunItem], prior_results: set[str]
+def _checked_provider_items(
+    response: ModelResponse, existing_items: Sequence[RunItem], prior_items: Mapping[str, str]
 ) -> dict[str, str]:
     """A named call owns its ID even while waiting for a hosted result."""
     _check_mcp_call_references(response, existing_items)
@@ -442,14 +449,15 @@ def _checked_provider_results(
         if kind == "mcp_approval_request" and calls.get(call_id) == kind:
             # Approval preflight coalesces exact siblings and rejects changed requests.
             continue
-        target = results if kind in _TOOL_CALL_TO_OUTPUT_TYPE.values() else calls
-        if call_id in target or call_id in prior_results:
+        target = results if kind in _WIRE_OUTPUT_TYPES.values() else calls
+        prior = prior_items.get(call_id)
+        if call_id in target or (prior is not None and _WIRE_OUTPUT_TYPES.get(prior) != kind):
             raise ModelBehaviorError("A tool call ID can have only one call and one result.")
         target[call_id] = kind
 
     if calls or results:
         for call_id, kind in _wire_tool_ids(item.raw_item for item in existing_items):
-            if call_id in results and kind in _TOOL_CALL_TO_OUTPUT_TYPE.values():
+            if call_id in results and kind in _WIRE_OUTPUT_TYPES.values():
                 raise ModelBehaviorError("The provider returned a second tool result.")
             if call_id in calls:
                 raise ModelBehaviorError("Use a new tool call ID in each model response.")
@@ -457,9 +465,11 @@ def _checked_provider_results(
                 calls[call_id] = kind
 
     for call_id, kind in calls.items():
-        if call_id in results and results[call_id] != _TOOL_CALL_TO_OUTPUT_TYPE.get(kind):
+        if call_id in results and results[call_id] != _WIRE_OUTPUT_TYPES.get(kind):
             raise ModelBehaviorError("The result does not match the type of the tool call.")
-    return results
+    # Allow one matching result after a call omitted from history, never a second call.
+    pending = {key: kind for key, kind in calls.items() if kind in _UNREPLAYED_CALLS}
+    return pending | results
 
 
 def _dedupe_processed_response_invocations(
@@ -469,7 +479,7 @@ def _dedupe_processed_response_invocations(
     existing_items: Sequence[RunItem],
     deferred_binding_validation_raw_item_ids: set[int] | None = None,
     filter_completed: bool = True,
-    checked_results: Mapping[str, str] | None = None,
+    provider_items: Mapping[str, str] | None = None,
 ) -> set[int]:
     """Validate and coalesce one response's tool invocations before user callbacks run."""
     deferred_binding_validation_raw_item_ids = deferred_binding_validation_raw_item_ids or set()
@@ -554,7 +564,7 @@ def _dedupe_processed_response_invocations(
         processed_response.mcp_approval_requests,
         skipped_raw_item_ids,
     ) = _preflight_mcp_approval_requests(
-        processed_response.mcp_approval_requests, checked=checked_results is not None
+        processed_response.mcp_approval_requests, checked=provider_items is not None
     )
     uncanonical_response_call_ids: set[str] = set()
 
@@ -570,11 +580,11 @@ def _dedupe_processed_response_invocations(
             raise ModelBehaviorError(
                 "Tool invocations require a non-empty string call ID before execution."
             )
-        if checked_results is not None and call_identity is not None:
+        if provider_items is not None and call_identity is not None:
             if call_identity[1] in historical_entries:
                 raise ModelBehaviorError("Use a new tool call ID in each model response.")
             # Use the wire ID because editor aliases change type during tool routing.
-            if call_identity[1] in checked_results:
+            if call_identity[1] in provider_items:
                 raise ModelBehaviorError("The provider already returned a result for a local tool.")
         identity = tool_invocation_identity(
             raw_item,

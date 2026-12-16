@@ -199,7 +199,7 @@ from .tool_planning import (
     _build_plan_for_resume_turn,
     _build_tool_output_index,
     _build_tool_result_items,
-    _checked_provider_results,
+    _checked_provider_items,
     _collect_runs_by_approval,
     _collect_tool_interruptions,
     _dedupe_processed_response_invocations,
@@ -4313,7 +4313,7 @@ async def get_single_step_result_from_response(
         validate_invocations=False,
     )
     try:
-        checked_results = None
+        provider_items = None
         if checked:
             # Validate every operation before invoking the first callback or executor.
             local_calls: list[ToolRunLocalShellCall | ToolRunShellCall] = [
@@ -4348,18 +4348,18 @@ async def get_single_step_result_from_response(
                     _check_local_executor(call.action, name, parent=call)
                 for action in call.actions or ():
                     _check_local_executor(action, name, parent=call)
-            checked_results = _checked_provider_results(
-                new_response, pre_step_items, tool_use_tracker.provider_result_ids
+            provider_items = _checked_provider_items(
+                new_response, pre_step_items, tool_use_tracker.provider_tool_ids
             )
         skipped_raw_item_ids = _dedupe_processed_response_invocations(
             processed_response,
             context_wrapper=context_wrapper,
             existing_items=pre_step_items,
-            checked_results=checked_results,
+            provider_items=provider_items,
         )
-        if checked_results:
-            # Some provider outputs do not become RunItems. They still own their call IDs.
-            tool_use_tracker.provider_result_ids.update(checked_results)
+        if provider_items:
+            # Reserve IDs only after validating the whole batch.
+            tool_use_tracker.provider_tool_ids.update(provider_items)
     except ModelBehaviorError:
         _handle_invalid_invocation(run_config, duplicate=True)
         raise
