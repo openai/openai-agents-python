@@ -93,7 +93,11 @@ async def test_checkpoint_is_a_normal_result_and_resumes_once(stream: bool) -> N
     assert not paused.interruptions
     assert terminal_metadata_for_result(paused).terminal_state == "interrupted"
     saved = paused.to_state().to_string()
-    assert json.loads(saved)["$schemaVersion"] == "1.27"
+    # The previous reader understands 1.27 but would silently drop the pause.
+    payload = json.loads(saved)
+    assert payload["$schemaVersion"] == "1.28"
+    with pytest.raises(UserError, match="provider items require"):
+        await RunState.from_json(agent, {**payload, "$schemaVersion": "1.27"})
     state = await RunState.from_string(agent, saved)
     assert state.checkpoint_reason == "yield"
     state.add_input("Continue")
@@ -159,7 +163,7 @@ async def test_recover_accepted_provider_decision(
         with pytest.raises(RuntimeError, match="after response"):
             await Runner.run(agent, state, hooks=_FailAfterAcceptance())
     saved = state.to_json()
-    assert saved["$schemaVersion"] == "1.27"
+    assert saved["$schemaVersion"] == "1.28"
     restored = await RunState.from_json(agent, saved) if serialize else state
     result = await _run(agent, restored, not stream)
     if decision == "pause":
@@ -977,7 +981,7 @@ async def test_timing_input_requires_a_capable_reader(pending: bool) -> None:
         state.add_input([_update()])
     saved = state.to_string()
     decoded = json.loads(saved)
-    assert decoded["$schemaVersion"] == "1.27"
+    assert decoded["$schemaVersion"] == "1.28"
     decoded["$schemaVersion"] = "1.26"
     decoded.pop("mcp_approval_agents")
     with pytest.raises(UserError, match="provider items require"):

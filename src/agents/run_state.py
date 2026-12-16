@@ -264,6 +264,7 @@ def _uses_local_mcp_approval(agent: Agent[Any]) -> bool:
 # The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
 CURRENT_SCHEMA_VERSION = "1.26"
 MCP_APPROVAL_SCHEMA_VERSION = "1.27"
+PROVIDER_ITEMS_SCHEMA_VERSION = "1.28"
 _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
@@ -329,7 +330,8 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.22": "Records current-response ownership for approvals propagated from nested agent tools.",
     "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
-    "1.27": "Binds MCP approvals and preserves provider timing and pending response decisions.",
+    "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
+    "1.28": "Preserves provider timing items, checkpoints and pending response decisions.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -887,8 +889,9 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
-    Saves use schema 1.26 unless this run or a nested run has provider timing items,
-    a pending provider decision or a local MCP approval policy. These require schema 1.27.
+    Saves use schema 1.26 by default. Local MCP approval policies require 1.27.
+    Provider timing items, checkpoints and pending response decisions require 1.28,
+    even when only a nested run needs them. Route these saves to compatible workers.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
     This SDK also reads schemas 1.0 through 1.22 and 1.25. It does not read the preview
@@ -2133,7 +2136,7 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        Local MCP approvals and provider items require 1.27. Other runs use 1.26.
+        Local MCP approvals require 1.27. Provider items require 1.28. Other runs use 1.26.
 
         Args:
             context_serializer: Optional function to serialize non-mapping context values.
@@ -2286,15 +2289,18 @@ class RunState(Generic[TContext, TAgent]):
             )
         ):
             raise UserError("Restore the original local MCP approval policy before saving.")
+        has_provider_items = _has_provider_items(result)
         if (
-            policy_agents
-            or _has_provider_items(result)
+            has_provider_items
+            or policy_agents
             or any(
                 child.get("$schemaVersion") == MCP_APPROVAL_SCHEMA_VERSION
                 for child in _nested_run_states(result)
             )
         ):
-            result["$schemaVersion"] = MCP_APPROVAL_SCHEMA_VERSION
+            result["$schemaVersion"] = (
+                PROVIDER_ITEMS_SCHEMA_VERSION if has_provider_items else MCP_APPROVAL_SCHEMA_VERSION
+            )
             result["mcp_approval_agents"] = policy_agents
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
@@ -4466,6 +4472,12 @@ def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
 
 
 def _has_provider_items(saved: Mapping[str, Any]) -> bool:
+    # A reader must reject the parent before attempting best-effort child restoration.
+    if any(
+        child.get("$schemaVersion") == PROVIDER_ITEMS_SCHEMA_VERSION
+        for child in _nested_run_states(saved)
+    ):
+        return True
     responses = saved.get("model_responses")
     if isinstance(responses, list) and any(
         isinstance(response, Mapping)
@@ -4499,7 +4511,11 @@ def _validate_saved_run_state_versions(
         has_mcp_policy = "mcp_approval_agents" in saved
         processed = saved.get("last_processed_response")
         bindings = processed.get("mcp_tool_bindings") if isinstance(processed, Mapping) else None
-        if (saved.get("$schemaVersion") == MCP_APPROVAL_SCHEMA_VERSION) != has_mcp_policy or (
+        uses_mcp_schema = saved.get("$schemaVersion") in (
+            MCP_APPROVAL_SCHEMA_VERSION,
+            PROVIDER_ITEMS_SCHEMA_VERSION,
+        )
+        if uses_mcp_schema != has_mcp_policy or (
             not has_mcp_policy
             and (
                 (
@@ -4531,9 +4547,9 @@ def _validate_saved_run_state_versions(
             raise validation_error_factory(
                 "Run state handoff input guardrail marker is invalid", UserError
             )
-        if has_provider_items and schema < (1, 27):
+        if has_provider_items and schema < (1, 28):
             raise validation_error_factory(
-                "Run state provider items require schema 1.27 or later.", UserError
+                "Run state provider items require schema 1.28 or later.", UserError
             )
         if defaults and schema < (1, 26):
             raise validation_error_factory(
@@ -4560,7 +4576,7 @@ def _validate_run_state_schema_version(
         raise validation_error_factory(
             "Run state schema version is not supported. "
             f"Supported versions are: {supported_versions}. "
-            f"The latest supported version is {MCP_APPROVAL_SCHEMA_VERSION}.",
+            f"The latest supported version is {PROVIDER_ITEMS_SCHEMA_VERSION}.",
             UserError,
         )
     return schema_version
@@ -4623,6 +4639,7 @@ async def _build_run_state_from_json(
 
     agent_identity_map = _build_agent_identity_map(initial_agent)
     agent_map = _build_agent_map(initial_agent)
+    uses_mcp_schema = "mcp_approval_agents" in state_json
     required_policies = state_json.get("mcp_approval_agents", [])
     if not isinstance(required_policies, list) or any(
         not isinstance(key, str)
@@ -4706,8 +4723,7 @@ async def _build_run_state_from_json(
             UserError,
         )
     if any(
-        not record.completed
-        and (record.mcp_request_id is not None or schema_version == MCP_APPROVAL_SCHEMA_VERSION)
+        not record.completed and (record.mcp_request_id is not None or uses_mcp_schema)
         for record in context._tool_invocations.values()
     ):
         # Restoring must not overwrite a live request on a shared wrapper.
@@ -4767,7 +4783,7 @@ async def _build_run_state_from_json(
             )
         # Traversal-derived suffixes cannot authorize indistinguishable owners.
         if id(owner) in ambiguous_approval_owners:
-            if schema_version == MCP_APPROVAL_SCHEMA_VERSION:
+            if uses_mcp_schema:
                 ambiguous_rejections.update(
                     context._restore_approval_record(entry["decision"]).rejected
                 )
@@ -5089,7 +5105,7 @@ async def _build_run_state_from_json(
             state._clear_generated_items_last_processed_marker()
         for approval_item in state._current_step.interruptions:
             context._mark_restored_unbound_pending_approval(approval_item)
-            if schema_version == MCP_APPROVAL_SCHEMA_VERSION and state._last_processed_response:
+            if uses_mcp_schema and state._last_processed_response:
                 call_id = get_tool_approval_item_call_id(approval_item)
                 binding = state._last_processed_response.mcp_tool_bindings.get(call_id or "")
                 if approval_item.agent is current_agent and has_mcp_approval_policy(binding):
@@ -6034,7 +6050,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         "Run state is missing schema version",
         "Run state handoff input guardrail marker is invalid",
         "Run state approval default requires schema 1.26 or later.",
-        "Run state provider items require schema 1.27 or later.",
+        "Run state provider items require schema 1.28 or later.",
         "Run state approval default must be a boolean.",
         "Cannot restore a protected nested agent tool. Provide the matching "
         "tool on the parent when loading the state, or retry the original in-memory state.",
@@ -6042,7 +6058,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         (
             "Run state schema version is not supported. "
             f"Supported versions are: {', '.join(sorted(SUPPORTED_SCHEMA_VERSIONS))}. "
-            f"The latest supported version is {MCP_APPROVAL_SCHEMA_VERSION}."
+            f"The latest supported version is {PROVIDER_ITEMS_SCHEMA_VERSION}."
         ),
         "Run state agent not found in agent map",
         (
