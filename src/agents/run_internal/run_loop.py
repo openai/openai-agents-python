@@ -59,8 +59,8 @@ from ..items import (
     ToolApprovalItem,
     TResponseInputItem,
     TResponseStreamEvent,
+    _chat_output_for_replay,
     _CheckedStreamOutput,
-    _stream_output_for_replay,
 )
 from ..lifecycle import RunHooks
 from ..logger import (
@@ -2985,7 +2985,11 @@ async def run_single_turn_streamed(
                     reported_usage,
                 )
                 final_response = ModelResponse(
-                    output=_stream_output_for_replay(terminal_response),
+                    output=_chat_output_for_replay(
+                        terminal_response.output,
+                        response_id=terminal_response.id,
+                        model=terminal_response.model,
+                    ),
                     usage=usage,
                     response_id=normalize_response_id(terminal_response.id),
                     request_id=getattr(terminal_response, "_request_id", None),

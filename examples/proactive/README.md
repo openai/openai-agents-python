@@ -254,7 +254,9 @@ A Responses `commentary` message needs a final answer. For Chat Completions, cho
 
 With Responses over WebSocket, the extension opens a fresh connection for each request and checks the turn again before sending. This adds a handshake. Use a separate model instance for ordinary runs if you want them to keep their cached connection.
 
-The runner treats automatic replay as unsafe after the first WebSocket response event or a completed HTTP response. A timeout in a wrapper or a missing Chat usage report does not undo a completed request. A rejected Chat choice alone does not establish completion.
+After the first WebSocket response event, a model timeout does not trigger an automatic retry. This rule also applies when `Runner` calls the native adapter directly without the extension. Before the first event, a stateless call can still retry under its policy.
+
+For assistant turns, a completed HTTP response also blocks automatic replay. A timeout in a wrapper or a missing Chat usage report does not undo a completed request. A rejected Chat choice alone does not establish completion.
 
 The provider can finish a request even if the assistant rejects its answer. If the provider confirms completion but reports invalid token counts, the SDK counts the request without adding those tokens. It keeps any earlier valid report.
 

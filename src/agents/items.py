@@ -1292,14 +1292,17 @@ class _CheckedStreamOutput:
         response.output = [self._done[i] for i in range(len(self._done))]
 
 
-def _stream_output_for_replay(response: Response) -> list[ResponseOutputItem]:
-    # A Chat choice is one assistant turn. Wrappers can rebuild the terminal
-    # event from JSON, so use the same origin as replay, not object identity.
-    output = response.output
-    if response.id != FAKE_RESPONSES_ID or len(output) < 2:
+def _chat_output_for_replay(
+    output: list[ResponseOutputItem], *, response_id: str | None, model: str | None = None
+) -> list[ResponseOutputItem]:
+    # Chat streams announce items in arrival order, but reasoning must precede
+    # its assistant turn on replay. Match one synthetic response, not a flat
+    # history. ModelResponse can have a normalized ID and no top-level model.
+    if len(output) < 2 or response_id not in (None, FAKE_RESPONSES_ID):
         return output
     index = None
     origin = None
+    seen_message = False
     for pos, item in enumerate(output):
         data = getattr(item, "provider_data", None)
         if (
@@ -1308,15 +1311,21 @@ def _stream_output_for_replay(response: Response) -> list[ResponseOutputItem]:
             )
             or item.id != FAKE_RESPONSES_ID
             or not isinstance(data, dict)
-            or not response.model
-            or data.get("model") != response.model
         ):
+            return output
+        if model is None:
+            model = data.get("model")
+        if not model or data.get("model") != model:
             return output
         if (source := data.get("response_id")) is not None:
             if origin is not None and origin != source:
                 return output
             origin = source
-        if isinstance(item, ResponseReasoningItem):
+        if isinstance(item, ResponseOutputMessage):
+            if seen_message:
+                return output
+            seen_message = True
+        elif isinstance(item, ResponseReasoningItem):
             if pos == 0 or index is not None:
                 return output
             index = pos
@@ -1378,7 +1387,8 @@ class ModelResponse:
         # search, apply_patch/shell calls, and tool-call outputs) carry output-only metadata
         # such as `created_by` that is not part of the input schema, so they go through the
         # replay sanitizer that strips it before the items are sent back to the model.
-        return [_output_item_to_input_item(it) for it in self.output]
+        output = _chat_output_for_replay(self.output, response_id=self.response_id)
+        return [_output_item_to_input_item(it) for it in output]
 
 
 class ItemHelpers:

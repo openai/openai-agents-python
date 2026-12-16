@@ -10,7 +10,17 @@ import pytest
 from openai import AsyncOpenAI
 from openai.types.responses import ToolChoiceFunction
 
-from agents import Agent, ModelRetrySettings, ModelSettings, RunConfig, Runner
+from agents import (
+    Agent,
+    ModelResponse,
+    ModelRetrySettings,
+    ModelSettings,
+    ModelTracing,
+    RunConfig,
+    Runner,
+    TResponseInputItem,
+    Usage,
+)
 from agents.decorators import tool
 from agents.exceptions import AgentsException, ModelBehaviorError
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
@@ -329,6 +339,63 @@ async def test_third_party_stream_preserves_eof_completion(buffered: bool) -> No
             pass
 
     assert result.final_output == "Answer"
+
+
+@pytest.mark.parametrize("replay", [True, False])
+async def test_direct_chat_stream_replays_reasoning_after_tool_call(replay: bool) -> None:
+    requests = []
+
+    @tool
+    def lookup() -> str:
+        return "available"
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        # Check the next serialized request, not just the order in an intermediate list.
+        requests.append(json.loads(request.content)["messages"])
+        if len(requests) == 1:
+            call = {
+                "index": 0,
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{}"},
+            }
+            body = _sse_body({"tool_calls": [call]}, None) + _sse_body(
+                {"reasoning_content": "check"}, "tool_calls"
+            )
+        else:
+            body = _sse_body({"content": "In stock"}, "stop")
+        return httpx2.Response(
+            200, content=body + b"data: [DONE]\n\n", headers={"content-type": "text/event-stream"}
+        )
+
+    async with AsyncOpenAI(
+        api_key="synthetic", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        model = OpenAIChatCompletionsModel(
+            "test", client, should_replay_reasoning_content=lambda _: replay
+        )
+        history: list[TResponseInputItem] = [{"role": "user", "content": "Check stock"}]
+        (completed,) = [
+            event.response
+            async for event in model.stream_response(
+                None, history, ModelSettings(), [lookup], None, [], ModelTracing.DISABLED
+            )
+            if event.type == "response.completed"
+        ]
+        response = ModelResponse(output=completed.output, usage=Usage(), response_id=completed.id)
+        history.extend(response.to_input_items())
+        history.append({"type": "function_call_output", "call_id": "call-1", "output": "available"})
+        # Replay must not move items away from the indexes announced to stream listeners.
+        assert [item.type for item in completed.output] == ["function_call", "reasoning"]
+        assert [item.type for item in response.output] == ["function_call", "reasoning"]
+        async for _ in model.stream_response(
+            None, history, ModelSettings(), [lookup], None, [], ModelTracing.DISABLED
+        ):
+            pass
+
+    _, assistant, result = requests[1]
+    assert assistant["tool_calls"][0]["id"] == result["tool_call_id"] == "call-1"
+    assert assistant.get("reasoning_content") == ("check" if replay else None)
 
 
 @pytest.mark.parametrize("buffered", [False, True])
