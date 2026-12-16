@@ -73,9 +73,9 @@ from ..items import (
     TResponseInputItem,
     TResponseOutputItem,
     TResponseStreamEvent,
-    _StreamResponseControl,
 )
 from ..model_settings import ModelSettings
+from ..models._response_output import ModelOutputItem
 from ..models.interface import Model, ModelTracing
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest
 from ..tool import Tool
@@ -181,9 +181,12 @@ class ModelStep:
     call, ``responder`` to derive the result from the recorded call, or ``stream_events`` to supply
     an exact normalized event stream for advanced streaming tests. ``ScriptedModel`` also accepts
     the equivalent dictionary form described by ``ModelStepSpec``.
+
+    ``end_turn`` and ``checkpoint_reason`` apply to ordinary responses and generated streams.
+    For exact streams, use ``Model.with_turn_decision`` on the terminal event instead.
     """
 
-    output: Sequence[TResponseOutputItem] = field(default_factory=tuple)
+    output: Sequence[ModelOutputItem] = field(default_factory=tuple)
     usage: Usage = field(default_factory=Usage)
     response_id: str | None = "resp-789"
     request_id: str | None = None
@@ -215,7 +218,7 @@ class ModelStep:
         cls,
         events: Sequence[TResponseStreamEvent] | ModelStreamFactory,
         *,
-        output: Sequence[TResponseOutputItem] = (),
+        output: Sequence[ModelOutputItem] = (),
         usage: Usage | None = None,
         response_id: str | None = "resp-789",
     ) -> ModelStep:
@@ -232,7 +235,7 @@ class ModelStep:
 class ModelStepSpec(TypedDict, total=False):
     """Dictionary form of ``ModelStep`` accepted by ``ScriptedModel``."""
 
-    output: Sequence[TResponseOutputItem]
+    output: Sequence[ModelOutputItem]
     usage: Usage
     response_id: str | None
     request_id: str | None
@@ -249,7 +252,7 @@ _MODEL_STEP_FIELDS = frozenset(ModelStepSpec.__annotations__)
 
 
 ModelStepResult: TypeAlias = (
-    ModelStep | ModelStepSpec | ModelResponse | Sequence[TResponseOutputItem] | Exception
+    ModelStep | ModelStepSpec | ModelResponse | Sequence[ModelOutputItem] | Exception
 )
 ModelResponder: TypeAlias = Callable[[ModelCall], ModelStepResult | Awaitable[ModelStepResult]]
 ModelStreamFactory: TypeAlias = Callable[[ModelCall], AsyncIterator[TResponseStreamEvent]]
@@ -525,9 +528,7 @@ class ScriptedModel(Model):
             normalized = step
         elif isinstance(step, ModelResponse):
             normalized = ModelStep(
-                # Replay items can include a configuration update missing from
-                # the client's declared output union. Scripted steps pass it through.
-                output=cast(Sequence[TResponseOutputItem], step.output),
+                output=step.output,
                 usage=step.usage,
                 response_id=step.response_id,
                 request_id=step.request_id,
@@ -655,9 +656,9 @@ def function_call(
 
 
 def _convert_output_items(
-    output: Sequence[TResponseOutputItem],
-) -> list[TResponseOutputItem]:
-    converted: list[TResponseOutputItem] = []
+    output: Sequence[ModelOutputItem],
+) -> list[ModelOutputItem]:
+    converted: list[ModelOutputItem] = []
     for item in output:
         if isinstance(item, dict) and item.get("type") == "apply_patch_call":
             call_identity = tool_invocation_call_id(item)
@@ -801,26 +802,20 @@ def _stream_events_for_step(
     *,
     preserve_raw_usage: bool,
 ) -> list[TResponseStreamEvent]:
-    output = _convert_output_items(step.output)
-    unsupported_item = next(
-        (
-            item
-            for item in output
-            if not isinstance(
-                item,
-                ResponseApplyPatchToolCall
-                | ResponseFunctionToolCall
-                | ResponseOutputMessage
-                | ResponseReasoningItem,
+    output: list[TResponseOutputItem] = []
+    for item in _convert_output_items(step.output):
+        if not isinstance(
+            item,
+            ResponseApplyPatchToolCall
+            | ResponseFunctionToolCall
+            | ResponseOutputMessage
+            | ResponseReasoningItem,
+        ):
+            raise ModelBehaviorError(
+                f"Automatic streaming does not support {type(item).__name__}. "
+                "Use ModelStep.stream(...) to provide exact normalized stream events."
             )
-        ),
-        None,
-    )
-    if unsupported_item is not None:
-        raise ModelBehaviorError(
-            f"Automatic streaming does not support {type(unsupported_item).__name__}. "
-            "Use ModelStep.stream(...) to provide exact normalized stream events."
-        )
+        output.append(item)
     response = _response_for_step(
         step,
         output,
@@ -1160,11 +1155,9 @@ def _stream_events_for_step(
         response=response,
         sequence_number=sequence_number,
     )
-    if step.checkpoint_reason or step.end_turn is False:
-        object.__setattr__(
-            completed,
-            "_agents_control",
-            _StreamResponseControl(step.checkpoint_reason, step.end_turn),
+    if step.checkpoint_reason or step.end_turn is not None:
+        completed = Model.with_turn_decision(
+            completed, end_turn=step.end_turn, checkpoint_reason=step.checkpoint_reason
         )
     events.append(cast(TResponseStreamEvent, completed))
     return events

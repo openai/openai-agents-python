@@ -3,18 +3,21 @@ from __future__ import annotations
 import abc
 import enum
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar, cast
 
+from openai.types.responses import ResponseCompletedEvent, ResponseIncompleteEvent
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
 from ..agent_output import AgentOutputSchemaBase
 from ..handoffs import Handoff
-from ..items import ModelResponse, TResponseInputItem, TResponseStreamEvent
+from ..items import ModelResponse, TResponseInputItem, TResponseStreamEvent, _StreamResponseControl
 from ..tool import Tool
 
 if TYPE_CHECKING:
     from ..model_settings import ModelSettings
     from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest
+
+_TerminalEvent = TypeVar("_TerminalEvent", bound=ResponseCompletedEvent | ResponseIncompleteEvent)
 
 
 class ModelTracing(enum.Enum):
@@ -87,6 +90,31 @@ class Model(abc.ABC):
         """
         return None
 
+    @staticmethod
+    def with_turn_decision(
+        event: _TerminalEvent,
+        *,
+        end_turn: bool | None = None,
+        checkpoint_reason: str | None = None,
+    ) -> _TerminalEvent:
+        """Return a shallow copy of a completed or incomplete event with the adapter's decision.
+
+        In ``stream_response``, yield the copy to supply the same decision as on ``ModelResponse``.
+        Set ``end_turn=False`` to continue after a progress message, or pass a ``checkpoint_reason``
+        to pause for resume. An incomplete event needs a checkpoint reason to avoid an error.
+
+        Validate the provider response first. The runner does not trust wire fields as decisions,
+        and this helper cannot override a rejected event.
+        """
+        tagged = cast(_TerminalEvent, event.model_copy())
+        control = getattr(event, "_agents_control", None)
+        if isinstance(control, _StreamResponseControl) and control.rejected:
+            return tagged
+        object.__setattr__(
+            tagged, "_agents_control", _StreamResponseControl(checkpoint_reason, end_turn)
+        )
+        return tagged
+
     @abc.abstractmethod
     async def get_response(
         self,
@@ -138,6 +166,9 @@ class Model(abc.ABC):
         prompt: ResponsePromptParam | None,
     ) -> AsyncIterator[TResponseStreamEvent]:
         """Stream a response from the model.
+
+        After validating a progress message, use
+        ``yield self.with_turn_decision(event, end_turn=False)`` on its terminal event.
 
         Args:
             system_instructions: The system instructions to use.

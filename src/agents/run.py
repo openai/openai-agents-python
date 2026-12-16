@@ -149,7 +149,7 @@ from .run_internal.session_persistence import (
     _is_plain_function_batch,
     _session_get_items,
     admit_pending_input,
-    commit_server_pending_input,
+    commit_server_response,
     defer_interrupted_session_write,
     discard_held_current_response,
     extend_held_session_write,
@@ -329,13 +329,15 @@ class Runner:
         """
         Run a workflow starting at the given agent.
 
-        The agent will run in a loop until a final output is generated. The loop runs like so:
+        The runner calls the model, runs tools and follows handoffs until the
+        agent produces a final answer, a tool needs approval or the model pauses
+        at a checkpoint. A progress response with ``end_turn=False`` requests
+        another turn within the original ``max_turns`` limit.
 
-          1. The agent is invoked with the given input.
-          2. If there is a final output (i.e. the agent produces something of type
-             `agent.output_type`), the loop terminates.
-          3. If there's a handoff, we run the loop again, with the new agent.
-          4. Else, we run tool calls (if any), and re-run the loop.
+        If ``result.checkpoint_reason`` is set, ``final_output`` is ``None`` and
+        ``interruptions`` is empty. Save ``result.to_state()`` without approving
+        anything. Resume with the saved state when the provider can continue.
+        The next request uses one of the remaining turns.
 
         In two cases, the agent may raise an exception:
 
@@ -375,9 +377,7 @@ class Runner:
             session: A session for automatic conversation history management.
 
         Returns:
-            A run result containing all the inputs, guardrail results and the output of
-            the last agent. Agents may perform handoffs, so we don't know the specific
-            type of the output.
+            A run result with the final output, pending approvals or a checkpoint.
         """
 
         runner = DEFAULT_AGENT_RUNNER
@@ -440,13 +440,15 @@ class Runner:
             event loop (e.g. inside an async function, or in a Jupyter notebook or async
             context like FastAPI). For those cases, use the `run` method instead.
 
-        The agent will run in a loop until a final output is generated. The loop runs:
+        The runner calls the model, runs tools and follows handoffs until the
+        agent produces a final answer, a tool needs approval or the model pauses
+        at a checkpoint. A progress response with ``end_turn=False`` requests
+        another turn within the original ``max_turns`` limit.
 
-          1. The agent is invoked with the given input.
-          2. If there is a final output (i.e. the agent produces something of type
-             `agent.output_type`), the loop terminates.
-          3. If there's a handoff, we run the loop again, with the new agent.
-          4. Else, we run tool calls (if any), and re-run the loop.
+        If ``result.checkpoint_reason`` is set, ``final_output`` is ``None`` and
+        ``interruptions`` is empty. Save ``result.to_state()`` without approving
+        anything. Resume with the saved state when the provider can continue.
+        The next request uses one of the remaining turns.
 
         In two cases, the agent may raise an exception:
 
@@ -479,9 +481,7 @@ class Runner:
             session: A session for automatic conversation history management.
 
         Returns:
-            A run result containing all the inputs, guardrail results and the output of
-            the last agent. Agents may perform handoffs, so we don't know the specific
-            type of the output.
+            A run result with the final output, pending approvals or a checkpoint.
         """
 
         runner = DEFAULT_AGENT_RUNNER
@@ -542,13 +542,17 @@ class Runner:
         The returned result object contains a method you can use to stream semantic
         events as they are generated.
 
-        The agent will run in a loop until a final output is generated. The loop runs like so:
+        The runner calls the model, runs tools and follows handoffs until the
+        agent produces a final answer, a tool needs approval or the model pauses
+        at a checkpoint. A progress response with ``end_turn=False`` requests
+        another turn within the original ``max_turns`` limit.
 
-          1. The agent is invoked with the given input.
-          2. If there is a final output (i.e. the agent produces something of type
-             `agent.output_type`), the loop terminates.
-          3. If there's a handoff, we run the loop again, with the new agent.
-          4. Else, we run tool calls (if any), and re-run the loop.
+        Finish reading ``result.stream_events()`` before checking the outcome.
+        ``result.is_complete`` can be true even when the run paused.
+        If ``result.checkpoint_reason`` is set, ``final_output`` is ``None`` and
+        ``interruptions`` is empty. Save ``result.to_state()`` without approving
+        anything. Resume with the saved state when the provider can continue.
+        The next request uses one of the remaining turns.
 
         In two cases, the agent may raise an exception:
 
@@ -700,7 +704,7 @@ class AgentRunner:
             cast(RunState[TContext], input) if is_resumed_state else None
         )
         resuming_continuation = run_state is not None and isinstance(
-            run_state._current_step, NextStepRunAgain
+            run_state._current_step, NextStepInterruption | NextStepRunAgain
         )
         resolved_reasoning_item_id_policy: ReasoningItemIdPolicy | None = (
             run_config.reasoning_item_id_policy
@@ -991,17 +995,13 @@ class AgentRunner:
                 def _attempt_input_guardrail_results() -> list[InputGuardrailResult]:
                     return input_guardrail_results[input_guardrail_attempt_start:]
 
-                def _commit_pending_server_response(
+                def _commit_server_response(
                     model_response: ModelResponse,
                     processed_response: ProcessedResponse | None,
                 ) -> bool:
-                    if (
-                        run_state is None
-                        or server_conversation_tracker is None
-                        or not pending_input_admission_items
-                    ):
+                    if run_state is None or server_conversation_tracker is None:
                         return False
-                    return commit_server_pending_input(
+                    return commit_server_response(
                         run_state=run_state,
                         tracker=server_conversation_tracker,
                         admission_items=pending_input_admission_items,
@@ -1010,6 +1010,7 @@ class AgentRunner:
                         model_response=model_response,
                         processed_response=processed_response,
                         current_turn=current_turn,
+                        resuming=resuming_continuation,
                     )
 
                 def _mark_response_hooks_started() -> None:
@@ -1278,6 +1279,9 @@ class AgentRunner:
                                     current_agent,
                                     run_state._last_processed_response,
                                 )
+                                run_state.set_tool_use_tracker_snapshot(
+                                    _tool_use_tracker_snapshot()
+                                )
 
                             input_before_turn_rewrite = original_input
                             original_input = turn_result.original_input
@@ -1391,7 +1395,7 @@ class AgentRunner:
                                     tool_input_guardrail_results=tool_input_guardrail_results,
                                     tool_output_guardrail_results=tool_output_guardrail_results,
                                     context_wrapper=context_wrapper,
-                                    interruptions=approvals_from_step(pause_step),
+                                    pause_step=pause_step,
                                     processed_response=processed_response_for_state,
                                     tool_use_tracker=tool_use_tracker,
                                     max_turns=max_turns,
@@ -1399,9 +1403,6 @@ class AgentRunner:
                                     generated_items=generated_items,
                                     run_state=run_state,
                                     original_input=original_input,
-                                )
-                                result.checkpoint_reason = (
-                                    turn_result.model_response.checkpoint_reason
                                 )
                                 return _finalize_result(result)
 
@@ -1903,7 +1904,7 @@ class AgentRunner:
                                         prompt_cache_key_resolver=prompt_cache_key_resolver,
                                         error_handlers=error_handlers,
                                         agent_span=current_span,
-                                        on_response_accepted=_commit_pending_server_response,
+                                        on_response_accepted=_commit_server_response,
                                         on_response_hooks_started=_mark_response_hooks_started,
                                         run_state=run_state,
                                         on_tool_execution_error=partial_tool_results.append,
@@ -2023,7 +2024,7 @@ class AgentRunner:
                                 prompt_cache_key_resolver=prompt_cache_key_resolver,
                                 error_handlers=error_handlers,
                                 agent_span=current_span,
-                                on_response_accepted=_commit_pending_server_response,
+                                on_response_accepted=_commit_server_response,
                                 on_response_hooks_started=_mark_response_hooks_started,
                                 run_state=run_state,
                                 on_tool_execution_error=partial_tool_results.append,
@@ -2515,7 +2516,7 @@ class AgentRunner:
                                 tool_input_guardrail_results=tool_input_guardrail_results,
                                 tool_output_guardrail_results=tool_output_guardrail_results,
                                 context_wrapper=context_wrapper,
-                                interruptions=approvals_from_step(pause_step),
+                                pause_step=pause_step,
                                 processed_response=processed_response_for_state,
                                 tool_use_tracker=tool_use_tracker,
                                 max_turns=max_turns,
@@ -2524,7 +2525,6 @@ class AgentRunner:
                                 run_state=run_state,
                                 original_input=original_input,
                             )
-                            result.checkpoint_reason = turn_result.model_response.checkpoint_reason
                             return _finalize_result(result)
                         elif isinstance(turn_result.next_step, NextStepHandoff):
                             current_agent = cast(Agent[TContext], turn_result.next_step.new_agent)
@@ -2604,8 +2604,8 @@ class AgentRunner:
                         )
                 raise
             finally:
-                await cleanup_models_after_run(tool_use_tracker)
                 try:
+                    await cleanup_models_after_run(tool_use_tracker)
                     try:
                         memory_input = _sandbox_memory_input(
                             memory_input_items_for_persistence=memory_input_items_for_persistence,
@@ -2630,29 +2630,35 @@ class AgentRunner:
                         log_model_and_tool_action_warning(
                             logger, "Failed to enqueue sandbox memory after run", error
                         )
-                    sandbox_resume_state = await sandbox_runtime.cleanup()
-                except Exception as error:
-                    log_tool_action_warning(
-                        logger, "Failed to clean up sandbox resources after run", error
-                    )
-                else:
-                    if completed_result is not None:
-                        completed_result._sandbox_resume_state = sandbox_resume_state
                 finally:
-                    if completed_result is not None:
-                        completed_result._sandbox_session = None
-                try:
-                    await dispose_resolved_computers(run_context=context_wrapper)
-                except Exception as error:
-                    log_tool_action_warning(logger, "Failed to dispose computers after run", error)
-                if current_span is not None:
-                    current_span.finish(reset_current=True)
-                if current_task_span is not None:
-                    attach_usage_to_span(
-                        current_task_span,
-                        task_usage_delta(context_wrapper.usage),
-                    )
-                    current_task_span.finish(reset_current=True)
+                    # Release the sandbox and agent guard even if earlier cleanup is cancelled.
+                    try:
+                        sandbox_resume_state = await sandbox_runtime.cleanup()
+                    except Exception as error:
+                        log_tool_action_warning(
+                            logger, "Failed to clean up sandbox resources after run", error
+                        )
+                    else:
+                        if completed_result is not None:
+                            completed_result._sandbox_resume_state = sandbox_resume_state
+                    finally:
+                        if completed_result is not None:
+                            completed_result._sandbox_session = None
+                        try:
+                            await dispose_resolved_computers(run_context=context_wrapper)
+                        except Exception as error:
+                            log_tool_action_warning(
+                                logger, "Failed to dispose computers after run", error
+                            )
+                        finally:
+                            if current_span is not None:
+                                current_span.finish(reset_current=True)
+                            if current_task_span is not None:
+                                attach_usage_to_span(
+                                    current_task_span,
+                                    task_usage_delta(context_wrapper.usage),
+                                )
+                                current_task_span.finish(reset_current=True)
 
     def run_sync(
         self,

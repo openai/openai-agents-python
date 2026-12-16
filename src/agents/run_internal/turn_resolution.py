@@ -86,7 +86,6 @@ from ..items import (
     CompactionItem,
     HandoffCallItem,
     HandoffOutputItem,
-    InputItem,
     ItemHelpers,
     MCPApprovalRequestItem,
     MCPListToolsItem,
@@ -1463,21 +1462,25 @@ async def resolve_interrupted_turn(
         and current_step.response_accepted
         and generated_output_start is None
         and run_state is not None
-        and run_state._session_items
-        and isinstance(admission := run_state._session_items[-1], InputItem)
     ):
-        # Before the response is published, the last accepted input anchors both
-        # histories. Only locally committed outputs may follow that occurrence.
+        # A later turn may have no newly staged input. Match only the trailing outputs
+        # committed for this accepted response before a callback failed.
+        calls = {
+            key
+            for item in processed_response.new_items
+            if (key := tool_invocation_call_id(item.raw_item)) is not None
+        }
         start = len(original_pre_step_items)
-        while start and isinstance(original_pre_step_items[start - 1], ToolCallOutputItem):
+        while start:
+            previous = original_pre_step_items[start - 1]
+            if (
+                not isinstance(previous, ToolCallOutputItem)
+                or tool_output_identity(previous.raw_item) not in calls
+            ):
+                break
             start -= 1
-        if (
-            start
-            and isinstance(anchor := original_pre_step_items[start - 1], InputItem)
-            and anchor.input_id == admission.input_id
-        ):
-            generated_output_start = start
-            session_output_start = len(run_state._session_items)
+        generated_output_start = start
+        session_output_start = len(run_state._session_items)
 
     # Accepted outputs can outlive a failing callback without having reached public
     # history. Recover only this response's locally appended outputs, not provider
