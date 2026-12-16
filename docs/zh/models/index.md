@@ -478,9 +478,9 @@ english_agent = Agent(
 - `context_management`：配置服务端上下文处理方式，例如使用 `compact_threshold` 的 Responses 压缩。
 - `prompt_cache_retention`：为较早的模型系列配置延长的保留期限，例如
   使用 `"24h"`。
-- `prompt_cache_options`：选择隐式或显式提示词缓存，并可为 GPT-5.6 配置 `"30m"` 缓存有效期（TTL）。
+- `prompt_cache_options`：选择隐式或显式提示词缓存。在 GPT-5.6 及后续支持显式缓存的模型中，可以将缓存的生存时间（TTL）设为 `"30m"`。
 - `response_include`：请求包含更多数据的响应载荷，例如 `web_search_call.action.sources`、`file_search_call.results` 或 `reasoning.encrypted_content`。
-- `top_logprobs`：请求输出文本中概率最高的若干 token 的对数概率。SDK 还会自动添加 `message.output_text.logprobs`。
+- `top_logprobs`：如需获取概率最高的词元的对数概率，请选择支持关闭推理的模型，并设置 `reasoning={"effort": "none"}`。SDK 还会自动添加 `message.output_text.logprobs`。
 - `retry`：选择启用由 Runner 管理的模型调用重试设置。请参阅[由 Runner 管理的重试](#runner-managed-retries)。
 
 ```python
@@ -488,7 +488,7 @@ from agents import Agent, ModelSettings
 
 research_agent = Agent(
     name="Research agent",
-    model="gpt-5.6-sol",
+    model="gpt-6.1-terra",
     model_settings=ModelSettings(
         parallel_tool_calls=False,
         truncation="auto",
@@ -496,6 +496,7 @@ research_agent = Agent(
         context_management=[{"type": "compaction", "compact_threshold": 200000}],
         prompt_cache_options={"mode": "explicit", "ttl": "30m"},
         response_include=["web_search_call.action.sources"],
+        reasoning={"effort": "none"},
         top_logprobs=5,
     ),
 )

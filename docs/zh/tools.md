@@ -164,7 +164,7 @@ def get_inventory(sku: str) -> InventoryOutput:
 
 agent = Agent(
     name="Inventory planner",
-    model="gpt-5.6",
+    model="gpt-6.2-sol",
     model_settings=ModelSettings(tool_choice="programmatic_tool_calling"),
     tools=[get_inventory, ProgrammaticToolCallingTool()],
 )
@@ -970,7 +970,7 @@ agent = Agent(
             sandbox_mode="workspace-write",
             working_directory="/path/to/repo",
             default_thread_options=ThreadOptions(
-                model="gpt-5.5",
+                model="gpt-6.2-sol",
                 model_reasoning_effort="low",
                 network_access_enabled=True,
                 web_search_mode="disabled",

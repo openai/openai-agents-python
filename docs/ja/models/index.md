@@ -477,9 +477,9 @@ Responses API を使用する場合、一部のリクエストフィールドに
 - `store`: 生成されたレスポンスを後で取得できるようサーバー側に保存するかどうかを制御します。レスポンス ID に依存する後続のワークフローや、`store=False` のときにローカルの入力へのフォールバックが必要になるセッション圧縮フローに関係します。
 - `context_management`: `compact_threshold` を使用した Responses の圧縮など、サーバー側でのコンテキスト処理を設定します。
 - `prompt_cache_retention`: 以前のモデルファミリーで保持期間の延長を設定します。設定例は `"24h"` です。
-- `prompt_cache_options`: 暗黙的または明示的なプロンプトキャッシュを選択し、GPT-5.6 ではキャッシュ TTL を `"30m"` に設定します。
+- `prompt_cache_options`: 暗黙的または明示的なプロンプトキャッシュを選択します。明示的なキャッシュをサポートする GPT-5.6 以降のモデルでは、キャッシュの TTL を `"30m"` に設定できます。
 - `response_include`: `web_search_call.action.sources`、`file_search_call.results`、`reasoning.encrypted_content` など、より詳細なレスポンスペイロードをリクエストします。
-- `top_logprobs`: 出力テキストの上位候補トークンの対数確率をリクエストします。SDK は `message.output_text.logprobs` も自動で追加します。
+- `top_logprobs`: 上位トークンの対数確率を取得するには、推論の無効化をサポートするモデルを選択し、`reasoning={"effort": "none"}` を設定します。SDK は `message.output_text.logprobs` も自動的に追加します。
 - `retry`: モデル呼び出しに Runner 管理のリトライ設定を適用します。[Runner 管理のリトライ](#runner-managed-retries) を参照してください。
 
 ```python
@@ -487,7 +487,7 @@ from agents import Agent, ModelSettings
 
 research_agent = Agent(
     name="Research agent",
-    model="gpt-5.6-sol",
+    model="gpt-6.1-terra",
     model_settings=ModelSettings(
         parallel_tool_calls=False,
         truncation="auto",
@@ -495,6 +495,7 @@ research_agent = Agent(
         context_management=[{"type": "compaction", "compact_threshold": 200000}],
         prompt_cache_options={"mode": "explicit", "ttl": "30m"},
         response_include=["web_search_call.action.sources"],
+        reasoning={"effort": "none"},
         top_logprobs=5,
     ),
 )

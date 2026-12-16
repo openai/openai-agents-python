@@ -74,7 +74,7 @@ def get_inbound_units(sku: Sku) -> InboundUnitsOutput:
 async def main() -> None:
     agent = Agent(
         name="Replenishment planner",
-        model="gpt-5.6",
+        model="gpt-6.2-sol",
         instructions="""
 <tool_orchestration>
 Use Programmatic Tool Calling to prepare a replenishment plan for desk-lamp,

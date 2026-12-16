@@ -478,9 +478,9 @@ OpenAI Responses API를 사용할 때 여러 요청 필드가 이미 `ModelSetti
 - `context_management`: `compact_threshold`를 사용하는 Responses 압축과 같은 서버 측 컨텍스트 처리를 구성합니다.
 - `prompt_cache_retention`: 이전 모델 계열의 연장 보존을 구성합니다. 예를 들어
   `"24h"`을 사용할 수 있습니다.
-- `prompt_cache_options`: 암시적 또는 명시적 프롬프트 캐싱을 선택하고, GPT-5.6의 경우 `"30m"` 캐시 TTL을 구성합니다.
+- `prompt_cache_options`: 암시적 프롬프트 캐싱과 명시적 프롬프트 캐싱 중 하나를 선택합니다. 명시적 캐싱을 지원하는 GPT-5.6 이상 모델에서는 캐시 TTL을 `"30m"`로 설정할 수 있습니다.
 - `response_include`: `web_search_call.action.sources`, `file_search_call.results`, `reasoning.encrypted_content`와 같이 더 풍부한 응답 페이로드를 요청합니다.
-- `top_logprobs`: 출력 텍스트에 대해 상위 토큰의 로그 확률을 요청합니다. SDK는 `message.output_text.logprobs`도 자동으로 추가합니다.
+- `top_logprobs`: 확률이 가장 높은 토큰들의 로그 확률을 요청하려면 추론을 비활성화할 수 있는 모델을 선택하고 `reasoning={"effort": "none"}`을 설정합니다. SDK는 `message.output_text.logprobs`도 자동으로 추가합니다.
 - `retry`: 모델 호출에 러너 관리형 재시도 설정을 활성화합니다. [러너 관리형 재시도](#runner-managed-retries)를 참조하세요.
 
 ```python
@@ -488,7 +488,7 @@ from agents import Agent, ModelSettings
 
 research_agent = Agent(
     name="Research agent",
-    model="gpt-5.6-sol",
+    model="gpt-6.1-terra",
     model_settings=ModelSettings(
         parallel_tool_calls=False,
         truncation="auto",
@@ -496,6 +496,7 @@ research_agent = Agent(
         context_management=[{"type": "compaction", "compact_threshold": 200000}],
         prompt_cache_options={"mode": "explicit", "ttl": "30m"},
         response_include=["web_search_call.action.sources"],
+        reasoning={"effort": "none"},
         top_logprobs=5,
     ),
 )
