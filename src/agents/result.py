@@ -407,12 +407,6 @@ class RunResultBase(abc.ABC):
     final_output: Any
     """The output of the last agent, or None while the run is paused."""
 
-    checkpoint_reason: str | None = field(default=None, kw_only=True)
-    """Why the provider paused the run, or ``None`` if it did not pause.
-    At a checkpoint, ``final_output`` is ``None`` and ``interruptions`` is empty.
-    Save the run with ``to_state()``. No tool approval is needed.
-    """
-
     input_guardrail_results: list[InputGuardrailResult]
     """Guardrail results for the input messages."""
 
@@ -428,6 +422,7 @@ class RunResultBase(abc.ABC):
     context_wrapper: RunContextWrapper[Any]
     """The context wrapper for the agent run."""
 
+    _checkpoint_reason: str | None = field(default=None, kw_only=True, repr=False)
     _trace_state: TraceState | None = field(default=None, init=False, repr=False)
     """Serialized trace metadata captured during the run."""
     _replay_from_model_input_items: bool = field(default=False, init=False, repr=False)
@@ -472,6 +467,15 @@ class RunResultBase(abc.ABC):
         # RunResult objects are runtime values; schema generation should treat them as instances
         # instead of recursively traversing internal dataclass annotations.
         return core_schema.is_instance_schema(cls)
+
+    @property
+    def checkpoint_reason(self) -> str | None:
+        """Why the provider paused the run, or ``None`` if it did not pause.
+
+        At a checkpoint, ``final_output`` is ``None`` and ``interruptions`` is empty.
+        Save the run with ``to_state()``. No tool approval is needed.
+        """
+        return self._checkpoint_reason
 
     @property
     @abc.abstractmethod
