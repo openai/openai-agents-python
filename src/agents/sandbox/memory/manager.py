@@ -12,6 +12,13 @@ from ...exceptions import UserError
 from ...items import TResponseInputItem
 from ...logger import log_model_and_tool_action_error
 from ...run_config import RunConfig, SandboxRunConfig
+from ...run_internal.run_cancellation import (
+    _current_owner,
+    _owner_cancelled,
+    _run_with_cancellation,
+    _start_if_active,
+)
+from ...util._asyncio_tasks import gather_workspace_io
 from ..capabilities.memory import Memory
 from ..config import MemoryGenerateConfig
 from ..session.base_sandbox_session import BaseSandboxSession
@@ -124,6 +131,8 @@ class SandboxMemoryGenerationManager:
                 return
             self._stopped = True
             try:
+                if _owner_cancelled():
+                    return
                 rollout_files = sorted(set(self._rollout_files_by_rollout_id.values()))
                 if not rollout_files:
                     return
@@ -146,7 +155,14 @@ class SandboxMemoryGenerationManager:
 
     def _ensure_worker(self) -> None:
         if self._worker_task is None or self._worker_task.done():
-            self._worker_task = asyncio.create_task(self._worker())
+            # Publish the stop to the worker before a queued retry can resume ahead of its wrapper.
+            parent = _current_owner()
+            worker = (
+                _run_with_cancellation(self._worker, parent=parent)
+                if parent is not None
+                else self._worker()
+            )
+            self._worker_task = asyncio.create_task(worker)
 
     async def _worker(self) -> None:
         while True:
@@ -188,8 +204,9 @@ class SandboxMemoryGenerationManager:
         rollout_slug = normalize_rollout_slug(artifacts.rollout_slug)
         rollout_path = str(self._storage.sessions_dir / rollout_file_name)
         rollout_summary_file = f"rollout_summaries/{rollout_id}_{rollout_slug}.md"
-        await asyncio.gather(
-            self._storage.write_text(
+        await gather_workspace_io(
+            _start_if_active(
+                self._storage.write_text,
                 self._storage.memories_dir / "raw_memories" / f"{rollout_id}.md",
                 _format_raw_memory(
                     updated_at=updated_at,
@@ -200,7 +217,8 @@ class SandboxMemoryGenerationManager:
                     raw_memory=artifacts.raw_memory,
                 ),
             ),
-            self._storage.write_text(
+            _start_if_active(
+                self._storage.write_text,
                 self._storage.memories_dir / rollout_summary_file,
                 _format_rollout_summary(
                     updated_at=updated_at,

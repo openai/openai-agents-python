@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from ...items import ItemHelpers, RunItem, ToolApprovalItem, TResponseInputItem
 from ...result import RunResultBase, RunResultStreaming
 from ...run_internal.items import run_items_to_input_items
+from ...run_internal.run_cancellation import _raise_if_stopped
 from ...util._json import _to_dump_compatible
 from ..errors import WorkspaceReadNotFoundError
 from ..session.base_sandbox_session import BaseSandboxSession
@@ -130,16 +131,16 @@ async def write_rollout(
     if dest_file_path_rel is None:
         raise ValueError(f"failed to allocate a unique rollout id under: {rollouts_dir_rel}")
 
+    _raise_if_stopped()
     await session.mkdir(dest_file_path_rel.parent, parents=True)
     prior_bytes = await _read_existing_bytes(session=session, path=dest_file_path_rel)
-    if prior_bytes is None:
-        await session.write(dest_file_path_rel, io.BytesIO(line_bytes))
-    else:
-        await session.write(dest_file_path_rel, io.BytesIO(prior_bytes + line_bytes))
+    _raise_if_stopped()
+    await session.write(dest_file_path_rel, io.BytesIO((prior_bytes or b"") + line_bytes))
     return dest_file_path_rel
 
 
 async def _read_existing_bytes(*, session: BaseSandboxSession, path: Path) -> bytes | None:
+    _raise_if_stopped()
     try:
         handle = await session.read(path)
     except WorkspaceReadNotFoundError:

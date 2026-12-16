@@ -11,6 +11,7 @@ import math
 import typing
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 from types import FunctionType, UnionType
@@ -81,6 +82,7 @@ from .exceptions import (
     ModelBehaviorError,
     ToolTimeoutError,
     UserError,
+    _detach_data_redacted_error_traceback,
     _HandoffGuardrailConfigError,
     _mark_error_data_redacted,
 )
@@ -92,11 +94,23 @@ from .function_schema import (
 )
 from .logger import log_tool_action_warning, logger
 from .run_context import RunContextWrapper
+from .run_internal.run_cancellation import (
+    _await_timed_tool,
+    _create_callback_task,
+    _current_owner,
+    _in_run_scope,
+    _invoke_agent_tool,
+    _raise_if_stopped,
+    _recovery_stopped,
+    _release_all,
+    _require_tool_output,
+)
 from .strict_schema import _copy_json_schema, ensure_strict_json_schema
 from .tool_context import ToolContext
 from .tool_guardrails import ToolInputGuardrail, ToolOutputGuardrail
 from .tracing import SpanError
 from .util import _error_tracing
+from .util._asyncio_tasks import run_sync_tool
 from .util._tool_errors import get_trace_tool_error
 from .util._types import MaybeAwaitable
 
@@ -717,6 +731,7 @@ class _FailureHandlingFunctionToolInvoker:
         return prepare(input, tool_name) if prepare is not None else None
 
     async def __call__(self, ctx: ToolContext[Any], input: str) -> Any:
+        _raise_if_stopped()
         try:
             return await self._invoke_tool_impl(ctx, input)
         except _HandoffGuardrailConfigError:
@@ -1017,6 +1032,7 @@ async def resolve_computer(
         disposer = lifecycle_provider.dispose
 
     if initializer is not None:
+        _raise_if_stopped()
         computer_candidate = initializer(run_context=run_context)
         computer = (
             await computer_candidate
@@ -1056,13 +1072,16 @@ async def dispose_resolved_computers(*, run_context: RunContextWrapper[Any]) -> 
         if _resolved.dispose is not None:
             disposers.append((_resolved.dispose, _resolved.computer))
 
-    for dispose, computer in disposers:
+    async def release(resource: tuple[ComputerDispose[ComputerLike], ComputerLike]) -> None:
+        dispose, computer = resource
         try:
             result = dispose(run_context=run_context, computer=computer)
             if inspect.isawaitable(result):
                 await result
         except Exception as exc:
             log_tool_action_warning(logger, "Failed to dispose computer for run context", exc)
+
+    await _release_all(disposers, release)
 
 
 @dataclass
@@ -2137,6 +2156,14 @@ async def maybe_invoke_function_tool_failure_error_function(
     if failure_error_function is None:
         return None
 
+    if function_tool._is_agent_tool and (owner := _current_owner()) is not None:
+        await owner.drain_children()
+    # A ready tool may fail before its waiter delivers a selected stop.
+    if _recovery_stopped():
+        return None
+
+    if _in_run_scope():
+        _detach_data_redacted_error_traceback(error)
     formatter_error = _coerce_tool_error_for_failure_error_function(error)
     result = failure_error_function(context, formatter_error)
     if inspect.isawaitable(result):
@@ -2315,23 +2342,45 @@ async def _invoke_function_tool_with_metadata(
     function_tool: FunctionTool,
     context: ToolContext[Any],
     arguments: str,
+    producer: AbstractContextManager[None] | None = None,
+    on_timed_return: Callable[[], None] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
     invoke_context = _get_function_tool_invoke_context(function_tool, context)
     timeout_seconds = function_tool.timeout_seconds
+
+    def invoke() -> Awaitable[Any]:
+        return function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+
+    async def invoke_scoped() -> Any:
+        with producer if producer is not None else nullcontext():
+            _raise_if_stopped()
+            if function_tool._is_agent_tool:
+                result = await _invoke_agent_tool(invoke)
+            else:
+                result = await invoke()
+        # Tell the batch it has a result before yielding to a failing sibling.
+        if timeout_seconds is not None and on_timed_return is not None:
+            on_timed_return()
+        return result
+
+    scoped = _in_run_scope()
     if timeout_seconds is None:
-        output = await function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+        output = await (invoke_scoped() if scoped else invoke())
         return _FunctionToolInvocationResult(
             output,
             is_sdk_generated_error=_consume_function_tool_default_failure(context),
         )
 
-    tool_task: asyncio.Future[Any] = asyncio.ensure_future(
-        function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+    tool_task = (
+        _create_callback_task(invoke_scoped()) if scoped else asyncio.ensure_future(invoke())
     )
     try:
-        output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
+        if scoped:
+            output = await _await_timed_tool(tool_task, timeout_seconds)
+        else:
+            output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
         return _FunctionToolInvocationResult(
             output,
             is_sdk_generated_error=_consume_function_tool_default_failure(context),
@@ -2345,6 +2394,9 @@ async def _invoke_function_tool_with_metadata(
                     is_sdk_generated_error=_consume_function_tool_default_failure(context),
                 )
             raise tool_exception from None
+
+        # The parent can stop while the expired tool finishes releasing its resources.
+        _raise_if_stopped()
 
         timeout_error = ToolTimeoutError(
             tool_name=function_tool.name,
@@ -2469,6 +2521,7 @@ def _validate_function_tool_output(
     """Validate a typed function output before it reaches hooks or serialization."""
     if output_type_adapter is None:
         return output
+    _raise_if_stopped(settling_tool=True)
     base_message = (
         f"Function tool {tool_name} returned an output that does not match its declared output type"
     )
@@ -2871,10 +2924,11 @@ def function_tool(
                     result = await the_func(*args, **kwargs_dict)
             else:
                 if schema.takes_context:
-                    result = await asyncio.to_thread(the_func, ctx, *args, **kwargs_dict)
+                    result = await run_sync_tool(the_func, ctx, *args, **kwargs_dict)
                 else:
-                    result = await asyncio.to_thread(the_func, *args, **kwargs_dict)
+                    result = await run_sync_tool(the_func, *args, **kwargs_dict)
 
+            _require_tool_output()
             try:
                 result = _validate_function_tool_output(
                     tool_name=tool_name,

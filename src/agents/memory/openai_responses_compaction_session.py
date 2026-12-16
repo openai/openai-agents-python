@@ -18,6 +18,7 @@ from ..run_internal.items import (
     drop_orphan_function_calls,
     normalize_input_items_for_api,
 )
+from ..run_internal.run_cancellation import _stop_requested
 from ..usage import _response_usage_to_usage
 from .openai_conversations_session import OpenAIConversationsSession
 from .session import (
@@ -307,6 +308,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         is_automatic = wrapper is not None and getattr(
             wrapper, "_session_compaction_is_automatic", False
         )
+        # Keep the saved response ID and store setting even if the run stops.
+        if is_automatic and _stop_requested():
+            return
         if not is_automatic and self.max_rollback_items is not None:
             # Check before even a default-unlimited candidate read. Time-filtered
             # stores can change during the request despite the wrapper mutation lock.
@@ -314,6 +318,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         compaction_candidate_items, session_items, _ = await self._ensure_compaction_candidates(
             read_items
         )
+        if is_automatic and _stop_requested():
+            return
 
         force = args.get("force", False) if args else False
         should_compact = force or self.should_trigger_compaction(
@@ -346,6 +352,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 read_snapshot = getattr(self.underlying_session, "_get_compaction_snapshot", None)
             if read_snapshot is not None:
                 snapshot = await read_snapshot(len(model_items) + 1)
+                if _stop_requested():
+                    return
             if snapshot is not None:
                 session_items = _normalize_compaction_session_items(snapshot.items)
                 complete = snapshot.complete
@@ -355,6 +363,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 _, session_items, complete = await self._ensure_compaction_candidates(
                     read_items, limit=len(model_items) + 1
                 )
+                if _stop_requested():
+                    return
             # Consume model occurrences in order, allowing additional model-only items
             # between stored items while rejecting reordered or missing occurrences.
             # Replay may omit an old reasoning ID, but new caller input and filters can
@@ -448,6 +458,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
 
         if is_automatic and snapshot is None and self.max_rollback_items is not None:
             await self._get_all_underlying_session_items()
+            if _stop_requested():
+                return
 
         logger.debug(
             "compact: start for %s using %s (mode=%s)",
@@ -723,11 +735,13 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         | None = None,
     ) -> None:
         async with self._mutation_lock:
-            if self._deferred_response_id is not None:
+            if self._deferred_response_id is not None or _stop_requested():
                 return
             compaction_candidate_items, session_items, _ = await self._ensure_compaction_candidates(
                 read_items
             )
+            if _stop_requested():
+                return
             resolved_mode = self._resolve_compaction_mode_for_response(
                 response_id=response_id,
                 store=store,

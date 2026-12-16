@@ -20,6 +20,7 @@ from ..tool import Tool
 from ..tracing import SpanError
 from ..util import _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
+from .run_cancellation import _raise_if_stopped
 
 __all__ = [
     "validate_run_hooks",
@@ -75,6 +76,7 @@ async def maybe_filter_model_input(
             agent=agent,
             context=context_wrapper.context,
         )
+        _raise_if_stopped()
         maybe_updated = run_config.call_model_input_filter(filter_payload)
         updated = await maybe_updated if inspect.isawaitable(maybe_updated) else maybe_updated
         if not isinstance(updated, ModelInputData):
@@ -108,6 +110,7 @@ async def get_handoffs(agent: Agent[Any], context_wrapper: RunContextWrapper[Any
         attr = handoff_obj.is_enabled
         if isinstance(attr, bool):
             return attr
+        _raise_if_stopped()
         res = attr(context_wrapper, agent)
         if inspect.isawaitable(res):
             return bool(await res)
@@ -120,6 +123,7 @@ async def get_handoffs(agent: Agent[Any], context_wrapper: RunContextWrapper[Any
 
 async def get_all_tools(agent: Agent[Any], context_wrapper: RunContextWrapper[Any]) -> list[Tool]:
     """Fetch all tools available to the agent."""
+    _raise_if_stopped()
     return await agent.get_all_tools(context_wrapper)
 
 
@@ -127,7 +131,8 @@ def get_output_schema(agent: Agent[Any]) -> AgentOutputSchemaBase | None:
     """Return the resolved output schema for the agent, if any."""
     if agent.output_type is None or agent.output_type is str:
         return None
-    elif isinstance(agent.output_type, AgentOutputSchemaBase):
+    _raise_if_stopped()
+    if isinstance(agent.output_type, AgentOutputSchemaBase):
         return agent.output_type
 
     return AgentOutputSchema(agent.output_type)
@@ -135,6 +140,7 @@ def get_output_schema(agent: Agent[Any]) -> AgentOutputSchemaBase | None:
 
 def get_model(agent: Agent[Any], run_config: RunConfig) -> Model:
     """Resolve the model instance for this run."""
+    _raise_if_stopped()
     if isinstance(run_config.model, Model):
         return run_config.model
     elif isinstance(run_config.model, str):

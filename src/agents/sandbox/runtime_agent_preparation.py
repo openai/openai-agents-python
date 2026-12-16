@@ -15,6 +15,7 @@ from ..items import TResponseInputItem
 from ..models.default_models import get_default_model
 from ..models.interface import Model
 from ..run_context import RunContextWrapper, TContext
+from ..run_internal.run_cancellation import _raise_if_stopped
 from .capabilities import Capability
 from .manifest import Manifest
 from .manifest_render import render_manifest_description
@@ -214,6 +215,7 @@ def build_sandbox_instructions(
 
         capability_fragments: list[str] = []
         for capability in capabilities:
+            _raise_if_stopped()
             fragment = await capability.instructions(manifest)
             if fragment:
                 capability_fragments.append(fragment)
@@ -247,6 +249,7 @@ async def resolve_instructions(
     if isinstance(instructions, str):
         return instructions
     if callable(instructions):
+        _raise_if_stopped()
         result = instructions(run_context, agent)
         if inspect.isawaitable(result):
             return await result

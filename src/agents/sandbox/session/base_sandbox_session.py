@@ -15,6 +15,7 @@ from ...run_config import (
     SandboxArchiveLimits,
     SandboxConcurrencyLimits,
 )
+from ...run_internal.run_cancellation import _begin_pre_stop_hook, _current_owner, _run_cleanup
 from .._mount_security import redact_mount_error_data, validate_manifest_mount_credential_boundaries
 from ..apply_patch import PatchFormat, WorkspaceEditor
 from ..entries import BaseEntry
@@ -397,17 +398,23 @@ class BaseSandboxSession(abc.ABC):
             self.state.manifest,
             provider_backend_id=self.state.type,
         )
+        owner = _current_owner()
+        if owner is not None and owner.phase not in {"persisting", "persisting_interrupted"}:
+            owner = None
+        phase: Literal["protected"] | None = "protected" if owner is not None else None
         try:
             try:
-                await self._before_stop()
-                await self._persist_snapshot()
+                # Providers can detach the entire process table before awaiting the first job.
+                await _run_cleanup(phase, self._before_stop)
+                if owner is None or not owner.cancelled:
+                    await self._persist_snapshot()
             except Exception as e:
                 wrapped = self._wrap_stop_error(e)
                 if wrapped is e:
                     raise
                 raise wrapped from e
         finally:
-            await self._after_stop()
+            await _run_cleanup(phase, self._after_stop)
 
     async def _before_stop(self) -> None:
         """Run transient process cleanup before snapshot persistence."""
@@ -561,6 +568,7 @@ class BaseSandboxSession(abc.ABC):
             cleanup_error: BaseException | None = None
             for hook in hooks:
                 try:
+                    _begin_pre_stop_hook()
                     await hook()
                 except BaseException as exc:
                     if cleanup_error is None:

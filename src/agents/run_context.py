@@ -4,6 +4,7 @@ import copy
 import json
 import weakref
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Generic
 from uuid import uuid4
@@ -39,6 +40,7 @@ from ._tool_invocation import (
     tool_output_identity,
 )
 from .exceptions import ModelBehaviorError, UserError
+from .run_internal.run_cancellation import _tool_dispatch
 from .usage import Usage
 
 if TYPE_CHECKING:
@@ -814,8 +816,8 @@ class RunContextWrapper(Generic[TContext]):
         tool_lookup_key: FunctionToolLookupKey | None = None,
         tool_name: str | None = None,
         invocation_role: str | None = None,
-    ) -> None:
-        """Mark an invocation executed before the first user-code side effect."""
+    ) -> AbstractContextManager[None]:
+        """Mark the call executed. Enter the returned scope when dispatching it."""
         status = self._tool_invocation_status(
             raw_item,
             tool_lookup_key=tool_lookup_key,
@@ -823,9 +825,10 @@ class RunContextWrapper(Generic[TContext]):
             invocation_role=invocation_role,
         )
         if status is None:
-            return
+            return _tool_dispatch(self, None)
         _, call_id = status[0]
         self._tool_invocations[call_id].executed = True
+        return _tool_dispatch(self, status[0])
 
     def _restore_pending_approval_binding(self, approval_item: ToolApprovalItem) -> None:
         """Rebuild a missing binding from a serialized pending approval item."""
