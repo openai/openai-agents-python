@@ -2507,33 +2507,34 @@ class AgentRunner:
                         )
                 raise
             finally:
-                await cleanup_models_after_run(tool_use_tracker)
                 try:
-                    memory_input = _sandbox_memory_input(
-                        memory_input_items_for_persistence=memory_input_items_for_persistence,
-                        original_user_input=original_user_input,
-                        original_input=original_input,
-                    )
-                    if completed_result is not None:
-                        await sandbox_runtime.enqueue_memory_result(
-                            completed_result,
-                            input_override=memory_input,
+                    await cleanup_models_after_run(tool_use_tracker)
+                    try:
+                        memory_input = _sandbox_memory_input(
+                            memory_input_items_for_persistence=memory_input_items_for_persistence,
+                            original_user_input=original_user_input,
+                            original_input=original_input,
                         )
-                    elif run_exception is not None:
-                        current_step = getattr(run_state, "_current_step", None)
-                        await sandbox_runtime.enqueue_memory_payload(
-                            input=memory_input,
-                            new_items=session_items,
-                            final_output=None,
-                            interruptions=approvals_from_step(current_step),
-                            terminal_metadata=terminal_metadata_for_exception(run_exception),
+                        if completed_result is not None:
+                            await sandbox_runtime.enqueue_memory_result(
+                                completed_result,
+                                input_override=memory_input,
+                            )
+                        elif run_exception is not None:
+                            current_step = getattr(run_state, "_current_step", None)
+                            await sandbox_runtime.enqueue_memory_payload(
+                                input=memory_input,
+                                new_items=session_items,
+                                final_output=None,
+                                interruptions=approvals_from_step(current_step),
+                                terminal_metadata=terminal_metadata_for_exception(run_exception),
+                            )
+                    except Exception as error:
+                        log_model_and_tool_action_warning(
+                            logger, "Failed to enqueue sandbox memory after run", error
                         )
-                except Exception as error:
-                    log_model_and_tool_action_warning(
-                        logger, "Failed to enqueue sandbox memory after run", error
-                    )
                 finally:
-                    # Release the sandbox and agent guard even if memory storage is cancelled.
+                    # Release the sandbox and agent guard even if earlier cleanup is cancelled.
                     try:
                         sandbox_resume_state = await sandbox_runtime.cleanup()
                     except Exception as error:
@@ -2546,18 +2547,21 @@ class AgentRunner:
                     finally:
                         if completed_result is not None:
                             completed_result._sandbox_session = None
-                try:
-                    await dispose_resolved_computers(run_context=context_wrapper)
-                except Exception as error:
-                    log_tool_action_warning(logger, "Failed to dispose computers after run", error)
-                if current_span is not None:
-                    current_span.finish(reset_current=True)
-                if current_task_span is not None:
-                    attach_usage_to_span(
-                        current_task_span,
-                        task_usage_delta(context_wrapper.usage),
-                    )
-                    current_task_span.finish(reset_current=True)
+                        try:
+                            await dispose_resolved_computers(run_context=context_wrapper)
+                        except Exception as error:
+                            log_tool_action_warning(
+                                logger, "Failed to dispose computers after run", error
+                            )
+                        finally:
+                            if current_span is not None:
+                                current_span.finish(reset_current=True)
+                            if current_task_span is not None:
+                                attach_usage_to_span(
+                                    current_task_span,
+                                    task_usage_delta(context_wrapper.usage),
+                                )
+                                current_task_span.finish(reset_current=True)
 
     def run_sync(
         self,
