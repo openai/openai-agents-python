@@ -6,11 +6,12 @@ import asyncio
 import inspect
 import json
 import math
+import sys
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, closing
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Literal, ParamSpec, TypeVar, cast
 
 import httpx2
 from openai import APIConnectionError, APIError, APIStatusError, APITimeoutError, BadRequestError
@@ -97,6 +98,7 @@ from .types import Conflict, TurnRejected, invalid_input, utf8
 
 T = TypeVar("T", bound=BaseModel)
 _Output = TypeVar("_Output")
+_P = ParamSpec("_P")
 
 
 class _ThinkingBlock(TypedDict, total=False):
@@ -317,10 +319,49 @@ class SnapshotCheck:
 
     def __init__(self, read: Callable[[], None] | None):
         self._read = read
+        self._cancelled = False
         self._failure: Literal["approval", "conflict", "read"] | None = None
         self._renewal_failure: str | None = None
 
+    async def run(
+        self, call: Callable[_P, Awaitable[_Output]], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _Output:
+        """Own cancellation even if a callback catches it and returns a fallback."""
+
+        async def invoke() -> tuple[_Output] | BaseException:
+            # A new task keeps retry errors separate from the caller's active exception.
+            # Return failures to the owner: asyncio otherwise stops the event loop on
+            # SystemExit or KeyboardInterrupt before the owner can release its lease.
+            try:
+                return (await call(*args, **kwargs),)
+            except BaseException as error:
+                return error
+
+        task = asyncio.create_task(invoke())
+        cancellation = None
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError as error:
+                # Stop new dispatches before asking the child to clean up.
+                self._cancelled = True
+                if cancellation is None:
+                    cancellation = error
+                task.cancel(*error.args)
+
+        result = task.result()
+        if isinstance(result, BaseException):
+            if cancellation is None or not isinstance(result, Exception):
+                _raise_preserving_context(result)
+            _protect_checked_error(result, caller=sys.exc_info()[1])
+            raise cancellation
+        if cancellation is not None:
+            raise cancellation
+        return result[0]
+
     def require_active(self) -> None:
+        if self._cancelled:
+            raise asyncio.CancelledError
         if self._failure == "approval":
             raise _AbortTurn("The run needs approval.")
         if self._failure == "conflict":
@@ -1057,7 +1098,8 @@ async def run_text(
         # Application dependencies can span turns. Approval and tool call IDs cannot.
         if isinstance(context, RunContextWrapper):
             context = RunContextWrapper(context=context.context)
-        result = await Runner.run(
+        result = await checks.run(
+            Runner.run,
             turn_agent,
             text,
             session=session,
@@ -1089,7 +1131,8 @@ async def run_typed(
         payload = json.dumps(data, ensure_ascii=False, allow_nan=False)
     except (TypeError, ValueError, RecursionError):
         raise invalid_input("Supply finite, JSON-serializable data") from None
-    result = await Runner.run(
+    result = await checks.run(
+        Runner.run,
         Agent(
             name=name,
             instructions=instructions,

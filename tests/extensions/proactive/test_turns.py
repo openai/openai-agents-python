@@ -969,6 +969,38 @@ async def test_guardrail_after_mutations_never_publishes_the_turn(tmp_path: Path
     await ask(assistant, reply(), "blocked", channel="phone")
 
 
+async def test_late_approval_cannot_commit_a_cancelled_turn(tmp_path: Path) -> None:
+    app = Assistant(tmp_path / "state", clock=lambda: NOW)
+    started = asyncio.Event()
+
+    async def approve(scope: Scope, changes: Changes) -> bool:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return True
+        pytest.fail("Expected cancellation")
+
+    task = asyncio.create_task(
+        app.run(
+            support(proposals()),
+            "Check later",
+            scope=OWNER,
+            channel="voice",
+            request_id="one",
+            approve=approve,
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not await app.history(OWNER, "voice")
+    assert not (await app.profile(OWNER)).notes
+    assert not await app.checks(OWNER)
+    await ask(app, reply(), "one")
+
+
 async def test_denial_cancellation_and_incomplete_turn_preserve_pending_check(
     tmp_path: Path,
 ) -> None:
@@ -1579,29 +1611,66 @@ def assert_redacted(
             assert private not in repr(frame.f_locals)
 
 
+async def _blocked_review(answer: str) -> None:
+    @output_guardrail
+    async def deny(ctx: Any, agent: Any, output: Any) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info="denied", tripwire_triggered=True)
+
+    reviewer = Agent(name="Reviewer", model=reply(answer), output_guardrails=[deny])
+    await Runner.run(reviewer, "Review")
+
+
+@pytest.mark.parametrize("recover", [False, True])
+async def test_second_model_failure_preserves_the_callers_active_error(
+    tmp_path: Path, recover: bool
+) -> None:
+    app = Assistant(tmp_path / "state")
+    model = ScriptedModel(
+        [
+            [function_call("recall", {"key": "seat"}, call_id="read")],
+            ConnectionError("board offline"),
+            [assistant_message("done")],
+        ]
+    )
+
+    def retry(ctx: RetryPolicyContext) -> RetryDecision:
+        return RetryDecision(recover, delay=0)
+
+    agent = Agent(
+        name="Trip", model=model, model_settings={"retry": {"max_retries": 1, "policy": retry}}
+    )
+    try:
+        await _blocked_review("previous")
+    except OutputGuardrailTripwireTriggered as previous:
+        original = previous.run_data
+        turn = app.run(agent, "Check", scope=OWNER, channel="chat", request_id="one")
+        if recover:
+            assert (await turn).output == "done"
+        else:
+            with pytest.raises(ConnectionError, match="board offline"):
+                await turn
+        assert len(model.calls) == (3 if recover else 2)
+        assert original is not None and previous.run_data is original
+        assert previous.guardrail_result.agent_output == "previous"
+    else:
+        pytest.fail("The earlier run should have tripped the guardrail")
+
+
 async def test_approval_group_removes_blocked_output_and_preserves_caller_error(
     tmp_path: Path,
 ) -> None:
     assistant = Assistant(tmp_path / "state", clock=lambda: NOW)
 
-    @output_guardrail
-    async def deny(ctx: Any, agent: Any, output: Any) -> GuardrailFunctionOutput:
-        return GuardrailFunctionOutput(output_info="denied", tripwire_triggered=True)
-
-    async def review(answer: str) -> None:
-        reviewer = Agent(name="Reviewer", model=reply(answer), output_guardrails=[deny])
-        await Runner.run(reviewer, "Review")
-
     async def approve(scope: Scope, changes: Changes) -> bool:
         try:
             async with create_task_group() as tasks:
-                tasks.start_soon(review, "blocked-marker")
+                tasks.start_soon(_blocked_review, "blocked-marker")
         except BaseExceptionGroup as group:
             raise RuntimeError("Review failed") from group
         return True
 
     try:
-        await review("previous")
+        await _blocked_review("previous")
     except OutputGuardrailTripwireTriggered as previous:
         original = previous.run_data
         with pytest.raises(RuntimeError, match="Review failed") as caught:

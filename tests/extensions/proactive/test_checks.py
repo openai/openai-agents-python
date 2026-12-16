@@ -483,6 +483,57 @@ async def test_denial_cannot_close_a_replacement_revision(host: Host) -> None:
     assert current.revision == 2 and current.state == "pending"
 
 
+@pytest.mark.parametrize("phase", ["read", "evaluate", "decide", "notify", "deliver"])
+async def test_cancelled_worker_stops_after_a_callback_returns(host: Host, phase: str) -> None:
+    first = await host.schedule()
+    second = await host.schedule("second")
+    host.now += MINUTE
+    started = asyncio.Event()
+
+    async def wait_for_stop(at: str) -> None:
+        if at == phase and not started.is_set():
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return
+
+    async def authorize(scope: Scope, check: Check, decision: Decision | None) -> bool:
+        await wait_for_stop("read" if decision is None else "notify")
+        return await host.authorize(scope, check, decision)
+
+    async def respond(call: ModelCall) -> ModelStep:
+        await wait_for_stop("decide")
+        return ModelStep(output=[assistant_message(NOTIFY.model_dump_json())])
+
+    async def evaluate(view: CheckView) -> Decision:
+        await wait_for_stop("evaluate")
+        if phase == "decide":
+            model = ScriptedModel([ModelStep.respond(respond)])
+            return await decide(view, facts={"online": False}, model=model)
+        return NOTIFY
+
+    async def deliver(intent: Delivery) -> DeliveryResult:
+        result = await host.deliver(intent)
+        await wait_for_stop("deliver")
+        return result
+
+    task = asyncio.create_task(
+        host.assistant.drain_due(authorize=authorize, evaluate=evaluate, deliver=deliver)
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(host.sent) == int(phase == "deliver")
+    assert not await host.open().unresolved(OWNER)
+    await host.drain()
+    assert sorted(d.occurrence_id for d in host.sent) == sorted(
+        [first.occurrence_id, second.occurrence_id]
+    )
+    assert all(check.state == "delivered" for check in await host.open().checks(OWNER))
+
+
 async def test_cancel_during_evaluation_discards_the_proposal_before_authorization(
     host: Host,
 ) -> None:

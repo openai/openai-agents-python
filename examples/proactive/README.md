@@ -158,6 +158,10 @@ If any of those checks finds stale data or cannot read the store, the turn stops
 
 #### Handle cancellation and timeouts
 
+The model loop and the `approve` callback each run in their own task. The callbacks for one scheduled check share a task. With asyncio's default task factory, changes to context variables do not flow back to the caller. Pass a shared object in `context` if a tool needs to update your app's state.
+
+Let cancellation propagate after cleanup. Once the extension sees the caller cancel, it stops new model and tool calls even if a filter returns fallback input. If `deliver` returns a confirmation during cleanup, the worker records it without starting another check. If a send stops before confirmation, check the destination before you [resolve the attempt](#recover-from-a-failure).
+
 If a child run times out or a sibling fails, a cancelled tool cannot start its handler by catching cancellation in an approval policy or input guardrail. A timed input builder cannot start a child model call with fallback input after cancellation. A sibling that already returned a result can still finish its output checks.
 
 A pending approval in a nested run stops the whole turn. The approval still blocks the turn if the child times out or a sibling's completion hook fails. Resolve the request in your app before trying a fresh turn.

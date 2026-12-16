@@ -287,7 +287,7 @@ class Assistant:
                 raise TurnRejected("This turn does not allow case note proposals.")
             if changes.memories or changes.checks or changes.case_note is not None:
                 await checks.verify()
-                if approve is None or await approve(scope, changes) is not True:
+                if approve is None or await checks.run(approve, scope, changes) is not True:
                     raise TurnRejected("The host did not approve the proposed changes")
             checks.require_active()
             return await self._write(
@@ -439,7 +439,10 @@ class Assistant:
             ticket = await self._write(self._store.claim, check_id, revision)
             if ticket is not None:
                 try:
-                    outcome = await self._evaluate(ticket, authorize, evaluate, deliver)
+                    checks = _sdk.SnapshotCheck(None)
+                    outcome = await checks.run(
+                        self._evaluate, ticket, checks, authorize, evaluate, deliver
+                    )
                 except BaseException:
                     await self._release_after_error(ticket)
                     raise
@@ -452,6 +455,7 @@ class Assistant:
     async def _evaluate(
         self,
         ticket: Ticket,
+        checks: _sdk.SnapshotCheck,
         authorize: Authorize,
         evaluate: Evaluate,
         deliver: Deliver,
@@ -464,10 +468,12 @@ class Assistant:
         try:
             decision = None
             if await authorize(scope, check, None) is True:
+                checks.require_active()
                 view = await asyncio.to_thread(store.view, ticket)
                 if view is None:
                     return stale
                 decision = await evaluate(view)
+                checks.require_active()
                 if not isinstance(decision, Decision):
                     raise TypeError("evaluate must return a Decision")
                 if decision.action != "silent":
@@ -479,6 +485,7 @@ class Assistant:
                         decision = None
         except Exception as error:
             error_type = type(error).__name__
+        checks.require_active()
         # Leave the exception handler before awaiting the retry write.
         # Its failure or cancellation must not retain the rejected view.
         if error_type is not None:

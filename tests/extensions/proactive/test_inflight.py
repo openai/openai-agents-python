@@ -3084,6 +3084,66 @@ async def test_cancelled_guardrail_stops_a_waiting_child_stream(tmp_path: Path) 
     assert not await app.history(OWNER, "chat")
 
 
+@pytest.mark.parametrize(("parallel", "after_tool"), [(True, False), (False, False), (False, True)])
+async def test_cancelled_turn_cannot_dispatch_fallback_input(
+    tmp_path: Path, parallel: bool, after_tool: bool
+) -> None:
+    ready, checked = asyncio.Event(), asyncio.Event()
+    sent: list[str] = []
+
+    @input_guardrail
+    async def allow(ctx: Any, agent: Any, text: Any) -> GuardrailFunctionOutput:
+        checked.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    @function_tool
+    async def send() -> None:
+        sent.append("sent")
+
+    async def filter_input(call: CallModelData[Any]) -> ModelInputData:
+        if not ready.is_set() and (not after_tool or model.calls):
+            if parallel:
+                await checked.wait()
+            ready.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # A fallback is valid input, but the caller has abandoned this turn.
+                return call.model_data
+        return call.model_data
+
+    model = ScriptedModel(
+        [
+            *([[function_call("recall", {"key": "seat"}, call_id="read")]] if after_tool else []),
+            [function_call("send", {}, call_id="send")],
+            [assistant_message("done")],
+        ]
+    )
+    app = Assistant(tmp_path / "state")
+    agent = Agent(
+        name="Mail", tools=[send], model=model, input_guardrails=[allow] if parallel else []
+    )
+    task = asyncio.create_task(
+        app.run(
+            agent,
+            "Send",
+            scope=OWNER,
+            channel="chat",
+            request_id="one",
+            run_config=RunConfig(call_model_input_filter=filter_input),
+        )
+    )
+    await asyncio.wait_for(ready.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+    assert len(model.calls) == int(after_tool) and not sent
+    assert not await app.history(OWNER, "chat")
+
+    await app.run(agent, "Send", scope=OWNER, channel="chat", request_id="one")
+    assert sent == ["sent"]
+
+
 async def test_cancelled_child_filter_cannot_restart_dispatch(tmp_path: Path) -> None:
     waiting, resumed, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
