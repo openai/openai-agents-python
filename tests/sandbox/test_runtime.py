@@ -3123,6 +3123,41 @@ async def test_runner_omits_sandbox_resume_state_when_cleanup_fails() -> None:
 
 
 @pytest.mark.asyncio
+async def test_runner_cleans_sandbox_when_cancelled_during_memory_enqueue() -> None:
+    writing = asyncio.Event()
+
+    # Pause real rollout storage at the session boundary before any generation work is queued.
+    class WritingSession(_FakeSession):
+        async def mkdir(
+            self, path: Path | str, *, parents: bool = False, user: str | User | None = None
+        ) -> None:
+            writing.set()
+            await asyncio.Event().wait()
+
+    session = WritingSession(Manifest())
+    client = _FakeClient(session)
+    agent = SandboxAgent(
+        name="sandbox",
+        model=ScriptedModel(steps=[[get_final_output_message(text)] for text in ("one", "two")]),
+        capabilities=[Memory(read=None)],
+    )
+    run = asyncio.create_task(Runner.run(agent, "first", run_config=_sandbox_run_config(client)))
+    try:
+        await asyncio.wait_for(writing.wait(), 3)
+    finally:
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    assert session.shutdown_calls == client.delete_calls == 1
+
+    # A new run on the same agent must be able to acquire the released concurrency guard.
+    agent.capabilities = []
+    other = _FakeClient(_FakeSession(Manifest()))
+    result = await Runner.run(agent, "second", run_config=_sandbox_run_config(other))
+    assert result.final_output == "two" and other.delete_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_runner_clears_sandbox_session_from_non_streamed_results_after_cleanup() -> None:
     session = _FakeSession(Manifest())
     client = _FakeClient(session)
