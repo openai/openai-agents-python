@@ -4,9 +4,11 @@
 
 For a real run, replace ScriptedModel with a model that supports function tools. Keep wait_for as this agent's only tool.
 
-Your application owns the clock and scheduler. Store each ScheduledWait on the server with its owner. Call resume_wait at wake_at (Unix seconds) or when the user sends a message, whichever comes first.
+Your application owns the clock and scheduler. Store each ScheduledWait on the server and set a timer for wake_at (Unix seconds). Never accept saved state from a client.
 
-Never accept saved state from a client. Check the owner and claim the record in one atomic operation before resuming. This keeps a timer and a message from both resuming the same run.
+When a timer fires or a user sends a message, check the owner and claim the wait in one transaction. An early timer leaves the record in place and sets a new timer for the original deadline.
+
+Only the worker that claims the wait should call prepare_resume. Run the returned state with the original guardrails, hooks and session.
 """
 
 import asyncio
@@ -15,7 +17,7 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, Field
 
-from agents import Agent, Model, RunConfig, Runner, RunResult, RunState, ToolApprovalItem
+from agents import Agent, Model, RunConfig, Runner, RunState, ToolApprovalItem
 from agents.decorators import tool
 from agents.testing import ScriptedModel, assistant_message, function_call
 
@@ -62,11 +64,16 @@ def _pending_wait(state: RunState[Any]) -> ToolApprovalItem:
     return calls[0]
 
 
-def schedule_wait(result: RunResult, *, now: float) -> ScheduledWait:
-    state = result.to_state()
+def schedule_wait(state: RunState[Any], *, now: float) -> ScheduledWait:
+    """Pass result.to_state() after the run pauses or the stream finishes.
+
+    The agent needs another model turn to deliver the reminder or handle an early message.
+    """
     call = _pending_wait(state)
     if not call.call_id:
         raise ValueError("The wait must have a call ID.")
+    if not state.has_remaining_turns:
+        raise ValueError("Cannot schedule a wait without another model turn.")
     # Validate model input before scheduling, not when the approved tool finally runs.
     request = WaitRequest.model_validate_json(call.arguments or "")
     return ScheduledWait(
@@ -74,14 +81,35 @@ def schedule_wait(result: RunResult, *, now: float) -> ScheduledWait:
     )
 
 
-async def resume_wait(
-    agent: Agent[None], pending: ScheduledWait, *, now: float, message: str | None = None
-) -> ScheduledWait | RunResult:
-    """Use the current wall clock on every delivery. A premature timer keeps its deadline."""
-    due = now >= pending.wake_at
-    if not due and message is None:
-        return pending
+def claim_wait(
+    records: dict[tuple[str, str], str],
+    timers: dict[tuple[str, str], float],
+    key: tuple[str, str],
+    *,
+    now: float,
+    message: str | None = None,
+) -> ScheduledWait | None:
+    """Claim a wait by authenticated owner and unique wait ID only when due or interrupted.
 
+    These dictionaries simulate one transaction on a single event loop. Use shared, durable storage and an atomic conditional claim across workers.
+    """
+    saved = records.get(key)
+    if saved is None:
+        return None
+    pending = ScheduledWait.model_validate_json(saved)
+    if now < pending.wake_at and message is None:
+        timers[key] = pending.wake_at
+        return None
+
+    del records[key]
+    timers.pop(key, None)
+    return pending
+
+
+async def prepare_resume(
+    agent: Agent[None], pending: ScheduledWait, *, now: float, message: str | None = None
+) -> RunState[Any]:
+    """Resolve the claimed wait using the same time and message as the claim."""
     state = await RunState.from_string(agent, pending.state)
     call = _pending_wait(state)
     if call.call_id != pending.call_id:
@@ -89,37 +117,46 @@ async def resume_wait(
 
     if message is not None:
         state.add_input(message)
-    if due:
+    if now >= pending.wake_at:
         state.approve(call)
-    else:
+    elif message is not None:
         state.reject(call, rejection_message="A new user message interrupted the wait.")
-    return await Runner.run(agent, state, run_config=RunConfig(tracing_disabled=True))
+    else:
+        raise ValueError("An early timer cannot resume a wait.")
+    return state
 
 
 async def main() -> None:
+    config = RunConfig(tracing_disabled=True)
     first = ScriptedModel([[function_call("wait_for", {"seconds": 21_600}, call_id="reminder")]])
     result = await Runner.run(
         make_agent(first),
         "Remind me to check the report in six hours.",
         max_turns=2,
-        run_config=RunConfig(tracing_disabled=True),
+        run_config=config,
     )
     if not result.interruptions:
         print(result.final_output)
         return
     started = time.time()
-    saved = schedule_wait(result, now=started).model_dump_json()
+    pending = schedule_wait(result.to_state(), now=started)
+    # The application supplies the authenticated owner and a unique ID for this wait.
+    key = ("user-1", "wait-1")
+    records = {key: pending.model_dump_json()}
+    timers = {key: pending.wake_at}
 
-    # The first worker can exit. Simulate another worker loading the record two hours later.
-    pending = ScheduledWait.model_validate_json(saved)
+    # The first worker can exit. Another worker receives a message two hours later.
     now = started + 2 * 60 * 60
-    print(f"{(pending.wake_at - now) / 3600:g} hours left.")
+    print(f"{(timers[key] - now) / 3600:g} hours left.")
+    message = "I checked the report already."
+    claimed = claim_wait(records, timers, key, now=now, message=message)
+    if claimed is None:
+        return
     second = ScriptedModel([[assistant_message("Got it. I'll skip the reminder.")]])
-    response = await resume_wait(
-        make_agent(second), pending, now=now, message="I checked the report already."
-    )
-    if isinstance(response, RunResult):
-        print(response.final_output)
+    agent = make_agent(second)
+    state = await prepare_resume(agent, claimed, now=now, message=message)
+    response = await Runner.run(agent, state, run_config=config)
+    print(response.final_output)
 
 
 if __name__ == "__main__":
