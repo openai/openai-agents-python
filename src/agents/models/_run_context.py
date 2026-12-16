@@ -38,12 +38,11 @@ from ..usage import Usage, model_usage_to_span_usage
 from ..util._asyncio_tasks import _RequestContext, _RunVar
 
 if TYPE_CHECKING:
-    from ..tracing.span_data import GenerationSpanData, ResponseSpanData, SpanData
-    from ..tracing.spans import Span
+    from ..tracing.span_data import GenerationSpanData, ResponseSpanData
+    from ..tracing.spans import Span, TSpanData
     from .interface import Model
 
 T = TypeVar("T")
-_SpanData = TypeVar("_SpanData", bound="SpanData")
 
 
 class _ModelResponseCheck(Protocol):
@@ -57,11 +56,14 @@ class _ModelResponseCheck(Protocol):
     async def before_send(self) -> None:
         """Recheck permission just before the adapter sends this request."""
 
-    def check_stream_id(self, event: object) -> None: ...
+    def check_stream_id(self, event: object) -> None:
+        """Reject a stream that switches response IDs."""
 
-    def protect_http_error(self, error: BaseException, requests: tuple[object, ...]) -> None: ...
+    def protect_http_error(self, error: BaseException, requests: tuple[object, ...]) -> None:
+        """Redact errors for this request without replacing unrelated application errors."""
 
-    def __call__(self, response: object, /) -> None: ...
+    def __call__(self, response: object, /) -> None:
+        """Validate the response and record any usage the provider reports."""
 
 
 @dataclass
@@ -143,8 +145,8 @@ async def check_model_send(settings: ModelSettings) -> None:
 
 
 def model_stream_span(
-    first_pull: ExitStack, settings: ModelSettings, span: Span[_SpanData]
-) -> AbstractContextManager[Span[_SpanData]]:
+    first_pull: ExitStack, settings: ModelSettings, span: Span[TSpanData]
+) -> AbstractContextManager[Span[TSpanData]]:
     first_pull.enter_context(_RequestContext.resume(settings))
     if get_model_response_check(settings) is None:
         return span
@@ -152,7 +154,7 @@ def model_stream_span(
 
 
 @contextmanager
-def _checked_stream_span(first_pull: ExitStack, span: Span[_SpanData]) -> Iterator[Span[_SpanData]]:
+def _checked_stream_span(first_pull: ExitStack, span: Span[TSpanData]) -> Iterator[Span[TSpanData]]:
     # A consumer may await each event in a different task. Finish the span
     # with the stream, but restore task-local state before the first yield.
     span.start()

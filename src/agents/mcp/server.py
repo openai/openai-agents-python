@@ -1979,7 +1979,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             if cause is None or not _is_http_transport_error(cause):
                 raise
             diagnostic = self._user_error_for_request_operation(operation, cast(Exception, cause))
-        self._raise_mapped_transport_error(diagnostic, None)
+        return self._raise_mapped_transport_error(diagnostic, None)
 
     def _tool_call_list_error(self, error: Exception) -> _ToolCallListError:
         # A continuation request can contain a sensitive cursor even on a credential-free URL.
@@ -2133,7 +2133,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 )
 
         assert transport_error is not None
-        self._raise_mapped_transport_error(transport_error, transport_cause)
+        return self._raise_mapped_transport_error(transport_error, transport_cause)
 
     def _check_renewed_tool(
         self, name: str, arguments: dict[str, Any] | None, tools: list[MCPTool] | None
@@ -3751,7 +3751,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                 del unsafe_http_error
 
         assert transport_error is not None
-        self._raise_mapped_transport_error(transport_error, transport_cause)
+        return self._raise_mapped_transport_error(transport_error, transport_cause)
 
     @property
     def name(self) -> str:

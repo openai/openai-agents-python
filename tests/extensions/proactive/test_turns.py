@@ -979,7 +979,7 @@ async def test_late_approval_cannot_commit_a_cancelled_turn(tmp_path: Path) -> N
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             return True
-        pytest.fail("Expected cancellation")
+        raise AssertionError("Expected cancellation")
 
     task = asyncio.create_task(
         app.run(
