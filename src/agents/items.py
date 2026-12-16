@@ -930,7 +930,10 @@ def _same_stream_arguments(announced: str, final: str, *, allow_repair: bool) ->
         original = _stream_json(announced)
     except ValueError:
         return allow_repair and _partial_arguments(announced)
-    return original == _stream_json(final)
+    try:
+        return original == _stream_json(final)
+    except (ValueError, RecursionError):
+        return False
 
 
 def _message_part(part: object) -> tuple[str, str] | None:
@@ -1033,7 +1036,11 @@ class _CheckedStreamOutput:
 
     def _observe_item(self, index: int, item: ResponseOutputItem, *, done: bool = False) -> None:
         # A snapshot or an added item can already carry the final result.
-        finished = done or _stream_status(item, default=None) in ("completed", "failed")
+        finished = done or _stream_status(item, default=None) in (
+            "completed",
+            "failed",
+            "incomplete",
+        )
         self._record_target(
             index, _stream_target(item, item.type), provisional=not finished, final=finished
         )

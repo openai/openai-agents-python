@@ -10,7 +10,11 @@ from typing import Any, TypeVar, cast
 
 from openai.types.responses import ResponseFunctionToolCall
 from openai.types.responses.response_input_param import McpApprovalResponse
-from openai.types.responses.response_output_item import LocalShellCallOutput
+from openai.types.responses.response_output_item import (
+    LocalShellCallOutput,
+    McpApprovalRequest,
+    McpCall,
+)
 
 from .._function_tool_arguments import FunctionToolApproval
 from .._tool_identity import (
@@ -41,6 +45,7 @@ from ..items import (
     ToolCallItem,
     ToolCallOutputItem,
     _same_stream_arguments,
+    _stream_status,
 )
 from ..run_context import RunContextWrapper
 from ..tool import FunctionTool, MCPToolApprovalRequest, get_function_tool_origin
@@ -385,10 +390,48 @@ def _wire_tool_ids(items: Iterable[Any]) -> Iterator[tuple[str, str]]:
             yield item.id, kind
 
 
+def _check_mcp_call_references(response: ModelResponse, existing_items: Sequence[RunItem]) -> None:
+    """Check the provider's report against the approval it names, not the call's own ID."""
+    linked = [
+        (item.approval_request_id, item)
+        for item in response.output
+        if isinstance(item, McpCall) and item.approval_request_id is not None
+    ]
+    if not linked:
+        return
+
+    requests = {
+        item.raw_item.id: item.raw_item
+        for item in existing_items
+        if isinstance(item, MCPApprovalRequestItem)
+    }
+    requests.update(
+        (item.id, item) for item in response.output if isinstance(item, McpApprovalRequest)
+    )
+    denied = {
+        item.raw_item["approval_request_id"]
+        for item in existing_items
+        if isinstance(item, MCPApprovalResponseItem) and not item.raw_item["approve"]
+    }
+    for request_id, call in linked:
+        request = requests.get(request_id)
+        if request is None:
+            # A provider can reference an approval outside this run.
+            continue
+        if (
+            call.server_label != request.server_label
+            or call.name != request.name
+            or not _same_stream_arguments(request.arguments, call.arguments, allow_repair=False)
+            or (request_id in denied and _stream_status(call) != "failed")
+        ):
+            raise ModelBehaviorError("The hosted MCP call conflicts with its approval.")
+
+
 def _checked_provider_results(
     response: ModelResponse, existing_items: Sequence[RunItem], prior_results: set[str]
 ) -> dict[str, str]:
     """A named call owns its ID even while waiting for a hosted result."""
+    _check_mcp_call_references(response, existing_items)
     calls: dict[str, str] = {}
     results: dict[str, str] = {}
     for call_id, kind in _wire_tool_ids(response.output):

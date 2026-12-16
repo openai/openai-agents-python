@@ -4439,6 +4439,8 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_input_target", False, False),
         ("terminal_late_caller", True, False),
         ("terminal_delta_target", False, False),
+        ("terminal_added_incomplete", False, False),
+        ("terminal_snapshot_incomplete", True, False),
         ("terminal_snapshot_target", True, False),
         ("terminal_unplaced_delta", False, False),
         ("terminal_snapshot_input", False, False),
@@ -4625,6 +4627,11 @@ async def test_child_stream_requires_one_consistent_tool_completion(
         "type": "response.in_progress",
         "response": {**terminal, "output": [{**call, "status": "completed"}]},
     }
+    incomplete = {**call, "arguments": "{", "status": "incomplete"}
+    variants["terminal_added_incomplete"] = [{**added, "item": incomplete}, done]
+    variants["terminal_snapshot_incomplete"] = [
+        {**snapshot, "response": {**terminal, "status": "in_progress", "output": [incomplete]}}
+    ]
     variants["snapshot_fallback"] = [done, snapshot]
     if case.endswith(("snapshot_gap", "snapshot_complete")):
         message = assistant_message("done", item_id="msg_2").model_dump(mode="json")

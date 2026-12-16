@@ -725,6 +725,10 @@ async def test_unreplayed_result_reserves_its_id(tmp_path: Path, reuse: str) -> 
         ("same_batch", False),
         ("changed_arguments", False),
         ("changed_arguments", True),
+        ("changed_call", False),
+        ("call_before_request", False),
+        ("denied_call", True),
+        ("denied_failure", False),
         ("approved", False),
         ("approved", True),
     ],
@@ -741,7 +745,7 @@ async def test_hosted_approval_reserves_its_invocation_id(
 
     def approve(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
         effects.append("approval")
-        return {"approve": True}
+        return {"approve": case not in ("denied_call", "denied_failure")}
 
     hosted = HostedMCPTool(
         tool_config={
@@ -780,19 +784,24 @@ async def test_hosted_approval_reserves_its_invocation_id(
         other = request.model_copy(update={"arguments": '{"rate":1.0000000000000001}'})
         steps = [[sibling, request, other]]
     else:
-        # An approved call can refer to the request. Equivalent siblings ask only once.
         call = McpCall(
             type="mcp_call",
             id="call",
             approval_request_id=request.id,
             server_label="pets",
-            name="read",
-            arguments=request.arguments,
-            status="completed",
-            output="ok",
+            name="write" if case == "call_before_request" else "read",
+            arguments='{"rate":1.0000000000000001}'
+            if case == "changed_call"
+            else request.arguments,
+            status="failed" if case == "denied_failure" else "completed",
+            output=None if case == "denied_failure" else "ok",
         )
-        equivalent = request.model_copy(update={"arguments": r'{"r\u0061te": 1.0}'})
-        steps = [[request, equivalent], [call, sibling]]
+        if case == "call_before_request":
+            steps = [[call, request, sibling]]
+        else:
+            # Equivalent siblings ask only once, even if the next response conflicts.
+            equivalent = request.model_copy(update={"arguments": r'{"r\u0061te": 1.0}'})
+            steps = [[request, equivalent], [call, sibling]]
     steps.append([assistant_message("done")])
     # Use exact stream events because the scripted model does not synthesize hosted approvals.
     model = ScriptedModel(
@@ -818,14 +827,19 @@ async def test_hosted_approval_reserves_its_invocation_id(
         channel="chat",
         request_id="one",
     )
-    if case == "approved":
+    if case in ("approved", "denied_failure"):
         assert (await turn).output == "done"
         assert effects == ["approval", "tool"]
         model.assert_complete()
         return
     with pytest.raises(ModelBehaviorError):
         await turn
-    assert effects == {"result_first": ["tool"], "approval_first": ["approval"]}.get(case, [])
+    assert effects == {
+        "result_first": ["tool"],
+        "approval_first": ["approval"],
+        "changed_call": ["approval"],
+        "denied_call": ["approval"],
+    }.get(case, [])
     assert not await app.history(OWNER, "chat")
 
 

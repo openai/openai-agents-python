@@ -276,6 +276,8 @@ For Chat tools, use `id`, `function.name` and `function.arguments`. Keep the nam
 
 In a Responses stream, send events for one response and end with a single `response.completed`. Give each item a nonnegative `output_index` and finish it once. If a completed item or input supplies a real item ID, keep it at that position in the final response. A provisional item ID can change.
 
+Use `in_progress` for a partial function call. If an item reports `incomplete`, the assistant rejects the turn even if the provider later reports completion. A `program_output` can use `incomplete` to pause for a local tool.
+
 Once a snapshot, item or argument fragment names a tool, call ID, namespace, server, environment or caller, later events must preserve that target. This includes the call ID of an unfinished tool result and the container or video ID of a hosted call. If an item already reports completion or failure in a snapshot or `response.output_item.added`, later events must preserve its content.
 
 The final response can supply missing items and finish a truncated JSON object. Malformed arguments or extra text after the object stop the turn. A function can read the original JSON. For completed arguments, preserve number tokens and the order of all object members, including repeated keys. Whitespace between tokens and equivalent string escapes can change.
@@ -294,7 +296,9 @@ If the final response has no output items, the SDK restores them by `output_inde
 
 Use a new call ID for each tool invocation. Give a program and each function it calls separate IDs. A program can report progress under its own ID as it pauses and resumes.
 
-A hosted MCP approval request reserves its `id`. Repeated requests in the same response can share a decision only if the server, tool and arguments match. To repeat an approval ID in a stream, include all requests in the final response. Keep the same number tokens and object member order, even if your parser would treat the values as equal. An approved `mcp_call` can refer to that ID through `approval_request_id`.
+A hosted MCP approval request reserves its `id`. Repeated requests in the same response can share a decision only if the server, tool and arguments match. To repeat an approval ID in a stream, include all requests in the final response. Keep the same number tokens and object member order, even if your parser would treat the values as equal.
+
+A hosted `mcp_call` can refer to a request through `approval_request_id`. If the assistant saw that request in this run, the server, tool and arguments must match. After a denial, the provider can report failure but not success. The SDK can stop later local actions. It cannot undo work on a remote server.
 
 The assistant accepts server tool searches and their results. Handle client searches outside the runner. A named search keeps its ID while it waits for a result. A hosted shell can also return its result in a later response. Only the app can supply the result of a local tool. When a result names a known call, the assistant checks that the result type matches the call. A result reserves its ID for the rest of the run, even if the SDK omits it from history. A second result or a new call with that ID stops the batch.
 
