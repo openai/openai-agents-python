@@ -96,7 +96,7 @@ from .tool_execution import extract_tool_call_id
 
 __all__ = [
     "admit_pending_input",
-    "commit_server_pending_input",
+    "commit_server_response",
     "discard_unaccepted_input",
     "prepare_input_with_session",
     "persist_session_items_for_guardrail_trip",
@@ -241,7 +241,7 @@ def discard_unaccepted_input(
     return accepted_ids
 
 
-def commit_server_pending_input(
+def commit_server_response(
     *,
     run_state: RunState[Any],
     tracker: OpenAIServerConversationTracker,
@@ -251,26 +251,26 @@ def commit_server_pending_input(
     model_response: ModelResponse,
     processed_response: ProcessedResponse | None,
     current_turn: int,
+    resuming: bool,
 ) -> bool:
-    """Commit only pending-input occurrences accepted by a server-managed request."""
-    if not admission_items:
+    """Save a server response before local hooks or tools can fail on a resumed turn."""
+    if not admission_items and not resuming:
         return False
 
-    accepted_ids = discard_unaccepted_input(
-        tracker=tracker,
-        admission_items=admission_items,
-        generated_items=generated_items,
-        session_items=session_items,
-    )
-    run_state._pending_input = copy.deepcopy(
-        [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
-    )
+    if admission_items:
+        accepted_ids = discard_unaccepted_input(
+            tracker=tracker,
+            admission_items=admission_items,
+            generated_items=generated_items,
+            session_items=session_items,
+        )
+        run_state._pending_input = copy.deepcopy(
+            [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
+        )
 
-    # A model input filter may omit every staged occurrence. In that case the response does not
-    # acknowledge pending input, so normal turn processing owns the response and the input remains
-    # available for a later request.
-    if not accepted_ids:
-        return False
+        # A resumed turn can accept a response even when a filter omitted every input.
+        if not accepted_ids and not resuming:
+            return False
 
     state_generated_items = list(generated_items)
     state_session_items = list(session_items)

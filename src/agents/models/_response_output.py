@@ -23,18 +23,15 @@ def normalize_output_item(item: Any) -> Any:
     return item
 
 
+if TYPE_CHECKING or hasattr(responses, "ResponseConfigurationUpdateItem"):
+    ModelOutputItem: TypeAlias = ResponseOutputItem | responses.ResponseConfigurationUpdateItem
+else:
+    ModelOutputItem = ResponseOutputItem
+
 if TYPE_CHECKING:
     # Accept existing lists of client output items. Mutable lists are invariant.
-    ModelResponseOutputs: TypeAlias = (
-        list[ResponseOutputItem]
-        | list[ResponseOutputItem | responses.ResponseConfigurationUpdateItem]
-    )
+    ModelResponseOutputs: TypeAlias = list[ResponseOutputItem] | list[ModelOutputItem]
 elif hasattr(responses, "ResponseConfigurationUpdateItem"):
-    ModelResponseOutputs = list[
-        Annotated[
-            ResponseOutputItem | responses.ResponseConfigurationUpdateItem,
-            BeforeValidator(normalize_output_item),
-        ]
-    ]
+    ModelResponseOutputs = list[Annotated[ModelOutputItem, BeforeValidator(normalize_output_item)]]
 else:
     ModelResponseOutputs = list[ResponseOutputItem]

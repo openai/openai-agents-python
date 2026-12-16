@@ -14,7 +14,7 @@ from ..agent import Agent
 from ..agent_tool_state import set_agent_tool_state_scope
 from ..exceptions import UserError
 from ..guardrail import InputGuardrailResult
-from ..items import ModelResponse, RunItem, ToolApprovalItem, TResponseInputItem
+from ..items import ModelResponse, RunItem, TResponseInputItem
 from ..memory import Session
 from ..models.openai_agent_registration import add_openai_harness_id_to_metadata
 from ..models.openai_chatcompletions import OpenAIChatCompletionsModel
@@ -37,6 +37,7 @@ from ..usage import (
     total_usage_to_span_metadata,
     turn_usage_to_span_data,
 )
+from .approvals import approvals_from_step
 from .blocked_output import _synchronize_accepted_run_state
 from .items import copy_input_items
 from .oai_conversation import OpenAIServerConversationTracker
@@ -510,7 +511,7 @@ def build_interruption_result(
     tool_input_guardrail_results: list[ToolInputGuardrailResult],
     tool_output_guardrail_results: list[ToolOutputGuardrailResult],
     context_wrapper: RunContextWrapper[TContext],
-    interruptions: list[ToolApprovalItem],
+    pause_step: NextStepInterruption | NextStepRunAgain,
     processed_response: ProcessedResponse | None,
     tool_use_tracker: AgentToolUseTracker,
     max_turns: int | None,
@@ -540,7 +541,10 @@ def build_interruption_result(
         tool_input_guardrail_results=tool_input_guardrail_results,
         tool_output_guardrail_results=tool_output_guardrail_results,
         context_wrapper=context_wrapper,
-        interruptions=interruptions,
+        interruptions=approvals_from_step(pause_step),
+        checkpoint_reason=(
+            pause_step.checkpoint_reason if isinstance(pause_step, NextStepRunAgain) else None
+        ),
         _last_processed_response=processed_response,
         _tool_use_tracker_snapshot=serialize_tool_use_tracker(
             tool_use_tracker,

@@ -20,7 +20,6 @@ from openai.types.responses import (
     ResponseIncompleteEvent,
     ResponseOutputItemDoneEvent,
 )
-from openai.types.responses.response_output_item import ResponseOutputItem
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
 from .._tool_identity import (
@@ -198,7 +197,7 @@ from .run_steps import (
 from .session_persistence import (
     _session_get_items,
     admit_pending_input,
-    commit_server_pending_input,
+    commit_server_response,
     defer_interrupted_session_write,
     discard_held_current_response,
     discard_unaccepted_input,
@@ -1159,7 +1158,7 @@ async def start_streaming(
     resuming_continuation = (
         is_resumed_state
         and run_state is not None
-        and isinstance(run_state._current_step, NextStepRunAgain)
+        and isinstance(run_state._current_step, NextStepInterruption | NextStepRunAgain)
     )
     if streamed_result.trace is not None:
         streamed_result.trace.start(mark_as_current=True)
@@ -1306,17 +1305,13 @@ async def start_streaming(
         pending_input_admission_items: list[InputItem] = []
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
-        def _commit_pending_server_response(
+        def _commit_server_response(
             model_response: ModelResponse,
             processed_response: ProcessedResponse | None,
         ) -> bool:
-            if (
-                run_state is None
-                or server_conversation_tracker is None
-                or not pending_input_admission_items
-            ):
+            if run_state is None or server_conversation_tracker is None:
                 return False
-            accepted = commit_server_pending_input(
+            accepted = commit_server_response(
                 run_state=run_state,
                 tracker=server_conversation_tracker,
                 admission_items=pending_input_admission_items,
@@ -1325,6 +1320,7 @@ async def start_streaming(
                 model_response=model_response,
                 processed_response=processed_response,
                 current_turn=current_turn,
+                resuming=resuming_continuation,
             )
             if accepted:
                 # A prior turn can separate the lists. Publish this receipt before end hooks run.
@@ -1715,6 +1711,9 @@ async def start_streaming(
                             if run_state is not None and run_state._starting_agent is not None
                             else starting_agent
                         ),
+                    )
+                    run_state.set_tool_use_tracker_snapshot(
+                        streamed_result._tool_use_tracker_snapshot
                     )
 
                     generated_items, resumed_session_items, turn_session_items = resumed_turn_items(
@@ -2176,7 +2175,7 @@ async def start_streaming(
                         prompt_cache_key_resolver=prompt_cache_key_resolver,
                         error_handlers=error_handlers,
                         agent_span=current_span,
-                        on_response_accepted=_commit_pending_server_response,
+                        on_response_accepted=_commit_server_response,
                         on_response_hooks_started=_mark_response_hooks_started,
                         run_state=run_state,
                         on_tool_execution_error=partial_tool_results.append,
@@ -2894,7 +2893,7 @@ async def run_single_turn_streamed(
     )
 
     final_response: ModelResponse | None = None
-    streamed_response_output: list[ResponseOutputItem] = []
+    done_events: list[ResponseOutputItemDoneEvent] = []
     emitted_model_item_occurrence_keys: set[str] = set()
 
     if server_conversation_tracker is not None:
@@ -3111,13 +3110,36 @@ async def run_single_turn_streamed(
             ) or (
                 isinstance(event, ResponseIncompleteEvent)
                 and control is not None
+                and not control.rejected
                 and control.checkpoint_reason
             ):
                 terminal_response = event.response
-            elif is_completed_event or getattr(event, "type", None) in {
-                "response.incomplete",
-                "response.failed",
-            }:
+            if (
+                terminal_response is not None
+                and control is not None
+                and (control.checkpoint_reason or control.end_turn is False)
+                and done_events
+            ):
+                if not terminal_response.output:
+                    # Items can finish out of order. Only replay a complete sequence of slots.
+                    done_events.sort(key=lambda done: done.output_index)
+                    if any(done.output_index != i for i, done in enumerate(done_events)):
+                        terminal_response = None
+                elif control.checkpoint_reason:
+                    # A partial checkpoint cannot hide an action reported by an item.done event.
+                    for done in done_events:
+                        index = done.output_index
+                        if (
+                            not 0 <= index < len(terminal_response.output)
+                            or terminal_response.output[index].type != done.item.type
+                        ):
+                            terminal_response = None
+                            break
+
+            if terminal_response is None and (
+                is_completed_event
+                or getattr(event, "type", None) in {"response.incomplete", "response.failed"}
+            ):
                 event_type = cast(str, event.type)
                 maybe_response = getattr(event, "response", None)
                 terminal_error = response_terminal_failure_error(
@@ -3142,11 +3164,10 @@ async def run_single_turn_streamed(
                 raise terminal_error
 
             if terminal_response is not None:
-                if is_completed_event and not terminal_response.output and streamed_response_output:
-                    # Some streaming backends emit output items during item.done events while
-                    # leaving the terminal response output empty. Preserve those items so the
-                    # runner can resolve the completed step correctly.
-                    terminal_response.output = list(streamed_response_output)
+                if not terminal_response.output and done_events:
+                    # A completion or a checkpoint may carry output only in item.done events.
+                    # Preserve it for history and pending tool validation.
+                    terminal_response.output = [done.item for done in done_events]
                 # Always fold retry attempts into usage, even when the terminal response omits
                 # provider usage (common for some Chat Completions / LiteLLM streams). Skipping
                 # apply_retry_attempt_usage here would drop failed-attempt accounting and diverge
@@ -3177,7 +3198,7 @@ async def run_single_turn_streamed(
                 )
 
             if isinstance(event, ResponseOutputItemDoneEvent):
-                streamed_response_output.append(event.item)
+                done_events.append(event)
 
         if final_response is None:
             terminal_error = ModelBehaviorError(

@@ -407,6 +407,12 @@ class RunResultBase(abc.ABC):
     final_output: Any
     """The output of the last agent, or None while the run is paused."""
 
+    checkpoint_reason: str | None = field(default=None, kw_only=True)
+    """Why the provider paused the run, or ``None`` if it did not pause.
+    At a checkpoint, ``final_output`` is ``None`` and ``interruptions`` is empty.
+    Save the run with ``to_state()``. No tool approval is needed.
+    """
+
     input_guardrail_results: list[InputGuardrailResult]
     """Guardrail results for the input messages."""
 
@@ -607,8 +613,6 @@ class RunResult(RunResultBase):
     """The maximum number of turns allowed for this run, or ``None`` for no limit."""
     interruptions: list[ToolApprovalItem] = field(default_factory=list)
     """Pending tool approval requests (interruptions) for this run."""
-    checkpoint_reason: str | None = field(default=None, kw_only=True)
-    """Why the provider paused this run. Save ``to_state()`` to resume without a tool approval."""
 
     def __post_init__(self) -> None:
         self._last_agent_ref = weakref.ref(self._last_agent)
@@ -636,25 +640,28 @@ class RunResult(RunResultBase):
     def to_state(self) -> RunState[Any]:
         """Create a RunState from this result to resume execution.
 
-        This is useful when the run was interrupted (e.g., for tool approval). You can
-        approve or reject the tool calls on the returned state, then pass it back to
-        `Runner.run()` to continue execution.
+        Check ``checkpoint_reason`` before treating an empty ``interruptions`` list
+        as success. At a checkpoint, save the state without approving anything.
+        If a tool needs approval instead, approve or reject the pending calls
+        on the state before resuming. After reviewing a call, use
+        ``state.approve(item)`` or ``state.reject(item)`` for that interruption.
 
-        Returns:
-            A RunState that can be used to resume the run.
+        The saved state keeps the original turn count and limit. Resume only
+        when turns remain and the provider is ready. Some providers require
+        an update, such as a new deadline, before the next request.
 
         Example:
             ```python
-            # Run agent until it needs approval
-            result = await Runner.run(agent, "Use the delete_file tool")
+            from agents import Runner, RunState
 
-            if result.interruptions:
-                # Approve the tool call
-                state = result.to_state()
-                state.approve(result.interruptions[0])
+            result = await Runner.run(agent, "Check the report", max_turns=12)
 
-                # Resume the run
-                result = await Runner.run(agent, state)
+            if result.checkpoint_reason is not None:
+                saved = result.to_state().to_string()
+
+                # Later, once the provider is ready, use the same agent configuration.
+                state = await RunState.from_string(agent, saved)
+                resumed = await Runner.run(agent, state)
             ```
         """
         # Create a RunState from the current result
@@ -714,7 +721,10 @@ class RunResultStreaming(RunResultBase):
     trace: Trace | None = field(repr=False)
 
     is_complete: bool = False
-    """Whether the agent has finished running."""
+    """Whether the stream has ended, including at a checkpoint or tool approval.
+    Drain ``stream_events()``, then check ``checkpoint_reason`` and ``interruptions``
+    before using ``final_output``.
+    """
 
     _current_agent_ref: weakref.ReferenceType[Agent[Any]] | None = field(
         init=False,
@@ -806,8 +816,6 @@ class RunResultStreaming(RunResultBase):
         init=False,
         repr=False,
     )
-    checkpoint_reason: str | None = field(default=None, kw_only=True)
-    """Why the provider paused this run. Save ``to_state()`` to resume without a tool approval."""
 
     def __post_init__(self, _run_impl_task: asyncio.Task[Any] | None) -> None:
         # Keep transient diagnostics outside the public dataclass shape.
@@ -1361,29 +1369,33 @@ class RunResultStreaming(RunResultBase):
     def to_state(self) -> RunState[Any]:
         """Create a RunState from this streaming result to resume execution.
 
-        This is useful when the run was interrupted (e.g., for tool approval). You can
-        approve or reject the tool calls on the returned state, then pass it back to
-        `Runner.run_streamed()` to continue execution.
+        Finish reading ``stream_events()`` first. A completed stream can represent
+        a paused run even when no tools need approval.
 
-        Returns:
-            A RunState that can be used to resume the run.
+        Check ``checkpoint_reason`` before treating an empty ``interruptions`` list
+        as success. At a checkpoint, save the state without approving anything.
+        If a tool needs approval instead, approve or reject the pending calls
+        on the state before resuming. After reviewing a call, use
+        ``state.approve(item)`` or ``state.reject(item)`` for that interruption.
+
+        The saved state keeps the original turn count and limit. Resume only
+        when turns remain and the provider is ready. Some providers require
+        an update, such as a new deadline, before the next request.
 
         Example:
             ```python
-            # Run agent until it needs approval
-            result = Runner.run_streamed(agent, "Use the delete_file tool")
+            from agents import Runner, RunState
+
+            result = Runner.run_streamed(agent, "Check the report", max_turns=12)
             async for event in result.stream_events():
                 pass
 
-            if result.interruptions:
-                # Approve the tool call
-                state = result.to_state()
-                state.approve(result.interruptions[0])
+            if result.checkpoint_reason is not None:
+                saved = result.to_state().to_string()
 
-                # Resume the run
-                result = Runner.run_streamed(agent, state)
-                async for event in result.stream_events():
-                    pass
+                # Later, once the provider is ready, use the same agent configuration.
+                state = await RunState.from_string(agent, saved)
+                resumed = await Runner.run(agent, state)
             ```
         """
         # Create a RunState from the current result
