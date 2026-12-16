@@ -95,7 +95,7 @@ from .tool_execution import extract_tool_call_id
 
 __all__ = [
     "admit_pending_input",
-    "commit_server_pending_input",
+    "commit_server_response",
     "prepare_input_with_session",
     "persist_session_items_for_guardrail_trip",
     "reconcile_nested_history_owned_session_item_refs",
@@ -209,7 +209,7 @@ async def admit_pending_input(
     return admission_items
 
 
-def commit_server_pending_input(
+def commit_server_response(
     *,
     run_state: RunState[Any],
     tracker: OpenAIServerConversationTracker,
@@ -219,36 +219,36 @@ def commit_server_pending_input(
     model_response: ModelResponse,
     processed_response: ProcessedResponse | None,
     current_turn: int,
+    resuming: bool,
 ) -> bool:
-    """Commit only pending-input occurrences accepted by a server-managed request."""
-    if not admission_items:
+    """Save a server response before local hooks or tools can fail on a resumed turn."""
+    if not admission_items and not resuming:
         return False
 
-    admission_ids = {item.input_id for item in admission_items}
-    accepted_ids = admission_ids & tracker.accepted_input_item_ids
+    if admission_items:
+        admission_ids = {item.input_id for item in admission_items}
+        accepted_ids = admission_ids & tracker.accepted_input_item_ids
 
-    def retain_accepted_admissions(items: list[RunItem]) -> None:
-        items[:] = [
-            item
-            for item in items
-            if not (
-                isinstance(item, InputItem)
-                and item.input_id in admission_ids
-                and item.input_id not in accepted_ids
-            )
-        ]
+        def retain_accepted_admissions(items: list[RunItem]) -> None:
+            items[:] = [
+                item
+                for item in items
+                if not (
+                    isinstance(item, InputItem)
+                    and item.input_id in admission_ids
+                    and item.input_id not in accepted_ids
+                )
+            ]
 
-    retain_accepted_admissions(generated_items)
-    retain_accepted_admissions(session_items)
-    run_state._pending_input = copy.deepcopy(
-        [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
-    )
+        retain_accepted_admissions(generated_items)
+        retain_accepted_admissions(session_items)
+        run_state._pending_input = copy.deepcopy(
+            [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
+        )
 
-    # A model input filter may omit every staged occurrence. In that case the response does not
-    # acknowledge pending input, so normal turn processing owns the response and the input remains
-    # available for a later request.
-    if not accepted_ids:
-        return False
+        # A resumed turn can accept a response even when a filter omitted every input.
+        if not accepted_ids and not resuming:
+            return False
 
     state_generated_items = list(generated_items)
     state_session_items = list(session_items)
@@ -1549,6 +1549,7 @@ async def resume_pending_session_write(
     session: Session | None,
     *,
     wrapper: RunContextWrapper[Any] | None = None,
+    defer_held: bool = False,
 ) -> None:
     """Settle a resumed output batch before allowing further model work.
 
@@ -1560,23 +1561,17 @@ async def resume_pending_session_write(
     if pending is None:
         return
     if pending.get("held"):
-        # A held batch is the write the interruption park withheld under the
-        # output-guardrail gate, and resume entry is not a gate-legal settle point, so
-        # the declaration rides the checkpoint untouched; in particular a detached
-        # resume must not fail the boot over a batch it cannot settle. An attached
-        # Session must still be the declared one, and must fail here at boot: letting
-        # the run proceed would execute the approved tool and settle the batch into
-        # the wrong conversation. The exception to riding is a run-again checkpoint:
-        # the parked response's outputs already went back to the model, which only
-        # happens after the gate stopped applying to that response, so the batch
-        # settles here, before the next model call. This is also the only settle
-        # point such a checkpoint will ever reach, because the run-again turn's saves
-        # never arm ``resumed_write_state``.
+        # Check ownership at startup even when the resume is still gated. A
+        # run-again step can represent a passive checkpoint whose output has
+        # never gone back to the model. Wait for pending-input guardrails before
+        # releasing it. Approvals settle separately with their resolved outputs.
         if session is not None and session.session_id != pending["session_id"]:
             raise UserError(
                 "Resume the pending Session write with the original Session and session ID"
             )
         if session is None or not isinstance(run_state._current_step, NextStepRunAgain):
+            return
+        if defer_held and run_state.checkpoint_reason:
             return
         # The entry settle offers the batch with no accompanying resolved items, so the
         # pairing contract applies against the batch alone: a call whose output a

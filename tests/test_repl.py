@@ -4,7 +4,7 @@ import pytest
 
 from agents import Agent, RunContextWrapper, ShellTool, ToolSearchTool, handoff, run_demo_loop
 from agents.decorators import tool
-from agents.testing import ScriptedModel, assistant_message, function_call
+from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
 from agents.tool import DEFAULT_APPROVAL_REJECTION_MESSAGE
 
 from .test_responses import (
@@ -15,6 +15,21 @@ from .test_responses import (
     get_text_message,
 )
 from .utils.hitl import make_shell_call
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.asyncio
+async def test_run_demo_loop_stops_at_a_checkpoint(monkeypatch, capsys, stream):
+    model = ScriptedModel([ModelStep(checkpoint_reason="pause"), [assistant_message("Fresh run")]])
+    inputs = iter(["Start", "Next", "quit"])
+    monkeypatch.setattr("builtins.input", lambda _: next(inputs))
+
+    await run_demo_loop(Agent(name="test", model=model), stream=stream)
+
+    output = capsys.readouterr().out
+    assert "checkpoint" in output and "Runner" in output and "to_state()" in output
+    assert len(model.calls) == 1
+    assert next(inputs) == "Next"
 
 
 @pytest.mark.asyncio

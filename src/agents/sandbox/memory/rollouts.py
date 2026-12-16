@@ -169,6 +169,8 @@ def terminal_metadata_for_result(
             return RolloutTerminalMetadata(terminal_state="cancelled", has_final_output=False)
 
     if exc is None:
+        if result.checkpoint_reason is not None:
+            return RolloutTerminalMetadata(terminal_state="interrupted", has_final_output=False)
         return RolloutTerminalMetadata(terminal_state="failed", has_final_output=False)
 
     return terminal_metadata_for_exception(exc)

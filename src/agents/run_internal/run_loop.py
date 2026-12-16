@@ -17,9 +17,9 @@ from uuid import uuid4
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
+    ResponseIncompleteEvent,
     ResponseOutputItemDoneEvent,
 )
-from openai.types.responses.response_output_item import ResponseOutputItem
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
 from .._tool_identity import (
@@ -58,6 +58,7 @@ from ..items import (
     ToolApprovalItem,
     TResponseInputItem,
     TResponseStreamEvent,
+    _StreamResponseControl,
 )
 from ..lifecycle import RunHooks
 from ..logger import (
@@ -69,6 +70,7 @@ from ..logger import (
 )
 from ..memory import Session
 from ..model_settings import ModelSettings
+from ..models import _persistent_reasoning
 from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
@@ -109,6 +111,7 @@ from .agent_runner_helpers import (
     apply_resumed_conversation_settings,
     attach_usage_to_span,
     get_unsent_tool_call_ids_for_interrupted_state,
+    record_continuation,
     reject_unrecoverable_terminal_state,
     start_span_usage,
     validate_output_guardrails_with_server_managed_conversation,
@@ -186,7 +189,7 @@ from .run_steps import (
 from .session_persistence import (
     _session_get_items,
     admit_pending_input,
-    commit_server_pending_input,
+    commit_server_response,
     defer_interrupted_session_write,
     discard_held_current_response,
     extend_held_session_write,
@@ -369,10 +372,12 @@ def _complete_stream_interruption(
     *,
     interruptions: list[ToolApprovalItem],
     processed_response: ProcessedResponse | None,
+    checkpoint_reason: str | None = None,
 ) -> None:
     if processed_response is not None:
         processed_response.tool_output_guardrail_result_start = None
     streamed_result.interruptions = interruptions
+    streamed_result.checkpoint_reason = checkpoint_reason
     streamed_result._last_processed_response = processed_response
     streamed_result.is_complete = True
     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
@@ -581,6 +586,8 @@ async def _finalize_streamed_final_output(
     retry_on_guardrail_error: bool = False,
 ) -> None:
     output_guardrail_result_start = len(streamed_result.output_guardrail_results)
+    # A limit-handler answer must not release a previously withheld response.
+    response_state = streamed_result._state if model_response is not None else None
     redacted_persistence_error: BaseException | None = None
     try:
         output_guardrail_results = await _run_output_guardrails_for_stream(
@@ -591,6 +598,9 @@ async def _finalize_streamed_final_output(
             streamed_result=streamed_result,
         )
     except OutputGuardrailTripwireTriggered as exc:
+        if model_response is None:
+            take_held_session_write(streamed_result._state)
+            raise
         if not _is_terminal_tool_output_response(
             items,
             processed_response,
@@ -666,7 +676,7 @@ async def _finalize_streamed_final_output(
             final_turn_items = _final_turn_items_for_persistence(
                 items,
                 processed_response,
-                streamed_result._state,
+                response_state,
                 agent,
                 run_config,
             )
@@ -707,7 +717,7 @@ async def _finalize_streamed_final_output(
     final_turn_items = _final_turn_items_for_persistence(
         items,
         processed_response,
-        streamed_result._state,
+        response_state,
         agent,
         run_config,
     )
@@ -959,24 +969,6 @@ def _accumulate_tool_guardrail_results(
         accepted_output_results.extend(turn_result.tool_output_guardrail_results)
 
 
-async def _finalize_streamed_interruption(
-    *,
-    streamed_result: RunResultStreaming,
-    save_items: Callable[[list[RunItem], str | None, bool | None], Awaitable[None]],
-    items: list[RunItem],
-    response_id: str | None,
-    store_setting: bool | None,
-    interruptions: list[ToolApprovalItem],
-    processed_response: ProcessedResponse | None,
-) -> None:
-    await save_items(items, response_id, store_setting)
-    _complete_stream_interruption(
-        streamed_result,
-        interruptions=interruptions,
-        processed_response=processed_response,
-    )
-
-
 T = TypeVar("T")
 
 
@@ -1017,6 +1009,11 @@ async def start_streaming(
     sandbox_runtime: SandboxRuntime[TContext] | None = None,
 ):
     """Run the streaming loop for a run result."""
+    resuming_continuation = (
+        is_resumed_state
+        and run_state is not None
+        and isinstance(run_state._current_step, NextStepInterruption | NextStepRunAgain)
+    )
     if streamed_result.trace is not None:
         streamed_result.trace.start(mark_as_current=True)
     if run_state is not None:
@@ -1056,7 +1053,9 @@ async def start_streaming(
 
         if is_resumed_state and run_state is not None:
             reject_unrecoverable_terminal_state(run_state)
-            await resume_pending_session_write(run_state, session, wrapper=context_wrapper)
+            await resume_pending_session_write(
+                run_state, session, wrapper=context_wrapper, defer_held=True
+            )
             streamed_result._current_turn_persisted_item_count = (
                 run_state._current_turn_persisted_item_count
             )
@@ -1160,17 +1159,13 @@ async def start_streaming(
         pending_input_admission_items: list[InputItem] = []
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
-        def _commit_pending_server_response(
+        def _commit_server_response(
             model_response: ModelResponse,
             processed_response: ProcessedResponse | None,
         ) -> bool:
-            if (
-                run_state is None
-                or server_conversation_tracker is None
-                or not pending_input_admission_items
-            ):
+            if run_state is None or server_conversation_tracker is None:
                 return False
-            return commit_server_pending_input(
+            accepted = commit_server_response(
                 run_state=run_state,
                 tracker=server_conversation_tracker,
                 admission_items=pending_input_admission_items,
@@ -1179,7 +1174,12 @@ async def start_streaming(
                 model_response=model_response,
                 processed_response=processed_response,
                 current_turn=current_turn,
+                resuming=resuming_continuation,
             )
+            if accepted:
+                # A prior turn can separate the lists. Publish this receipt before end hooks run.
+                streamed_result.raw_responses = run_state._model_responses
+            return accepted
 
         def _mark_response_hooks_started() -> None:
             if run_state is None or not isinstance(run_state._current_step, NextStepInterruption):
@@ -1295,7 +1295,11 @@ async def start_streaming(
                 )
 
         async def _save_stream_items_with_count(
-            items: list[RunItem], response_id: str | None, store_setting: bool | None
+            items: list[RunItem],
+            response_id: str | None,
+            store_setting: bool | None,
+            *,
+            resumed_write_state: RunState | None = None,
         ) -> None:
             await _save_stream_items(
                 session=session,
@@ -1306,6 +1310,7 @@ async def start_streaming(
                 response_id=response_id,
                 update_persisted_count=True,
                 store=store_setting,
+                resumed_write_state=resumed_write_state,
             )
 
         async def _save_stream_items_without_count(
@@ -1506,6 +1511,7 @@ async def start_streaming(
                     base_session_items = list(run_state._session_items)
                     try:
                         turn_result = await resolve_interrupted_turn(
+                            session=session,
                             agent_span=current_span,
                             bindings=current_bindings,
                             original_input=run_state._original_input,
@@ -1557,6 +1563,9 @@ async def start_streaming(
                             else starting_agent
                         ),
                     )
+                    run_state.set_tool_use_tracker_snapshot(
+                        streamed_result._tool_use_tracker_snapshot
+                    )
 
                     generated_items, resumed_session_items, turn_session_items = resumed_turn_items(
                         turn_result, base_session_items, run_state
@@ -1605,7 +1614,7 @@ async def start_streaming(
                         ),
                     )
 
-                    if isinstance(turn_result.next_step, NextStepInterruption):
+                    if (pause_step := turn_result.pause_step) is not None:
                         if run_state is not None:
                             run_state._tool_input_guardrail_results = [
                                 *accepted_tool_input_guardrail_results,
@@ -1623,8 +1632,9 @@ async def start_streaming(
                         )
                         _complete_stream_interruption(
                             streamed_result,
-                            interruptions=approvals_from_step(turn_result.next_step),
+                            interruptions=approvals_from_step(pause_step),
                             processed_response=run_state._last_processed_response,
+                            checkpoint_reason=turn_result.model_response.checkpoint_reason,
                         )
                         break
 
@@ -1761,6 +1771,13 @@ async def start_streaming(
                 if tripping_result is not None:
                     raise streamed_result._input_guardrail_tripwire(tripping_result)
 
+            if (
+                run_state is not None
+                and run_state.checkpoint_reason
+                and (max_turns is None or current_turn < max_turns)
+            ):
+                await resume_pending_session_write(run_state, session, wrapper=context_wrapper)
+            if run_state is not None and run_state._pending_input:
                 store_setting = current_agent.model_settings.resolve(
                     run_config.model_settings
                 ).store
@@ -1905,7 +1922,7 @@ async def start_streaming(
                 # keeps the finished run's checkpoint loadable and matches the
                 # non-streaming runner, which reports the same terminal state.
                 take_held_session_write(run_state)
-                if run_state is not None and not is_resumed_state:
+                if run_state is not None and (not is_resumed_state or run_state.checkpoint_reason):
                     run_state._current_turn = max_turns
                     run_state._current_step = None
                 break
@@ -2029,7 +2046,7 @@ async def start_streaming(
                         prompt_cache_key_resolver=prompt_cache_key_resolver,
                         error_handlers=error_handlers,
                         agent_span=current_span,
-                        on_response_accepted=_commit_pending_server_response,
+                        on_response_accepted=_commit_server_response,
                         on_response_hooks_started=_mark_response_hooks_started,
                         run_state=run_state,
                         on_tool_execution_error=partial_tool_results.append,
@@ -2056,10 +2073,7 @@ async def start_streaming(
                     if (
                         partial_tool_results
                         and input_accepted
-                        and not any(
-                            result.output.tripwire_triggered
-                            for result in streamed_result.input_guardrail_results
-                        )
+                        and streamed_result._triggered_input_guardrail_result is None
                     ):
                         partial_result = partial_tool_results[0]
                         streamed_result._model_input_items.extend(partial_result.new_step_items)
@@ -2141,9 +2155,15 @@ async def start_streaming(
                     ),
                 )
 
-                streamed_result.raw_responses = streamed_result.raw_responses + [
-                    turn_result.model_response
-                ]
+                # Server acceptance may have published this response before the end hooks.
+                if (
+                    not streamed_result.raw_responses
+                    or streamed_result.raw_responses[-1] is not turn_result.model_response
+                ):
+                    streamed_result.raw_responses = [
+                        *streamed_result.raw_responses,
+                        turn_result.model_response,
+                    ]
                 _accumulate_tool_guardrail_results(
                     streamed_result,
                     turn_result,
@@ -2161,7 +2181,10 @@ async def start_streaming(
                 )
                 turn_session_items = session_items_for_turn(turn_result)
                 streamed_result.new_items.extend(turn_session_items)
-                if pending_input_admission_items and run_state is not None:
+                if run_state is not None and run_state.checkpoint_reason:
+                    run_state._current_step = NextStepRunAgain()
+                continuation = turn_result.continuation_step(resuming=resuming_continuation)
+                if pending_input_admission_items and run_state is not None and continuation is None:
                     run_state._generated_items = list(streamed_result._model_input_items)
                     run_state._session_items = list(streamed_result.new_items)
                     run_state._model_responses = list(streamed_result.raw_responses)
@@ -2199,7 +2222,11 @@ async def start_streaming(
 
                 if isinstance(turn_result.next_step, NextStepHandoff) or (
                     isinstance(turn_result.next_step, NextStepRunAgain)
-                    and (max_turns is None or current_turn < max_turns)
+                    and (
+                        turn_result.next_step.checkpoint_reason is not None
+                        or max_turns is None
+                        or current_turn < max_turns
+                    )
                 ):
                     # A failed input check makes this completed speculative turn non-resumable:
                     # replaying it would skip the starting agent's guardrails. Keep its executed
@@ -2207,13 +2234,29 @@ async def start_streaming(
                     try:
                         if streamed_result._input_guardrails_task is not None:
                             await streamed_result._input_guardrails_task
-                        for guardrail_result in streamed_result.input_guardrail_results:
-                            if guardrail_result.output.tripwire_triggered:
-                                raise streamed_result._input_guardrail_tripwire(guardrail_result)
+                        # The results include past attempts. Only this run's check can
+                        # reject the replacement input that led to the current turn.
+                        tripwire = streamed_result._triggered_input_guardrail_result
+                        if tripwire is not None:
+                            raise streamed_result._input_guardrail_tripwire(tripwire)
                     except BaseException:
                         if run_state is not None:
                             run_state._terminal_unrecoverable = True
                         raise
+
+                if run_state is not None and continuation is not None:
+                    record_continuation(
+                        run_state,
+                        next_step=continuation,
+                        current_turn=current_turn,
+                        model_responses=streamed_result.raw_responses,
+                        processed_response=turn_result.processed_response,
+                        generated_items=streamed_result._model_input_items,
+                        session_items=streamed_result.new_items,
+                        tool_input_guardrail_results=streamed_result.tool_input_guardrail_results,
+                        tool_output_guardrail_results=streamed_result.tool_output_guardrail_results,
+                        tool_use_tracker_snapshot=streamed_result._tool_use_tracker_snapshot,
+                    )
 
                 if isinstance(turn_result.next_step, NextStepHandoff):
                     current_agent = turn_result.next_step.new_agent
@@ -2271,17 +2314,16 @@ async def start_streaming(
                     if run_state is not None:
                         run_state._current_step = None
                     break
-                elif isinstance(turn_result.next_step, NextStepInterruption):
+                elif (pause_step := turn_result.pause_step) is not None:
                     processed_response_for_state = turn_result.processed_response
                     if processed_response_for_state is None and run_state is not None:
                         processed_response_for_state = run_state._last_processed_response
-                    if run_state is not None:
+                    if run_state is not None and isinstance(pause_step, NextStepInterruption):
                         run_state._model_responses = streamed_result.raw_responses
                         run_state._last_processed_response = processed_response_for_state
                         run_state._generated_items = streamed_result._model_input_items
                         run_state._mark_generated_items_merged_with_last_processed()
                         run_state._session_items = list(streamed_result.new_items)
-                        run_state._current_step = turn_result.next_step
                         run_state._current_turn = current_turn
                         run_state._current_turn_persisted_item_count = (
                             streamed_result._current_turn_persisted_item_count
@@ -2320,13 +2362,24 @@ async def start_streaming(
                             response_id=turn_result.model_response.response_id,
                             store=store_setting,
                         )
-                    await _finalize_streamed_interruption(
+                    if not parked_items_deferred:
+                        # A cancelled append can still reach the Session. Record the batch
+                        # so a new worker can reconcile it before resuming the checkpoint.
+                        await _save_stream_items_with_count(
+                            turn_session_items,
+                            turn_result.model_response.response_id,
+                            store_setting,
+                            resumed_write_state=(
+                                run_state if turn_result.model_response.checkpoint_reason else None
+                            ),
+                        )
+                    if run_state is not None and isinstance(pause_step, NextStepInterruption):
+                        # An approval is actionable only after saving or holding its call.
+                        run_state._current_step = pause_step
+                    _complete_stream_interruption(
                         streamed_result=streamed_result,
-                        save_items=_save_stream_items_with_count,
-                        items=([] if parked_items_deferred else turn_session_items),
-                        response_id=turn_result.model_response.response_id,
-                        store_setting=store_setting,
-                        interruptions=approvals_from_step(turn_result.next_step),
+                        checkpoint_reason=turn_result.model_response.checkpoint_reason,
+                        interruptions=approvals_from_step(pause_step),
                         processed_response=processed_response_for_state,
                     )
                     break
@@ -2338,6 +2391,7 @@ async def start_streaming(
                         turn_session_items,
                         turn_result.model_response.response_id,
                         store_setting,
+                        resumed_write_state=run_state if resuming_continuation else None,
                     )
 
                     if await _wait_for_streamed_turn_events_and_stop_if_cancelled(streamed_result):
@@ -2652,9 +2706,15 @@ async def run_single_turn_streamed(
         has_tools=bool(all_tools or handoffs),
     )
     model_settings = maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
+    _persistent_reasoning.validate_session(
+        session,
+        model_settings,
+        False,
+        server_conversation_tracker.conversation_id if server_conversation_tracker else None,
+    )
 
     final_response: ModelResponse | None = None
-    streamed_response_output: list[ResponseOutputItem] = []
+    done_events: list[ResponseOutputItemDoneEvent] = []
     emitted_model_item_occurrence_keys: set[str] = set()
 
     if server_conversation_tracker is not None:
@@ -2848,11 +2908,46 @@ async def run_single_turn_streamed(
             streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=event))
 
             terminal_response: Response | None = None
-            is_completed_event = False
-            if isinstance(event, ResponseCompletedEvent):
-                is_completed_event = True
+            control = getattr(event, "_agents_control", None)
+            if not isinstance(control, _StreamResponseControl):
+                control = None
+            is_completed_event = isinstance(event, ResponseCompletedEvent)
+            if (
+                isinstance(event, ResponseCompletedEvent)
+                and (control is None or not control.rejected)
+            ) or (
+                isinstance(event, ResponseIncompleteEvent)
+                and control is not None
+                and not control.rejected
+                and control.checkpoint_reason
+            ):
                 terminal_response = event.response
-            elif getattr(event, "type", None) in {"response.incomplete", "response.failed"}:
+            if (
+                terminal_response is not None
+                and control is not None
+                and (control.checkpoint_reason or control.end_turn is False)
+                and done_events
+            ):
+                if not terminal_response.output:
+                    # Items can finish out of order. Only replay a complete sequence of slots.
+                    done_events.sort(key=lambda done: done.output_index)
+                    if any(done.output_index != i for i, done in enumerate(done_events)):
+                        terminal_response = None
+                elif control.checkpoint_reason:
+                    # A partial checkpoint cannot hide an action reported by an item.done event.
+                    for done in done_events:
+                        index = done.output_index
+                        if (
+                            not 0 <= index < len(terminal_response.output)
+                            or terminal_response.output[index].type != done.item.type
+                        ):
+                            terminal_response = None
+                            break
+
+            if terminal_response is None and (
+                is_completed_event
+                or getattr(event, "type", None) in {"response.incomplete", "response.failed"}
+            ):
                 event_type = cast(str, event.type)
                 maybe_response = getattr(event, "response", None)
                 terminal_error = response_terminal_failure_error(
@@ -2877,11 +2972,10 @@ async def run_single_turn_streamed(
                 raise terminal_error
 
             if terminal_response is not None:
-                if is_completed_event and not terminal_response.output and streamed_response_output:
-                    # Some streaming backends emit output items during item.done events while
-                    # leaving the terminal response output empty. Preserve those items so the
-                    # runner can resolve the completed step correctly.
-                    terminal_response.output = list(streamed_response_output)
+                if not terminal_response.output and done_events:
+                    # A completion or a checkpoint may carry output only in item.done events.
+                    # Preserve it for history and pending tool validation.
+                    terminal_response.output = [done.item for done in done_events]
                 # Always fold retry attempts into usage, even when the terminal response omits
                 # provider usage (common for some Chat Completions / LiteLLM streams). Skipping
                 # apply_retry_attempt_usage here would drop failed-attempt accounting and diverge
@@ -2899,6 +2993,8 @@ async def run_single_turn_streamed(
                 )
                 final_response = ModelResponse(
                     output=terminal_response.output,
+                    checkpoint_reason=control.checkpoint_reason if control else None,
+                    end_turn=control.end_turn if control else None,
                     usage=usage,
                     response_id=normalize_response_id(terminal_response.id),
                     request_id=getattr(terminal_response, "_request_id", None),
@@ -2910,7 +3006,7 @@ async def run_single_turn_streamed(
                 )
 
             if isinstance(event, ResponseOutputItemDoneEvent):
-                streamed_response_output.append(event.item)
+                done_events.append(event)
 
         if final_response is None:
             terminal_error = ModelBehaviorError(
@@ -3195,6 +3291,12 @@ async def get_new_response(
         has_tools=bool(all_tools or handoffs),
     )
     model_settings = maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
+    _persistent_reasoning.validate_session(
+        session,
+        model_settings,
+        False,
+        server_conversation_tracker.conversation_id if server_conversation_tracker else None,
+    )
 
     filtered.input = _prepare_request_input(
         filtered.input,

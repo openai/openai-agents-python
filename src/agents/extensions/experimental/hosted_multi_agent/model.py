@@ -31,6 +31,7 @@ from ....exceptions import UserError
 from ....handoffs import Handoff
 from ....items import TResponseInputItem
 from ....model_settings import ModelSettings
+from ....models._persistent_reasoning import reject_persistent_reasoning
 from ....models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
@@ -393,6 +394,7 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         tools: list[Tool],
         handoffs: list[Handoff],
     ) -> None:
+        reject_persistent_reasoning(model_settings)
         if handoffs:
             raise UserError(
                 "OpenAI hosted multi-agent cannot be combined with SDK handoffs. "

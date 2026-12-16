@@ -32,7 +32,7 @@ from .agent_tool_state import (
     record_agent_tool_run_result,
     set_agent_tool_state_scope,
 )
-from .exceptions import ModelBehaviorError, UserError
+from .exceptions import ModelBehaviorError, UserError, _AgentToolCheckpointError
 from .guardrail import InputGuardrail, OutputGuardrail
 from .handoffs import Handoff
 from .logger import log_model_and_tool_action_error, logger
@@ -1126,6 +1126,11 @@ class Agent(AgentBase, Generic[TContext]):
                         session=session,
                     )
             assert run_result is not None
+            if getattr(run_result, "checkpoint_reason", None) is not None:
+                raise _AgentToolCheckpointError(
+                    "An agent tool paused at a model checkpoint. Run it as a top-level agent "
+                    "to save and resume its RunState."
+                )
 
             # Store the run result by tool call identity so nested interruptions can be read later.
             interruptions = getattr(run_result, "interruptions", None)

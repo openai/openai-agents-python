@@ -584,7 +584,9 @@
       "class_name": "RunState",
       "module": "agents.run_state",
       "names": [
-        "pending_input"
+        "pending_input",
+        "checkpoint_reason",
+        "has_remaining_turns"
       ]
     },
     {
