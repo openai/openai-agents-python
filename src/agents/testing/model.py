@@ -233,9 +233,12 @@ class ModelStep:
 
 
 class ModelStepSpec(TypedDict, total=False):
-    """Dictionary form of ``ModelStep`` accepted by ``ScriptedModel``."""
+    """Dictionary form of ``ModelStep`` accepted by ``ScriptedModel``.
 
-    output: Sequence[ModelOutputItem]
+    Use ``ModelStep`` to replay normalized items outside the client's output union.
+    """
+
+    output: Sequence[TResponseOutputItem]
     usage: Usage
     response_id: str | None
     request_id: str | None
