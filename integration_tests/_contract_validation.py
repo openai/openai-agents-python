@@ -12,6 +12,34 @@ import typing_extensions
 from integration_tests import _contract_surface as surface
 
 
+def _approved_memory_defaults(
+    released: list[dict[str, object]], current: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    """Allow only the v0.27.0 memory default migration, keeping field order and kinds."""
+    expected = released.copy()
+    for index, (old, new) in enumerate(zip(released, current, strict=False)):
+        name = old["name"]
+        if name in ("phase_one_model", "phase_two_model"):
+            first = name == "phase_one_model"
+            before = surface._default_contract("gpt-5.4-mini" if first else "gpt-5.5")
+            after = {
+                "kind": "literal",
+                "type": "agents.sandbox.config._MemoryModelDefault",
+                "value": "gpt-6-luna" if first else "gpt-6.2-sol",
+            }
+        elif name in ("phase_one_model_settings", "phase_two_model_settings"):
+            before = {"kind": "factory", "factory": f"agents.sandbox.config._default_memory_{name}"}
+            after = {
+                "kind": "factory",
+                "factory": "agents.sandbox.config._omitted_memory_settings",
+            }
+        else:
+            continue
+        if old["default"] == before and new == {**old, "default": after}:
+            expected[index] = new
+    return expected
+
+
 def _validate_parameter_contract(
     name: str,
     released: list[dict[str, object]],
@@ -592,9 +620,15 @@ def validate_released_api_contract(
                     new_model if parameter == old_model else parameter
                     for parameter in released_parameters
                 ]
-        errors.extend(_validate_parameter_contract(name, released_parameters, current_parameters))
         current_fields = surface._dataclass_field_contract(value)
         released_fields = released["dataclass_fields"]
+        if contract.get("baseline") == "v0.27.0" and name in (
+            "agents.sandbox.MemoryGenerateConfig",
+            "agents.sandbox.config.MemoryGenerateConfig",
+        ):
+            released_parameters = _approved_memory_defaults(released_parameters, current_parameters)
+            released_fields = _approved_memory_defaults(released_fields, current_fields)
+        errors.extend(_validate_parameter_contract(name, released_parameters, current_parameters))
         if current_fields[: len(released_fields)] != released_fields:
             errors.append(
                 f"{name} changed its released dataclass field prefix: "

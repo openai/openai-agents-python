@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -74,6 +74,15 @@ class ToolRunFunction:
     tool_call: ResponseFunctionToolCall
     function_tool: FunctionTool
     _approval_evaluation: FunctionToolApproval | None = dataclasses.field(default=None, repr=False)
+    _approved_invoker: object | None = dataclasses.field(default=None, repr=False, compare=False)
+    _memory_parent: Mapping[str, Agent[Any]] | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
+    _selected_local_invoker: object | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
+    _memory_grant: object | None = dataclasses.field(default=None, repr=False, compare=False)
+    _memory_request: str | None = dataclasses.field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -196,6 +205,25 @@ class ProcessedResponse:
     # Original invocation recipients, independent of the currently available callables.
     tool_output_guardrail_result_start: int | None = None
     # First checkpointed tool output guardrail result owned by this response.
+
+    def _copy_for_checkpoint(self) -> ProcessedResponse:
+        """Keep reconciliation private to each snapshot, retaining call identity for nested runs."""
+        return dataclasses.replace(
+            self,
+            new_items=list(self.new_items),
+            handoffs=list(self.handoffs),
+            functions=[dataclasses.replace(action) for action in self.functions],
+            computer_actions=list(self.computer_actions),
+            local_shell_calls=list(self.local_shell_calls),
+            shell_calls=list(self.shell_calls),
+            apply_patch_calls=list(self.apply_patch_calls),
+            tools_used=list(self.tools_used),
+            mcp_approval_requests=list(self.mcp_approval_requests),
+            interruptions=list(self.interruptions),
+            function_tools_not_found=list(self.function_tools_not_found),
+            custom_tool_calls=list(self.custom_tool_calls),
+            mcp_tool_bindings=dict(self.mcp_tool_bindings),
+        )
 
     def has_tools_or_approvals_to_run(self) -> bool:
         # Handoffs, functions and computer actions need local processing

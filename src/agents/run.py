@@ -800,6 +800,10 @@ class AgentRunner:
         tool_use_tracker = AgentToolUseTracker()
         if is_resumed_state and run_state is not None:
             hydrate_tool_use_tracker(tool_use_tracker, run_state, starting_agent)
+        else:
+            tool_use_tracker._parent_memory_owners = getattr(
+                context_wrapper, "_memory_parent", None
+            )
 
         (
             trace_workflow_name,

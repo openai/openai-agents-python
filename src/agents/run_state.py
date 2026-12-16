@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import hashlib
 import json
 import math
+import re
+import weakref
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -43,10 +46,13 @@ from ._run_state_agent_identity import (
     _build_agent_identity_keys_by_id,
     _build_agent_identity_map,
     _build_agent_map,
+    _callable_identity_name,
     _get_ambiguous_agent_ids,
     _has_ambiguous_hook_identities,
     _has_legacy_hook_identity_ambiguity,
     _iter_agent_graph,
+    _memory_checkpoint_keys,
+    _memory_session_keys,
 )
 from ._tool_identity import (
     FunctionToolLookupKey,
@@ -54,6 +60,7 @@ from ._tool_identity import (
     NamedToolLookupKey,
     build_function_tool_lookup_map,
     deserialize_function_tool_lookup_key,
+    get_function_tool_approval_keys,
     get_function_tool_lookup_key,
     get_function_tool_lookup_key_for_tool,
     get_function_tool_namespace,
@@ -139,8 +146,10 @@ from .tool import (
     LocalShellTool,
     ProgrammaticToolCallingTool,
     ShellTool,
+    Tool,
     ToolCaller,
     ToolOrigin,
+    _FailureHandlingFunctionToolInvoker,
 )
 from .tool_guardrails import (
     AllowBehavior,
@@ -245,6 +254,390 @@ def _default_run_state_validation_error(
     return error_type(message)
 
 
+class _MemoryCheckpointError(UserError):
+    """An enclosing agent tool must not silently drop an unsafe nested checkpoint."""
+
+
+def _memory_tool_invoker(tool: FunctionTool) -> object:
+    callback = tool.on_invoke_tool
+    # dataclasses.replace rebinds error handling to the copy but keeps
+    # the same invocation implementation.
+    if type(callback) is _FailureHandlingFunctionToolInvoker:
+        return callback._invoke_tool_impl
+    return callback
+
+
+def _handler_digest(tool: FunctionTool) -> str:
+    # Use the graph's callable identity, including the decorated function
+    # rather than the common SDK invocation wrapper. This is a consistency
+    # check for trusted equivalent graphs, never proof of executable code.
+    callback = getattr(tool, "__wrapped__", _memory_tool_invoker(tool))
+    return hashlib.sha256(_callable_identity_name(callback).encode()).hexdigest()
+
+
+def _public_handler_key(tool: FunctionTool) -> str:
+    return "public:" + _handler_digest(tool)
+
+
+def _public_memory_source(source: object) -> bool:
+    return isinstance(source, str) and source.startswith("public:")
+
+
+def _memory_tool_registration(tool: FunctionTool) -> int:
+    return id(tool if tool._agent_instance is not None else _memory_tool_invoker(tool))
+
+
+class _InvokerIdentity:
+    """Live witness for a callback, owned by its registration alone."""
+
+    def __init__(self, tool: FunctionTool, callback: object):
+        self.tool = weakref.ref(tool)
+        self.callback = callback
+        prior = getattr(tool, "_memory_invoker_identity", None)
+        self.registration: str = (
+            prior.registration
+            if isinstance(prior, _InvokerIdentity) and prior.tool() is tool
+            else uuid4().hex
+        )
+        self.token = f"capability:{self.registration}:{uuid4().hex}:{_handler_digest(tool)}"
+
+
+def _invoker_identity(tool: FunctionTool, callback: object) -> _InvokerIdentity:
+    # A copied registration or an in-place callback edit must get a new token.
+    witness = getattr(tool, "_memory_invoker_identity", None)
+    if (
+        not isinstance(witness, _InvokerIdentity)
+        or witness.tool() is not tool
+        or witness.callback is not callback
+    ):
+        witness = _InvokerIdentity(tool, callback)
+        vars(tool)["_memory_invoker_identity"] = witness
+    return witness
+
+
+def _memory_grant(
+    tool: FunctionTool, *, capability: bool = False
+) -> tuple[weakref.ReferenceType[Any], weakref.ReferenceType[Any]] | str | None:
+    # Built-in session tools have a new instance on every workspace bind.
+    # Only the exact SDK implementation can carry that grant to a new session.
+    callback = _memory_tool_invoker(tool)
+    if type(tool) is not FunctionTool:
+        from .sandbox.capabilities.tools.shell_tool import ExecCommandTool, WriteStdinTool
+        from .sandbox.capabilities.tools.view_image import ViewImageTool
+
+        for cls in (ExecCommandTool, WriteStdinTool, ViewImageTool):
+            if (
+                type(tool) is cls
+                and getattr(callback, "__self__", None) is tool
+                and getattr(callback, "__func__", None) is cls._invoke
+            ):
+                return cls.tool_name
+    if capability and tool._agent_instance is None:
+        # Only the same custom registration can carry an always-approve
+        # decision across binds. A rebuilt callback needs a fresh decision.
+        return _invoker_identity(tool, callback).token
+    registration = tool if tool._agent_instance is not None else callback
+    try:
+        return weakref.ref(registration), weakref.ref(callback)
+    except TypeError:
+        # A slotted callable need not support weak references. Keep the
+        # witness on its tool so the wrapper cannot retain a dead callback.
+        witness = _invoker_identity(tool, callback)
+        return weakref.ref(witness), weakref.ref(witness)
+
+
+def _same_live_memory_grant(
+    first: tuple[weakref.ReferenceType[Any], weakref.ReferenceType[Any]],
+    second: tuple[weakref.ReferenceType[Any], weakref.ReferenceType[Any]],
+) -> bool:
+    """Compare grants for the same key, including non-weakrefable local callbacks."""
+    for left, right in zip(first, second, strict=True):
+        a, b = left(), right()
+        if a is None or b is None:
+            return False
+        if a is b:
+            continue
+        # Each public copy owns its own weak witness for a slotted callback.
+        # Agent wrappers, unlike ordinary copies, may choose different sessions.
+        if not (
+            isinstance(a, _InvokerIdentity)
+            and isinstance(b, _InvokerIdentity)
+            and a.callback is b.callback
+            and (old := a.tool()) is not None
+            and old._agent_instance is None
+            and (new := b.tool()) is not None
+            and new._agent_instance is None
+        ):
+            return False
+    return True
+
+
+def _memory_tool_keys(tool: FunctionTool) -> tuple[str, ...]:
+    return get_function_tool_approval_keys(
+        tool_name=tool.name, tool_lookup_key=get_function_tool_lookup_key_for_tool(tool)
+    )
+
+
+def _registered_tools(tools: Sequence[Tool], key: str) -> dict[int, Agent[Any] | None]:
+    return {
+        _memory_tool_registration(tool): tool._agent_instance
+        for tool in tools
+        if isinstance(tool, FunctionTool) and key in _memory_tool_keys(tool)
+    }
+
+
+def _local_registrations(tools: Sequence[Tool], key: str) -> set[int]:
+    # Delegate targets have their own ownership check. An alias must not
+    # erase the selected capability handler from a pending local request.
+    return {
+        registration
+        for registration, target in _registered_tools(tools, key).items()
+        if target is None
+    }
+
+
+@dataclass(frozen=True)
+class _MemoryToolDeclarations:
+    routed: bool
+    # Hold the original invokers themselves. A FunctionTool can be edited in
+    # place, so rereading the old tool cannot prove which callback was approved.
+    invokers: dict[int, object]
+    unique_locals: dict[str, object | None]
+    registrations: dict[str, dict[int, Agent[Any] | str]]
+    observed: bool
+    delegate_keys: frozenset[str]
+    # Disabled tools are missing from the resolved action list, but their
+    # predicates may already have selected an implementation during load.
+    observed_locals: dict[int, tuple[object, str]] = field(default_factory=dict)
+
+    @staticmethod
+    def public_locals(owner: Agent[Any], key: str) -> list[FunctionTool]:
+        # Disabled agent-tool aliases do not count as local implementations.
+        return [
+            t
+            for t in owner.tools
+            if isinstance(t, FunctionTool)
+            and t._agent_instance is None
+            and key in _memory_tool_keys(t)
+        ]
+
+    def observe_local(self, tool: FunctionTool, expected: str | None = None) -> None:
+        registration = id(tool)
+        if registration not in self.invokers:
+            return
+        observed = self.observed_locals.get(registration)
+        # Keep the first matching live callback. Two closures from one
+        # factory can have the same public name on the same registration.
+        if observed is not None and observed[1] == expected:
+            return
+        key = _public_handler_key(tool)
+        if expected is None or expected == key:
+            self.observed_locals[registration] = (_memory_tool_invoker(tool), key)
+
+    def pending_local(self, key: str, expected: object) -> object | None:
+        original = self.unique_locals.get(key)
+        if original is not None:
+            return original
+        # A disabled registration may not have produced an action on load.
+        # Match the saved name against the original declarations, including
+        # aliases that have since disappeared. Never decide by order.
+        registrations = self.registrations.get(key, {})
+        matches = {
+            id(invoker): invoker
+            for tool_id, (_, name) in self.observed_locals.items()
+            if name == expected
+            and (invoker := self.invokers.get(tool_id)) is not None
+            and id(invoker) in registrations
+        }
+        return next(iter(matches.values())) if len(matches) == 1 else None
+
+    def check_local(
+        self, owner: Agent[Any], key: str, expected: object, selected: FunctionTool | None = None
+    ) -> None:
+        current = self.public_locals(owner, key)
+        original = self.pending_local(key, expected)
+        if self.unique_locals.get(key) is None:
+            current = [tool for tool in current if _public_handler_key(tool) == expected]
+        if selected is not None and not any(t is selected for t in current):
+            raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
+        # Copies sharing the same invoker count as a single implementation.
+        # Every copy must still be one of the original declarations.
+        for tool in current:
+            observed = self.observed_locals.get(id(tool))
+            if (
+                original is None
+                or self.invokers.get(id(tool)) is not original
+                or (observed[0] if observed is not None else original)
+                is not _memory_tool_invoker(tool)
+                or _memory_tool_invoker(current[0]) is not _memory_tool_invoker(tool)
+            ):
+                raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
+
+    def protects(self, key: str) -> bool:
+        return self.routed or key in self.delegate_keys
+
+
+def _has_matching_handler_peer(tool: FunctionTool, inventory: Sequence[Tool], key: str) -> bool:
+    active = _memory_tool_registration(tool)
+    return any(
+        isinstance(peer, FunctionTool)
+        and peer._agent_instance is None
+        and key in _memory_tool_keys(peer)
+        and _memory_tool_registration(peer) != active
+        and _handler_digest(peer) == _handler_digest(tool)
+        for peer in inventory
+    )
+
+
+def _capability_source(source: object) -> str | None:
+    return source if isinstance(source, str) and source.startswith("capability:") else None
+
+
+def _selected_memory_grant(
+    tool: FunctionTool,
+    owner: Agent[Any],
+    inventory: Sequence[Tool],
+    declared: _MemoryToolDeclarations | None = None,
+) -> tuple[weakref.ReferenceType[Any], weakref.ReferenceType[Any]] | str | None:
+    """Classify a fresh or reissued decision against the selected registration."""
+    keys = _memory_tool_keys(tool)
+    if not keys or tool._agent_instance is not None:
+        return _memory_grant(tool)
+    key = keys[-1]
+    active = _memory_tool_registration(tool)
+    if active in _local_registrations(owner.tools, key) or (
+        declared is not None
+        and (id(tool) in declared.invokers or active in declared.registrations.get(key, {}))
+    ):
+        return _memory_grant(tool)
+
+    # A disabled peer can disappear before resume. Record the selected
+    # handler even when several session tools share its approval key.
+    grant = _memory_grant(tool, capability=True)
+    capability = _capability_source(grant)
+    if capability is not None and _has_matching_handler_peer(tool, inventory, key):
+        # Same-factory closures cannot be distinguished by qualified name.
+        # Only the live registration can prove which one was selected.
+        return capability + ":live"
+    return grant
+
+
+def _memory_delegate_keys(owner: Agent[Any]) -> frozenset[str]:
+    return frozenset(
+        key
+        for tool in owner.tools
+        if isinstance(tool, FunctionTool) and tool._agent_instance is not None
+        for key in _memory_tool_keys(tool)
+    )
+
+
+@dataclass(frozen=True)
+class _MemoryCheckpointBindings:
+    """Keep the declared invocations separate from session-generated callbacks."""
+
+    owners: dict[str, Agent[Any]]
+    parent: Mapping[str, Agent[Any]] | None
+    saved_grants: dict[_FunctionToolApprovalKey, frozenset[str]]
+    graph: dataclasses.InitVar[Mapping[str, Agent[Any]]]
+    local_sources: dict[str, bool | str] = field(default_factory=dict)
+    declared: dict[int, _MemoryToolDeclarations] = field(default_factory=dict, init=False)
+
+    def __post_init__(self, graph: Mapping[str, Agent[Any]]) -> None:
+        for routes in (graph, self.parent or {}):
+            for route, owner in routes.items():
+                routed = route.startswith(f"{owner.name}#memory-v1:")
+                self._record_tools(owner, routed)
+
+    def record_turn_tools(self, owner: Agent[Any]) -> None:
+        # Start hooks can install public tools. Only new model turns refresh
+        # this snapshot. Pending calls keep their original RunState bindings.
+        previous = self.declared.get(id(owner))
+        self._record_tools(owner, previous.routed if previous else False, observed=True)
+
+    def _record_tools(self, owner: Agent[Any], routed: bool, *, observed: bool = False) -> None:
+        local = routed or observed
+        # Even a uniquely named parent can choose a worker's session
+        # through its Agent.as_tool registration.
+        invokers = {
+            id(t): _memory_tool_invoker(t)
+            for t in owner.tools
+            if isinstance(t, FunctionTool) and (local or t._agent_instance is not None)
+        }
+        if local or invokers:
+            # Keep a sole disabled function as identity evidence only.
+            # Tool discovery still decides whether it can execute.
+            unique: dict[str, object | None] = {}
+            registrations: dict[str, dict[int, Agent[Any] | str]] = {}
+            delegate_keys = (
+                _memory_delegate_keys(owner) if self.owners or self.parent else frozenset()
+            )
+            for tool in owner.tools:
+                if not isinstance(tool, FunctionTool):
+                    continue
+                fn = _memory_tool_invoker(tool)
+                for key in _memory_tool_keys(tool):
+                    if not local and key not in delegate_keys:
+                        continue
+                    # Keep the public side of a delegate alias even when
+                    # the parent itself has no competing memory route.
+                    invokers[id(tool)] = fn
+                    # Predicates can remove a competing wrapper while evaluating
+                    # enablement. Keep its target or handler identity as declared.
+                    registrations.setdefault(key, {})[_memory_tool_registration(tool)] = (
+                        tool._agent_instance
+                        if tool._agent_instance is not None
+                        else _public_handler_key(tool)
+                    )
+                    if tool._agent_instance is None and unique.setdefault(key, fn) is not fn:
+                        unique[key] = None
+            self.declared[id(owner)] = _MemoryToolDeclarations(
+                routed, invokers, unique, registrations, observed, delegate_keys
+            )
+
+
+def _validate_memory_registration(
+    owner: Agent[Any], tool: FunctionTool, declared: _MemoryToolDeclarations | None
+) -> None:
+    if tool._agent_instance is None:
+        return
+    # Two registrations can give the same worker different sandbox sessions.
+    # Check the declared wrappers, even when only one is currently enabled.
+    for key in _memory_tool_keys(tool):
+        targets = _registered_tools(owner.tools, key).values()
+        original = declared.registrations.get(key, {}) if declared is not None else {}
+        if (
+            sum(item is tool._agent_instance for item in targets) > 1
+            or sum(item is tool._agent_instance for item in original.values()) > 1
+        ):
+            raise _MemoryCheckpointError("Use distinct tool names for each registered session.")
+
+
+def _memory_ownership_fingerprint(state: Mapping[str, Any]) -> str:
+    """Check consistency of approval and session ownership across a checkpoint.
+
+    A valid sibling route alone cannot establish which worker received a grant
+    or owns a workspace. Bind these records together after mount sanitization.
+    The application remains responsible for authenticating checkpoint storage.
+    """
+    context = state["context"]
+    ownership = (
+        state.get("current_agent"),
+        state.get("current_step"),
+        state.get("last_processed_response"),
+        state.get("generated_items"),
+        context.get("approvals"),
+        context.get("hosted_mcp_approvals"),
+        context.get("function_tool_approvals"),
+        context.get("tool_invocations"),
+        state.get("sandbox"),
+    )
+    # Nested agent contexts can include numeric mapping keys. JSON converts
+    # these to strings, so canonical ordering must use their wire values.
+    wire = json.loads(json.dumps(ownership, separators=(",", ":")))
+    payload = json.dumps(wire, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def _uses_local_mcp_approval(agent: Agent[Any]) -> bool:
     return _get_tool_approval_policy(agent) is not False or any(
         isinstance(tool, FunctionTool) and has_mcp_approval_policy(tool._mcp_tool_binding)
@@ -256,12 +649,17 @@ def _uses_local_mcp_approval(agent: Agent[Any]) -> bool:
 # 1. Keep schema versions shipped in releases readable.
 # 2. Unreleased schema versions may be renumbered or squashed before release when their
 #    intermediate snapshots are intentionally unsupported.
-# 3. Keep the default writer compatible unless the agent graph requires local MCP approvals.
+# 3. Keep the default writer compatible unless the graph needs protected approval bindings.
 # 4. Forward compatibility is intentionally fail-fast (older SDKs reject newer or unsupported
 #    versions).
 # The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
 CURRENT_SCHEMA_VERSION = "1.26"
 MCP_APPROVAL_SCHEMA_VERSION = "1.27"
+_CHANGED_MEMORY_HANDLER = "Cannot resume a sandbox memory call with a different local tool handler."
+_AMBIGUOUS_MEMORY_WORKERS = (
+    "Cannot safely restore sandbox memory workers. "
+    "Finish on the original SDK or start a new run with unique agent names."
+)
 _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
@@ -327,7 +725,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.22": "Records current-response ownership for approvals propagated from nested agent tools.",
     "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
-    "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
+    "1.27": "Binds local MCP approvals and routes for competing sandbox memory workers.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -885,10 +1283,16 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
-    Saves use schema 1.26 unless the agent graph or a nested run uses local MCP tool
-    approval policies. Those runs require schema 1.27 and a fresh decision for each
-    pending local MCP approval after restoration. Use unique agent names so that
-    the SDK can preserve rejections across restoration.
+    Saves use schema 1.26 by default. A run or nested run with local MCP approvals
+    or competing same-name sandbox memory workers requires schema 1.27. A later run
+    that carries a protected tool approval from those workers also needs 1.27.
+    After the original graph is gone, only the same live public function registration
+    can retain a standing approval. Rebuilding the tool requires a fresh decision.
+    Generic context conversion cannot preserve these protected approvals. Save the
+    RunState to resume pending calls. Reapprove pending local MCP calls on restore.
+    SDK 0.27.0 cannot read schema 1.27. Keep a compatible reader available during
+    rollback. Finish older runs with ambiguous memory workers on the original SDK
+    and graph, or start a new run with unique agent names.
     This SDK also reads schemas 1.0 through 1.22 and 1.25. It does not read the preview
     schemas 1.23 and 1.24.
 
@@ -1034,6 +1438,17 @@ class RunState(Generic[TContext, TAgent]):
         self._context = context
         self._original_input = _clone_original_input(original_input)
         self._starting_agent = starting_agent
+        # None precedes session allocation. An empty map is an observed
+        # graph without competing memory workers.
+        self._restored_memory_owners: dict[str, Agent[Any]] | None = None
+        self._declared_memory_tools: dict[int, _MemoryToolDeclarations] = {}
+        self._memory_local_sources: dict[str, bool | str] = {}
+        self._saved_memory_grants: dict[_FunctionToolApprovalKey, frozenset[str]] = {}
+        # A nested run still resolves its local sessions against its own graph.
+        # Its parent can supply the stable routes for pending tool recipients.
+        self._parent_memory_owners: Mapping[str, Agent[Any]] | None = getattr(
+            context, "_memory_parent", None
+        )
         self._current_agent = starting_agent
         self._max_turns = max_turns
         self._conversation_id = conversation_id
@@ -1066,9 +1481,32 @@ class RunState(Generic[TContext, TAgent]):
 
         self._agent_tool_state_scope_id = get_agent_tool_state_scope(context)
 
-    def _copy_for_result_checkpoint(self) -> RunState[TContext, TAgent]:
+    def _inherit_memory_bindings(self, parent: RunState[Any, Any]) -> None:
+        # The enclosing graph can distinguish workers that appear unique inside
+        # their own run. The child saw its tools after its own start hooks.
+        # Use the enclosing route without replacing that newer snapshot.
+        owners = parent._parent_memory_owners or parent._restored_memory_owners
+        if owners:
+            self._parent_memory_owners = owners
+            declarations = dict(self._declared_memory_tools)
+            for agent_id, inherited in parent._declared_memory_tools.items():
+                own = declarations.get(agent_id)
+                if own is not None and own.observed:
+                    if inherited.routed and not own.routed:
+                        declarations[agent_id] = dataclasses.replace(own, routed=True)
+                else:
+                    declarations[agent_id] = inherited
+            self._declared_memory_tools = declarations
+
+    def _copy_for_result_checkpoint(
+        self, *, memory_parent: RunState[Any, Any] | None = None
+    ) -> RunState[TContext, TAgent]:
         """Copy SDK-owned decision state when nesting this checkpoint in a result snapshot."""
         copied = copy.copy(self)
+        if self._last_processed_response is not None:
+            copied._last_processed_response = self._last_processed_response._copy_for_checkpoint()
+        if memory_parent is not None:
+            copied._inherit_memory_bindings(memory_parent)
         copied._pending_session_write = copy.deepcopy(self._pending_session_write)
         copied._session_write_in_progress = False
         if self._context is None:
@@ -1095,8 +1533,12 @@ class RunState(Generic[TContext, TAgent]):
             if not isinstance(interruptions, list) or not interruptions or not callable(to_state):
                 continue
             pending_state = get_agent_tool_resume_state(pending_result)
-            copy_for_checkpoint = getattr(pending_state, "_copy_for_result_checkpoint", None)
-            nested_state = copy_for_checkpoint() if callable(copy_for_checkpoint) else to_state()
+            if isinstance(pending_state, RunState):
+                nested_state = pending_state._copy_for_result_checkpoint(memory_parent=copied)
+            else:
+                nested_state = to_state()
+                if isinstance(nested_state, RunState) and nested_state is not self:
+                    nested_state._inherit_memory_bindings(copied)
             if not isinstance(nested_state, RunState) or nested_state is self:
                 continue
             record_agent_tool_resume_state(
@@ -1182,6 +1624,10 @@ class RunState(Generic[TContext, TAgent]):
                         raw_item=copied_raw_item,
                     )
                 )
+                if (request := getattr(item, "_memory_request", None)) is not None:
+                    vars(interruptions[-1])["_memory_request"] = request
+                if (grant := getattr(item, "_memory_grant", None)) is not None:
+                    vars(interruptions[-1])["_memory_grant"] = grant
         except Exception as error:
             _detach_source_exception_traceback(error)
             copy_error = UserError(
@@ -1317,7 +1763,16 @@ class RunState(Generic[TContext, TAgent]):
         current = canonical_matches[0] if canonical_matches else None
         if current is not None and current._mcp_request_id != approval_item._mcp_request_id:
             raise UserError("Use the local MCP approval request issued by this run.")
+        if current is not None:
+            self._validate_memory_request(current, approval_item)
         return current
+
+    @staticmethod
+    def _validate_memory_request(current: ToolApprovalItem, supplied: ToolApprovalItem) -> None:
+        # Call IDs and arguments can repeat across turns. Check the supplied
+        # request before substituting the current or nested interruption.
+        if getattr(current, "_memory_request", None) != getattr(supplied, "_memory_request", None):
+            raise UserError("Use the sandbox memory approval request issued by this run.")
 
     def _validate_handoff_guardrails(self, enabled: bool) -> None:
         if self._requires_handoff_input_guardrails and not enabled:
@@ -1349,7 +1804,10 @@ class RunState(Generic[TContext, TAgent]):
     ) -> tuple[RunState[Any, Agent[Any]], ToolApprovalItem] | None:
         """Find the nested agent-tool state that owns an approval interruption."""
         owner = self._find_nested_approval_owner(approval_item)
-        return (owner.state, owner.item) if owner is not None else None
+        if owner is None:
+            return None
+        self._validate_memory_request(owner.item, approval_item)
+        return owner.state, owner.item
 
     def _find_nested_approval_owner(
         self,
@@ -1563,6 +2021,62 @@ class RunState(Generic[TContext, TAgent]):
             self._find_current_approval_item(approval_item) or approval_item,
             always_approve=always_approve,
         )
+        if always_approve:
+            self._bind_live_memory_grants(approval_item)
+
+    def _bind_live_memory_grants(self, approval: ToolApprovalItem | None = None) -> None:
+        if self._context is None or not self._declared_memory_tools:
+            return
+        for key, record in self._context._approvals.items():
+            if (
+                not isinstance(key, _FunctionToolApprovalKey)
+                or record.default_decision is not True
+                or record.live_memory_grant is not None
+            ):
+                continue
+            # Never adopt unrelated defaults imported in a reused wrapper.
+            if approval is not None and (
+                key.agent is not approval.agent
+                or get_tool_approval_item_call_id(approval) not in record.approved
+            ):
+                continue
+            owner = key.agent
+            declared = self._declared_memory_tools.get(id(owner))
+            if owner is None or declared is None or not declared.protects(key.tool_key):
+                continue
+            # A worker may have inherited a protected route only after
+            # publishing its request to the enclosing agent tool.
+            if approval is not None:
+                call_id = get_tool_approval_item_call_id(approval)
+                source = self._memory_local_sources.get(call_id or "")
+                if isinstance(source, str):
+                    record.live_memory_grant = source
+                    continue
+            record.live_memory_grant = self._declared_memory_grant(owner, key.tool_key)
+            if record.live_memory_grant is None:
+                # An inactive owner may never be selected in this run. Do not
+                # let a reusable wrapper export an unbound affirmative default.
+                record.default_decision = None
+                record.sticky_scope = None
+
+    def _declared_memory_grant(
+        self, owner: Agent[Any], key: str
+    ) -> tuple[weakref.ReferenceType[Any], weakref.ReferenceType[Any]] | str | None:
+        """Bind only an unambiguous implementation captured for this exact key."""
+        declared = self._declared_memory_tools.get(id(owner))
+        if declared is None or not declared.protects(key):
+            return None
+        registrations = declared.registrations.get(key)
+        if registrations and len(registrations) == 1:
+            for tool in owner.tools:
+                if (
+                    isinstance(tool, FunctionTool)
+                    and key in _memory_tool_keys(tool)
+                    and _memory_tool_registration(tool) in registrations
+                    and declared.invokers.get(id(tool)) is _memory_tool_invoker(tool)
+                ):
+                    return _memory_grant(tool)
+        return None
 
     def reject(
         self,
@@ -1621,27 +2135,438 @@ class RunState(Generic[TContext, TAgent]):
             if isinstance(key, str) and not isinstance(key, _FunctionToolApprovalKey)
         }
 
+    def _unresolved_memory_calls(self, owner: Agent[Any]) -> dict[str, tuple[str, ...]]:
+        """Use the pending request's canonical keys while a tool is unavailable."""
+        if self._current_agent is not owner or not self._memory_local_sources:
+            return {}
+        resolved = (
+            {action.tool_call.call_id for action in self._last_processed_response.functions}
+            if self._last_processed_response
+            else set()
+        )
+        unresolved: dict[str, tuple[str, ...]] = {}
+        for item in self.get_interruptions():
+            call_id = get_tool_approval_item_call_id(item)
+            if (
+                item.agent is not owner
+                or not call_id
+                or call_id in resolved
+                or call_id not in self._memory_local_sources
+            ):
+                continue
+            unresolved[call_id] = get_function_tool_approval_keys(
+                tool_name=item.tool_name,
+                tool_namespace=item.tool_namespace,
+                tool_lookup_key=item.tool_lookup_key,
+            )
+        return unresolved
+
+    def _restrict_shared_memory_grants(
+        self,
+        inventory: list[Tool],
+        key: _FunctionToolApprovalKey,
+        record: _ApprovalRecord,
+        records: Mapping[_FunctionToolApprovalKey, _ApprovalRecord],
+        *,
+        saved: frozenset[str] | None = None,
+        persist_source: bool = True,
+        discovered: list[Tool] | None = None,
+    ) -> None:
+        # An exact decision belongs to a pending invocation in this
+        # checkpoint. A reused wrapper may carry an unfinished call from
+        # another run, even with the same ID and arguments.
+        if record.approved:
+            pending_ids = {
+                get_tool_approval_item_call_id(item): getattr(item, "_memory_request", None)
+                for item in self.get_interruptions()
+                if item.agent is key.agent and self._find_nested_approval_owner(item) is None
+            }
+            # A parent tool can be waiting on a child approval. It still
+            # owns its exact decision while the child publishes the pause.
+            if self._current_agent is key.agent and self._last_processed_response:
+                from .agent_tool_state import peek_agent_tool_run_result
+
+                for action in self._last_processed_response.functions:
+                    if (
+                        action.function_tool._agent_instance is not None
+                        and key.tool_key in _memory_tool_keys(action.function_tool)
+                        and peek_agent_tool_run_result(
+                            action.tool_call, scope_id=self._agent_tool_state_scope_id
+                        )
+                        is not None
+                    ):
+                        # A return handoff can give the child the same
+                        # public agent and call ID. Only this action owns
+                        # the parent's decision while its child is pending.
+                        pending_ids[action.tool_call.call_id] = action._memory_request
+            record.approved = [
+                call_id
+                for call_id in record.approved
+                if (
+                    call_id in pending_ids
+                    and pending_ids[call_id] == record.live_memory_requests.get(call_id)
+                )
+                or (
+                    self._context is not None
+                    and (invocation := self._context._tool_invocations.get(call_id)) is not None
+                    and invocation.completed
+                )
+            ]
+        registered = _registered_tools(inventory, key.tool_key)
+        declared = self._declared_memory_tools.get(id(key.agent))
+        original = declared.registrations.get(key.tool_key, {}) if declared is not None else {}
+        targets = registered.values()
+        # A sticky decision belongs to one implementation. A sole replacement
+        # is just as unsafe as a second registration under the same name.
+        if record.default_decision is True:
+            grant = record.live_memory_grant
+            if isinstance(grant, str) and grant.startswith("public:"):
+                # An inactive owner may still be waiting for its first
+                # discovery. Do not bind the decision to the declaration
+                # before its enablement callback has selected the handler.
+                matches = len(registered) == 1 and registered == _registered_tools(
+                    key.agent.tools, key.tool_key
+                )
+                if matches and (discovered is not None or not persist_source):
+                    selected = next(
+                        (
+                            t
+                            for t in key.agent.tools
+                            if isinstance(t, FunctionTool) and key.tool_key in _memory_tool_keys(t)
+                        ),
+                        None,
+                    )
+                    matches = (
+                        selected is not None
+                        and selected._agent_instance is None
+                        and _public_handler_key(selected) == grant
+                    )
+                    if matches and selected is not None:
+                        record.live_memory_grant = _memory_grant(selected)
+            elif isinstance(grant, str):
+                # Only routed checkpoints carry the grant into session preparation.
+                # Otherwise a generated handler cannot be verified after restore.
+                matches = (
+                    persist_source and not registered
+                    if saved is None
+                    else (
+                        len(registered) == 1
+                        and not _registered_tools(key.agent.tools, key.tool_key)
+                        and all(
+                            _memory_grant(tool, capability=grant.startswith("capability:")) == grant
+                            for tool in inventory
+                            if isinstance(tool, FunctionTool)
+                            and key.tool_key in _memory_tool_keys(tool)
+                        )
+                    )
+                )
+            elif grant is not None:
+                matches = len(registered) == 1 and any(
+                    isinstance(current := _memory_grant(tool), tuple)
+                    and _same_live_memory_grant(grant, current)
+                    for tool in inventory
+                    if isinstance(tool, FunctionTool) and key.tool_key in _memory_tool_keys(tool)
+                )
+            else:
+                # A converted wrapper transports the decision without live
+                # evidence. A later declaration cannot prove who received it.
+                matches = False
+            if not matches or len(original) > 1:
+                record.live_memory_grant = None
+                record.default_decision = None
+                record.sticky_scope = None
+        original_locals = {
+            registration: name for registration, name in original.items() if isinstance(name, str)
+        }
+        if sum(target is None for target in targets) < 2 and len(original_locals) < 2:
+            return
+        # Only the call's canonical key can invalidate its grant. A bare
+        # inspection alias cannot revoke a deferred call. Agent tools have
+        # a separate target binding, independent of same-key local handlers.
+        pending = self._last_processed_response
+        bound_calls = (
+            {
+                action.tool_call.call_id
+                for action in pending.functions
+                if action.function_tool._agent_instance is not None
+                or key.tool_key not in _memory_tool_keys(action.function_tool)
+            }
+            if pending is not None and self._current_agent is key.agent
+            else set()
+        )
+        unresolved = self._unresolved_memory_calls(key.agent)
+        bound_calls.update(
+            call_id for call_id, keys in unresolved.items() if keys and key.tool_key not in keys
+        )
+        # A disabled capability can share a name with a public function,
+        # an SDK built-in or another capability. The prepared inventory
+        # includes all three. Defer the exact call to the dispatch check
+        # unless discovery selected a different public implementation.
+        if self._current_agent is not None and self._current_agent is key.agent:
+            public = _MemoryToolDeclarations.public_locals(self._current_agent, key.tool_key)
+            enabled = _local_registrations(discovered or (), key.tool_key)
+            sources = dict(self._memory_local_sources)
+            # Approvals are serialized before the processed response.
+            # On the first save use the selected public action itself.
+            if pending is not None and public:
+                for action in pending.functions:
+                    tool = action.function_tool
+                    if any(_memory_tool_invoker(t) is _memory_tool_invoker(tool) for t in public):
+                        sources.setdefault(action.tool_call.call_id, _public_handler_key(tool))
+            for call_id, source in sources.items():
+                if _public_memory_source(source):
+                    matching = {
+                        _memory_tool_registration(tool)
+                        for tool in public
+                        if _public_handler_key(tool) == source
+                    }
+                    if len(original_locals) > 1:
+                        matching.update(
+                            registration
+                            for registration, name in original_locals.items()
+                            if name == source
+                        )
+                    # A disabled tool may install its handler only on
+                    # enablement. Keep the unresolved decision until then.
+                    if (len(matching) == 1 and (not enabled or enabled == matching)) or (
+                        call_id in unresolved and not matching and not enabled
+                    ):
+                        bound_calls.add(call_id)
+                elif isinstance(source, str) and not public:
+                    bound_calls.add(call_id)
+        # A decision made after loading can still be compared with the local
+        # handler selected at restore. The dispatcher checks it before use.
+        removed = {
+            call_id
+            for call_id in record.approved
+            if call_id not in bound_calls and (saved is None or call_id in saved)
+        }
+        if removed:
+            # A deferred tool can mirror a per-call grant under its bare name.
+            # The call ID is unique within the run. Drop just that decision
+            # across this owner's aliases, regardless of serialization order.
+            for alias, decision in records.items():
+                if alias.agent is key.agent:
+                    decision.approved = [
+                        call_id for call_id in decision.approved if call_id not in removed
+                    ]
+
+    def _check_prepared_memory_grants(
+        self,
+        owner: Agent[Any],
+        prepared: Agent[Any],
+        context: RunContextWrapper[Any],
+        discovered: list[Tool] | None = None,
+    ) -> dict[str, dict[int, object]]:
+        # Capability tools exist only after the workspace is bound. Use the
+        # prepared inventory without calling any factories during graph traversal.
+        declared = self._declared_memory_tools.get(id(owner))
+        records = {
+            key: record
+            for key, record in context._approvals.items()
+            if isinstance(key, _FunctionToolApprovalKey) and key.agent is owner
+        }
+        if not records:
+            return {}
+        if not (
+            (declared and (declared.routed or declared.delegate_keys))
+            or any(record.has_live_memory_decision for record in records.values())
+            or any(
+                agent is owner and route.startswith(f"{owner.name}#memory-v1:")
+                for route, agent in (self._restored_memory_owners or {}).items()
+            )
+        ):
+            return {}
+        # Enabled tools came from a snapshot taken before predicates ran.
+        # The current declarations can differ if a predicate edited the agent.
+        inventory = [*prepared.tools, *discovered] if discovered is not None else prepared.tools
+        for key, record in records.items():
+            if (
+                declared
+                and not declared.protects(key.tool_key)
+                and not record.has_live_memory_decision
+            ):
+                continue
+            self._restrict_shared_memory_grants(
+                inventory,
+                key,
+                record,
+                records,
+                saved=self._saved_memory_grants.get(key, frozenset()),
+                discovered=discovered,
+            )
+        # A model hook can swap tool names after discovery. Bind both the
+        # approval key and the enabled registration through dispatch.
+        granted: dict[str, dict[int, object]] = {
+            key.tool_key: {} for key, record in records.items() if record.default_decision is True
+        }
+        for tool in discovered or ():
+            if isinstance(tool, FunctionTool):
+                for name in _memory_tool_keys(tool):
+                    if name in granted:
+                        granted[name][id(tool)] = tool.on_invoke_tool
+        return granted
+
+    def _check_memory_registration(
+        self,
+        owner: Agent[Any],
+        inventory: Agent[Any],
+        selected: FunctionTool,
+        *,
+        call_id: str,
+        previous: FunctionTool | None = None,
+        previous_invoker: object | None = None,
+        saving: bool = False,
+    ) -> bool | None:
+        """Return whether a protected local action uses a declared function."""
+        declared = self._declared_memory_tools.get(id(owner))
+        _validate_memory_registration(inventory, selected, declared)
+        bound = selected if saving else previous
+        keys = _memory_tool_keys(selected)
+        active = _memory_tool_registration(selected)
+        if selected._agent_instance is not None:
+            # A wrapper can supply its own session independently of the target.
+            # A capability can return the same delegate on every bind. Its
+            # wrapper is absent from the public declarations. Only the pending
+            # live action can attest to its original invocation.
+            known = declared is None or (
+                declared.invokers[active] is _memory_tool_invoker(selected)
+                if active in declared.invokers
+                else not saving and previous_invoker is selected.on_invoke_tool
+            )
+            if (
+                selected is not bound
+                or not known
+                or any(active not in _registered_tools(inventory.tools, key) for key in keys)
+            ):
+                raise _MemoryCheckpointError(
+                    "Cannot resume a sandbox memory call with a different agent tool registration."
+                )
+            return None
+        if declared is None or not any(declared.protects(key) for key in keys):
+            return None
+
+        # An ordinary function copy shares its implementation. A capability
+        # may instead create a new implementation when binding its session.
+        original = (
+            None if bound is None else declared.invokers.get(id(bound), _memory_tool_invoker(bound))
+        )
+        saved_source = self._memory_local_sources.get(call_id)
+        source = saved_source
+        session_source = isinstance(source, str) and not _public_memory_source(source)
+        capability = _capability_source(source)
+        if _public_memory_source(source):
+            if source != _public_handler_key(selected):
+                raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
+            source = True
+        if bound is None and source is True and keys:
+            original = declared.pending_local(keys[-1], saved_source)
+        implementation = _memory_tool_invoker(selected)
+        # Copies under a different namespace may share the same invoker.
+        # Only a registration for this canonical key is a public source.
+        was_declared = bool(keys and id(original) in declared.registrations.get(keys[-1], {}))
+        if bound is None and was_declared and source is True:
+            # A temporarily disabled registration had no action on load.
+            # Its first enabled selection still needs the saved digest
+            # and the same matching public declaration, just like at restore.
+            declared.check_local(owner, keys[-1], saved_source, selected)
+            original = implementation
+        if self._last_processed_response is not None:
+            for action in self._last_processed_response.functions:
+                if (
+                    action.tool_call.call_id == call_id
+                    and action._selected_local_invoker is not None
+                ):
+                    # A predicate can change the invoker during discovery.
+                    # Each request belongs to the selection it actually saw.
+                    original = action._selected_local_invoker
+                    was_declared = True
+                    break
+        if not was_declared:
+            # A custom callback and a built-in command can both come from
+            # the same capability. Neither can inherit the other's decision.
+            selected_grant = _memory_grant(selected)
+            # Custom capabilities may rebuild the exact pending action.
+            # Their sticky token is checked separately against the bound tool.
+            if capability is not None:
+                # Rebuilding a session tool is supported. Editing the
+                # callback of the very same registration is a substitution.
+                identity = _invoker_identity(selected, implementation)
+                # A fresh session may rebuild the registration, but its
+                # selected handler still belongs to the original request.
+                token = capability.removesuffix(":live")
+                _, registration, _, digest = token.split(":")
+                require_live = (
+                    capability != token
+                    or registration == identity.registration
+                    or any(
+                        _has_matching_handler_peer(selected, inventory.tools, key) for key in keys
+                    )
+                )
+                if digest != _handler_digest(selected) or (
+                    require_live and token != identity.token
+                ):
+                    raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
+                source = False
+            expected = source if isinstance(source, str) else None
+            actual = selected_grant if isinstance(selected_grant, str) else None
+            if expected != actual:
+                raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
+            if expected is not None:
+                source = False
+        # A disabled tool is absent from the restored action list. Its
+        # approval must not become transferable to a session-created tool.
+        if source is not None and source != was_declared:
+            raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
+        for key in keys:
+            current = _local_registrations(inventory.tools, key)
+            if was_declared:
+                valid = original is implementation and active in current
+            elif saving:
+                # A same-key public function could claim the capability's call on restore.
+                valid = not current
+            else:
+                public = _local_registrations(owner.tools, key)
+                valid = active not in public and (
+                    original is implementation
+                    or len(current) <= 1
+                    or (session_source and not public and active in current)
+                )
+            if not valid:
+                raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
+        return was_declared
+
     def _serialize_function_tool_approvals(
-        self, agent_identity_keys_by_id: Mapping[int, str] | None
+        self, agent_identity_keys_by_id: Mapping[int, str] | None, *, protect_delegates: bool
     ) -> list[dict[str, Any]]:
         """Serialize agent-owned decisions using the same identities as pending items."""
         if self._context is None:
             return []
         serialized: list[dict[str, Any]] = []
         ambiguous_owners = (
-            _get_ambiguous_agent_ids(cast(Agent[Any], self._starting_agent))
+            _get_ambiguous_agent_ids(
+                cast(Agent[Any], self._starting_agent), inherited=self._parent_memory_owners
+            )
             if self._starting_agent is not None
             else set()
         )
-        for key, record in self._context._approvals.items():
-            if not isinstance(key, _FunctionToolApprovalKey):
-                continue
+        records = {
+            key: copy.copy(record)
+            for key, record in self._context._approvals.items()
+            if isinstance(key, _FunctionToolApprovalKey)
+        }
+        included: dict[_FunctionToolApprovalKey, bool] = {}
+        for key, record in records.items():
             owner = key.agent
-            if (
-                agent_identity_keys_by_id is None
-                or id(owner) not in agent_identity_keys_by_id
-                or id(owner) in ambiguous_owners
-            ):
+            identity = (agent_identity_keys_by_id or {}).get(id(owner))
+            routed = identity is not None and (
+                identity.startswith(f"{owner.name}#memory-v1:")
+                or any(
+                    other is owner and route.startswith(f"{owner.name}#memory-v1:")
+                    for route, other in (self._parent_memory_owners or {}).items()
+                )
+            )
+            if identity is None or id(owner) in ambiguous_owners:
                 # A shared wrapper can also contain pending denials from unrelated runs.
                 response = self._last_processed_response
                 if response is not None and any(
@@ -1653,11 +2578,72 @@ class RunState(Generic[TContext, TAgent]):
                 # Only uniquely identifiable owners in this graph can carry
                 # approval authority into a checkpoint.
                 continue
+            declared = self._declared_memory_tools.get(id(owner))
+            # A newly constructed state can be saved before the first turn
+            # captures declarations. Classify delegate keys from the graph
+            # without treating a new registration as proof of a prior grant.
+            protected = (
+                routed
+                or bool(declared and declared.protects(key.tool_key))
+                or (protect_delegates and key.tool_key in _memory_delegate_keys(owner))
+            )
+            if protected or record.has_live_memory_decision:
+                self._restrict_shared_memory_grants(
+                    owner.tools, key, record, records, persist_source=routed
+                )
+            included[key] = protected
+        for key, protected in included.items():
+            owner = key.agent
+            record = records[key]
+            decision = self._serialize_approval_record(record)
+            if not protected and record.has_live_memory_decision:
+                # The wrapper outlived its protected graph. A declaration at
+                # save time cannot authorize the handler selected by discovery.
+                decision["approved"] = [
+                    call_id
+                    for call_id in record.approved
+                    if call_id not in record.live_memory_requests
+                ]
+                if record.default_decision is True:
+                    for tool in owner.tools:
+                        if (
+                            isinstance(tool, FunctionTool)
+                            and tool._agent_instance is None
+                            and key.tool_key in _memory_tool_keys(tool)
+                        ):
+                            decision["memory_registration"] = _invoker_identity(
+                                tool, _memory_tool_invoker(tool)
+                            ).token
+                            break
+                    else:
+                        # A delegate needs its enclosing route to prove its target.
+                        decision.pop("default_decision", None)
+                        decision.pop("sticky_scope", None)
+            if protected and record.default_decision is True:
+                grant = record.live_memory_grant
+                if isinstance(grant, str):
+                    if grant.startswith("public:"):
+                        decision["memory_handler"] = grant
+                    else:
+                        decision[
+                            "memory_capability"
+                            if grant.startswith("capability:")
+                            else "memory_builtin"
+                        ] = grant
+                elif grant is not None:
+                    for tool in owner.tools:
+                        if (
+                            isinstance(tool, FunctionTool)
+                            and tool._agent_instance is None
+                            and key.tool_key in _memory_tool_keys(tool)
+                        ):
+                            decision["memory_handler"] = _public_handler_key(tool)
+                            break
             serialized.append(
                 {
                     "agent": _serialize_agent_reference(owner, agent_identity_keys_by_id),
                     "tool_key": key.tool_key,
-                    "decision": self._serialize_approval_record(record),
+                    "decision": decision,
                 }
             )
         return serialized
@@ -1786,7 +2772,9 @@ class RunState(Generic[TContext, TAgent]):
     def _has_nested_approval_owner(self, item: ToolApprovalItem) -> bool:
         """A child-owned interruption does not need an occurrence in the parent history."""
         try:
-            return self._find_nested_approval_state(item) is not None
+            # Relink serialized response items before assigning fresh live
+            # request IDs. Applying an actual decision still verifies its ID.
+            return self._find_nested_approval_owner(item) is not None
         except UserError:
             # Ambiguous approvals cannot establish ownership for a guarded resume.
             return False
@@ -1999,7 +2987,9 @@ class RunState(Generic[TContext, TAgent]):
             self._model_responses[-1].response_id if self._model_responses else None
         )
         agent_identity_keys_by_id = (
-            _build_agent_identity_keys_by_id(cast(Agent[Any], self._starting_agent))
+            _build_agent_identity_keys_by_id(
+                cast(Agent[Any], self._starting_agent), inherited=self._parent_memory_owners
+            )
             if self._starting_agent is not None
             else None
         )
@@ -2101,7 +3091,8 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        Agent-local MCP approval policies require schema 1.27. Other runs use 1.26.
+        Local MCP approvals, competing sandbox memory workers and carried protected
+        approvals require schema 1.27.
 
         Args:
             context_serializer: Optional function to serialize non-mapping context values.
@@ -2122,7 +3113,7 @@ class RunState(Generic[TContext, TAgent]):
             raise UserError("Cannot serialize RunState: No context")
 
         if self._starting_agent is not None and _has_ambiguous_hook_identities(
-            self._starting_agent
+            self._starting_agent, inherited=self._parent_memory_owners
         ):
             raise UserError(
                 "RunState cannot distinguish same-name agents without hook instance state. "
@@ -2154,12 +3145,27 @@ class RunState(Generic[TContext, TAgent]):
             context_entry["hosted_mcp_approvals"] = hosted_mcp_approvals
 
         agents = (
-            _build_agent_identity_map(cast(Agent[Any], self._starting_agent))
+            _build_agent_identity_map(
+                cast(Agent[Any], self._starting_agent), inherited=self._parent_memory_owners
+            )
             if self._starting_agent is not None
             else {}
         )
         agent_identity_keys_by_id = {id(agent): key for key, agent in agents.items()}
-        function_tool_approvals = self._serialize_function_tool_approvals(agent_identity_keys_by_id)
+        memory_keys = (
+            _memory_checkpoint_keys(agents, self._starting_agent)
+            if self._starting_agent is not None
+            else []
+        )
+        if memory_keys is None:
+            raise _MemoryCheckpointError(
+                "Use unique agent names or distinct routes for memory workers."
+            )
+        self._validate_memory_owners({key: agents[key] for key in memory_keys})
+        memory_owners = self._parent_memory_owners or (agents if memory_keys else None)
+        function_tool_approvals = self._serialize_function_tool_approvals(
+            agent_identity_keys_by_id, protect_delegates=bool(memory_owners)
+        )
         if function_tool_approvals:
             context_entry["function_tool_approvals"] = function_tool_approvals
         current_agent_entry = _serialize_agent_reference(
@@ -2230,6 +3236,7 @@ class RunState(Generic[TContext, TAgent]):
         result["last_processed_response"] = (
             self._serialize_processed_response(
                 self._last_processed_response,
+                memory_owners=memory_owners,
                 agent_identity_keys_by_id=agent_identity_keys_by_id,
                 context_serializer=context_serializer,
                 strict_context=strict_context,
@@ -2254,9 +3261,22 @@ class RunState(Generic[TContext, TAgent]):
             )
         ):
             raise UserError("Restore the original local MCP approval policy before saving.")
-        if policy_agents or any(
-            child.get("$schemaVersion") == MCP_APPROVAL_SCHEMA_VERSION
-            for child in _nested_run_states(result)
+        if memory_keys:
+            session_keys = _memory_session_keys(self._sandbox, memory_keys, agents)
+            if session_keys is None:
+                raise _MemoryCheckpointError(_AMBIGUOUS_MEMORY_WORKERS)
+            result["memory_agent_identities_v1"] = {
+                "keys": memory_keys,
+                "sessions": session_keys,
+            }
+        if (
+            "memory_agent_identities_v1" in result
+            or any("memory_registration" in item["decision"] for item in function_tool_approvals)
+            or policy_agents
+            or any(
+                child.get("$schemaVersion") == MCP_APPROVAL_SCHEMA_VERSION
+                for child in _nested_run_states(result)
+            )
         ):
             result["$schemaVersion"] = MCP_APPROVAL_SCHEMA_VERSION
             result["mcp_approval_agents"] = policy_agents
@@ -2283,12 +3303,60 @@ class RunState(Generic[TContext, TAgent]):
             sanitized_sandbox, _redacted = sanitize_run_state_sandbox_mount_authority(self._sandbox)
             result["sandbox"] = sanitized_sandbox
 
+        if "memory_agent_identities_v1" in result:
+            cast(dict[str, Any], result["memory_agent_identities_v1"])["ownership"] = (
+                _memory_ownership_fingerprint(result)
+            )
         return result
+
+    def _validate_memory_owners(self, owners: Mapping[str, Agent[Any]]) -> None:
+        # Both additions and removals matter. A competing worker introduced
+        # by a start hook had no recorded route at session allocation.
+        # A public turn-zero RunState has no captured graph until its
+        # first run or restore. A captured empty graph is authoritative.
+        original_owners = self._restored_memory_owners
+        if original_owners is not None and (
+            len(owners) != len(original_owners)
+            or any(original_owners.get(key) is not owner for key, owner in owners.items())
+        ):
+            raise _MemoryCheckpointError(_AMBIGUOUS_MEMORY_WORKERS)
+
+        # Disabled tools are absent from the resolved actions. Check their
+        # original declaration before either saving again or taking the next
+        # turn's snapshot, which would otherwise adopt a replacement handler.
+        owner = self._current_agent
+        declared = self._declared_memory_tools.get(id(owner))
+        if owner is None or declared is None or not self._memory_local_sources:
+            return
+        for call_id, tool_keys in self._unresolved_memory_calls(owner).items():
+            if not _public_memory_source(self._memory_local_sources[call_id]):
+                continue
+            for tool_key in tool_keys:
+                declared.check_local(owner, tool_key, self._memory_local_sources[call_id])
+
+    def _observe_pending_memory_handlers(self, owner: Agent[Any]) -> None:
+        declared = self._declared_memory_tools.get(id(owner))
+        if declared is None or not self._memory_local_sources:
+            return
+        for call_id, keys in self._unresolved_memory_calls(owner).items():
+            expected = self._memory_local_sources[call_id]
+            if isinstance(expected, str) and _public_memory_source(expected) and keys:
+                for tool in declared.public_locals(owner, keys[-1]):
+                    declared.observe_local(tool, expected)
+
+    def _has_memory_worker_bindings(self) -> bool:
+        if self._restored_memory_owners or self._parent_memory_owners:
+            return True
+        if self._starting_agent is None:
+            return False
+        agents = _build_agent_identity_map(self._starting_agent)
+        return _memory_checkpoint_keys(agents, self._starting_agent) != []
 
     def _serialize_processed_response(
         self,
         processed_response: ProcessedResponse,
         *,
+        memory_owners: Mapping[str, Agent[Any]] | None = None,
         agent_identity_keys_by_id: Mapping[int, str] | None = None,
         context_serializer: ContextSerializer | None = None,
         strict_context: bool = False,
@@ -2306,6 +3374,7 @@ class RunState(Generic[TContext, TAgent]):
         action_groups = _serialize_tool_action_groups(processed_response)
         _serialize_pending_nested_agent_tool_runs(
             parent_state=self,
+            memory_owners=memory_owners,
             function_entries=action_groups.get("functions", []),
             function_runs=processed_response.functions,
             scope_id=self._agent_tool_state_scope_id,
@@ -2313,6 +3382,41 @@ class RunState(Generic[TContext, TAgent]):
             strict_context=strict_context,
             include_tracing_api_key=include_tracing_api_key,
         )
+
+        # Keep this independent of enabled actions so a second save while
+        # a tool is unavailable cannot erase its source.
+        declared_owner = self._declared_memory_tools.get(id(self._current_agent))
+        local_sources = (
+            dict(self._memory_local_sources)
+            if memory_owners
+            and declared_owner
+            and (declared_owner.routed or declared_owner.delegate_keys)
+            else {}
+        )
+        if memory_owners and self._current_agent is not None and self._context is not None:
+            keys = {id(owner): key for key, owner in memory_owners.items()}
+            for action, entry in zip(
+                processed_response.functions, action_groups["functions"], strict=True
+            ):
+                record = self._context._tool_invocations.get(action.tool_call.call_id)
+                if record and record.completed and "agent_run_state" not in entry:
+                    continue
+                declared = self._check_memory_registration(
+                    self._current_agent,
+                    self._current_agent,
+                    action.function_tool,
+                    call_id=action.tool_call.call_id,
+                    saving=True,
+                )
+                if declared is not None:
+                    local_sources.setdefault(
+                        action.tool_call.call_id,
+                        _public_handler_key(action.function_tool) if declared else False,
+                    )
+                target = action.function_tool._agent_instance
+                if target is not None and id(target) not in keys:
+                    raise _MemoryCheckpointError(_AMBIGUOUS_MEMORY_WORKERS)
+                entry["memory_target"] = keys.get(id(target))
 
         interruptions_data = [
             _serialize_tool_approval_interruption(
@@ -2337,6 +3441,8 @@ class RunState(Generic[TContext, TAgent]):
                 for call_id, binding in processed_response.mcp_tool_bindings.items()
             },
         }
+        if local_sources:
+            result["memory_local_sources"] = local_sources
         if processed_response.tool_output_guardrail_result_start is not None:
             result["tool_output_guardrail_result_start"] = (
                 processed_response.tool_output_guardrail_result_start
@@ -2349,7 +3455,9 @@ class RunState(Generic[TContext, TAgent]):
         from .run_internal.run_steps import NextStepInterruption, NextStepRunAgain
 
         agent_identity_keys_by_id = (
-            _build_agent_identity_keys_by_id(cast(Agent[Any], self._starting_agent))
+            _build_agent_identity_keys_by_id(
+                cast(Agent[Any], self._starting_agent), inherited=self._parent_memory_owners
+            )
             if self._starting_agent is not None
             else None
         )
@@ -3170,6 +4278,7 @@ def _serialize_pending_nested_agent_tool_runs(
     context_serializer: ContextSerializer | None = None,
     strict_context: bool = False,
     include_tracing_api_key: bool = False,
+    memory_owners: Mapping[str, Agent[Any]] | None = None,
 ) -> None:
     """Attach serialized nested run state for pending agent-as-tool interruptions."""
     if not function_entries or not function_runs:
@@ -3202,7 +4311,7 @@ def _serialize_pending_nested_agent_tool_runs(
         try:
             nested_state = to_state()
         except Exception:
-            if strict_context or protected:
+            if strict_context or protected or memory_owners:
                 raise
             logger.warning(
                 "Failed to capture nested agent run state for tool call %s.",
@@ -3216,16 +4325,24 @@ def _serialize_pending_nested_agent_tool_runs(
             # Defensive guard against accidental self-referential serialization loops.
             continue
 
+        if memory_owners:
+            # A copy keeps the parent binding local to this serialization.
+            nested_state = copy.copy(nested_state)
+            nested_state._inherit_memory_bindings(parent_state)
+            nested_state._parent_memory_owners = memory_owners
         try:
             entry["agent_run_state"] = nested_state.to_json(
                 context_serializer=context_serializer,
                 strict_context=strict_context,
                 include_tracing_api_key=include_tracing_api_key,
             )
+        except _MemoryCheckpointError:
+            raise
         except Exception:
             if (
                 strict_context
                 or protected
+                or nested_state._has_memory_worker_bindings()
                 or nested_state._has_handoff_guardrail_requirement()
                 or any(
                     _uses_local_mcp_approval(agent)
@@ -3398,6 +4515,8 @@ async def _restore_pending_nested_agent_tool_runs(
     context_deserializer: ContextDeserializer | None = None,
     strict_context: bool = False,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
+    memory_owners: Mapping[str, Agent[Any]] | None = None,
+    pending_contexts: list[_ContextUpdate] | None = None,
 ) -> None:
     """Rehydrate nested agent-as-tool run state into the ephemeral tool-call cache."""
     if not function_actions:
@@ -3420,16 +4539,28 @@ async def _restore_pending_nested_agent_tool_runs(
         if not isinstance(nested_root_agent, Agent):
             nested_root_agent = current_agent
 
+        start = len(pending_contexts) if pending_contexts is not None else 0
         try:
             nested_state = await _build_run_state_from_json(
                 initial_agent=nested_root_agent,
                 state_json=dict(nested_state_data),
+                memory_owners=memory_owners,
+                pending_contexts=pending_contexts,
                 context_deserializer=context_deserializer,
                 strict_context=strict_context,
                 validation_error_factory=validation_error_factory,
             )
-        except Exception:
-            if strict_context or any(_protected_run_states(nested_state_data)):
+        except Exception as error:
+            if pending_contexts is not None:
+                del pending_contexts[start:]
+            # A child can have competing workers only from its own root.
+            # A legacy checkpoint has no marker to force strict restoration.
+            if (
+                strict_context
+                or memory_owners
+                or any(_protected_run_states(nested_state_data))
+                or _known_run_state_error_message(error) == _AMBIGUOUS_MEMORY_WORKERS
+            ):
                 raise
             logger.warning(
                 "Failed to deserialize nested agent run state for tool call %s.",
@@ -3460,6 +4591,10 @@ async def _deserialize_processed_response(
     program_call_ids: Collection[str] = (),
     completed_program_call_ids: Collection[str] = (),
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
+    memory_owners: Mapping[str, Agent[Any]] | None = None,
+    memory_declarations: _MemoryToolDeclarations | None = None,
+    memory_local_sources: Mapping[str, bool | str] | None = None,
+    pending_contexts: list[_ContextUpdate] | None = None,
 ) -> ProcessedResponse:
     """Deserialize a ProcessedResponse from JSON data.
 
@@ -3492,11 +4627,37 @@ async def _deserialize_processed_response(
         if has_mcp_approval_policy(binding) and record is not None and not record.completed:
             record.reserve_mcp_request()
 
-    if hasattr(current_agent, "get_all_tools"):
+    if not hasattr(current_agent, "get_all_tools"):
+        all_tools = []
+    elif pending_contexts is None:
         all_tools = await current_agent.get_all_tools(context)
     else:
-        all_tools = []
+        # Discovery runs application callbacks before the saved recipients
+        # are known. A callback can retain or serialize its wrapper, even
+        # when the restore later fails. Never lend it an unbound grant.
+        discovery = context._copy_for_run_state()
+        for decision in discovery._approvals.values():
+            decision.approved.clear()
+            if decision.default_decision is True:
+                decision.default_decision = None
+                decision.sticky_scope = None
+            decision.live_memory_grant = None
+            decision.live_memory_requests.clear()
+            decision.live_mcp_grants.clear()
+        before_discovery = _context_snapshot(discovery)
+        with discovery._inspect_approvals_from(context):
+            all_tools = await current_agent.get_all_tools(discovery)
+        if _context_snapshot(discovery) != before_discovery:
+            raise validation_error_factory(_CHANGED_CALLER_CONTEXT, UserError)
 
+    if memory_declarations is not None and memory_local_sources:
+        for tool in current_agent.tools:
+            if (
+                isinstance(tool, FunctionTool)
+                and tool._agent_instance is None
+                and id(tool) in memory_declarations.invokers
+            ):
+                memory_declarations.observe_local(tool)
     tools_map = _build_named_tool_map(all_tools, FunctionTool)
     computer_tools_map = _build_named_tool_map(all_tools, ComputerTool)
     custom_tools_map = _build_named_tool_map(all_tools, CustomTool)
@@ -3651,6 +4812,28 @@ async def _deserialize_processed_response(
                     continue
                 tool_name = _resolve_function_tool_name(entry)
                 function_tool = tools_map.get(tool_name) if tool_name else None
+                if "memory_target" in entry:
+                    if function_tool is not None:
+                        try:
+                            _validate_memory_registration(
+                                current_agent, function_tool, memory_declarations
+                            )
+                        except _MemoryCheckpointError:
+                            raise validation_error_factory(
+                                _AMBIGUOUS_MEMORY_WORKERS, UserError
+                            ) from None
+                    target = entry["memory_target"]
+                    resolved = function_tool._agent_instance if function_tool else None
+                    if (target is None and resolved is not None) or (
+                        target is not None
+                        and (
+                            not isinstance(target, str)
+                            or resolved is None
+                            or not memory_owners
+                            or memory_owners.get(target) is not resolved
+                        )
+                    ):
+                        raise validation_error_factory(_AMBIGUOUS_MEMORY_WORKERS, UserError)
                 if function_tool is None:
                     if any(_protected_run_states(entry.get("agent_run_state"))):
                         raise validation_error_factory(
@@ -3683,12 +4866,36 @@ async def _deserialize_processed_response(
                 )
 
                 nested_state_data = entry.get("agent_run_state")
+                action = ToolRunFunction(tool_call=tool_call, function_tool=function_tool)
+                if (
+                    isinstance(nested_state_data, Mapping)
+                    and function_tool._agent_instance is not None
+                    and "memory_target" in entry
+                ):
+                    # A standing parent decision has no local interruption.
+                    # Bind it to the wrapper verified above, not the child item.
+                    action._memory_grant = _memory_grant(function_tool)
+                # Discovery may select a new callback on a declared tool. Bind
+                # this request before nested restores run any more user code.
+                if (
+                    memory_declarations is not None
+                    and memory_local_sources is not None
+                    and _public_memory_source(memory_local_sources.get(tool_call.call_id))
+                    and function_tool._agent_instance is None
+                    and (keys := _memory_tool_keys(function_tool))
+                    and (original := memory_declarations.invokers.get(id(function_tool)))
+                    is not None
+                    and id(original) in memory_declarations.registrations.get(keys[-1], {})
+                ):
+                    if memory_local_sources[tool_call.call_id] != _public_handler_key(
+                        function_tool
+                    ):
+                        raise validation_error_factory(_CHANGED_MEMORY_HANDLER, UserError)
+                    action._selected_local_invoker = _memory_tool_invoker(function_tool)
+                    action._memory_grant = _memory_grant(function_tool)
                 deserialized.append(
                     _DeserializedFunctionAction(
-                        action=ToolRunFunction(
-                            tool_call=tool_call,
-                            function_tool=function_tool,
-                        ),
+                        action=action,
                         nested_agent_run_state_data=(
                             nested_state_data if isinstance(nested_state_data, Mapping) else None
                         ),
@@ -3800,7 +5007,9 @@ async def _deserialize_processed_response(
     await _restore_pending_nested_agent_tool_runs(
         current_agent=current_agent,
         function_actions=function_actions,
+        memory_owners=memory_owners,
         scope_id=scope_id,
+        pending_contexts=pending_contexts,
         context_deserializer=context_deserializer,
         strict_context=strict_context,
         validation_error_factory=validation_error_factory,
@@ -3975,6 +5184,15 @@ def _resolve_agent_from_data(
     if isinstance(agent_identity, str) and agent_identity_map is not None:
         resolved = agent_identity_map.get(agent_identity)
         if resolved is not None:
+            if agent_name != resolved.name and (
+                agent_identity.startswith(f"{resolved.name}#memory-v1:")
+                or (
+                    isinstance(agent_name, str)
+                    and agent_name in agent_map
+                    and agent_name not in agent_identity_map
+                )
+            ):
+                raise validation_error_factory(_AMBIGUOUS_MEMORY_WORKERS, UserError)
             return resolved
         raise validation_error_factory(
             "Run state references an agent identity that is not present in the restored graph",
@@ -3986,6 +5204,10 @@ def _resolve_agent_from_data(
             resolved = agent_identity_map.get(agent_name)
             if resolved is not None:
                 return resolved
+            if agent_name in agent_map:
+                # Routed workers never own the bare name. Do not recover a missing
+                # approval identity from the first agent in traversal order.
+                raise validation_error_factory(_AMBIGUOUS_MEMORY_WORKERS, UserError)
         resolved = agent_map.get(agent_name)
         return resolved if resolved is not None else fallback_agent
     return fallback_agent
@@ -4437,6 +5659,11 @@ def _validate_saved_run_state_versions(
         has_guardrail_marker = "requires_handoff_input_guardrails" in saved
         defaults = list(_approval_defaults(saved))
         has_mcp_policy = "mcp_approval_agents" in saved
+        if (
+            "memory_agent_identities_v1" in saved
+            and saved.get("$schemaVersion") != MCP_APPROVAL_SCHEMA_VERSION
+        ):
+            raise validation_error_factory(_AMBIGUOUS_MEMORY_WORKERS, UserError)
         processed = saved.get("last_processed_response")
         bindings = processed.get("mcp_tool_bindings") if isinstance(processed, Mapping) else None
         if (saved.get("$schemaVersion") == MCP_APPROVAL_SCHEMA_VERSION) != has_mcp_policy or (
@@ -4501,6 +5728,61 @@ def _validate_run_state_schema_version(
     return schema_version
 
 
+_CHANGED_CALLER_CONTEXT = "Caller context changed during restore. Retry with the current context."
+
+
+def _context_snapshot(wrapper: RunContextWrapper[Any]) -> tuple[Any, ...]:
+    """Compare SDK-owned values, including live fields of identity-based records."""
+    from .agent_tool_state import get_agent_tool_state_scope
+
+    return (
+        copy.deepcopy({key: vars(record) for key, record in wrapper._approvals.items()}),
+        copy.deepcopy({key: vars(record) for key, record in wrapper._tool_invocations.items()}),
+        wrapper._allow_legacy_approval_binding_reconstruction,
+        set(wrapper._restored_unbound_approval_call_ids),
+        copy.deepcopy(wrapper.usage),
+        get_agent_tool_state_scope(wrapper),
+        id(wrapper.tool_input),
+    )
+
+
+@dataclass
+class _ContextUpdate:
+    source: RunContextWrapper[Any]
+    target: RunContextWrapper[Any]
+    snapshot: tuple[Any, ...]
+    state: RunState[Any, Agent[Any]]
+
+
+def _publish_contexts(
+    updates: list[_ContextUpdate],
+    root: RunState[Any, Agent[Any]],
+    validation_error_factory: RunStateValidationErrorFactory,
+) -> None:
+    """Validate the entire restore tree before publishing any caller state."""
+    from .agent_tool_state import set_agent_tool_state_scope
+
+    targets: dict[int, _ContextUpdate | None] = {}
+    for update in updates:
+        if _context_snapshot(update.target) != update.snapshot:
+            raise validation_error_factory(_CHANGED_CALLER_CONTEXT, UserError)
+        # A deserializer may reuse a wrapper. The outer run owns it in that
+        # case. Separate children must never publish into each other's scope.
+        key = id(update.target)
+        targets[key] = update if update.state is root or key not in targets else None
+
+    for selected in targets.values():
+        if selected is None:
+            continue
+        state, target = selected.state, selected.target
+        context = selected.source
+        context._share_tool_state_with(target)
+        target.usage = context.usage
+        target.tool_input = context.tool_input
+        set_agent_tool_state_scope(target, state._agent_tool_state_scope_id)
+        state._context = target
+
+
 async def _build_run_state_from_json(
     initial_agent: Agent[Any],
     state_json: dict[str, Any],
@@ -4508,6 +5790,8 @@ async def _build_run_state_from_json(
     context_deserializer: ContextDeserializer | None = None,
     strict_context: bool = False,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
+    memory_owners: Mapping[str, Agent[Any]] | None = None,
+    pending_contexts: list[_ContextUpdate] | None = None,
 ) -> RunState[Any, Agent[Any]]:
     """Shared helper to rebuild RunState from JSON payload.
 
@@ -4540,6 +5824,30 @@ async def _build_run_state_from_json(
             UserError,
         )
 
+    # Check memory ownership before hook ambiguity. A parent must
+    # propagate this error even for legacy child payloads with no marker.
+    agent_identity_map = _build_agent_identity_map(initial_agent, inherited=memory_owners)
+    # Older ordinals can silently select a different worker after a model change.
+    memory_keys = _memory_checkpoint_keys(agent_identity_map, initial_agent)
+    session_keys = _memory_session_keys(
+        state_json.get("sandbox"), memory_keys or [], agent_identity_map
+    )
+    if (
+        memory_keys is None
+        or session_keys is None
+        or (
+            memory_keys
+            and state_json.get("memory_agent_identities_v1")
+            != {
+                "keys": memory_keys,
+                "sessions": session_keys,
+                "ownership": _memory_ownership_fingerprint(state_json),
+            }
+        )
+        or (not memory_keys and "memory_agent_identities_v1" in state_json)
+    ):
+        raise validation_error_factory(_AMBIGUOUS_MEMORY_WORKERS, UserError)
+
     if (schema_major, schema_minor) < (1, 21) and _has_legacy_hook_identity_ambiguity(
         initial_agent
     ):
@@ -4549,14 +5857,13 @@ async def _build_run_state_from_json(
             UserError,
         )
 
-    if _has_ambiguous_hook_identities(initial_agent):
+    if _has_ambiguous_hook_identities(initial_agent, inherited=memory_owners):
         raise validation_error_factory(
             "RunState cannot distinguish same-name agents without hook instance state. "
             "Use unique agent names before starting a persistable run.",
             UserError,
         )
 
-    agent_identity_map = _build_agent_identity_map(initial_agent)
     agent_map = _build_agent_map(initial_agent)
     required_policies = state_json.get("mcp_approval_agents", [])
     if not isinstance(required_policies, list) or any(
@@ -4576,6 +5883,13 @@ async def _build_run_state_from_json(
     )
     if current_agent is None:
         raise validation_error_factory("Run state agent not found in agent map", UserError)
+    protected_owner_keys = (
+        {id(agent): key for key, agent in agent_identity_map.items()} if memory_keys else {}
+    )
+    if protected_owner_keys and current_agent_data != _serialize_agent_reference(
+        current_agent, protected_owner_keys
+    ):
+        raise validation_error_factory(_AMBIGUOUS_MEMORY_WORKERS, UserError)
 
     context_data = state_json["context"]
     usage = deserialize_usage(context_data.get("usage", {}))
@@ -4598,6 +5912,7 @@ async def _build_run_state_from_json(
             raise validation_error_factory(warning_message, UserError)
         logger.warning(warning_message)
 
+    supplied: RunContextWrapper[Any] | None = None
     if isinstance(context_override, RunContextWrapper):
         if type(context_override) is not RunContextWrapper:
             raise validation_error_factory(
@@ -4605,7 +5920,7 @@ async def _build_run_state_from_json(
                 "provide the custom context value directly or wrap it in RunContextWrapper.",
                 UserError,
             )
-        context = context_override
+        supplied = context = context_override
     elif context_override is not None:
         context = RunContextWrapper(context=context_override)
     elif serialized_context is None:
@@ -4630,7 +5945,7 @@ async def _build_run_state_from_json(
                     "provide the custom context value directly or wrap it in RunContextWrapper.",
                     UserError,
                 )
-            context = rebuilt_context
+            supplied = context = rebuilt_context
         else:
             context = RunContextWrapper(context=rebuilt_context)
     elif isinstance(serialized_context, Mapping):
@@ -4648,6 +5963,19 @@ async def _build_run_state_from_json(
         # Restoring must not overwrite a live request on a shared wrapper.
         context = RunContextWrapper(
             context=context.context, turn_input=context.turn_input, tool_input=context.tool_input
+        )
+    # Discovery in a later sibling can still fail or be cancelled. Collect
+    # all protected updates here and publish only at the outermost return.
+    outermost = pending_contexts is None
+    if outermost and (
+        memory_keys or memory_owners or schema_version == MCP_APPROVAL_SCHEMA_VERSION
+    ):
+        pending_contexts = []
+    publish = supplied if pending_contexts is not None and supplied is context else None
+    if publish is not None:
+        snapshot = _context_snapshot(publish)
+        context = RunContextWrapper(
+            context=publish.context, turn_input=publish.turn_input, tool_input=publish.tool_input
         )
     context.usage = usage
     context._restored_unbound_approval_call_ids = set()
@@ -4679,7 +6007,9 @@ async def _build_run_state_from_json(
         )
     ambiguous_rejections: set[str] = set()
     ambiguous_approval_owners = (
-        _get_ambiguous_agent_ids(initial_agent) if function_tool_approvals else set()
+        _get_ambiguous_agent_ids(initial_agent, inherited=memory_owners)
+        if function_tool_approvals
+        else set()
     )
     for entry in function_tool_approvals:
         if (
@@ -4700,6 +6030,10 @@ async def _build_run_state_from_json(
             raise validation_error_factory(
                 "Function approval owner is absent from the restored graph.", UserError
             )
+        if protected_owner_keys and entry.get("agent") != _serialize_agent_reference(
+            owner, protected_owner_keys
+        ):
+            raise validation_error_factory(_AMBIGUOUS_MEMORY_WORKERS, UserError)
         # Traversal-derived suffixes cannot authorize indistinguishable owners.
         if id(owner) in ambiguous_approval_owners:
             if schema_version == MCP_APPROVAL_SCHEMA_VERSION:
@@ -4708,7 +6042,41 @@ async def _build_run_state_from_json(
                 )
             continue
         key = _FunctionToolApprovalKey(owner, entry["tool_key"])
-        context._approvals[key] = context._restore_approval_record(entry["decision"])
+        record = context._restore_approval_record(entry["decision"])
+        decision = entry["decision"]
+        if "memory_registration" in decision and record.default_decision is True:
+            for t in owner.tools:
+                if (
+                    isinstance(t, FunctionTool)
+                    and t._agent_instance is None
+                    and key.tool_key in _memory_tool_keys(t)
+                    and _invoker_identity(t, _memory_tool_invoker(t)).token
+                    == decision["memory_registration"]
+                ):
+                    record.live_memory_grant = _memory_grant(t)
+                    break
+            else:
+                record.default_decision = None
+                record.sticky_scope = None
+        grant = decision.get(
+            "memory_builtin", decision.get("memory_capability", decision.get("memory_handler"))
+        )
+        if (
+            isinstance(grant, str)
+            and record.default_decision is True
+            and (memory_keys or memory_owners)
+        ):
+            # When the selected function is already present, bind it now
+            # so an edit between loading and running cannot replace it.
+            if not grant.startswith("public:") or not any(
+                isinstance(t, FunctionTool)
+                and t._agent_instance is None
+                and key.tool_key in _memory_tool_keys(t)
+                and _public_handler_key(t) == grant
+                for t in owner.tools
+            ):
+                record.live_memory_grant = grant
+        context._approvals[key] = record
     if (schema_major, schema_minor) >= (1, 15):
         context._mark_restored_unbound_approval_call_ids()
     serialized_tool_input = context_data.get("tool_input")
@@ -4741,6 +6109,21 @@ async def _build_run_state_from_json(
         auto_previous_response_id=bool(state_json.get("auto_previous_response_id", False)),
     )
     state._starting_agent = initial_agent
+    state._parent_memory_owners = memory_owners
+    state._restored_memory_owners = {key: agent_identity_map[key] for key in memory_keys}
+    if memory_keys or memory_owners:
+        state._saved_memory_grants = {
+            key: frozenset(record.approved)
+            for key, record in context._approvals.items()
+            if isinstance(key, _FunctionToolApprovalKey) and record.approved
+        }
+        state._declared_memory_tools = _MemoryCheckpointBindings(
+            state._restored_memory_owners,
+            memory_owners,
+            state._saved_memory_grants,
+            agent_identity_map,
+        ).declared
+        state._bind_live_memory_grants()
     state._schema_version = schema_version
     state._requires_handoff_input_guardrails = state_json.get(
         "requires_handoff_input_guardrails", False
@@ -4785,6 +6168,27 @@ async def _build_run_state_from_json(
             raise validation_error_factory(
                 "Run state tool output guardrail result boundary requires schema 1.20.", UserError
             )
+        if memory_keys or memory_owners:
+            local_sources = last_processed_response_data.get("memory_local_sources", {})
+            if not isinstance(local_sources, dict) or not all(
+                isinstance(key, str)
+                and (
+                    value is False
+                    or value in ("exec_command", "write_stdin", "view_image")
+                    or (
+                        isinstance(value, str)
+                        and re.fullmatch(
+                            r"public:[0-9a-f]{64}|capability:[0-9a-f]{32}:[0-9a-f]{32}:"
+                            r"[0-9a-f]{64}(?::live)?",
+                            value,
+                        )
+                        is not None
+                    )
+                )
+                for key, value in local_sources.items()
+            ):
+                raise validation_error_factory(_AMBIGUOUS_MEMORY_WORKERS, UserError)
+            state._memory_local_sources = dict(local_sources)
         program_call_ids, completed_program_call_ids = _run_state_program_call_ids(state_json)
         state._last_processed_response = await _deserialize_processed_response(
             last_processed_response_data,
@@ -4792,7 +6196,11 @@ async def _build_run_state_from_json(
             state._context,
             agent_map,
             agent_identity_map=agent_identity_map,
+            memory_owners=memory_owners or (agent_identity_map if memory_keys else None),
+            memory_declarations=state._declared_memory_tools.get(id(current_agent)),
+            memory_local_sources=state._memory_local_sources,
             scope_id=state._agent_tool_state_scope_id,
+            pending_contexts=pending_contexts,
             context_deserializer=context_deserializer,
             strict_context=strict_context,
             program_call_ids=program_call_ids,
@@ -5019,12 +6427,97 @@ async def _build_run_state_from_json(
         )
         if state._current_step.response_accepted:
             state._clear_generated_items_last_processed_marker()
+        # A return handoff to this root can make two workers compete
+        # only in a child. Relink its fresh request before validating it.
+        protected_requests = (
+            memory_keys
+            or memory_owners
+            or any("memory_agent_identities_v1" in saved for saved in _saved_run_states(state_json))
+        )
         for approval_item in state._current_step.interruptions:
-            context._mark_restored_unbound_pending_approval(approval_item)
+            # A child can hand off to the very same public agent as its
+            # parent. Resolve the invocation before matching by agent.
+            child_owner = (
+                state._find_nested_approval_owner(approval_item) if protected_requests else None
+            )
+            if child_owner is not None:
+                for attr in ("_memory_request", "_memory_grant"):
+                    if attr in vars(child_owner.item):
+                        vars(approval_item)[attr] = vars(child_owner.item)[attr]
+            elif approval_item.agent is current_agent and state._last_processed_response:
+                pending_call = get_tool_approval_item_call_id(approval_item) or ""
+                source = state._memory_local_sources.get(pending_call)
+                pending_action = next(
+                    (
+                        action
+                        for action in state._last_processed_response.functions
+                        if action.tool_call.call_id == pending_call
+                    ),
+                    None,
+                )
+                delegate = (
+                    pending_action is not None
+                    and pending_action.function_tool._agent_instance is not None
+                )
+                declared_owner = state._declared_memory_tools.get(id(current_agent))
+                if (
+                    declared_owner
+                    and source is not None
+                    and any(
+                        declared_owner.protects(key)
+                        for key in context._resolve_approval_keys(approval_item)
+                    )
+                ) or (delegate and (memory_keys or memory_owners)):
+                    # A verified checkpoint binds saved decisions and the
+                    # reissued request together. Never transport live IDs.
+                    request = uuid4().hex
+                    vars(approval_item)["_memory_request"] = request
+                    keys = context._resolve_approval_keys(approval_item)
+                    for name in keys:
+                        pending_record = context._approvals.get(
+                            _FunctionToolApprovalKey(current_agent, name)
+                        )
+                        if pending_record and pending_call in pending_record.approved:
+                            pending_record.live_memory_requests[pending_call] = request
+                            # A public function's enablement predicate can
+                            # select its invoker during restore. A saved
+                            # default for that same call follows the verified
+                            # selection, not the pre-discovery declaration.
+                            if (
+                                _public_memory_source(source)
+                                and pending_record.default_decision is True
+                                and pending_action is not None
+                                and pending_record.live_memory_grant
+                                == _public_handler_key(pending_action.function_tool)
+                                and pending_action._selected_local_invoker is not None
+                                and isinstance(pending_action._memory_grant, tuple)
+                                and declared_owner is not None
+                                and len(declared_owner.registrations.get(name, ())) == 1
+                                and name == keys[-1]
+                            ):
+                                pending_record.live_memory_grant = pending_action._memory_grant
+                    if (
+                        _public_memory_source(source)
+                        and pending_action is not None
+                        and pending_action._selected_local_invoker is not None
+                    ):
+                        vars(approval_item)["_memory_grant"] = pending_action._memory_grant
+                    elif isinstance(source, str):
+                        vars(approval_item)["_memory_grant"] = source
+                    elif keys and delegate:
+                        vars(approval_item)["_memory_grant"] = state._declared_memory_grant(
+                            current_agent, keys[-1]
+                        )
+            if child_owner is None:
+                context._mark_restored_unbound_pending_approval(approval_item)
             if schema_version == MCP_APPROVAL_SCHEMA_VERSION and state._last_processed_response:
                 call_id = get_tool_approval_item_call_id(approval_item)
                 binding = state._last_processed_response.mcp_tool_bindings.get(call_id or "")
-                if approval_item.agent is current_agent and has_mcp_approval_policy(binding):
+                if (
+                    child_owner is None
+                    and approval_item.agent is current_agent
+                    and has_mcp_approval_policy(binding)
+                ):
                     context._bind_mcp_request(approval_item)
                 else:
                     nested = state._find_nested_approval_state(approval_item)
@@ -5190,6 +6683,11 @@ async def _build_run_state_from_json(
         validation_error_factory=validation_error_factory,
     )
 
+    if pending_contexts is not None:
+        if publish is not None:
+            pending_contexts.append(_ContextUpdate(context, publish, snapshot, state))
+        if outermost:
+            _publish_contexts(pending_contexts, state, validation_error_factory)
     return state
 
 
@@ -5960,6 +7458,9 @@ def _clone_original_input(original_input: str | list[Any]) -> str | list[Any]:
 _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         _AMBIGUOUS_MCP_REJECTION,
+        _AMBIGUOUS_MEMORY_WORKERS,
+        _CHANGED_MEMORY_HANDLER,
+        _CHANGED_CALLER_CONTEXT,
         "Invalid local MCP approval schema version.",
         "Restore the original local MCP approval policy.",
         "Run state JSON must be an object",

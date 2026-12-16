@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import threading
 from collections import Counter, deque
@@ -11,11 +12,16 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from ._tool_identity import get_function_tool_namespace, get_function_tool_qualified_name
+from ._tool_identity import (
+    get_function_tool_lookup_key_for_tool,
+    get_function_tool_namespace,
+    get_function_tool_qualified_name,
+)
 from .agent import Agent
 from .handoffs import Handoff
 from .logger import logger
 from .sandbox.capabilities.capability import Capability
+from .sandbox.config import MemoryGenerateConfig
 from .sandbox.session.base_sandbox_session import BaseSandboxSession
 from .tool import (
     ApplyPatchTool,
@@ -27,10 +33,17 @@ from .tool import (
 )
 
 
-def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
+def _iter_agent_graph(
+    initial_agent: Agent[Any], *, edges: dict[int, dict[int, set[str]]] | None = None
+) -> Iterator[Agent[Any]]:
     """Yield agents reachable from the starting agent in breadth-first order."""
     queue: deque[Agent[Any]] = deque([initial_agent])
     seen_agent_ids: set[int] = set()
+
+    def remember(parent: Agent[Any], child: Agent[Any], edge: object) -> None:
+        if edges is not None:
+            aliases = edges.setdefault(id(parent), {}).setdefault(id(child), set())
+            aliases.add(_stable_identity_text((parent.name, edge)))
 
     while queue:
         current = queue.popleft()
@@ -90,6 +103,16 @@ def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
                 handoff_agent_name = candidate_name if isinstance(candidate_name, str) else None
 
             if handoff_agent is not None and handoff_agent_name:
+                if edges is not None:
+                    remember(
+                        current,
+                        handoff_agent,
+                        (
+                            "handoff",
+                            getattr(handoff_item, "tool_name", None)
+                            or Handoff.default_tool_name(handoff_agent),
+                        ),
+                    )
                 queue.append(cast(Agent[Any], handoff_agent))
 
         # Include agent-as-tool instances so nested approvals can be restored.
@@ -101,6 +124,15 @@ def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
                 tool_agent = getattr(tool, "_agent_instance", None)
                 tool_agent_name = getattr(tool_agent, "name", None)
                 if tool_agent is not None and tool_agent_name:
+                    if edges is not None:
+                        remember(
+                            current,
+                            tool_agent,
+                            (
+                                "tool",
+                                get_function_tool_lookup_key_for_tool(tool) or tool.name,
+                            ),
+                        )
                     queue.append(tool_agent)
 
 
@@ -455,7 +487,9 @@ def _iter_agents_with_duplicate_names(initial_agent: Agent[Any]) -> Iterator[Age
     return (agent for agent in agents if counts[agent.name] > 1)
 
 
-def _get_ambiguous_agent_ids(initial_agent: Agent[Any]) -> set[int]:
+def _get_ambiguous_agent_ids(
+    initial_agent: Agent[Any], inherited: Mapping[str, Agent[Any]] | None = None
+) -> set[int]:
     """Find owners distinguishable only by graph traversal order."""
     groups: dict[tuple[str, int, str], list[int]] = {}
     for agent in _iter_agents_with_duplicate_names(initial_agent):
@@ -463,7 +497,13 @@ def _get_ambiguous_agent_ids(initial_agent: Agent[Any]) -> set[int]:
             agent, root_agent=initial_agent, original_index=0
         )
         groups.setdefault((agent.name, priority, signature), []).append(id(agent))
-    return {agent_id for group in groups.values() if len(group) > 1 for agent_id in group}
+    ambiguous = {agent_id for group in groups.values() if len(group) > 1 for agent_id in group}
+    if ambiguous:
+        # A validated route does not depend on the traversal tie-breaker.
+        for key, agent in _build_agent_identity_map(initial_agent, inherited=inherited).items():
+            if key.startswith(f"{agent.name}#memory-v1:"):
+                ambiguous.discard(id(agent))
+    return ambiguous
 
 
 def _has_legacy_hook_identity_ambiguity(initial_agent: Agent[Any]) -> bool:
@@ -487,18 +527,238 @@ def _has_legacy_hook_identity_ambiguity(initial_agent: Agent[Any]) -> bool:
     return False
 
 
-def _has_ambiguous_hook_identities(initial_agent: Agent[Any]) -> bool:
+def _has_ambiguous_hook_identities(
+    initial_agent: Agent[Any], inherited: Mapping[str, Agent[Any]] | None = None
+) -> bool:
     """Whether removing hook state leaves an owner dependent on traversal order."""
-    ambiguous = _get_ambiguous_agent_ids(initial_agent)
+    ambiguous = _get_ambiguous_agent_ids(initial_agent, inherited)
     return any(
         id(agent) in ambiguous and agent.hooks is not None and not callable(agent.hooks)
         for agent in _iter_agent_graph(initial_agent)
     )
 
 
-def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]]:
+def _root_is_nested_worker(root: Agent[Any], workers: set[int]) -> bool:
+    """Can an agent tool see both memory workers below its own root?"""
+    # A return path to the outer root also reaches all its peers. Walk
+    # from every other agent tool in one pass, including disabled aliases.
+    edges: dict[int, dict[int, set[str]]] = {}
+    pending = [
+        id(child)
+        for owner in _iter_agent_graph(root, edges=edges)
+        for tool in getattr(owner, "tools", ()) or ()
+        if getattr(tool, "_is_agent_tool", False)
+        and (child := getattr(tool, "_agent_instance", None)) is not None
+        and id(child) not in workers
+    ]
+    seen: set[int] = set()
+    while pending:
+        node = pending.pop()
+        if node == id(root):
+            return True
+        if node not in seen:
+            seen.add(node)
+            pending.extend(edges.get(node, {}))
+    return False
+
+
+def _memory_workers(group: list[Agent[Any]], root: Agent[Any]) -> list[Agent[Any]]:
+    """Protect workers that can exchange positions in this run or an agent tool."""
+    if len(group) < 2:
+        return []
+    workers = {
+        id(agent)
+        for agent in group
+        if any(
+            isinstance(getattr(cap, "generate", None), MemoryGenerateConfig)
+            for cap in getattr(agent, "capabilities", ()) or ()
+        )
+    }
+    if len(workers) < 2:
+        return []
+    # The root has a fixed ordinal unless a nested run can also select
+    # it as a peer. Protect that run's enclosing registration and session.
+    if len(workers) == 2 and id(root) in workers and not _root_is_nested_worker(root, workers):
+        return []
+    # Give every peer an explicit key. Otherwise a missing identity can fall back
+    # to an unrelated sibling that still owns the bare name.
+    return group
+
+
+def _memory_checkpoint_keys(agents: Mapping[str, Agent[Any]], root: Agent[Any]) -> list[str] | None:
+    """Require unique routes before saving or restoring a duplicate memory worker."""
+    groups: dict[str, list[Agent[Any]]] = {}
+    for agent in agents.values():
+        groups.setdefault(agent.name, []).append(agent)
+    # A child can have competing gateways to one locally unique worker.
+    # Their roles came from the enclosing graph, which also owns the peer.
+    keys = [key for key, agent in agents.items() if key.startswith(f"{agent.name}#memory-v1:")]
+    if keys:
+        return sorted(keys)
+    return None if any(_memory_workers(group, root) for group in groups.values()) else []
+
+
+def _memory_session_keys(
+    sandbox: object, keys: list[str], agents: Mapping[str, Agent[Any]]
+) -> list[str] | None:
+    """Validate retained sessions independently of the next agent after a handoff."""
+    if sandbox is None or not keys:
+        return []
+    if not isinstance(sandbox, dict):
+        return None
+    entries = sandbox.get("sessions_by_agent")
+    summary = sandbox.get("current_agent_key")
+    if not isinstance(entries, dict) or not isinstance(summary, str):
+        return None
+    retained = entries.get(summary)
+    if not isinstance(retained, dict) or retained.get("agent_name") != sandbox.get(
+        "current_agent_name"
+    ):
+        return None
+
+    owners = {key: agents[key].name for key in keys}
+    names = set(owners.values())
+    result = []
+    for key, entry in entries.items():
+        if not isinstance(entry, dict):
+            return None
+        name = entry.get("agent_name")
+        if (
+            key not in owners
+            and "agent_key" not in entry
+            and not (isinstance(name, str) and name in names)
+        ):
+            continue
+        if (
+            key not in owners
+            or entry.get("agent_key") != key
+            or name != owners[key]
+            or not isinstance(entry.get("session_state"), dict)
+        ):
+            return None
+        result.append(key)
+    return sorted(result)
+
+
+def _memory_worker_routes(
+    agents: list[Agent[Any]], edges: dict[int, dict[int, set[str]]], workers: set[int]
+) -> dict[int, str]:
+    """Bind workers to declared aliases without evaluating dynamic handoff predicates."""
+    root = id(agents[0])
+    by_id = {id(agent): agent for agent in agents}
+    names = {id(agent): agent.name for agent in agents}
+    incoming: dict[int, list[tuple[int, list[str]]]] = {}
+    for parent, targets in edges.items():
+        for child, aliases in targets.items():
+            # A delegate can return to the root with its own sandbox.
+            # The visited set terminates cycles and the root has a unique role.
+            incoming.setdefault(child, []).append((parent, sorted(aliases)))
+
+    # Session fallback uses an agent's bare name. Include same-name peers of
+    # parents so no such fallback can claim another owner's retained session.
+    peers: dict[str, set[int]] = {}
+    for node, name in names.items():
+        peers.setdefault(name, set()).add(node)
+    parents = deque(workers)
+    relevant = set(workers)
+    while parents:
+        node = parents.popleft()
+        adjacent = peers.pop(names[node], set())
+        adjacent.update(parent for parent, _ in incoming.get(node, []))
+        # An approved agent tool may delegate to an ordinary agent. Its
+        # recipient needs a stable route too, even without a memory capability.
+        for tool in by_id[node].tools:
+            target = getattr(tool, "_agent_instance", None)
+            if id(target) in by_id:
+                adjacent.add(id(target))
+        for owner in adjacent - relevant:
+            relevant.add(owner)
+            parents.append(owner)
+
+    # Refine equal names by incoming and outgoing routes, including longer paths hidden
+    # by disabled shortcuts. Keeping the previous group prevents merges, so
+    # each pass splits a group or stops, even on cyclic graphs.
+    groups = dict.fromkeys(relevant, 0)
+    descriptions: dict[int, str] = {}
+    count = 1
+    while True:
+        roles = {}
+        for node in groups:
+            sources = sorted((groups[parent], labels) for parent, labels in incoming.get(node, []))
+            children = sorted(
+                (groups[child], sorted(aliases))
+                for child, aliases in edges.get(node, {}).items()
+                if child in groups
+            )
+            roles[node] = json.dumps(
+                (
+                    names[node],
+                    node == root,
+                    groups[node],
+                    sources,
+                    children,
+                    descriptions.get(node),
+                ),
+                separators=(",", ":"),
+            )
+        table = sorted(set(roles.values()))
+        if len(table) == count and len(table) < len(roles) and not descriptions:
+            # An ordinary handoff can distinguish two dispatchers several
+            # hops downstream. Expand refinement only on a tie. Descendants
+            # can supply evidence without requiring their own unique keys.
+            if len(groups) < len(names):
+                groups = dict.fromkeys(names, 0)
+                count = 1
+                continue
+            # Enabled flags can swap between saves. For equal routes, use only
+            # independent, model-free descriptions as a final tie-breaker. Keep
+            # the text out of the checkpoint and reject any remaining tie.
+            counts = dict.fromkeys(table, 0)
+            for role in roles.values():
+                counts[role] += 1
+            for agent in agents:
+                node = id(agent)
+                if node in roles and counts[roles[node]] > 1:
+                    description = _stable_identity_text(
+                        [
+                            _identity_type_name(agent),
+                            agent.handoff_description,
+                            # Outgoing aliases may distinguish parents even when
+                            # their destinations need no protected identity.
+                            sorted(
+                                (names[child], sorted(aliases))
+                                for child, aliases in edges.get(node, {}).items()
+                                if child in names
+                            ),
+                            sorted(
+                                get_function_tool_lookup_key_for_tool(tool) or tool.name
+                                for tool in agent.tools
+                                if isinstance(tool, FunctionTool)
+                            ),
+                            _normalize_identity_value(agent.instructions),
+                            _normalize_identity_value(getattr(agent, "base_instructions", None)),
+                        ]
+                    )
+                    descriptions[node] = hashlib.sha256(description.encode()).hexdigest()
+            continue
+        if len(table) == count:
+            # Group numbers are meaningful only for this exact declared graph.
+            digest = hashlib.sha256(json.dumps(table).encode()).hexdigest()
+            return {node: f"{digest}:{roles[node]}" for node in relevant}
+        ids = {role: index for index, role in enumerate(table)}
+        groups = {node: ids[role] for node, role in roles.items()}
+        count = len(table)
+
+
+def _build_agent_identity_map(
+    initial_agent: Agent[Any],
+    *,
+    memory_only: bool = False,
+    inherited: Mapping[str, Agent[Any]] | None = None,
+) -> dict[str, Agent[Any]]:
     """Build a stable identity map that preserves duplicate agent names."""
-    ordered_agents = list(_iter_agent_graph(initial_agent))
+    edges: dict[int, dict[int, set[str]]] = {}
+    ordered_agents = list(_iter_agent_graph(initial_agent, edges=edges))
     original_indices = {id(agent): index for index, agent in enumerate(ordered_agents)}
     literal_names = {agent.name for agent in ordered_agents}
     agents_by_name: dict[str, list[Agent[Any]]] = {}
@@ -508,7 +768,45 @@ def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]
     agent_identity_map: dict[str, Agent[Any]] = {}
     used_identities: set[str] = set()
 
+    protected = {
+        id(worker)
+        for group in agents_by_name.values()
+        for worker in _memory_workers(group, initial_agent)
+    }
+    inherited_routes = {
+        id(agent): key.removeprefix(f"{agent.name}#memory-v1:")
+        for key, agent in (inherited or {}).items()
+        if key.startswith(f"{agent.name}#memory-v1:")
+        and id(agent) in original_indices
+        and len(agents_by_name[agent.name]) > 1
+    }
+    if memory_only and not protected and not inherited_routes:
+        return {}
+    routes = _memory_worker_routes(ordered_agents, edges, protected) if protected else {}
+    # Preserve the enclosing route for duplicate owners whose peers are
+    # outside this child. A shared target does not imply a shared session.
+    if not protected or routes:
+        routes = {**inherited_routes, **routes}
+    # A same-name parent can own the approval for a worker exposed as a tool.
+    # Assign all affected owners atomically, so an ambiguous parent also blocks
+    # the save even when the leaf workers themselves have distinct routes.
+    owners = [
+        agent
+        for agent in ordered_agents
+        if len(agents_by_name[agent.name]) > 1 and id(agent) in routes
+    ]
+    roles = {f"{agent.name}#memory-v1:{routes[id(agent)]}": agent for agent in owners}
+    if len(roles) == len(owners) and not literal_names.intersection(roles):
+        agent_identity_map.update(roles)
+        used_identities.update(roles)
+        assigned = {id(agent) for agent in owners}
+    else:
+        assigned = set()
     for agent_name, group in agents_by_name.items():
+        if assigned:
+            group = [agent for agent in group if id(agent) not in assigned]
+            if not group:
+                continue
         if len(group) > 1:
             group.sort(
                 key=lambda candidate: _agent_identity_sort_key(
@@ -535,10 +833,13 @@ def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]
     return agent_identity_map
 
 
-def _build_agent_identity_keys_by_id(initial_agent: Agent[Any]) -> dict[int, str]:
+def _build_agent_identity_keys_by_id(
+    initial_agent: Agent[Any], inherited: Mapping[str, Agent[Any]] | None = None
+) -> dict[int, str]:
     """Build stable identity keys for the reachable agent graph."""
     return {
-        id(agent): identity for identity, agent in _build_agent_identity_map(initial_agent).items()
+        id(agent): identity
+        for identity, agent in _build_agent_identity_map(initial_agent, inherited=inherited).items()
     }
 
 

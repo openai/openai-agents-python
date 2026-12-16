@@ -254,6 +254,42 @@ def test_release_contract_promotes_only_the_approved_compaction_model_default() 
     assert validate_released_api_contract(released, agents_module=historical) == []
 
 
+@pytest.mark.parametrize(
+    "name", ["agents.sandbox.MemoryGenerateConfig", "agents.sandbox.config.MemoryGenerateConfig"]
+)
+def test_release_contract_allows_only_the_approved_memory_defaults(name: str) -> None:
+    from agents.sandbox import MemoryGenerateConfig
+
+    historical = _callable_contract(MemoryGenerateConfig)
+    for entry in historical["parameters"] + historical["dataclass_fields"]:
+        field = entry["name"]
+        if field in ("phase_one_model", "phase_two_model"):
+            entry["default"] = _default_contract(
+                "gpt-5.4-mini" if field == "phase_one_model" else "gpt-5.5"
+            )
+        elif field in ("phase_one_model_settings", "phase_two_model_settings") and "init" in entry:
+            entry["default"] = {
+                "kind": "factory",
+                "factory": f"agents.sandbox.config._default_memory_{field}",
+            }
+    contract = {
+        "baseline": "v0.27.0",
+        "required_top_level_exports": [],
+        "public_modules": [],
+        "canonical_imports": [],
+        "callables": {name: historical},
+    }
+    assert validate_released_api_contract(contract) == []
+    assert validate_released_api_contract({**contract, "baseline": "v0.26.0"})
+
+    fields = historical["dataclass_fields"]
+    fields[1], fields[3] = fields[3], fields[1]
+    assert validate_released_api_contract(contract)
+    fields[1], fields[3] = fields[3], fields[1]
+    fields[2]["default"]["factory"] = "other_factory"
+    assert validate_released_api_contract(contract)
+
+
 def test_constructor_contract_allows_optional_suffixes_only() -> None:
     def released(value: str) -> None:
         _ = value

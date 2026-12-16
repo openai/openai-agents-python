@@ -838,6 +838,10 @@ class Agent(AgentBase, Generic[TContext]):
                     run_config=resolved_run_config,
                 )
                 set_agent_tool_state_scope(nested_context, tool_state_scope_id)
+                # A worker can look unique in isolation. Its first approval
+                # already belongs to the route chosen by the enclosing run.
+                if (parent := getattr(context, "_memory_parent", None)) is not None:
+                    vars(nested_context)["_memory_parent"] = parent
                 if should_capture_tool_input:
                     nested_context.tool_input = params_data
             elif isinstance(context, RunContextWrapper):

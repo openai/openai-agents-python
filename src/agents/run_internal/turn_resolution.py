@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Container, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import replace
 from typing import Any, Literal, cast
+from uuid import uuid4
 
 from openai.types.responses import (
     ResponseCompactionItem,
@@ -107,7 +108,15 @@ from ..logger import log_tool_action_error, logger
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
-from ..run_state import RunState, _NestedApprovalOwner
+from ..run_state import (
+    RunState,
+    _memory_grant,
+    _memory_tool_invoker,
+    _memory_tool_keys,
+    _NestedApprovalOwner,
+    _same_live_memory_grant,
+    _selected_memory_grant,
+)
 from ..tool import (
     ApplyPatchTool,
     CodeInterpreterTool,
@@ -1609,7 +1618,23 @@ async def resolve_interrupted_turn(
 
     allow_legacy_name_agent_match = _allow_legacy_name_agent_match()
 
+    # A return handoff can give the parent and child the same public
+    # agent. Only reconcile the invocations owned by this run.
+    protected_memory = run_state is not None and bool(
+        run_state._restored_memory_owners or run_state._parent_memory_owners
+    )
+    returned_child_approvals = {
+        item
+        for item in pending_approval_items
+        if item.agent is public_agent
+        and run_state is not None
+        and protected_memory
+        and run_state._find_nested_approval_owner(item) is not None
+    }
+
     def _approval_matches_agent(approval: ToolApprovalItem) -> bool:
+        if approval in returned_child_approvals:
+            return False
         approval_agent = approval.agent
         if approval_agent is None:
             return False
@@ -1985,10 +2010,9 @@ async def resolve_interrupted_turn(
         )
         if nested_result is not None:
             stable_function_nested_results[id(stable_call)] = nested_result
-        return ToolRunFunction(
-            tool_call=stable_call,
-            function_tool=run.function_tool,
-        )
+        # Keep the pending decision and handler while isolating the
+        # mutable response item. Re-evaluate the policy on this turn.
+        return replace(run, tool_call=stable_call, _approval_evaluation=None)
 
     stable_function_runs = [_snapshot_function_run(run) for run in processed_response.functions]
     stable_handoff_runs = [
@@ -2152,6 +2176,9 @@ async def resolve_interrupted_turn(
             tool_lookup_key=approval.tool_lookup_key,
             _allow_bare_name_alias=approval._allow_bare_name_alias,
         )
+        if (request := getattr(approval, "_memory_request", None)) is not None:
+            vars(stable_approval)["_memory_request"] = request
+            vars(stable_approval)["_memory_grant"] = getattr(approval, "_memory_grant", None)
         validated_function_approval_items[approval] = stable_approval
         stable_function_approval_sources[id(stable_approval)] = approval
 
@@ -2302,6 +2329,15 @@ async def resolve_interrupted_turn(
     available_handoffs = await get_handoffs(execution_agent, context_wrapper)
     with execution_agent._use_mcp_handoff_snapshot(available_handoffs):
         current_tool_inventory = await execution_agent.get_all_tools(context_wrapper)
+    if run_state is not None:
+        run_state._observe_pending_memory_handlers(public_agent)
+        # Pending turns discover their tools here instead of in the main
+        # turn loop. Reconcile saved approvals against the enabled set
+        # before evaluating a pending request or invoking any tool.
+        if bindings.memory_turn is not None:
+            bindings.memory_turn.approved = run_state._check_prepared_memory_grants(
+                public_agent, execution_agent, context_wrapper, current_tool_inventory
+            )
     resolved_tools, resolved_handoffs = resolve_tool_name_collisions(
         current_tool_inventory,
         available_handoffs,
@@ -2545,6 +2581,24 @@ async def resolve_interrupted_turn(
             if cached_result is not None and pending_result is None:
                 pending_nested_drops.append(stale_run.tool_call)
         if pending_result is not None:
+            if run_state is not None and (
+                run_state._parent_memory_owners or run_state._restored_memory_owners
+            ):
+                # Even an unanswered child passes through reconciliation.
+                # Its session belongs to the original wrapper, not just the target agent.
+                run_state._check_memory_registration(
+                    public_agent,
+                    execution_agent,
+                    current_run.function_tool,
+                    call_id=current_run.tool_call.call_id,
+                    previous=stale_run.function_tool,
+                    previous_invoker=stale_run._approved_invoker,
+                )
+                current_run._approved_invoker = stale_run._approved_invoker
+            # The approved parent can remain suspended through several
+            # child pauses, including turns where it isn't dispatched.
+            current_run._memory_request = stale_run._memory_request
+            current_run._memory_grant = stale_run._memory_grant
             # Use the actual enabled wrapper after discovery, before dispatching this batch.
             # The parent may have needed to set up a sandbox to supply that wrapper.
             child = pending_result.to_state()
@@ -2591,6 +2645,25 @@ async def resolve_interrupted_turn(
         stale_function = stale_functions.get(call_id)
         original_binding = processed_response.mcp_tool_bindings.get(call_id)
         current_function = current_functions.get(call_id)
+        # Enabled tools are resolved again after loading the checkpoint. Never
+        # transfer a saved decision or child's sandbox to a new agent-tool owner.
+        if (
+            approval_status is not False
+            and run_state is not None
+            and not (
+                (record := context_wrapper._tool_invocations.get(call_id)) and record.completed
+            )
+        ):
+            previous_target = (
+                stale_function.function_tool._agent_instance if stale_function else None
+            )
+            current_target = (
+                current_function.function_tool._agent_instance if current_function else None
+            )
+            if previous_target is not current_target and run_state._has_memory_worker_bindings():
+                raise UserError(
+                    "Cannot resume a sandbox memory call with a different agent tool target."
+                )
         if current_function is not None:
             current_binding = current_function.function_tool._mcp_tool_binding
             missing_mcp_binding = (
@@ -2798,15 +2871,9 @@ async def resolve_interrupted_turn(
             invocation_role="handoff",
         )
     _validate_unresolved_function_calls(context_wrapper, missing_function_tools)
-    function_tool_runs = await _select_function_tool_runs_for_resume(
-        selectable_function_runs,
-        approval_items_by_call_id=function_approval_items_by_call_id,
-        context_wrapper=context_wrapper,
-        needs_approval_checker=_function_requires_approval,
-        output_exists_checker=_function_output_exists,
-        record_rejection=_record_function_rejection,
-        pending_interruption_adder=_add_pending_interruption,
-        pending_item_builder=lambda run: ToolApprovalItem(
+
+    def _pending_item(run: ToolRunFunction) -> ToolApprovalItem:
+        item = ToolApprovalItem(
             agent=public_agent,
             raw_item=run.tool_call,
             tool_name=run.function_tool.name,
@@ -2817,8 +2884,112 @@ async def resolve_interrupted_turn(
                 run.function_tool,
                 available_function_tools,
             ),
-        ),
+        )
+        if run._memory_request is not None:
+            vars(item)["_memory_request"] = run._memory_request
+        if run._memory_grant is not None:
+            vars(item)["_memory_grant"] = run._memory_grant
+        return item
+
+    function_tool_runs = await _select_function_tool_runs_for_resume(
+        selectable_function_runs,
+        approval_items_by_call_id=function_approval_items_by_call_id,
+        context_wrapper=context_wrapper,
+        needs_approval_checker=_function_requires_approval,
+        output_exists_checker=_function_output_exists,
+        record_rejection=_record_function_rejection,
+        pending_interruption_adder=_add_pending_interruption,
+        pending_item_builder=_pending_item,
     )
+
+    # Approval policies and rejection formatters can yield while the caller
+    # answers another interruption. Validate the selected calls together, not
+    # a potentially stale subset of approvals observed before planning.
+    if run_state is not None and (
+        run_state._parent_memory_owners or run_state._restored_memory_owners
+    ):
+        # A sibling can finish while another request remains open. If
+        # discovery now selects a different handler, publish a new request.
+        # Never mutate the one a caller may still be holding.
+        pending_functions = {run.tool_call.call_id: run for run in selectable_function_runs}
+        declared = run_state._declared_memory_tools.get(id(public_agent))
+        for index, pending in enumerate(pending_interruptions):
+            if pending in carried_nested_interruptions or not _approval_matches_agent(pending):
+                continue
+            pending_id = get_tool_approval_item_call_id(pending)
+            candidate = pending_functions.get(pending_id or "")
+            if candidate is None or declared is None:
+                continue
+            current_tool = candidate.function_tool
+            if not any(declared.protects(key) for key in _memory_tool_keys(current_tool)):
+                continue
+            old_grant = getattr(pending, "_memory_grant", None)
+            original_action = stale_functions.get(pending_id or "")
+            if old_grant is None and original_action is not None:
+                old_grant = _memory_grant(original_action.function_tool)
+            current_grant = _selected_memory_grant(
+                current_tool, public_agent, execution_agent.tools, declared
+            )
+            if getattr(pending, "_memory_request", None) and (
+                (isinstance(current_grant, str) and current_grant == old_grant)
+                or (
+                    isinstance(current_grant, tuple)
+                    and isinstance(old_grant, tuple)
+                    and _same_live_memory_grant(current_grant, old_grant)
+                )
+            ):
+                if original_action is not None:
+                    # The same unanswered request still belongs to its original delegate.
+                    candidate._approved_invoker = original_action._approved_invoker
+                    candidate._selected_local_invoker = original_action._selected_local_invoker
+                continue
+            # A reissued public call can have a new implementation even
+            # when the tool object itself was edited in place.
+            if current_tool._agent_instance is None and any(
+                isinstance(t, FunctionTool)
+                and _memory_tool_invoker(t) is _memory_tool_invoker(current_tool)
+                and _memory_tool_keys(t) == _memory_tool_keys(current_tool)
+                for t in public_agent.tools
+            ):
+                candidate._selected_local_invoker = _memory_tool_invoker(current_tool)
+            reissued = copy(pending)
+            vars(reissued)["_memory_request"] = uuid4().hex
+            vars(reissued)["_memory_grant"] = current_grant
+            candidate._memory_request = vars(reissued)["_memory_request"]
+            candidate._memory_grant = current_grant
+            candidate._approved_invoker = current_tool.on_invoke_tool
+            if bindings.memory_turn is not None:
+                sources = bindings.memory_turn.bindings.local_sources
+                if isinstance(current_grant, str):
+                    sources[candidate.tool_call.call_id] = current_grant
+                else:
+                    sources.pop(candidate.tool_call.call_id, None)
+            pending_interruptions[index] = reissued
+
+        for selected in function_tool_runs:
+            prior = stale_functions.get(selected.tool_call.call_id)
+            previous = prior.function_tool if prior else None
+            tool = selected.function_tool
+            if (previous._agent_instance if previous else None) is not tool._agent_instance:
+                raise UserError(
+                    "Cannot resume a sandbox memory call with a different agent tool target."
+                )
+            run_state._check_memory_registration(
+                public_agent,
+                execution_agent,
+                tool,
+                call_id=selected.tool_call.call_id,
+                previous=previous,
+                previous_invoker=prior._approved_invoker if prior else None,
+            )
+            previous_request = function_approval_items_by_call_id.get(selected.tool_call.call_id)
+            selected._memory_request = getattr(previous_request or prior, "_memory_request", None)
+            selected._memory_grant = getattr(previous_request or prior, "_memory_grant", None)
+            selected._approved_invoker = tool.on_invoke_tool
+            if tool._agent_instance is not None:
+                selected._memory_parent = (
+                    run_state._parent_memory_owners or run_state._restored_memory_owners
+                )
 
     pending_computer_actions: list[ToolRunComputerAction] = []
     for action in processed_response.computer_actions:
@@ -3108,8 +3279,17 @@ async def resolve_interrupted_turn(
         local_shell_results=[],
     ):
         append_if_new(item)
+    # As on first dispatch, only local approvals belong in the parent's
+    # history. A forwarded request may reuse a completed parent call ID.
+    forwarded: set[ToolApprovalItem] = set()
+    if protected_memory:
+        forwarded.update(carried_nested_interruptions)
+        for result in function_results:
+            if result.agent_run_result is not None:
+                forwarded.update(result.interruptions or result.agent_run_result.interruptions)
     for pending_item in pending_interruptions:
-        append_if_new(pending_item)
+        if pending_item not in forwarded:
+            append_if_new(pending_item)
     for shell_rejection in rejected_shell_results:
         append_if_new(shell_rejection)
     for custom_tool_rejection in rejected_custom_tool_results:
@@ -4218,6 +4398,42 @@ async def get_single_step_result_from_response(
                 else None
             ),
         )
+        # A fresh call can consume a sticky approval from an earlier turn.
+        # Use the same final dispatch guard as a resumed pending invocation.
+        if bindings.memory_turn is not None:
+            declared = bindings.memory_turn.bindings.declared.get(id(item_agent))
+            for action in processed_response.functions:
+                tool = action.function_tool
+                # A nested worker can inherit its route from the parent
+                # after this response has already requested approval.
+                if declared is not None:
+                    grant = _selected_memory_grant(
+                        tool, item_agent, bindings.execution_agent.tools, declared
+                    )
+                    if isinstance(grant, str):
+                        bindings.memory_turn.bindings.local_sources[action.tool_call.call_id] = (
+                            grant
+                        )
+                    if tool._agent_instance is not None:
+                        memory = bindings.memory_turn.bindings
+                        action._memory_parent = memory.parent or memory.owners
+                    if (
+                        any(declared.protects(key) for key in _memory_tool_keys(tool))
+                        or action._memory_parent
+                    ):
+                        action._memory_request = uuid4().hex
+                        action._memory_grant = grant
+                        if tool._agent_instance is None and id(tool) in declared.invokers:
+                            action._selected_local_invoker = _memory_tool_invoker(tool)
+                        # A matching decision can arrive during approval
+                        # evaluation, before the final invocation hook.
+                        action._approved_invoker = tool.on_invoke_tool
+                for key in _memory_tool_keys(tool):
+                    approved = bindings.memory_turn.approved.get(key)
+                    if approved is not None:
+                        if id(tool) not in approved:
+                            raise UserError("Sandbox memory handler changed after approval.")
+                        action._approved_invoker = approved[id(tool)]
     except ModelBehaviorError:
         _preflight_response_invocations_after_processing_error(
             response=new_response,

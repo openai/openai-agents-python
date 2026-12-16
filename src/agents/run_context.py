@@ -3,7 +3,9 @@ from __future__ import annotations
 import copy
 import json
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Generic
 from uuid import uuid4
@@ -13,8 +15,10 @@ from pydantic import (
     GetCoreSchemaHandler,
     ModelWrapValidatorHandler,
     TypeAdapter,
+    model_serializer,
     model_validator,
 )
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 from pydantic_core import PydanticSerializationUnexpectedValue, core_schema
 from typing_extensions import Self, TypeVar
 
@@ -50,6 +54,13 @@ else:
     TResponseInputItem = Any
 
 TContext = TypeVar("TContext", default=Any)
+
+
+# Only public inspection consults this view. Execution and context
+# converters read the isolated wrapper's own records.
+_discovery_queries: ContextVar[Mapping[int, RunContextWrapper[Any]] | None] = ContextVar(
+    "discovery_queries", default=None
+)
 
 
 class _FunctionToolApprovalKey(str):
@@ -186,7 +197,9 @@ def _normalize_approval_record(value: Mapping[str, Any]) -> Mapping[str, Any]:
     return record
 
 
-@dataclass(eq=False)
+# Temporal calls pydantic_core.to_json without a type adapter. Register the
+# serializer on the record itself so this path also filters live approvals.
+@pydantic_dataclass(eq=False)
 class _ApprovalRecord:
     """Exact call decisions and an optional default for undecided calls."""
 
@@ -200,6 +213,29 @@ class _ApprovalRecord:
     def __post_init__(self) -> None:
         # Only dataclass fields are transported by Pydantic and Temporal.
         self.live_mcp_grants: set[str] = set()
+        self.live_memory_requests: dict[str, str] = {}
+        # A reused wrapper can outlive its RunState. Keep the approved
+        # registration and invoker without retaining the worker graph.
+        self.live_memory_grant: (
+            tuple[weakref.ReferenceType[Any], weakref.ReferenceType[Any]] | str | None
+        ) = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_decisions(self, handler: Any) -> Any:
+        # A generic context converter has no agent graph or pending requests
+        # to validate the live witnesses. Only RunState can transfer these grants.
+        if not self.has_live_memory_decision:
+            return handler(self)
+        saved = copy.copy(self)
+        saved.approved = [key for key in self.approved if key not in self.live_memory_requests]
+        if self.default_decision is True:
+            saved.default_decision = None
+            saved.sticky_scope = None
+        return handler(saved)
+
+    @property
+    def has_live_memory_decision(self) -> bool:
+        return self.live_memory_grant is not None or bool(self.live_memory_requests)
 
     @model_validator(mode="before")
     @classmethod
@@ -928,8 +964,23 @@ class RunContextWrapper(Generic[TContext]):
             ):
                 self._restored_unbound_approval_call_ids.add(call_id)
 
+    @contextmanager
+    def _inspect_approvals_from(self, source: RunContextWrapper[Any]) -> Iterator[None]:
+        """Provide the normal lookup to discovery without copying grants into its wrapper."""
+        view = {id(self): source}
+        token = _discovery_queries.set(view)
+        try:
+            yield
+        finally:
+            # A callback can spawn a task which inherits this context.
+            view.clear()
+            _discovery_queries.reset(token)
+
     def is_tool_approved(self, tool_name: str, call_id: str) -> bool | None:
         """Return True/False/None for the given tool call."""
+        view = _discovery_queries.get()
+        if view is not None and (source := view.get(id(self))) is not None:
+            return source.is_tool_approved(tool_name, call_id)
         hosted_query_record = self._approvals.get(("hosted_mcp_query", tool_name, call_id))
         hosted_query_status = self._get_per_call_approval_status_for_record(
             hosted_query_record,
@@ -1113,6 +1164,17 @@ class RunContextWrapper(Generic[TContext]):
         tool_lookup_key: FunctionToolLookupKey | None = None,
     ) -> str | None:
         """Return a stored rejection message for a tool call if one exists."""
+        # An exact approval may supersede a standing rejection. Both public
+        # inspection methods must see the same decisions during discovery.
+        view = _discovery_queries.get()
+        if view is not None and (source := view.get(id(self))) is not None:
+            return source.get_rejection_message(
+                tool_name,
+                call_id,
+                tool_namespace=tool_namespace,
+                existing_pending=existing_pending,
+                tool_lookup_key=tool_lookup_key,
+            )
         if existing_pending is not None:
             hosted_request = get_hosted_mcp_approval_request_identity(existing_pending)
             if hosted_request is not None:
@@ -1335,12 +1397,20 @@ class RunContextWrapper(Generic[TContext]):
                 approval_entry.sticky_scope = (
                     scope_identity[1] if scope_identity is not None else None
                 )
+                approval_entry.live_memory_grant = (
+                    getattr(approval_item, "_memory_grant", None) if approve else None
+                )
                 approval_entry.default_decision = approve
                 approval_entry.sticky_rejection_message = rejection_message
             if call_id is None:
                 continue
 
             # A persistent decision also decides this call, even if the default changes later.
+            request = getattr(approval_item, "_memory_request", None)
+            if approve and request is not None:
+                approval_entry.live_memory_requests[call_id] = request
+            else:
+                approval_entry.live_memory_requests.pop(call_id, None)
             opposite = approval_entry.rejected if approve else approval_entry.approved
             if call_id in opposite:
                 opposite.remove(call_id)
@@ -1536,6 +1606,39 @@ class RunContextWrapper(Generic[TContext]):
                 break
         if status is None or matched_record is None or selected_invocation is None:
             return status
+        # A shared context can receive a decision while an approval
+        # predicate or guardrail awaits. Verify the actual decision here.
+        pending = existing_pending or selected_invocation
+        request = getattr(pending, "_memory_request", None)
+        if status is True and (request is not None or matched_record.has_live_memory_decision):
+            if self._get_per_call_approval_status_for_record(matched_record, call_id) is True:
+                if matched_record.live_memory_requests.get(call_id) != request:
+                    return None
+            elif request is not None or matched_record.live_memory_grant is not None:
+                grant = matched_record.live_memory_grant
+                current = getattr(pending, "_memory_grant", None)
+                # A reused context can receive a decision from a protected
+                # graph after discovery in a run with only one worker.
+                memory_selection = getattr(pending, "_memory_candidate", None)
+                candidate_action = None
+                if memory_selection is not None:
+                    from .run_state import _selected_memory_grant
+
+                    candidate_action, inventory = memory_selection
+                    current = _selected_memory_grant(
+                        candidate_action.function_tool, pending.agent, inventory
+                    )
+                if isinstance(grant, tuple) and isinstance(current, tuple):
+                    from .run_state import _same_live_memory_grant
+
+                    if not _same_live_memory_grant(grant, current):
+                        return None
+                elif not isinstance(grant, str) or grant != current:
+                    return None
+                if candidate_action is not None:
+                    candidate_action._approved_invoker = (
+                        candidate_action.function_tool.on_invoke_tool
+                    )
         if matched_record.default_decision is not None:
             if (
                 matched_record.sticky_scope is None

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 from pydantic import GetCoreSchemaHandler
 from pydantic_core import core_schema
 
+from ._tool_identity import get_tool_approval_item_call_id
 from ._tool_invocation import tool_output_identity
 from .agent import Agent
 from .agent_output import AgentOutputSchemaBase
@@ -49,7 +50,12 @@ from .run_internal.run_steps import (
     ProcessedResponse,
     QueueCompleteSentinel,
 )
-from .run_state import RunState, _PendingSessionWrite, _validate_nested_checkpoint
+from .run_state import (
+    RunState,
+    _MemoryCheckpointBindings,
+    _PendingSessionWrite,
+    _validate_nested_checkpoint,
+)
 from .stream_events import StreamEvent
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import Trace
@@ -146,7 +152,11 @@ def _populate_state_from_result(
     state._output_guardrail_results = result.output_guardrail_results
     state._tool_input_guardrail_results = result.tool_input_guardrail_results
     state._tool_output_guardrail_results = result.tool_output_guardrail_results
-    state._last_processed_response = last_processed_response
+    state._last_processed_response = (
+        last_processed_response._copy_for_checkpoint()
+        if last_processed_response is not None
+        else None
+    )
     state._current_turn = current_turn
     state._current_turn_persisted_item_count = current_turn_persisted_item_count
     state.set_tool_use_tracker_snapshot(tool_use_tracker_snapshot)
@@ -189,6 +199,34 @@ def _populate_state_from_result(
     if trace_state is None:
         trace_state = TraceState.from_trace(getattr(result, "trace", None))
     state._trace_state = copy.deepcopy(trace_state) if trace_state is not None else None
+    bindings = result._memory_checkpoint_bindings
+    state._restored_memory_owners = dict(bindings.owners) if bindings else {}
+    if bindings is not None:
+        state._declared_memory_tools = dict(bindings.declared)
+        state._parent_memory_owners = bindings.parent
+        # When the runner presents a resolved action again, its current
+        # registration binds the next decision. Unresolved interruptions
+        # still need the original source, even after a sibling completed.
+        resolved = (
+            {action.tool_call.call_id for action in last_processed_response.functions}
+            if last_processed_response is not None
+            else set()
+        )
+        state._memory_local_sources = {
+            call_id: bindings.local_sources[call_id]
+            for item in interruptions
+            if item.agent is state._current_agent
+            and (call_id := get_tool_approval_item_call_id(item)) is not None
+            and call_id in bindings.local_sources
+            and (call_id not in resolved or isinstance(bindings.local_sources[call_id], str))
+        }
+        # A discarded grant can prompt again for the same call ID. Do not
+        # classify the user's next decision as inherited from the old state.
+        state._saved_memory_grants = {
+            key: saved.intersection(record.approved)
+            for key, saved in bindings.saved_grants.items()
+            if state._context is not None and (record := state._context._approvals.get(key))
+        }
     sandbox_resume_state = getattr(result, "_sandbox_resume_state", None)
     if isinstance(sandbox_resume_state, dict):
         state._sandbox = copy.deepcopy(sandbox_resume_state)
@@ -220,7 +258,7 @@ def _copy_pending_nested_agent_tool_states(state: RunState[Any], result: RunResu
     for function_run in state._last_processed_response.functions:
         template = templates.get(id(function_run.tool_call))
         if isinstance(template, RunState):
-            nested_state = template._copy_for_result_checkpoint()
+            nested_state = template._copy_for_result_checkpoint(memory_parent=state)
             resolved_interruptions = template.get_interruptions()
         else:
             pending_result = peek_agent_tool_run_result(
@@ -242,7 +280,7 @@ def _copy_pending_nested_agent_tool_states(state: RunState[Any], result: RunResu
                 continue
             templates[id(function_run.tool_call)] = template
             drop_agent_tool_run_result(function_run.tool_call, scope_id=source_scope)
-            nested_state = template._copy_for_result_checkpoint()
+            nested_state = template._copy_for_result_checkpoint(memory_parent=state)
             resolved_interruptions = pending_interruptions
         if not isinstance(nested_state, RunState) or nested_state is state:
             continue
@@ -424,6 +462,9 @@ class RunResultBase(abc.ABC):
         repr=False,
     )
     """Session item occurrences already represented verbatim in SDK-default nested history."""
+    _memory_checkpoint_bindings: _MemoryCheckpointBindings | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _sandbox_resume_state: dict[str, object] | None = field(default=None, init=False, repr=False)
     """Serialized sandbox session state captured during the run."""
     _sandbox_session: BaseSandboxSession | None = field(default=None, init=False, repr=False)

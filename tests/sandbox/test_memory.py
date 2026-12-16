@@ -4,10 +4,10 @@ import asyncio
 import io
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast, get_type_hints
+from typing import Annotated, Any, cast, get_type_hints
 
 import pytest
 from openai.types.responses import ResponseCustomToolCall, ResponseFunctionToolCall
@@ -16,6 +16,8 @@ from openai.types.responses.response_input_item_param import FunctionCallOutput
 from openai.types.responses.response_output_item import Program, ProgramOutput
 from openai.types.responses.response_output_message import ResponseOutputMessage
 from openai.types.responses.response_reasoning_item import ResponseReasoningItem
+from openai.types.shared import Reasoning
+from pydantic import ConfigDict, Field
 
 import agents._debug as _debug
 import agents.sandbox.capabilities.memory as memory_module
@@ -23,6 +25,7 @@ import agents.sandbox.memory.manager as memory_manager_module
 import agents.sandbox.memory.phase_one as phase_one_module
 from agents import (
     Agent,
+    Model,
     ModelSettings,
     ReasoningItem,
     RunConfig,
@@ -87,10 +90,13 @@ class _DeclaredProviderModelSettings(ModelSettings):
     provider_field: str | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class _DeclaredProviderMemoryGenerateConfig(MemoryGenerateConfig):
     phase_one_model_settings: _DeclaredProviderModelSettings | None = None
     phase_two_model_settings: _DeclaredProviderModelSettings | None = None
+
+    def __post_init__(self) -> None:
+        MemoryGenerateConfig.__post_init__(self)
 
 
 class _DeleteTrackingFilesystemTestSandboxClient(FilesystemTestSandboxClient):
@@ -876,6 +882,203 @@ def test_memory_generate_config_accepts_renamed_limit_field() -> None:
     assert config.max_raw_memories_for_consolidation == 123
 
 
+def test_memory_uses_current_models_for_default_settings() -> None:
+    config = Memory().generate
+    assert config is not None
+    assert config.phase_one_model == "gpt-6-luna"
+    assert config.phase_two_model == "gpt-6.2-sol"
+
+
+def test_memory_validated_defaults_preserve_automatic_model_selection() -> None:
+    class ValidatingMemory(Memory):
+        model_config = ConfigDict(validate_default=True)
+
+    defaults = ValidatingMemory.model_validate({"generate": {}}).generate
+    assert defaults is not None
+    assert defaults.phase_one_model == "gpt-6-luna"
+    assert defaults.phase_two_model == "gpt-6.2-sol"
+    settings = {"phase_one_model_settings": {"temperature": 0}, "phase_two_model_settings": None}
+    custom = ValidatingMemory.model_validate({"generate": settings}).generate
+    assert custom is not None
+    assert custom.phase_one_model == "gpt-5.4-mini"
+    assert custom.phase_two_model == "gpt-5.5"
+    pinned = ValidatingMemory.model_validate(
+        {"generate": {**settings, "phase_one_model": "gpt-6-luna"}}
+    ).generate
+    assert pinned is not None
+    assert pinned.phase_one_model == "gpt-6-luna"
+
+
+def test_provider_annotations_do_not_pin_inherited_models() -> None:
+    class InheritedConfig(MemoryGenerateConfig):
+        phase_one_model: Annotated[str | Model, Field(description="Extraction model")]
+        phase_two_model: Annotated[str | Model, Field(description="Consolidation model")]
+
+    inherited = InheritedConfig(
+        phase_one_model=InheritedConfig.phase_one_model,
+        phase_two_model=InheritedConfig.phase_two_model,
+        phase_one_model_settings=None,
+        phase_two_model_settings=None,
+    )
+    assert type(inherited.phase_one_model) is str and inherited.phase_one_model == "gpt-6-luna"
+    assert type(inherited.phase_two_model) is str and inherited.phase_two_model == "gpt-6.2-sol"
+
+    @dataclass(slots=True)
+    class ProviderConfig(MemoryGenerateConfig):
+        phase_one_model: Annotated[str | Model, Field(description="Extraction model")]
+        phase_two_model: Annotated[str | Model, Field(description="Consolidation model")]
+
+    class ProviderMemory(Memory):
+        model_config = ConfigDict(validate_default=True)
+        generate: ProviderConfig | None = None
+
+    supplied = {
+        "phase_one_model_settings": {"temperature": 0},
+        "phase_two_model_settings": {"reasoning": {"effort": "none"}},
+    }
+    validated = ProviderMemory.model_validate({"generate": supplied}).clone().generate
+    assert validated is not None
+    assert validated.phase_one_model == "gpt-5.4-mini"
+    assert validated.phase_two_model == "gpt-5.5"
+    explicit = (
+        ProviderMemory.model_validate(
+            {
+                "generate": {
+                    **supplied,
+                    "phase_one_model": "gpt-6-luna",
+                    "phase_two_model": "gpt-6.2-sol",
+                }
+            }
+        )
+        .clone()
+        .generate
+    )
+    assert explicit is not None
+    assert explicit.phase_one_model == "gpt-6-luna"
+    assert explicit.phase_two_model == "gpt-6.2-sol"
+
+    settings = ModelSettings(temperature=0)
+    automatic = ProviderConfig(phase_one_model_settings=settings)
+    automatic.phase_two_model_settings = ModelSettings(reasoning=Reasoning(effort="none"))
+    cloned = Memory(generate=automatic).clone().generate
+    assert cloned is not None
+    assert cloned.phase_one_model == "gpt-5.4-mini"
+    assert cloned.phase_two_model == "gpt-5.5"
+    pinned = ProviderConfig(
+        phase_one_model=MemoryGenerateConfig.phase_one_model,
+        phase_two_model=MemoryGenerateConfig.phase_two_model,
+        phase_one_model_settings=settings,
+        phase_two_model_settings=automatic.phase_two_model_settings,
+    )
+    assert pinned.phase_one_model == "gpt-6-luna"
+    assert pinned.phase_two_model == "gpt-6.2-sol"
+
+
+def test_memory_provider_receives_typed_default_settings_before_post_init() -> None:
+    provider_model = ScriptedModel()
+
+    @dataclass
+    class ProviderConfig(MemoryGenerateConfig):
+        def __post_init__(self) -> None:
+            for settings in (self.phase_one_model_settings, self.phase_two_model_settings):
+                assert isinstance(settings, ModelSettings)
+                assert settings.reasoning is not None
+                assert settings.reasoning.effort == "medium"
+            assert self.phase_one_model == MemoryGenerateConfig.phase_one_model
+            assert self.phase_two_model == MemoryGenerateConfig.phase_two_model
+            self.phase_one_model = provider_model
+            super().__post_init__()
+            assert self.phase_one_model is provider_model
+            assert self.phase_two_model == "gpt-6.2-sol"
+
+    cloned = Memory(generate=ProviderConfig()).clone().generate
+    assert cloned is not None
+    assert cloned.phase_one_model is provider_model
+    assert cloned.phase_two_model == "gpt-6.2-sol"
+
+
+def test_provider_can_reuse_settings_before_base_initialization() -> None:
+    @dataclass
+    class ProviderConfig(MemoryGenerateConfig):
+        def __post_init__(self) -> None:
+            recipient = MemoryGenerateConfig(phase_one_model_settings=self.phase_one_model_settings)
+            assert recipient.phase_one_model == "gpt-5.4-mini"
+            assert self.phase_one_model == "gpt-6-luna"
+            self.phase_one_model_settings = self.phase_two_model_settings
+            super().__post_init__()
+
+    config = ProviderConfig()
+    assert config.phase_one_model == "gpt-5.4-mini"
+    assert config.phase_two_model == "gpt-6.2-sol"
+
+
+def test_memory_uses_previous_model_only_for_phase_with_custom_settings() -> None:
+    extraction = MemoryGenerateConfig(phase_one_model_settings={"temperature": 0})
+    assert extraction.phase_one_model == "gpt-5.4-mini"
+    assert extraction.phase_two_model == "gpt-6.2-sol"
+
+    consolidation = Memory.model_validate(
+        {"generate": {"phase_two_model_settings": {"reasoning": {"effort": "none"}}}}
+    ).generate
+    assert consolidation is not None
+    assert consolidation.phase_one_model == "gpt-6-luna"
+    assert consolidation.phase_two_model == "gpt-5.5"
+
+
+def test_memory_defaults_belong_to_the_config_that_created_them() -> None:
+    template = MemoryGenerateConfig()
+    config = MemoryGenerateConfig(phase_one_model_settings=template.phase_one_model_settings)
+    config.phase_two_model_settings = template.phase_two_model_settings
+
+    assert config.phase_one_model_settings is template.phase_one_model_settings
+    assert config.phase_one_model == "gpt-5.4-mini"
+    assert config.phase_two_model == "gpt-5.5"
+    assert template.phase_one_model == "gpt-6-luna"
+    assert template.phase_two_model == "gpt-6.2-sol"
+
+
+def test_memory_replace_copies_resolved_model_ids() -> None:
+    template = MemoryGenerateConfig()
+    copied = replace(template, phase_one_model_settings=None)
+    explicit = replace(
+        template, phase_one_model=template.phase_one_model, phase_one_model_settings=None
+    )
+    assert copied == explicit
+    assert copied.phase_one_model == "gpt-6-luna"
+    assert replace(template, phase_two_model_settings=None).phase_two_model == "gpt-6.2-sol"
+
+
+def test_memory_public_model_ids_are_explicit_when_copied() -> None:
+    source = MemoryGenerateConfig()
+    config = MemoryGenerateConfig(
+        phase_one_model=source.phase_one_model,
+        phase_one_model_settings=None,
+        phase_two_model_settings=None,
+    )
+    config.phase_two_model = source.phase_two_model
+    assert config.phase_one_model == "gpt-6-luna"
+    assert config.phase_two_model == "gpt-6.2-sol"
+
+
+def test_memory_resolves_settings_changed_before_a_run_without_overriding_pins() -> None:
+    memory = Memory()
+    config = memory.generate
+    assert config is not None
+    config.phase_one_model_settings = ModelSettings(temperature=0)
+    cloned = memory.clone().generate
+    assert cloned is not None
+    assert cloned.phase_one_model == "gpt-5.4-mini"
+    assert cloned.phase_two_model == "gpt-6.2-sol"
+    assert config.phase_two_model_settings is not None
+    assert config.phase_two_model_settings.reasoning is not None
+    config.phase_two_model_settings.reasoning.effort = "none"
+    assert config.phase_two_model == "gpt-5.5"
+    config.phase_one_model = MemoryGenerateConfig.phase_one_model
+    assert config.phase_one_model == "gpt-6-luna"
+    pinned = MemoryGenerateConfig(phase_one_model=MemoryGenerateConfig.phase_two_model)
+    assert pinned.phase_one_model == "gpt-6.2-sol"
+
+
 def test_memory_generate_config_normalizes_dictionary_model_settings() -> None:
     config = MemoryGenerateConfig(
         phase_one_model_settings={
@@ -901,6 +1104,8 @@ def test_memory_generate_config_subclass_uses_declared_model_settings_types() ->
         phase_two_model_settings={"provider_field": "phase-two"},
     )
 
+    assert config.phase_one_model == "gpt-5.4-mini"
+    assert config.phase_two_model == "gpt-5.5"
     assert isinstance(config.phase_one_model_settings, _DeclaredProviderModelSettings)
     assert config.phase_one_model_settings.provider_field == "phase-one"
     assert isinstance(config.phase_two_model_settings, _DeclaredProviderModelSettings)
@@ -959,6 +1164,8 @@ def test_memory_generate_config_rejects_invalid_model_settings(field_name: str) 
 def test_memory_generate_config_preserves_disabled_model_settings() -> None:
     config = MemoryGenerateConfig(phase_one_model_settings=None, phase_two_model_settings=None)
 
+    assert config.phase_one_model == "gpt-5.4-mini"
+    assert config.phase_two_model == "gpt-5.5"
     assert config.phase_one_model_settings is None
     assert config.phase_two_model_settings is None
 

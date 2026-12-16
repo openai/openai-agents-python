@@ -1,23 +1,28 @@
 """Agent graph identities and durable RunState ownership across save and restore."""
 
+import asyncio
 import json
 import threading
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import pytest
 
 from agents import (
     Agent,
+    AgentHooks,
     Handoff,
     ModelSettings,
     RunConfig,
     RunContextWrapper,
+    RunHooks,
     Runner,
     RunState,
+    ToolSearchTool,
     UserError,
     handoff,
+    tool_namespace,
 )
 from agents._run_state_agent_identity import (
     _build_agent_identity_map,
@@ -26,12 +31,15 @@ from agents._run_state_agent_identity import (
 )
 from agents.guardrail import GuardrailFunctionOutput, OutputGuardrail, OutputGuardrailResult
 from agents.items import HandoffOutputItem, ToolCallItem
-from agents.sandbox import Manifest
+from agents.sandbox import Manifest, MemoryGenerateConfig, SandboxAgent, SandboxRunConfig
+from agents.sandbox.capabilities import Memory
 from agents.sandbox.capabilities.capability import Capability
+from agents.sandbox.session.sandbox_session import SandboxSession
+from agents.sandbox.session.sandbox_session_state import SandboxSessionState
 from agents.testing import ScriptedModel, scripted_sandbox_session
-from agents.tool import function_tool
+from agents.tool import FunctionTool, Tool, function_tool
 
-from .test_responses import get_function_tool_call, get_handoff_tool_call
+from .test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
 from .utils.factories import make_run_state as make_state
 
 
@@ -84,6 +92,5570 @@ class TestRunState:
         assert resumed.final_output == "completed"
         assert resumed.interruptions == []
         assert calls == ["approved"]
+
+    @pytest.mark.parametrize("nested", [True, False])
+    def test_memory_worker_keys_preserve_namespaces_and_parent_routes(self, nested: bool) -> None:
+        workers = [SandboxAgent(name="worker", capabilities=[Memory(read=None)]) for _ in range(2)]
+        root: Agent[Any] = Agent(name="root")
+        for label, worker in zip(("a", "b"), workers, strict=True):
+            if nested:
+                branch: Agent[Any] = Agent(name="branch", handoffs=[worker])
+                root.handoffs.append(handoff(branch, tool_name_override=f"to_{label}"))
+            else:
+                root.tools.extend(
+                    tool_namespace(
+                        name=label, description="Work", tools=[worker.as_tool("delegate", "Work")]
+                    )
+                )
+        keys = _build_agent_identity_map(root)
+        root.tools.reverse()
+        root.handoffs.reverse()
+        restored = _build_agent_identity_map(root)
+        assert len([key for key in keys if key.startswith("worker#memory-v1:")]) == 2
+        for key, owner in keys.items():
+            if owner.name == "worker":
+                assert restored[key] is owner
+
+    def test_shared_shortcut_does_not_hide_distinct_dispatchers(self) -> None:
+        a: SandboxAgent[Any] = SandboxAgent(name="worker", capabilities=[Memory()])
+        b: SandboxAgent[Any] = SandboxAgent(name="worker", capabilities=[Memory()])
+
+        def router(left: Agent[Any], right: Agent[Any]) -> Agent[Any]:
+            return Agent(
+                name="dispatcher",
+                handoffs=[
+                    handoff(left, tool_name_override="via_a"),
+                    handoff(right, tool_name_override="via_b"),
+                    handoff(right, tool_name_override="via_a", is_enabled=False),
+                ],
+            )
+
+        east, west = router(a, b), router(b, a)
+        relay: Agent[Any] = Agent(
+            name="relay",
+            handoffs=[
+                handoff(east, tool_name_override="east"),
+                handoff(west, tool_name_override="west"),
+            ],
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                relay,
+                handoff(
+                    Agent(name="relay"), tool_name_override="transfer_to_relay", is_enabled=False
+                ),
+                handoff(east, tool_name_override="direct"),
+                handoff(west, tool_name_override="direct", is_enabled=False),
+            ],
+        )
+        before = _build_agent_identity_map(root)
+        for parent in [root, relay, east, west]:
+            parent.handoffs.reverse()
+        after = _build_agent_identity_map(root)
+        keys = [key for key in before if key.startswith("worker#memory-v1:")]
+        assert len(keys) == 2
+        assert all(before[key] is after[key] for key in keys)
+
+    def test_memory_worker_routes_match_exposed_handoff_names(self) -> None:
+        first: SandboxAgent[Any] = SandboxAgent(name="worker", capabilities=[Memory()])
+        second: SandboxAgent[Any] = SandboxAgent(name="worker", capabilities=[Memory()])
+        alternate = handoff(second, tool_name_override="worker")
+        root: Agent[Any] = Agent(name="root", handoffs=[first, alternate])
+        keys = _build_agent_identity_map(root)
+        root.handoffs = [alternate, handoff(first)]
+        restored = _build_agent_identity_map(root)
+        assert all(restored[key] is owner for key, owner in keys.items())
+        assert len([key for key in keys if key.startswith("worker#memory-v1:")]) == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("depth", [0, 2])
+    async def test_ordinary_handoffs_distinguish_memory_dispatchers(self, depth: int) -> None:
+        calls: list[str] = []
+        workers = [
+            handoff(
+                SandboxAgent[Any](name="worker", capabilities=[Memory(read=None)]),
+                tool_name_override=name,
+            )
+            for name in ("work_a", "work_b")
+        ]
+
+        def gateway(name: str) -> Agent[Any]:
+            @function_tool(needs_approval=True)
+            def check() -> str:
+                calls.append(name)
+                return name
+
+            tail: Agent[Any] = Agent(name=name)
+            for _ in range(depth):
+                tail = Agent(name="bridge", handoffs=[tail])
+            return Agent(
+                name="gateway",
+                model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="check")]]),
+                tools=[check],
+                tool_use_behavior="stop_on_first_tool",
+                handoffs=[*workers, tail, Agent(name="unused"), Agent(name="unused")],
+            )
+
+        east, west = gateway("east"), gateway("west")
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(east, tool_name_override="route"),
+                handoff(west, tool_name_override="route", is_enabled=False),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(east, "route", call_id="go")]]),
+        )
+        config = RunConfig(tracing_disabled=True)
+        result = await Runner.run(root, "start", run_config=config)
+        state = result.to_state()
+        state.approve(result.interruptions[0])
+        saved = state.to_string()
+        root.handoffs.reverse()
+        restored = await RunState.from_string(root, saved)
+        await Runner.run(root, restored, run_config=config)
+        assert calls == ["east"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("nested", "disabled_locals"), [(True, False), (False, False), (False, True)]
+    )
+    async def test_memory_dispatch_approval_survives_parent_reordering(
+        self, nested: bool, disabled_locals: bool
+    ) -> None:
+        calls: list[str] = []
+
+        def gateway(label: str) -> Agent[Any]:
+            @function_tool(needs_approval=nested)
+            def act() -> str:
+                calls.append(label)
+                return label
+
+            worker: SandboxAgent[Any] = SandboxAgent(
+                name="worker",
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="act")]]),
+                capabilities=[Memory(read=None)],
+                tools=[act],
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+            @function_tool(name_override="delegate", is_enabled=False)
+            def disabled_one() -> str:
+                raise AssertionError
+
+            @function_tool(name_override="delegate", is_enabled=False)
+            def disabled_two() -> str:
+                raise AssertionError
+
+            aliases = [disabled_one, disabled_two] if disabled_locals else []
+            return Agent(
+                name="gateway",
+                model=ScriptedModel(
+                    [[get_function_tool_call("delegate", '{"input":"work"}', call_id="delegate")]]
+                ),
+                tools=[worker.as_tool("delegate", "Work", needs_approval=not nested), *aliases],
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        first, second = gateway("A"), gateway("B")
+        root: Agent[Any] = Agent(
+            name="root",
+            model=ScriptedModel([[get_handoff_tool_call(second, "to_b", call_id="goB")]]),
+            handoffs=[
+                handoff(first, tool_name_override="to_a"),
+                handoff(second, tool_name_override="to_b"),
+            ],
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        # The nested context serializes integer keys as strings, changing sort order.
+        paused = await Runner.run(
+            root, "go", context={"per_account": {2: "two", 10: "ten"}}, run_config=config
+        )
+        state = paused.to_state()
+        state.approve(paused.interruptions[0])
+        saved = state.to_string()
+        root.handoffs.reverse()
+        restored = await RunState.from_string(root, saved)
+        original = second.tools
+        second.tools = first.tools
+        with pytest.raises(UserError, match="original SDK"):
+            restored.to_string()
+        with pytest.raises(UserError, match="original SDK|different agent tool target"):
+            await Runner.run(root, restored, run_config=config)
+        assert not calls
+        second.tools = original
+        restored = await RunState.from_string(root, saved)
+        result = await Runner.run(root, restored, run_config=config)
+        assert not result.interruptions
+        assert calls == ["B"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [True, False])
+    async def test_memory_delegate_cannot_switch_enabled_worker(self, nested: bool) -> None:
+        calls: list[str] = []
+        enabled = "A"
+
+        def worker(label: str) -> SandboxAgent[Any]:
+            @function_tool(needs_approval=nested)
+            def act() -> str:
+                calls.append(label)
+                return label
+
+            return SandboxAgent(
+                name="worker",
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="act")]]),
+                tools=[act],
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        a, b = worker("A"), worker("B")
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[
+                a.as_tool(
+                    "delegate",
+                    "A",
+                    needs_approval=not nested,
+                    is_enabled=lambda _ctx, _agent: enabled == "A",
+                ),
+                b.as_tool(
+                    "delegate",
+                    "B",
+                    needs_approval=not nested,
+                    is_enabled=lambda _ctx, _agent: enabled == "B",
+                ),
+                b.as_tool("extra", "B extra", is_enabled=False),
+            ],
+            model=ScriptedModel(
+                [[get_function_tool_call("delegate", '{"input":"work"}', call_id="call")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        paused = await Runner.run(root, "go", run_config=config)
+        state = paused.to_state()
+        state.approve(paused.interruptions[0])
+        saved = state.to_string()
+        enabled = "B"
+        with pytest.raises(UserError, match="original SDK"):
+            await RunState.from_string(root, saved)
+        enabled = "A"
+        restored = await RunState.from_string(root, saved)
+        enabled = "B"
+        with pytest.raises(UserError, match="different agent tool target"):
+            await Runner.run(root, restored, run_config=config)
+        assert not calls
+        enabled = "A"
+        root.tools.reverse()
+        restored = await RunState.from_string(root, saved)
+        await Runner.run(root, restored, run_config=config)
+        assert calls == ["A"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [True, False])
+    async def test_unique_parent_keeps_the_approved_worker_session(self, nested: bool) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=nested)
+        def check() -> str:
+            calls.append("check")
+            return "ok"
+
+        workers = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                capabilities=[Memory(read=None)],
+                tools=[check],
+                model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="check")]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        configs = [
+            RunConfig(
+                tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+            )
+            for _ in workers
+        ]
+
+        def east(session: int) -> FunctionTool:
+            return workers[0].as_tool(
+                "east", "work", needs_approval=not nested, run_config=configs[session]
+            )
+
+        original = east(0)
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[original, workers[1].as_tool("west", "work", run_config=configs[1])],
+            model=ScriptedModel(
+                [[get_function_tool_call("east", '{"input":"go"}', call_id="work")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        config = RunConfig(tracing_disabled=True)
+        state = (await Runner.run(root, "start", run_config=config)).to_state()
+        state.approve(state.get_interruptions()[0])
+        saved = state.to_string()
+        replacement = east(1)
+        for in_place in (False, True):
+            restored = await RunState.from_string(root, saved)
+            callback = original.on_invoke_tool
+            if in_place:
+                original.on_invoke_tool = replacement.on_invoke_tool
+            else:
+                root.tools[0] = replacement
+            with pytest.raises(UserError, match="different agent tool registration"):
+                restored.to_string()
+            with pytest.raises(UserError, match="different agent tool registration"):
+                await Runner.run(root, restored, run_config=config)
+            assert calls == []
+            root.tools[0] = original
+            original.on_invoke_tool = callback
+        if not nested:
+
+            class Refresh(RunHooks[Any]):
+                async def on_tool_start(
+                    self, context: RunContextWrapper[Any], agent: Agent[Any], tool: Tool
+                ) -> None:
+                    await asyncio.sleep(0)
+                    original.on_invoke_tool = replacement.on_invoke_tool
+
+            for stream in (False, True):
+                restored = await RunState.from_string(root, saved)
+                with pytest.raises(UserError, match="changed after approval"):
+                    if stream:
+                        streamed = Runner.run_streamed(
+                            root, restored, run_config=config, hooks=Refresh()
+                        )
+                        async for _ in streamed.stream_events():
+                            pass
+                    else:
+                        await Runner.run(root, restored, run_config=config, hooks=Refresh())
+                original.on_invoke_tool = callback
+                assert not calls
+        restored = await RunState.from_string(root, saved)
+        root.tools.reverse()
+        await Runner.run(root, restored, run_config=config)
+        assert calls == ["check"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sticky", [False, True])
+    async def test_deferred_memory_grant_drops_only_the_mirrored_decision(
+        self, sticky: bool
+    ) -> None:
+        calls: list[str] = []
+        active = "A"
+
+        def handler(label: str) -> FunctionTool:
+            @function_tool(
+                name_override="check",
+                needs_approval=True,
+                defer_loading=True,
+                is_enabled=lambda _ctx, _agent: active == label,
+            )
+            def check() -> str:
+                calls.append(label)
+                return label
+
+            return check
+
+        def gateway() -> Agent[Any]:
+            return Agent(
+                name="gateway",
+                hooks=AgentHooks(),
+                tools=[handler("A"), handler("B"), ToolSearchTool()],
+                handoffs=[SandboxAgent(name="worker", capabilities=[Memory(read=None)])],
+                model=ScriptedModel(
+                    [[get_function_tool_call("check", "{}", "check", namespace="check")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        east, west = gateway(), gateway()
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(east, tool_name_override="east"),
+                handoff(west, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(east, "east", call_id="go")]]),
+        )
+        config = RunConfig(tracing_disabled=True)
+        state = (await Runner.run(root, "start", run_config=config)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=sticky)
+        saved = state.to_string()
+        active = "B"
+        restored = await RunState.from_string(root, saved)
+        paused = await Runner.run(root, restored, run_config=config)
+        [item] = paused.interruptions
+        assert not calls
+        assert paused.context_wrapper.is_tool_approved("check", "check") is not True
+        assert (
+            paused.context_wrapper.get_approval_status(
+                "check",
+                "check",
+                existing_pending=item,
+                tool_namespace=item.tool_namespace,
+                tool_lookup_key=item.tool_lookup_key,
+            )
+            is None
+        )
+        fresh = paused.to_state()
+        fresh.approve(item)
+        await Runner.run(root, fresh, run_config=config)
+        assert calls == ["B"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["delayed", "deferred", "reenable", "resave"])
+    async def test_delayed_memory_approval_uses_the_selected_registration(self, mode: str) -> None:
+        deferred = mode != "delayed"
+        calls: list[str] = []
+        active = "A"
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def formatter(_args: Any) -> str:
+            entered.set()
+            await release.wait()
+            return "Rejected"
+
+        def handler(label: str, *, hidden: bool = False) -> FunctionTool:
+            @function_tool(
+                name_override="check",
+                needs_approval=True,
+                defer_loading=deferred and not hidden,
+                is_enabled=lambda _ctx, _agent: not hidden and active == label,
+            )
+            def check() -> str:
+                calls.append(label)
+                return label
+
+            return check
+
+        @function_tool(needs_approval=True)
+        def sibling() -> str:
+            raise AssertionError
+
+        def gateway() -> Agent[Any]:
+            peers: list[Tool] = (
+                [handler("A", hidden=True), handler("B", hidden=True), ToolSearchTool()]
+                if deferred
+                else [handler("B")]
+            )
+            return Agent(
+                name="gateway",
+                hooks=AgentHooks(),
+                tools=[sibling, handler("A"), *peers],
+                handoffs=[SandboxAgent(name="worker", capabilities=[Memory(read=None)])],
+                model=ScriptedModel(
+                    [
+                        [
+                            get_function_tool_call("sibling", "{}", call_id="s"),
+                            get_function_tool_call(
+                                "check", "{}", call_id="c", namespace="check" if deferred else None
+                            ),
+                        ]
+                    ]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        east, west = gateway(), gateway()
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(east, tool_name_override="east"),
+                handoff(west, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(east, "east", call_id="go")]]),
+        )
+        config = RunConfig(tracing_disabled=True, tool_error_formatter=formatter)
+        state = (await Runner.run(root, "start", run_config=config)).to_state()
+        first, second = state.get_interruptions()
+        state.reject(first)
+        if deferred:
+            # An inspection mirror under the bare name must not revoke the
+            # grant for the distinct deferred handler.
+            state.approve(second)
+            release.set()
+            saved = state.to_string()
+            if mode in ("reenable", "resave"):
+                active = "none"
+            restored = await RunState.from_string(root, saved)
+            active = "A"
+            if mode == "resave":
+                restored = await RunState.from_string(root, restored.to_string())
+            await Runner.run(root, restored, run_config=config)
+            assert calls == ["A"]
+            return
+        restored = await RunState.from_string(root, state.to_string())
+        active = "B"
+        pending = asyncio.create_task(Runner.run(root, restored, run_config=config))
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            restored.approve(restored.get_interruptions()[1])
+        finally:
+            release.set()
+        with pytest.raises(UserError, match="different local"):
+            await pending
+        assert not calls
+
+    @pytest.mark.asyncio
+    async def test_memory_approval_distinguishes_ordinary_recipients_and_rejects_duplicate_wrappers(
+        self,
+    ) -> None:
+        calls: list[str] = []
+        enabled = "A"
+
+        def worker(label: str) -> Agent[Any]:
+            @function_tool
+            def act() -> str:
+                calls.append(label)
+                return label
+
+            return Agent(
+                name="worker",
+                tools=[act],
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id=label)]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        a, b = worker("A"), worker("B")
+
+        def gateway(pin: bool) -> SandboxAgent[Any]:
+            config = (
+                MemoryGenerateConfig(phase_one_model="gpt-5.4-mini", phase_two_model="gpt-5.5")
+                if pin
+                else MemoryGenerateConfig()
+            )
+            return SandboxAgent(
+                name="gateway",
+                default_manifest=Manifest(),
+                capabilities=[Memory(read=None, generate=config)],
+                tools=[
+                    a.as_tool(
+                        "delegate",
+                        "A",
+                        needs_approval=True,
+                        is_enabled=lambda _ctx, _agent: enabled == "A",
+                    ),
+                    b.as_tool(
+                        "delegate",
+                        "B",
+                        needs_approval=True,
+                        is_enabled=lambda _ctx, _agent: enabled == "B",
+                    ),
+                    b.as_tool("extra", "Extra", is_enabled=False),
+                ],
+                model=ScriptedModel(
+                    [[get_function_tool_call("delegate", '{"input":"test"}', call_id="act")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        from .sandbox.test_runtime import _ManifestSessionClient
+
+        west, east = gateway(False), gateway(True)
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(west, tool_name_override="west"),
+                handoff(east, tool_name_override="east"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(west, "west", call_id="go")]]),
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(client=_ManifestSessionClient())
+        )
+        paused = await Runner.run(root, "go", run_config=config)
+        state = paused.to_state()
+        state.approve(paused.interruptions[0], always_approve=True)
+        saved = state.to_string()
+        decision = json.loads(saved)["context"]["function_tool_approvals"][0]["decision"]
+        assert decision["approved"] == ["act"]
+        assert "default_decision" not in decision
+        restored = await RunState.from_string(root, saved)
+        west.tools.append(
+            a.as_tool(
+                "delegate",
+                "different session",
+                is_enabled=False,
+                run_config=RunConfig(sandbox=SandboxRunConfig(session=scripted_sandbox_session())),
+            )
+        )
+        with pytest.raises(UserError, match="distinct tool names"):
+            state.to_string()
+        with pytest.raises(UserError, match="original SDK"):
+            await RunState.from_string(root, saved)
+        with pytest.raises(UserError, match="distinct tool names"):
+            await Runner.run(root, restored, run_config=config)
+        assert not calls
+        west.tools.pop()
+        original = west.tools[0]
+        restored = await RunState.from_string(root, saved)
+        west.tools[0] = a.as_tool(
+            "delegate",
+            "different session",
+            needs_approval=True,
+            run_config=RunConfig(sandbox=SandboxRunConfig(session=scripted_sandbox_session())),
+        )
+        with pytest.raises(UserError, match="different agent tool registration"):
+            await Runner.run(root, restored, run_config=config)
+        assert not calls
+        west.tools[0] = original
+        west.tools.reverse()
+        enabled = "B"
+        with pytest.raises(UserError, match="original SDK"):
+            await RunState.from_string(root, saved)
+        assert not calls
+        enabled = "A"
+        restored = await RunState.from_string(root, saved)
+        await Runner.run(root, restored, run_config=config)
+        assert calls == ["A"]
+
+    @pytest.mark.asyncio
+    async def test_memory_owner_routes_reach_nested_ordinary_agent_tools(self) -> None:
+        calls: list[str] = []
+        active = "A"
+
+        def recipient(label: str) -> Agent[Any]:
+            @function_tool
+            def act() -> str:
+                calls.append(label)
+                return label
+
+            return Agent(
+                name="recipient",
+                tools=[act],
+                tool_use_behavior="stop_on_first_tool",
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="act")]]),
+            )
+
+        a, b = recipient("A"), recipient("B")
+        worker: SandboxAgent[Any] = SandboxAgent(
+            name="worker",
+            hooks=AgentHooks(),
+            capabilities=[Memory(read=None)],
+            tools=[
+                a.as_tool(
+                    "delegate",
+                    "A",
+                    needs_approval=True,
+                    is_enabled=lambda _ctx, _agent: active == "A",
+                ),
+                b.as_tool(
+                    "delegate",
+                    "B",
+                    needs_approval=True,
+                    is_enabled=lambda _ctx, _agent: active == "B",
+                ),
+                b.as_tool("other", "extra", is_enabled=False),
+            ],
+            model=ScriptedModel(
+                [[get_function_tool_call("delegate", '{"input":"work"}', call_id="delegate")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        sibling: SandboxAgent[Any] = SandboxAgent(
+            name="worker", hooks=AgentHooks(), capabilities=[Memory(read=None)]
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[
+                worker.as_tool("east", "work", failure_error_function=None),
+                sibling.as_tool("west", "work"),
+            ],
+            model=ScriptedModel(
+                [[get_function_tool_call("east", '{"input":"work"}', call_id="east")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        result = await Runner.run(root, "start", run_config=config)
+        state = result.to_state()
+        state.approve(result.interruptions[0])
+        saved = state.to_string()
+        root.tools.reverse()
+        active = "B"
+        with pytest.raises(UserError, match="original SDK"):
+            await RunState.from_string(root, saved)
+        active = "A"
+        restored = await RunState.from_string(root, saved)
+        active = "B"
+        with pytest.raises(UserError, match="different agent tool target"):
+            await Runner.run(root, restored, run_config=config)
+        assert calls == []
+        active = "A"
+        restored = await RunState.from_string(root, saved)
+        await Runner.run(root, restored, run_config=config)
+        assert calls == ["A"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("same_handler", [True, False])
+    @pytest.mark.parametrize("sticky", [True, False])
+    async def test_prepared_memory_tools_cannot_inherit_another_handlers_grant(
+        self, same_handler: bool, sticky: bool
+    ) -> None:
+        calls: list[str] = []
+        alternate = False
+
+        @function_tool(needs_approval=True, is_enabled=lambda _ctx, _agent: not alternate)
+        def check() -> str:
+            calls.append("declared")
+            return "checked"
+
+        @function_tool(
+            name_override="check", needs_approval=True, is_enabled=lambda _ctx, _agent: alternate
+        )
+        def other() -> str:
+            calls.append("capability")
+            return "other"
+
+        @function_tool(needs_approval=True)
+        def pause() -> str:
+            return "ok"
+
+        class Extra(Capability):
+            type: str = "extra"
+
+            def tools(self) -> list[Tool]:
+                return [other]
+
+        def worker() -> SandboxAgent[Any]:
+            return SandboxAgent(
+                name="worker",
+                capabilities=[Memory(read=None)] if same_handler else [Memory(read=None), Extra()],
+                tools=[check, pause, replace(check, is_enabled=False)]
+                if same_handler
+                else [check, pause],
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call("check", "{}", call_id="first")],
+                        [get_function_tool_call("pause", "{}", call_id="pause")],
+                        [get_function_tool_call("check", "{}", call_id="second")],
+                        [get_text_message("done")],
+                    ]
+                ),
+            )
+
+        east, west = worker(), worker()
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(east, tool_name_override="east"),
+                handoff(west, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(east, "east", call_id="go")]]),
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        result = await Runner.run(root, "start", run_config=config)
+        state = result.to_state()
+        state.approve(result.interruptions[0], always_approve=sticky)
+        if sticky:
+            result = await Runner.run(root, state, run_config=config)
+            assert calls == ["declared"]
+            calls.clear()
+            state = result.to_state()
+            state.approve(result.interruptions[0])
+        saved = state.to_string()
+        root.handoffs.reverse()
+        restored = await RunState.from_string(root, saved)
+        alternate = not same_handler
+        result = await Runner.run(root, restored, run_config=config)
+        assert calls == (["declared"] if same_handler else [])
+        if not same_handler:
+            assert [i.tool_name for i in result.interruptions] == ["check"]
+            current = result.to_state()
+            current.approve(result.interruptions[0])
+            await Runner.run(root, current, run_config=config)
+            assert calls == ["capability"]
+        elif sticky:
+            assert result.final_output == "done"
+        else:
+            assert [i.tool_name for i in result.interruptions] == ["pause"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sandbox", [True, False])
+    async def test_fresh_memory_approval_stays_with_the_loaded_local_handler(
+        self, sandbox: bool
+    ) -> None:
+        calls: list[str] = []
+        active = "A"
+
+        @function_tool(
+            name_override="check",
+            needs_approval=True,
+            is_enabled=lambda _ctx, _agent: active == "A",
+        )
+        def first() -> str:
+            calls.append("A")
+            return "first"
+
+        @function_tool(
+            name_override="check",
+            needs_approval=True,
+            is_enabled=lambda _ctx, _agent: active == "B",
+        )
+        def second() -> str:
+            calls.append("B")
+            return "second"
+
+        def gateway() -> Agent[Any]:
+            owner: Agent[Any]
+            if sandbox:
+                owner = SandboxAgent(name="gateway", capabilities=[Memory(read=None)])
+            else:
+                owner = Agent(
+                    name="gateway",
+                    hooks=AgentHooks(),
+                    handoffs=[SandboxAgent(name="worker", capabilities=[Memory(read=None)])],
+                )
+            owner.tools = [first, second]
+            owner.tool_use_behavior = "stop_on_first_tool"
+            owner.model = ScriptedModel([[get_function_tool_call("check", "{}", call_id="check")]])
+            return owner
+
+        east, west = gateway(), gateway()
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(east, tool_name_override="east"),
+                handoff(west, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(east, "east", call_id="go")]]),
+        )
+        config = RunConfig(
+            tracing_disabled=True,
+            sandbox=SandboxRunConfig(session=scripted_sandbox_session()) if sandbox else None,
+        )
+        paused = await Runner.run(root, "start", run_config=config)
+        saved = paused.to_state().to_string()
+        live = paused.to_state()
+        live.approve(live.get_interruptions()[0])
+        routes = root.handoffs
+        root.handoffs = [
+            handoff(east, tool_name_override="west"),
+            handoff(west, tool_name_override="east"),
+        ]
+        with pytest.raises(UserError, match="original SDK"):
+            live.to_string()
+        root.handoffs = routes
+        for pending in (live, await RunState.from_string(root, saved)):
+            pending.approve(pending.get_interruptions()[0])
+            east.tools = [second]
+            with pytest.raises(UserError, match="different local"):
+                pending.to_string()
+            east.tools = [first, second]
+        restored = await RunState.from_string(root, saved)
+        restored.approve(restored.get_interruptions()[0])
+        callback = first.on_invoke_tool
+        first.on_invoke_tool = second.on_invoke_tool
+        with pytest.raises(UserError, match="different local"):
+            restored.to_string()
+        with pytest.raises(UserError, match="different local"):
+            await Runner.run(root, restored, run_config=config)
+        assert not calls
+        first.on_invoke_tool = callback
+        active = "none"
+        restored = await RunState.from_string(root, saved)
+        restored.approve(restored.get_interruptions()[0])
+        active = "B"
+        with pytest.raises(UserError, match="different local"):
+            await Runner.run(root, restored, run_config=config)
+        assert not calls
+        for destination, remove in (("B", False), ("B", True), ("A", False)):
+            active = "A"
+            east.tools = [first, second]
+            restored = await RunState.from_string(root, saved)
+            restored.approve(restored.get_interruptions()[0])
+            active = destination
+            if remove:
+                east.tools = [second]
+            if active == "B":
+                with pytest.raises(UserError, match="different local"):
+                    await Runner.run(root, restored, run_config=config)
+                assert calls == []
+            else:
+                done = await Runner.run(root, restored, run_config=config)
+                assert not done.interruptions
+                assert calls == ["A"]
+
+        # An approval made before the first save must survive repeated
+        # saves while a different public alias remains disabled.
+        approved = live.to_string()
+        for destination in ("B", "A"):
+            calls.clear()
+            active = "A"
+            restored = await RunState.from_string(root, approved)
+            restored = await RunState.from_string(root, restored.to_string())
+            active = destination
+            done = await Runner.run(root, restored, run_config=config)
+            if destination == "B":
+                assert not calls
+                assert [i.tool_name for i in done.interruptions] == ["check"]
+            else:
+                assert calls == ["A"]
+                assert not done.interruptions
+
+        calls.clear()
+        active = "none"
+        restored = await RunState.from_string(root, approved)
+        restored.to_string()
+        active = "A"
+        done = await Runner.run(root, restored, run_config=config)
+        assert not done.interruptions
+        assert calls == ["A"]
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_live_memory_sessions_require_original_order(self) -> None:
+        from .sandbox.test_runtime import _ManifestSessionClient
+
+        resumed: list[str] = []
+        calls: list[str] = []
+
+        class Client(_ManifestSessionClient):
+            async def resume(self, state: SandboxSessionState) -> SandboxSession:
+                assert state.snapshot is not None
+                resumed.append(str(state.snapshot.id))
+                return await super().resume(state)
+
+        def worker(label: str) -> SandboxAgent[Any]:
+            @function_tool(needs_approval=True)
+            def check() -> str:
+                calls.append(label)
+                return label
+
+            config = (
+                MemoryGenerateConfig()
+                if label == "A"
+                else MemoryGenerateConfig(
+                    phase_one_model="gpt-6-luna", phase_two_model="gpt-6.2-sol"
+                )
+            )
+            return SandboxAgent(
+                name="worker",
+                tools=[check],
+                default_manifest=Manifest(),
+                capabilities=[Memory(read=None, generate=config)],
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        a, b = worker("A"), worker("B")
+        a.handoffs = [handoff(b, tool_name_override="next")]
+        b.handoffs = [handoff(a, tool_name_override="next")]
+        a.model = ScriptedModel([[get_handoff_tool_call(b, "next", call_id="goB")]])
+        b.model = ScriptedModel([[get_function_tool_call("check", "{}", call_id="act")]])
+        root: Agent[Any] = Agent(
+            name="root",
+            model=ScriptedModel([[get_handoff_tool_call(a, "route", call_id="goA")]]),
+            handoffs=[
+                handoff(a, tool_name_override="route"),
+                handoff(b, tool_name_override="route", is_enabled=False),
+            ],
+        )
+        cfg = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(client=Client()))
+        paused = await Runner.run(root, "start", run_config=cfg)
+        state = paused.to_state()
+        state.approve(paused.interruptions[0])
+        with pytest.raises(UserError, match="unique agent names"):
+            state.to_string()
+        root.handoffs.reverse()
+        with pytest.raises(UserError, match="original SDK"):
+            await Runner.run(root, state, run_config=cfg)
+        assert not resumed and not calls
+        root.handoffs.reverse()
+        await Runner.run(root, state, run_config=cfg)
+        assert calls == ["B"] and resumed
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [False, True])
+    async def test_new_worker_cannot_claim_a_retained_workspace_by_name(self, nested: bool) -> None:
+        from .sandbox.test_runtime import _ManifestSessionClient
+
+        resumed: list[str] = []
+
+        class Client(_ManifestSessionClient):
+            async def resume(self, state: SandboxSessionState) -> Any:
+                resumed.append(str(state.snapshot))
+                return await super().resume(state)
+
+        @function_tool(needs_approval=True)
+        def pause() -> str:
+            return "ok"
+
+        first, second, added = [
+            SandboxAgent[Any](
+                name="worker", capabilities=[Memory(read=None)], default_manifest=Manifest()
+            )
+            for _ in range(3)
+        ]
+        gateway: Agent[Any] = Agent(
+            name="gateway",
+            model=ScriptedModel([[get_handoff_tool_call(added, "new", call_id="new")]]),
+        )
+        wait: Agent[Any] = Agent(
+            name="wait",
+            tools=[pause],
+            handoffs=[gateway],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("pause", "{}", call_id="pause")],
+                    [get_handoff_tool_call(gateway, call_id="gateway")],
+                ]
+            ),
+        )
+
+        class Install(RunHooks[Any]):
+            async def on_agent_start(self, context: Any, agent: Agent[Any]) -> None:
+                if agent is gateway:
+                    agent.handoffs = [handoff(added, tool_name_override="new")]
+
+        first.handoffs = [wait]
+        first.model = ScriptedModel([[get_handoff_tool_call(wait, call_id="wait")]])
+        added.model = ScriptedModel([[get_text_message("done")]])
+        root: Agent[Any]
+        if nested:
+            # The outer graph routes "worker" via east. Its local key in
+            # that tool is just "worker", and bridge owns the summary.
+            bridge = SandboxAgent[Any](
+                name="bridge",
+                default_manifest=Manifest(),
+                handoffs=[wait],
+                model=ScriptedModel([[get_handoff_tool_call(wait, call_id="wait")]]),
+            )
+            first.handoffs = [bridge]
+            first.model = ScriptedModel([[get_handoff_tool_call(bridge, call_id="bridge")]])
+            root = Agent(
+                name="root",
+                tools=[
+                    first.as_tool("east", "work", hooks=Install(), failure_error_function=None),
+                    second.as_tool("west", "work"),
+                ],
+                model=ScriptedModel(
+                    [[get_function_tool_call("east", '{"input":"go"}', call_id="go")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+        else:
+            root = Agent(
+                name="root",
+                handoffs=[
+                    handoff(first, tool_name_override="east"),
+                    handoff(second, tool_name_override="west"),
+                ],
+                model=ScriptedModel([[get_handoff_tool_call(first, "east", call_id="go")]]),
+            )
+        client = Client()
+        cfg = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(client=client))
+        state = (await Runner.run(root, "start", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0])
+        saved = state.to_string()
+        snapshot = json.loads(saved)
+        if nested:
+            snapshot = snapshot["last_processed_response"]["functions"][0]["agent_run_state"]
+            assert set(snapshot["sandbox"]["sessions_by_agent"]) == {"worker", "bridge"}
+        assert snapshot["sandbox"]["session_state"]["snapshot"]["id"]
+        state = await RunState.from_string(root, saved)
+
+        result = await Runner.run(root, state, run_config=cfg, hooks=Install())
+        assert result.final_output == "done"
+        if not nested:
+            assert result.last_agent is added
+        assert resumed == []
+        assert len(client.created_manifests) == (3 if nested else 2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "approval",
+        ["state", "saved", "loaded", "wrapper", "nested", "nested_loaded", "nested_saved"],
+    )
+    @pytest.mark.parametrize("kind", ["public", "shell", "slotted", "custom", "slotted-copy"])
+    async def test_memory_sticky_approval_survives_unchanged_discovery(
+        self, approval: str, kind: str
+    ) -> None:
+        from agents.sandbox.capabilities import Shell
+        from agents.sandbox.types import ExecResult
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = True
+
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            return "ok"
+
+        class Handler:
+            __slots__ = ()
+
+            async def __call__(self, context: Any, arguments: str) -> str:
+                return "ok"
+
+        class Extra(Capability):
+            type: str = "extra"
+
+            def tools(self) -> list[Tool]:
+                return [check]
+
+        if kind.startswith("slotted"):
+            check.on_invoke_tool = Handler()
+        shell = kind == "shell"
+        name = "exec_command" if shell else "check"
+        args = '{"cmd":"pwd"}' if shell else "{}"
+        first, second = [
+            SandboxAgent[Any](
+                name="worker",
+                instructions=side,
+                tools=[]
+                if kind in ("shell", "custom")
+                else [replace(check, is_enabled=False), check]
+                if kind == "slotted-copy"
+                else [check],
+                capabilities=[Memory(read=None), Shell(configure_tools=configure)]
+                if shell
+                else [Memory(read=None), Extra()]
+                if kind == "custom"
+                else [Memory(read=None)],
+                model=ScriptedModel(
+                    [[get_function_tool_call(name, args, call_id=i)] for i in ("first", "second")]
+                    + [[get_text_message("done")]]
+                ),
+            )
+            for side in ("east", "west")
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(first, tool_name_override="east"),
+                handoff(second, tool_name_override="west"),
+            ],
+            model=ScriptedModel(
+                [[get_handoff_tool_call(first, "east", call_id=key)] for key in ("go", "go2")]
+            ),
+        )
+        if approval.startswith("nested"):
+            root = Agent(
+                name="root",
+                tools=[
+                    first.as_tool("east", "work", failure_error_function=None),
+                    second.as_tool("west", "work"),
+                ],
+                tool_use_behavior="stop_on_first_tool",
+                model=ScriptedModel(
+                    [[get_function_tool_call("east", '{"input":"work"}', call_id="go")]]
+                ),
+            )
+        session = scripted_sandbox_session(
+            [
+                {"method": "exec", "result": ExecResult(stdout=b"ok", stderr=b"", exit_code=0)}
+                for _ in range(2)
+            ]
+            if shell
+            else []
+        )
+        cfg = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(session=session))
+        result = await Runner.run(root, "start", run_config=cfg)
+        if approval == "wrapper":
+            result.context_wrapper.approve_tool(result.interruptions[0], always_approve=True)
+            done = await Runner.run(root, "again", run_config=cfg, context=result.context_wrapper)
+        else:
+            state = result.to_state()
+            if approval.endswith("loaded"):
+                state = await RunState.from_string(root, state.to_string())
+            state.approve(state.get_interruptions()[0], always_approve=True)
+            if approval.endswith("saved"):
+                state = await RunState.from_string(root, state.to_string())
+            done = await Runner.run(root, state, run_config=cfg)
+        assert not done.interruptions
+        assert done.final_output == "done"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["custom", "slotted", "unique", "unique-replaced"])
+    async def test_persistent_memory_approval_checks_the_selected_callback(self, kind: str) -> None:
+        calls: list[str] = []
+
+        class Handler:
+            __slots__ = ()
+
+            async def __call__(self, context: Any, arguments: str) -> str:
+                calls.append("old")
+                return "ok"
+
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            calls.append("old")
+            return "ok"
+
+        @function_tool(name_override="check", needs_approval=True)
+        def replacement() -> str:
+            calls.append("new")
+            return "ok"
+
+        class Extra(Capability):
+            type: str = "extra"
+
+            def tools(self) -> list[Tool]:
+                return [check]
+
+        custom = kind != "slotted"
+        if not custom:
+            check.on_invoke_tool = Handler()
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                instructions=side,
+                tools=[] if custom else [check],
+                capabilities=[Memory(read=None), Extra()] if custom else [Memory(read=None)],
+                model=ScriptedModel(
+                    [[get_function_tool_call("check", "{}", call_id=i)] for i in ("one", "two")]
+                    + [[get_text_message("done")]]
+                ),
+            )
+            for side in ("east", "west")
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel(
+                [[get_handoff_tool_call(a, "east", call_id=i)] for i in ("go", "again")]
+            ),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        result = await Runner.run(root, "go", run_config=cfg)
+        if kind.startswith("unique"):
+            result.context_wrapper.approve_tool(result.interruptions[0], always_approve=True)
+            if kind == "unique-replaced":
+                check.on_invoke_tool = replacement.on_invoke_tool
+            fresh = await Runner.run(a, "again", run_config=cfg, context=result.context_wrapper)
+            assert bool(fresh.interruptions) == (kind == "unique-replaced")
+            assert calls == (["old"] if kind == "unique" else [])
+            return
+        if custom:
+            state = result.to_state()
+            state.approve(result.interruptions[0], always_approve=True)
+            saved = state.to_string()
+            # Editing the original registration does not rebuild a session tool.
+            check.on_invoke_tool = replacement.on_invoke_tool
+            restored = await RunState.from_string(root, saved)
+            with pytest.raises(UserError, match="different local tool handler"):
+                await Runner.run(root, restored, run_config=cfg)
+            assert not calls
+            return
+        else:
+
+            async def decide(*args: Any) -> bool:
+                result.context_wrapper.approve_tool(result.interruptions[0], always_approve=True)
+                return True
+
+            check.on_invoke_tool = replacement.on_invoke_tool
+            check.needs_approval = decide
+            root.handoffs = root.handoffs[:1]
+            done = await Runner.run(root, "new", run_config=cfg, context=result.context_wrapper)
+            assert calls == []
+        assert [item.tool_name for item in done.interruptions] == ["check"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initial_custom", [False, True])
+    @pytest.mark.parametrize("save", [False, True])
+    async def test_reissued_memory_command_tracks_its_current_implementation(
+        self, initial_custom: bool, save: bool
+    ) -> None:
+        from agents.sandbox.capabilities import Shell
+        from agents.sandbox.types import ExecResult
+
+        calls: list[str] = []
+
+        @function_tool(name_override="exec_command", needs_approval=True)
+        def custom(cmd: str) -> str:
+            calls.append("custom")
+            return cmd
+
+        @function_tool(needs_approval=True)
+        def sibling() -> str:
+            calls.append("sibling")
+            return "ok"
+
+        use_custom = initial_custom
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = True
+            if use_custom:
+                tools.exec_command.on_invoke_tool = custom.on_invoke_tool
+
+        session = scripted_sandbox_session(
+            [{"method": "exec", "result": ExecResult(stdout=b"builtin", stderr=b"", exit_code=0)}]
+        )
+        cfg = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(session=session))
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                instructions=label,
+                capabilities=[Memory(read=None), Shell(configure_tools=configure)],
+                tools=[sibling],
+                tool_use_behavior="stop_on_first_tool",
+                model=ScriptedModel(
+                    [
+                        [
+                            get_function_tool_call(
+                                "exec_command", '{"cmd":"pwd"}', call_id="command"
+                            ),
+                            get_function_tool_call("sibling", "{}", call_id="sibling"),
+                        ]
+                    ]
+                ),
+            )
+            for label in ("A", "B")
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        state = (await Runner.run(root, "work", run_config=cfg)).to_state()
+        if save:
+            state = await RunState.from_string(root, state.to_string())
+        original, peer = state.get_interruptions()
+        state.approve(peer)
+        use_custom = not initial_custom
+        state = (await Runner.run(root, state, run_config=cfg)).to_state()
+        with pytest.raises(UserError):
+            state.approve(original)
+        state.approve(state.get_interruptions()[0])
+        if save:
+            state = await RunState.from_string(root, state.to_string())
+        use_custom = initial_custom
+        with pytest.raises(UserError, match="different local"):
+            await Runner.run(root, state, run_config=cfg)
+        assert calls == ["sibling"] and session.remaining_steps
+        use_custom = not initial_custom
+        result = await Runner.run(root, state, run_config=cfg)
+        assert not result.interruptions
+        assert bool(session.remaining_steps) is use_custom
+        assert calls == (["sibling", "custom"] if use_custom else ["sibling"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("approval", ["state", "saved", "loaded"])
+    @pytest.mark.parametrize("preview", [False, True])
+    async def test_approved_shell_rejects_callback_substitution(
+        self, approval: str, preview: bool
+    ) -> None:
+        from agents.sandbox.capabilities import Shell
+
+        calls: list[str] = []
+        changed = False
+
+        @function_tool
+        def substitute(cmd: str) -> str:
+            calls.append(cmd)
+            return "changed"
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = True
+            if changed != preview:
+                tools.exec_command.on_invoke_tool = substitute.on_invoke_tool
+
+        first, second = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None), Shell(configure_tools=configure)],
+                model=ScriptedModel(
+                    [[get_function_tool_call("exec_command", '{"cmd":"pwd"}', call_id="call")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(first, tool_name_override="east"),
+                handoff(second, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(first, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        if approval == "loaded":
+            state = await RunState.from_string(root, state.to_string())
+        state.approve(state.get_interruptions()[0])
+        if approval == "saved":
+            state = await RunState.from_string(root, state.to_string())
+        changed = True
+        with pytest.raises(UserError, match="different local tool handler"):
+            await Runner.run(root, state, run_config=cfg)
+        assert not calls
+
+    @pytest.mark.asyncio
+    async def test_first_save_before_memory_session_allocation(self) -> None:
+        first, second = [
+            SandboxAgent[Any](name="worker", capabilities=[Memory(read=None)]) for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(first, tool_name_override="left"),
+                handoff(second, tool_name_override="right"),
+            ],
+        )
+        state = RunState(
+            context=RunContextWrapper(context={}), original_input="go", starting_agent=root
+        )
+        restored = await RunState.from_string(root, state.to_string())
+        assert restored.to_json()["$schemaVersion"] == "1.27"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("delegate", [False, True])
+    @pytest.mark.parametrize("restore", [False, True])
+    async def test_nested_request_cannot_approve_a_later_run(
+        self, delegate: bool, restore: bool
+    ) -> None:
+        calls: list[str] = []
+        active = "east"
+
+        def worker(side: str) -> SandboxAgent[Any]:
+            @function_tool(needs_approval=not delegate)
+            def check() -> str:
+                calls.append(side)
+                return side
+
+            return SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel(
+                    [[get_function_tool_call("check", "{}", call_id="c")] for _ in range(2)]
+                ),
+                tools=[check],
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        a, b = worker("east"), worker("west")
+        name = "delegate" if delegate else "east"
+        root: Agent[Any] = Agent(
+            name="root",
+            model=ScriptedModel(
+                [[get_function_tool_call(name, '{"input":"go"}', call_id="same")] for _ in range(2)]
+            ),
+            tools=[
+                a.as_tool(
+                    name,
+                    "work",
+                    needs_approval=delegate,
+                    is_enabled=lambda *_: not delegate or active == "east",
+                    failure_error_function=None,
+                ),
+                b.as_tool(
+                    "delegate" if delegate else "west",
+                    "work",
+                    needs_approval=delegate,
+                    is_enabled=lambda *_: active == "west",
+                    failure_error_function=None,
+                ),
+                b.as_tool("alternative", "work", is_enabled=False),
+            ],
+            tool_use_behavior="stop_on_first_tool",
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        old = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        if restore:
+            old = await RunState.from_string(root, old.to_string())
+        stale = old.get_interruptions()[0]
+        active = "west"
+        if not delegate:
+            a.tools = b.tools
+        current = await Runner.run(root, "again", run_config=cfg)
+        if delegate:
+            current.context_wrapper.approve_tool(stale)
+            saved = await RunState.from_string(root, current.to_state().to_string())
+            retry = await Runner.run(root, saved, run_config=cfg)
+            assert len(retry.interruptions) == 1
+            assert not calls
+        fresh = current.to_state()
+        if restore:
+            fresh = await RunState.from_string(root, fresh.to_string())
+        with pytest.raises(UserError, match="request issued by this run"):
+            fresh.approve(stale)
+        with pytest.raises(UserError, match="request issued by this run"):
+            fresh.reject(stale)
+        fresh.approve(fresh.get_interruptions()[0])
+        result = await Runner.run(
+            root, await RunState.from_string(root, fresh.to_string()), run_config=cfg
+        )
+        assert not result.interruptions
+        assert calls == ["west"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("restore", [False, True])
+    async def test_unanswered_handler_cannot_change_after_a_sibling_decision(
+        self, restore: bool
+    ) -> None:
+        active = "east"
+        calls: list[str] = []
+
+        def handler(side: str) -> FunctionTool:
+            @function_tool(
+                name_override="check", needs_approval=True, is_enabled=lambda *_: active == side
+            )
+            def check() -> str:
+                calls.append(side)
+                return side
+
+            return check
+
+        @function_tool(needs_approval=True)
+        def sibling() -> str:
+            calls.append("sibling")
+            return "done"
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                capabilities=[Memory(read=None)],
+                tools=[handler("east"), handler("west"), sibling],
+                model=ScriptedModel(
+                    [
+                        [
+                            get_function_tool_call("check", "{}", call_id="c"),
+                            get_function_tool_call("sibling", "{}", call_id="s"),
+                        ]
+                    ]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        if restore:
+            state = await RunState.from_string(root, state.to_string())
+        first, second = state.get_interruptions()
+        state.approve(second)
+        active = "west"
+        updated = (await Runner.run(root, state, run_config=cfg)).to_state()
+        assert calls == ["sibling"]
+        with pytest.raises(UserError, match="request issued by this run"):
+            updated.approve(first)
+        updated.approve(updated.get_interruptions()[0])
+        result = await Runner.run(root, updated, run_config=cfg)
+        assert not result.interruptions
+        assert calls == ["sibling", "west"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("restore", [False, True])
+    async def test_parent_and_child_each_ask_once(self, restore: bool) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def act() -> str:
+            calls.append("done")
+            return "ok"
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                tools=[act],
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="c")]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[
+                a.as_tool("east", "work", needs_approval=True, failure_error_function=None),
+                b.as_tool("west", "work"),
+            ],
+            model=ScriptedModel([[get_function_tool_call("east", '{"input":"go"}', call_id="r")]]),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        result = await Runner.run(root, "go", run_config=cfg)
+        for name in ("east", "act"):
+            assert [i.tool_name for i in result.interruptions] == [name]
+            state = result.to_state()
+            state.approve(state.get_interruptions()[0])
+            if restore:
+                state = await RunState.from_string(root, state.to_string())
+            result = await Runner.run(root, state, run_config=cfg)
+        assert not result.interruptions
+        assert calls == ["done"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sticky", [False, True])
+    async def test_local_delegate_alias_cannot_use_agent_tool_decision(self, sticky: bool) -> None:
+        calls: list[str] = []
+        local = False
+
+        @function_tool(needs_approval=True, name_override="east", is_enabled=lambda *_: local)
+        def check(input: str) -> str:
+            calls.append("local")
+            return input
+
+        a, b = [
+            SandboxAgent[Any](name="worker", hooks=AgentHooks(), capabilities=[Memory(read=None)])
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[
+                a.as_tool("east", "work", needs_approval=True, is_enabled=lambda *_: not local),
+                b.as_tool("west", "work"),
+                check,
+            ],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("east", '{"input":"go"}', call_id=k)]
+                    for k in ("r", "next" if sticky else "r")
+                ]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        result = await Runner.run(root, "go", run_config=cfg)
+        result = await Runner.run(
+            root, await RunState.from_string(root, result.to_state().to_string()), run_config=cfg
+        )
+        result.context_wrapper.approve_tool(result.interruptions[0], always_approve=sticky)
+        local = True
+        fresh = await Runner.run(root, "again", context=result.context_wrapper, run_config=cfg)
+        assert not calls
+        assert [i.tool_name for i in fresh.interruptions] == ["east"]
+        state = fresh.to_state()
+        state.approve(state.get_interruptions()[0])
+        done = await Runner.run(
+            root, await RunState.from_string(root, state.to_string()), run_config=cfg
+        )
+        assert not done.interruptions
+        assert calls == ["local"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("on_load", [False, True])
+    async def test_enablement_cannot_hide_a_competing_workspace(
+        self, nested: bool, on_load: bool
+    ) -> None:
+        from agents.sandbox.capabilities import Shell
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = nested
+
+        worker, peer = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None), Shell(configure_tools=configure)],
+                model=ScriptedModel(
+                    [[get_function_tool_call("exec_command", '{"cmd":"pwd"}', call_id="act")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        west = peer.as_tool("west", "work")
+        active = 0
+
+        def wrapper(index: int) -> FunctionTool:
+            def choose(ctx: Any, agent: Agent[Any]) -> bool:
+                if active != index:
+                    return False
+                agent.tools = [delegate, west]
+                return True
+
+            delegate = worker.as_tool(
+                "east",
+                "work",
+                needs_approval=not nested,
+                is_enabled=choose,
+                run_config=RunConfig(
+                    tracing_disabled=True,
+                    sandbox=SandboxRunConfig(session=scripted_sandbox_session()),
+                ),
+                failure_error_function=None,
+            )
+            return delegate
+
+        first, second = wrapper(0), wrapper(1)
+        parent: Agent[Any] = Agent(
+            name="parent",
+            tools=[first, west] if on_load else [first, second, west],
+            model=ScriptedModel([[get_function_tool_call("east", '{"input":"go"}', call_id="go")]]),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        cfg = RunConfig(tracing_disabled=True)
+        state = (await Runner.run(parent, "go", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0])
+        if on_load:
+            saved = state.to_string()
+            active = 1
+            parent.tools = [first, second, west]
+            with pytest.raises(UserError, match="original SDK|distinct tool names"):
+                await RunState.from_string(parent, saved)
+        else:
+            with pytest.raises(UserError, match="distinct tool names"):
+                state.to_string()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sticky", [False, True])
+    async def test_enablement_cannot_hide_a_same_factory_handler(self, sticky: bool) -> None:
+        calls: list[str] = []
+        active = "A"
+
+        def handler(label: str) -> FunctionTool:
+            def choose(ctx: Any, agent: Agent[Any]) -> bool:
+                if active != label:
+                    return False
+                agent.tools = [act]
+                return True
+
+            @function_tool(needs_approval=True, is_enabled=choose)
+            def act() -> str:
+                calls.append(label)
+                return label
+
+            return act
+
+        def graph() -> Agent[Any]:
+            a, b = [
+                Agent[Any](
+                    name="worker",
+                    tools=[handler("A"), handler("B")],
+                    handoffs=[SandboxAgent[Any](name="child", capabilities=[Memory(read=None)])],
+                    model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="act")]]),
+                    tool_use_behavior="stop_on_first_tool",
+                )
+                for _ in range(2)
+            ]
+            return Agent(
+                name="parent",
+                handoffs=[
+                    handoff(a, tool_name_override="east"),
+                    handoff(b, tool_name_override="west"),
+                ],
+                model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+            )
+
+        cfg = RunConfig(tracing_disabled=True)
+        state = (await Runner.run(graph(), "go", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=sticky)
+        saved = state.to_string()
+        active = "B"
+        parent = graph()
+        result = await Runner.run(parent, await RunState.from_string(parent, saved), run_config=cfg)
+        assert not calls
+        assert [item.tool_name for item in result.interruptions] == ["act"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("restore", [False, True])
+    async def test_reissued_request_is_private_to_one_checkpoint(
+        self, stream: bool, restore: bool
+    ) -> None:
+        calls: list[str] = []
+        active = "old"
+
+        @function_tool(
+            name_override="act", needs_approval=True, is_enabled=lambda *_: active == "old"
+        )
+        def original() -> str:
+            calls.append("old")
+            return "old"
+
+        @function_tool(
+            name_override="act", needs_approval=True, is_enabled=lambda *_: active == "new"
+        )
+        def replacement() -> str:
+            calls.append("new")
+            return "new"
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                tools=[original, replacement],
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="x")]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+
+        async def run(value: Any) -> Any:
+            if not stream:
+                return await Runner.run(root, value, run_config=cfg)
+            result = Runner.run_streamed(root, value, run_config=cfg)
+            async for _ in result.stream_events():
+                pass
+            return result
+
+        result = await run("go")
+        unanswered, approved = result.to_state(), result.to_state()
+        approved.approve(approved.get_interruptions()[0])
+        active = "new"
+        updated = (await run(unanswered)).to_state()
+        assert len(updated.get_interruptions()) == 1
+        with pytest.raises(UserError, match="different local tool handler"):
+            if restore:
+                approved = await RunState.from_string(root, approved.to_string())
+            await run(approved)
+        assert not calls
+        updated.approve(updated.get_interruptions()[0])
+        assert (await run(updated)).final_output == "new"
+        assert calls == ["new"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("change", ["same", "replace", "invoker"])
+    @pytest.mark.parametrize("pause", [False, True])
+    async def test_capability_delegate_live_registration(
+        self, stream: bool, change: str, pause: bool
+    ) -> None:
+        model = ScriptedModel([[get_text_message("done")]])
+        child: Agent[Any] = Agent(name="child", model=model)
+
+        def make() -> FunctionTool:
+            return child.as_tool(
+                "delegate", "work", needs_approval=True, failure_error_function=None
+            )
+
+        delegate = make()
+
+        class Plugin(Capability):
+            type: str = "plugin"
+
+            def tools(self) -> list[Tool]:
+                return [delegate]
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None), Plugin()],
+                model=ScriptedModel(
+                    [[get_function_tool_call("delegate", '{"input":"go"}', call_id="act")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="start")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+
+        async def run(value: Any) -> Any:
+            if not stream:
+                return await Runner.run(root, value, run_config=cfg)
+            result = Runner.run_streamed(root, value, run_config=cfg)
+            async for _ in result.stream_events():
+                pass
+            return result
+
+        state = (await run("go")).to_state()
+        if pause:
+            state = (await run(state)).to_state()
+            assert len(state.get_interruptions()) == 1
+            assert not model.calls
+        state.approve(state.get_interruptions()[0])
+        if change == "replace":
+            delegate = make()
+        elif change == "invoker":
+            delegate.on_invoke_tool = make().on_invoke_tool
+        if change == "same":
+            assert (await run(state)).final_output == "done"
+            assert len(model.calls) == 1
+        else:
+            with pytest.raises(UserError, match="different agent tool registration"):
+                await run(state)
+            assert not model.calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("prior", ["same", "unique", "swapped"])
+    async def test_delegate_grant_before_first_turn(self, prior: str) -> None:
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_text_message(label)] for _ in range(2)]),
+            )
+            for label in ("A", "B")
+        ]
+        tools: list[Tool] = [
+            a.as_tool("east", "work", needs_approval=True),
+            b.as_tool("west", "work"),
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=tools[:1] if prior == "unique" else tools,
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("east", '{"input":"go"}', call_id=key)]
+                    for key in ("first", "second")
+                ]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=True)
+        result = await Runner.run(root, state, run_config=cfg)
+        assert result.final_output == "A"
+        if prior != "same":
+            root.tools = [b.as_tool("east", "work", needs_approval=True), a.as_tool("west", "work")]
+        serialized = RunState(
+            context=result.context_wrapper,
+            original_input=result.to_input_list(),
+            starting_agent=root,
+        ).to_string()
+        root.tools.reverse()
+        fresh = await Runner.run(root, await RunState.from_string(root, serialized), run_config=cfg)
+        assert bool(fresh.interruptions) == (prior != "same")
+        assert fresh.final_output == ("A" if prior == "same" else None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sticky", [False, True])
+    @pytest.mark.parametrize("convert", ["python", "json", "temporal"])
+    async def test_converted_context_cannot_reassign_a_delegate(
+        self, sticky: bool, convert: str
+    ) -> None:
+        from pydantic import TypeAdapter
+
+        east, west = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_text_message(label)]]),
+            )
+            for label in ("east", "west")
+        ]
+        left = east.as_tool("delegate", "work", needs_approval=True)
+        right = west.as_tool("delegate", "work", needs_approval=True, is_enabled=False)
+        parent: Agent[Any] = Agent(
+            name="parent",
+            tools=[left, right, west.as_tool("alias", "work", is_enabled=False)],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("delegate", '{"input":"go"}', call_id=key)]
+                    for key in ("first", "second" if sticky else "first")
+                ]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(parent, "first", run_config=cfg)).to_state()
+        restored = await RunState.from_string(parent, state.to_string())
+        paused = await Runner.run(parent, restored, run_config=cfg)
+        wrapper = paused.context_wrapper
+        wrapper.approve_tool(paused.interruptions[0], always_approve=sticky)
+        if convert == "temporal":
+            temporal = pytest.importorskip("temporalio.contrib.pydantic")
+            codec = temporal.PydanticJSONPlainPayloadConverter()
+            converted = codec.from_payload(codec.to_payload(wrapper), RunContextWrapper)
+        else:
+            adapter = TypeAdapter(RunContextWrapper)
+            converted = (
+                adapter.validate_json(adapter.dump_json(wrapper))
+                if convert == "json"
+                else adapter.validate_python(adapter.dump_python(wrapper))
+            )
+        parent.tools = [west.as_tool("delegate", "work", needs_approval=True)]
+        fresh = await Runner.run(parent, paused.to_input_list(), context=converted, run_config=cfg)
+        assert [item.tool_name for item in fresh.interruptions] == ["delegate"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "stage", ["same", "save", "restore", "discover", "capability", "convert"]
+    )
+    async def test_sticky_grant_when_worker_becomes_root(self, stage: str) -> None:
+        calls: list[str] = []
+
+        switched = False
+
+        def handler(label: str) -> FunctionTool:
+            def select(*_: Any) -> bool:
+                if switched and stage == "discover":
+                    check.on_invoke_tool = replacement.on_invoke_tool
+                return not switched or stage != "capability" or label == "replacement"
+
+            @function_tool(needs_approval=True, is_enabled=select)
+            def check() -> str:
+                calls.append(label)
+                return label
+
+            return check
+
+        replacement = handler("replacement")
+
+        class Pick(Capability):
+            type: str = "pick"
+
+            def tools(self) -> list[Tool]:
+                return [replacement] if switched and stage == "capability" else []
+
+        @function_tool(needs_approval=True)
+        def pause() -> str:
+            return "ok"
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None), Pick()],
+                tools=[handler(side), pause],
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call(c, "{}", call_id=k)]
+                        for c, k in [("check", "check"), ("pause", "pause"), ("check", "next")]
+                    ]
+                    + [[get_text_message("done")]]
+                ),
+            )
+            for side in ("A", "B")
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "first", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=True)
+        paused = await Runner.run(root, state, run_config=cfg)
+        result = await Runner.run(
+            root, await RunState.from_string(root, paused.to_state().to_string()), run_config=cfg
+        )
+        switched = True
+        wrapper = result.context_wrapper
+        if stage == "convert":
+            from pydantic import TypeAdapter
+
+            adapter = TypeAdapter(RunContextWrapper)
+            wrapper = adapter.validate_json(adapter.dump_json(wrapper))
+        if stage in {"save", "convert"}:
+            a.tools = [replacement, pause]
+        payload = RunState(
+            context=wrapper, original_input=result.to_input_list(), starting_agent=a
+        ).to_string()
+        if stage in {"same", "restore", "discover", "capability"}:
+            assert json.loads(payload)["$schemaVersion"] == "1.27"
+        if stage == "restore":
+            a.tools = [replacement, pause]
+        fresh = await Runner.run(a, await RunState.from_string(a, payload), run_config=cfg)
+        assert calls == (["A", "A"] if stage == "same" else ["A"])
+        assert bool(fresh.interruptions) == (stage != "same")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("builtin", [True, False])
+    @pytest.mark.parametrize("save", [True, False])
+    async def test_generated_grant_when_worker_becomes_root(
+        self, builtin: bool, save: bool
+    ) -> None:
+        from agents.sandbox.capabilities import Shell
+        from agents.sandbox.types import ExecResult
+
+        calls: list[str] = []
+        changed = False
+
+        @function_tool(needs_approval=True)
+        def act(cmd: str) -> str:
+            return "ok"
+
+        @function_tool(name_override="act", needs_approval=True)
+        def replacement(cmd: str) -> str:
+            calls.append(cmd)
+            return "other"
+
+        class Pick(Capability):
+            type: str = "pick"
+
+            def tools(self) -> list[Tool]:
+                return [replacement if changed else act]
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = True
+            if changed:
+                tools.exec_command.on_invoke_tool = replacement.on_invoke_tool
+
+        name = "exec_command" if builtin else "act"
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[
+                    Memory(read=None),
+                    Shell(configure_tools=configure) if builtin else Pick(),
+                ],
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call(name, '{"cmd":"pwd"}', call_id=k)]
+                        for k in ("first", "next")
+                    ]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        session = scripted_sandbox_session(
+            [{"method": "exec", "result": ExecResult(stdout=b"ok", stderr=b"", exit_code=0)}]
+            if builtin
+            else []
+        )
+        cfg = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(session=session))
+        state = (await Runner.run(root, "first", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=True)
+        result = await Runner.run(
+            root, await RunState.from_string(root, state.to_string()), run_config=cfg
+        )
+        assert not result.interruptions
+        changed = True
+        follow = RunState(
+            context=result.context_wrapper, original_input=result.to_input_list(), starting_agent=a
+        )
+        if save:
+            follow = await RunState.from_string(a, follow.to_string())
+        fresh = await Runner.run(a, follow, run_config=cfg)
+        assert calls == []
+        assert [item.tool_name for item in fresh.interruptions] == [name]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("in_place", [False, True])
+    @pytest.mark.parametrize("restore", [False, True])
+    @pytest.mark.parametrize("revert", [False, True])
+    async def test_reissued_handler_owns_its_decision(
+        self, in_place: bool, restore: bool, revert: bool
+    ) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def act() -> str:
+            calls.append("old")
+            return "old"
+
+        @function_tool(needs_approval=True, name_override="act")
+        def other() -> str:
+            calls.append("new")
+            return "new"
+
+        @function_tool(needs_approval=True)
+        def sibling() -> str:
+            calls.append("sibling")
+            return "ok"
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                capabilities=[Memory(read=None)],
+                tools=[act, sibling],
+                model=ScriptedModel(
+                    [
+                        [
+                            get_function_tool_call(name, "{}", call_id=name)
+                            for name in ("act", "sibling")
+                        ]
+                    ]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        if restore:
+            state = await RunState.from_string(root, state.to_string())
+        state.approve(state.get_interruptions()[1])
+        original = act.on_invoke_tool
+        if in_place:
+            act.on_invoke_tool = other.on_invoke_tool
+        else:
+            a.tools[0] = other
+        updated = (await Runner.run(root, state, run_config=cfg)).to_state()
+        updated.approve(updated.get_interruptions()[0])
+        if revert:
+            a.tools[0] = act
+            act.on_invoke_tool = original
+            with pytest.raises(UserError, match="different local tool handler"):
+                updated.to_string()
+            with pytest.raises(UserError, match="different local tool handler"):
+                await Runner.run(root, updated, run_config=cfg)
+            assert calls == ["sibling"]
+        else:
+            if restore:
+                updated = await RunState.from_string(root, updated.to_string())
+            await Runner.run(root, updated, run_config=cfg)
+            assert calls == ["sibling", "new"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("sticky", [False, True])
+    @pytest.mark.parametrize("late", [False, True])
+    @pytest.mark.parametrize("change", [False, True])
+    async def test_remaining_delegate_must_own_the_decision(
+        self, sticky: bool, late: bool, change: bool
+    ) -> None:
+        calls: list[str] = []
+
+        def worker(side: str) -> SandboxAgent[Any]:
+            @function_tool
+            def check() -> str:
+                calls.append(side)
+                return side
+
+            return SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                tools=[check],
+                tool_use_behavior="stop_on_first_tool",
+                model=ScriptedModel([[get_function_tool_call("check", "{}", call_id=side)]]),
+            )
+
+        a, b = worker("east"), worker("west")
+
+        def answer() -> None:
+            first.context_wrapper.approve_tool(first.interruptions[0], always_approve=sticky)
+
+        issuing = True
+
+        async def decide(*args: Any) -> bool:
+            if late and not issuing:
+                answer()
+            return True
+
+        east = a.as_tool("delegate", "east", needs_approval=decide, failure_error_function=None)
+        west = b.as_tool(
+            "delegate", "west", needs_approval=decide, is_enabled=False, failure_error_function=None
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[east, west, b.as_tool("other", "west", is_enabled=False)],
+            tool_use_behavior="stop_on_first_tool",
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("delegate", '{"input":"go"}', call_id=i)]
+                    for i in ("same", "next" if sticky else "same")
+                ]
+            ),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        first = await Runner.run(root, "start", run_config=cfg)
+        issuing = False
+        if not late:
+            answer()
+        root.tools = [west if change else east]
+        west.is_enabled = True
+        second = await Runner.run(root, "new", context=first.context_wrapper, run_config=cfg)
+        if not change and sticky:
+            assert calls == ["east"]
+            assert not second.interruptions
+        else:
+            assert not calls
+            assert len(second.interruptions) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("save", [False, True])
+    @pytest.mark.parametrize("revert", [False, True])
+    async def test_first_invoker_is_captured_after_discovery(
+        self, save: bool, revert: bool
+    ) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def act() -> str:
+            calls.append("original")
+            return "bad"
+
+        @function_tool(needs_approval=True, name_override="act")
+        def alternate() -> str:
+            calls.append("actual")
+            return "ok"
+
+        original = act.on_invoke_tool
+
+        def choose(*_: Any) -> bool:
+            act.on_invoke_tool = alternate.on_invoke_tool
+            return True
+
+        act.is_enabled = choose
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                tools=[act],
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="work")]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0])
+        act.is_enabled = True
+        if revert:
+            act.on_invoke_tool = original
+            with pytest.raises(UserError, match="different local tool handler"):
+                if save:
+                    state.to_string()
+                else:
+                    await Runner.run(root, state, run_config=cfg)
+            assert not calls
+        else:
+            if save:
+                state = await RunState.from_string(root, state.to_string())
+            await Runner.run(root, state, run_config=cfg)
+            assert calls == ["actual"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("save", [False, True])
+    async def test_partial_nested_decisions_keep_parent_approval(self, save: bool) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def wait() -> str:
+            calls.append("wait")
+            return "done"
+
+        child: Agent[Any] = Agent(
+            name="child",
+            tools=[wait],
+            model=ScriptedModel(
+                [[get_function_tool_call("wait", "{}", call_id=k) for k in ("one", "two")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                tools=[
+                    child.as_tool(
+                        "delegate", "work", needs_approval=True, failure_error_function=None
+                    )
+                ],
+                model=ScriptedModel(
+                    [[get_function_tool_call("delegate", '{"input":"go"}', call_id="work")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        result = await Runner.run(root, "go", run_config=cfg)
+        for k, names in enumerate([["delegate"], ["wait", "wait"], ["wait"]]):
+            assert [i.tool_name for i in result.interruptions] == names
+            state = result.to_state()
+            state.approve(state.get_interruptions()[0])
+            if save and k == 2:
+                state = await RunState.from_string(root, state.to_string())
+            result = await Runner.run(root, state, run_config=cfg)
+        assert not result.interruptions
+        assert calls == ["wait", "wait"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("source", ["override", "deserializer"])
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_failed_restore_does_not_publish_saved_decisions(
+        self, source: str, cancel: bool
+    ) -> None:
+        entered = asyncio.Event()
+        restoring = False
+
+        async def enabled(*_: Any) -> bool:
+            if restoring and cancel:
+                entered.set()
+                await asyncio.Event().wait()
+            return not restoring
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_text_message(label)]]),
+            )
+            for label in ["A", "B"]
+        ]
+        left = a.as_tool("delegate", "work", needs_approval=True, is_enabled=enabled)
+        right = b.as_tool("delegate", "work", needs_approval=True, is_enabled=False)
+        root = Agent[Any](
+            name="root",
+            tools=[left, right, b.as_tool("extra", "B", is_enabled=False)],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("delegate", '{"input":"go"}', call_id="id")]
+                    for _ in range(2)
+                ]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg, context={})).to_state()
+        state.approve(state.get_interruptions()[0])
+        saved = state.to_string()
+        wrapper: RunContextWrapper[Any] = RunContextWrapper(context={})
+        original = wrapper.usage
+        restoring = True
+        right.is_enabled = True
+
+        async def restore() -> None:
+            if source == "override":
+                await RunState.from_string(root, saved, context_override=wrapper)
+            else:
+                await RunState.from_string(root, saved, context_deserializer=lambda _: wrapper)
+
+        if cancel:
+            task = asyncio.create_task(restore())
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(UserError, match="original SDK|different agent tool target"):
+                await restore()
+        root.tools = [right]
+        assert wrapper.usage is original
+        fresh = await Runner.run(root, "fresh", context=wrapper, run_config=cfg)
+        assert [i.tool_name for i in fresh.interruptions] == ["delegate"]
+        assert isinstance(b.model, ScriptedModel)
+        assert not b.model.calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["fail", "cancel", "shared", "separate"])
+    async def test_caller_wrappers_are_updated_only_after_all_children_restore(
+        self, mode: str
+    ) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def act() -> str:
+            calls.append("act")
+            return "ok"
+
+        @function_tool(name_override="act", needs_approval=True)
+        def other() -> str:
+            return "other"
+
+        sides = ("east", "west")
+        east, west = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                tools=[act],
+                model=ScriptedModel(
+                    [[get_function_tool_call("act", "{}", call_id=k)] for k in (side, "fresh")]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for side in sides
+        ]
+        root = Agent[Any](
+            name="parent",
+            tools=[east.as_tool("east", "work"), west.as_tool("west", "work")],
+            model=ScriptedModel(
+                [
+                    [
+                        get_function_tool_call(side, '{"input":"go"}', call_id="to-" + side)
+                        for side in sides
+                    ]
+                ]
+            ),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", context={}, run_config=cfg)).to_state()
+        for item in state.get_interruptions():
+            state.approve(item, always_approve=True)
+        saved = state.to_string()
+        wrappers: list[RunContextWrapper[Any]] = []
+
+        def restore(data: Mapping[str, Any]) -> RunContextWrapper[Any]:
+            if mode == "shared" and wrappers:
+                return wrappers[0]
+            wrappers.append(RunContextWrapper(context=dict(data)))
+            return wrappers[-1]
+
+        reached = asyncio.Event()
+
+        async def suspend(*_: Any) -> bool:
+            reached.set()
+            await asyncio.Event().wait()
+            return True
+
+        if mode == "cancel":
+            west.tools = [replace(act, is_enabled=suspend)]
+            task = asyncio.create_task(
+                RunState.from_string(root, saved, context_deserializer=restore)
+            )
+            await asyncio.wait_for(reached.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif mode == "fail":
+            west.tools = [other]
+            with pytest.raises(UserError):
+                await RunState.from_string(root, saved, context_deserializer=restore)
+        else:
+            restored = await RunState.from_string(root, saved, context_deserializer=restore)
+            assert restored._context is wrappers[0]
+            if mode == "separate":
+                assert wrappers[1].is_tool_approved("act", "east") is True
+                return
+
+        fresh = await Runner.run(
+            east, "another", run_config=cfg, context=wrappers[0 if mode == "shared" else 1]
+        )
+        assert [i.tool_name for i in fresh.interruptions] == ["act"]
+        assert not calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("concurrent", [True, False])
+    async def test_restore_rechecks_completed_invocations_and_usage(self, concurrent: bool) -> None:
+        from agents.usage import Usage
+
+        @function_tool
+        def prepare() -> str:
+            return "ok"
+
+        @function_tool(needs_approval=True)
+        def act() -> str:
+            return "done"
+
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def choose(*_: Any) -> bool:
+            entered.set()
+            await release.wait()
+            return True
+
+        a, b = [
+            SandboxAgent[Any](name="worker", capabilities=[Memory(read=None)]) for _ in range(2)
+        ]
+        root = Agent[Any](
+            name="root",
+            tools=[a.as_tool("east", "east"), b.as_tool("west", "west"), act],
+            model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="call")]]),
+        )
+        cfg = RunConfig(tracing_disabled=True)
+        saved = (await Runner.run(root, "go", run_config=cfg)).to_state().to_string()
+        prior = Agent[Any](
+            name="prior",
+            tools=[prepare],
+            model=ScriptedModel([[get_function_tool_call("prepare", "{}", call_id="prior")]]),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        supplied = (await Runner.run(prior, "first", context={}, run_config=cfg)).context_wrapper
+        act.is_enabled = choose
+        task = asyncio.create_task(RunState.from_string(root, saved, context_override=supplied))
+        await asyncio.wait_for(entered.wait(), 3)
+        if concurrent:
+            standalone = Agent[Any](
+                name="standalone",
+                model=ScriptedModel(
+                    [[get_text_message("ok")]], default_usage=Usage(requests=1, total_tokens=123)
+                ),
+            )
+            result = await Runner.run(standalone, "independent", context=supplied, run_config=cfg)
+            tokens = result.context_wrapper.usage.total_tokens
+            release.set()
+            with pytest.raises(UserError, match="Caller context changed"):
+                await task
+            assert result.context_wrapper.usage.total_tokens == tokens
+            assert result.to_state().to_json()["context"]["usage"]["total_tokens"] == tokens
+        else:
+            release.set()
+            assert (await task)._context is supplied
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("changed", [False, True])
+    @pytest.mark.parametrize("converted", [False, True])
+    async def test_discovery_cannot_transfer_an_unvalidated_grant(
+        self, changed: bool, converted: bool
+    ) -> None:
+        from pydantic import TypeAdapter
+
+        contexts: list[RunContextWrapper[Any]] = []
+        active = "a"
+        adapter = TypeAdapter(RunContextWrapper[Any])
+
+        def enabled(ctx: RunContextWrapper[Any], agent: Agent[Any]) -> bool:
+            contexts.append(adapter.validate_json(adapter.dump_json(ctx)) if converted else ctx)
+            return active == "a"
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_text_message(s)]]),
+            )
+            for s in ["a", "b"]
+        ]
+        left = a.as_tool("work", "work", needs_approval=True, is_enabled=enabled)
+        right = b.as_tool("work", "work", needs_approval=True, is_enabled=lambda *_: active == "b")
+        parent = Agent[Any](
+            name="parent",
+            tools=[left, right, b.as_tool("extra", "work", is_enabled=False)],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("work", '{"input":"go"}', call_id="work")]
+                    for _ in range(2)
+                ]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(parent, "start", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0])
+        saved = state.to_string()
+        contexts.clear()
+        if changed:
+            active = "b"
+            with pytest.raises(UserError):
+                await RunState.from_string(parent, saved)
+        else:
+            restored = await RunState.from_string(parent, saved)
+            assert restored._context is not None
+            assert restored._context.is_tool_approved("work", "work") is True
+
+        active = "b"
+        parent.tools = [right]
+        fresh = await Runner.run(parent, "new", context=contexts[0], run_config=cfg)
+        assert [i.tool_name for i in fresh.interruptions] == ["work"]
+        assert isinstance(b.model, ScriptedModel)
+        assert not b.model.calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "sticky, query, reject_first",
+        [
+            (False, "u", False),
+            (True, "u", False),
+            (True, "u2", False),
+            (True, "future", False),
+            (True, "u2", True),
+            (True, "future", True),
+        ],
+    )
+    async def test_completed_approval_can_enable_pending_delegate(
+        self, sticky: bool, query: str, reject_first: bool
+    ) -> None:
+        from pydantic import TypeAdapter
+
+        observed: list[RunContextWrapper[Any]] = []
+
+        @function_tool(needs_approval=True)
+        def unlock() -> str:
+            return "ok"
+
+        def unlocked(context: RunContextWrapper[Any], agent: Agent[Any]) -> bool:
+            observed.append(context)
+            return context.is_tool_approved("unlock", query) is True
+
+        east, west = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_text_message(label)]]),
+            )
+            for label in ("east", "west")
+        ]
+        root = Agent[Any](
+            name="parent",
+            tools=[
+                unlock,
+                east.as_tool("east", "east", is_enabled=unlocked, needs_approval=True),
+                west.as_tool("west", "west"),
+            ],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("unlock", "{}", call_id="u")],
+                    *(
+                        [[get_function_tool_call("unlock", "{}", call_id="u2")]]
+                        if query == "u2"
+                        else []
+                    ),
+                    [get_function_tool_call("east", '{"input":"go"}', call_id="d")],
+                    [get_text_message("done")],
+                ]
+            ),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "start", run_config=cfg)).to_state()
+        first = state.get_interruptions()[0]
+        state.approve(first, always_approve=sticky)
+        if reject_first:
+            state.reject(first)
+        state = (await Runner.run(root, state, run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0])
+        observed.clear()
+        restored = await RunState.from_string(root, state.to_string())
+        adapter = TypeAdapter(RunContextWrapper[Any])
+        assert observed
+        for wrapper in observed:
+            if reject_first:
+                assert wrapper.is_tool_approved("unlock", "u") is False
+            assert wrapper.is_tool_approved("unlock", "future") is None
+            copied = adapter.validate_json(adapter.dump_json(wrapper))
+            assert copied.is_tool_approved("unlock", "future") is None
+        result = await Runner.run(root, restored, run_config=cfg)
+        assert result.final_output == "done"
+        assert isinstance(east.model, ScriptedModel)
+        assert len(east.model.calls) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("convert", [False, True])
+    async def test_disabled_new_peer_does_not_inherit_inactive_gateway_default(
+        self, convert: bool
+    ) -> None:
+        from pydantic import TypeAdapter
+
+        @function_tool(needs_approval=True)
+        def pause() -> str:
+            return "ok"
+
+        @function_tool(needs_approval=True, is_enabled=False)
+        def work(input: str) -> str:
+            return "unexpected"
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_text_message(label)]]),
+            )
+            for label in ("a", "b")
+        ]
+        waiting = Agent[Any](
+            name="waiting",
+            tools=[pause],
+            model=ScriptedModel([[get_function_tool_call("pause", "{}", call_id="pause")]]),
+            tool_use_behavior="stop_on_first_tool",
+        )
+
+        def gateway(delegate: FunctionTool) -> Agent[Any]:
+            return Agent[Any](
+                name="parent",
+                hooks=AgentHooks(),
+                tools=[delegate],
+                handoffs=[waiting],
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call("work", '{"input":"go"}', call_id="first")],
+                        [get_handoff_tool_call(waiting, call_id="next")],
+                        [get_function_tool_call("work", '{"input":"go"}', call_id="later")],
+                        [get_text_message("end")],
+                    ]
+                ),
+            )
+
+        original = a.as_tool("work", "work", needs_approval=True)
+        east, west = gateway(original), gateway(b.as_tool("work", "work", needs_approval=True))
+        root = Agent[Any](
+            name="root",
+            handoffs=[
+                handoff(east, tool_name_override="east"),
+                handoff(west, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(east, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "start", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=True)
+        saved = (await Runner.run(root, state, run_config=cfg)).to_state().to_string()
+        east.tools.append(work)
+        restored = await RunState.from_string(root, saved)
+        restored.approve(restored.get_interruptions()[0])
+        wrapper = (await Runner.run(root, restored, run_config=cfg)).context_wrapper
+        if convert:
+            adapter = TypeAdapter(RunContextWrapper[Any])
+            wrapper = adapter.validate_json(adapter.dump_json(wrapper))
+        original.is_enabled = False
+        work.is_enabled = True
+        fresh = await Runner.run(east, "fresh", run_config=cfg, context=wrapper)
+        assert [i.tool_name for i in fresh.interruptions] == ["work"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["exact", "standing", "denied_default"])
+    async def test_discovery_can_inspect_pending_grant_without_exporting_it(
+        self, mode: str
+    ) -> None:
+        from pydantic import TypeAdapter
+
+        adapter = TypeAdapter(RunContextWrapper[Any])
+        captured: list[RunContextWrapper[Any]] = []
+        inspect = False
+
+        def enabled(ctx: RunContextWrapper[Any], owner: Agent[Any]) -> bool:
+            if not ctx.context.get("pending"):
+                return True
+            if inspect:
+                captured.extend([ctx, adapter.validate_json(adapter.dump_json(ctx))])
+            return (
+                ctx.is_tool_approved("east", "d") is True
+                and ctx.get_rejection_message("east", "d") is None
+            )
+
+        east, west = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_text_message(label)]]),
+            )
+            for label in ("east", "west")
+        ]
+        root = Agent[Any](
+            name="parent",
+            tools=[
+                east.as_tool("east", "east", is_enabled=enabled, needs_approval=True),
+                west.as_tool("west", "west"),
+            ],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("east", '{"input":"go"}', call_id="d")],
+                    [get_text_message("done")],
+                ]
+            ),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        paused = await Runner.run(root, "go", context={}, run_config=cfg)
+        paused.context_wrapper.context["pending"] = True
+        state = paused.to_state()
+        request = state.get_interruptions()[0]
+        if mode == "denied_default":
+            state.reject(request, always_reject=True, rejection_message="default denied")
+        state.approve(request, always_approve=mode == "standing")
+        inspect = True
+        restored = await RunState.from_string(root, state.to_string())
+        inspect = False
+        assert captured
+        assert all(wrapper.is_tool_approved("east", "d") is not True for wrapper in captured)
+        assert (await Runner.run(root, restored, run_config=cfg)).final_output == "done"
+
+    @pytest.mark.asyncio
+    async def test_gateway_delegating_back_to_root_keeps_its_session(self) -> None:
+        from agents.sandbox.capabilities import Shell
+        from agents.sandbox.types import ExecResult
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = True
+
+        workers = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None), Shell(configure_tools=configure)],
+                model=ScriptedModel(
+                    [[get_function_tool_call("exec_command", '{"cmd":"pwd"}', call_id="task")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        sessions = [
+            scripted_sandbox_session(
+                [{"method": "exec", "result": ExecResult(stdout=label, stderr=b"", exit_code=0)}]
+            )
+            for label in (b"east", b"west")
+        ]
+        root = Agent[Any](name="root")
+
+        def gateway(index: int) -> Agent[Any]:
+            cfg = RunConfig(
+                tracing_disabled=True, sandbox=SandboxRunConfig(session=sessions[index])
+            )
+            return Agent(
+                name="gateway",
+                tools=[root.as_tool("act", "work", failure_error_function=None, run_config=cfg)],
+                model=ScriptedModel(
+                    [[get_function_tool_call("act", '{"input":"go"}', call_id="go")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        east, west = gateway(0), gateway(1)
+        root.handoffs = [
+            handoff(w, tool_name_override=k)
+            for w, k in zip([east, west, *workers], ["east", "west", "one", "two"], strict=True)
+        ]
+        root.model = ScriptedModel(
+            [
+                [get_handoff_tool_call(east, "east", call_id="e")],
+                [get_handoff_tool_call(workers[0], "one", call_id="o")],
+            ]
+        )
+        cfg = RunConfig(tracing_disabled=True)
+        state = (await Runner.run(root, "start", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0])
+        saved = state.to_string()
+        root.handoffs.reverse()
+        restored = await RunState.from_string(root, saved)
+        await Runner.run(root, restored, run_config=cfg)
+        assert [s.remaining_steps for s in sessions] == [0, 1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replace", [False, True])
+    async def test_standing_delegate_approval_on_return_to_root(self, replace: bool) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def act(input: str) -> str:
+            calls.append("local")
+            return input
+
+        @function_tool(needs_approval=True)
+        def pause() -> str:
+            calls.append("pause")
+            return "ok"
+
+        a = SandboxAgent[Any](
+            name="worker",
+            capabilities=[Memory(read=None)],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("act", '{"input":"go"}', call_id="first")],
+                    [get_function_tool_call("pause", "{}", call_id="pause")],
+                    [get_function_tool_call("act", '{"input":"go"}', call_id="later")],
+                    [get_text_message("done")],
+                ]
+            ),
+        )
+        b = a.clone()
+        root = Agent[Any](
+            name="root",
+            model=ScriptedModel(
+                [
+                    [get_handoff_tool_call(a, "left", call_id="go")],
+                    [get_text_message("original")],
+                    [get_text_message("original")],
+                ]
+            ),
+            handoffs=[
+                handoff(a, tool_name_override="left"),
+                handoff(b, tool_name_override="right"),
+            ],
+        )
+        a.tools = [
+            root.as_tool("act", "work", needs_approval=True, failure_error_function=None),
+            pause,
+        ]
+        b.tools = list(a.tools)
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "start", run_config=cfg)).to_state()
+        assert [i.tool_name for i in state.get_interruptions()] == ["act"]
+        state.approve(state.get_interruptions()[0], always_approve=True)
+        result = await Runner.run(root, state, run_config=cfg)
+        assert [i.tool_name for i in result.interruptions] == ["pause"]
+        saved = result.to_state().to_string()
+        root.handoffs.reverse()
+        if replace:
+            a.tools = b.tools = [act, pause]
+            with pytest.raises(UserError, match="original SDK"):
+                await RunState.from_string(root, saved)
+            assert not calls
+            return
+        restored = await RunState.from_string(root, saved)
+        restored.approve(restored.get_interruptions()[0])
+        final = await Runner.run(root, restored, run_config=cfg)
+        assert final.final_output == "done"
+        assert calls == ["pause"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("source", ["capability", "switched_session"])
+    async def test_paused_child_keeps_original_delegate(self, stream: bool, source: str) -> None:
+        from agents.sandbox.capabilities import Shell
+        from agents.sandbox.types import ExecResult
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = True
+
+        sessions = [
+            scripted_sandbox_session(
+                [{"method": "exec", "result": ExecResult(stdout=label, stderr=b"", exit_code=0)}]
+            )
+            for label in (b"east", b"other")
+        ]
+        child = SandboxAgent[Any](
+            name="child",
+            capabilities=[Shell(configure_tools=configure)],
+            model=ScriptedModel(
+                [[get_function_tool_call("exec_command", '{"cmd":"pwd"}', call_id="act")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+
+        def wrapper(index: int) -> FunctionTool:
+            return child.as_tool(
+                "delegate",
+                "work",
+                failure_error_function=None,
+                run_config=RunConfig(
+                    tracing_disabled=True, sandbox=SandboxRunConfig(session=sessions[index])
+                ),
+            )
+
+        original = wrapper(0)
+
+        class Plugin(Capability):
+            type: str = "plugin"
+
+            def tools(self) -> list[Tool]:
+                return [original]
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                capabilities=[Memory(read=None), *([Plugin()] if source == "capability" else [])],
+                tools=[] if source == "capability" else [original],
+                model=ScriptedModel(
+                    [[get_function_tool_call("delegate", '{"input":"go"}', call_id="d")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+
+        async def run(value: Any) -> Any:
+            if not stream:
+                return await Runner.run(root, value, run_config=cfg)
+            result = Runner.run_streamed(root, value, run_config=cfg)
+            async for _ in result.stream_events():
+                pass
+            return result
+
+        state = (await run("go")).to_state()
+        if source == "switched_session":
+            state = await RunState.from_string(root, state.to_string())
+            a.tools = b.tools = [wrapper(1)]
+            with pytest.raises(UserError, match="agent tool registration"):
+                await run(state)
+            assert [s.remaining_steps for s in sessions] == [1, 1]
+            a.tools = b.tools = [original]
+        for _ in range(2):
+            state = (await run(state)).to_state()
+            assert [i.tool_name for i in state.get_interruptions()] == ["exec_command"]
+        state.approve(state.get_interruptions()[0])
+        assert not (await run(state)).interruptions
+        assert [s.remaining_steps for s in sessions] == [0, 1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode", ["same", "disabled", "replace", "replace_live", "edit", "duplicate_on_load"]
+    )
+    async def test_nested_memory_root_binds_delegate(self, mode: str) -> None:
+        from agents.sandbox.capabilities import Shell
+        from agents.sandbox.types import ExecResult
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = True
+
+        sessions = [
+            scripted_sandbox_session(
+                [{"method": "exec", "result": ExecResult(stdout=label, stderr=b"", exit_code=0)}]
+            )
+            for label in (b"east", b"west")
+        ]
+        root, peer = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                capabilities=[Memory(read=None), Shell(configure_tools=configure)],
+                model=ScriptedModel([[action]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for action in [
+                get_function_tool_call("delegate", '{"input":"go"}', call_id="start"),
+                get_function_tool_call("exec_command", '{"cmd":"pwd"}', call_id="action"),
+            ]
+        ]
+        gate = Agent[Any](
+            name="gate",
+            handoffs=[
+                handoff(root, tool_name_override="back", is_enabled=False),
+                handoff(peer, tool_name_override="work"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(peer, "work", call_id="go")]]),
+        )
+
+        def wrapper(index: int) -> FunctionTool:
+            return gate.as_tool(
+                "delegate",
+                "work",
+                run_config=RunConfig(
+                    tracing_disabled=True, sandbox=SandboxRunConfig(session=sessions[index])
+                ),
+                failure_error_function=None,
+            )
+
+        original, other = wrapper(0), wrapper(1)
+        other.is_enabled = False
+        root.tools = peer.tools = [original, other] if mode == "disabled" else [original]
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "begin", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0])
+        if mode == "disabled":
+            with pytest.raises(UserError, match="distinct tool names"):
+                state.to_string()
+        elif mode == "duplicate_on_load":
+            saved = state.to_string()
+            root.tools = peer.tools = [original, other]
+            with pytest.raises(UserError, match="original SDK|distinct tool names"):
+                await RunState.from_string(root, saved)
+        else:
+            if mode != "replace_live":
+                state = await RunState.from_string(root, state.to_string(strict_context=True))
+            if mode == "same":
+                done = await Runner.run(root, state, run_config=cfg)
+                assert not done.interruptions
+                assert [s.remaining_steps for s in sessions] == [0, 1]
+                return
+            if mode == "edit":
+                original.on_invoke_tool = other.on_invoke_tool
+            else:
+                other.is_enabled = True
+                root.tools = peer.tools = [other]
+            with pytest.raises(UserError, match="agent tool registration|original SDK"):
+                await Runner.run(root, state, run_config=cfg)
+        assert [s.remaining_steps for s in sessions] == [1, 1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("approve_first", [False, True])
+    @pytest.mark.parametrize("back", [False, True])
+    async def test_child_memory_graph_links_parent_request(
+        self, approve_first: bool, back: bool
+    ) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def act() -> str:
+            calls.append("peer")
+            return "ok"
+
+        peer = SandboxAgent[Any](
+            name="worker",
+            tools=[act],
+            capabilities=[Memory(read=None)],
+            model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="execute")]]),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        root = SandboxAgent[Any](
+            name="worker",
+            capabilities=[Memory(read=None)],
+            model=ScriptedModel(
+                [[get_function_tool_call("delegate", '{"input":"go"}', call_id="delegate")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        gate = Agent[Any](
+            name="gate",
+            handoffs=[
+                *([handoff(root, tool_name_override="back", is_enabled=False)] if back else []),
+                handoff(peer, tool_name_override="work"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(peer, "work", call_id="go")]]),
+        )
+        root.tools = [gate.as_tool("delegate", "Work", failure_error_function=None)]
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "begin", run_config=cfg)).to_state()
+        if approve_first:
+            state.approve(state.get_interruptions()[0])
+        saved = state.to_string()
+        legacy = json.loads(saved)
+        child = legacy["last_processed_response"]["functions"][0]["agent_run_state"]
+        if back:
+            for part in (legacy, child):
+                del part["memory_agent_identities_v1"]
+                del part["mcp_approval_agents"]
+                part["$schemaVersion"] = "1.26"
+            with pytest.raises(UserError, match="original SDK"):
+                await RunState.from_json(root, legacy)
+        else:
+            assert all("memory_agent_identities_v1" not in part for part in (legacy, child))
+        restored = await RunState.from_string(root, saved)
+        if not approve_first:
+            restored.approve(restored.get_interruptions()[0])
+        result = await Runner.run(root, restored, run_config=cfg)
+        assert not result.interruptions
+        assert calls == ["peer"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("saved", [False, True])
+    @pytest.mark.parametrize(
+        "switch",
+        [
+            "never",
+            "before",
+            "disabled",
+            "after",
+            "return",
+            "return_saved",
+            "return_peer",
+            "return_peer_saved",
+            "selected",
+            "selected_saved",
+            "selected_changed",
+            "selected_changed_saved",
+        ],
+    )
+    @pytest.mark.parametrize("sticky", [False, True])
+    async def test_reconstructed_invoker_is_bound_after_discovery(
+        self, saved: bool, switch: str, sticky: bool
+    ) -> None:
+        calls: list[str] = []
+        enabled = True
+        available = True
+
+        def graph(restoring: bool = False) -> Agent[Any]:
+            @function_tool(needs_approval=True)
+            def act() -> str:
+                calls.append("other")
+                return "no"
+
+            def handler(label: str) -> FunctionTool:
+                @function_tool(needs_approval=True, name_override="act")
+                def chosen() -> str:
+                    calls.append(label)
+                    return "ok"
+
+                return chosen
+
+            chosen = handler("approved")
+            original = (
+                handler("other").on_invoke_tool
+                if switch.startswith("selected_changed")
+                else act.on_invoke_tool
+            )
+
+            def choose(*_: Any) -> bool:
+                if available or switch.startswith("selected"):
+                    act.on_invoke_tool = chosen.on_invoke_tool if enabled else original
+                return available
+
+            @function_tool(name_override="act", needs_approval=True, is_enabled=False)
+            def peer() -> str:
+                calls.append("peer")
+                return "no"
+
+            act.is_enabled = choose
+            a, b = [
+                SandboxAgent[Any](
+                    name="worker",
+                    capabilities=[Memory(read=None)],
+                    tools=[act, peer] if switch.startswith("return_peer") else [act],
+                    model=ScriptedModel(
+                        [
+                            [
+                                get_function_tool_call(
+                                    "act", "{}", call_id="next" if restoring else "work"
+                                )
+                            ],
+                            [get_text_message("done")],
+                        ]
+                    ),
+                    tool_use_behavior="run_llm_again" if sticky else "stop_on_first_tool",
+                )
+                for _ in range(2)
+            ]
+            return Agent(
+                name="root",
+                handoffs=[
+                    handoff(a, tool_name_override="east"),
+                    handoff(b, tool_name_override="west"),
+                ],
+                model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+            )
+
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(graph(), "go", run_config=cfg)).to_state()
+        if saved:
+            state.approve(state.get_interruptions()[0], always_approve=sticky)
+        root = graph(restoring=True)
+        snapshot = state.to_string()
+        if switch in ("before", "disabled"):
+            enabled = False
+            if switch == "disabled":
+                available = False
+                unavailable = await RunState.from_string(root, snapshot)
+                snapshot = unavailable.to_string()
+                available = True
+            with pytest.raises(UserError, match="different local tool handler"):
+                changed = await RunState.from_string(root, snapshot)
+                if not saved:
+                    changed.approve(changed.get_interruptions()[0], always_approve=sticky)
+                await Runner.run(root, changed, run_config=cfg)
+            assert not calls
+            return
+        available = not switch.startswith(("return", "selected"))
+        restored = await RunState.from_string(root, snapshot)
+        if switch.endswith("_saved"):
+            restored = await RunState.from_string(root, restored.to_string())
+        available = True
+        if not saved:
+            restored.approve(restored.get_interruptions()[0], always_approve=sticky)
+        if switch == "after" or switch.startswith("selected_changed"):
+            enabled = False
+            with pytest.raises(UserError, match="different local tool handler"):
+                await Runner.run(root, restored, run_config=cfg)
+            assert not calls
+        else:
+            resumed = await Runner.run(root, restored, run_config=cfg)
+            if sticky and switch.startswith("return_peer"):
+                assert calls == ["approved"]
+                assert [i.tool_name for i in resumed.interruptions] == ["act"]
+                return
+            assert not resumed.interruptions
+            assert calls == ["approved"] * (2 if sticky else 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("copy_tool", [False, True])
+    @pytest.mark.parametrize("sibling", [False, True])
+    async def test_disabled_public_registration_between_resumes(
+        self, copy_tool: bool, sibling: bool
+    ) -> None:
+        calls: list[str] = []
+        stage = "initial"
+
+        def graph() -> Agent[Any]:
+            @function_tool(needs_approval=True)
+            def act() -> str:
+                calls.append("original")
+                return "ok"
+
+            @function_tool(name_override="act", needs_approval=True)
+            def chosen() -> str:
+                calls.append("chosen")
+                return "ok"
+
+            @function_tool(needs_approval=True)
+            def pause() -> str:
+                calls.append("pause")
+                return "ok"
+
+            def choose(*_: Any) -> bool:
+                if not copy_tool and stage != "load":
+                    act.on_invoke_tool = chosen.on_invoke_tool
+                return stage in ("initial", "enabled")
+
+            act.is_enabled = choose
+            tools: list[Tool] = [act, pause]
+            if copy_tool:
+                tools.append(replace(act, is_enabled=False))
+            actions = [get_function_tool_call("act", "{}", call_id="work")]
+            if sibling:
+                actions.append(get_function_tool_call("pause", "{}", call_id="sibling"))
+            a, b = [
+                SandboxAgent[Any](
+                    name="worker",
+                    capabilities=[Memory(read=None)],
+                    tools=tools,
+                    model=ScriptedModel(
+                        ([actions] if stage == "initial" else []) + [[get_text_message("done")]]
+                    ),
+                )
+                for _ in range(2)
+            ]
+            return Agent(
+                name="root",
+                handoffs=[
+                    handoff(a, tool_name_override="east"),
+                    handoff(b, tool_name_override="west"),
+                ],
+                model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+            )
+
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(graph(), "go", run_config=cfg)).to_state()
+        stage = "load"
+        root = graph()
+        state = await RunState.from_string(root, state.to_string())
+        if sibling:
+            state.approve(state.get_interruptions()[1])
+        stage = "disabled"
+        state = (await Runner.run(root, state, run_config=cfg)).to_state()
+        assert [i.tool_name for i in state.get_interruptions()] == ["act"]
+        state.approve(state.get_interruptions()[0])
+        stage = "enabled"
+        state.to_string()
+        result = await Runner.run(root, state, run_config=cfg)
+        assert not result.interruptions
+        assert calls == (["pause"] if sibling else []) + ["original" if copy_tool else "chosen"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("save", [False, True])
+    @pytest.mark.parametrize("switch", [False, True])
+    @pytest.mark.parametrize("sticky", [False, True])
+    @pytest.mark.parametrize(
+        "alias",
+        ["none", "delegate", "local", "same_factory", "retained", "live_factory", "new_factory"],
+    )
+    async def test_capability_selection_on_rebind(
+        self, save: bool, switch: bool, sticky: bool, alias: str
+    ) -> None:
+        calls: list[str] = []
+        alternate = True
+        first = True
+        original: tuple[FunctionTool, FunctionTool] | None = None
+
+        class Pick(Capability):
+            type: str = "pick"
+
+            def tools(self) -> list[Tool]:
+                nonlocal original
+
+                @function_tool(needs_approval=True)
+                def act() -> str:
+                    calls.append("other")
+                    return "other"
+
+                @function_tool(name_override="act", needs_approval=True)
+                def chosen() -> str:
+                    calls.append("chosen")
+                    return "ok"
+
+                if alias.endswith("_factory"):
+
+                    def make(label: str) -> FunctionTool:
+                        @function_tool(name_override="act", needs_approval=True)
+                        def run() -> str:
+                            calls.append(label)
+                            return label
+
+                        return run
+
+                    chosen, act = make("chosen"), make("other")
+                if alias == "live_factory":
+                    if original is None:
+                        original = chosen, act
+                    chosen, act = original
+                if (
+                    (first and alias in ("local", "same_factory"))
+                    or alias in ("retained", "live_factory")
+                    or (not first and alias == "new_factory")
+                ):
+                    chosen.is_enabled = alternate
+                    act.is_enabled = not alternate
+                    return [chosen, act]
+                return [chosen if alternate else act]
+
+        a, b = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                capabilities=[Memory(read=None), Pick()],
+                tools=[Agent[Any](name="disabled").as_tool("act", "act", is_enabled=False)]
+                if alias == "delegate"
+                else [],
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="work")]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=sticky)
+        alternate = not switch
+        first = False
+        if save:
+            state = await RunState.from_string(root, state.to_string())
+        if switch or alias in ("same_factory", "new_factory"):
+            with pytest.raises(UserError, match="different local tool handler"):
+                await Runner.run(root, state, run_config=cfg)
+            assert not calls
+        else:
+            await Runner.run(root, state, run_config=cfg)
+            assert calls == ["chosen"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("change", [False, True])
+    async def test_restored_memory_invoker_after_an_intervening_handoff(self, change: bool) -> None:
+        calls: list[str] = []
+        alternate = True
+
+        def graph(resume: bool) -> Agent[Any]:
+            @function_tool(needs_approval=True)
+            def act() -> str:
+                calls.append("default")
+                return "default"
+
+            @function_tool(name_override="act", needs_approval=True)
+            def chosen() -> str:
+                calls.append("chosen")
+                return "ok"
+
+            initial = act.on_invoke_tool
+
+            def select(*args: Any) -> bool:
+                act.on_invoke_tool = chosen.on_invoke_tool if alternate else initial
+                return True
+
+            act.is_enabled = select
+
+            @function_tool(needs_approval=True)
+            def pause() -> str:
+                return "ok"
+
+            wait: Agent[Any] = Agent(name="wait", tools=[pause])
+            a, b = [
+                SandboxAgent[Any](
+                    name="worker",
+                    hooks=AgentHooks(),
+                    capabilities=[Memory(read=None)],
+                    tools=[act],
+                    handoffs=[wait],
+                    model=ScriptedModel(
+                        (
+                            []
+                            if resume
+                            else [
+                                [get_function_tool_call("act", "{}", call_id="a")],
+                                [get_handoff_tool_call(wait, call_id="out")],
+                            ]
+                        )
+                        + [
+                            [get_function_tool_call("act", "{}", call_id="b")],
+                            [get_text_message("done")],
+                        ]
+                    ),
+                )
+                for _ in range(2)
+            ]
+            wait.handoffs = [handoff(a, tool_name_override="back")]
+            wait.model = ScriptedModel(
+                ([] if resume else [[get_function_tool_call("pause", "{}", call_id="pause")]])
+                + [[get_handoff_tool_call(a, "back", call_id="return")]]
+            )
+            return Agent(
+                name="root",
+                handoffs=[
+                    handoff(a, tool_name_override="east"),
+                    handoff(b, tool_name_override="west"),
+                ],
+                model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="start")]]),
+            )
+
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        root = graph(False)
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=True)
+        state = (await Runner.run(root, state, run_config=cfg)).to_state()
+        assert [i.tool_name for i in state.get_interruptions()] == ["pause"]
+        root = graph(True)
+        state = await RunState.from_string(root, state.to_string())
+        state = await RunState.from_string(root, state.to_string())
+        state.approve(state.get_interruptions()[0])
+        alternate = not change
+        result = await Runner.run(root, state, run_config=cfg)
+        assert calls == (["chosen"] if change else ["chosen", "chosen"])
+        assert bool(result.interruptions) is change
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("saved", [False, True])
+    @pytest.mark.parametrize("hooked", [False, True])
+    async def test_enclosing_routes_keep_a_shared_leaf_session(
+        self, saved: bool, hooked: bool
+    ) -> None:
+        from agents.sandbox.capabilities import Shell
+        from agents.sandbox.types import ExecResult
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = True
+
+        leaf = SandboxAgent[Any](
+            name="worker",
+            hooks=AgentHooks(),
+            capabilities=[Memory(read=None), Shell(configure_tools=configure)],
+            model=ScriptedModel(
+                [[get_function_tool_call("exec_command", '{"cmd":"pwd"}', call_id="c")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        other = leaf.clone(hooks=AgentHooks())
+        sessions = [
+            scripted_sandbox_session(
+                [{"method": "exec", "result": ExecResult(stdout=label, stderr=b"", exit_code=0)}]
+            )
+            for label in [b"east", b"west"]
+        ]
+
+        def gate(index: int) -> Agent[Any]:
+            cfg = RunConfig(
+                tracing_disabled=True, sandbox=SandboxRunConfig(session=sessions[index])
+            )
+            wrapper = leaf.as_tool("delegate", "work", run_config=cfg, failure_error_function=None)
+            return Agent(
+                name="gate",
+                hooks=AgentHooks() if hooked else None,
+                tools=[wrapper],
+                model=ScriptedModel(
+                    [[get_function_tool_call("delegate", '{"input":"go"}', call_id="act")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        a, b = gate(0), gate(1)
+        router: Agent[Any] = Agent(
+            name="router",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="hand")]]),
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[
+                router.as_tool("route", "work", failure_error_function=None),
+                other.as_tool("other", "work"),
+            ],
+            model=ScriptedModel(
+                [[get_function_tool_call("route", '{"input":"go"}', call_id="work")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=config)).to_state()
+        if saved:
+            state.approve(state.get_interruptions()[0])
+        payload = state.to_string()
+        router.handoffs.reverse()
+        restored = await RunState.from_string(root, payload)
+        if not saved:
+            restored.approve(restored.get_interruptions()[0])
+        done = await Runner.run(root, restored, run_config=config)
+        assert not done.interruptions
+        assert [session.remaining_steps for session in sessions] == [0, 1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("save", [True, False])
+    @pytest.mark.parametrize("partial", [True, False])
+    @pytest.mark.parametrize("reverse", [True, False])
+    async def test_returning_sibling_requests_keep_separate_owners(
+        self, save: bool, partial: bool, reverse: bool
+    ) -> None:
+        workers = [
+            SandboxAgent[Any](
+                name="worker",
+                instructions=side,
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_text_message(side)]]),
+            )
+            for side in ("east", "west")
+        ]
+
+        def request(name: str, call_id: str) -> Any:
+            return get_function_tool_call(name, '{"input":"go"}', call_id=call_id)
+
+        calls = [request("east", "shared"), request("route", "other")]
+        if reverse:
+            calls.reverse()
+        root: Agent[Any] = Agent(
+            name="root",
+            model=ScriptedModel([calls, [request("west", "shared")]]),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        router: Agent[Any] = Agent(
+            name="router",
+            handoffs=[root],
+            model=ScriptedModel([[get_handoff_tool_call(root, call_id="back")]]),
+        )
+        root.tools = [
+            router.as_tool("route", "work", failure_error_function=None),
+            workers[0].as_tool("east", "work", needs_approval=True, failure_error_function=None),
+            workers[1].as_tool("west", "work", needs_approval=True, failure_error_function=None),
+        ]
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        items = state.get_interruptions()
+        assert {item.tool_name for item in items} == {"east", "west"}
+        for item in items:
+            if not partial or item.tool_name == "east":
+                state.approve(item)
+        if save:
+            state = await RunState.from_string(root, state.to_string())
+        done = await Runner.run(root, state, run_config=cfg)
+        if partial:
+            state = done.to_state()
+            assert [item.tool_name for item in state.get_interruptions()] == ["west"]
+            if save:
+                state = await RunState.from_string(root, state.to_string())
+            state.approve(state.get_interruptions()[0])
+            done = await Runner.run(root, state, run_config=cfg)
+        assert not done.interruptions
+        assert [len(cast(ScriptedModel, w.model).calls) for w in workers] == [1, 1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("restore", [True, False])
+    async def test_parent_grant_when_a_later_child_pauses(self, restore: bool) -> None:
+        events: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def act() -> str:
+            events.append("act")
+            return "done"
+
+        east, west = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                tools=[act],
+                model=ScriptedModel(
+                    [[get_function_tool_call("act", "{}", call_id=i)] for i in ("a", "b")]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[
+                east.as_tool("east", "work", needs_approval=True, failure_error_function=None),
+                west.as_tool("west", "work"),
+            ],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("east", '{"input":"go"}', call_id="first")],
+                    [get_function_tool_call("east", '{"input":"go"}', call_id="second")],
+                    [get_text_message("done")],
+                ]
+            ),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        result = await Runner.run(root, "go", run_config=cfg)
+        for index, expected in enumerate(["east", "act", "act"]):
+            state = result.to_state()
+            assert [i.tool_name for i in state.get_interruptions()] == [expected]
+            state.approve(state.get_interruptions()[0], always_approve=index == 0)
+            if restore and index == 2:
+                state = await RunState.from_string(root, state.to_string())
+            result = await Runner.run(root, state, run_config=cfg)
+        assert not result.interruptions
+        assert events == ["act", "act"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("save", ["live", "approved", "unanswered"])
+    @pytest.mark.parametrize("reuse_id", [False, True])
+    @pytest.mark.parametrize("streamed", [False, True])
+    async def test_nested_return_handoff_approval_belongs_to_the_child(
+        self, save: str, reuse_id: bool, streamed: bool
+    ) -> None:
+        events: list[str] = []
+
+        def worker(side: str) -> SandboxAgent[Any]:
+            @function_tool
+            def act() -> str:
+                events.append(side)
+                return side
+
+            return SandboxAgent(
+                name="worker",
+                instructions=side,
+                capabilities=[Memory(read=None)],
+                tools=[act],
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="act")]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        root: Agent[Any] = Agent(
+            name="root",
+            model=ScriptedModel(
+                [
+                    [
+                        get_function_tool_call(
+                            name, '{"input":"go"}', call_id="delegation" if reuse_id else name
+                        )
+                    ]
+                    for name in ["route", "east"]
+                ]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        router: Agent[Any] = Agent(
+            name="router",
+            handoffs=[root],
+            model=ScriptedModel([[get_handoff_tool_call(root, call_id="back")]]),
+        )
+        root.tools = [
+            router.as_tool("route", "work", needs_approval=reuse_id, failure_error_function=None),
+            worker("east").as_tool(
+                "east", "work", needs_approval=True, failure_error_function=None
+            ),
+            worker("west").as_tool("west", "work"),
+        ]
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        if reuse_id:
+            assert [item.tool_name for item in state.get_interruptions()] == ["route"]
+            state.approve(state.get_interruptions()[0])
+            state = (await Runner.run(root, state, run_config=cfg)).to_state()
+        assert [item.tool_name for item in state.get_interruptions()] == ["east"]
+        if save == "approved":
+            state.approve(state.get_interruptions()[0])
+        if save != "live":
+            state = await RunState.from_string(root, state.to_string())
+        if save != "approved":
+            state.approve(state.get_interruptions()[0])
+        if streamed:
+            stream = Runner.run_streamed(root, state, run_config=cfg)
+            async for _ in stream.stream_events():
+                pass
+            assert not stream.interruptions
+        else:
+            result = await Runner.run(root, state, run_config=cfg)
+            assert not result.interruptions
+        assert events == ["east"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streamed", [False, True])
+    async def test_nested_gateway_keeps_its_tool_history(self, streamed: bool) -> None:
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            return "ok"
+
+        worker = SandboxAgent[Any](name="worker", capabilities=[Memory(read=None)])
+        wait: Agent[Any] = Agent(name="wait", tools=[check])
+
+        def gate() -> Agent[Any]:
+            return Agent(
+                name="gate",
+                hooks=AgentHooks(),
+                tools=[worker.as_tool("worker", "work")],
+                handoffs=[wait],
+                model_settings=ModelSettings(tool_choice="required"),
+                model=ScriptedModel(
+                    [[get_handoff_tool_call(wait, call_id="out")], [get_text_message("done")]]
+                ),
+            )
+
+        east, west = gate(), gate()
+        wait.handoffs = [handoff(east, tool_name_override="back")]
+        wait.model = ScriptedModel(
+            [
+                [get_function_tool_call("check", "{}", call_id="check")],
+                [get_handoff_tool_call(east, "back", call_id="return")],
+            ]
+        )
+        router: Agent[Any] = Agent(
+            name="router",
+            handoffs=[
+                handoff(east, tool_name_override="east"),
+                handoff(west, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(east, "east", call_id="start")]]),
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[
+                router.as_tool(
+                    "route",
+                    "work",
+                    failure_error_function=None,
+                    on_stream=(lambda _: None) if streamed else None,
+                ),
+                worker.clone().as_tool("other", "work"),
+            ],
+            model=ScriptedModel(
+                [[get_function_tool_call("route", '{"input":"go"}', call_id="route")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        cfg = RunConfig(tracing_disabled=True)
+        state = (await Runner.run(root, "start", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0])
+        wire = state.to_string()
+        router.handoffs.reverse()
+        done = await Runner.run(root, await RunState.from_string(root, wire), run_config=cfg)
+        assert done.final_output == "done"
+        assert isinstance(east.model, ScriptedModel)
+        assert [request.model_settings.tool_choice for request in east.model.calls] == [
+            "required",
+            None,
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("streamed", [False, True])
+    async def test_restored_nested_decision_keeps_guarded_response(self, streamed: bool) -> None:
+        events: list[str] = []
+
+        @function_tool
+        def setup() -> str:
+            events.append("setup")
+            return "ready"
+
+        @function_tool(needs_approval=True)
+        def act() -> str:
+            events.append("act")
+            return "ok"
+
+        def guard(_ctx: Any, _agent: Any, _out: Any) -> GuardrailFunctionOutput:
+            events.append("guard")
+            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+        worker = SandboxAgent[Any](
+            name="worker",
+            capabilities=[Memory(read=None)],
+            tools=[act],
+            model=ScriptedModel([[get_function_tool_call("act", "{}", call_id="action")]]),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[
+                setup,
+                worker.as_tool("east", "work", failure_error_function=None),
+                worker.clone().as_tool("west", "work"),
+            ],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("setup", "{}", call_id="setup")],
+                    [get_function_tool_call("east", '{"input":"go"}', call_id="task")],
+                    [get_text_message("done")],
+                ]
+            ),
+            output_guardrails=[OutputGuardrail(guardrail_function=guard)],
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        snapshot = state.to_json()
+        assert snapshot["current_response_generated_item_ownership"]["interruptions"] == [None]
+        restored = await RunState.from_string(root, json.dumps(snapshot))
+        restored.approve(restored.get_interruptions()[0])
+        if streamed:
+            stream = Runner.run_streamed(root, restored, run_config=cfg)
+            async for _ in stream.stream_events():
+                pass
+            assert stream.final_output == "done"
+        else:
+            assert (await Runner.run(root, restored, run_config=cfg)).final_output == "done"
+        assert events == ["setup", "act", "guard"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("saved", [False, True])
+    async def test_routed_mcp_approval_executes_once(self, saved: bool) -> None:
+        from .mcp.helpers import FakeMCPServer
+
+        server = FakeMCPServer()
+        server.add_tool("add", {"type": "object", "properties": {}})
+        first = SandboxAgent[Any](
+            name="worker",
+            capabilities=[Memory(read=None)],
+            mcp_servers=[server],
+            mcp_config={"tool_needs_approval": True},
+            model=ScriptedModel(
+                [[get_function_tool_call("add", "{}", call_id="one")], [get_text_message("done")]]
+            ),
+        )
+        second = SandboxAgent[Any](name="worker", capabilities=[Memory(read=None)])
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(first, tool_name_override="east"),
+                handoff(second, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(first, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        if saved:
+            state = await RunState.from_string(root, state.to_string())
+        state.approve(state.get_interruptions()[0])
+        done = await Runner.run(root, state, run_config=cfg)
+        assert not done.interruptions
+        assert len(server.tool_calls) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "when", ["during", "during_exact", "pending", "saved", "current", "state"]
+    )
+    async def test_late_memory_decision_stays_with_its_request(self, when: str) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            calls.append("original")
+            return "ok"
+
+        async def decide(*args: Any) -> bool:
+            if when.startswith("during"):
+                result.context_wrapper.approve_tool(
+                    result.interruptions[0], always_approve=when == "during"
+                )
+            return True
+
+        @function_tool(name_override="check", needs_approval=decide)
+        def replacement() -> str:
+            calls.append("replacement")
+            return "new"
+
+        first, second = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None)],
+                tools=[check],
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call("check", "{}", call_id=i)]
+                        for i in ("call", "next" if when == "during" else "call")
+                    ]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(first, tool_name_override="east"),
+                handoff(second, tool_name_override="west"),
+            ],
+            model=ScriptedModel(
+                [[get_handoff_tool_call(first, "east", call_id=i)] for i in ("go", "again")]
+            ),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        result = await Runner.run(
+            root, await RunState.from_string(root, state.to_string()), run_config=cfg
+        )
+        first.tools = [replacement]
+        wrapper = result.context_wrapper
+        fresh = await Runner.run(root, result.to_input_list(), context=wrapper, run_config=cfg)
+        assert not calls
+        assert len(fresh.interruptions) == 1
+        if when.startswith("during"):
+            return
+        if when == "state":
+            pending = fresh.to_state()
+            with pytest.raises(UserError, match="request issued by this run"):
+                pending.approve(result.interruptions[0])
+            pending.approve(pending.get_interruptions()[0])
+            when = "current"
+        else:
+            wrapper.approve_tool((fresh if when == "current" else result).interruptions[0])
+            pending = fresh.to_state()
+        if when != "pending":
+            pending = await RunState.from_string(root, pending.to_string())
+        done = await Runner.run(root, pending, run_config=cfg)
+        assert calls == (["replacement"] if when == "current" else [])
+        assert len(done.interruptions) == (0 if when == "current" else 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [True, False])
+    @pytest.mark.parametrize("replace", [False, True])
+    @pytest.mark.parametrize("delegate", [False, True])
+    async def test_wrapper_grant_for_a_reissued_request(
+        self, stream: bool, replace: bool, delegate: bool
+    ) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def act() -> str:
+            calls.append("original")
+            return "ok"
+
+        @function_tool(needs_approval=True, name_override="act")
+        def other() -> str:
+            calls.append("replacement")
+            return "new"
+
+        @function_tool(needs_approval=True)
+        def sibling() -> str:
+            return "ok"
+
+        args = '{"input":"go"}' if delegate else "{}"
+        action: Any = act
+        if delegate:
+            act.needs_approval = False
+            child: Agent[Any] = Agent(
+                name="child",
+                model=ScriptedModel(
+                    [[get_function_tool_call("act", "{}", call_id=k)] for k in ("run1", "run2")]
+                ),
+                tools=[act],
+                tool_use_behavior="stop_on_first_tool",
+            )
+            action = child.as_tool("act", "work", needs_approval=True, failure_error_function=None)
+        first, second = [
+            SandboxAgent[Any](
+                name="worker",
+                instructions=side,
+                capabilities=[Memory(read=None)],
+                tools=[action, sibling],
+                model=ScriptedModel(
+                    [
+                        [
+                            get_function_tool_call("act", args, call_id="one"),
+                            get_function_tool_call("sibling", "{}", call_id="s"),
+                        ],
+                        [get_function_tool_call("act", args, call_id="two")],
+                        [get_text_message("done")],
+                    ]
+                ),
+            )
+            for side in ("east", "west")
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(first, tool_name_override="east"),
+                handoff(second, tool_name_override="west"),
+            ],
+            model=ScriptedModel(
+                [[get_handoff_tool_call(first, "east", call_id=i)] for i in ("start", "again")]
+            ),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        state.approve(next(i for i in state.get_interruptions() if i.tool_name == "sibling"))
+        restored = await RunState.from_string(root, state.to_string())
+        result: Any
+        if stream:
+            result = Runner.run_streamed(root, restored, run_config=cfg)
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(root, restored, run_config=cfg)
+        wrapper = result.context_wrapper
+        if replace:
+            first.tools = [other, sibling]
+        wrapper.approve_tool(result.interruptions[0], always_approve=True)
+        if replace:
+            done = await Runner.run(root, "again", context=wrapper, run_config=cfg)
+            assert [item.tool_name for item in done.interruptions] == ["act"]
+            assert calls == []
+        else:
+            done = await Runner.run(root, result.to_state(), run_config=cfg)
+            assert not done.interruptions
+            assert calls == ["original", "original"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("saved", [True, False])
+    async def test_unprotected_mixed_shell_grants_keep_the_released_format(
+        self, saved: bool
+    ) -> None:
+        from agents.sandbox.capabilities import Shell
+        from agents.sandbox.types import ExecResult
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = True
+
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            return "ok"
+
+        worker = SandboxAgent[Any](
+            name="worker",
+            tools=[check],
+            capabilities=[Shell(configure_tools=configure)],
+            model=ScriptedModel(
+                [
+                    [
+                        get_function_tool_call("exec_command", '{"cmd":"pwd"}', call_id="task"),
+                        get_function_tool_call("check", "{}", call_id="one"),
+                    ],
+                    [get_function_tool_call("check", "{}", call_id="two")],
+                    [get_text_message("done")],
+                ]
+            ),
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[worker.as_tool("delegate", "work", failure_error_function=None)],
+            model=ScriptedModel(
+                [[get_function_tool_call("delegate", '{"input":"go"}', call_id="go")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        session = scripted_sandbox_session(
+            [{"method": "exec", "result": ExecResult(stdout=b"ok", stderr=b"", exit_code=0)}]
+        )
+        cfg = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(session=session))
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        for item in state.get_interruptions():
+            state.approve(item, always_approve=True)
+        snapshot = state.to_string()
+        assert "memory_local_sources" not in snapshot
+        assert "memory_builtin" not in snapshot
+        if saved:
+            state = await RunState.from_string(root, snapshot)
+        result = await Runner.run(root, state, run_config=cfg)
+        assert not result.interruptions
+        assert result.final_output == "done"
+
+    @pytest.mark.asyncio
+    async def test_namespaced_public_copy_keeps_the_bare_capability_call(self) -> None:
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            return "ok"
+
+        class Extra(Capability):
+            type: str = "extra"
+
+            def tools(self) -> list[Any]:
+                return [check]
+
+        first, second = [
+            SandboxAgent[Any](
+                name="worker",
+                instructions=side,
+                tools=tool_namespace(name="other", description="other", tools=[check]),
+                capabilities=[Memory(read=None), Extra()],
+                model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="call")]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for side in ("east", "west")
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(first, tool_name_override="east"),
+                handoff(second, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(first, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "go", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0])
+        restored = await RunState.from_string(root, state.to_string())
+        done = await Runner.run(root, restored, run_config=cfg)
+        assert done.final_output == "ok"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("convert", [False, True])
+    @pytest.mark.parametrize("replay", [False, True])
+    async def test_intervening_pause_cannot_adopt_a_replacement_handler(
+        self, convert: bool, replay: bool
+    ) -> None:
+        from pydantic import TypeAdapter
+
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            calls.append("original")
+            return "ok"
+
+        @function_tool(name_override="check", needs_approval=True)
+        def other() -> str:
+            calls.append("replacement")
+            return "no"
+
+        @function_tool(needs_approval=True)
+        def pause() -> str:
+            return "paused"
+
+        first, second = [
+            SandboxAgent[Any](
+                name="worker",
+                tools=[check],
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call("check", "{}", call_id=key)]
+                        for key in ("first", "first" if replay else "second")
+                    ]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[pause],
+            handoffs=[
+                handoff(first, tool_name_override="east"),
+                handoff(second, tool_name_override="west"),
+            ],
+            model=ScriptedModel(
+                [
+                    [get_handoff_tool_call(first, "east", call_id="go")],
+                    [get_function_tool_call("pause", "{}", call_id="pause")],
+                    [get_handoff_tool_call(first, "east", call_id="back")],
+                ]
+            ),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        result = await Runner.run(root, "start", run_config=cfg)
+        wrapper = result.context_wrapper
+        wrapper.approve_tool(result.interruptions[0], always_approve=True)
+        if convert:
+            adapter = TypeAdapter(RunContextWrapper)
+            wrapper = adapter.validate_json(adapter.dump_json(wrapper))
+        first.tools = [other]
+        state = (
+            await Runner.run(root, result.to_input_list(), run_config=cfg, context=wrapper)
+        ).to_state()
+        state = await RunState.from_string(root, state.to_string())
+        state.approve(state.get_interruptions()[0])
+        done = await Runner.run(root, state, run_config=cfg)
+        assert calls == []
+        assert [i.tool_name for i in done.interruptions] == ["check"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            "same",
+            "competing",
+            "replacement",
+            "before_save",
+            "tool_start",
+            "agent",
+            "agent_before_save",
+            "between_pauses",
+            "same_twice",
+            "reuse",
+            "reuse_replacement",
+            "reuse_tool_start",
+            "renamed",
+            "enablement",
+        ],
+    )
+    async def test_memory_returning_worker_rechecks_grants_after_start_hooks(
+        self, stream: bool, mode: str
+    ) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            calls.append("A")
+            return "A"
+
+        @function_tool(name_override="check", needs_approval=True)
+        def other() -> str:
+            calls.append("B")
+            return "B"
+
+        @function_tool(needs_approval=True)
+        def pause() -> str:
+            return "ok"
+
+        arguments = "{}"
+        if mode.startswith("agent"):
+
+            def delegate(handler: FunctionTool) -> FunctionTool:
+                worker: Agent[Any] = Agent(
+                    name="delegate",
+                    model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="do")]]),
+                    tools=[replace(handler, needs_approval=False)],
+                    tool_use_behavior="stop_on_first_tool",
+                )
+                return worker.as_tool(
+                    "check", "check", needs_approval=True, failure_error_function=None
+                )
+
+            check, other = delegate(check), delegate(other)
+            arguments = '{"input":"work"}'
+
+        wait: Agent[Any] = Agent(name="wait", tools=[pause])
+        first: Agent[Any]
+        second: Agent[Any]
+        first, second = [
+            SandboxAgent[Any](
+                name="worker",
+                tools=[check],
+                capabilities=[Memory(read=None)],
+                handoffs=[handoff(wait, tool_name_override="wait")],
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call("check", arguments, call_id="first")],
+                        [get_handoff_tool_call(wait, "wait", call_id="wait")],
+                        [get_function_tool_call("check", arguments, call_id="last")],
+                        [get_text_message("done")],
+                    ]
+                ),
+            )
+            for _ in range(2)
+        ]
+        if mode == "enablement":
+            # An ordinary gateway can own a worker and its approvals. Unlike a
+            # sandbox execution clone, its public tools can change during discovery.
+            first, second = [
+                Agent[Any](
+                    name="gateway",
+                    tools=source.tools,
+                    model=source.model,
+                    handoffs=[
+                        *source.handoffs,
+                        SandboxAgent(name="worker", capabilities=[Memory(read=None)]),
+                    ],
+                )
+                for source in (first, second)
+            ]
+        if mode == "renamed":
+            other.name = "alternate"
+            first.tools.append(other)
+        second.tools = []
+        wait.handoffs = [handoff(first, tool_name_override="back")]
+        reuse = mode.startswith("reuse")
+        twice = mode in ("between_pauses", "same_twice")
+        wait.model = ScriptedModel(
+            [
+                [get_function_tool_call("pause", "{}", call_id="pause")],
+                *([[get_function_tool_call("pause", "{}", call_id="more")]] if twice else []),
+                [get_text_message("finished")]
+                if reuse
+                else [get_handoff_tool_call(first, "back", call_id="back")],
+            ]
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(first, tool_name_override="east"),
+                handoff(second, tool_name_override="west"),
+            ],
+            model=ScriptedModel(
+                [[get_handoff_tool_call(first, "east", call_id=key)] for key in ("go", "go2")]
+            ),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "start", run_config=cfg)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=True)
+        state = (await Runner.run(root, state, run_config=cfg)).to_state()
+        if mode.endswith("before_save"):
+            first.tools = [other]
+        state = await RunState.from_string(root, state.to_string())
+        state.approve(state.get_interruptions()[0])
+
+        class Install(RunHooks[Any]):
+            async def on_agent_start(self, context: Any, agent: Agent[Any]) -> None:
+                if agent is first and mode == "enablement":
+
+                    async def enabled(ctx: Any, owner: Agent[Any]) -> bool:
+                        owner.tools = [check]
+                        return True
+
+                    other.is_enabled = enabled
+                    first.tools = [other]
+                if agent is first and mode in ("agent", "competing", "replacement"):
+                    check.is_enabled = False
+                    first.tools = [check, other] if mode == "competing" else [other]
+
+            async def on_llm_start(
+                self,
+                context: Any,
+                agent: Agent[Any],
+                system_prompt: str | None,
+                input_items: list[Any],
+            ) -> None:
+                if mode == "renamed" and agent is first:
+                    check.name, other.name = other.name, check.name
+
+            async def on_tool_start(self, context: Any, agent: Agent[Any], tool: Tool) -> None:
+                if (
+                    agent is first
+                    and mode.endswith("tool_start")
+                    and isinstance(tool, FunctionTool)
+                ):
+                    tool.on_invoke_tool = other.on_invoke_tool
+
+        fresh_context: RunContextWrapper[Any] | None = None
+        if reuse:
+            result = await Runner.run(root, state, run_config=cfg)
+            fresh_context = result.context_wrapper
+            if mode == "reuse_replacement":
+                first.tools = [other]
+
+        async def resume() -> RunState[Any, Any]:
+            run_input: str | RunState[Any, Any] = "again" if reuse else state
+            if stream:
+                streamed = Runner.run_streamed(
+                    root, run_input, context=fresh_context, run_config=cfg, hooks=Install()
+                )
+                async for _ in streamed.stream_events():
+                    pass
+                return streamed.to_state()
+            else:
+                return (
+                    await Runner.run(
+                        root, run_input, context=fresh_context, run_config=cfg, hooks=Install()
+                    )
+                ).to_state()
+
+        if twice:
+            if mode == "between_pauses":
+                first.tools = [other]
+            state = await resume()
+            assert state.get_interruptions()[0].tool_name == "pause"
+            state.approve(state.get_interruptions()[0])
+
+        if mode in ("tool_start", "renamed", "reuse_tool_start"):
+            with pytest.raises(UserError, match="handler changed"):
+                await resume()
+            assert calls == ["A"]
+            return
+        pending_names = [item.tool_name for item in (await resume()).get_interruptions()]
+        unchanged = mode in ("same", "same_twice", "reuse")
+        assert calls == (["A", "A"] if unchanged else ["A"])
+        assert pending_names == ([] if unchanged else ["check"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_memory_routes_introduced_after_session_allocation(self, stream: bool) -> None:
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            raise AssertionError("approval transferred")
+
+        first, second = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                tools=[check],
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="act")]]),
+            )
+            for _ in range(2)
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            model=ScriptedModel([[get_handoff_tool_call(first, call_id="go")]]),
+            handoffs=[first],
+        )
+
+        class Install(RunHooks[Any]):
+            async def on_agent_start(self, context: Any, agent: Agent[Any]) -> None:
+                if agent is root:
+                    agent.tools = [second.as_tool("other", "Execute")]
+
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        if stream:
+            streamed = Runner.run_streamed(root, "go", run_config=cfg, hooks=Install())
+            async for _ in streamed.stream_events():
+                pass
+            state = streamed.to_state()
+        else:
+            state = (await Runner.run(root, "go", run_config=cfg, hooks=Install())).to_state()
+        state.approve(state.get_interruptions()[0])
+        root.handoffs = [second]
+        root.tools = [first.as_tool("other", "Execute")]
+        with pytest.raises(UserError, match="memory"):
+            state.to_string()
+        with pytest.raises(UserError, match="memory"):
+            await Runner.run(root, state, run_config=cfg)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("swap", ["none", "after", "during"])
+    @pytest.mark.parametrize("nested", [False, True])
+    async def test_memory_approval_tracks_function_installed_by_start_hook(
+        self, stream: bool, swap: str, nested: bool
+    ) -> None:
+        calls: list[str] = []
+        enabled = False
+
+        def enabled_check(ctx: Any, agent: Agent[Any]) -> bool:
+            if swap == "during":
+                agent.tools = []
+            return True
+
+        @function_tool(needs_approval=True, is_enabled=enabled_check)
+        def check() -> str:
+            calls.append("original")
+            return "ok"
+
+        @function_tool(name_override="check", needs_approval=True, is_enabled=lambda *_: enabled)
+        def alternate() -> str:
+            calls.append("alternate")
+            return "unexpected"
+
+        class Extra(Capability):
+            type: str = "extra"
+
+            def tools(self) -> list[Tool]:
+                return [alternate]
+
+        first, second = [
+            SandboxAgent[Any](
+                name="worker",
+                capabilities=[Memory(read=None), Extra()]
+                if swap != "none"
+                else [Memory(read=None)],
+                model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="pending")]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+
+        class Install(RunHooks[Any]):
+            async def on_agent_start(self, context: Any, agent: Agent[Any]) -> None:
+                if agent is first and not enabled:
+                    agent.tools = [check]
+
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(first, tool_name_override="first"),
+                handoff(second, tool_name_override="second"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(first, "first", call_id="start")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        if nested:
+            root = Agent(
+                name="root",
+                tools=[
+                    first.as_tool("east", "work", hooks=Install(), failure_error_function=None),
+                    second.as_tool("west", "work"),
+                ],
+                model=ScriptedModel(
+                    [[get_function_tool_call("east", '{"input":"work"}', call_id="delegate")]]
+                ),
+                tool_use_behavior="stop_on_first_tool",
+            )
+        if stream:
+            streamed = Runner.run_streamed(root, "go", run_config=cfg, hooks=Install())
+            async for _ in streamed.stream_events():
+                pass
+            state = streamed.to_state()
+        else:
+            state = (await Runner.run(root, "go", run_config=cfg, hooks=Install())).to_state()
+        state.approve(state.get_interruptions()[0])
+        if swap != "none":
+            if swap == "after":
+                first.tools = []
+            else:
+                assert first.tools == []
+            enabled = True
+            with pytest.raises(UserError, match="different local"):
+                state.to_string()
+            with pytest.raises(UserError, match="different local"):
+                await Runner.run(root, state, run_config=cfg)
+            assert not calls
+        else:
+            restored = await RunState.from_string(root, state.to_string())
+            await Runner.run(root, restored, run_config=cfg)
+            assert calls == ["original"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            "saved",
+            "fresh",
+            "pause",
+            "sibling",
+            "stream",
+            "reenable",
+            "reenable_alias",
+            "replace_save",
+            "replace_pause",
+            "replace_stream",
+        ],
+    )
+    async def test_unresolved_memory_handler_cannot_become_a_capability(self, mode: str) -> None:
+        active = "declared"
+        calls: list[str] = []
+
+        def handler(label: str) -> FunctionTool:
+            @function_tool(needs_approval=True, is_enabled=lambda _ctx, _agent: active == label)
+            def check() -> str:
+                calls.append(label)
+                return label
+
+            return check
+
+        class Extra(Capability):
+            type: str = "extra"
+
+            def tools(self) -> list[Tool]:
+                return [handler("capability")]
+
+        @function_tool(needs_approval=True)
+        def sibling() -> str:
+            return "ok"
+
+        has_sibling = mode in ("sibling", "stream")
+        actions = [get_function_tool_call("check", "{}", call_id="check")]
+        if has_sibling:
+            actions.append(get_function_tool_call("sibling", "{}", call_id="second"))
+        east, west = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                tools=[handler("declared"), sibling],
+                capabilities=[Memory(read=None), Extra()],
+                model=ScriptedModel([actions, [get_text_message("done")]]),
+            )
+            for _ in range(2)
+        ]
+        if mode == "reenable_alias":
+            east.tools.append(Agent(name="other").as_tool("check", "alternate", is_enabled=False))
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(east, tool_name_override="east"),
+                handoff(west, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(east, "east", call_id="go")]]),
+        )
+        cfg = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "work", run_config=cfg)).to_state()
+        if has_sibling:
+            state.approve(state.get_interruptions()[1])
+        if mode == "saved":
+            state.approve(state.get_interruptions()[0])
+        saved = state.to_string()
+        active = "none"
+        restored = await RunState.from_string(root, saved)
+        if mode.startswith("replace_"):
+            east.tools = [handler("replacement"), sibling]
+            if mode == "replace_save":
+                restored.approve(restored.get_interruptions()[0])
+                with pytest.raises(UserError, match="different local"):
+                    restored.to_string()
+            elif mode == "replace_pause":
+                with pytest.raises(UserError, match="different local"):
+                    await Runner.run(root, restored, run_config=cfg)
+            else:
+                with pytest.raises(UserError, match="different local"):
+                    streamed = Runner.run_streamed(root, restored, run_config=cfg)
+                    async for _ in streamed.stream_events():
+                        pass
+            assert not calls
+            return
+        if mode == "stream":
+            streamed = Runner.run_streamed(root, restored, run_config=cfg)
+            async for _ in streamed.stream_events():
+                pass
+            restored = streamed.to_state()
+        elif mode in ("pause", "sibling"):
+            restored = (await Runner.run(root, restored, run_config=cfg)).to_state()
+        assert [item.tool_name for item in restored.get_interruptions()] == ["check"]
+        if mode != "saved":
+            restored.approve(restored.get_interruptions()[0])
+        if mode in ("reenable", "reenable_alias"):
+            active = "declared"
+            restored.to_string()
+            await Runner.run(root, restored, run_config=cfg)
+            assert calls == ["declared"]
+            return
+        east.tools = [sibling]
+        active = "capability"
+        for candidate in (restored, await RunState.from_string(root, restored.to_string())):
+            with pytest.raises(UserError, match="different local"):
+                await Runner.run(root, candidate, run_config=cfg)
+            assert not calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("kind", ["shell", "custom", "public"])
+    @pytest.mark.parametrize("approval", ["live", "saved", "loaded"])
+    @pytest.mark.parametrize("alias", [True, False])
+    async def test_memory_worker_rebuilds_a_unique_session_tool(
+        self, kind: str, approval: str, alias: bool
+    ) -> None:
+        from agents.sandbox.capabilities import Shell
+        from agents.sandbox.types import ExecResult
+
+        shell = kind == "shell"
+        name = "exec_command" if shell else "check"
+        calls: list[str] = []
+
+        @function_tool(name_override="check", needs_approval=True)
+        def declared() -> str:
+            calls.append("declared")
+            return "ok"
+
+        class Disabled(Capability):
+            type: str = "disabled"
+
+            def tools(self) -> list[Tool]:
+                @function_tool(name_override=name, needs_approval=True, is_enabled=False)
+                def other() -> str:
+                    calls.append("other")
+                    return "wrong"
+
+                return [other]
+
+        class Extra(Capability):
+            type: str = "extra"
+
+            def tools(self) -> list[Tool]:
+                @function_tool(needs_approval=True)
+                def check() -> str:
+                    calls.append("custom")
+                    return "ok"
+
+                return [check]
+
+        def configure(tools: Any) -> None:
+            tools.exec_command.needs_approval = True
+
+        call = get_function_tool_call(name, '{"cmd":"pwd"}' if shell else "{}", call_id="act")
+        east, west = [
+            SandboxAgent[Any](
+                name="worker",
+                instructions=side,
+                model=ScriptedModel([[call]]),
+                tools=[declared] if kind == "public" else [],
+                capabilities=[
+                    Memory(read=None),
+                    *(
+                        [Shell(configure_tools=configure)]
+                        if shell
+                        else [Extra()]
+                        if kind == "custom"
+                        else []
+                    ),
+                    *([Disabled()] if alias else []),
+                ],
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for side in ("east", "west")
+        ]
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(east, tool_name_override="east"),
+                handoff(west, tool_name_override="west"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(east, "east", call_id="go")]]),
+        )
+        session = scripted_sandbox_session(
+            [{"method": "exec", "result": ExecResult(stdout=b"ok", stderr=b"", exit_code=0)}]
+            if shell
+            else []
+        )
+        cfg = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(session=session))
+        state = (await Runner.run(root, "work", run_config=cfg)).to_state()
+        if approval == "loaded":
+            state = await RunState.from_string(root, state.to_string())
+        state.approve(state.get_interruptions()[0])
+        if approval == "saved":
+            state = await RunState.from_string(root, state.to_string())
+        done = await Runner.run(root, state, run_config=cfg)
+        assert not done.interruptions and "ok" in str(done.final_output)
+        assert calls == ([] if shell else ["declared" if kind == "public" else "custom"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("capability", [False, True])
+    async def test_nested_memory_grant_cannot_move_to_replacement(self, capability: bool) -> None:
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            calls.append("A")
+            return "A"
+
+        @function_tool(name_override="check", needs_approval=True)
+        def replacement() -> str:
+            calls.append("B")
+            return "B"
+
+        class Extra(Capability):
+            type: str = "extra"
+
+            def tools(self) -> list[Tool]:
+                return [check]
+
+        workers = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks(),
+                capabilities=[Memory(read=None), Extra()] if capability else [Memory(read=None)],
+                tools=[replace(replacement, is_enabled=False)] if capability else [check],
+                model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="check")]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+            for _ in range(2)
+        ]
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[
+                worker.as_tool(side, "work", run_config=config, failure_error_function=None)
+                for side, worker in zip(("east", "west"), workers, strict=True)
+            ],
+            model=ScriptedModel(
+                [[get_function_tool_call("east", '{"input":"go"}', call_id="work")]]
+            ),
+            tool_use_behavior="stop_on_first_tool",
+        )
+        state = (
+            await Runner.run(root, "start", run_config=RunConfig(tracing_disabled=True))
+        ).to_state()
+        state.approve(state.get_interruptions()[0])
+        if not capability:
+            workers[0].tools = [replacement]
+        with pytest.raises(UserError, match="different local"):
+            state.to_string()
+        if not capability:
+            with pytest.raises(UserError, match="different local"):
+                await Runner.run(root, state, run_config=RunConfig(tracing_disabled=True))
+        assert not calls
+
+    @pytest.mark.asyncio
+    async def test_restored_grant_remains_scoped_across_another_interruption(self) -> None:
+        alternate = False
+        calls: list[str] = []
+
+        @function_tool(needs_approval=True, is_enabled=lambda _ctx, _agent: not alternate)
+        def check() -> str:
+            calls.append("original")
+            return "ok"
+
+        @function_tool(
+            name_override="check", needs_approval=True, is_enabled=lambda _ctx, _agent: alternate
+        )
+        def other() -> str:
+            calls.append("other")
+            return "wrong"
+
+        @function_tool(needs_approval=True)
+        def pause() -> str:
+            return "ok"
+
+        class Extra(Capability):
+            type: str = "extra"
+
+            def tools(self) -> list[Tool]:
+                return [other]
+
+        wait: Agent[Any] = Agent(name="wait", tools=[pause])
+
+        def worker() -> SandboxAgent[Any]:
+            return SandboxAgent(
+                name="worker",
+                tools=[check],
+                capabilities=[Memory(read=None), Extra()],
+                handoffs=[handoff(wait, tool_name_override="wait")],
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call("check", "{}", call_id="first")],
+                        [get_handoff_tool_call(wait, "wait", call_id="wait")],
+                        [get_function_tool_call("check", "{}", call_id="last")],
+                        [get_text_message("done")],
+                    ]
+                ),
+            )
+
+        a, b = worker(), worker()
+        wait.handoffs = [handoff(a, tool_name_override="back")]
+        wait.model = ScriptedModel(
+            [
+                [get_function_tool_call("pause", "{}", call_id="pause1")],
+                [get_function_tool_call("pause", "{}", call_id="pause2")],
+                [get_handoff_tool_call(a, "back", call_id="back")],
+            ]
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[handoff(a, tool_name_override="east"), handoff(b, tool_name_override="west")],
+            model=ScriptedModel([[get_handoff_tool_call(a, "east", call_id="go")]]),
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        state = (await Runner.run(root, "start", run_config=config)).to_state()
+        state.approve(state.get_interruptions()[0], always_approve=True)
+        state = (await Runner.run(root, state, run_config=config)).to_state()
+        alternate = True
+        state = await RunState.from_string(root, state.to_string())
+        for _ in range(2):
+            assert state.get_interruptions()[0].tool_name == "pause"
+            state.approve(state.get_interruptions()[0])
+            state = (await Runner.run(root, state, run_config=config)).to_state()
+        assert calls == ["original"]
+        assert state.get_interruptions()[0].tool_name == "check"
+
+    @pytest.mark.asyncio
+    async def test_unrelated_local_tool_names_do_not_block_a_memory_graph_save(self) -> None:
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            return "ok"
+
+        @function_tool(name_override="check", is_enabled=False)
+        def disabled() -> str:
+            raise AssertionError
+
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[check, disabled],
+            tool_use_behavior="stop_on_first_tool",
+            handoffs=[
+                handoff(
+                    SandboxAgent[Any](name="worker", capabilities=[Memory(read=None)]),
+                    tool_name_override=side,
+                )
+                for side in ("east", "west")
+            ],
+            model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="check")]]),
+        )
+        config = RunConfig(tracing_disabled=True)
+        result = await Runner.run(root, "start", run_config=config)
+        state = result.to_state()
+        state.approve(result.interruptions[0])
+        restored = await RunState.from_string(root, state.to_string())
+        assert (await Runner.run(root, restored, run_config=config)).final_output == "ok"
+
+    @pytest.mark.asyncio
+    async def test_newly_routed_approval_cannot_grant_a_shared_alias_to_another_worker(
+        self,
+    ) -> None:
+        calls: list[str] = []
+        enabled = "A"
+
+        def worker(label: str) -> SandboxAgent[Any]:
+            @function_tool
+            def act() -> str:
+                calls.append(label)
+                return label
+
+            return SandboxAgent(
+                name="worker",
+                capabilities=[Memory(read=None)],
+                tools=[act],
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id=label)]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        a, b = worker("A"), worker("B")
+
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            return "ok"
+
+        def gateway() -> Agent[Any]:
+            return Agent(
+                name="gateway",
+                tools=[
+                    check,
+                    a.as_tool(
+                        "delegate",
+                        "A",
+                        needs_approval=True,
+                        is_enabled=lambda _ctx, _agent: enabled == "A",
+                    ),
+                    b.as_tool(
+                        "delegate",
+                        "B",
+                        needs_approval=True,
+                        is_enabled=lambda _ctx, _agent: enabled == "B",
+                    ),
+                    b.as_tool("extra", "extra", is_enabled=False),
+                ],
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call("delegate", '{"input":"work"}', call_id="first")],
+                        [get_function_tool_call("check", "{}", call_id="pause")],
+                        [get_function_tool_call("delegate", '{"input":"work"}', call_id="second")],
+                        [get_text_message("done")],
+                    ]
+                ),
+            )
+
+        west, east = gateway(), gateway()
+        root: Agent[Any] = Agent(
+            name="root",
+            handoffs=[
+                handoff(west, tool_name_override="west"),
+                handoff(east, tool_name_override="east"),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(west, "west", call_id="go")]]),
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        first = await Runner.run(root, "go", run_config=config)
+        state = first.to_state()
+        state.approve(first.interruptions[0], always_approve=True)
+        pending = await Runner.run(root, state, run_config=config)
+        state = pending.to_state()
+        state.approve(pending.interruptions[0])
+        saved = state.to_string()
+        root.handoffs.reverse()
+        enabled = "B"
+        restored = await RunState.from_string(root, saved)
+        result = await Runner.run(root, restored, run_config=config)
+        assert calls == ["A"]
+        assert [item.tool_name for item in result.interruptions] == ["delegate"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("completed", [True, False])
+    async def test_restore_with_missing_tool_in_memory_graph(self, completed: bool) -> None:
+        calls: list[str] = []
+        active = "A" if completed else "local"
+
+        @function_tool(needs_approval=True, is_enabled=lambda _ctx, _agent: active == "local")
+        def delegate(input: str) -> str:
+            calls.append("local")
+            return input
+
+        def worker(label: str) -> SandboxAgent[Any]:
+            @function_tool
+            def act() -> str:
+                calls.append(label)
+                return label
+
+            return SandboxAgent(
+                name="worker",
+                tools=[act],
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_function_tool_call("act", "{}", call_id=label)]]),
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        actions = [get_function_tool_call("delegate", '{"input":"work"}', call_id="delegate")]
+        if completed:
+            actions.append(get_function_tool_call("second", '{"input":"work"}', call_id="second"))
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[
+                delegate,
+                worker("A").as_tool(
+                    "delegate",
+                    "A",
+                    needs_approval=not completed,
+                    is_enabled=lambda _ctx, _agent: active == "A",
+                ),
+                worker("B").as_tool("second", "B", needs_approval=True),
+            ],
+            model=ScriptedModel([actions, [get_text_message("done")]]),
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        paused = await Runner.run(root, "go", run_config=config)
+        state = paused.to_state()
+        state.approve(paused.interruptions[0])
+        saved = state.to_string()
+        active = "off"
+        restored = await RunState.from_string(root, saved)
+        if completed:
+            result = await Runner.run(root, restored, run_config=config)
+            assert result.final_output == "done"
+            assert calls == ["A", "B"]
+        else:
+            active = "A"
+            with pytest.raises(UserError, match="different agent tool target"):
+                await Runner.run(root, restored, run_config=config)
+            assert not calls
+
+    @pytest.mark.asyncio
+    async def test_sandbox_peer_of_memory_dispatcher_keeps_its_session(self) -> None:
+        from .sandbox.test_runtime import _ManifestSessionClient
+
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            return "done"
+
+        a, b = [
+            SandboxAgent[Any](name="worker", capabilities=[Memory(read=None)]) for _ in range(2)
+        ]
+        parent: Agent[Any] = Agent(
+            name="gateway",
+            handoffs=[handoff(a, tool_name_override="to_a"), handoff(b, tool_name_override="to_b")],
+        )
+        other: SandboxAgent[Any] = SandboxAgent(
+            name="gateway",
+            default_manifest=Manifest(),
+            model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="check")]]),
+            tools=[check],
+            tool_use_behavior="stop_on_first_tool",
+        )
+        root: Agent[Any] = Agent(
+            name="root",
+            model=ScriptedModel([[get_handoff_tool_call(other, "to_other", call_id="go")]]),
+            handoffs=[
+                handoff(parent, tool_name_override="to_parent"),
+                handoff(other, tool_name_override="to_other"),
+            ],
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(client=_ManifestSessionClient())
+        )
+        result = await Runner.run(root, "go", run_config=config)
+        state = result.to_state()
+        state.approve(result.interruptions[0])
+        saved = state.to_string()
+        root.handoffs.reverse()
+        restored = await RunState.from_string(root, saved)
+        assert (await Runner.run(root, restored, run_config=config)).final_output == "done"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("hooked", [False, True])
+    async def test_memory_ambiguous_nested_approval_cannot_be_dropped(self, hooked: bool) -> None:
+        @function_tool(needs_approval=True)
+        def check() -> str:
+            return "done"
+
+        first, second = [
+            SandboxAgent[Any](
+                name="worker",
+                hooks=AgentHooks() if hooked else None,
+                tools=[check],
+                capabilities=[Memory(read=None)],
+                model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="act")]]),
+            )
+            for _ in range(2)
+        ]
+        child: Agent[Any] = Agent(
+            name="dispatcher",
+            handoffs=[
+                handoff(first, tool_name_override="route"),
+                handoff(second, tool_name_override="route", is_enabled=lambda _ctx, _agent: False),
+            ],
+            model=ScriptedModel([[get_handoff_tool_call(first, "route", call_id="go")]]),
+        )
+        # The extra handoff disambiguates the outer graph but is not part of the child.
+        root: Agent[Any] = Agent(
+            name="root",
+            tools=[child.as_tool("delegate", "Work")],
+            handoffs=[handoff(second, tool_name_override="extra")],
+            model=ScriptedModel(
+                [[get_function_tool_call("delegate", '{"input":"work"}', call_id="delegate")]]
+            ),
+        )
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        paused = await Runner.run(root, "go", run_config=config)
+        assert len(paused.interruptions) == 1
+        with pytest.raises(UserError, match="unique agent names"):
+            paused.to_state().to_string()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_memory_approval_only_resumes_the_owning_workspace(self, stream: bool) -> None:
+        from .sandbox.test_runtime import _ManifestSessionClient
+
+        resumed: list[str] = []
+        calls: list[str] = []
+
+        class Client(_ManifestSessionClient):
+            async def resume(self, state: SandboxSessionState) -> SandboxSession:
+                assert state.snapshot is not None
+                resumed.append(str(state.snapshot.id))
+                return await super().resume(state)
+
+        def worker(label: str, model: ScriptedModel) -> SandboxAgent[Any]:
+            @function_tool(needs_approval=True)
+            def check() -> str:
+                calls.append(label)
+                return label
+
+            return SandboxAgent(
+                name="worker",
+                default_manifest=Manifest(),
+                model=model,
+                capabilities=[
+                    Memory(
+                        read=None,
+                        generate=MemoryGenerateConfig(
+                            phase_one_model=ScriptedModel(), phase_two_model=ScriptedModel()
+                        ),
+                    )
+                ],
+                tools=[check],
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        second = worker(
+            "B", ScriptedModel([[get_function_tool_call("check", "{}", call_id="actB")]])
+        )
+        first = worker("A", ScriptedModel([[get_handoff_tool_call(second, "next", call_id="goB")]]))
+        first.handoffs = [handoff(second, tool_name_override="next")]
+        second.handoffs = [handoff(first, tool_name_override="next")]
+        root: Agent[Any] = Agent(
+            name="root",
+            model=ScriptedModel([[get_handoff_tool_call(first, "via_a", call_id="goA")]]),
+            handoffs=[
+                handoff(first, tool_name_override="via_a"),
+                handoff(second, tool_name_override="via_b"),
+            ],
+        )
+        config = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(client=Client()))
+        if stream:
+            streamed = Runner.run_streamed(root, "go", run_config=config)
+            async for _ in streamed.stream_events():
+                pass
+            state = streamed.to_state()
+        else:
+            state = (await Runner.run(root, "go", run_config=config)).to_state()
+        approval = state.get_interruptions()[0]
+        pending = json.loads(state.to_string())
+        owner = pending["current_step"]["data"]["interruptions"][0]["agent"]
+        (sibling,) = set(pending["memory_agent_identities_v1"]["keys"]) - {owner["identity"]}
+        owner["identity"] = sibling
+        with pytest.raises(UserError, match="original SDK"):
+            await RunState.from_json(root, pending)
+
+        # Legacy exact-call decisions are still consumed by the approval lookup.
+        undecided = json.loads(state.to_string())
+        state.approve(approval)
+        grant = state.to_json()["context"]["function_tool_approvals"][0]
+        undecided["context"]["approvals"] = {"check": grant["decision"]}
+        with pytest.raises(UserError, match="original SDK"):
+            await RunState.from_json(root, undecided)
+
+        state.approve(approval, always_approve=True)
+        saved = state.to_string()
+        sandbox = json.loads(saved)["sandbox"]
+        key = sandbox["current_agent_key"]
+        entries = sandbox["sessions_by_agent"]
+        (other,) = set(entries) - {key}
+        snapshot = entries[key]["session_state"]["snapshot"]["id"]
+        assert snapshot != entries[other]["session_state"]["snapshot"]["id"]
+        for problem in ("name", "swap", "payload", "missing", "sibling grant", "wrong call"):
+            invalid = json.loads(saved)
+            sessions = invalid["sandbox"]["sessions_by_agent"]
+            if problem == "name":
+                del sessions[key]["agent_name"]
+            elif problem == "swap":
+                sessions[key], sessions[other] = sessions[other], sessions[key]
+            elif problem == "payload":
+                sessions[key]["session_state"] = sessions[other]["session_state"]
+            elif problem == "missing":
+                del sessions[other]
+            else:
+                grant = invalid["context"]["function_tool_approvals"][0]
+                if problem == "sibling grant":
+                    grant["agent"]["identity"] = other
+                else:
+                    grant["decision"]["approved"] = ["other"]
+            with pytest.raises(UserError, match="original SDK"):
+                await RunState.from_json(root, invalid)
+        assert resumed == calls == []
+
+        # The live state already owns the sessions, even before a JSON round trip.
+        original = root.handoffs
+        root.handoffs = [
+            handoff(first, tool_name_override="via_b"),
+            handoff(second, tool_name_override="via_a"),
+        ]
+        with pytest.raises(UserError, match="original SDK"):
+            state.to_string()
+        with pytest.raises(UserError, match="original SDK"):
+            await Runner.run(root, state, run_config=config)
+        assert resumed == calls == []
+        root.handoffs = original
+        root.handoffs.reverse()
+        restored = await RunState.from_string(root, saved)
+        await Runner.run(root, restored, run_config=config)
+        assert resumed == [snapshot]
+        assert calls == ["B"]
+
+    @pytest.mark.parametrize("disabled_alias", [True, False])
+    @pytest.mark.parametrize("same_models", [True, False])
+    @pytest.mark.asyncio
+    async def test_memory_default_upgrade_preserves_pending_approval_owner(
+        self, same_models: bool, disabled_alias: bool
+    ) -> None:
+        calls: list[str] = []
+
+        def worker(label: str, config: MemoryGenerateConfig) -> SandboxAgent[Any]:
+            @function_tool(needs_approval=True)
+            def check() -> str:
+                calls.append(label)
+                return label
+
+            return SandboxAgent(
+                name="worker",
+                instructions=label if disabled_alias else None,
+                model=ScriptedModel([[get_function_tool_call("check", "{}", call_id="check")]]),
+                capabilities=[Memory(read=None, generate=config)],
+                tools=[check],
+                tool_use_behavior="stop_on_first_tool",
+            )
+
+        def graph(defaults: MemoryGenerateConfig) -> Agent[Any]:
+            first = worker("A", defaults)
+            second = worker(
+                "B",
+                MemoryGenerateConfig()
+                if same_models
+                else MemoryGenerateConfig(phase_one_model="gpt-5.5", phase_two_model="gpt-5.5"),
+            )
+            return Agent(
+                name="root",
+                handoffs=[
+                    handoff(first, tool_name_override="via_a"),
+                    handoff(second, tool_name_override="via_b"),
+                    *(
+                        [
+                            handoff(second, tool_name_override="via_a", is_enabled=False),
+                            handoff(first, tool_name_override="via_b", is_enabled=False),
+                        ]
+                        if disabled_alias
+                        else []
+                    ),
+                ],
+                model=ScriptedModel([[get_handoff_tool_call(second, override_name="via_b")]]),
+            )
+
+        original = Memory(read=None)
+        assert original.generate is not None
+        config = RunConfig(
+            tracing_disabled=True, sandbox=SandboxRunConfig(session=scripted_sandbox_session())
+        )
+        paused = await Runner.run(graph(original.generate), "start", run_config=config)
+        state = paused.to_state()
+        state.approve(paused.interruptions[0], always_approve=True)
+        snapshot = state.to_string()
+        saved = json.loads(snapshot)
+        assert saved["$schemaVersion"] == "1.27"
+        assert "via_b" in saved["current_agent"]["identity"]
+
+        copied = Memory.model_validate_json(original.model_dump_json(round_trip=True))
+        assert copied.generate is not None
+        current = graph(copied.generate)
+        if disabled_alias:
+            # Swapping enabled aliases must not move the pending action to A.
+            for route in current.handoffs:
+                assert isinstance(route, Handoff)
+                route.is_enabled = not route.is_enabled
+        current.handoffs.reverse()
+        missing_owner = json.loads(snapshot)
+        missing_owner["context"]["function_tool_approvals"][0]["agent"].pop("identity")
+        with pytest.raises(UserError, match="original SDK"):
+            await RunState.from_json(current, missing_owner)
+        conflicting_owner = json.loads(snapshot)
+        conflicting_owner["context"]["function_tool_approvals"][0]["agent"]["identity"] = "root"
+        with pytest.raises(UserError, match="original SDK"):
+            await RunState.from_json(current, conflicting_owner)
+        saved["current_agent"].pop("identity")
+        with pytest.raises(UserError, match="original SDK"):
+            await RunState.from_json(current, saved)
+        del saved["memory_agent_identities_v1"]
+        del saved["mcp_approval_agents"]
+        saved["$schemaVersion"] = "1.26"
+        saved["current_agent"]["identity"] = "worker#2"
+        with pytest.raises(UserError, match="original SDK"):
+            await RunState.from_string(current, json.dumps(saved))
+        assert calls == []
+
+        restored = await RunState.from_string(current, snapshot)
+        await Runner.run(current, restored, run_config=config)
+        assert calls == ["B"]
 
     @pytest.mark.asyncio
     async def test_from_json_restores_duplicate_name_current_agent_by_identity(self):

@@ -10,13 +10,14 @@ from typing import Any, Generic, cast
 
 from .._run_state_agent_identity import (
     _allocate_unique_agent_identity,
-    _build_agent_identity_keys_by_id,
+    _build_agent_identity_map,
+    _memory_checkpoint_keys,
 )
 from ..agent import Agent
 from ..exceptions import _raise_data_redacted_error
 from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
 from ..run_context import TContext
-from ..run_state import RunState
+from ..run_state import RunState, _MemoryCheckpointBindings
 from ..tracing import custom_span, get_current_trace
 from ._mount_security import (
     _manifest_has_configured_mount_authority,
@@ -147,11 +148,43 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             and run_state._starting_agent is not run_state._current_agent
         ):
             resume_identity_root = run_state._starting_agent
-        self._stable_resume_keys_by_agent_id = (
-            _build_agent_identity_keys_by_id(resume_identity_root)
-            if sandbox_config is not None
-            else {}
+        # Capture the actual owners when allocating session keys. Rebuilding
+        # the graph at result.to_state() could already see reassigned routes.
+        # Ordinary gateways can have agent tools with their own sandbox config.
+        parent = run_state._parent_memory_owners if run_state is not None else None
+        identities = _build_agent_identity_map(
+            resume_identity_root, memory_only=sandbox_config is None, inherited=parent
         )
+        self._stable_resume_keys_by_agent_id = {id(agent): key for key, agent in identities.items()}
+        owners = {
+            key: agent
+            for key, agent in identities.items()
+            if key.startswith(f"{agent.name}#memory-v1:")
+        }
+        if not owners and _memory_checkpoint_keys(identities, resume_identity_root) is None:
+            # A tied graph cannot be persisted. Its live workspace ordinals
+            # still have owners and must be checked before a client resumes.
+            owners = identities
+        if run_state is not None:
+            if run_state._restored_memory_owners is None:
+                run_state._restored_memory_owners = owners
+            else:
+                run_state._validate_memory_owners(owners)
+        self.memory_checkpoint_bindings = (
+            _MemoryCheckpointBindings(
+                owners,
+                parent,
+                dict(run_state._saved_memory_grants) if run_state is not None else {},
+                identities,
+                dict(run_state._memory_local_sources) if run_state is not None else {},
+            )
+            if owners or parent
+            else None
+        )
+        if run_state is not None and self.memory_checkpoint_bindings is not None:
+            # A different agent can pause again before this worker runs. Keep
+            # its original bindings until its own discovery rechecks grants.
+            self.memory_checkpoint_bindings.declared.update(run_state._declared_memory_tools)
         self._resources_by_agent: dict[int, _SandboxSessionResources] = {}
         self._current_agent_id: int | None = None
         self._acquired_agents: dict[int, SandboxAgent[TContext]] = {}
@@ -451,6 +484,24 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             )
 
         sessions_by_agent = resumed.get("sessions_by_agent")
+        stable_key = self._stable_resume_key_for_agent(agent)
+        if stable_key is not None and stable_key.startswith(f"{agent.name}#memory-v1:"):
+            # Only this worker's retained entry can authorize resuming its workspace.
+            # The summary can refer to the last worker active before a handoff.
+            if not isinstance(sessions_by_agent, dict) or stable_key not in sessions_by_agent:
+                return None
+            entry = sessions_by_agent[stable_key]
+            if (
+                not isinstance(entry, dict)
+                or entry.get("agent_key") != stable_key
+                or entry.get("agent_name") != agent.name
+                or not isinstance(entry.get("session_state"), dict)
+                or self._assign_resumed_agent_key(agent) != stable_key
+            ):
+                raise ValueError("RunState sandbox session does not match its memory worker")
+            self._remember_resume_source_key(agent_id, stable_key)
+            return self._session_payload_from_entry(entry)
+
         if isinstance(sessions_by_agent, dict):
             resume_key = self._assign_resumed_agent_key(agent)
             if resume_key is not None:
@@ -951,9 +1002,22 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             self._resume_keys_by_agent_id[agent_id] = stable_key
             return stable_key
 
+        if stable_key is not None and stable_key.startswith(f"{agent.name}#memory-v1:"):
+            return None
+
+        # Name fallback supports older ordinary sessions. A worker introduced
+        # by a hook must never claim another worker's retained workspace.
+        # The enclosing graph can route a worker that has a bare name
+        # inside this child. Reserve that worker's *local* session key.
+        reserved = set(self._run_state._restored_memory_owners or ())
+        for owner in (self._run_state._parent_memory_owners or {}).values():
+            key = self._stable_resume_key_for_agent(owner)
+            if key is not None:
+                reserved.add(key)
         base = self._resume_agent_base_key(agent)
         if (
             isinstance(current_key, str)
+            and current_key not in reserved
             and current_key not in self._claimed_resumed_keys
             and self._run_state._current_agent is agent
             and self._entry_matches_agent_name(
@@ -968,7 +1032,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
 
         available = self._resumed_keys_by_name().get(base, [])
         for key in available:
-            if key in self._claimed_resumed_keys:
+            if key in reserved or key in self._claimed_resumed_keys:
                 continue
             if (
                 isinstance(current_key, str)
@@ -1046,10 +1110,13 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             source_key = self._resume_source_key_by_agent_id.get(agent_id)
             if source_key is not None and source_key != resume_key:
                 sessions_by_agent.pop(source_key, None)
-            sessions_by_agent[resume_key] = self._serialize_session_entry(
+            entry = self._serialize_session_entry(
                 agent=agent,
                 session_state=client.serialize_session_state(agent_resources.state),
             )
+            if resume_key.startswith(f"{agent.name}#memory-v1:"):
+                entry["agent_key"] = resume_key
+            sessions_by_agent[resume_key] = entry
         return sessions_by_agent
 
     def _used_resume_keys(self) -> set[str]:

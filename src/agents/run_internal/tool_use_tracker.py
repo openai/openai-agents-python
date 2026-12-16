@@ -5,6 +5,7 @@ its state plus lightweight tool-call type utilities. Internal use only.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 from .._run_state_agent_identity import (
@@ -54,6 +55,9 @@ class AgentToolUseTracker:
     """Track which tools an agent has used to support model_settings resets."""
 
     def __init__(self) -> None:
+        # A nested run may need its enclosing routes to distinguish
+        # same-name gateways, even if its local worker is unique.
+        self._parent_memory_owners: Mapping[str, Agent[Any]] | None = None
         # Name-keyed map is used for serialization/hydration only.
         self.agent_map: dict[str, set[str]] = {}
         # Instance-keyed list is used for runtime checks.
@@ -132,7 +136,11 @@ def serialize_tool_use_tracker(
 ) -> dict[str, list[str]]:
     """Convert the AgentToolUseTracker into a serializable snapshot."""
     agent_identity_keys_by_id = (
-        _build_agent_identity_keys_by_id(starting_agent) if starting_agent is not None else None
+        _build_agent_identity_keys_by_id(
+            starting_agent, inherited=tool_use_tracker._parent_memory_owners
+        )
+        if starting_agent is not None
+        else None
     )
     snapshot: dict[str, list[str]] = {}
     for agent, tool_names in tool_use_tracker.agent_to_tools:
@@ -151,12 +159,15 @@ def hydrate_tool_use_tracker(
     starting_agent: Agent[Any],
 ) -> None:
     """Seed a fresh AgentToolUseTracker using the snapshot stored on the RunState."""
+    tool_use_tracker._parent_memory_owners = getattr(run_state, "_parent_memory_owners", None)
     snapshot = run_state.get_tool_use_tracker_snapshot()
     if not snapshot:
         return
 
     agent_map = _build_agent_map(starting_agent)
-    agent_identity_map = _build_agent_identity_map(starting_agent)
+    agent_identity_map = _build_agent_identity_map(
+        starting_agent, inherited=tool_use_tracker._parent_memory_owners
+    )
     for agent_name, tool_names in snapshot.items():
         agent = agent_identity_map.get(agent_name)
         if agent is None:

@@ -2548,6 +2548,22 @@ def handoff_input_check(
     return check
 
 
+async def _discover_turn_tools(
+    bindings: AgentBindings[TContext], context: RunContextWrapper[TContext]
+) -> list[Tool]:
+    # Start hooks can install public tools. Capture those declarations before
+    # an enablement predicate can remove one or replace its implementation.
+    turn = bindings.memory_turn
+    if turn is not None:
+        turn.bindings.record_turn_tools(bindings.public_agent)
+    tools = await get_all_tools(bindings.execution_agent, context)
+    if turn is not None and turn.state is not None:
+        turn.approved = turn.state._check_prepared_memory_grants(
+            bindings.public_agent, bindings.execution_agent, context, tools
+        )
+    return tools
+
+
 async def run_single_turn_streamed(
     streamed_result: RunResultStreaming,
     bindings: AgentBindings[TContext],
@@ -2614,7 +2630,7 @@ async def run_single_turn_streamed(
                 ),
             )
 
-        all_tools = await get_all_tools(execution_agent, context_wrapper)
+        all_tools = await _discover_turn_tools(bindings, context_wrapper)
     all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
 
     output_schema = get_output_schema(execution_agent)
@@ -3057,7 +3073,7 @@ async def run_single_turn(
                 ),
             )
 
-        all_tools = await get_all_tools(execution_agent, context_wrapper)
+        all_tools = await _discover_turn_tools(bindings, context_wrapper)
     all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
 
     system_prompt, prompt_config = await gather_with_cancel(

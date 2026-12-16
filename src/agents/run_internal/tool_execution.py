@@ -1896,6 +1896,7 @@ class _FunctionToolBatchExecutor:
                     span_fn=span_fn,
                     tool_context=tool_context,
                     approval_evaluation=task_state.tool_run._approval_evaluation,
+                    tool_run=task_state.tool_run,
                 )
                 if approval_result is not None:
                     result = approval_result
@@ -1947,6 +1948,7 @@ class _FunctionToolBatchExecutor:
         span_fn: Span[Any],
         tool_context: ToolContext[Any],
         approval_evaluation: FunctionToolApproval | None,
+        tool_run: ToolRunFunction,
     ) -> Any | None:
         tool_namespace = get_tool_call_namespace(raw_tool_call)
         if tool_namespace is None and is_deferred_top_level_function_tool(func_tool):
@@ -1966,6 +1968,15 @@ class _FunctionToolBatchExecutor:
                 self.available_function_tools,
             ),
         )
+        if tool_run._memory_request is not None:
+            vars(current_approval_item)["_memory_request"] = tool_run._memory_request
+            vars(current_approval_item)["_memory_grant"] = tool_run._memory_grant
+        else:
+            # Only for checking a decision inherited from another graph.
+            vars(current_approval_item)["_memory_candidate"] = (
+                tool_run,
+                self.available_function_tools,
+            )
         if has_mcp_approval_policy(func_tool._mcp_tool_binding):
             self.context_wrapper._bind_mcp_request(current_approval_item)
         approval_status = self.context_wrapper.get_approval_status(
@@ -2036,6 +2047,7 @@ class _FunctionToolBatchExecutor:
                     )
 
         if approval_status is None:
+            vars(current_approval_item).pop("_memory_candidate", None)
             return FunctionToolResult(
                 tool=func_tool,
                 output=None,
@@ -2157,6 +2169,15 @@ class _FunctionToolBatchExecutor:
     ) -> Any:
         bypass_output_schema = False
         raise_if_input_guardrail_rejected()
+        # Start hooks and guardrails can yield after the resume plan was
+        # checked. Compare in the invocation task, with no intervening await.
+        if task_state.tool_run._memory_parent:
+            vars(tool_context)["_memory_parent"] = task_state.tool_run._memory_parent
+        approved = task_state.tool_run._approved_invoker
+        if approved is not None and approved is not func_tool.on_invoke_tool:
+            raise UserError(
+                "Cannot resume a sandbox memory call whose handler changed after approval."
+            )
         try:
             invocation_result = await _invoke_function_tool_with_metadata(
                 function_tool=func_tool,

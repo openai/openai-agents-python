@@ -17,10 +17,12 @@ from ..run_config import RunConfig
 from ..run_context import RunContextWrapper, TContext
 from ..run_internal.agent_bindings import (
     AgentBindings,
+    _MemoryTurn,
     bind_execution_agent,
     bind_public_agent,
 )
-from ..run_state import RunState
+from ..run_state import RunState, _MemoryCheckpointBindings
+from ..tool_context import ToolContext
 from ..tracing import custom_span, get_current_trace
 from ..tracing.context import TraceCtxManager
 from .capabilities import Capability
@@ -92,6 +94,7 @@ class SandboxRuntime(Generic[TContext]):
         # The runner resolves this before constructing the runtime. It can be None only when
         # sandbox is disabled or tests instantiate the runtime directly.
         self._rollout_id = rollout_id
+        self._run_state = run_state
         self._active_memory_capability: Memory | None = None
         self._session_manager = SandboxRuntimeSessionManager(
             starting_agent=starting_agent,
@@ -111,6 +114,7 @@ class SandboxRuntime(Generic[TContext]):
     def apply_result_metadata(self, result: RunResult | RunResultStreaming) -> None:
         session = self.current_session
         result._sandbox_session = session
+        result._memory_checkpoint_bindings = self._session_manager.memory_checkpoint_bindings
         if isinstance(result, RunResultStreaming):
 
             async def _cleanup_and_store() -> None:
@@ -217,9 +221,28 @@ class SandboxRuntime(Generic[TContext]):
     ) -> _SandboxPreparedAgent[TContext]:
         self.assert_agent_supported(current_agent)
         self._set_active_memory_capability(current_agent)
+        memory = self._session_manager.memory_checkpoint_bindings
+        if memory is None and (
+            isinstance(context_wrapper, ToolContext)
+            or any(
+                record.has_live_memory_decision for record in context_wrapper._approvals.values()
+            )
+        ):
+            # An enclosing run can disambiguate workers that appear unique
+            # here. Capture this child's own declarations before nesting.
+            memory = _MemoryCheckpointBindings(
+                {}, getattr(context_wrapper, "_memory_parent", None), {}, {}
+            )
+            self._session_manager.memory_checkpoint_bindings = memory
+
+        turn = _MemoryTurn(memory, self._run_state) if memory is not None else None
         if not isinstance(current_agent, SandboxAgent):
+            if self._run_state is not None:
+                self._run_state._check_prepared_memory_grants(
+                    current_agent, current_agent, context_wrapper
+                )
             return _SandboxPreparedAgent(
-                bindings=bind_public_agent(current_agent),
+                bindings=bind_public_agent(current_agent, memory_turn=turn),
                 input=current_input,
             )
 
@@ -272,10 +295,15 @@ class SandboxRuntime(Generic[TContext]):
                         session=session,
                         run_as_name=run_as_name,
                     )
+                if self._run_state is not None:
+                    self._run_state._check_prepared_memory_grants(
+                        current_agent, prepared_agent, context_wrapper
+                    )
                 return _SandboxPreparedAgent(
                     bindings=bind_execution_agent(
                         public_agent=current_agent,
                         execution_agent=prepared_agent,
+                        memory_turn=turn,
                         model_settings_overrides=ModelSettings(
                             extra_args=prepared_agent.model_settings.extra_args
                         ),
@@ -302,10 +330,15 @@ class SandboxRuntime(Generic[TContext]):
                 session=session,
                 run_as_name=run_as.name if run_as is not None else None,
             )
+            if self._run_state is not None:
+                self._run_state._check_prepared_memory_grants(
+                    current_agent, prepared_agent, context_wrapper
+                )
             return _SandboxPreparedAgent(
                 bindings=bind_execution_agent(
                     public_agent=current_agent,
                     execution_agent=prepared_agent,
+                    memory_turn=turn,
                     model_settings_overrides=ModelSettings(
                         extra_args=prepared_agent.model_settings.extra_args
                     ),
