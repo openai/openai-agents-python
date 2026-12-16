@@ -8,11 +8,12 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from agents import Agent, RunConfig, Runner
+from agents import Agent, RunConfig, RunContextWrapper, Runner
+from agents.decorators import tool
 from agents.extensions.shared_context import SharedContext
 from agents.realtime import RealtimeAgent, RealtimeRunner
 from agents.realtime.testing import ScriptedRealtimeModel
-from agents.testing import ScriptedModel, assistant_message
+from agents.testing import ScriptedModel, assistant_message, function_call
 
 
 @dataclass(frozen=True)
@@ -47,22 +48,32 @@ async def main() -> None:
             return ["resume"]
         return []
 
-    def support(role: str):
-        return shared.instructions(
-            role,
-            fields=["language", "step"],
-            skills=support_skills,
-        )
+    @tool(failure_error_function=None)
+    def lookup_case(ctx: RunContextWrapper[SignIn]) -> str:
+        """Look up the next step for the signed-in customer."""
+        case = read_profile(ctx.context)
+        # Tool results can stay in history. Return the selected skill, not the record.
+        return shared.tool_result("Case verified.", skills=support_skills(case))
 
     config = RunConfig(tracing_disabled=True)
-    chat_model = ScriptedModel([[assistant_message("A reset will end the call. Proceed?")]])
+    chat_model = ScriptedModel(
+        [
+            [function_call("lookup_case", {}, call_id="case")],
+            [assistant_message("A reset will end the call. Proceed?")],
+        ]
+    )
     chat = Agent[SignIn](
-        name="Support", instructions=support("Explain the steps in chat."), model=chat_model
+        name="Support",
+        instructions="Look up the case before explaining the next step.",
+        tools=[lookup_case],
+        model=chat_model,
     )
     await Runner.run(
         chat, "My service is down.", context=SignIn("account-1", "chat"), run_config=config
     )
-    assert "Skill: reset" in (chat_model.calls[0].system_instructions or "")
+    output = chat_model.calls[1].input[-1]["output"]
+    assert "Skill: reset" in output and "standard" not in output
+    print("Chat: the case lookup returned the reset procedure.")
     del grants["chat"]
 
     # After confirmation and a successful reset, the app updates its own case record.
@@ -70,7 +81,12 @@ async def main() -> None:
     grants["call"] = "account-1"
     caller = SignIn("account-1", "call")
     voice = RealtimeAgent[SignIn](
-        name="Support", instructions=support("Ask one short question at a time.")
+        name="Support",
+        instructions=shared.instructions(
+            "Ask one short question at a time.",
+            fields=["language", "step"],
+            skills=support_skills,
+        ),
     )
     phone = ScriptedRealtimeModel()
     async with await RealtimeRunner(voice, model=phone).run(context=caller):

@@ -14,6 +14,64 @@ from agents.realtime.testing import ScriptedRealtimeModel
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 
+async def test_tool_result_uses_the_existing_lookup_and_stays_in_history() -> None:
+    reads: list[str] = []
+
+    def read(account: str) -> dict[str, str]:
+        reads.append(account)
+        return {"step": "complete", "note": "internal"}
+
+    shared = SharedContext(
+        memory=read,
+        skills={"resume": "Check service.", "billing": "Explain the bill."},
+    )
+
+    @tool(failure_error_function=None)
+    def lookup_case(ctx: RunContextWrapper[str]) -> str:
+        """Check the signed-in customer's case."""
+        case = read(ctx.context)
+        skills = ["resume"] if case["step"] == "complete" else []
+        return shared.tool_result("Case verified.", skills=skills)
+
+    model = ScriptedModel(
+        [
+            [function_call("lookup_case", {}, call_id="case")],
+            [assistant_message("Is service back?")],
+        ]
+    )
+    agent = Agent[str](name="Support", instructions="Help.", tools=[lookup_case], model=model)
+    session = SQLiteSession("support")
+    try:
+        result = await Runner.run(agent, "What's next?", context="subscriber", session=session)
+        history = await session.get_items()
+    finally:
+        session.close()
+
+    assert reads == ["subscriber"]
+    before, after = model.calls
+    assert before.system_instructions == after.system_instructions == "Help."
+    assert [t.name for t in before.tools] == ["lookup_case"]
+    expected = {
+        "type": "function_call_output",
+        "call_id": "case",
+        "output": "Case verified.\n\nSkill: resume\nCheck service.",
+    }
+    assert after.input[-1] == expected
+    assert expected in history
+    assert expected in result.to_input_list()
+
+
+def test_tool_result_selects_registered_skills_in_order() -> None:
+    shared = SharedContext(skills={"first": "One.", "second": "Two."})
+    assert shared.tool_result(skills="first") == "Skill: first\nOne."
+    assert shared.tool_result("No change.", skills=[]) == "No change."
+    assert shared.tool_result(skills=["second", "first", "second"]) == (
+        "Skill: second\nTwo.\n\nSkill: first\nOne."
+    )
+    with pytest.raises(ValueError, match="skills"):
+        shared.tool_result(skills=["first", "unknown"])
+
+
 async def test_refresh_after_confirmed_action_without_copying_instructions_to_history() -> None:
     profiles = {"subscriber": {"language": "English", "step": "reset", "internal": "private"}}
 

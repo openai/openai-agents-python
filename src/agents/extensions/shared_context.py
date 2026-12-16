@@ -1,4 +1,4 @@
-"""Share approved facts and instructions across agents without sharing chat history."""
+"""Share approved facts and skills across agents without sharing chat history."""
 
 from __future__ import annotations
 
@@ -23,10 +23,11 @@ def _names(names: Sequence[str]) -> tuple[str, ...]:
 
 
 class SharedContext(Generic[TContext]):
-    """Build per-agent instructions from an application record and a catalog of trusted skills.
+    """Use an application record and trusted skills in agent instructions or tool results.
 
     The application owns storage, updates and deletion. Use a separate session per identity.
-    Instructions do not add history items, but outputs, hooks and traces can reveal facts.
+    Instructions do not add history items. Tool results can appear in history, including
+    after a handoff. Outputs, hooks and traces can reveal facts.
 
     Args:
         memory: A sync or async reader that authorizes the run context and returns a flat record.
@@ -105,6 +106,20 @@ class SharedContext(Generic[TContext]):
             return "\n\n".join(parts)
 
         return resolve
+
+    def tool_result(self, text: str = "", *, skills: Sequence[str]) -> str:
+        """Return selected skills as text from an existing tool, optionally after its result.
+
+        Choose the names in application code using the authorized lookup, not model input.
+        This method never reads memory. It includes each skill once, in order, and raises
+        ValueError for an unknown name. An empty selection leaves the text unchanged.
+
+        Unlike instructions, tool results can be shown to the user, saved and replayed.
+        Return only text and skills safe to share. Recheck permissions before acting.
+        """
+        parts = [text] if text else []
+        parts.extend(self._skill_text(skills))
+        return "\n\n".join(parts)
 
     def _skill_text(self, names: Sequence[str]) -> list[str]:
         sections = []
