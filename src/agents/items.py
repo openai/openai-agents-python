@@ -1070,13 +1070,17 @@ class _CheckedStreamOutput:
                 self._invalid_fallback = True
             self._calls[index] = call
 
-    def observe(self, event: ResponseStreamEvent) -> None:
+    def observe(self, event: ResponseStreamEvent) -> ResponseStreamEvent:
         try:
+            # A model can reuse a delta on its next pull or clear an item on close.
+            # Keep what it yielded for validation, queued callbacks and dispatch.
+            event = event.model_copy(deep=True)
             self._observe(event)
         except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
             # An unchecked socket frame or an unencodable nested argument
             # can fail here. Keep the terminal usage, never the exception.
             self.incomplete = True
+        return event
 
     def _observe(self, event: ResponseStreamEvent) -> None:
         response = getattr(event, "response", None)
@@ -1144,7 +1148,7 @@ class _CheckedStreamOutput:
                 if part is not None:
                     self._record_part(index, getattr(event, "content_index", None), part)
                 else:
-                    self._completions.append((index, event.model_copy()))
+                    self._completions.append((index, event))
         if item is not None:
             self._observe_item(index, item, done=done)
         elif binds_target:

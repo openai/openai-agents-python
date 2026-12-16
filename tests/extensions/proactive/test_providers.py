@@ -5176,6 +5176,46 @@ async def test_terminal_response_preserves_completed_messages(tmp_path: Path, ca
     assert not await app.history(OWNER, "chat")
 
 
+@pytest.mark.parametrize("stage", ["reordered", "fallback", "cleanup", "spacing"])
+async def test_stream_keeps_the_call_as_yielded(tmp_path: Path, stage: str) -> None:
+    effects: list[list[str]] = []
+
+    @function_tool(strict_mode=False)
+    def record(steps: dict[str, int]) -> str:
+        effects.append(list(steps))
+        return "ok"
+
+    async def events(_: object) -> AsyncIterator[Any]:
+        # A wrapper reuses a call across events and clears it during cleanup.
+        call = function_call("record", {"steps": {"first": 1, "last": 2}}, call_id="record")
+        assert call.type == "function_call"
+        yield ResponseOutputItemDoneEvent(
+            type="response.output_item.done", output_index=0, item=call, sequence_number=0
+        )
+        if stage in ("reordered", "fallback"):
+            call.arguments = '{"steps":{"last":2,"first":1}}'
+        elif stage == "spacing":
+            call.arguments = '{"steps": {"first": 1, "last": 2}}'
+        yield ResponseCompletedEvent(
+            type="response.completed",
+            response=get_response_obj([] if stage == "fallback" else [call]),
+            sequence_number=1,
+        )
+        if stage == "cleanup":
+            call.arguments = '{"steps":{}}'
+
+    child = Agent(
+        name="Child",
+        model=ScriptedModel([ModelStep.stream(events)]),
+        tools=[record],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    tool = child.as_tool("lookup", "Look up", on_stream=lambda _: None, failure_error_function=None)
+    with pytest.raises(TurnRejected) if stage == "reordered" else nullcontext():
+        await _parent_usage(tmp_path, tool)
+    assert effects == ([] if stage == "reordered" else [["first", "last"]])
+
+
 async def test_stream_display_edits_stay_out_of_tool_calls_and_model_input(tmp_path: Path) -> None:
     displayed = asyncio.Event()
     effects: list[int] = []

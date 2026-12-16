@@ -3269,9 +3269,13 @@ async def test_checked_child_limits_stream_read_ahead(tmp_path: Path) -> None:
     pending: list[int] = []
 
     async def events(_: ModelCall) -> AsyncGenerator[TResponseStreamEvent, None]:
+        # A model wrapper can reuse the delta while earlier updates wait for display.
+        delta = _child_delta(0, "")
         for index, part in enumerate(parts):
             pending.append(index + 1 - len(delivered))
-            yield _child_delta(index, part)
+            delta.sequence_number = index
+            delta.delta = part
+            yield delta
         yield ResponseCompletedEvent(
             type="response.completed",
             sequence_number=len(parts),

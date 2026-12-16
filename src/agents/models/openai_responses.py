@@ -1477,7 +1477,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         checked_output = _CheckedStreamOutput() if check is not None else None
         async for event in events:
             if checked_output is not None:
-                checked_output.observe(event)
+                event = checked_output.observe(event)
             event_type = getattr(event, "type", None)
             if isinstance(event, ResponseCompletedEvent):
                 final_response = event.response

@@ -2955,7 +2955,7 @@ async def run_single_turn_streamed(
                         )
                     streamed_result._record_run_loop_failure(error, "model")
                     raise
-                checked_output.observe(event)
+                event = checked_output.observe(event)
             stream_event_count += 1
             last_stream_event_type = getattr(event, "type", None)
             event_response = getattr(event, "response", None)

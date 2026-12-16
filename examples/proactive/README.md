@@ -288,6 +288,8 @@ Match each completed tool input and status to its item, even if the provider omi
 
 Local tools cannot target a server or container. Editor operations and computer actions must belong to their enclosing call. Put the caller and call ID on that call, and use approval callbacks to authorize actions. The assistant checks the whole batch before running the first action.
 
+The assistant copies each stream event before requesting the next one. A model wrapper can reuse a delta or clear a call during cleanup without changing queued text or tool inputs.
+
 When a nested agent uses `as_tool(on_stream=...)`, the callback gets copies of the model events, raw items and originating tool call. You can redact those copies for display. The agent and your application objects can still be shared. Treat them as read-only.
 
 If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, including unfinished items in earlier snapshots. Each event must contain the complete input. The SDK cannot reconstruct a response that uses one real item ID at multiple positions. If a later event repairs partial arguments, the final response must include the repaired call.
