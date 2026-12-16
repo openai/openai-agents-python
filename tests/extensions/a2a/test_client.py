@@ -56,6 +56,106 @@ def task(state: str = "INPUT_REQUIRED") -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["task", "message", "card"])
+async def test_nested_peer_data_preserves_long_keys_without_copying_each_level(kind: str) -> None:
+    import tracemalloc
+
+    key = "k" * 60_000
+    leaf: dict[str, Any] = {"items": [None, True, 3.5, "ok", {}, []]}
+    value: Any = leaf
+    for _ in range(400):
+        value = [value]
+    metadata = {key: value}
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "GET":
+            card = MessageToDict(CARD)
+            card["capabilities"] = {"extensions": [{"uri": "urn:test", "params": metadata}]}
+            return httpx2.Response(200, json=card)
+        if kind == "task":
+            return envelope(request, {**task(), "metadata": metadata})
+        part = {"data": [metadata]}
+        message = {"role": "ROLE_AGENT", "messageId": "r", "parts": [part]}
+        return envelope(request, {"message": message})
+
+    transport = httpx2.MockTransport(handle)
+    async with httpx2.AsyncClient(transport=transport) as http:
+        measure = not tracemalloc.is_tracing()
+        if measure:
+            tracemalloc.start()
+        try:
+            reply: AgentCard | Task | Message
+            if kind == "card":
+                client = A2AClient(rpc_url=URL, card_url=URL + "/card", card_http_client=http)
+                reply = await client.discover()
+            else:
+                client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
+                reply = (
+                    await client.get_task("t")
+                    if kind == "task"
+                    else await client.send_message("stock")
+                )
+            if measure:
+                # A copy of the key at each level alone would use over 22 MiB for this 60 KiB reply.
+                assert tracemalloc.get_traced_memory()[1] < 4 * 1024 * 1024
+        finally:
+            if measure:
+                tracemalloc.stop()
+
+    if isinstance(reply, AgentCard):
+        result = reply.capabilities.extensions[0].params
+    elif isinstance(reply, Task):
+        result = reply.metadata
+    else:
+        result = reply.parts[0].data.list_value.values[0].struct_value
+    assert list(result) == [key]
+    nested = result.fields[key]
+    for _ in range(400):
+        assert len(nested.list_value.values) == 1
+        nested = nested.list_value.values[0]
+    assert MessageToDict(nested) == leaf
+
+
+@pytest.mark.asyncio
+async def test_structured_reply_rejects_conflicting_part_content() -> None:
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        part = {"text": "seven", "data": {"private": 7}}
+        message = {"role": "ROLE_AGENT", "messageId": "r", "parts": [part]}
+        return envelope(request, {"message": message})
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        with pytest.raises(A2AError) as error:
+            await A2AClient(rpc_url=URL, card=CARD, http_client=http).send_message("stock")
+        assert error.value.reason == "protocol" and error.value.outcome_unknown
+        assert error.value.__context__ is None and "private" not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "last", "present"),
+    [(None, {}, True), (None, "", True), ({}, None, False)],
+)
+async def test_card_security_maps_keep_nested_values_and_field_aliases(
+    first: object, last: object, present: bool
+) -> None:
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        card = MessageToDict(CARD)
+        card["security_schemes"] = {"old": {}}
+        card["securitySchemes"] = {
+            "current": {"api_key_security_scheme": first, "apiKeySecurityScheme": last}
+        }
+        card["security_requirements"] = [{"schemes": {"current": {"list": ["read", "write"]}}}]
+        return httpx2.Response(200, json=card)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card_url=URL + "/card", card_http_client=http)
+        result = await client.discover()
+        assert list(result.security_schemes) == ["current"]
+        assert result.security_schemes["current"].HasField("api_key_security_scheme") is present
+        assert list(result.security_requirements[0].schemes["current"].list) == ["read", "write"]
+
+
+@pytest.mark.asyncio
 async def test_structured_resume_and_new_turn() -> None:
     calls = []
 
