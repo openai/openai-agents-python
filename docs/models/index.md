@@ -663,10 +663,11 @@ Stateful follow-up requests using `previous_response_id` or `conversation_id` fa
 
 ##### Runner and agent merge behavior
 
-`retry` is deep-merged between runner-level and agent-level `ModelSettings`:
+`retry` and `retry.backoff` merge field by field. Each non-`None` field in `RunConfig.model_settings` takes precedence over the same field in `Agent.model_settings`. Agent fields remain in effect when the corresponding run-level fields are unset.
 
-- An agent can override only `retry.max_retries` and still inherit the runner's `policy`.
-- An agent can override only part of `retry.backoff` and keep sibling backoff fields from the runner.
+- To share a retry policy while keeping per-agent retry limits, set `policy` in `RunConfig.model_settings.retry` and leave its `max_retries` unset. Set `max_retries` on each agent.
+- An explicit run-level `max_retries=0` disables runner-managed retries, even if an agent sets a positive retry limit.
+- If an agent sets `backoff.initial_delay=0` and `RunConfig` sets only `backoff.max_delay=0.2`, the merged backoff uses both values.
 - `policy` is runtime-only, so serialized `ModelSettings` keep `max_retries` and `backoff` but omit the callback itself.
 
 For fuller examples, see [`examples/basic/retry.py`](https://github.com/openai/openai-agents-python/tree/main/examples/basic/retry.py) and the [adapter-backed retry example](https://github.com/openai/openai-agents-python/tree/main/examples/basic/retry_litellm.py).
