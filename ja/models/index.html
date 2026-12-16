@@ -3196,16 +3196,16 @@
 <li><code>store</code>: 生成されたレスポンスを後で取得できるようサーバー側に保存するかどうかを制御します。レスポンス ID に依存する後続のワークフローや、<code>store=False</code> のときにローカルの入力へのフォールバックが必要になるセッション圧縮フローに関係します。</li>
 <li><code>context_management</code>: <code>compact_threshold</code> を使用した Responses の圧縮など、サーバー側でのコンテキスト処理を設定します。</li>
 <li><code>prompt_cache_retention</code>: 以前のモデルファミリーで保持期間の延長を設定します。設定例は <code>"24h"</code> です。</li>
-<li><code>prompt_cache_options</code>: 暗黙的または明示的なプロンプトキャッシュを選択し、GPT-5.6 ではキャッシュ TTL を <code>"30m"</code> に設定します。</li>
+<li><code>prompt_cache_options</code>: 暗黙的または明示的なプロンプトキャッシュを選択します。明示的なキャッシュをサポートする GPT-5.6 以降のモデルでは、キャッシュの TTL を <code>"30m"</code> に設定できます。</li>
 <li><code>response_include</code>: <code>web_search_call.action.sources</code>、<code>file_search_call.results</code>、<code>reasoning.encrypted_content</code> など、より詳細なレスポンスペイロードをリクエストします。</li>
-<li><code>top_logprobs</code>: 出力テキストの上位候補トークンの対数確率をリクエストします。SDK は <code>message.output_text.logprobs</code> も自動で追加します。</li>
+<li><code>top_logprobs</code>: 上位トークンの対数確率を取得するには、推論の無効化をサポートするモデルを選択し、<code>reasoning={"effort": "none"}</code> を設定します。SDK は <code>message.output_text.logprobs</code> も自動的に追加します。</li>
 <li><code>retry</code>: モデル呼び出しに Runner 管理のリトライ設定を適用します。<a href="#runner-managed-retries">Runner 管理のリトライ</a> を参照してください。</li>
 </ul>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">ModelSettings</span>
 </span><span id="__span-14-2"><a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a>
 </span><span id="__span-14-3"><a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="n">research_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
 </span><span id="__span-14-4"><a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Research agent&quot;</span><span class="p">,</span>
-</span><span id="__span-14-5"><a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-5.6-sol&quot;</span><span class="p">,</span>
+</span><span id="__span-14-5"><a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.1-terra&quot;</span><span class="p">,</span>
 </span><span id="__span-14-6"><a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a>    <span class="n">model_settings</span><span class="o">=</span><span class="n">ModelSettings</span><span class="p">(</span>
 </span><span id="__span-14-7"><a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a>        <span class="n">parallel_tool_calls</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
 </span><span id="__span-14-8"><a id="__codelineno-14-8" name="__codelineno-14-8" href="#__codelineno-14-8"></a>        <span class="n">truncation</span><span class="o">=</span><span class="s2">&quot;auto&quot;</span><span class="p">,</span>
@@ -3213,9 +3213,10 @@
 </span><span id="__span-14-10"><a id="__codelineno-14-10" name="__codelineno-14-10" href="#__codelineno-14-10"></a>        <span class="n">context_management</span><span class="o">=</span><span class="p">[{</span><span class="s2">&quot;type&quot;</span><span class="p">:</span> <span class="s2">&quot;compaction&quot;</span><span class="p">,</span> <span class="s2">&quot;compact_threshold&quot;</span><span class="p">:</span> <span class="mi">200000</span><span class="p">}],</span>
 </span><span id="__span-14-11"><a id="__codelineno-14-11" name="__codelineno-14-11" href="#__codelineno-14-11"></a>        <span class="n">prompt_cache_options</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;mode&quot;</span><span class="p">:</span> <span class="s2">&quot;explicit&quot;</span><span class="p">,</span> <span class="s2">&quot;ttl&quot;</span><span class="p">:</span> <span class="s2">&quot;30m&quot;</span><span class="p">},</span>
 </span><span id="__span-14-12"><a id="__codelineno-14-12" name="__codelineno-14-12" href="#__codelineno-14-12"></a>        <span class="n">response_include</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;web_search_call.action.sources&quot;</span><span class="p">],</span>
-</span><span id="__span-14-13"><a id="__codelineno-14-13" name="__codelineno-14-13" href="#__codelineno-14-13"></a>        <span class="n">top_logprobs</span><span class="o">=</span><span class="mi">5</span><span class="p">,</span>
-</span><span id="__span-14-14"><a id="__codelineno-14-14" name="__codelineno-14-14" href="#__codelineno-14-14"></a>    <span class="p">),</span>
-</span><span id="__span-14-15"><a id="__codelineno-14-15" name="__codelineno-14-15" href="#__codelineno-14-15"></a><span class="p">)</span>
+</span><span id="__span-14-13"><a id="__codelineno-14-13" name="__codelineno-14-13" href="#__codelineno-14-13"></a>        <span class="n">reasoning</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;effort&quot;</span><span class="p">:</span> <span class="s2">&quot;none&quot;</span><span class="p">},</span>
+</span><span id="__span-14-14"><a id="__codelineno-14-14" name="__codelineno-14-14" href="#__codelineno-14-14"></a>        <span class="n">top_logprobs</span><span class="o">=</span><span class="mi">5</span><span class="p">,</span>
+</span><span id="__span-14-15"><a id="__codelineno-14-15" name="__codelineno-14-15" href="#__codelineno-14-15"></a>    <span class="p">),</span>
+</span><span id="__span-14-16"><a id="__codelineno-14-16" name="__codelineno-14-16" href="#__codelineno-14-16"></a><span class="p">)</span>
 </span></code></pre></div>
 <p>明示的なプロンプトキャッシュを使用する場合は、再利用可能なプレフィックスの末尾にあるコンテンツパートにブレークポイントを追加してください。同じ <code>ModelSettings.prompt_cache_options</code> フィールドが Responses と Chat Completions の両方のリクエストにそのまま渡され、Chat Completions のコンバーターはテキスト、画像、音声、ファイルの各コンテンツパートのブレークポイントを保持します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Runner</span>
