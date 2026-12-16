@@ -326,6 +326,7 @@ async def test_saved_errors_release_the_copied_request() -> None:
     [
         ("send", ["SendMessage"]),
         ("read", ["GetTask"]),
+        ("preflight", ["GetTask"]),
         ("continue", ["GetTask", "SendMessage"]),
         ("refresh", ["GetTask"]),
         ("cancel", ["CancelTask"]),
@@ -347,11 +348,14 @@ async def test_transport_cancellation_releases_copies(operation: str, methods: l
         client = A2AClient(rpc_url=URL, card=CARD, http_client=http)
         if operation == "send":
             call = client.send_message("stock")
+        elif operation == "read":
+            call = client.get_task("t")
         elif operation == "refresh":
             call = client.refresh_task(Task(id="🐍" * 16000, context_id="x" * 65537))
         elif operation == "cancel":
             call = client.cancel_task("t")
         else:
+            assert operation in ("preflight", "continue")
             call = client.continue_task("stock", task_id="t")
         pending = asyncio.create_task(call)
         try:
