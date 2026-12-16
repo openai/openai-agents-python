@@ -5202,7 +5202,7 @@
 
 
 <h1 id="usage">Usage</h1>
-<p>The Agents SDK automatically tracks token usage for every run. You can access it from the run context and use it to monitor costs, enforce limits, or record analytics.</p>
+<p>The SDK tracks token usage across model calls in a run. Use <code>result.context_wrapper.usage</code> to monitor usage and estimate costs.</p>
 <h2 id="what-is-tracked">What is tracked</h2>
 <ul>
 <li><strong>requests</strong>: number of LLM API calls made</li>
@@ -5216,6 +5216,7 @@
 <li><code>output_tokens_details.reasoning_tokens</code></li>
 </ul>
 <p>A failed model turn can still contribute to these totals. For example, if a streamed turn ends in <code>ModelBehaviorError</code> after the model reports usage for the final attempt, <code>requests</code> includes the runner's retries. Token totals include only reported usage. If an attempt fails without reporting usage, the SDK cannot tell how many tokens it consumed.</p>
+<p>If <code>result.stream_events()</code> raises a connection error, treat the run totals as incomplete. The SDK can omit the last request and its tokens from the totals and <code>request_usage_entries</code>. This can happen even if your app received a <code>response.completed</code> event with usage for that request.</p>
 <h2 id="accessing-usage-from-a-run">Accessing usage from a run</h2>
 <p>After <code>Runner.run(...)</code>, access usage via <code>result.context_wrapper.usage</code>.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;What&#39;s the weather in Tokyo?&quot;</span><span class="p">)</span>
@@ -5236,7 +5237,7 @@
 </ul>
 <p>Review the adapter-specific notes in the <a href="../models/#third-party-adapters">Third-party adapters</a> section of the Models guide and validate usage reporting on the exact provider backend you plan to deploy.</p>
 <h2 id="per-request-usage-tracking">Per-request usage tracking</h2>
-<p>The SDK automatically tracks usage for each API request in <code>request_usage_entries</code>, useful for detailed cost calculation and monitoring context window consumption.</p>
+<p>Use <code>request_usage_entries</code> to see how many tokens the SDK counted for each request.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;What&#39;s the weather in Tokyo?&quot;</span><span class="p">)</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">request</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">context_wrapper</span><span class="o">.</span><span class="n">usage</span><span class="o">.</span><span class="n">request_usage_entries</span><span class="p">):</span>
