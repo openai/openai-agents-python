@@ -104,7 +104,7 @@ from tests.mcp.helpers import FakeMCPServer
 from tests.mcp.model_compat import CallToolResult, ListToolsResult, Tool
 from tests.mcp.test_list_page_limits import list_page, make_server
 from tests.mcp.test_streamable_http_session_recovery import Peer
-from tests.model_test_helpers import get_response_obj
+from tests.model_test_helpers import get_exact_output_stream_step, get_response_obj
 from tests.test_computer_action import LoggingAsyncComputer
 from tests.test_native_tool_failure_history import _native_tool
 
@@ -718,9 +718,20 @@ async def test_unreplayed_result_reserves_its_id(tmp_path: Path, reuse: str) -> 
 
 
 @pytest.mark.parametrize(
-    "case", ["result_first", "approval_first", "same_batch", "changed_arguments", "approved"]
+    ("case", "stream"),
+    [
+        ("result_first", False),
+        ("approval_first", False),
+        ("same_batch", False),
+        ("changed_arguments", False),
+        ("changed_arguments", True),
+        ("approved", False),
+        ("approved", True),
+    ],
 )
-async def test_hosted_approval_reserves_its_invocation_id(tmp_path: Path, case: str) -> None:
+async def test_hosted_approval_reserves_its_invocation_id(
+    tmp_path: Path, case: str, stream: bool
+) -> None:
     effects: list[str] = []
 
     @function_tool
@@ -782,10 +793,26 @@ async def test_hosted_approval_reserves_its_invocation_id(tmp_path: Path, case: 
         )
         equivalent = request.model_copy(update={"arguments": r'{"r\u0061te": 1.0}'})
         steps = [[request, equivalent], [call, sibling]]
-    model = ScriptedModel([*steps, [assistant_message("done")]])
+    steps.append([assistant_message("done")])
+    # Use exact stream events because the scripted model does not synthesize hosted approvals.
+    model = ScriptedModel(
+        [get_exact_output_stream_step(batch) for batch in steps] if stream else steps
+    )
+    agent = Agent(name="Worker", model=model, tools=[record, hosted])
+    if stream:
+        child = agent.as_tool(
+            "lookup", "Look up", on_stream=lambda _: None, failure_error_function=None
+        )
+        parent = ScriptedModel(
+            [
+                [function_call("lookup", {"input": "go"}, call_id="child")],
+                [assistant_message("done")],
+            ]
+        )
+        agent = Agent(name="Parent", model=parent, tools=[child])
     app = Assistant(tmp_path / "state")
     turn = app.run(
-        Agent(name="Worker", model=model, tools=[record, hosted]),
+        agent,
         "Check status",
         scope=OWNER,
         channel="chat",

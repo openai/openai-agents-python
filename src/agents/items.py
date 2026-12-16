@@ -980,7 +980,7 @@ class _CheckedStreamOutput:
         self._invalid_fallback = False
 
     def _bind_id(self, index: int, item_id: object, *, terminal: bool = False) -> None:
-        # Chat reuses a placeholder for multiple items. Real IDs belong to one slot.
+        # Chat reuses a placeholder for multiple items. Bind real IDs by position.
         if item_id is None or item_id == FAKE_RESPONSES_ID:
             if terminal and index in self._final_ids:
                 self.incomplete = True
@@ -1235,6 +1235,18 @@ class _CheckedStreamOutput:
                 for (index, attribute), value in self._fields.items():
                     if attribute == "id":
                         self._bind_id(index, value)
+            positions: dict[str, int] = {}
+            for index, item_id in self._final_ids.items():
+                first = positions.setdefault(item_id, index)
+                # Only a populated response can repeat an approval. Preflight checks
+                # the full invocation before sharing the decision across positions.
+                if first != index and not (
+                    populated
+                    and isinstance(response.output[first], McpApprovalRequest)
+                    and isinstance(response.output[index], McpApprovalRequest)
+                ):
+                    self.incomplete = True
+                    return
             for index, announced in self._targets.items():
                 item = response.output[index]
                 target = _stream_target(item, item.type)
@@ -1256,13 +1268,9 @@ class _CheckedStreamOutput:
             for (index, position), part in self._parts.items():
                 if _public_part(response.output[index], position) != part:
                     self.incomplete = True
-            if (
-                len(set(self._final_ids.values())) != len(self._final_ids)
-                or any(not self._same_item(i, response.output[i]) for i in self._items)
-                or any(
-                    not self._same_completion(event, response.output[i], populated=populated)
-                    for i, event in self._completions
-                )
+            if any(not self._same_item(i, response.output[i]) for i in self._items) or any(
+                not self._same_completion(event, response.output[i], populated=populated)
+                for i, event in self._completions
             ):
                 self.incomplete = True
         except (AttributeError, IndexError, TypeError, ValueError, RecursionError):

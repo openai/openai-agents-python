@@ -288,13 +288,13 @@ Local tools cannot target a server or container. Editor operations and computer 
 
 When a nested agent uses `as_tool(on_stream=...)`, the callback gets copies of the model events, raw items and originating tool call. You can redact those copies for display. The agent and your application objects can still be shared. Treat them as read-only.
 
-If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, including unfinished items in earlier snapshots. Each event must contain the complete input. If a later event repairs partial arguments, the final response must include the repaired call.
+If the final response has no output items, the SDK restores them by `output_index`, starting at zero. This also applies to a direct WebSocket request. Supply one `response.output_item.done` event for every position, including unfinished items in earlier snapshots. Each event must contain the complete input. The SDK cannot reconstruct a response that uses one real item ID at multiple positions. If a later event repairs partial arguments, the final response must include the repaired call.
 
 #### Match calls and results
 
 Use a new call ID for each tool invocation. Give a program and each function it calls separate IDs. A program can report progress under its own ID as it pauses and resumes.
 
-A hosted MCP approval request reserves its `id`. Repeated requests in one response can share a decision only if the server, tool and arguments match. Keep the same number tokens and object member order, even if your parser would treat the values as equal. An approved `mcp_call` can refer to that ID through `approval_request_id`.
+A hosted MCP approval request reserves its `id`. Repeated requests in the same response can share a decision only if the server, tool and arguments match. To repeat an approval ID in a stream, include all requests in the final response. Keep the same number tokens and object member order, even if your parser would treat the values as equal. An approved `mcp_call` can refer to that ID through `approval_request_id`.
 
 The assistant accepts server tool searches and their results. Handle client searches outside the runner. A named search keeps its ID while it waits for a result. A hosted shell can also return its result in a later response. Only the app can supply the result of a local tool. When a result names a known call, the assistant checks that the result type matches the call. A result reserves its ID for the rest of the run, even if the SDK omits it from history. A second result or a new call with that ID stops the batch.
 
