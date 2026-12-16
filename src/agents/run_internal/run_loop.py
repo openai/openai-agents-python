@@ -388,7 +388,7 @@ def _complete_stream_interruption(
     if processed_response is not None:
         processed_response.tool_output_guardrail_result_start = None
     streamed_result.interruptions = interruptions
-    streamed_result.checkpoint_reason = checkpoint_reason
+    streamed_result._checkpoint_reason = checkpoint_reason
     streamed_result._last_processed_response = processed_response
     streamed_result.is_complete = True
     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())

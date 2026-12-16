@@ -574,10 +574,25 @@
   ],
   "public_properties": [
     {
+      "class_name": "RunResultBase",
+      "module": "agents.result",
+      "names": [
+        "checkpoint_reason"
+      ]
+    },
+    {
+      "class_name": "RunResult",
+      "module": "agents.result",
+      "names": [
+        "checkpoint_reason"
+      ]
+    },
+    {
       "class_name": "RunResultStreaming",
       "module": "agents.result",
       "names": [
-        "failure_stage"
+        "failure_stage",
+        "checkpoint_reason"
       ]
     },
     {
@@ -754,7 +769,9 @@
         "error",
         "responder",
         "stream_events",
-        "retry_advice"
+        "retry_advice",
+        "checkpoint_reason",
+        "end_turn"
       ]
     },
     {

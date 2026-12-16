@@ -542,7 +542,7 @@ def build_interruption_result(
         tool_output_guardrail_results=tool_output_guardrail_results,
         context_wrapper=context_wrapper,
         interruptions=approvals_from_step(pause_step),
-        checkpoint_reason=(
+        _checkpoint_reason=(
             pause_step.checkpoint_reason if isinstance(pause_step, NextStepRunAgain) else None
         ),
         _last_processed_response=processed_response,
