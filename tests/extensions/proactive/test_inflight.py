@@ -35,6 +35,7 @@ from openai.types.responses.response_output_item import (
     LocalShellCall,
     LocalShellCallOutput,
     McpApprovalRequest,
+    McpApprovalResponse,
     McpCall,
 )
 from pydantic import BaseModel, ConfigDict, TypeAdapter, field_serializer, field_validator
@@ -723,6 +724,12 @@ async def test_unreplayed_result_reserves_its_id(tmp_path: Path, reuse: str) -> 
         ("result_first", False),
         ("approval_first", False),
         ("same_batch", False),
+        ("response_collision", False),
+        ("response_for_request", True),
+        ("response_after_decision", False),
+        ("response_repeated", True),
+        ("response_missing_id", False),
+        ("response_external", False),
         ("changed_arguments", False),
         ("changed_arguments", True),
         ("changed_call", False),
@@ -785,6 +792,26 @@ async def test_hosted_approval_reserves_its_invocation_id(
         steps = [[request], [result, sibling]]
     elif case == "same_batch":
         steps = [[sibling, request, result]]
+    elif case.startswith("response_"):
+        reply = McpApprovalResponse(
+            type="mcp_approval_response", id="reply", approval_request_id=request.id, approve=True
+        )
+        if case == "response_collision":
+            steps = [[reply, function_call("record", {}, call_id=request.id)]]
+        elif case == "response_missing_id":
+            steps = [[reply.model_copy(update={"approval_request_id": ""}), sibling]]
+        elif case == "response_for_request":
+            steps = [[request, reply, sibling]]
+        elif case == "response_after_decision":
+            steps = [[request], [reply, sibling]]
+        elif case == "response_repeated":
+            steps = [
+                [reply, function_call("record", {}, call_id="first")],
+                [reply.model_copy(update={"id": "other"}), sibling],
+            ]
+        else:
+            # Only the request ID is reserved, not the approval response's item ID.
+            steps = [[reply, function_call("record", {}, call_id=reply.id)]]
     elif case == "changed_arguments":
         # These two decimals map to the same Python float, not the same approval.
         other = request.model_copy(update={"arguments": '{"rate":1.0000000000000001}'})
@@ -857,9 +884,11 @@ async def test_hosted_approval_reserves_its_invocation_id(
         channel="chat",
         request_id="one",
     )
-    if case in ("approved", "denied_failure", "external_approval"):
+    if case in ("approved", "denied_failure", "external_approval", "response_external"):
         assert (await turn).output == "done"
-        if case == "external_approval":
+        if case == "response_external":
+            assert effects == ["tool"]
+        elif case == "external_approval":
             assert sorted(effects) == ["approval", "tool", "tool"]
         else:
             assert effects == ["approval", "tool"]
@@ -871,6 +900,8 @@ async def test_hosted_approval_reserves_its_invocation_id(
         "result_first": ["tool"],
         "late_request": ["tool"],
         "approval_first": ["approval"],
+        "response_after_decision": ["approval"],
+        "response_repeated": ["tool"],
         "changed_call": ["approval"],
         "denied_call": ["approval"],
         "repeated_call": ["approval"],

@@ -296,7 +296,7 @@ If the final response has no output items, the SDK restores them by `output_inde
 
 Use a new call ID for each tool invocation. Give a program and each function it calls separate IDs. A program can report progress under its own ID as it pauses and resumes.
 
-A hosted MCP approval request reserves its `id`. Repeated requests in the same response can share a decision only if the server, tool and arguments match. To repeat an approval ID in a stream, include all requests in the final response. Keep the same number tokens and object member order, even if your parser would treat the values as equal.
+A hosted MCP approval request reserves its `id`. A provider's `mcp_approval_response` reserves its `approval_request_id`, not its own item ID. It cannot answer a request on the app's behalf or replace a decision. Repeated requests in the same response can share a decision only if the server, tool and arguments match. To repeat an approval ID in a stream, include all requests in the final response. Keep the same number tokens and object member order, even if your parser would treat the values as equal.
 
 A hosted `mcp_call` can refer to a request through `approval_request_id`. If the assistant saw that request in this run, report at most one call. The server, tool and arguments must match. Wait for the app to approve the request before reporting success. After a denial, the provider can report a failure. A provider can refer to an approval outside this run, but it cannot ask for that approval later in the run. The SDK can stop later local actions. It cannot undo work on a remote server.
 

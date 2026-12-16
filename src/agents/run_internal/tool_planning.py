@@ -371,8 +371,10 @@ def _validate_unresolved_function_calls(
 
 # The runner doesn't replay these hosted calls. Their wire IDs still belong to the call.
 _UNREPLAYED_CALLS = ("clock_call", "video_metadata_call", "video_read_call")
-_WIRE_OUTPUT_TYPES = _TOOL_CALL_TO_OUTPUT_TYPE | {
-    kind: f"{kind}_output" for kind in _UNREPLAYED_CALLS
+_WIRE_OUTPUT_TYPES = {
+    **_TOOL_CALL_TO_OUTPUT_TYPE,
+    **{kind: f"{kind}_output" for kind in _UNREPLAYED_CALLS},
+    "mcp_approval_request": "mcp_approval_response",
 }
 
 
@@ -380,11 +382,16 @@ def _wire_tool_ids(items: Iterable[Any]) -> Iterator[tuple[str, str]]:
     """Reserve every named call. Only program outputs can repeat as a program resumes."""
     for item in items:
         kind = get_mapping_or_attr(item, "type")
-        if kind == "mcp_approval_request":
-            # A hosted approval owns its request ID, not a separate call_id.
-            invocation = tool_invocation_call_id(item)
-            if invocation is not None and invocation[1] is not None:
-                yield invocation[1], kind
+        if kind in ("mcp_approval_request", "mcp_approval_response"):
+            # The decision belongs to the request, not to the response's own item ID.
+            identity = (
+                tool_invocation_call_id(item)
+                if kind == "mcp_approval_request"
+                else tool_output_identity(item)
+            )
+            if identity is None or not identity[1] or not identity[1].strip():
+                raise ModelBehaviorError("An MCP approval requires a non-empty request ID.")
+            yield identity[1], kind
             continue
         if kind == "program_output" or (
             kind not in _WIRE_OUTPUT_TYPES and kind not in _WIRE_OUTPUT_TYPES.values()
