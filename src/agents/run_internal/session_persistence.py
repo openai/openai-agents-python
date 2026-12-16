@@ -42,6 +42,7 @@ from ..memory import (
     Session,
     SessionInputCallback,
     SessionSettings,
+    await_session_mutation,
     is_openai_responses_compaction_aware_session,
 )
 from ..memory.openai_conversations_session import (
@@ -96,6 +97,7 @@ from .tool_execution import extract_tool_call_id
 __all__ = [
     "admit_pending_input",
     "commit_server_pending_input",
+    "discard_unaccepted_input",
     "prepare_input_with_session",
     "persist_session_items_for_guardrail_trip",
     "reconcile_nested_history_owned_session_item_refs",
@@ -179,7 +181,10 @@ async def admit_pending_input(
     server_conversation_tracker: OpenAIServerConversationTracker | None,
     store: bool | None,
     wrapper: RunContextWrapper[Any],
-) -> list[RunItem]:
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+    settle_live_write: bool,
+) -> list[InputItem]:
     """Admit staged RunState input into the active conversation ownership boundary.
 
     The caller must run pending-input guardrails first. Client-managed sessions accept the input
@@ -190,23 +195,50 @@ async def admit_pending_input(
     if not pending_input:
         return []
 
-    admission_items: list[RunItem] = [
-        InputItem(agent=agent, raw_item=item) for item in pending_input
-    ]
+    admission_items = [InputItem(agent=agent, raw_item=item) for item in pending_input]
+    local_session = session if server_conversation_tracker is None else None
 
-    if session is not None and server_conversation_tracker is None:
-        await save_result_to_session(
-            session,
-            [],
-            admission_items,
-            None,
-            store=store,
-            wrapper=wrapper,
-        )
-    if server_conversation_tracker is None:
-        run_state.clear_pending_input()
+    async def admit() -> None:
+        if local_session is not None:
+            await save_result_to_session(
+                local_session, [], list(admission_items), None, store=store, wrapper=wrapper
+            )
+        generated_items.extend(admission_items)
+        session_items.extend(admission_items)
+        if server_conversation_tracker is None:
+            run_state.clear_pending_input()
+            run_state._generated_items = list(generated_items)
+            run_state._session_items = list(session_items)
+
+    if local_session is not None and settle_live_write:
+        # A Session can commit before propagating cancellation. Publish the same
+        # admission before the caller can recover these messages as pending.
+        await await_session_mutation(admit())
+    else:
+        await admit()
 
     return admission_items
+
+
+def discard_unaccepted_input(
+    *,
+    tracker: OpenAIServerConversationTracker,
+    admission_items: list[InputItem],
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+) -> set[str]:
+    """Remove unconfirmed occurrences from live history, leaving caller input pending."""
+    admission_ids = {item.input_id for item in admission_items}
+    accepted_ids = admission_ids & tracker.accepted_input_item_ids
+    omitted = admission_ids - accepted_ids
+    if omitted:
+        for items in (generated_items, session_items):
+            items[:] = [
+                item
+                for item in items
+                if not (isinstance(item, InputItem) and item.input_id in omitted)
+            ]
+    return accepted_ids
 
 
 def commit_server_pending_input(
@@ -224,22 +256,12 @@ def commit_server_pending_input(
     if not admission_items:
         return False
 
-    admission_ids = {item.input_id for item in admission_items}
-    accepted_ids = admission_ids & tracker.accepted_input_item_ids
-
-    def retain_accepted_admissions(items: list[RunItem]) -> None:
-        items[:] = [
-            item
-            for item in items
-            if not (
-                isinstance(item, InputItem)
-                and item.input_id in admission_ids
-                and item.input_id not in accepted_ids
-            )
-        ]
-
-    retain_accepted_admissions(generated_items)
-    retain_accepted_admissions(session_items)
+    accepted_ids = discard_unaccepted_input(
+        tracker=tracker,
+        admission_items=admission_items,
+        generated_items=generated_items,
+        session_items=session_items,
+    )
     run_state._pending_input = copy.deepcopy(
         [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
     )

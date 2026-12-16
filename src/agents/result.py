@@ -739,6 +739,7 @@ class RunResultStreaming(RunResultBase):
     _initial_input_guardrails_pending: bool = field(default=False, init=False, repr=False)
     _triggered_input_guardrail_result: InputGuardrailResult | None = field(default=None, repr=False)
     _output_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    _live_output_unverified: bool = field(default=False, init=False, repr=False)
     _stored_exception: BaseException | None = field(default=None, repr=False)
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
@@ -959,6 +960,11 @@ class RunResultStreaming(RunResultBase):
         return error
 
     def _finalize_run_loop_failure(self, error: BaseException | None) -> None:
+        if isinstance(error, Exception) and not self.is_complete:
+            # A run can fail while acquiring its input queue, before the
+            # streaming loop gets a chance to wake a waiting consumer.
+            self.is_complete = True
+            self._event_queue.put_nowait(QueueCompleteSentinel())
         failure = self._run_loop_failure
         self._run_loop_failure_stage = (
             failure[1] if failure is not None and failure[0] is error else None
@@ -1404,6 +1410,15 @@ class RunResultStreaming(RunResultBase):
         if self._initial_input_guardrails_pending:
             # Resume skips the original input checks. Only close this detached snapshot.
             state._terminal_unrecoverable = True
+        if self._live_output_unverified and self._state is not None:
+            # The stream can expose a candidate before its guardrails finish. A detached
+            # snapshot resumes from the admitted input, not the unverified answer.
+            state._generated_items = list(self._state._generated_items)
+            state._session_items = list(self._state._session_items)
+            state._model_responses = list(self._state._model_responses)
+            state._output_guardrail_results = list(self._state._output_guardrail_results)
+            state._last_processed_response = self._state._last_processed_response
+            state._mark_generated_items_merged_with_last_processed()
         if (
             isinstance(self._state, RunState)
             and self._last_processed_response is not None
