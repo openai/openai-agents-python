@@ -2939,14 +2939,27 @@ async def run_single_turn_streamed(
                 late_event_error = filtered.reject_incomplete(None)
                 streamed_result._record_run_loop_failure(late_event_error, "model")
                 raise late_event_error
+            if checked_output is not None:
+                # A custom model can supply events without using a native adapter.
+                check = get_model_response_check(model_settings)
+                assert check is not None
+                try:
+                    check.check_stream_id(event)
+                except _CheckedModelError as error:
+                    # A wrapper can switch IDs after the adapter confirmed the original usage.
+                    if check.usage is not None:
+                        reported_usage[stream_failed_retry_attempts[0] + 1] = copy.deepcopy(
+                            check.usage
+                        )
+                    streamed_result._record_run_loop_failure(error, "model")
+                    raise
+                checked_output.observe(event)
             stream_event_count += 1
             last_stream_event_type = getattr(event, "type", None)
             event_response = getattr(event, "response", None)
             if isinstance(event_response, Response):
                 stream_response_id = event_response.id
                 stream_request_id = getattr(event_response, "_request_id", None)
-            if checked_output is not None:
-                checked_output.observe(event)
             streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=event))
 
             terminal_response: Response | None = None

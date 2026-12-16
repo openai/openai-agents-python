@@ -817,6 +817,7 @@ class OpenAIResponsesModel(Model):
                             # Reject a late event before it can replace terminal usage.
                             if yielded_terminal_event or not isinstance(chunk_type, str):
                                 check(None)
+                            check.check_stream_id(chunk)
                             # Runner can use done items when the final output is empty.
                             if isinstance(chunk, ResponseOutputItemDoneEvent):
                                 check(chunk.item)
@@ -1635,13 +1636,14 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                             yielded_terminal_event = True
                         if event_type == "response.completed":
                             _mark_transport_request_without_usage(getattr(event, "response", None))
-                        if check is not None and is_terminal_event:
+                        if check is not None:
                             # A direct request can time out while closing the socket.
-                            # Capture the report while the terminal frame is still available.
+                            # Verify identity before recording the terminal frame's report.
+                            check.check_stream_id(event)
                             if isinstance(event, ResponseCompletedEvent):
                                 check.response_completed = True
                                 check(event.response)
-                            else:
+                            elif is_terminal_event:
                                 check(event)
                         yield event
 

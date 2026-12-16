@@ -1569,7 +1569,10 @@ def _broken_stream(
             elif failure == "provider":
                 yield b'data: {"error":{"message":"argument-marker"}}\n\n'
             else:
-                if failure == "negative_usage":
+                if failure == "changed_id":
+                    chunk["id"] = "other"
+                    usage.update(prompt_tokens=101, completion_tokens=8, total_tokens=109)
+                elif failure == "negative_usage":
                     usage["prompt_tokens_details"]["cached_tokens"] = -1
                 else:
                     usage["prompt_tokens"] = "argument-marker"
@@ -1604,6 +1607,7 @@ def _broken_stream(
             "provider",
             "invalid_usage",
             "negative_usage",
+            "changed_id",
         )
     ],
 )
@@ -1789,6 +1793,94 @@ async def _parent_usage(tmp_path: Path, child: FunctionTool) -> Usage:
     assert receipt.output == "done"
     (usage,) = reports
     return usage
+
+
+@pytest.mark.parametrize("source", ["http", "websocket", "scripted", "wrapper", "failed"])
+async def test_child_rejects_usage_for_a_different_response(tmp_path: Path, source: str) -> None:
+    errors: list[Exception] = []
+    requests = 0
+
+    def recover(context: RunContextWrapper[Any], error: Exception) -> str:
+        errors.append(error)
+        return "unavailable"
+
+    start = get_response_obj([], response_id="first")
+    start.status = "in_progress"
+    start.usage = None
+    other = get_response_obj(
+        [assistant_message("answer")],
+        response_id="argument-marker",
+        usage=Usage(input_tokens=101, output_tokens=8, total_tokens=109),
+    )
+    other.status = "completed"
+    created = ResponseCreatedEvent(type="response.created", response=start, sequence_number=0)
+    completed = ResponseCompletedEvent(type="response.completed", response=other, sequence_number=1)
+    frames = [created.model_dump_json(), completed.model_dump_json()]
+    if source == "failed":
+        other.status = "failed"
+        other.output = []
+        other.error = ResponseError(code="server_error", message="unavailable")
+        frames[-1] = ResponseFailedEvent(
+            type="response.failed", response=other, sequence_number=1
+        ).model_dump_json()
+    elif source == "wrapper":
+        # The native adapter confirms a legitimate report before the wrapper switches IDs.
+        original = _response("answer", response_id="first")
+        original.status = "completed"
+        frames[-1] = completed.model_copy(update={"response": original}).model_dump_json()
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        nonlocal requests
+        requests += 1
+        return httpx2.Response(
+            200,
+            text="".join(f"data: {frame}\n\n" for frame in frames),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    class SocketModel(OpenAIResponsesWSModel):
+        async def _open_websocket_connection(self, *args: Any, **kwargs: Any) -> DummyWSConnection:
+            return DummyWSConnection(frames.copy())
+
+    class Wrapper(OpenAIResponsesModel):
+        async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            async with aclosing(
+                cast(AsyncGenerator[Any, None], super().stream_response(*args, **kwargs))
+            ) as stream:
+                async for event in stream:
+                    yield completed if isinstance(event, ResponseCompletedEvent) else event
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        # A direct WebSocket call consumes its events inside the adapter.
+        model: Model
+        if source == "websocket":
+            model = SocketModel("test", cast(Any, DummyWSClient()))
+        elif source == "scripted":
+            model = ScriptedModel([ModelStep.stream([created, completed])])
+        else:
+            model = (Wrapper if source == "wrapper" else OpenAIResponsesModel)("test", client)
+        child = Agent[Any](
+            name="Child",
+            model=model,
+            model_settings={
+                "retry": {"max_retries": 1, "policy": lambda _: RetryDecision(True, delay=0)}
+            },
+        ).as_tool(
+            "lookup",
+            "Look up",
+            on_stream=None if source == "websocket" else lambda _: None,
+            failure_error_function=recover,
+        )
+        usage = await _parent_usage(tmp_path, child)
+
+    (error,) = errors
+    _assert_redacted(error)
+    if source in ("http", "wrapper", "failed"):
+        assert requests == 1
+    # A created event alone confirms no charge. Keep the wrapper's original report.
+    assert (usage.requests, usage.total_tokens) == ((3, 24) if source == "wrapper" else (2, 0))
 
 
 @pytest.mark.parametrize("deadline", [None, 5.0])

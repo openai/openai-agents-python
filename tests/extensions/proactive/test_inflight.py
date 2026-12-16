@@ -717,7 +717,9 @@ async def test_unreplayed_result_reserves_its_id(tmp_path: Path, reuse: str) -> 
     assert not await app.history(OWNER, "chat")
 
 
-@pytest.mark.parametrize("case", ["result_first", "approval_first", "same_batch", "approved"])
+@pytest.mark.parametrize(
+    "case", ["result_first", "approval_first", "same_batch", "changed_arguments", "approved"]
+)
 async def test_hosted_approval_reserves_its_invocation_id(tmp_path: Path, case: str) -> None:
     effects: list[str] = []
 
@@ -740,7 +742,11 @@ async def test_hosted_approval_reserves_its_invocation_id(tmp_path: Path, case: 
         on_approval_request=approve,
     )
     request = McpApprovalRequest(
-        type="mcp_approval_request", id="reserved", server_label="pets", name="read", arguments="{}"
+        type="mcp_approval_request",
+        id="reserved",
+        server_label="pets",
+        name="read",
+        arguments='{"rate":1.0}',
     )
     result = ResponseFunctionToolCallOutputItem(
         type="function_call_output",
@@ -758,19 +764,24 @@ async def test_hosted_approval_reserves_its_invocation_id(tmp_path: Path, case: 
         steps = [[request], [result, sibling]]
     elif case == "same_batch":
         steps = [[sibling, request, result]]
+    elif case == "changed_arguments":
+        # These two decimals map to the same Python float, not the same approval.
+        other = request.model_copy(update={"arguments": '{"rate":1.0000000000000001}'})
+        steps = [[sibling, request, other]]
     else:
-        # An approved call can refer to the request. Identical siblings ask only once.
+        # An approved call can refer to the request. Equivalent siblings ask only once.
         call = McpCall(
             type="mcp_call",
             id="call",
             approval_request_id=request.id,
             server_label="pets",
             name="read",
-            arguments="{}",
+            arguments=request.arguments,
             status="completed",
             output="ok",
         )
-        steps = [[request, request.model_copy()], [call, sibling]]
+        equivalent = request.model_copy(update={"arguments": r'{"r\u0061te": 1.0}'})
+        steps = [[request, equivalent], [call, sibling]]
     model = ScriptedModel([*steps, [assistant_message("done")]])
     app = Assistant(tmp_path / "state")
     turn = app.run(
@@ -787,10 +798,7 @@ async def test_hosted_approval_reserves_its_invocation_id(tmp_path: Path, case: 
         return
     with pytest.raises(ModelBehaviorError):
         await turn
-    assert (
-        effects
-        == {"result_first": ["tool"], "approval_first": ["approval"], "same_batch": []}[case]
-    )
+    assert effects == {"result_first": ["tool"], "approval_first": ["approval"]}.get(case, [])
     assert not await app.history(OWNER, "chat")
 
 

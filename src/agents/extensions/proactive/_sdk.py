@@ -432,6 +432,7 @@ class _ProviderCheck:
 
     def __init__(self, checks: SnapshotCheck):
         self._checks = checks
+        self._response_id: str | None = None
         self._chat_completion_id: str | None = None
         self._chat_fields: dict[tuple[int, str], str] = {}
 
@@ -513,6 +514,23 @@ class _ProviderCheck:
         if safe[id(error)] is not error:
             _raise_preserving_context(safe[id(error)])
 
+    def _stream_id(self, expected: str | None, value: object) -> str:
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or (expected is not None and value != expected)
+        ):
+            # A mixed stream cannot establish whether the original request finished.
+            self.retry_blocked = True
+            raise TurnRejected("Inconsistent streamed response ID.")
+        return value
+
+    def check_stream_id(self, event: object) -> None:
+        if (identity := getattr(event, "response_id", None)) is not None:
+            self._response_id = self._stream_id(self._response_id, identity)
+        if isinstance(response := getattr(event, "response", None), Response):
+            self._response_id = self._stream_id(self._response_id, getattr(response, "id", None))
+
     def _record_usage(self, response: Response | ChatCompletion | ChatCompletionChunk) -> None:
         try:
             usage = _reported_usage(response)
@@ -538,6 +556,11 @@ class _ProviderCheck:
         ):
             raise _transport_error(response) from None
         try:
+            if isinstance(response, ChatCompletionChunk):
+                # Chat's wire ID is distinct from the Responses placeholder used by the converter.
+                self._chat_completion_id = self._stream_id(
+                    self._chat_completion_id, getattr(response, "id", None)
+                )
             if isinstance(response, (Response, ChatCompletion, ChatCompletionChunk)):
                 self._record_usage(response)
             if isinstance(response, (ChatCompletion, ChatCompletionChunk)):
@@ -556,10 +579,6 @@ class _ProviderCheck:
             raise TurnRejected("The provider returned an invalid response.") from None
 
     def _check_chat_chunk(self, chunk: ChatCompletionChunk) -> None:
-        if self._chat_completion_id is None:
-            self._chat_completion_id = chunk.id
-        if not chunk.id.strip() or chunk.id != self._chat_completion_id:
-            raise TurnRejected("Inconsistent streamed completion ID.")
         # The Chat converter consumes only choice zero. A filtered choice can omit its delta.
         for choice in chunk.choices:
             if choice.index != 0:

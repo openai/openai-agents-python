@@ -40,6 +40,7 @@ from ..items import (
     ToolApprovalItem,
     ToolCallItem,
     ToolCallOutputItem,
+    _same_stream_arguments,
 )
 from ..run_context import RunContextWrapper
 from ..tool import FunctionTool, MCPToolApprovalRequest, get_function_tool_origin
@@ -212,9 +213,11 @@ async def execute_mcp_approval_requests(
 
 def _preflight_mcp_approval_requests(
     approval_requests: Sequence[ToolRunMCPApprovalRequest],
+    *,
+    checked: bool = False,
 ) -> tuple[list[ToolRunMCPApprovalRequest], set[int]]:
     """Reject changed same-ID MCP siblings and coalesce exact duplicates."""
-    seen_by_call: dict[tuple[str, str], tuple[str, str, str]] = {}
+    seen_by_call: dict[tuple[str, str], tuple[str, ToolRunMCPApprovalRequest]] = {}
     deduped: list[ToolRunMCPApprovalRequest] = []
     skipped_raw_item_ids: set[int] = set()
     for approval_request in approval_requests:
@@ -223,13 +226,20 @@ def _preflight_mcp_approval_requests(
         if identity is None:
             deduped.append(approval_request)
             continue
-        call_key = identity[:2]
-        existing_identity = seen_by_call.get(call_key)
-        if existing_identity is None:
-            seen_by_call[call_key] = identity
+        call_key, fingerprint = identity[:2], identity[2]
+        previous = seen_by_call.get(call_key)
+        if previous is None:
+            seen_by_call[call_key] = fingerprint, approval_request
             deduped.append(approval_request)
             continue
-        if existing_identity != identity:
+        # The persisted fingerprint normalizes object members and rounds JSON numbers.
+        previous_fingerprint, previous_request = previous
+        if previous_fingerprint != fingerprint or (
+            checked
+            and not _same_stream_arguments(
+                previous_request.request_item.arguments, raw_item.arguments, allow_repair=False
+            )
+        ):
             raise ModelBehaviorError(
                 "Model reused an approval-gated tool call ID for a different invocation. "
                 "Use a unique call ID for each approval-gated invocation."
@@ -496,7 +506,9 @@ def _dedupe_processed_response_invocations(
     (
         processed_response.mcp_approval_requests,
         skipped_raw_item_ids,
-    ) = _preflight_mcp_approval_requests(processed_response.mcp_approval_requests)
+    ) = _preflight_mcp_approval_requests(
+        processed_response.mcp_approval_requests, checked=checked_results is not None
+    )
     uncanonical_response_call_ids: set[str] = set()
 
     def should_keep(

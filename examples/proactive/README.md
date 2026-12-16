@@ -258,7 +258,7 @@ After the first WebSocket response event, a model timeout does not trigger an au
 
 For assistant turns, a completed HTTP response also blocks automatic replay. A timeout in a wrapper or a missing Chat usage report does not undo a completed request. A rejected Chat choice alone does not establish completion.
 
-The provider can finish a request even if the assistant rejects its answer. If the provider confirms completion but reports invalid token counts, the SDK counts the request without adding those tokens. It keeps any earlier valid report.
+The provider can finish a request even if the assistant rejects its answer. If the provider confirms completion but reports invalid token counts, the SDK counts the request without adding those tokens. It keeps any earlier valid report. If a stream switches response IDs, the SDK rejects that model call without retrying or counting the other response's tokens.
 
 Report safe replay from a wrapper only if the provider guarantees it. For a non-streaming request, check whether the provider already acted before using `approve_unsafe_replay=True`. This setting cannot override cancellation or a separate restriction on local side effects.
 
@@ -294,7 +294,7 @@ If the final response has no output items, the SDK restores them by `output_inde
 
 Use a new call ID for each tool invocation. Give a program and each function it calls separate IDs. A program can report progress under its own ID as it pauses and resumes.
 
-A hosted MCP approval request reserves its `id`. An approved `mcp_call` can refer to that ID through `approval_request_id`.
+A hosted MCP approval request reserves its `id`. Repeated requests in one response can share a decision only if the server, tool and arguments match. Keep the same number tokens and object member order, even if your parser would treat the values as equal. An approved `mcp_call` can refer to that ID through `approval_request_id`.
 
 The assistant accepts server tool searches and their results. Handle client searches outside the runner. A named search keeps its ID while it waits for a result. A hosted shell can also return its result in a later response. Only the app can supply the result of a local tool. When a result names a known call, the assistant checks that the result type matches the call. A result reserves its ID for the rest of the run, even if the SDK omits it from history. A second result or a new call with that ID stops the batch.
 

@@ -966,7 +966,6 @@ class _CheckedStreamOutput:
 
     def __init__(self) -> None:
         self.incomplete = False
-        self._response_id: str | None = None
         self._items: dict[int, ResponseOutputItem] = {}
         self._done: dict[int, ResponseOutputItem] = {}
         self._calls: dict[int, tuple[str, str, str] | str] = {}
@@ -1071,16 +1070,6 @@ class _CheckedStreamOutput:
 
     def _observe(self, event: ResponseStreamEvent) -> None:
         response = getattr(event, "response", None)
-        for identity in (getattr(event, "response_id", None), getattr(response, "id", None)):
-            if identity is None:
-                continue
-            if not isinstance(identity, str) or not identity.strip():
-                self.incomplete = True
-            elif self._response_id is None:
-                self._response_id = identity
-            elif identity != self._response_id:
-                self.incomplete = True
-
         if event.type in ("response.created", "response.queued", "response.in_progress"):
             # A provider can announce a call in a snapshot before individual items arrive.
             if not isinstance(response, Response):
