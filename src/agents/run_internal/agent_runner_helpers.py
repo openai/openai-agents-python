@@ -37,6 +37,7 @@ from ..usage import (
     total_usage_to_span_metadata,
     turn_usage_to_span_data,
 )
+from .blocked_output import _synchronize_accepted_run_state
 from .items import copy_input_items
 from .oai_conversation import OpenAIServerConversationTracker
 from .run_steps import (
@@ -70,6 +71,7 @@ __all__ = [
     "finalize_conversation_tracking",
     "get_unsent_tool_call_ids_for_interrupted_state",
     "input_guardrails_triggered",
+    "record_continuation",
     "validate_output_guardrails_with_server_managed_conversation",
     "validate_session_conversation_settings",
     "resolve_trace_settings",
@@ -532,9 +534,7 @@ def build_interruption_result(
         final_output=None,
         _last_agent=current_agent,
         input_guardrail_results=input_guardrail_results,
-        output_guardrail_results=(
-            list(run_state._output_guardrail_results) if run_state is not None else []
-        ),
+        output_guardrail_results=[],
         tool_input_guardrail_results=tool_input_guardrail_results,
         tool_output_guardrail_results=tool_output_guardrail_results,
         context_wrapper=context_wrapper,
@@ -588,6 +588,35 @@ def append_model_response_if_new(
 def input_guardrails_triggered(results: list[InputGuardrailResult]) -> bool:
     """Return True when any guardrail tripwire has fired."""
     return any(result.output.tripwire_triggered for result in results)
+
+
+def record_continuation(
+    run_state: RunState[Any],
+    *,
+    next_step: NextStepRunAgain,
+    current_turn: int,
+    model_responses: list[ModelResponse],
+    processed_response: ProcessedResponse | None,
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+    tool_input_guardrail_results: list[ToolInputGuardrailResult],
+    tool_output_guardrail_results: list[ToolOutputGuardrailResult],
+    tool_use_tracker_snapshot: dict[str, list[str]],
+) -> None:
+    """Keep the last completed turn on the state a caller may transfer after a failure."""
+    _synchronize_accepted_run_state(
+        run_state,
+        generated_items=generated_items,
+        session_items=session_items,
+        model_responses=model_responses,
+        tool_input_guardrail_results=tool_input_guardrail_results,
+        tool_output_guardrail_results=tool_output_guardrail_results,
+        current_turn=current_turn,
+    )
+    run_state._last_processed_response = processed_response
+    run_state._mark_generated_items_merged_with_last_processed()
+    run_state.set_tool_use_tracker_snapshot(tool_use_tracker_snapshot)
+    run_state._current_step = next_step
 
 
 def update_run_state_for_interruption(

@@ -221,19 +221,14 @@ class ModelSettings:
     """
 
     persistent_reasoning: Annotated[bool, Field(strict=True)] | None = None
-    """Enable persistent reasoning on Responses and automatically renew its 24-hour deadline.
+    """Request a 24-hour reasoning deadline and a hosted clock from the Responses API.
 
-    The plugin adds guidance to follow tasks through completion and verify the result.
-    It leaves instructions managed by a saved prompt or request override alone.
-    Responses compacts context automatically unless you set ``context_management=[]``.
-    For local replay, the runner can send only the latest inline summary and later
-    items. Results and sessions keep their history. Input filters and handoff
-    guardrails still receive the full history.
-    The runner adds an interruptible sleep tool and removes the default turn limit.
-    Pass ``max_turns`` to bound the number of model calls. A final answer ends the run
-    unless the application has queued more user input with ``RunConfig.input_queue``.
-    None inherits the setting. False disables these defaults.
-    This option does not save state or run work in the background.
+    Set ``False`` to disable the shorthand or ``None`` to inherit it.
+    When enabled, this setting replaces a fixed reasoning effort but keeps the summary.
+    A fixed effort on a higher-priority override turns off the inherited shorthand.
+    This does not change instructions, turn limits or context management.
+
+    A safe expiry returns a checkpoint, not a final answer. You decide whether to renew and resume.
     """
 
     if TYPE_CHECKING:
@@ -294,10 +289,15 @@ class ModelSettings:
             and getattr(override, field.name, None) is not None
         }
 
-        if self.persistent_reasoning:
-            from .models._plugins import run_plugin_for
+        if (
+            self.persistent_reasoning
+            and override.persistent_reasoning is None
+            and override.reasoning
+        ):
+            # An explicit reasoning mode overrides the shorthand. A summary alone does not.
+            from .models._persistent_reasoning import has_persistent_reasoning
 
-            if run_plugin_for(self, override) is None:
+            if override.reasoning.effort is not None or has_persistent_reasoning(override):
                 changes["persistent_reasoning"] = False
 
         # Handle extra_args merging specially - merge dictionaries instead of replacing.

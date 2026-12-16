@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
-from dataclasses import replace
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import httpx2
 import pytest
 from openai import AsyncOpenAI
-from openai.types.responses import ResponseCompactionItem
 from openai.types.shared import Reasoning
 
 from agents import (
@@ -19,9 +16,7 @@ from agents import (
     AgentHookContext,
     AgentHooks,
     GuardrailFunctionOutput,
-    HandoffInputData,
     InputGuardrailTripwireTriggered,
-    InputItem,
     MaxTurnsExceeded,
     ModelBehaviorError,
     ModelProvider,
@@ -36,27 +31,27 @@ from agents import (
     RunContextWrapper,
     RunErrorHandlers,
     RunHooks,
-    RunInputQueue,
     Runner,
     RunResult,
     RunResultStreaming,
     RunState,
+    ToolGuardrailFunctionOutput,
+    ToolInputGuardrailData,
+    ToolOutputGuardrailData,
     TResponseInputItem,
     UserError,
     function_tool,
-    handoff,
     input_guardrail,
     output_guardrail,
-    tool_namespace,
+    tool_input_guardrail,
+    tool_output_guardrail,
 )
 from agents.models.interface import ModelTracing
-from agents.run import CallModelData, ModelInputData
-from agents.sandbox import SandboxAgent
 from agents.sandbox.memory.rollouts import terminal_metadata_for_result
-from agents.testing import ModelStep, ScriptedModel, scripted_sandbox_session
-from tests.model_test_helpers import get_exact_output_stream_step, get_response_obj
+from agents.testing import ModelStep, ScriptedModel
+from tests.model_test_helpers import get_response_obj
 from tests.models.test_openai_responses import DummyWSConnection
-from tests.test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
+from tests.test_responses import get_function_tool_call, get_text_message
 from tests.utils.simple_session import SimpleListSession
 
 _EXPIRY = "reasoning_deadline_exceeded"
@@ -65,15 +60,6 @@ _NATIVE = {"experimental": {"persistent": {"deadline": "24h"}}}
 
 def _update() -> TResponseInputItem:
     return cast(TResponseInputItem, {"type": "configuration_update", "reasoning": _NATIVE})
-
-
-def _past_deadline() -> TResponseInputItem:
-    return {
-        "type": "reasoning_deadline",
-        "id": "rd",
-        "deadline": "2000-01-01T00:00:00Z",
-        "reason": "activated",
-    }
 
 
 async def _run(
@@ -107,8 +93,9 @@ async def test_checkpoint_is_a_normal_result_and_resumes_once(stream: bool) -> N
     assert not paused.interruptions
     assert terminal_metadata_for_result(paused).terminal_state == "interrupted"
     saved = paused.to_state().to_string()
-    assert json.loads(saved)["$schemaVersion"] == "1.26"
+    assert json.loads(saved)["$schemaVersion"] == "1.27"
     state = await RunState.from_string(agent, saved)
+    assert state.checkpoint_reason == "yield"
     state.add_input("Continue")
     done = await _run(agent, state, not stream)
     assert done.final_output == "Done"
@@ -124,216 +111,29 @@ class _FailAfterAcceptance(RunHooks[Any]):
 
 
 @pytest.mark.asyncio
-async def test_failed_stream_keeps_the_accepted_renewal_in_its_checkpoint() -> None:
-    class FailAfterRenewal(RunHooks[Any]):
-        async def on_llm_end(
-            self, context: RunContextWrapper[Any], agent: Agent[Any], response: ModelResponse
-        ) -> None:
-            if response.response_id == "resp_renewed":
-                raise RuntimeError("after renewal")
-
-    model = ScriptedModel(
-        [
-            ModelStep(response_id="resp_expired", checkpoint_reason=_EXPIRY),
-            ModelStep(response_id="resp_renewed", output=[get_text_message("Done")]),
-        ]
-    )
-    agent = Agent(
-        name="Worker", model=model, model_settings=ModelSettings(persistent_reasoning=True)
-    )
-    stream = Runner.run_streamed(
-        agent, "Check", auto_previous_response_id=True, hooks=FailAfterRenewal()
-    )
-    with pytest.raises(RuntimeError, match="after renewal"):
-        async for _ in stream.stream_events():
-            pass
-
-    saved = stream.to_state().to_string()
-    restored = await RunState.from_string(agent, saved)
-    done = await Runner.run(agent, restored)
-    assert done.final_output == "Done"
-    assert [response.response_id for response in done.raw_responses] == [
-        "resp_expired",
-        "resp_renewed",
-    ]
-    assert len(model.calls) == 2 and model.calls[1].input == [_update()]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("failure", ["hook", "model", "caller", "retry"])
-async def test_unaccepted_renewal_respects_resumed_settings(stream: bool, failure: str) -> None:
-    class BeforeSend(RunHooks[Any]):
-        async def on_llm_start(
-            self,
-            context: RunContextWrapper[Any],
-            agent: Agent[Any],
-            system_prompt: str | None,
-            input_items: list[TResponseInputItem],
-        ) -> None:
-            assert input_items[-1] == _update()
-            raise RuntimeError("before provider")
-
-    first = ModelStep(response_id="resp_first", checkpoint_reason="pause")
-    last = ModelStep(output=[get_text_message("Done")], response_id="resp_done")
-    model = ScriptedModel(
-        [first, last] if failure == "hook" else [first, RuntimeError("rejected"), last]
-    )
-    session = SimpleListSession()
-    agent = Agent(name="Worker", model=model)
-    task: list[TResponseInputItem] = [{"role": "user", "content": "Start"}, _past_deadline()]
-    state = (await Runner.run(agent, task, session=session)).to_state()
-    state.add_input("Continue")
-    if failure == "caller":
-        state.add_input([_update()])
-    config = RunConfig(model_settings=ModelSettings(persistent_reasoning=True))
-    with pytest.raises(RuntimeError, match="before provider|rejected"):
-        await _run(
-            agent,
-            state,
-            stream,
-            session=session,
-            run_config=config,
-            hooks=BeforeSend() if failure == "hook" else None,
-        )
-    if failure != "hook":
-        assert model.calls[-1].input[-1] == _update()
-    assert (await session.get_items()).count(_update()) == int(failure == "caller")
-
-    restored = await RunState.from_string(agent, state.to_string())
-    config.model_settings = ModelSettings(persistent_reasoning=failure == "retry")
-    result = await _run(agent, restored, not stream, session=session, run_config=config)
-    assert result.final_output == "Done"
-    for history in (model.calls[-1].input, await session.get_items(), result.to_input_list()):
-        assert history.count({"role": "user", "content": "Continue"}) == 1
-        assert history.count(_update()) == int(failure in {"caller", "retry"})
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("stored", [False, True])
-async def test_filtered_renewal_is_not_replayed_or_retried(stream: bool, stored: bool) -> None:
-    def omit_renewal(data: CallModelData[Any]) -> ModelInputData:
-        return ModelInputData(
-            input=[item for item in data.model_data.input if item != _update()],
-            instructions=data.model_data.instructions,
-        )
-
-    model = ScriptedModel(
-        [
-            ModelStep(response_id="resp_expired", checkpoint_reason=_EXPIRY),
-            ModelStep(response_id="resp_again", checkpoint_reason=_EXPIRY),
-        ]
-    )
-    agent = Agent(
-        name="Worker", model=model, model_settings=ModelSettings(persistent_reasoning=True)
-    )
-    session = None if stored else SimpleListSession()
-    result = await _run(
-        agent,
-        "Check",
-        stream,
-        session=session,
-        auto_previous_response_id=stored,
-        run_config=RunConfig(call_model_input_filter=omit_renewal),
-    )
-    assert result.checkpoint_reason == _EXPIRY and result.final_output is None
-    assert len(model.calls) == 2 and _update() not in model.calls[-1].input
-    assert _update() not in result.to_input_list()
-    if session is not None:
-        assert _update() not in await session.get_items()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("failure", ["save", "hook"])
-async def test_resume_accepted_local_renewal_without_another_model_call(
-    stream: bool, failure: str
+@pytest.mark.parametrize("stream, snapshot", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("decision", ["continue", "pause", "tool"])
+@pytest.mark.parametrize("serialize", [False, True])
+async def test_recover_accepted_provider_decision(
+    stream: bool, snapshot: bool, decision: str, serialize: bool
 ) -> None:
-    class FailOnce(SimpleListSession):
-        failed = False
+    actions: list[str] = []
 
-        async def add_items(self, items: list[TResponseInputItem]) -> None:
-            if failure == "save" and not self.failed and _update() in items:
-                self.failed = True
-                raise RuntimeError("saving renewal")
-            await super().add_items(items)
+    @function_tool
+    async def lookup() -> str:
+        actions.append("lookup")
+        return "Found it."
 
-    model = ScriptedModel(
-        [
-            ModelStep(response_id="resp_first", checkpoint_reason="pause"),
-            ModelStep(response_id="resp_done", output=[get_text_message("Done")]),
-        ]
-    )
-    agent = Agent(name="Worker", model=model)
-    session = FailOnce()
-    task: list[TResponseInputItem] = [{"role": "user", "content": "Check"}, _past_deadline()]
-    state = (await Runner.run(agent, task, session=session)).to_state()
-    agent.model_settings = ModelSettings(persistent_reasoning=True)
-    with pytest.raises(RuntimeError, match="saving renewal|after response"):
-        await _run(
-            agent,
-            state,
-            stream,
-            session=session,
-            hooks=_FailAfterAcceptance() if failure == "hook" else None,
-        )
-    assert len(model.calls) == 2
-    restored = await RunState.from_string(agent, state.to_string())
-    done = await _run(agent, restored, not stream, session=session)
-    assert done.final_output == "Done"
-    assert len(model.calls) == 2
-    assert model.calls[-1].input[-1] == _update()
-    assert done.to_input_list().count(_update()) == 1
-    assert (await session.get_items()).count(_update()) == 1
-    assert len(await session.get_items()) == 4
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("automatic", [False, True])
-async def test_cancel_after_expiry_uses_the_resuming_runs_settings(automatic: bool) -> None:
-    model = ScriptedModel(
-        [
-            ModelStep(
-                response_id="resp_expired",
-                output=[get_text_message("Working")],
-                checkpoint_reason=_EXPIRY,
-            ),
-            ModelStep(response_id="resp_done", output=[get_text_message("Done")]),
-        ]
-    )
-    agent = Agent(name="Worker", model=model)
-    stream = Runner.run_streamed(
-        agent,
-        "Check",
-        auto_previous_response_id=True,
-        run_config=RunConfig(model_settings=ModelSettings(persistent_reasoning=True)),
-    )
-    async for event in stream.stream_events():
-        if event.type == "run_item_stream_event":
-            stream.cancel(mode="after_turn")
-    assert len(model.calls) == 1
-    state = await RunState.from_string(agent, stream.to_state().to_string())
-    state.add_input("Continue")
-    settings = ModelSettings(persistent_reasoning=automatic)
-    done = await Runner.run(agent, state, run_config=RunConfig(model_settings=settings))
-    assert done.final_output == "Done"
-    assert model.calls[-1].input[0] == {"role": "user", "content": "Continue"}
-    assert model.calls[-1].input[1:] == ([_update()] if automatic else [])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("decision", ["continue", "pause", "renew"])
-async def test_recover_accepted_provider_decision(stream: bool, decision: str) -> None:
     model = ScriptedModel(
         [
             ModelStep(response_id="resp_start", checkpoint_reason="pause"),
             ModelStep(
                 response_id="resp_work",
-                output=[get_text_message("Working")],
-                end_turn=False if decision == "continue" else None,
-                checkpoint_reason=None if decision == "continue" else _EXPIRY,
+                output=[get_function_tool_call("lookup", "{}", "call_1")]
+                if decision == "tool"
+                else [get_text_message("Working")],
+                end_turn=None if decision == "pause" else False,
+                checkpoint_reason=_EXPIRY if decision == "pause" else None,
             ),
             ModelStep(response_id="resp_end", output=[get_text_message("Done")]),
         ]
@@ -341,15 +141,26 @@ async def test_recover_accepted_provider_decision(stream: bool, decision: str) -
     agent = Agent(
         name="Worker",
         model=model,
-        model_settings=ModelSettings(persistent_reasoning=decision == "renew"),
+        tools=[lookup],
+        model_settings=ModelSettings(persistent_reasoning=True),
     )
     state = (await Runner.run(agent, "Start", auto_previous_response_id=True)).to_state()
     state.add_input("Continue")
-    with pytest.raises(RuntimeError, match="after response"):
-        await _run(agent, state, stream, hooks=_FailAfterAcceptance())
+    if stream:
+        failed = Runner.run_streamed(agent, state, hooks=_FailAfterAcceptance())
+        with pytest.raises(RuntimeError, match="after response"):
+            async for _ in failed.stream_events():
+                pass
+        assert failed.last_response_id == "resp_work"
+        assert [raw.response_id for raw in failed.raw_responses] == ["resp_start", "resp_work"]
+        if snapshot:
+            state = failed.to_state()
+    else:
+        with pytest.raises(RuntimeError, match="after response"):
+            await Runner.run(agent, state, hooks=_FailAfterAcceptance())
     saved = state.to_json()
     assert saved["$schemaVersion"] == "1.27"
-    restored = await RunState.from_json(agent, saved)
+    restored = await RunState.from_json(agent, saved) if serialize else state
     result = await _run(agent, restored, not stream)
     if decision == "pause":
         assert result.final_output is None and result.checkpoint_reason == _EXPIRY
@@ -360,12 +171,22 @@ async def test_recover_accepted_provider_decision(stream: bool, decision: str) -
     assert result.final_output == "Done" and len(model.calls) == 3
     assert model.calls[-1].previous_response_id == "resp_work"
     follow_up = cast(list[dict[str, Any]], model.calls[-1].input)
-    assert sum(item.get("type") == "configuration_update" for item in follow_up) == (
-        1 if decision == "renew" else 0
-    )
-    assert sum(item.type == "message_output_item" for item in result.new_items) == 2
+    assert not any(item.get("type") == "configuration_update" for item in follow_up)
     replay = result.to_state().to_json()["generated_items"]
-    assert sum(item["type"] == "message_output_item" for item in replay) == 2
+    if decision == "tool":
+        assert actions == ["lookup"]
+        for history in (result.to_input_list(), result.to_input_list(mode="normalized")):
+            assert [item["type"] for item in history if item.get("call_id") == "call_1"] == [
+                "function_call",
+                "function_call_output",
+            ]
+        assert [item["type"] for item in replay if item["type"].startswith("tool_call")] == [
+            "tool_call_item",
+            "tool_call_output_item",
+        ]
+    else:
+        assert sum(item.type == "message_output_item" for item in result.new_items) == 2
+        assert sum(item["type"] == "message_output_item" for item in replay) == 2
     saved["$schemaVersion"] = "1.26"
     saved.pop("mcp_approval_agents")
     with pytest.raises(UserError, match="provider items require"):
@@ -374,189 +195,57 @@ async def test_recover_accepted_provider_decision(stream: bool, decision: str) -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("committed", [False, True])
-async def test_restore_accepted_run_tool_publishes_one_call_and_output(
-    stream: bool, committed: bool
-) -> None:
-    class FailAfterTool(RunHooks[Any]):
-        async def on_tool_end(
-            self, context: RunContextWrapper[Any], agent: Agent[Any], tool: Any, result: object
-        ) -> None:
-            raise RuntimeError("after response")
-
+@pytest.mark.parametrize("stored", [False, True])
+async def test_renewed_run_can_continue_past_the_first_response(stream: bool, stored: bool) -> None:
     model = ScriptedModel(
         [
-            ModelStep(response_id="resp_start", checkpoint_reason="pause"),
+            ModelStep(response_id="resp_pause", checkpoint_reason=_EXPIRY),
             ModelStep(
-                response_id="resp_wait",
-                output=[get_function_tool_call("sleep", '{"duration_ms":10000}', "wait")],
+                response_id="resp_work", output=[get_text_message("Working")], end_turn=False
             ),
-            [get_text_message("Done")],
+            ModelStep(response_id="resp_done", output=[get_text_message("Done")]),
         ]
     )
-    agent = Agent(name="Worker", model=model)
-    config = RunConfig(model_settings=ModelSettings(persistent_reasoning=True))
-    state = (
-        await Runner.run(agent, "Start", auto_previous_response_id=True, run_config=config)
-    ).to_state()
-    state.add_input("Continue")
-    if committed:
-        config.wake_event = asyncio.Event()
-        config.wake_event.set()
-    hooks = FailAfterTool() if committed else _FailAfterAcceptance()
-    with pytest.raises(
-        UserError if committed else RuntimeError, match="after response|hook failed"
-    ):
-        await _run(agent, state, stream, hooks=hooks, run_config=config)
-    restored = await RunState.from_string(agent, state.to_string())
-    wake = asyncio.Event()
-    if not committed:
-        # An unfinished wait must use the new event. A completed one must not wait again.
-        wake.set()
-    config.wake_event = wake
-    done = await asyncio.wait_for(_run(agent, restored, not stream, run_config=config), 3)
-    assert done.final_output == "Done" and len(model.calls) == 3
-    assert model.calls[-1].previous_response_id == "resp_wait"
-    (output,) = cast(list[dict[str, Any]], model.calls[-1].input)
-    assert output["call_id"] == "wait" and "interrupted" in output["output"]
-    for history in (done.to_input_list(), done.to_input_list(mode="normalized")):
-        assert [item.get("type") for item in history if item.get("call_id") == "wait"] == [
-            "function_call",
-            "function_call_output",
-        ]
-    assert not agent.tools
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("replace_tool", [False, True])
-async def test_restore_cannot_drop_or_reassign_a_pending_run_tool(replace_tool: bool) -> None:
-    model = ScriptedModel(
-        [
-            ModelStep(response_id="resp_start", checkpoint_reason="pause"),
-            ModelStep(
-                response_id="resp_wait",
-                output=[get_function_tool_call("sleep", '{"duration_ms":1}', "wait")],
-            ),
-            [get_text_message("Unexpected")],
-        ]
-    )
-    agent = Agent(name="Worker", model=model)
-    config = RunConfig(model_settings=ModelSettings(persistent_reasoning=True))
-    state = (
-        await Runner.run(agent, "Start", auto_previous_response_id=True, run_config=config)
-    ).to_state()
-    state.add_input("Continue")
-    with pytest.raises(RuntimeError, match="after response"):
-        await Runner.run(agent, state, hooks=_FailAfterAcceptance(), run_config=config)
-    executions: list[int] = []
-
-    @function_tool
-    def sleep(duration_ms: int) -> str:
-        executions.append(duration_ms)
-        return "Application tool"
-
-    if replace_tool:
-        agent.tools = [sleep]
-    restored = await RunState.from_string(agent, state.to_string())
-    with pytest.raises((UserError, ModelBehaviorError), match="run-local|not found"):
-        await Runner.run(agent, restored)
-    assert not executions and len(model.calls) == 2
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("scenario", ["removed", "disabled", "provider"])
-async def test_approval_cannot_switch_to_a_run_tool(stream: bool, scenario: str) -> None:
-    resuming = False
-    actions: list[int] = []
-
-    @function_tool(
-        needs_approval=True, is_enabled=lambda *_: not resuming or scenario != "disabled"
-    )
-    def sleep(duration_ms: int) -> str:
-        actions.append(duration_ms)
-        return "Application"
-
-    class Adapter(ScriptedModel):
-        def get_default_model_settings(self) -> ModelSettings:
-            return ModelSettings(persistent_reasoning=resuming and scenario == "provider")
-
-    model = Adapter(
-        [
-            [get_function_tool_call("sleep", '{"duration_ms":1}', "approved")],
-            [get_text_message("Unexpected")],
-        ]
-    )
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> ScriptedModel:
-            return model
-
-    agent = Agent(name="Worker", model="provider/worker", tools=[sleep])
-    config = RunConfig(model_provider=Provider())
-    paused = await _run(agent, "Start", stream, run_config=config)
-    state = await RunState.from_string(agent, paused.to_state().to_string())
-    state.approve(state.get_interruptions()[0])
-    resuming = True
-    if scenario == "removed":
-        agent.tools = []
-    if scenario != "provider":
-        config.model_settings = ModelSettings(persistent_reasoning=True)
-    with pytest.raises(UserError, match="reserves|run-local"):
-        await _run(agent, state, stream, run_config=config)
-    assert not actions and len(model.calls) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["sleep", "clock", "clock.curr_time"])
-async def test_persistent_tools_cannot_be_shadowed_by_an_enabled_handoff(name: str) -> None:
-    model = ScriptedModel([[get_text_message("Done")], [get_text_message("Done")]])
-    transfer = handoff(Agent(name="Next", model=model), tool_name_override=name)
-    agent = Agent(name="Worker", model=model, handoffs=[transfer])
-    config = RunConfig(model_settings=ModelSettings(persistent_reasoning=True))
-    with pytest.raises(UserError, match="reserves"):
-        await Runner.run(agent, "Start", run_config=config)
-    assert not model.calls
-    assert (await Runner.run(agent, "Ordinary")).final_output == "Done"
-    transfer.is_enabled = False
-    assert (await Runner.run(agent, "Disabled", run_config=config)).final_output == "Done"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_llm_end_opt_out_blocks_automatic_renewal(stream: bool) -> None:
-    class Disable(AgentHooks[Any]):
-        async def on_llm_end(
-            self, context: RunContextWrapper[Any], agent: Agent[Any], response: ModelResponse
-        ) -> None:
-            agent.model_settings = ModelSettings(persistent_reasoning=False)
-
-    model = ScriptedModel([ModelStep(checkpoint_reason=_EXPIRY), [get_text_message("Done")]])
     agent = Agent(
-        name="Worker",
-        model=model,
-        model_settings=ModelSettings(persistent_reasoning=True),
-        hooks=Disable(),
+        name="Worker", model=model, model_settings=ModelSettings(persistent_reasoning=True)
     )
-    paused = await _run(agent, "Start", stream)
-    assert paused.final_output is None and paused.checkpoint_reason == _EXPIRY
-    assert len(model.calls) == 1 and not paused.to_state().pending_input
+    paused = await _run(agent, "Start", not stream, auto_previous_response_id=stored)
+    state = await RunState.from_string(agent, paused.to_state().to_string())
+    state.add_input([_update()])
+    done = await _run(agent, state, stream)
+    assert done.final_output == "Done"
+    assert done.checkpoint_reason is None
+    assert [raw.response_id for raw in done.raw_responses] == [
+        "resp_pause",
+        "resp_work",
+        "resp_done",
+    ]
+    assert len(model.calls) == 3
+    if stored:
+        assert model.calls[-1].previous_response_id == "resp_work"
+        assert _update() not in model.calls[-1].input
 
 
 @pytest.mark.asyncio
-async def test_failed_stream_checkpoint_write_is_a_failure_not_a_pause() -> None:
+@pytest.mark.parametrize("committed", [False, True])
+async def test_failed_stream_checkpoint_write_is_a_failure_not_a_pause(committed: bool) -> None:
     class RejectCheckpoint(SimpleListSession):
         async def add_items(self, items: list[TResponseInputItem]) -> None:
             if any(item.get("role") == "assistant" for item in items):
+                if committed:
+                    await super().add_items(items)
                 raise RuntimeError("save failed")
             await super().add_items(items)
 
     model = ScriptedModel(
-        [ModelStep(output=[get_text_message("Working")], checkpoint_reason="pause")]
+        [
+            ModelStep(output=[get_text_message("Working")], checkpoint_reason="pause"),
+            [get_text_message("Done")],
+        ]
     )
-    result = Runner.run_streamed(
-        Agent(name="Worker", model=model), "Check", session=RejectCheckpoint()
-    )
+    agent = Agent(name="Worker", model=model)
+    session = RejectCheckpoint()
+    result = Runner.run_streamed(agent, "Check", session=session)
     with pytest.raises(RuntimeError, match="save failed"):
         async for _event in result.stream_events():
             pass
@@ -565,6 +254,241 @@ async def test_failed_stream_checkpoint_write_is_a_failure_not_a_pause() -> None
     assert terminal.exception_type == "RuntimeError"
     assert result.checkpoint_reason is None
     assert len(model.calls) == 1
+    state = await RunState.from_string(agent, result.to_state().to_string())
+    # A different worker must reconcile an ambiguous append before calling the model.
+    with pytest.raises(UserError, match="original Session"):
+        await Runner.run(agent, state)
+    assert len(model.calls) == 1
+    recovered = SimpleListSession(history=await session.get_items())
+    done = await Runner.run(agent, state, session=recovered)
+    assert done.final_output == "Done"
+    assert [item.get("role") for item in await recovered.get_items()] == [
+        "user",
+        "assistant",
+        "assistant",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_expired_run_does_not_publish_an_unsaved_approval_or_reuse_the_reason(
+    stream: bool,
+) -> None:
+    class RejectCall(SimpleListSession):
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            if any(item.get("call_id") == "pending" for item in items):
+                raise RuntimeError("save failed")
+            await super().add_items(items)
+
+    @function_tool(needs_approval=True)
+    async def check() -> str:
+        raise AssertionError("An unsaved call must not execute")
+
+    model = ScriptedModel(
+        [
+            ModelStep(response_id="resp_pause", checkpoint_reason=_EXPIRY),
+            [get_function_tool_call("check", "{}", "pending")],
+        ]
+    )
+    agent = Agent(name="Worker", model=model, tools=[check])
+    session = RejectCall()
+    state = (await Runner.run(agent, "Check", session=session)).to_state()
+    state.add_input([_update()])
+    snapshots = [state]
+    if stream:
+        failed = Runner.run_streamed(agent, state, session=session)
+        with pytest.raises(RuntimeError, match="save failed"):
+            async for _ in failed.stream_events():
+                pass
+        snapshots.append(failed.to_state())
+    else:
+        with pytest.raises(RuntimeError, match="save failed"):
+            await Runner.run(agent, state, session=session)
+    for snapshot in snapshots:
+        restored = await RunState.from_string(agent, snapshot.to_string())
+        assert not restored.get_interruptions()
+        assert restored.checkpoint_reason is None
+        assert not snapshot.get_interruptions() and snapshot.checkpoint_reason is None
+    assert len(model.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_session_write_does_not_publish_an_unrecorded_approval() -> None:
+    class RejectSecondCall(SimpleListSession):
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            if any(item.get("call_id") == "two" for item in items):
+                raise RuntimeError("save failed")
+            await super().add_items(items)
+
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    async def check(label: str) -> str:
+        calls.append(label)
+        return "ok"
+
+    model = ScriptedModel(
+        [
+            [get_function_tool_call("check", '{"label":"first"}', "one")],
+            [get_function_tool_call("check", '{"label":"second"}', "two")],
+        ]
+    )
+    agent = Agent(name="Worker", model=model, tools=[check])
+    session = RejectSecondCall()
+    state = (await Runner.run(agent, "Check", session=session)).to_state()
+    state.approve(state.get_interruptions()[0])
+    with pytest.raises(RuntimeError, match="save failed"):
+        await Runner.run(agent, state, session=session)
+    assert calls == ["first"]
+    assert not state.get_interruptions()
+    restored = await RunState.from_string(agent, state.to_string())
+    assert not restored.get_interruptions()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("during_tool", [False, True])
+async def test_failed_checkpoint_append_reconciles_before_another_worker_resumes(
+    committed: bool, cancelled: bool, stream: bool, during_tool: bool
+) -> None:
+    actions: list[str] = []
+    writing = asyncio.Event()
+    release = asyncio.Event()
+
+    @tool_input_guardrail
+    def check_input(data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:
+        return ToolGuardrailFunctionOutput.allow(output_info="input checked")
+
+    @tool_output_guardrail
+    def check_output(data: ToolOutputGuardrailData) -> ToolGuardrailFunctionOutput:
+        return ToolGuardrailFunctionOutput.allow(output_info="output checked")
+
+    @function_tool(tool_input_guardrails=[check_input], tool_output_guardrails=[check_output])
+    async def record() -> str:
+        actions.append("record")
+        return "ok"
+
+    class Session(SimpleListSession):
+        fail = False
+
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            if self.fail and any(
+                item.get("type") == "function_call_output"
+                if during_tool
+                else item.get("role") == "assistant"
+                for item in items
+            ):
+                if committed:
+                    await super().add_items(items)
+                if cancelled:
+                    if stream:
+                        writing.set()
+                        await release.wait()
+                    raise asyncio.CancelledError()
+                raise RuntimeError("save failed")
+            await super().add_items(items)
+
+    session = Session()
+    model = ScriptedModel(
+        [
+            ModelStep(output=[get_text_message("First")], checkpoint_reason="first"),
+            [get_function_tool_call("record", "{}", "call_1")],
+            ModelStep(output=[get_text_message("Second")], checkpoint_reason="second"),
+            [get_text_message("Done")],
+        ]
+    )
+    agent = Agent(name="Worker", model=model, tools=[record])
+    paused = await Runner.run(agent, "Check", session=session)
+    state = paused.to_state()
+    state.add_input("Continue")
+    session.fail = True
+    if stream and cancelled:
+        stopped = Runner.run_streamed(agent, state, session=session)
+        try:
+            await asyncio.wait_for(writing.wait(), 2)
+            stopped.cancel()
+            async for _event in stopped.stream_events():
+                pass
+        finally:
+            release.set()
+        assert terminal_metadata_for_result(stopped).terminal_state == "cancelled"
+        assert stopped.checkpoint_reason is None
+    else:
+        with pytest.raises(asyncio.CancelledError if cancelled else RuntimeError):
+            await _run(agent, state, stream, session=session)
+
+    transferred = await RunState.from_string(agent, state.to_string())
+    assert transferred.checkpoint_reason == (None if during_tool else "second")
+    with pytest.raises(UserError, match="original Session"):
+        await Runner.run(agent, transferred)
+    assert len(model.calls) == (2 if during_tool else 3)
+    recovered = SimpleListSession(history=await session.get_items())
+    done = await Runner.run(agent, transferred, session=recovered)
+    if during_tool:
+        assert done.checkpoint_reason == "second"
+        done = await Runner.run(agent, done.to_state(), session=recovered)
+    assert done.final_output == "Done" and len(model.calls) == 4
+    assert actions == ["record"]
+    assert [r.output.output_info for r in done.tool_input_guardrail_results] == ["input checked"]
+    assert [r.output.output_info for r in done.tool_output_guardrail_results] == ["output checked"]
+    items = await recovered.get_items()
+    assert [item.get("role") or item.get("type") for item in items] == [
+        "user",
+        "assistant",
+        "user",
+        "function_call",
+        "function_call_output",
+        "assistant",
+        "assistant",
+    ]
+    assert "Second" in str(items[-2])
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("stream", [False, True])
+async def test_hosted_clock_resets_tool_choice_after_recovering_a_session_append(
+    stream: bool,
+) -> None:
+    class Session(SimpleListSession):
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            if any(item.get("type") == "clock_call_output" for item in items):
+                raise RuntimeError("save failed")
+            await super().add_items(items)
+
+    session = Session()
+    requests: list[dict[str, Any]] = []
+    first = _expired()
+    first.update(id="resp_first", output=[])
+    final = get_response_obj([get_text_message("Done")], "resp_final").model_dump()
+    replies = [first, _expired(), dict(final, status="completed")]
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return _reply(request, replies[len(requests) - 1])
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(persistent_reasoning=True, tool_choice="required"),
+        )
+        state = (await Runner.run(agent, "Start", session=session)).to_state()
+        state.add_input([_update()])
+        with pytest.raises(RuntimeError, match="save failed"):
+            await _run(agent, state, stream, session=session)
+        restored = await RunState.from_string(agent, state.to_string())
+        restored.add_input([_update()])
+        recovered = SimpleListSession(history=await session.get_items())
+        done = await _run(agent, restored, not stream, session=recovered)
+    assert done.final_output == "Done"
+    assert [request.get("tool_choice") for request in requests] == ["required", "required", None]
+    assert sum(item.get("type") == "clock_call_output" for item in requests[2]["input"]) == 1
+    assert sum(item.get("type") == "clock_call_output" for item in await recovered.get_items()) == 1
 
 
 @pytest.mark.asyncio
@@ -580,11 +504,14 @@ async def test_stream_cancelled_during_checkpoint_save_does_not_publish_a_pause(
             await super().add_items(items)
 
     model = ScriptedModel(
-        [ModelStep(output=[get_text_message("Working")], checkpoint_reason="pause")]
+        [
+            ModelStep(output=[get_text_message("Working")], checkpoint_reason="pause"),
+            [get_text_message("Done")],
+        ]
     )
-    result = Runner.run_streamed(
-        Agent(name="Worker", model=model), "Check", session=BlockCheckpoint()
-    )
+    agent = Agent(name="Worker", model=model)
+    session = BlockCheckpoint()
+    result = Runner.run_streamed(agent, "Check", session=session)
     try:
         await asyncio.wait_for(writing.wait(), 2)
         result.cancel()
@@ -593,6 +520,124 @@ async def test_stream_cancelled_during_checkpoint_save_does_not_publish_a_pause(
         assert result.checkpoint_reason is None
         assert terminal_metadata_for_result(result).terminal_state == "cancelled"
         assert len(model.calls) == 1
+    finally:
+        release.set()
+    state = await RunState.from_string(agent, result.to_state().to_string())
+    done = await _run(agent, state, True, session=session)
+    assert done.final_output == "Done"
+    assert [item.get("role") for item in await session.get_items()] == [
+        "user",
+        "assistant",
+        "assistant",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_replacing_rejected_input_allows_a_new_checkpoint(stream: bool) -> None:
+    @input_guardrail(run_in_parallel=False)
+    def check(
+        context: RunContextWrapper[Any], agent: Agent[Any], input: Any
+    ) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered="Blocked" in str(input))
+
+    model = ScriptedModel(
+        [
+            ModelStep(checkpoint_reason="first"),
+            ModelStep(output=[get_text_message("Working")], checkpoint_reason="second"),
+        ]
+    )
+    agent = Agent(name="Worker", model=model, input_guardrails=[check])
+    session = SimpleListSession()
+    first = await Runner.run(agent, "Check", session=session, max_turns=2)
+    state = first.to_state()
+    state.add_input("Blocked")
+    with pytest.raises(InputGuardrailTripwireTriggered):
+        await _run(agent, state, stream, session=session)
+    restored = await RunState.from_string(agent, state.to_string())
+    restored.clear_pending_input()
+    restored.add_input("Continue")
+    second = await _run(agent, restored, stream, session=session)
+    assert second.checkpoint_reason == "second" and len(model.calls) == 2
+    assert second.to_state().checkpoint_reason == "second"
+    assert [result.output.tripwire_triggered for result in second.input_guardrail_results][-2:] == [
+        True,
+        False,
+    ]
+    assert "Blocked" not in str(await session.get_items())
+    assert "Working" in str(await session.get_items())
+
+
+@pytest.mark.asyncio
+async def test_rejected_input_does_not_hide_a_subsequent_completed_tool() -> None:
+    @input_guardrail(run_in_parallel=False)
+    def reject(
+        context: RunContextWrapper[Any], agent: Agent[Any], input: Any
+    ) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    calls: list[str] = []
+
+    @function_tool
+    async def record() -> str:
+        calls.append("Recorded")
+        return "ok"
+
+    class FailAfterTool(RunHooks[Any]):
+        async def on_tool_end(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("after action")
+
+    model = ScriptedModel(
+        [
+            ModelStep(checkpoint_reason="first"),
+            [get_function_tool_call("record", "{}", "call_1")],
+            [get_text_message("Done")],
+        ]
+    )
+    agent = Agent(name="Worker", model=model, tools=[record])
+    state = (await Runner.run(agent, "Check")).to_state()
+    state.add_input("Blocked")
+    with pytest.raises(InputGuardrailTripwireTriggered):
+        await Runner.run(agent, state, run_config=RunConfig(input_guardrails=[reject]))
+    state.clear_pending_input()
+    state.add_input("Continue")
+    failed = Runner.run_streamed(agent, state, hooks=FailAfterTool())
+    with pytest.raises(UserError, match="after action"):
+        async for _ in failed.stream_events():
+            pass
+    restored = await RunState.from_string(agent, failed.to_state().to_string())
+    result = await Runner.run(agent, restored)
+    assert calls == ["Recorded"]
+    assert [item["type"] for item in result.to_input_list() if item.get("call_id") == "call_1"] == [
+        "function_call",
+        "function_call_output",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_late_input_tripwire_prevents_a_checkpoint_at_the_turn_limit() -> None:
+    release = asyncio.Event()
+
+    @input_guardrail(run_in_parallel=True)
+    async def reject(
+        context: RunContextWrapper[Any], agent: Agent[Any], input: Any
+    ) -> GuardrailFunctionOutput:
+        await release.wait()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    model = ScriptedModel(
+        [ModelStep(output=[get_text_message("Working")], checkpoint_reason="pause")]
+    )
+    agent = Agent(name="Worker", model=model, input_guardrails=[reject])
+    result = Runner.run_streamed(agent, "Check", max_turns=1)
+    try:
+        with pytest.raises(InputGuardrailTripwireTriggered):
+            async for event in result.stream_events():
+                if event.type == "run_item_stream_event":
+                    # Finish the input check after the runner has handled this turn's events.
+                    asyncio.get_running_loop().call_later(0, release.set)
+        assert result.checkpoint_reason is None
+        assert result.to_state().checkpoint_reason is None
     finally:
         release.set()
 
@@ -623,7 +668,7 @@ async def test_conversations_rejects_timing_history_before_the_first_batch() -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("mode", ["automatic", "native", "hook", "disabled", "hook_off"])
+@pytest.mark.parametrize("mode", ["shorthand", "native", "hook", "disabled", "hook_off"])
 async def test_conversations_checks_settings_before_calling_the_model(
     stream: bool, mode: str
 ) -> None:
@@ -667,31 +712,6 @@ async def test_conversations_checks_settings_before_calling_the_model(
             assert not model.calls
             if mode != "hook":
                 assert not requests
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_session_stores_late_tool_result_before_renewal(stream: bool) -> None:
-    call = cast(
-        TResponseInputItem,
-        get_function_tool_call("check", "{}", "call_1").model_dump(exclude_none=True),
-    )
-    session = SimpleListSession(
-        history=[{"role": "user", "content": "Check"}, _past_deadline(), call]
-    )
-    output: TResponseInputItem = {
-        "type": "function_call_output",
-        "call_id": "call_1",
-        "output": "ok",
-    }
-    model = ScriptedModel([[get_text_message("Done")]])
-    agent = Agent(
-        name="Worker", model=model, model_settings=ModelSettings(persistent_reasoning=True)
-    )
-    done = await _run(agent, [output], stream, session=session)
-    assert done.final_output == "Done"
-    assert model.calls[0].input[-2:] == [output, _update()]
-    assert (await session.get_items())[3:5] == [output, _update()]
 
 
 @pytest.mark.asyncio
@@ -786,6 +806,9 @@ async def test_exhausted_turns_do_not_publish_a_held_checkpoint(stream: bool, ou
     else:
         done = await _run(agent, state, stream, session=session, error_handlers=handlers)
         assert done.final_output == "Fallback"
+        assert done.checkpoint_reason is None and done.to_state().checkpoint_reason is None
+        restored = await RunState.from_string(agent, done.to_state().to_string())
+        assert restored.checkpoint_reason is None
     history = await session.get_items()
     assert len(model.calls) == 1 and "Held text" not in str(history)
     assert len(history) == (2 if outcome == "fallback" else 1)
@@ -799,7 +822,7 @@ async def test_exhausted_turns_do_not_publish_a_held_checkpoint(stream: bool, ou
 @pytest.mark.parametrize(
     "mode",
     [
-        "automatic",
+        "shorthand",
         "native",
         "implicit",
         "implicit_native",
@@ -809,7 +832,7 @@ async def test_exhausted_turns_do_not_publish_a_held_checkpoint(stream: bool, ou
         "discovery",
     ],
 )
-async def test_conversations_validates_resumed_mode_before_approved_work(
+async def test_conversations_validates_current_settings_without_reordering_approval(
     stream: bool, direct: bool, mode: str
 ) -> None:
     actions: list[str] = []
@@ -840,11 +863,13 @@ async def test_conversations_validates_resumed_mode_before_approved_work(
     class Provider(ModelProvider):
         def get_model(self, model_name: str | None) -> ScriptedModel:
             selections.append(model_name)
+            actions.append("select")
             return model
 
     class ChangeMode(AgentHooks[Any]):
         async def on_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
             starts.append(agent.name)
+            actions.append("start")
             agent.model_settings = ModelSettings(persistent_reasoning=mode == "hook_on")
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
@@ -858,7 +883,7 @@ async def test_conversations_validates_resumed_mode_before_approved_work(
     config = RunConfig(model_provider=Provider())
     resuming = True
     hooks: RunHooks[Any] | None = None
-    if mode in {"automatic", "native"}:
+    if mode in {"shorthand", "native"}:
         config.model_settings = (
             native if mode == "native" else ModelSettings(persistent_reasoning=True)
         )
@@ -878,19 +903,25 @@ async def test_conversations_validates_resumed_mode_before_approved_work(
             else OpenAIConversationsSession(conversation_id="conv_1", openai_client=client)
         )
         actions.clear()
-        if mode in {"ordinary", "hook_off"}:
+        if mode == "ordinary":
             done = await _run(agent, state, stream, session=session, run_config=config, hooks=hooks)
             assert done.final_output == "Done" and actions.count("tool") == 1
             if direct:
                 assert model.calls[-1].conversation_id == "conv_1"
-            assert selections == (["provider/worker"] if mode == "ordinary" else [])
+            assert selections == ["provider/worker"]
+            assert actions.index("tool") < actions.index("select")
         else:
             with pytest.raises(UserError, match="Conversations"):
                 await _run(agent, state, stream, session=session, run_config=config, hooks=hooks)
-            assert actions == (["enabled"] if mode == "discovery" else [])
+            if mode in {"implicit", "implicit_native", "hook_on"}:
+                # The next request's hook and provider cannot run before the approved call.
+                event = "start" if mode == "hook_on" else "select"
+                assert actions.count("tool") == 1 and actions.index("tool") < actions.index(event)
+            else:
+                # Explicit incompatible settings or discovery changes block the call itself.
+                assert actions == (["enabled"] if mode == "discovery" else [])
             assert len(model.calls) == 1
-        if mode.startswith("hook"):
-            assert starts == ["Worker"]
+        assert starts == (["Worker"] if mode == "hook_on" else [])
 
 
 @pytest.mark.allow_call_model_methods
@@ -959,51 +990,6 @@ async def test_timing_input_requires_a_capable_reader(pending: bool) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("stored", [False, True])
-async def test_empty_manual_expiry_can_resume_with_automatic_renewal(
-    stream: bool, stored: bool
-) -> None:
-    model = ScriptedModel(
-        [ModelStep(checkpoint_reason=_EXPIRY, response_id="resp_pause"), [get_text_message("Done")]]
-    )
-    agent = Agent(
-        name="Worker",
-        model=model,
-        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
-    )
-    paused = await _run(agent, "Check", stream, auto_previous_response_id=stored)
-    assert paused.checkpoint_reason == _EXPIRY and paused.final_output is None
-    state = await RunState.from_string(agent, paused.to_state().to_string())
-    agent.model_settings = ModelSettings(persistent_reasoning=True)
-    done = await _run(agent, state, not stream)
-    assert done.final_output == "Done" and len(model.calls) == 2
-    assert model.calls[-1].input[-1:] == [_update()]
-    if stored:
-        assert model.calls[-1].previous_response_id == "resp_pause"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_renewal_after_an_empty_expiry_requires_a_capable_reader(stream: bool) -> None:
-    model = ScriptedModel([ModelStep(checkpoint_reason=_EXPIRY), [get_text_message("Done")]])
-    agent = Agent(
-        name="Worker", model=model, model_settings=ModelSettings(persistent_reasoning=True)
-    )
-    done = await _run(agent, "Check", stream)
-    assert done.final_output == "Done"
-    assert model.calls[-1].input[-1] == {"type": "configuration_update", "reasoning": _NATIVE}
-    saved = done.to_state().to_string()
-    await RunState.from_string(agent, saved)
-    decoded = json.loads(saved)
-    assert decoded["$schemaVersion"] == "1.27"
-    decoded["$schemaVersion"] = "1.26"
-    decoded.pop("mcp_approval_agents")
-    with pytest.raises(UserError, match="provider items require"):
-        await RunState.from_string(agent, json.dumps(decoded))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 async def test_checkpoint_cannot_execute_a_pending_action(stream: bool) -> None:
     calls: list[str] = []
 
@@ -1036,419 +1022,6 @@ async def test_child_checkpoint_is_never_extracted_as_a_tool_answer(stream: bool
     assert len(parent_model.calls) == 1
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("on_agent", [False, True])
-async def test_automatic_reasoning_uses_effective_settings(stream: bool, on_agent: bool) -> None:
-    model = ScriptedModel([ModelStep(checkpoint_reason=_EXPIRY), [get_text_message("Done")]])
-    settings = ModelSettings(persistent_reasoning=on_agent)
-    agent = Agent(name="Worker", model=model, model_settings=settings)
-    override = {"temperature": 0.2} if on_agent else {"persistent_reasoning": True}
-    result = await _run(agent, "Check", stream, run_config={"model_settings": override})
-    assert result.final_output == "Done" and result.last_agent is agent
-    assert len(model.calls) == 2
-    assert model.calls[-1].input[-1] == {"type": "configuration_update", "reasoning": _NATIVE}
-    assert all([tool.name for tool in call.tools] == ["sleep"] for call in model.calls)
-    assert agent.tools == [] and settings.persistent_reasoning is on_agent
-    assert agent.model_settings is settings and settings.reasoning is None
-
-
-class _PersistentDefaults(ScriptedModel):
-    def get_default_model_settings(self) -> ModelSettings:
-        return ModelSettings(persistent_reasoning=True)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("change", ["model", "provider", "next_adapter", "manual"])
-async def test_checkpoint_checks_implicit_defaults_before_renewal(
-    stream: bool, change: str
-) -> None:
-    class Disabled(ScriptedModel):
-        def get_default_model_settings(self) -> ModelSettings:
-            return ModelSettings(persistent_reasoning=False)
-
-    class Manual(ScriptedModel):
-        def get_default_model_settings(self) -> ModelSettings:
-            return ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
-
-    manual = change == "manual"
-    first = (Manual if manual else _PersistentDefaults)([ModelStep(checkpoint_reason=_EXPIRY)])
-    second = (_PersistentDefaults if manual else Disabled)([[get_text_message("Unexpected")]])
-    lookups: list[tuple[ModelProvider, str | None]] = []
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> ScriptedModel:
-            lookups.append((self, model_name))
-            return first if len(lookups) == 1 else second
-
-    initial = Provider()
-    config = RunConfig(model_provider=initial)
-
-    class Switch(RunHooks[Any]):
-        async def on_llm_end(
-            self, context: RunContextWrapper[Any], agent: Agent[Any], response: ModelResponse
-        ) -> None:
-            if change == "model":
-                agent.model = "provider/other"
-            if change == "provider":
-                config.model_provider = Provider()
-
-    agent = Agent(name="Worker", model="provider/worker")
-    paused = await _run(agent, "Start", stream, run_config=config, hooks=Switch())
-    assert paused.checkpoint_reason == _EXPIRY and not paused.to_state().pending_input
-    assert not second.calls
-    if manual:
-        assert lookups == [(initial, "provider/worker")]
-    else:
-        assert lookups == [(initial, "provider/worker"), (config.model_provider, agent.model)]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("case", ["unrelated", "disabled", "manual"])
-async def test_recovered_checkpoint_can_pause_without_another_model(
-    stream: bool, case: str
-) -> None:
-    reason = "yield" if case == "unrelated" else _EXPIRY
-    model = _PersistentDefaults(
-        [
-            ModelStep(checkpoint_reason="pause", response_id="resp_start"),
-            ModelStep(checkpoint_reason=reason, response_id="resp_pause"),
-        ]
-    )
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> ScriptedModel:
-            if len(model.calls) == 2:
-                raise AssertionError("Recovery needs no further model")
-            return model
-
-    agent = Agent(name="Worker", model="provider/worker")
-    config = RunConfig(model_provider=Provider())
-    state = (
-        await Runner.run(agent, "Start", run_config=config, auto_previous_response_id=True)
-    ).to_state()
-    state.add_input("Continue")
-    with pytest.raises(RuntimeError, match="after response"):
-        await _run(agent, state, stream, run_config=config, hooks=_FailAfterAcceptance())
-    if case == "disabled":
-        config.model_settings = ModelSettings(persistent_reasoning=False)
-    if case == "manual":
-        config.model_settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
-    restored = await RunState.from_string(agent, state.to_string())
-    result = await _run(agent, restored, not stream, run_config=config)
-    assert result.checkpoint_reason == reason and result.final_output is None
-    assert not result.to_state().pending_input and len(model.calls) == 2
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize(
-    "case", ["sleep", "checkpoint", "model", "provider", "disable", "direct", "opt_out"]
-)
-async def test_recovered_adapter_is_used_for_the_next_request(stream: bool, case: str) -> None:
-    pauses = case in ("disable", "direct", "opt_out")
-    accepted = (
-        ModelStep(response_id="resp_work", checkpoint_reason=_EXPIRY)
-        if case == "checkpoint" or pauses
-        else ModelStep(
-            response_id="resp_work",
-            output=[get_function_tool_call("sleep", '{"duration_ms":1}', "wait")],
-        )
-    )
-    first = ScriptedModel([ModelStep(response_id="resp_start", checkpoint_reason="pause")])
-    work = _PersistentDefaults([accepted])
-    prepared = _PersistentDefaults([[get_text_message("Prepared")]])
-    replacement = _PersistentDefaults([[get_text_message("Replacement")]])
-    adapters = iter((first, work, prepared))
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> ScriptedModel:
-            if self is not original or model_name == "provider/new":
-                assert case != "opt_out"
-                return replacement
-            return next(adapters)
-
-    starts: list[str] = []
-
-    class OnResume(RunHooks[Any]):
-        async def on_agent_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
-            starts.append(agent.name)
-            if case == "model":
-                agent.model = "provider/new"
-            if case == "provider":
-                config.model_provider = Provider()
-            if case == "disable":
-                agent.model_settings = ModelSettings(persistent_reasoning=False)
-            if case == "direct":
-                agent.model = ScriptedModel([])
-            if case == "opt_out":
-                config.model_provider = Provider()
-                config.model_settings = ModelSettings(persistent_reasoning=False)
-
-    original = Provider()
-    agent: Agent[Any] = (
-        SandboxAgent(name="Worker", model="provider/worker", capabilities=[])
-        if case == "model"
-        else Agent(name="Worker", model="provider/worker")
-    )
-    config = RunConfig(
-        model_provider=original,
-        sandbox={"session": scripted_sandbox_session()} if case == "model" else None,
-    )
-    state = (
-        await Runner.run(agent, "Start", run_config=config, auto_previous_response_id=True)
-    ).to_state()
-    state.add_input("Continue")
-    with pytest.raises(RuntimeError, match="after response"):
-        await _run(agent, state, stream, run_config=config, hooks=_FailAfterAcceptance())
-    restored = await RunState.from_string(agent, state.to_string())
-    result = await _run(agent, restored, not stream, run_config=config, hooks=OnResume())
-    assert starts == ["Worker"]
-    if pauses:
-        assert result.checkpoint_reason == _EXPIRY and result.final_output is None
-        assert not prepared.calls and not result.to_state().pending_input
-        return
-    changed = case in ("model", "provider")
-    assert result.final_output == ("Replacement" if changed else "Prepared")
-    assert [len(adapter.calls) for adapter in (first, work, prepared, replacement)] == [
-        1,
-        1,
-        int(not changed),
-        int(changed),
-    ]
-    (call,) = (replacement if changed else prepared).calls
-    assert call.previous_response_id == "resp_work"
-    (item,) = cast(list[dict[str, Any]], call.input)
-    assert item["type"] == (
-        "configuration_update" if case == "checkpoint" else "function_call_output"
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("source", ["agent", "provider", "sandbox"])
-async def test_bundled_tools_and_renewal_do_not_resolve_a_second_model(
-    stream: bool, source: str
-) -> None:
-    adapter = ScriptedModel if source == "agent" else _PersistentDefaults
-    models = [
-        adapter([ModelStep(checkpoint_reason=_EXPIRY)]),
-        adapter([[get_text_message("Done")]]),
-    ]
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> ScriptedModel:
-            # Each lookup selects the next adapter. Resolving early would skip the first response.
-            return next(adapters)
-
-    adapters = iter(models)
-    agent: Agent[Any]
-    if source == "agent":
-        agent = Agent(
-            name="Worker", model="offline", model_settings=ModelSettings(persistent_reasoning=True)
-        )
-    elif source == "sandbox":
-        agent = SandboxAgent(name="Worker", model="provider/worker", capabilities=[])
-    else:
-        agent = Agent(name="Worker", model="provider/worker")
-    config = RunConfig(
-        model_provider=Provider(),
-        sandbox={"session": scripted_sandbox_session()} if source == "sandbox" else None,
-    )
-    result = await _run(agent, "Check", stream, run_config=config)
-    assert result.final_output == "Done"
-    assert result.max_turns is None
-    assert [len(model.calls) for model in models] == [1, 1]
-    assert [tool.name for tool in models[0].calls[0].tools] == ["sleep"]
-    assert models[1].calls[0].input[-1] == {"type": "configuration_update", "reasoning": _NATIVE}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stored", [False, True])
-@pytest.mark.parametrize("accepted", [False, True])
-async def test_inherited_limit_and_first_input_survive_a_failed_hook(
-    stored: bool, accepted: bool
-) -> None:
-    class BeforeSend(RunHooks[Any]):
-        async def on_llm_start(
-            self,
-            context: RunContextWrapper[Any],
-            agent: Agent[Any],
-            system_prompt: str | None,
-            input_items: list[TResponseInputItem],
-        ) -> None:
-            assert input_items[-1] == _update()
-            raise RuntimeError("before provider")
-
-    model = _PersistentDefaults(
-        [
-            *[
-                ModelStep(
-                    response_id=f"resp_{n}", output=[get_text_message("Working")], end_turn=False
-                )
-                for n in range(11)
-            ],
-            [get_text_message("Done")],
-        ]
-    )
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> ScriptedModel:
-            return model
-
-    agent = Agent(name="Worker", model="provider/worker")
-    config = RunConfig(model_provider=Provider())
-    task: list[TResponseInputItem] = [{"role": "user", "content": "Check"}, _past_deadline()]
-    failed = Runner.run_streamed(
-        agent,
-        task,
-        run_config=config,
-        auto_previous_response_id=stored,
-        hooks=_FailAfterAcceptance() if accepted else BeforeSend(),
-    )
-    with pytest.raises(RuntimeError, match="after response" if accepted else "before provider"):
-        async for _ in failed.stream_events():
-            pass
-
-    assert failed.max_turns is None
-    assert len(model.calls) == int(accepted)
-    state = await RunState.from_string(agent, failed.to_state().to_string())
-    result = await Runner.run(agent, state, run_config=config)
-    assert result.final_output == "Done" and result.max_turns is None
-    assert len(model.calls) == 12 and model.calls[0].input == [*task, _update()]
-    assert result.to_input_list().count(_update()) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_adapter_defaults_respect_explicit_and_restored_limits(stream: bool) -> None:
-    model = _PersistentDefaults([ModelStep(checkpoint_reason="pause"), [get_text_message("Done")]])
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> ScriptedModel:
-            return model
-
-    agent = Agent(name="Worker")
-    config = RunConfig(model_provider=Provider())
-    paused = await _run(agent, "Check", stream, run_config=config, max_turns=10)
-    assert paused.max_turns == 10
-    assert [tool.name for tool in model.calls[0].tools] == ["sleep"]
-    state = await RunState.from_string(agent, paused.to_state().to_string())
-    state.add_input("Continue")
-    done = await _run(
-        agent,
-        state,
-        not stream,
-        run_config=RunConfig(
-            model_provider=Provider(), model_settings={"persistent_reasoning": False}
-        ),
-    )
-    assert done.final_output == "Done" and done.max_turns == 10
-    assert not model.calls[1].tools
-    assert model.calls[1].model_settings.persistent_reasoning is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_blocking_guardrail_does_not_consume_a_named_adapter(stream: bool) -> None:
-    @input_guardrail(run_in_parallel=False)
-    def block(
-        context: RunContextWrapper[Any], agent: Agent[Any], input: str | list[TResponseInputItem]
-    ) -> GuardrailFunctionOutput:
-        return GuardrailFunctionOutput(output_info="blocked", tripwire_triggered=True)
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> ScriptedModel:
-            raise AssertionError("A blocked input must not consume the next adapter.")
-
-    agent = Agent(name="Worker", model="provider/worker", input_guardrails=[block])
-    with pytest.raises(InputGuardrailTripwireTriggered):
-        await _run(agent, "Check", stream, run_config=RunConfig(model_provider=Provider()))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize("explicit", [False, True])
-async def test_start_hook_can_change_a_named_model_and_its_settings(
-    stream: bool, replay: bool, explicit: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("agents.models._persistent_reasoning.time", lambda: 1797206400 + 13 * 3600)
-    lookups: list[str | None] = []
-    starts: list[str] = []
-    model = _PersistentDefaults([[get_text_message("Done")]])
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> ScriptedModel:
-            lookups.append(model_name)
-            return model
-
-    class Hooks(AgentHooks[Any]):
-        async def on_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
-            starts.append(agent.name)
-            agent.model = "provider/selected"
-            agent.model_settings = ModelSettings(temperature=0.27, persistent_reasoning=False)
-
-    agent = Agent(name="Worker", model="provider/initial", hooks=Hooks())
-    if explicit:
-        agent.model_settings = ModelSettings(persistent_reasoning=True)
-    task: str | list[TResponseInputItem] = (
-        [{"role": "user", "content": "Check"}, _expired()["output"][0]] if replay else "Check"
-    )
-    result = await _run(agent, task, stream, run_config=RunConfig(model_provider=Provider()))
-    assert result.max_turns == (None if explicit else 10) and result.final_output == "Done"
-    assert starts == ["Worker"]
-    assert lookups == ["provider/selected"]
-    assert model.calls[0].model_settings.temperature == 0.27
-    assert not model.calls[0].tools
-    assert not any(item.get("type") == "configuration_update" for item in model.calls[0].input)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_replay_checks_pending_input_before_start_hook_and_provider(stream: bool) -> None:
-    events: list[str] = []
-    model = _PersistentDefaults([ModelStep(checkpoint_reason="pause"), [get_text_message("Done")]])
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> ScriptedModel:
-            events.append("provider")
-            return model
-
-    class Hooks(AgentHooks[Any]):
-        async def on_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
-            events.append("start")
-
-    @input_guardrail
-    def block(
-        context: RunContextWrapper[Any], agent: Agent[Any], input: str | list[TResponseInputItem]
-    ) -> GuardrailFunctionOutput:
-        events.append("guard")
-        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
-
-    agent = Agent(name="Worker", model="provider/worker", hooks=Hooks())
-    config = RunConfig(model_provider=Provider())
-    task: list[TResponseInputItem] = [{"role": "user", "content": "Check"}, _expired()["output"][0]]
-    paused = await _run(agent, task, stream, run_config=config)
-    state = await RunState.from_string(agent, paused.to_state().to_string())
-    assert events == ["start", "provider"]
-    events.clear()
-    state.add_input("Blocked")
-    pending = state.pending_input
-    config.input_guardrails = [block]
-    with pytest.raises(InputGuardrailTripwireTriggered):
-        await _run(agent, state, not stream, run_config=config)
-    assert events == ["guard"] and state.pending_input == pending
-    state.clear_pending_input()
-    state.add_input("Continue")
-    config.input_guardrails = []
-    result = await _run(agent, state, stream, run_config=config)
-    assert result.final_output == "Done" and result.max_turns is None
-    assert events == ["guard", "start", "provider"]
-
-
 def test_reasoning_overrides_replace_the_inherited_mode_but_summary_keeps_it() -> None:
     settings = ModelSettings(persistent_reasoning=True)
     fixed = settings.resolve(ModelSettings(reasoning=Reasoning(effort="high")))
@@ -1462,607 +1035,52 @@ def test_reasoning_overrides_replace_the_inherited_mode_but_summary_keeps_it() -
     assert settings.persistent_reasoning is True and settings.reasoning is None
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_run_can_disable_an_agent_default(stream: bool) -> None:
-    model = ScriptedModel([ModelStep(end_turn=False)] * 11 + [[get_text_message("Done")]])
-    agent = Agent(name="Worker", model=model, model_settings={"persistent_reasoning": True})
-    config = RunConfig(model_settings=ModelSettings(persistent_reasoning=False))
-    with pytest.raises(MaxTurnsExceeded):
-        await _run(agent, "Check", stream, run_config=config)
-    assert len(model.calls) == 10
-    assert all(not call.tools for call in model.calls)
-    assert agent.model_settings.persistent_reasoning is True
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("rewrite", ["input_history", "pre_handoff_items"])
-@pytest.mark.parametrize("fresh_summary", [False, True])
-async def test_compaction_preserves_rewritten_handoff_input_across_approval(
-    stream: bool, rewrite: str, fresh_summary: bool
-) -> None:
-    settings = ModelSettings(persistent_reasoning=True, store=False)
-    source_model = ScriptedModel()
-    target_model = ScriptedModel()
-    instruction: TResponseInputItem = {"role": "developer", "content": "Check the destination"}
-
-    @function_tool
-    def seed() -> str:
-        return "seeded"
-
-    @function_tool(needs_approval=True)
-    def gate() -> str:
-        return "approved"
-
-    def rewrite_history(data: HandoffInputData) -> HandoffInputData:
-        if rewrite == "input_history":
-            return replace(data, input_history=(instruction,))
-        prefix = InputItem(agent=source, raw_item=instruction)
-        return replace(data, pre_handoff_items=(prefix, *data.pre_handoff_items))
-
-    target = Agent(name="Target", model=target_model, model_settings=settings, tools=[gate])
-    source = Agent(
-        name="Source",
-        model=source_model,
-        model_settings=settings,
-        tools=[seed],
-        handoffs=[handoff(target, input_filter=rewrite_history)],
-    )
-    before = ResponseCompactionItem(type="compaction", id="before", encrypted_content="old")
-    after = ResponseCompactionItem(type="compaction", id="after", encrypted_content="new")
-    first = [before, get_function_tool_call("seed", "{}", "seed_call")]
-    source_model.extend(
-        [
-            get_exact_output_stream_step(first) if stream else first,
-            [get_handoff_tool_call(target, call_id="outbound")],
-        ]
-    )
-    second = [get_function_tool_call("gate", "{}", "gate_call")]
-    if fresh_summary:
-        second.insert(0, after)
-    target_model.extend(
-        [
-            get_exact_output_stream_step(second) if stream else second,
-            [get_text_message("Done")],
-        ]
-    )
-    paused = await _run(source, "Check", stream)
-    assert instruction in target_model.calls[0].input
-    state = await RunState.from_string(source, paused.to_state().to_string())
-    state.approve(state.get_interruptions()[0])
-    done = await _run(source, state, not stream)
-    assert done.final_output == "Done"
-    replay = target_model.calls[1].input
-    assert (instruction in replay) is not fresh_summary
-    if fresh_summary:
-        assert replay[0].get("id") == "after"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("automatic", [False, True])
-async def test_handoff_uses_the_current_agents_setting(stream: bool, automatic: bool) -> None:
-    model = ScriptedModel()
-    target = Agent(
-        name="Target", model=model, model_settings=ModelSettings(persistent_reasoning=automatic)
-    )
-    start = Agent(
-        name="Start",
-        model=model,
-        handoffs=[target],
-        model_settings=ModelSettings(persistent_reasoning=not automatic),
-    )
-    model.extend(
-        [
-            [get_handoff_tool_call(target)],
-            ModelStep(checkpoint_reason=_EXPIRY),
-            [get_text_message("Done")],
-        ]
-    )
-    result = await _run(start, "Check", stream)
-    assert result.last_agent is target
-    assert [tool.name for tool in model.calls[0].tools] == ([] if automatic else ["sleep"])
-    assert [tool.name for tool in model.calls[1].tools] == (["sleep"] if automatic else [])
-    assert result.checkpoint_reason == (None if automatic else _EXPIRY)
-    assert result.final_output == ("Done" if automatic else None)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_handoff_after_a_stored_renewal_reaches_the_destination_once(stream: bool) -> None:
-    model = ScriptedModel()
-    target = Agent(name="Target", model=model)
-    start = Agent(
-        name="Start",
-        model=model,
-        handoffs=[target],
-        model_settings=ModelSettings(persistent_reasoning=True),
-    )
-    model.extend(
-        [
-            ModelStep(response_id="resp_expired", checkpoint_reason=_EXPIRY),
-            ModelStep(response_id="resp_transfer", output=[get_handoff_tool_call(target)]),
-            ModelStep(response_id="resp_done", output=[get_text_message("Done")]),
-        ]
-    )
-    result = await _run(start, "Check", stream, auto_previous_response_id=True)
-    assert result.last_agent is target and result.final_output == "Done"
-    assert [call.previous_response_id for call in model.calls] == [
-        None,
-        "resp_expired",
-        "resp_transfer",
-    ]
-    assert model.calls[1].input == [_update()]
-    assert len(result.raw_responses) == 3
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_run_scope_keeps_automatic_turns_and_tools_across_approval(stream: bool) -> None:
-    calls = []
-
-    @function_tool(needs_approval=True)
-    async def finish() -> str:
-        calls.append("finish")
-        return "ok"
-
-    model = ScriptedModel(
-        [
-            [
-                get_function_tool_call("sleep", '{"duration_ms":1}', "wait"),
-                get_function_tool_call("finish", "{}", "finish"),
-            ],
-            *[ModelStep(output=[get_text_message("Working")], end_turn=False) for _ in range(10)],
-            [get_text_message("Done")],
-        ]
-    )
-    agent = Agent(name="Worker", model=model, tools=[finish])
-    config = RunConfig(model_settings={"persistent_reasoning": True})
-    paused = await _run(agent, "Check", stream, run_config=config)
-    assert len(paused.interruptions) == 1 and calls == []
-    state = await RunState.from_string(agent, paused.to_state().to_string())
-    state.approve(state.get_interruptions()[0])
-    result = await _run(agent, state, stream, run_config=config)
-    assert result.final_output == "Done" and calls == ["finish"]
-    assert len(model.calls) == 12
-    outputs = [
-        i["call_id"] for i in model.calls[1].input if i.get("type") == "function_call_output"
-    ]
-    assert sorted(outputs) == ["finish", "wait"]
-    assert agent.tools == [finish]
-
-
-@pytest.mark.asyncio
-async def test_concurrent_runs_use_independent_wake_events() -> None:
-    class WakeEvent(asyncio.Event):
-        def __init__(self) -> None:
-            super().__init__()
-            self.entered = asyncio.Event()
-
-        async def wait(self) -> Literal[True]:
-            self.entered.set()
-            return await super().wait()
-
-    agent = Agent(name="Worker", model_settings=ModelSettings(persistent_reasoning=True))
-    wake = [WakeEvent(), WakeEvent()]
-    tasks = []
-    for index, event in enumerate(wake):
-        model = ScriptedModel(
-            [
-                [get_function_tool_call("sleep", '{"duration_ms":43200000}', f"wait-{index}")],
-                [get_text_message(str(index))],
-            ]
-        )
-        config = RunConfig(model=model, wake_event=event)
-        tasks.append(asyncio.create_task(Runner.run(agent, "Wait", run_config=config)))
-    try:
-        await asyncio.wait_for(asyncio.gather(*(event.entered.wait() for event in wake)), 3)
-        wake[0].set()
-        assert (await asyncio.wait_for(tasks[0], 2)).final_output == "0"
-        assert not tasks[1].done()
-        wake[1].set()
-        assert (await asyncio.wait_for(tasks[1], 2)).final_output == "1"
-        assert agent.tools == []
-    finally:
-        for event in wake:
-            event.set()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-
-def test_run_sync_and_agent_tool_resolve_the_default_limit_from_settings() -> None:
-    child_model = ScriptedModel([ModelStep(end_turn=False)] * 11 + [[get_text_message("Done")]])
-    child = Agent(
-        name="Child", model=child_model, model_settings=ModelSettings(persistent_reasoning=True)
-    )
-    parent_model = ScriptedModel([[get_function_tool_call("child", '{"input":"Check"}')]])
-    parent = Agent(
-        name="Parent",
-        model=parent_model,
-        tools=[child.as_tool("child", "Check")],
-        tool_use_behavior="stop_on_first_tool",
-    )
-    result = Runner.run_sync(parent, "Check")
-    assert result.final_output == "Done" and len(child_model.calls) == 12
-    assert all([tool.name for tool in call.tools] == ["sleep"] for call in child_model.calls)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_long_runs_keep_explicit_limits_and_stop_on_a_completed_answer(stream: bool) -> None:
-    def build() -> Agent[Any]:
-        steps = [ModelStep(output=[get_text_message("Checking")], end_turn=False)] * 11
-        model = ScriptedModel([*steps, [get_text_message("Done")]])
-        return Agent(name="Worker", model=model)
-
-    original = build()
-    persistent = original.clone(model_settings=ModelSettings(persistent_reasoning=True))
-    assert original.tools == [] and original.model_settings.persistent_reasoning is None
-    assert (await _run(persistent, "Check", stream)).final_output == "Done"
-    with pytest.raises(MaxTurnsExceeded):
-        await _run(
-            build().clone(model_settings={"persistent_reasoning": True}),
-            "Check",
-            stream,
-            max_turns=10,
-        )
-    with pytest.raises(MaxTurnsExceeded):
-        await _run(build(), "Check", stream)
-
-
-@pytest.mark.asyncio
-async def test_forwarding_the_public_turn_default_keeps_an_explicit_limit() -> None:
-    # Callers that fill in defaults from the signature explicitly pass ten turns.
-    agent = Agent(
-        name="Worker",
-        model=ScriptedModel([[get_text_message("Done")]] * 2),
-        model_settings=ModelSettings(persistent_reasoning=True),
-    )
-    limit = inspect.signature(Runner.run).parameters["max_turns"].default
-    assert (await Runner.run(agent, "Check", max_turns=limit)).max_turns == 10
-
-    limit = inspect.signature(Runner.run_streamed).parameters["max_turns"].default
-    streamed = Runner.run_streamed(agent, "Check", None, limit)
-    async for _ in streamed.stream_events():
-        pass
-    assert streamed.max_turns == 10
-
-
-def test_sync_runner_uses_the_agent_turn_default() -> None:
-    agent = Agent(
-        name="Worker",
-        model=ScriptedModel(
-            [ModelStep(end_turn=False)] * 11 + [ModelStep(output=[get_text_message("Done")])]
-        ),
-    )
-    assert (
-        Runner.run_sync(
-            agent, "Check", run_config={"model_settings": {"persistent_reasoning": True}}
-        ).final_output
-        == "Done"
-    )
-
-
-@pytest.mark.asyncio
-async def test_dynamic_instructions_receive_the_public_agent() -> None:
-    seen: list[Agent[None]] = []
-
-    async def prompt(context: RunContextWrapper[None], current: Agent[None]) -> str:
-        seen.append(current)
-        return f"{current.name} has {len(current.tools)} tools."
-
-    source = Agent[None](name="Original", instructions=prompt)
-    model = ScriptedModel([[get_text_message("Done")]])
-    worker = source.clone(
-        name="Current", model=model, model_settings=ModelSettings(persistent_reasoning=True)
-    )
-    source.instructions = "Replaced"
-    result = await Runner.run(worker, "Check")
-    assert result.last_agent is worker
-    text = model.calls[0].system_instructions
-    assert seen == [worker] and seen[0] is worker
-    assert text == f"Current has {len(worker.tools)} tools."
-
-
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("inherited", [False, True])
-async def test_renew_on_the_first_request_at_each_halfway_point(
-    stream: bool, inherited: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    now = 1797206400  # 2026-12-14 00:00 UTC.
-    monkeypatch.setattr("agents.models._persistent_reasoning.time", lambda: now)
-    elapsed = iter([43_199, 1, 43_199, 1])
-
-    @function_tool
-    async def check() -> str:
-        nonlocal now
-        now += next(elapsed)
-        return "pending"
-
-    first = {
-        "type": "reasoning_deadline",
-        "id": "rd_0",
-        "reason": "activated",
-        "deadline": "2026-12-15T00:00:00Z",
-    }
-    renewed = {**first, "id": "rd_1", "reason": "updated", "deadline": "2026-12-15T12:00:00Z"}
-    # Compaction can repeat the same cutoff with reason "activated".
-    repeated = {**renewed, "id": "rd_2", "reason": "activated"}
-    deadlines = {0: first, 2: renewed, 3: repeated}
+async def test_persistent_reasoning_replaces_effort_but_preserves_summary(inherited: bool) -> None:
     requests: list[dict[str, Any]] = []
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
-        index = len(requests)
         requests.append(json.loads(request.content))
-        output = (
-            get_function_tool_call("check", "{}", f"call_{index}")
-            if index < 4
-            else get_text_message("Done")
-        )
-        response = get_response_obj([output], f"resp_{index}").model_dump()
-        response["status"] = "completed"
-        if index in deadlines:
-            response["output"].insert(0, deadlines[index])
-        return _reply(request, response)
+        final = get_response_obj([get_text_message("Done")], "resp_1").model_dump()
+        return _reply(request, dict(final, status="completed"))
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
-
-        class Adapter(OpenAIResponsesModel):
-            def get_default_model_settings(self) -> ModelSettings:
-                return ModelSettings(persistent_reasoning=True, store=False)
-
-        class Provider(ModelProvider):
-            def get_model(self, model_name: str | None) -> OpenAIResponsesModel:
-                return Adapter("offline", client)
-
-        agent = (
-            Agent(name="Worker", model="provider/worker", tools=[check])
-            if inherited
-            else Agent(
-                name="Worker",
-                model=OpenAIResponsesModel("offline", client),
-                tools=[check],
-                model_settings=ModelSettings(persistent_reasoning=True, store=False),
-            )
-        )
-        session = SimpleListSession()
-        result = await _run(
-            agent,
-            "Monitor",
-            stream,
-            session=session,
-            run_config=RunConfig(model_provider=Provider()),
-        )
-    assert result.final_output == "Done" and result.max_turns is None
-    assert all(any(tool.get("name") == "sleep" for tool in body["tools"]) for body in requests)
-    update = _update()
-    assert [request["input"].count(update) for request in requests] == [0, 0, 1, 1, 2]
-    assert (await session.get_items()).count(update) == 2
-
-
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("stored", [False, True])
-@pytest.mark.parametrize("advanced", [False, True])
-async def test_compaction_requires_a_later_cutoff_to_renew_again(
-    stream: bool, stored: bool, advanced: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("agents.models._persistent_reasoning.time", lambda: 1797206400)
-    requests: list[dict[str, Any]] = []
-
-    @function_tool
-    async def work() -> str:
-        return "pending"
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        index = len(requests)
-        requests.append(json.loads(request.content))
-        item = (
-            get_function_tool_call("work", "{}", f"call_{index}")
-            if index < 2
-            else get_text_message("Done")
-        )
-        response = get_response_obj([item], f"resp_{index}").model_dump()
-        response["status"] = "completed"
-        if index < 2:
-            cutoff = "2026-12-14T02:00:00Z" if index and advanced else "2026-12-14T01:00:00Z"
-            response["output"].insert(
-                0,
-                {
-                    "type": "reasoning_deadline",
-                    "id": f"rd_{index}",
-                    "deadline": cutoff,
-                    "reason": "activated",
-                },
-            )
-        if index == 1:
-            response["output"].insert(
-                0, {"type": "compaction", "id": "cmp", "encrypted_content": "opaque"}
-            )
-        return _reply(request, response)
-
+    settings = ModelSettings(
+        reasoning=Reasoning(effort="high", summary="detailed"),
+        persistent_reasoning=None if inherited else True,
+    )
     async with AsyncOpenAI(
         api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     ) as client:
         agent = Agent(
-            name="Worker",
-            model=OpenAIResponsesModel("offline", client),
-            tools=[work],
-            model_settings=ModelSettings(persistent_reasoning=True, store=stored),
+            name="Worker", model=OpenAIResponsesModel("offline", client), model_settings=settings
         )
-        result = await _run(agent, "Start", stream, previous_response_id="seed" if stored else None)
-    assert result.final_output == "Done" and len(requests) == 3
-    assert requests[1]["input"][-1]["type"] == "configuration_update"
-    assert requests[2]["input"][-1]["type"] == (
-        "configuration_update" if advanced else "function_call_output"
-    )
-    if stored:
-        assert requests[2]["previous_response_id"] == "resp_1"
-        assert all(item["type"] != "compaction" for item in requests[2]["input"])
-    else:
-        assert requests[2]["input"][0]["type"] == "compaction"
-        assert result.to_input_list()[0] == {"role": "user", "content": "Start"}
+        config = (
+            RunConfig(model_settings=ModelSettings(persistent_reasoning=True))
+            if inherited
+            else None
+        )
+        await Runner.run(agent, "Check", run_config=config)
+    assert len(requests) == 1 and requests[0]["reasoning"] == {**_NATIVE, "summary": "detailed"}
+    assert settings.reasoning is not None and settings.reasoning.effort == "high"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_live_input_wakes_sleep_once_and_stays_in_order(stream: bool) -> None:
-    updates = RunInputQueue()
-    sleeping = asyncio.Event()
-
-    class WakeEvent(asyncio.Event):
-        async def wait(self) -> Literal[True]:
-            sleeping.set()
-            return await super().wait()
-
-    event = WakeEvent()
-    model = ScriptedModel(
-        [
-            [get_function_tool_call("sleep", '{"duration_ms":43200000}', "first")],
-            [get_function_tool_call("sleep", '{"duration_ms":1}', "second")],
-            [get_text_message("Done")],
-        ]
-    )
+@pytest.mark.parametrize("disable", [False, True])
+async def test_native_setting_does_not_raise_turn_limit(stream: bool, disable: bool) -> None:
+    model = ScriptedModel([ModelStep(end_turn=False)] * 11 + [[get_text_message("Done")]])
     agent = Agent(name="Worker", model=model, model_settings={"persistent_reasoning": True})
-    config = RunConfig(input_queue=updates, wake_event=event)
-    pending = asyncio.create_task(_run(agent, "Wait", stream, run_config=config))
-    try:
-        await asyncio.wait_for(sleeping.wait(), timeout=2)
-        updates.add_input("Job complete")
-        result = await asyncio.wait_for(pending, timeout=2)
-    finally:
-        if not pending.done():
-            pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
-    assert result.final_output == "Done" and len(model.calls) == 3
-    assert not updates.pending_input and not event.is_set()
-    assert "Sleep interrupted by new input." in model.calls[1].input[-2]["output"]
-    assert model.calls[1].input[-1] == {"role": "user", "content": "Job complete"}
-    assert "Sleep completed." in model.calls[2].input[-1]["output"]
-
-
-def test_input_queue_can_resume_waits_on_a_new_event_loop() -> None:
-    updates = RunInputQueue()
-    for stream in (False, True):
-        model = ScriptedModel(
-            [
-                [get_function_tool_call("sleep", '{"duration_ms":1}', "wait")],
-                [get_text_message("Done")],
-            ]
-        )
-        agent = Agent(name="Worker", model=model, model_settings={"persistent_reasoning": True})
-        result = asyncio.run(_run(agent, "Wait", stream, run_config=RunConfig(input_queue=updates)))
-        assert result.final_output == "Done"
-        assert "Sleep completed." in model.calls[1].input[-1]["output"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cancel", [False, True], ids=["wake", "cancel"])
-async def test_sleep_wakes_or_cancels_without_waiting_twelve_hours(
-    cancel: bool,
-) -> None:
-    entered = asyncio.Event()
-
-    class WakeEvent(asyncio.Event):
-        async def wait(self) -> Literal[True]:
-            entered.set()
-            return await super().wait()
-
-    event = WakeEvent()
-    model = ScriptedModel(
-        [
-            [get_function_tool_call("sleep", '{"duration_ms":43200000}', "wait")],
-            [get_text_message("Done")],
-        ]
+    config = (
+        RunConfig(model_settings=ModelSettings(persistent_reasoning=False)) if disable else None
     )
-    agent = Agent(name="Worker", model=model, model_settings={"persistent_reasoning": True})
-    pending = asyncio.create_task(Runner.run(agent, "Wait", run_config=RunConfig(wake_event=event)))
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        if cancel:
-            pending.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await pending
-            assert len(model.calls) == 1
-        else:
-            event.set()
-            done = await asyncio.wait_for(pending, 2)
-            assert done.final_output == "Done"
-            assert "Sleep interrupted by new input." in str(model.calls[-1].input)
-    finally:
-        event.set()
-        if not pending.done():
-            pending.cancel()
-            await asyncio.gather(pending, return_exceptions=True)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("name", ["sleep", "clock"])
-async def test_device_namespace_dispatches_beside_the_bundled_wait(stream: bool, name: str) -> None:
-    calls: list[str] = []
-
-    @function_tool(name_override=name)
-    def device() -> str:
-        calls.append(name)
-        return "Device ready"
-
-    model = ScriptedModel(
-        [
-            [
-                get_function_tool_call(name, "{}", "device", namespace="device"),
-                get_function_tool_call("sleep", '{"duration_ms":1}', "local"),
-            ],
-            [get_text_message("Done")],
-        ]
-    )
-    agent = Agent(
-        name="Worker",
-        model=model,
-        model_settings=ModelSettings(persistent_reasoning=True),
-        tools=[*tool_namespace(name="device", description="Device controls", tools=[device])],
-    )
-    result = await _run(agent, "Start", stream)
-    assert result.final_output == "Done" and calls == [name]
-    outputs = {
-        item["call_id"]: item["output"]
-        for item in cast(list[dict[str, Any]], model.calls[-1].input)
-        if item.get("type") == "function_call_output"
-    }
-    assert outputs["device"] == "Device ready"
-    assert "Sleep completed" in outputs["local"]
-    with pytest.raises(UserError, match="reserves"):
-        await _run(agent.clone(tools=[device]), "Conflict", stream)
-
-
-@pytest.mark.asyncio
-async def test_conflicts_do_not_mutate_the_original_agent() -> None:
-    @function_tool
-    def read() -> str:
-        return "ok"
-
-    tools = tool_namespace(name="clock", description="Other clock", tools=[read])
-    agent = Agent(
-        name="Worker",
-        tools=[*tools],
-        model=ScriptedModel(),
-        model_settings={"persistent_reasoning": True},
-    )
-    with pytest.raises(UserError, match="clock"):
-        await Runner.run(agent, "Check")
-    assert agent.tools == tools
-    with pytest.raises(UserError, match="truncation"):
-        await Runner.run(
-            agent.clone(
-                tools=[], model_settings=ModelSettings(persistent_reasoning=True, truncation="auto")
-            ),
-            "Check",
-        )
+    with pytest.raises(MaxTurnsExceeded):
+        await _run(agent, "Check", stream, run_config=config)
+    assert len(model.calls) == 10
+    assert all(not call.tools for call in model.calls)
+    assert all(call.model_settings.persistent_reasoning is (not disable) for call in model.calls)
+    assert agent.model_settings.persistent_reasoning is True
 
 
 def _reply(request: httpx2.Request, payload: dict[str, Any]) -> httpx2.Response:
@@ -2100,7 +1118,10 @@ def _expired() -> dict[str, Any]:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("stored", [False, True], ids=["replay", "stored"])
-async def test_raw_native_settings_pause_for_manual_renewal(stream: bool, stored: bool) -> None:
+@pytest.mark.parametrize("shorthand", [True, False])
+async def test_native_settings_pause_for_manual_renewal(
+    stream: bool, stored: bool, shorthand: bool
+) -> None:
     # Use an HTTP transport to exercise the actual OpenAI parser and request serializer.
     requests: list[dict[str, Any]] = []
     actions: list[str] = []
@@ -2111,9 +1132,11 @@ async def test_raw_native_settings_pause_for_manual_renewal(stream: bool, stored
         return "pending"
 
     first = get_response_obj([get_function_tool_call("lookup", "{}", "call_1")], "resp_first")
+    follow_up = get_response_obj([get_function_tool_call("lookup", "{}", "call_2")], "resp_work")
     replies = [
         dict(first.model_dump(), status="completed"),
         _expired(),
+        dict(follow_up.model_dump(), status="completed"),
         dict(
             get_response_obj([get_text_message("Done")], "resp_done").model_dump(),
             status="completed",
@@ -2130,7 +1153,12 @@ async def test_raw_native_settings_pause_for_manual_renewal(stream: bool, stored
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("test_model", client),
-            model_settings=ModelSettings(store=stored, reasoning=Reasoning.model_validate(_NATIVE)),
+            model_settings=(
+                ModelSettings(store=stored, persistent_reasoning=True)
+                if shorthand
+                else ModelSettings(store=stored, reasoning=Reasoning.model_validate(_NATIVE))
+            ),
+            instructions="Inspect the task.",
             tools=[lookup],
         )
         paused: RunResult | RunResultStreaming
@@ -2147,22 +1175,43 @@ async def test_raw_native_settings_pause_for_manual_renewal(stream: bool, stored
         assert paused.checkpoint_reason == _EXPIRY and paused.final_output is None
         assert not paused.interruptions and actions == ["lookup"]
         assert len(requests) == 2
+        assert paused.max_turns == 10
+        for request in requests:
+            assert request["instructions"] == "Inspect the task."
+            assert "context_management" not in request
+            assert [
+                tool.get("name") for tool in request["tools"] if tool["type"] == "function"
+            ] == ["lookup"]
+            assert _update() not in request["input"]
         assert all(body["reasoning"] == _NATIVE for body in requests)
         assert all({"type": "clock"} in body["tools"] for body in requests)
         assert all("reasoning.encrypted_content" in body["include"] for body in requests)
 
-        state = await RunState.from_string(agent, paused.to_state().to_string())
+        # A different worker only has the serialized state and the same agent definition.
+        restored_agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=agent.model_settings,
+            instructions=agent.instructions,
+            tools=[lookup],
+        )
+        state = await RunState.from_string(restored_agent, paused.to_state().to_string())
+        assert state.checkpoint_reason == _EXPIRY and state.pending_input == []
         state.add_input([_update()])
-        done = await _run(agent, state, not stream)
+        done = await _run(restored_agent, state, not stream)
         assert done.final_output == "Done" and done.checkpoint_reason is None
-        assert done.context_wrapper.usage.requests == 3 and actions == ["lookup"]
+        assert done.context_wrapper.usage.requests == 4 and actions == ["lookup", "lookup"]
         assert len(done.raw_responses) == len(requests)
         update = _update()
         if stored:
-            assert requests[-1]["previous_response_id"] == "resp_pause"
-            assert requests[-1]["input"] == [update]
+            assert requests[2]["previous_response_id"] == "resp_pause"
+            assert requests[2]["input"] == [update]
+            assert requests[3]["previous_response_id"] == "resp_work"
+            assert update not in requests[3]["input"]
         else:
-            assert requests[-1]["input"][-7:] == replies[1]["output"] + [update]
+            assert requests[2]["input"][-7:] == replies[1]["output"] + [update]
+            assert requests[3]["input"].count(update) == 1
+        assert requests[3]["input"][-1]["call_id"] == "call_2"
 
 
 @pytest.mark.allow_call_model_methods
@@ -2173,6 +1222,13 @@ async def test_raw_native_settings_pause_for_manual_renewal(stream: bool, stored
     [
         "output_limit",
         "clock_pending",
+        "missing_deadline",
+        "missing_time",
+        "missing_clock_output",
+        "missing_reasoning_summary",
+        "missing_message_id",
+        "missing_annotations",
+        "missing_compaction_id",
         "client_action",
         "ordinary",
         "empty_summary",
@@ -2189,6 +1245,20 @@ async def test_unrelated_or_unsafe_incomplete_responses_still_raise(
         payload["_agents_control"] = {"checkpoint_reason": _EXPIRY}
     if case == "clock_pending":
         payload["output"].pop()
+    if case == "missing_deadline":
+        payload["output"][0].pop("deadline")
+    if case == "missing_time":
+        payload["output"][1].pop("current_time")
+    if case == "missing_clock_output":
+        payload["output"][-1].pop("output")
+    if case == "missing_reasoning_summary":
+        payload["output"][2].pop("summary")
+    if case == "missing_message_id":
+        payload["output"][3].pop("id")
+    if case == "missing_annotations":
+        payload["output"][3]["content"][0].pop("annotations")
+    if case == "missing_compaction_id":
+        payload["output"].append({"type": "compaction", "encrypted_content": "summary"})
     if case == "client_action":
         payload["output"].append(get_function_tool_call("lookup", "{}").model_dump())
     if case == "empty_summary":
@@ -2248,6 +1318,16 @@ async def test_websocket_checkpoint_requires_the_matching_terminal_event(
             if event == "response.incomplete":
                 result = await _run(agent, "Check", stream)
                 assert result.checkpoint_reason == _EXPIRY
+            elif stream:
+                failed = Runner.run_streamed(agent, "Check")
+                raw_types = []
+                with pytest.raises(ModelBehaviorError, match=event):
+                    async for item in failed.stream_events():
+                        if isinstance(item, RawResponsesStreamEvent):
+                            raw_types.append(item.data.type)
+                assert raw_types == [event]
+                assert failed.raw_responses == [] and failed.checkpoint_reason is None
+                assert terminal_metadata_for_result(failed).terminal_state == "failed"
             else:
                 with pytest.raises(ModelBehaviorError):
                     await _run(agent, "Check", stream)
@@ -2258,208 +1338,70 @@ async def test_websocket_checkpoint_requires_the_matching_terminal_event(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("stored", [False, True])
-@pytest.mark.parametrize("item_kind", ["summary", "tool"])
-async def test_steer_abandons_open_websocket_and_resends_only_pending_input(
-    stream: bool, stored: bool, item_kind: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("transport", ["sse", "ws", "ws_stream"])
+@pytest.mark.parametrize("pending_call", [False, True])
+async def test_deadline_with_output_only_in_done_events(
+    transport: str, pending_call: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    updates = RunInputQueue()
-    interrupted = asyncio.Event()
-    actions: list[str] = []
-
-    @function_tool
-    async def record() -> str:
-        actions.append("old")
-        return "recorded"
-
-    item = (
-        {"type": "compaction", "id": "cmp", "encrypted_content": "unaccepted"}
-        if item_kind == "summary"
-        else get_function_tool_call("record", "{}", "old").model_dump()
+    # A streamed provider can send complete items and leave the final output array empty.
+    payload = _expired()
+    items, payload["output"] = payload["output"], []
+    if pending_call:
+        items.append(get_function_tool_call("lookup", "{}", "pending").model_dump())
+    events = [
+        {"type": "response.output_item.done", "sequence_number": i, "output_index": i, "item": item}
+        for i, item in enumerate(items)
+    ]
+    events.append(
+        {"type": "response.incomplete", "sequence_number": len(items), "response": payload}
     )
+    frames = [json.dumps(event) for event in events]
 
-    class OpenResponse(DummyWSConnection):
-        async def recv(self) -> str:
-            if self._frames:
-                return await super().recv()
-            updates.steer("Change direction")
-            try:
-                await asyncio.Future[None]()
-            finally:
-                interrupted.set()
-            raise AssertionError("The old connection should be abandoned")
-
-    first = OpenResponse(
-        [
-            json.dumps(
-                {
-                    "type": "response.output_item.done",
-                    "item": item,
-                    "output_index": 0,
-                    "sequence_number": 0,
-                }
-            )
-        ]
-    )
-    done = get_response_obj([get_text_message("Updated")], "resp_done").model_dump()
-    done["status"] = "completed"
-    second = DummyWSConnection(
-        [json.dumps({"type": "response.completed", "response": done, "sequence_number": 0})]
-    )
-    connections = iter((first, second))
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            content="".join(f"data: {frame}\n\n" for frame in frames),
+            headers={"content-type": "text/event-stream"},
+        )
 
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
-        return next(connections)
-
-    async with AsyncOpenAI(api_key="offline") as client:
-        model = OpenAIResponsesWSModel("offline", client)
-        monkeypatch.setattr(model, "_open_websocket_connection", connect)
-        agent = Agent(
-            name="Worker",
-            model=model,
-            tools=[record],
-            model_settings=ModelSettings(persistent_reasoning=True, store=stored),
-        )
-        original: list[TResponseInputItem] = [
-            {"role": "user", "content": "Check"},
-            _past_deadline(),
-        ]
-        try:
-            result = await asyncio.wait_for(
-                _run(
-                    agent,
-                    original,
-                    stream,
-                    run_config=RunConfig(input_queue=updates),
-                    auto_previous_response_id=stored,
-                ),
-                timeout=2,
-            )
-            assert interrupted.is_set() and result.final_output == "Updated" and not actions
-            assert len(result.raw_responses) == 1 and result.context_wrapper.usage.requests == 2
-            assert first.sent_messages[0]["input"] == [*original, _update()]
-            expected = [*original, {"role": "user", "content": "Change direction"}, _update()]
-            assert second.sent_messages[0]["input"] == expected
-            assert result.to_input_list()[:-1] == expected
-            assert not updates.pending_input
-        finally:
-            await model.close()
-
-
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_websocket_summary_keeps_format_and_renewal(
-    stream: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    summary = {"type": "compaction", "id": "cmp", "encrypted_content": "opaque"}
-    echo = {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
-    expired = _expired()
-    expired["output"][:0] = [summary, echo]
-    done = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
-    done["status"] = "completed"
-    ws = DummyWSConnection(
-        [
-            json.dumps(
-                {
-                    "type": "response.output_item.done",
-                    "item": item,
-                    "output_index": index,
-                    "sequence_number": index,
-                }
-            )
-            for index, item in enumerate((summary, echo))
-        ]
-        + [
-            json.dumps({"type": "response.incomplete", "response": expired, "sequence_number": 2}),
-            json.dumps({"type": "response.completed", "response": done, "sequence_number": 0}),
-        ]
-    )
-
-    async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
-        return ws
-
-    async with AsyncOpenAI(api_key="offline") as client:
-        model = OpenAIResponsesWSModel("offline", client)
-        monkeypatch.setattr(model, "_open_websocket_connection", connect)
-        agent = Agent(
-            name="Worker",
-            model=model,
-            model_settings=ModelSettings(persistent_reasoning=True, store=False),
-        )
-        try:
-            result = await _run(agent, "Check", stream)
-            assert result.final_output == "Done"
-            assert len(ws.sent_messages) == 2
-            assert ws.sent_messages[0]["context_management"] == [{"type": "compaction"}]
-            assert ws.sent_messages[1]["input"][:2] == [summary, echo]
-            assert ws.sent_messages[1]["input"][-1] == _update()
-        finally:
-            await model.close()
-
-
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("stored", [False, True])
-@pytest.mark.parametrize("case", ["final_answer", "unphased", "commentary", "continue", "tool"])
-async def test_live_input_renews_only_unfinished_work(
-    stream: bool, stored: bool, case: str
-) -> None:
-    requests: list[dict[str, Any]] = []
-    updates = RunInputQueue()
-
-    @function_tool
-    def check() -> str:
-        return "checked"
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(json.loads(request.content))
-        first = len(requests) == 1
-        reply = get_response_obj(
-            [get_text_message("Progress" if first else "Done")], f"resp_{len(requests)}"
-        ).model_dump()
-        reply["status"] = "completed"
-        if first:
-            updates.add_input("Follow up")
-            reply["output"].insert(0, _past_deadline())
-            if case in {"final_answer", "commentary", "tool"}:
-                reply["output"][-1]["phase"] = (
-                    "commentary" if case == "commentary" else "final_answer"
-                )
-            if case == "continue":
-                reply["end_turn"] = False
-            if case == "tool":
-                reply["output"].append(get_function_tool_call("check", "{}", "call_1").model_dump())
-        return _reply(request, reply)
+        return DummyWSConnection(frames)
 
     async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
     ) as client:
+        model: OpenAIResponsesModel
+        if transport == "sse":
+            model = OpenAIResponsesModel("offline", client)
+        else:
+            model = OpenAIResponsesWSModel("offline", client)
+            monkeypatch.setattr(model, "_open_websocket_connection", connect)
         agent = Agent(
-            name="Worker",
-            model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True, store=stored),
-            tools=[check],
+            name="Worker", model=model, model_settings=ModelSettings(persistent_reasoning=True)
         )
-        done = await _run(
-            agent,
-            "Check",
-            stream,
-            run_config=RunConfig(input_queue=updates),
-            auto_previous_response_id=stored,
-        )
-    assert done.final_output == "Done" and len(requests) == 2
-    assert {"role": "user", "content": "Follow up"} in requests[1]["input"]
-    assert requests[1]["input"].count(_update()) == int(case in {"commentary", "continue", "tool"})
+        try:
+            if pending_call:
+                with pytest.raises(ModelBehaviorError):
+                    await _run(agent, "Check", transport != "ws")
+            else:
+                result = await _run(agent, "Check", transport != "ws")
+                assert result.checkpoint_reason == _EXPIRY
+                assert result.to_input_list()[-len(items) :] == items
+                state = await RunState.from_string(agent, result.to_state().to_string())
+                assert state.checkpoint_reason == _EXPIRY
+        finally:
+            if isinstance(model, OpenAIResponsesWSModel):
+                await model.close()
 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("case", ["clock", "commentary", "continue"])
-async def test_hosted_clock_replay_respects_explicit_continuation(stream: bool, case: str) -> None:
+@pytest.mark.parametrize("case", ["clock", "commentary", "continue", "expiry"])
+@pytest.mark.parametrize("reset", [True, False])
+async def test_hosted_clock_replay_respects_explicit_continuation(
+    stream: bool, case: str, reset: bool
+) -> None:
     requests: list[dict[str, Any]] = []
     clock = _expired()["output"][-2:]
 
@@ -2468,6 +1410,8 @@ async def test_hosted_clock_replay_respects_explicit_continuation(stream: bool, 
         reply = get_response_obj([get_text_message("Done")], f"resp_{len(requests)}").model_dump()
         reply["status"] = "completed"
         if len(requests) == 1:
+            if case == "expiry":
+                return _reply(request, _expired())
             reply["output"] = [*clock]
             if case == "continue":
                 reply["end_turn"] = False
@@ -2481,52 +1425,24 @@ async def test_hosted_clock_replay_respects_explicit_continuation(stream: bool, 
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True),
+            model_settings=ModelSettings(persistent_reasoning=True, tool_choice="required"),
+            reset_tool_choice=reset,
         )
         done = await _run(agent, "Check", stream)
-    assert done.final_output == {"clock": "", "commentary": "Checking", "continue": "Done"}[case]
-    assert len(requests) == (2 if case == "continue" else 1)
+        if case == "expiry":
+            state = await RunState.from_string(agent, done.to_state().to_string())
+            state.add_input([_update()])
+            done = await _run(agent, state, not stream)
+    assert requests[0]["tool_choice"] == "required"
+    assert (
+        done.final_output
+        == {"clock": "", "commentary": "Checking", "continue": "Done", "expiry": "Done"}[case]
+    )
+    assert len(requests) == (2 if case in {"continue", "expiry"} else 1)
+    if len(requests) == 2:
+        assert requests[1].get("tool_choice") == (None if reset else "required")
     if case == "continue":
         assert requests[-1]["input"][-2:] == clock
-
-
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("on_agent", [False, True])
-async def test_native_clock_sleep_and_explicit_continuation(stream: bool, on_agent: bool) -> None:
-    requests: list[dict[str, Any]] = []
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(json.loads(request.content))
-        first = len(requests) == 1
-        payload = get_response_obj(
-            [get_text_message("Keep going" if first else "Done")], f"resp_{len(requests)}"
-        ).model_dump()
-        payload["status"] = "completed"
-        payload["end_turn"] = not first
-        return _reply(request, payload)
-
-    async with AsyncOpenAI(
-        api_key="test-key", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
-        settings = ModelSettings(
-            persistent_reasoning=on_agent, reasoning=Reasoning(effort="high", summary="detailed")
-        )
-        agent = Agent(
-            name="Worker", model=OpenAIResponsesModel("test_model", client), model_settings=settings
-        )
-        config = (
-            None if on_agent else RunConfig(model_settings=ModelSettings(persistent_reasoning=True))
-        )
-        result = await _run(agent, "Check", stream, run_config=config)
-    assert result.final_output == "Done" and len(requests) == 2
-    assert settings.reasoning is not None and settings.reasoning.effort == "high"
-    assert all("persistent_reasoning" not in body for body in requests)
-    assert all(body["reasoning"] == {**_NATIVE, "summary": "detailed"} for body in requests)
-    tools = requests[0]["tools"]
-    assert {"type": "clock"} in tools
-    assert [t["name"] for t in tools if t["type"] == "function"] == ["sleep"]
 
 
 @pytest.mark.allow_call_model_methods
@@ -2632,24 +1548,16 @@ async def test_persistent_defaults_preserve_caller_settings(mode: str) -> None:
         )
         assert (await Runner.run(agent, "Start")).final_output == "Done"
     (request,) = requests
-    if mode in ("raw", "ordinary"):
+    if mode in ("raw", "ordinary", "saved_prompt", "default"):
         assert "instructions" not in request and "context_management" not in request
     else:
-        expected = (
-            [{"type": "compaction"}]
-            if mode in ("default", "saved_prompt")
-            else []
-            if mode == "off"
-            else custom
-        )
-        assert request["context_management"] == expected
+        assert request["context_management"] == ([] if mode == "off" else custom)
         if mode in ("extra_args", "extra_body"):
             assert request["instructions"] == "Caller override"
-        elif mode == "saved_prompt":
-            assert request["prompt"]["id"] == "pmpt_saved"
-            assert "instructions" not in request
         else:
-            assert "Verify the result" in request["instructions"]
+            assert "instructions" not in request
+    if mode == "saved_prompt":
+        assert request["prompt"]["id"] == "pmpt_saved"
     assert settings == ModelSettings(**options)
     assert agent.instructions is None
 
@@ -2657,189 +1565,9 @@ async def test_persistent_defaults_preserve_caller_settings(mode: str) -> None:
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("expired", [False, True])
-async def test_compaction_keeps_an_echoed_format_update_in_order(
-    stream: bool, expired: bool
-) -> None:
-    # The OpenAI client's output union can decode this item as an empty message.
-    summary = {"type": "compaction", "id": "cmp", "encrypted_content": "opaque"}
-    update = {"type": "configuration_update", "text": {"format": {"type": "text"}}}
-    echo = dict(update, id="cu")
-    requests: list[dict[str, Any]] = []
-
-    @function_tool(needs_approval=True)
-    async def finish() -> str:
-        return "ok"
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(json.loads(request.content))
-        if len(requests) == 1:
-            if expired:
-                payload = _expired()
-            else:
-                call = get_function_tool_call("finish", "{}", "call_1")
-                payload = get_response_obj([call], "resp_start").model_dump()
-                payload["status"] = "completed"
-            payload["output"][:0] = [summary, echo]
-        else:
-            payload = get_response_obj([get_text_message("Done")], "resp_final").model_dump()
-            payload["status"] = "completed"
-        return _reply(request, payload)
-
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
-        agent = Agent(
-            name="Worker",
-            model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True, store=False),
-            tools=[finish],
-        )
-        start: list[TResponseInputItem] = [
-            cast(TResponseInputItem, update),
-            {"role": "user", "content": "Start"},
-        ]
-        result = await _run(agent, start, stream)
-        if not expired:
-            assert len(result.interruptions) == 1
-            state = await RunState.from_string(agent, result.to_state().to_string())
-            state.approve(state.get_interruptions()[0])
-            result = await _run(agent, state, not stream)
-    assert result.final_output == "Done" and len(requests) == 2
-    replay = requests[1]["input"]
-    assert replay[:2] == [summary, echo] and replay.count(echo) == 1
-    assert (replay[-1] == _update()) == expired
-    assert result.to_input_list()[:2] == start
-    assert result.to_input_list().count(cast(TResponseInputItem, echo)) == 1
-
-
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("compact", [False, True])
-async def test_provider_defaults_control_local_replay(stream: bool, compact: bool) -> None:
-    requests: list[dict[str, Any]] = []
-    lookups: list[str | None] = []
-
-    class Adapter(OpenAIResponsesModel):
-        def get_default_model_settings(self) -> ModelSettings:
-            return ModelSettings(
-                persistent_reasoning=True,
-                store=False,
-                context_management=None if compact or len(lookups) == 1 else [],
-            )
-
-    class Provider(ModelProvider):
-        def get_model(self, model_name: str | None) -> OpenAIResponsesModel:
-            lookups.append(model_name)
-            return Adapter("offline", client)
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(json.loads(request.content))
-        if len(requests) == 1:
-            payload = _expired()
-            payload["output"].insert(
-                0, {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
-            )
-        else:
-            payload = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
-            payload["status"] = "completed"
-        return _reply(request, payload)
-
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
-        agent = Agent(name="Worker", model="provider/worker")
-        config = RunConfig(
-            model_provider=Provider(),
-            model_settings=None if compact else ModelSettings(persistent_reasoning=True),
-        )
-        result = await _run(agent, "Start", stream, run_config=config)
-    assert result.final_output == "Done" and len(lookups) == len(requests) == 2
-    replay = requests[1]
-    assert replay["context_management"] == ([{"type": "compaction"}] if compact else [])
-    assert replay["input"][-1] == _update()
-    assert (replay["input"][0].get("type") == "compaction") == compact
-
-
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("filtered", [False, True])
-async def test_latest_inline_summary_keeps_live_input_and_full_session_history(
-    stream: bool, filtered: bool
-) -> None:
-    requests: list[dict[str, Any]] = []
-    updates = RunInputQueue()
-    session = SimpleListSession()
-    earlier = {"type": "compaction", "id": "old", "encrypted_content": "previous session"}
-    await session.add_items(
-        [{"role": "user", "content": "Prior context"}, cast(TResponseInputItem, earlier)]
-    )
-
-    def preserve(data: CallModelData[Any]) -> ModelInputData:
-        assert data.model_data.input[0].get("content") == "Prior context"
-        return data.model_data
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        index = len(requests)
-        requests.append(json.loads(request.content))
-        payload = get_response_obj(
-            [get_text_message(f"Answer {index}")], f"resp_{index}"
-        ).model_dump()
-        payload["status"] = "completed"
-        if index < 2:
-            payload["output"][0]["id"] = f"msg_{index}"
-            payload["output"].insert(
-                0,
-                {
-                    "type": "compaction",
-                    "id": f"cmp_{index}",
-                    "encrypted_content": f"window {index}",
-                },
-            )
-            updates.add_input(f"Update {index}")
-        return _reply(request, payload)
-
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
-        agent = Agent(
-            name="Worker",
-            model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True, store=False),
-        )
-        config = RunConfig(
-            input_queue=updates, call_model_input_filter=preserve if filtered else None
-        )
-        result = await _run(agent, "Start", stream, run_config=config, session=session)
-    assert result.final_output == "Answer 2" and len(requests) == 3
-    assert requests[0]["input"][0]["content"] == "Prior context"
-    for index, request in enumerate(requests[1:]):
-        items = request["input"]
-        assert items[-1] == {"role": "user", "content": f"Update {index}"}
-        if not filtered:
-            assert len(items) == 3 and items[0]["id"] == f"cmp_{index}"
-    history = await session.get_items()
-    assert [item.get("id") for item in history if item.get("type") == "compaction"] == [
-        "old",
-        "cmp_0",
-        "cmp_1",
-    ]
-    assert [item.get("content") for item in history if item.get("role") == "user"] == [
-        "Prior context",
-        "Start",
-        "Update 0",
-        "Update 1",
-    ]
-
-
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("automatic", [False, True])
+@pytest.mark.parametrize("shorthand", [False, True])
 async def test_deadline_after_compaction_retains_the_summary_on_resume(
-    stream: bool, automatic: bool
+    stream: bool, shorthand: bool
 ) -> None:
     requests: list[dict[str, Any]] = []
     compacted = {"type": "compaction", "id": "cmp", "encrypted_content": "opaque summary"}
@@ -2857,266 +1585,599 @@ async def test_deadline_after_compaction_retains_the_summary_on_resume(
     ) as client:
         settings = (
             ModelSettings(persistent_reasoning=True, store=False)
-            if automatic
+            if shorthand
             else ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False)
         )
         agent = Agent(
             name="Worker", model=OpenAIResponsesModel("offline", client), model_settings=settings
         )
         result = await _run(agent, "Check", stream)
-        if not automatic:
-            assert result.checkpoint_reason == _EXPIRY and result.final_output is None
-            state = await RunState.from_string(agent, result.to_state().to_string())
-            state.add_input([_update()])
-            result = await _run(agent, state, not stream)
+        assert result.checkpoint_reason == _EXPIRY and result.final_output is None
+        state = await RunState.from_string(agent, result.to_state().to_string())
+        state.add_input([_update()])
+        result = await _run(agent, state, not stream)
     assert result.final_output == "Ready" and len(requests) == 2
     replay = requests[1]["input"]
     assert replay.count(compacted) == 1 and replay[-1] == _update() and replay.count(_update()) == 1
-    assert replay.index(compacted) == (0 if automatic else 1)
+    assert replay.index(compacted) == 1
     assert result.to_input_list()[0] == {"role": "user", "content": "Check"}
     assert result.to_input_list().count(cast(TResponseInputItem, compacted)) == 1
 
 
+def _done_frames(items: list[tuple[int, dict[str, Any]]], *responses: dict[str, Any]) -> list[str]:
+    events = [
+        {"type": "response.output_item.done", "sequence_number": i, "output_index": j, "item": item}
+        for i, (j, item) in enumerate(items)
+    ]
+    events.extend(
+        {"type": f"response.{response['status']}", "sequence_number": i, "response": response}
+        for i, response in enumerate(responses, start=len(items))
+    )
+    return [json.dumps(event) for event in events]
+
+
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("stored", [False, True], ids=["replay", "stored"])
-async def test_safe_expiry_renews_in_the_same_run(stream: bool, stored: bool) -> None:
-    requests: list[dict[str, Any]] = []
-    expired = _expired()
-    done = get_response_obj([get_text_message("Ready")], "resp_done").model_dump()
-    done["status"] = "completed"
+@pytest.mark.parametrize("missing", ["all", "encrypted", "partial"])
+async def test_ws_continuation_uses_done_items_when_completion_omits_output(
+    stream: bool, missing: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _expired()
+    items = first["output"]
+    first.update(status="completed", incomplete_details=None, output=[], end_turn=False)
+    if missing == "encrypted":
+        first["output"] = _expired()["output"]
+        first["output"][2].pop("encrypted_content")
+    if missing == "partial":
+        first["output"] = items[1::2]
+    last = get_response_obj([get_text_message("Done")], "resp_final").model_dump()
+    last["status"] = "completed"
+    ws = DummyWSConnection(_done_frames(list(enumerate(items)), first, last))
 
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(json.loads(request.content))
-        return _reply(request, [expired, done][len(requests) - 1])
+    async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
+        return ws
+
+    async with AsyncOpenAI(api_key="offline") as client:
+        model = OpenAIResponsesWSModel("offline", client)
+        monkeypatch.setattr(model, "_open_websocket_connection", connect)
+        agent = Agent(
+            name="Worker",
+            model=model,
+            model_settings=ModelSettings(
+                persistent_reasoning=True, store=False, tool_choice="required"
+            ),
+        )
+        try:
+            result = await _run(agent, "Check", stream)
+        finally:
+            await model.close()
+    assert result.final_output == "Done"
+    assert len(result.raw_responses[0].output) == len(items)
+    first_request, next_request = ws.sent_messages
+    assert first_request["tool_choice"] == "required"
+    assert next_request.get("tool_choice") is None
+    assert next_request["input"][1:] == items
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sse", "ws", "ws_stream"])
+@pytest.mark.parametrize(
+    "case",
+    ["encrypted", "subset", "pending", "unconfirmed", "identity", "conflict", "duplicate", "gap"],
+)
+async def test_deadline_with_partial_terminal_output(
+    transport: str, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    items = _expired()["output"]
+    done = list(enumerate(items))
+    payload = _expired()
+    if case == "encrypted":
+        payload["output"][2].pop("encrypted_content")
+        done = [done[2]]
+    elif case == "subset":
+        # Items can finish out of order. Retain each exactly once in output order.
+        payload["output"] = payload["output"][1::2]
+        done = [*reversed(done), done[2]]
+    elif case in {"pending", "unconfirmed"}:
+        done.append((len(items), get_function_tool_call("lookup", "{}", "pending").model_dump()))
+        if case == "unconfirmed":
+            payload.update(status="completed", incomplete_details=None, end_turn=False)
+    elif case == "identity":
+        payload["output"][2]["id"] = "different"
+    elif case == "conflict":
+        payload["output"][2]["encrypted_content"] = "different"
+    elif case == "duplicate":
+        done.insert(0, (2, items[1]))
+    elif case == "gap":
+        done = [(10**9, items[2])]
+    frames = _done_frames(done, payload)
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            content="".join(f"data: {frame}\n\n" for frame in frames),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
+        return DummyWSConnection(frames)
 
     async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    ) as client:
+        model: OpenAIResponsesModel
+        if transport == "sse":
+            model = OpenAIResponsesModel("offline", client)
+        else:
+            model = OpenAIResponsesWSModel("offline", client)
+            monkeypatch.setattr(model, "_open_websocket_connection", connect)
+        agent = Agent(
+            name="Worker",
+            model=model,
+            model_settings=ModelSettings(persistent_reasoning=True, store=False),
+        )
+        try:
+            if case in {"encrypted", "subset"}:
+                result = await _run(agent, "Check", transport != "ws")
+                assert result.checkpoint_reason == _EXPIRY
+                assert result.to_input_list()[1:] == items
+                state = await RunState.from_string(agent, result.to_state().to_string())
+                assert state.checkpoint_reason == _EXPIRY
+            else:
+                with pytest.raises(ModelBehaviorError):
+                    await _run(agent, "Check", transport != "ws")
+        finally:
+            if isinstance(model, OpenAIResponsesWSModel):
+                await model.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["pause", "continue", "tool"])
+async def test_failed_stream_keeps_later_server_acceptance(decision: str) -> None:
+    from agents.run import CallModelData, ModelInputData
+
+    class FailAfterUpdate(RunHooks[Any]):
+        async def on_llm_end(
+            self, context: RunContextWrapper[Any], agent: Agent[Any], response: ModelResponse
+        ) -> None:
+            if response.response_id == "resp_update":
+                raise RuntimeError("after update")
+
+    @function_tool
+    async def lookup() -> str:
+        return "Found"
+
+    model = ScriptedModel(
+        [
+            ModelStep(response_id="resp_start", checkpoint_reason=_EXPIRY),
+            ModelStep(
+                response_id="resp_text", output=[get_text_message("Working")], end_turn=False
+            ),
+            ModelStep(
+                response_id="resp_update",
+                output=[get_function_tool_call("lookup", "{}", "call_1")]
+                if decision == "tool"
+                else [get_text_message("Still working")],
+                checkpoint_reason=_EXPIRY if decision == "pause" else None,
+                end_turn=False if decision == "continue" else None,
+            ),
+            [get_text_message("Done")],
+        ]
+    )
+    agent = Agent(
+        name="Worker",
+        model=model,
+        tools=[lookup],
+        model_settings=ModelSettings(persistent_reasoning=True),
+    )
+    state = (await Runner.run(agent, "Start", auto_previous_response_id=True)).to_state()
+    state.add_input("Continue")
+    state.add_input([_update()])
+
+    def text_first(data: CallModelData[Any]) -> ModelInputData:
+        if len(model.calls) == 1:
+            return ModelInputData(
+                input=data.model_data.input[:1], instructions=data.model_data.instructions
+            )
+        return data.model_data
+
+    failed = Runner.run_streamed(
+        agent,
+        state,
+        hooks=FailAfterUpdate(),
+        run_config=RunConfig(call_model_input_filter=text_first),
+    )
+    with pytest.raises(RuntimeError, match="after update"):
+        async for _ in failed.stream_events():
+            pass
+    assert model.calls[1].input == [{"role": "user", "content": "Continue"}]
+    assert model.calls[2].input == [_update()]
+    saved = failed.to_state().to_json()
+    assert saved["previous_response_id"] == failed.last_response_id == "resp_update"
+    assert [r.response_id for r in failed.raw_responses] == [
+        "resp_start",
+        "resp_text",
+        "resp_update",
+    ]
+    assert saved["model_responses"] == state.to_json()["model_responses"]
+    restored = await RunState.from_json(agent, saved)
+    assert restored.pending_input == []
+    result = await Runner.run(agent, restored)
+    if decision == "pause":
+        assert result.checkpoint_reason == _EXPIRY and result.final_output is None
+        assert len(model.calls) == 3
+    else:
+        assert result.final_output == "Done" and len(model.calls) == 4
+        assert model.calls[-1].previous_response_id == "resp_update"
+        assert model.calls[-1].input == (
+            [{"type": "function_call_output", "call_id": "call_1", "output": "Found"}]
+            if decision == "tool"
+            else []
+        )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["sse", "ws", "ws_stream"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "encrypted",
+        "partial",
+        "no_id",
+        "partial_no_id",
+        "unconfirmed",
+        "conflict",
+        "trailing",
+        "duplicate",
+        "bad_echo",
+        "cancelled",
+    ],
+)
+async def test_persistent_tool_turn_replays_completed_items(
+    transport: str, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.testing_processor import fetch_ordered_spans
+
+    actions: list[str] = []
+
+    @function_tool
+    async def lookup() -> str:
+        actions.append("lookup")
+        return "found"
+
+    call = get_function_tool_call("lookup", "{}", "call_1").model_dump(exclude_none=True)
+    if case in {"encrypted", "partial"}:
+        call.update(id="fc_1", status="completed")
+    else:
+        call.pop("id")
+    items = [*_expired()["output"], call]
+    first = get_response_obj([], "resp_work").model_dump()
+    first.update(status="completed", output=[call])
+    first["usage"].update(input_tokens=12, output_tokens=16, total_tokens=28)
+    if case == "encrypted":
+        first["output"] = [*_expired()["output"], call]
+        first["output"][2].pop("encrypted_content")
+    elif case == "no_id":
+        first.update(end_turn=False, output=items)
+    elif case == "unconfirmed":
+        items.append(dict(call, call_id="call_2"))
+    elif case == "conflict":
+        first["output"] = [dict(call, arguments='{"unexpected":true}')]
+    elif case == "trailing":
+        # The runner treats the last message as the answer, even if it's commentary.
+        first["output"] = [get_text_message("Terminal").model_dump()]
+        extra = dict(get_text_message("Unconfirmed").model_dump(), id="extra", phase="commentary")
+        items = [*first["output"], extra]
+    elif case == "duplicate":
+        # A rejected empty terminal must stay empty, not inherit the conflicting calls.
+        first["output"] = []
+        items = [call, call]
+    elif case == "cancelled":
+        first.update(status="cancelled", output=[])
+        items = [call]
+    elif case == "bad_echo":
+        # A rejected terminal should not be parsed a second time as a successful response.
+        first["output"] = [
+            {
+                "type": "configuration_update",
+                "id": "cu",
+                "text": {"format": {"type": "json_schema"}},
+            }
+        ]
+    last = get_response_obj([get_text_message("Done")], "resp_final").model_dump()
+    last["status"] = "completed"
+    frames = _done_frames(list(enumerate(items)), first)
+    if case == "cancelled":
+        # Only the event envelope claims success, not the embedded response.
+        frames[-1] = json.dumps(dict(json.loads(frames[-1]), type="response.completed"))
+    ws = DummyWSConnection([*frames, *_done_frames([], last)])
+    requests: list[dict[str, Any]] = []
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) > 1:
+            return _reply(request, last)
+        return httpx2.Response(
+            200,
+            content="".join(f"data: {frame}\n\n" for frame in frames),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
+        return ws
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    ) as client:
+        model: OpenAIResponsesModel
+        if transport == "sse":
+            model = OpenAIResponsesModel("offline", client)
+        else:
+            model = OpenAIResponsesWSModel("offline", client)
+            monkeypatch.setattr(model, "_open_websocket_connection", connect)
+            requests = ws.sent_messages
+        agent = Agent(
+            name="Worker",
+            model=model,
+            tools=[lookup],
+            model_settings=ModelSettings(persistent_reasoning=True, store=False),
+        )
+        try:
+            if case in {
+                "unconfirmed",
+                "conflict",
+                "trailing",
+                "duplicate",
+                "bad_echo",
+                "cancelled",
+            }:
+                failed = Runner.run_streamed(agent, "Check") if transport != "ws" else None
+                terminals = []
+                with pytest.raises(ModelBehaviorError, match="response.completed") as exc:
+                    if failed is None:
+                        await Runner.run(agent, "Check")
+                    else:
+                        async for event in failed.stream_events():
+                            if (
+                                isinstance(event, RawResponsesStreamEvent)
+                                and event.data.type == "response.completed"
+                            ):
+                                terminals.append(event.data.response)
+                if failed is not None:
+                    (rejected,) = terminals
+                    assert rejected.usage is not None and rejected.usage.total_tokens == 28
+                    assert [i.type for i in rejected.output] == [i["type"] for i in first["output"]]
+                    assert failed.final_output is None and failed.checkpoint_reason is None
+                    assert terminal_metadata_for_result(failed).terminal_state == "failed"
+                assert exc.value.run_data is not None and exc.value.run_data.raw_responses == []
+                usage = exc.value.run_data.context_wrapper.usage
+                assert (usage.requests, usage.total_tokens) == (1, 28)
+                (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+                assert span.error is not None and span.span_data.response is None
+                assert span.span_data.usage["total_tokens"] == 28
+                assert actions == [] and len(requests) == 1
+                return
+            result = await _run(agent, "Check", transport != "ws")
+        finally:
+            if isinstance(model, OpenAIResponsesWSModel):
+                await model.close()
+
+    assert result.final_output == "Done" and actions == ["lookup"]
+    assert len(requests) == 2
+    replay = requests[1]["input"]
+    assert replay[1:-1] == items
+    assert replay[-1] == {"type": "function_call_output", "call_id": "call_1", "output": "found"}
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"status": "cancelled"},
+        {"status": "completed", "error": {"code": "server_error", "message": "failed"}},
+    ],
+)
+async def test_persistent_http_response_must_confirm_success(fields: dict[str, Any]) -> None:
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        response = get_response_obj([get_text_message("Unconfirmed")], "resp_failed").model_dump()
+        return _reply(request, {**response, **fields})
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
     ) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(
-                persistent_reasoning=True, store=stored, reasoning=Reasoning(effort="high")
-            ),
-            instructions="Check the job.",
-        ).clone(name="Copy")
-        result: RunResult | RunResultStreaming
-        if stream:
-            result = Runner.run_streamed(agent, "Start", auto_previous_response_id=stored)
-            terminals = [
-                event.data.type
-                async for event in result.stream_events()
-                if isinstance(event, RawResponsesStreamEvent)
-            ]
-            assert terminals == ["response.incomplete", "response.completed"]
-        else:
-            result = await Runner.run(agent, "Start", auto_previous_response_id=stored)
-        assert result.final_output == "Ready"
-        assert result.checkpoint_reason is None and not result.interruptions
-        assert result.context_wrapper.usage.requests == len(requests) == 2
-        assert all(body["reasoning"] == _NATIVE for body in requests)
-        assert all(body["instructions"].endswith("Check the job.") for body in requests)
-        assert all(body["instructions"].count("Check the job.") == 1 for body in requests)
-        assert all(body["instructions"].count("Verify the result") == 1 for body in requests)
-        assert all(body["context_management"] == [{"type": "compaction"}] for body in requests)
-        assert all({"type": "clock"} in body["tools"] for body in requests)
-        update = _update()
-        if stored:
-            assert requests[1]["previous_response_id"] == "resp_pause"
-            assert requests[1]["input"] == [update]
-        else:
-            assert requests[1]["input"] == requests[0]["input"] + expired["output"] + [update]
-        assert result.to_input_list().count(update) == 1
+            model_settings=ModelSettings(persistent_reasoning=True),
+        )
+        with pytest.raises(ModelBehaviorError, match="status="):
+            await Runner.run(agent, "Check")
 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("stored", [False, True], ids=["replay", "stored"])
-@pytest.mark.parametrize("override", [None, "agent", "run", "pending"])
-async def test_approval_renews_only_with_active_persistent_reasoning(
-    stream: bool, stored: bool, override: str | None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    now = 1797206400  # 2026-12-14 00:00 UTC.
-    monkeypatch.setattr("agents.models._persistent_reasoning.time", lambda: now)
-    requests: list[dict[str, Any]] = []
+async def test_tool_hook_failure_keeps_completed_clock_exchange(stream: bool) -> None:
     actions: list[str] = []
+    requests: list[dict[str, Any]] = []
 
-    @function_tool(needs_approval=True)
-    async def check() -> str:
-        actions.append("check")
-        return "pending"
+    @function_tool
+    async def record() -> str:
+        actions.append("record")
+        return "ok"
 
-    call = get_response_obj(
-        [get_function_tool_call("check", "{}", "call_1")], "resp_1"
-    ).model_dump()
-    call["status"] = "completed"
-    call["output"].insert(0, _expired()["output"][0])
-    renewed = get_response_obj([get_text_message("More")], "resp_2").model_dump()
-    renewed.update(status="completed", end_turn=False)
-    renewed["output"].insert(
-        0,
-        {
-            "type": "reasoning_deadline",
-            "id": "rd_2",
-            "deadline": "2026-12-16T01:00:00Z",
-            "reason": "updated",
-        },
-    )
-    done = get_response_obj([get_text_message("Ready")], "resp_3").model_dump()
-    done["status"] = "completed"
+    class Hooks(RunHooks[Any]):
+        async def on_tool_end(self, *args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("after record")
 
-    async def handler(request: httpx2.Request) -> httpx2.Response:
+    pause = dict(_expired(), output=[])
+    items = _expired()["output"]
+    items.pop(3)  # The reasoning immediately precedes the hosted clock call.
+    items[0]["reason"] = "updated"
+    items.append(get_function_tool_call("record", "{}", "call_1").model_dump(exclude_none=True))
+    work = get_response_obj([], "resp_work").model_dump()
+    done = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    replies = [pause, dict(work, status="completed", output=items), dict(done, status="completed")]
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
         requests.append(json.loads(request.content))
-        replies = [call, done] if override else [call, renewed, done]
         return _reply(request, replies[len(requests) - 1])
 
     async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
     ) as client:
         agent = Agent(
             name="Worker",
+            tools=[record],
             model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True, store=stored),
-            tools=[check],
+            model_settings=ModelSettings(persistent_reasoning=True, store=False),
         )
-        approval = await _run(agent, "Start", stream, auto_previous_response_id=stored)
-        assert len(approval.interruptions) == len(requests) == 1 and not actions
-        fixed = ModelSettings(store=stored, reasoning=Reasoning(effort="high"))
-        if override == "agent":
-            agent = agent.clone(model_settings=fixed)
-        config = RunConfig(model_settings=fixed) if override == "run" else None
-        state = await RunState.from_string(agent, approval.to_state().to_string())
-        assert not state.pending_input
-        now += (13 if override else 25) * 3600
-        state.approve(state.get_interruptions()[0])
-        fixed_update: TResponseInputItem = {
-            "type": "configuration_update",
-            "reasoning": {"effort": "high"},
-        }
-        if override == "pending":
-            state.add_input([fixed_update])
-        result = await _run(agent, state, not stream, run_config=config)
-        assert result.final_output == "Ready"
-        assert actions == ["check"]
-        assert len(result.raw_responses) == len(requests)
-        update = _update()
-        after = requests[1]["input"]
-        if override:
-            assert len(requests) == 2 and update not in after
-            if override == "pending":
-                assert after[-1] == fixed_update and after[-2]["type"] == "function_call_output"
-            else:
-                assert requests[1]["reasoning"] == {"effort": "high"}
-                # Loading a deadline from the old run must not reactivate the plugin.
-                assert not any(
-                    tool.get("name") == "sleep" or tool["type"] == "clock"
-                    for tool in requests[1]["tools"]
-                )
-                if not stored:
-                    assert any(item.get("type") == "reasoning_deadline" for item in after)
-                assert after[-1]["type"] == "function_call_output"
-            return
-        assert len(requests) == 3
-        assert after[-1] == update
-        assert after[-2]["type"] == "function_call_output" and after[-2]["call_id"] == "call_1"
-        if stored:
-            assert requests[1]["previous_response_id"] == "resp_1" and len(after) == 2
-            assert requests[2]["previous_response_id"] == "resp_2"
-            assert requests[2]["input"] == []
-        else:
-            assert requests[2]["input"].count(update) == 1
-            assert requests[2]["input"][: len(after)] == after
+        state = (await Runner.run(agent, "Start")).to_state()
+        state.add_input([_update()])
+        with pytest.raises(UserError, match="after record"):
+            await _run(agent, state, stream, hooks=Hooks())
+        restored = await RunState.from_string(agent, state.to_string())
+        result = await _run(agent, restored, not stream)
+
+    assert actions == ["record"] and result.final_output == "Done"
+    replay = requests[2]["input"]
+    assert replay[2:-1] == items
+    assert replay[-1] == {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
 
 
-@pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("session_history", [False, True], ids=["input", "session"])
-@pytest.mark.parametrize(
-    "prior", ["commentary", "final_answer", "unphased", "pending", "effort", "compacted"]
-)
-async def test_renew_only_unfinished_replayed_work(
-    stream: bool, session_history: bool, prior: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("serialize", [False, True])
+@pytest.mark.parametrize("delegate", [False, True])
+async def test_retry_after_continued_tool_turn_keeps_its_output(
+    stream: bool, stored: bool, serialize: bool, delegate: bool
 ) -> None:
-    monkeypatch.setattr("agents.models._persistent_reasoning.time", lambda: 1797206400 + 13 * 3600)
-    requests: list[dict[str, Any]] = []
-    update = _update()
-    message = get_text_message("Progress").model_dump(exclude_none=True)
-    if prior != "unphased":
-        message["phase"] = "final_answer" if prior == "final_answer" else "commentary"
-    history: list[TResponseInputItem] = [
-        {"role": "user", "content": "Check"},
-        _expired()["output"][0],
-        cast(TResponseInputItem, message),
-    ]
-    if prior == "pending":
-        history.append(update)
-    elif prior == "effort":
-        history.append({"type": "configuration_update", "reasoning": {"effort": "high"}})
-    elif prior == "compacted":
-        history.append({"type": "compaction", "id": "cmp", "encrypted_content": "opaque"})
-    session = SimpleListSession(history=history) if session_history else None
-    task: str | list[TResponseInputItem] = (
-        "Continue" if session else [*history, {"role": "user", "content": "Continue"}]
+    actions: list[str] = []
+
+    @function_tool
+    async def lookup() -> str:
+        actions.append("lookup")
+        return "Found"
+
+    calls = [get_function_tool_call("lookup", "{}", "call_1")]
+    if delegate:
+        calls.append(get_function_tool_call("transfer_to_delegate", "{}", "handoff"))
+    model = ScriptedModel(
+        [
+            ModelStep(response_id="resp_pause", checkpoint_reason=_EXPIRY),
+            ModelStep(
+                response_id="resp_work", output=[get_text_message("Working")], end_turn=False
+            ),
+            ModelStep(response_id="resp_tool", output=calls),
+            RuntimeError("unavailable"),
+            ModelStep(response_id="resp_done", output=[get_text_message("Done")]),
+        ]
     )
+    agent = Agent(
+        name="Worker",
+        model=model,
+        tools=[lookup],
+        handoffs=[Agent(name="Delegate", model=model)] if delegate else [],
+        model_settings=ModelSettings(persistent_reasoning=True, store=stored),
+    )
+    paused = await Runner.run(agent, "Start", max_turns=4, auto_previous_response_id=stored)
+    state = paused.to_state()
+    state.add_input([_update()])
+    with pytest.raises(RuntimeError, match="unavailable"):
+        await _run(agent, state, stream)
+    assert actions == ["lookup"]
 
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(json.loads(request.content))
-        done = get_response_obj([get_text_message("Ready")], "resp_done").model_dump()
-        done["status"] = "completed"
-        return _reply(request, done)
-
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
-        agent = Agent(
-            name="Worker",
-            model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True),
+    if serialize:
+        state = await RunState.from_string(agent, state.to_string())
+    done = await _run(agent, state, stream)
+    assert done.final_output == "Done" and len(model.calls) == 5
+    assert done.last_agent.name == ("Delegate" if delegate else "Worker")
+    assert actions == ["lookup"]
+    retry = model.calls[-1]
+    assert retry.previous_response_id == ("resp_tool" if stored else None)
+    items = cast(list[dict[str, Any]], retry.input)
+    output = {"type": "function_call_output", "call_id": "call_1", "output": "Found"}
+    if delegate:
+        assert [item["type"] for item in items if item.get("call_id") == "handoff"] == (
+            ["function_call_output"] if stored else ["function_call", "function_call_output"]
         )
-        result = await _run(agent, task, stream, session=session)
-        assert result.final_output == "Ready" and len(requests) == 1
-        items = requests[0]["input"]
-        assert (items[-1] == update) == (prior == "commentary")
-        assert items.count(update) == int(prior in ("commentary", "pending"))
-        if session:
-            assert (await session.get_items()).count(update) == items.count(update)
+    if stored:
+        assert [item for item in items if item.get("call_id") != "handoff"] == [output]
+    else:
+        assert [item["type"] for item in items if item.get("call_id") == "call_1"] == [
+            "function_call",
+            "function_call_output",
+        ]
+        assert output in items
+    assert done.to_state().to_json()["current_turn"] == 4
+    assert [r.response_id for r in done.raw_responses] == [
+        "resp_pause",
+        "resp_work",
+        "resp_tool",
+        "resp_done",
+    ]
 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("case", ["no_ack", "activated", "updated", "turn_start", "turn_limit"])
-async def test_renewal_cannot_spin_on_an_expired_checkpoint(case: str, stream: bool) -> None:
-    requests: list[dict[str, Any]] = []
-    again = _expired()
-    again["id"] = "resp_still_expired"
-    again["output"] = (
-        [] if case == "no_ack" else [{**again["output"][0], "id": "rd_same", "reason": case}]
-    )
+@pytest.mark.parametrize("mode", ["continue", "memory", "restored", "plain"])
+async def test_compaction_format_echo_preserves_wire_keys(stream: bool, mode: str) -> None:
+    from pydantic import BaseModel
 
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(json.loads(request.content))
-        assert len(requests) <= 2, "Repeated a renewal without a later deadline"
-        return _reply(request, [_expired(), again][len(requests) - 1])
+    class Answer(BaseModel):
+        # The wire key is "schema", but a user-defined property can still be "schema_".
+        schema_: str
+
+    requests: list[dict[str, Any]] = []
+    echo: dict[str, Any] = {"type": "configuration_update", "id": "cu"}
+    compacted = {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
+    plain = mode == "plain"
+
+    async def handle(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        if len(requests) == 1:
+            echo["text"] = {"format": {"type": "text"} if plain else body["text"]["format"]}
+            first = _expired()
+            first["output"][:0] = [compacted, echo]
+            if mode == "continue":
+                first.update(status="completed", incomplete_details=None, end_turn=False)
+            return _reply(request, first)
+        message = get_text_message("Done" if plain else '{"schema_":"Done"}')
+        final = get_response_obj([message], "resp_done").model_dump()
+        return _reply(request, dict(final, status="completed"))
 
     async with AsyncOpenAI(
-        api_key="offline",
-        max_retries=0,
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
     ) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True),
+            output_type=None if plain else Answer,
+            model_settings=ModelSettings(
+                store=False,
+                persistent_reasoning=True,
+                context_management=[{"type": "compaction", "compact_threshold": 200000}],
+            ),
         )
-        result = await _run(agent, "Start", stream, max_turns=1 if case == "turn_limit" else 4)
-        assert result.checkpoint_reason == _EXPIRY
-        assert result.final_output is None and not result.interruptions
-        assert len(requests) == (1 if case == "turn_limit" else 2)
-        assert result.context_wrapper.usage.requests == len(requests)
-        restored = await RunState.from_string(agent, result.to_state().to_string())
-        assert not restored.pending_input
+        result = await _run(agent, "Check", stream)
+        if mode != "continue":
+            assert result.checkpoint_reason == _EXPIRY
+            state = result.to_state()
+            if mode != "memory":
+                saved = state.to_string()
+                state = await RunState.from_string(agent, saved)
+                assert json.loads(saved)["model_responses"][0]["output"][1] == echo
+            state.add_input([_update()])
+            result = await _run(agent, state, not stream)
+
+    assert result.final_output == ("Done" if plain else Answer(schema_="Done"))
+    assert len(requests) == 2
+    assert [item for item in requests[1]["input"] if item.get("id") == "cu"] == [echo]
+    assert [item for item in result.to_input_list() if item.get("id") == "cu"] == [echo]

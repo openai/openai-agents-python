@@ -23,7 +23,6 @@ from agents import (
     ModelTracing,
     RunConfig,
     RunContextWrapper,
-    RunInputQueue,
     Runner,
     function_tool,
     handoff,
@@ -415,78 +414,6 @@ async def test_runner_routes_subagent_tool_call_without_exposing_hosted_items() 
         "responses_multi_agent=v1"
     )
     assert connection.closed
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("limited", [False, True])
-async def test_live_input_waits_for_a_new_hosted_response(
-    stream: bool, limited: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    updates = RunInputQueue()
-    call = {
-        "id": "fc_work",
-        "type": "function_call",
-        "call_id": "call_work",
-        "name": "work",
-        "arguments": "{}",
-        "status": "completed",
-        "agent": {"agent_name": "/root/researcher"},
-    }
-    final = dict(_root_final_message("Revised"), id="msg_revised")
-    model, client = _model(
-        event_batches=[
-            _tool_flow_events("resp_open", [call], [_root_final_message("Settled")]),
-            [
-                _created("resp_new"),
-                _done(final, sequence_number=2, output_index=0),
-                _completed("resp_new", [final], sequence_number=3),
-            ],
-        ]
-    )
-    provider = _StaticModelProvider(model)
-    first, second = client.beta.responses.connections
-    receive = first.recv
-
-    async def steer_while_open() -> object:
-        event = await receive()
-        if event.type == "response.created":
-            updates.steer("First update")
-        return event
-
-    monkeypatch.setattr(first, "recv", steer_while_open)
-
-    @function_tool
-    def work() -> str:
-        updates.add_input("Second update")
-        return "Result"
-
-    agent = Agent(
-        name="Root", model="provider/hosted", tools=[work], model_settings=ModelSettings()
-    )
-    config = RunConfig(model_provider=provider, input_queue=updates)
-    limit = 2 if limited else 3
-    if stream:
-        result = Runner.run_streamed(agent, "Check", run_config=config, max_turns=limit)
-        async for _ in result.stream_events():
-            pass
-        answer = result.final_output
-    else:
-        answer = (await Runner.run(agent, "Check", run_config=config, max_turns=limit)).final_output
-    assert answer == ("Settled" if limited else "Revised")
-    assert provider.requested_names == ["provider/hosted"] * limit
-    assert [frame["type"] for frame in first.sent] == ["response.create", "response.inject"]
-    assert [item["type"] for item in first.sent[1]["input"]] == ["function_call_output"]
-    messages = ["First update", "Second update"]
-    assert updates.pending_input == (messages if limited else [])
-    if limited:
-        assert not second.sent
-    else:
-        assert len(second.sent) == 1 and second.sent[0]["type"] == "response.create"
-        users = [
-            item.get("content") for item in second.sent[0]["input"] if item.get("role") == "user"
-        ]
-        assert users == ["Check", *messages]
 
 
 @pytest.mark.asyncio

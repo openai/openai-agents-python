@@ -578,9 +578,6 @@ class FunctionTool:
     )
     """Whether runtime-generated tool failures should use the default formatter."""
 
-    _is_run_local: bool = field(default=False, init=False, repr=False, compare=False)
-    """The active integration supplies this tool anew on each turn."""
-
     _is_agent_tool: bool = field(default=False, kw_only=True, repr=False)
     """Internal flag indicating if this tool is an agent-as-tool."""
 

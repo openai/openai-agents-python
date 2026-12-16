@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-import asyncio
 import inspect
 import os
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Generic, Literal
@@ -18,7 +15,6 @@ from ._config_coercion import (
     coerce_dataclass_config,
     coerce_pydantic_config,
 )
-from .exceptions import UserError
 from .guardrail import InputGuardrail, OutputGuardrail
 from .handoffs import HandoffHistoryMapper, HandoffInputFilter
 from .items import TResponseInputItem
@@ -361,103 +357,6 @@ class SandboxRunConfig:
             )
 
 
-class RunInputQueue:
-    """Collect follow-up user messages for one active run on the current event loop.
-
-    Pass the queue as ``RunConfig(input_queue=updates)`` and call
-    ``updates.add_input(text)`` from another task or a streaming event handler.
-    New text wakes an interruptible sleep. The runner lets other work finish,
-    checks the messages with input guardrails and includes them in the next
-    request after the initial one. A completed answer can trigger a follow-up.
-    Use ``updates.steer(text)`` for an urgent change during inference.
-    For streamed runs, finish handling each event and keep consuming the stream.
-    The runner waits for active consumers before deciding whether to continue.
-
-    Approvals, explicit stop policies and turn limits still apply. Unconsumed
-    messages stay in this queue. Supply it again on resume. The queue itself
-    is never serialized into RunState or inherited by nested agent tools.
-    The runner uses the queue it claimed at startup for the whole run.
-    """
-
-    def __init__(self) -> None:
-        self._messages: list[str] = []
-        # Each claim owns a new event. A previous wait may have bound its
-        # event to a loop that closed before the application resumed the run.
-        self._available: asyncio.Event | None = None
-        self._steering: asyncio.Future[None] | None = None
-
-    def add_input(self, text: str) -> None:
-        """Queue a user message on the run's event loop, without interrupting inference."""
-        if not isinstance(text, str):
-            raise TypeError("Live input must be a string")
-        self._messages.append(text)
-        if self._available is not None:
-            self._available.set()
-
-    def steer(self, text: str) -> None:
-        """Interrupt an open model request and queue user text for the next turn.
-
-        The runner drops unread output, checks the new text with input guardrails,
-        and restarts from the last accepted history. Any raw stream events already
-        delivered remain visible. Only dispatched requests count toward the turn
-        limit. They may incur charges even if the provider reports no token counts.
-
-        Once the runner accepts a terminal response, its hooks and tools can finish.
-        The runner also queues the text without interrupting when it cannot safely
-        replay the request. This includes Conversations, unstored response chains,
-        saved prompts, raw input or tool overrides, and tools that can run remotely
-        such as hosted MCP, shell, code interpreter and programmatic tool calling.
-        """
-        self.add_input(text)
-        if self._steering is not None:
-            self._steering.set_result(None)
-            # A steer applies only to work that was already in flight.
-            self._steering = asyncio.get_running_loop().create_future()
-
-    @property
-    def pending_input(self) -> list[str]:
-        """Return a copy of the messages the runner has yet to take."""
-        return list(self._messages)
-
-    def _consume(self, count: int) -> None:
-        # A producer can append messages while the runner awaits a guardrail.
-        del self._messages[:count]
-        if not self._messages and self._available is not None:
-            self._available.clear()
-
-    def _restore(self, items: list[TResponseInputItem]) -> None:
-        # The only input staged by a fresh run is text from this queue.
-        messages = [text for item in items if isinstance(text := item.get("content"), str)]
-        self._messages[:0] = messages
-        if messages and self._available is not None:
-            self._available.set()
-
-
-_current_input_queue: ContextVar[RunInputQueue | None] = ContextVar(
-    "agents_current_input_queue", default=None
-)
-
-
-@contextmanager
-def _input_queue_scope(queue: RunInputQueue | None) -> Iterator[None]:
-    """Keep the claimed queue fixed even if a hook updates the run configuration."""
-    if queue is not None and queue._available is not None:
-        raise UserError("A RunInputQueue can belong to only one active run")
-    token = _current_input_queue.set(queue)
-    if queue is not None:
-        queue._available = asyncio.Event()
-        queue._steering = asyncio.get_running_loop().create_future()
-        if queue._messages:
-            queue._available.set()
-    try:
-        yield
-    finally:
-        if queue is not None:
-            queue._available = None
-            queue._steering = None
-        _current_input_queue.reset(token)
-
-
 @dataclass
 class RunConfig:
     """Configures settings for the entire agent run."""
@@ -651,16 +550,6 @@ class RunConfig:
     be resumed.
     """
 
-    wake_event: asyncio.Event | None = None
-    """Set this event to end a persistent reasoning sleep early without cancelling the run.
-
-    Pass a fresh event per run or clear it before the next wait. Resuming a saved run
-    requires supplying the event again.
-    """
-
-    input_queue: RunInputQueue | None = None
-    """Optional queue for live user messages. Pass one queue per active run."""
-
     if TYPE_CHECKING:
 
         def __init__(
@@ -693,15 +582,9 @@ class RunConfig:
                 str | OutputGuardrailBlockedMessageFormatter | None
             ) = None,
             run_handoff_input_guardrails: bool = False,
-            wake_event: asyncio.Event | None = None,
-            input_queue: RunInputQueue | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
-        if self.wake_event is not None and not isinstance(self.wake_event, asyncio.Event):
-            raise TypeError("wake_event must be an asyncio.Event or None")
-        if self.input_queue is not None and not isinstance(self.input_queue, RunInputQueue):
-            raise TypeError("input_queue must be a RunInputQueue or None")
         if not isinstance(self.run_handoff_input_guardrails, bool):
             raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):
@@ -793,7 +676,6 @@ __all__ = [
     "OutputGuardrailBlockedMessageFormatter",
     "ReasoningItemIdPolicy",
     "RunConfig",
-    "RunInputQueue",
     "RunOptions",
     "SandboxArchiveLimits",
     "SandboxConcurrencyLimits",

@@ -117,7 +117,7 @@ from .logger import (
     logger,
 )
 from .mcp.util import _get_tool_approval_policy
-from .models._plugins import bundled_plugin
+from .models._persistent_reasoning import is_replay_output, is_timing_input, restore_output
 from .models.fake_id import FAKE_RESPONSES_ID, normalize_response_id
 from .run_context import RunContextWrapper, _ApprovalRecord, _FunctionToolApprovalKey
 from .run_internal.items import (
@@ -161,7 +161,6 @@ from .util._json import _to_dump_compatible
 if TYPE_CHECKING:
     from .guardrail import InputGuardrailResult, OutputGuardrailResult
     from .items import ModelResponse, RunItem
-    from .models._plugins import _ModelPlugin
     from .run_internal.run_steps import (
         NextStepInterruption,
         NextStepRunAgain,
@@ -888,10 +887,10 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
-    Saves use schema 1.26 unless this run or a nested run has provider timing items
-    or local MCP approval policies. These require schema 1.27. Restoring a pending local
-    MCP approval requires a fresh decision. Use unique agent names so that
-    the SDK can preserve rejections across restoration.
+    Saves use schema 1.26 unless this run or a nested run has provider timing items,
+    a pending provider decision or a local MCP approval policy. These require schema 1.27.
+    Restoring a pending local MCP approval requires a fresh decision. Use unique agent
+    names so that the SDK can preserve rejections across restoration.
     This SDK also reads schemas 1.0 through 1.22 and 1.25. It does not read the preview
     schemas 1.23 and 1.24.
 
@@ -1111,6 +1110,15 @@ class RunState(Generic[TContext, TAgent]):
         return copied
 
     @property
+    def checkpoint_reason(self) -> str | None:
+        """Return the provider's reason for pausing before the next model call, if any."""
+        from .run_internal.run_steps import NextStepRunAgain
+
+        if isinstance(self._current_step, NextStepRunAgain):
+            return self._current_step.checkpoint_reason
+        return None
+
+    @property
     def pending_input(self) -> list[TResponseInputItem]:
         """Return a copy of input currently staged for the next resumed model call."""
         return copy.deepcopy(self._pending_input)
@@ -1161,32 +1169,6 @@ class RunState(Generic[TContext, TAgent]):
 
         normalized = ItemHelpers.input_to_new_input_list(input)
         self._pending_input.extend(copy.deepcopy(normalized))
-
-    def _continuation_input(
-        self,
-        original_input: str | Sequence[TResponseInputItem],
-        history: Sequence[RunItem],
-        current_turn: int,
-        plugin: _ModelPlugin | None,
-        checkpoint_reason: str | None = None,
-    ) -> TResponseInputItem | None:
-        """Propose input without committing it before start hooks have run."""
-        if self._current_agent is None or (
-            self._max_turns is not None and current_turn >= self._max_turns
-        ):
-            return None
-        if plugin is None or (
-            checkpoint_reason is not None
-            and checkpoint_reason not in plugin.continuation_checkpoints
-        ):
-            return None
-        return plugin.continuation_input(
-            original_input,
-            history,
-            self.pending_input,
-            checkpoint_reason,
-            self._model_responses[-1].end_turn if self._model_responses else None,
-        )
 
     def clear_pending_input(self) -> None:
         """Remove all input staged for the next resumed model call."""
@@ -1743,31 +1725,27 @@ class RunState(Generic[TContext, TAgent]):
         responses: list[dict[str, Any]] = [
             {
                 "usage": serialize_usage(resp.usage),
-                "output": [_serialize_raw_item_value(item) for item in resp.output],
+                # Provider records use wire keys such as text.format.schema, not schema_.
+                "output": [
+                    item.model_dump(exclude_unset=True, by_alias=True)
+                    if is_replay_output(item)
+                    else _serialize_raw_item_value(item)
+                    for item in resp.output
+                ],
                 "response_id": resp.response_id,
                 "request_id": resp.request_id,
             }
             for resp in self._model_responses
         ]
-        # A failed callback can leave an accepted response awaiting local processing.
-        # After cancellation, retain the reason so the next run can decide whether
-        # to continue under its own settings without saving an unsent request.
-        if responses:
-            from .run_internal.run_steps import NextStepRunAgain
-
+        # A failed hook can leave an accepted response awaiting local processing.
+        if responses and getattr(self._current_step, "response_accepted", False):
             last = self._model_responses[-1]
-            accepted = getattr(self._current_step, "response_accepted", False)
-            if last.end_turn is False and (
-                accepted or isinstance(self._current_step, NextStepRunAgain)
-            ):
+            if last.end_turn is False:
                 responses[-1]["end_turn"] = False
-            if accepted and last.checkpoint_reason:
+            if last.checkpoint_reason:
                 responses[-1]["checkpoint_reason"] = last.checkpoint_reason
-            elif (
-                isinstance(self._current_step, NextStepRunAgain)
-                and self._current_step.checkpoint_reason
-            ):
-                responses[-1]["checkpoint_reason"] = self._current_step.checkpoint_reason
+        elif responses and self.checkpoint_reason:
+            responses[-1]["checkpoint_reason"] = self.checkpoint_reason
         return responses
 
     def _serialize_input(self, input: str | list[Any]) -> str | list[Any]:
@@ -2079,6 +2057,7 @@ class RunState(Generic[TContext, TAgent]):
         generated_items = list(self._generated_items)
         if self._last_processed_response is None or not self._last_processed_response.new_items:
             return generated_items
+
         if getattr(self._current_step, "response_accepted", False):
             # Until local processing succeeds, the accepted response owns its items.
             # Recovery publishes them once, ahead of any newly executed tool results.
@@ -2456,8 +2435,6 @@ class RunState(Generic[TContext, TAgent]):
 
         if isinstance(item, InputItem):
             result["input_id"] = item.input_id
-        if isinstance(item, CompactionItem) and item._preserve_prefix:
-            result["preserve_prefix"] = True
 
         # Add additional fields based on item type
         if hasattr(item, "output"):
@@ -2485,12 +2462,6 @@ class RunState(Generic[TContext, TAgent]):
             result["tool_lookup_key"] = tool_lookup_key
         if getattr(item, "_allow_bare_name_alias", False):
             result["allow_bare_name_alias"] = True
-        if (
-            isinstance(item, ToolCallItem)
-            and item._run_local
-            and getattr(self._current_step, "response_accepted", False)
-        ):
-            result["run_local"] = True
         if hasattr(item, "description") and item.description is not None:
             result["description"] = item.description
         if hasattr(item, "title") and item.title is not None:
@@ -4503,15 +4474,14 @@ def _has_provider_items(saved: Mapping[str, Any]) -> bool:
     ):
         return True
     # Original or pending input may contain the snapshot's only provider data.
-    if any(bundled_plugin.is_replay_input(item) for item in _run_state_raw_items(saved)):
+    if any(is_timing_input(item) for item in _run_state_raw_items(saved)):
         return True
     processed = saved.get("last_processed_response")
     collections = [saved.get("generated_items"), saved.get("session_items")]
     if isinstance(processed, Mapping):
         collections.append(processed.get("new_items"))
     return any(
-        isinstance(item, Mapping)
-        and (item.get("type") == "provider_item" or item.get("run_local") is True)
+        isinstance(item, Mapping) and item.get("type") == "provider_item"
         for items in collections
         if isinstance(items, list)
         for item in items
@@ -5760,7 +5730,6 @@ def _deserialize_items(
                         description=description,
                         title=title,
                         tool_origin=tool_origin,
-                        _run_local=item_data.get("run_local") is True,
                         _resolved_tool_name=(
                             item_data.get("tool_name")
                             if isinstance(item_data.get("tool_name"), str)
@@ -5793,9 +5762,7 @@ def _deserialize_items(
 
             elif item_type == "provider_item":
                 result.append(
-                    ProviderItem(
-                        agent=agent, raw_item=bundled_plugin.restore_output(normalized_raw_item)
-                    )
+                    ProviderItem(agent=agent, raw_item=restore_output(normalized_raw_item))
                 )
             elif item_type == "reasoning_item":
                 raw_item_reason = ResponseReasoningItem(**normalized_raw_item)
@@ -5864,13 +5831,7 @@ def _deserialize_items(
                     )
                 except ValidationError:
                     raw_item_compaction = normalized_raw_item  # type: ignore[assignment]
-                result.append(
-                    CompactionItem(
-                        agent=agent,
-                        raw_item=raw_item_compaction,
-                        _preserve_prefix=item_data.get("preserve_prefix") is True,
-                    )
-                )
+                result.append(CompactionItem(agent=agent, raw_item=raw_item_compaction))
 
             elif item_type == "mcp_list_tools_item":
                 raw_item_mcp_list = McpListTools(**normalized_raw_item)

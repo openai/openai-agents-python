@@ -136,9 +136,9 @@ class OpenAIChatCompletionsModel(Model):
             self._has_warned_unsupported_prompt = True
 
     def _handle_unsupported_reasoning_settings(self, model_settings: ModelSettings) -> None:
-        from ._plugins import bundled_plugin
+        from ._persistent_reasoning import reject_persistent_reasoning
 
-        bundled_plugin.reject_unsupported_settings(model_settings)
+        reject_persistent_reasoning(model_settings)
         reasoning = model_settings.reasoning
         if reasoning is None:
             return

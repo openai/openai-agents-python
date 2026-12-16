@@ -47,6 +47,7 @@ from .._tool_identity import (
     get_tool_trace_name_for_tool,
     has_mcp_approval_policy,
     is_same_mcp_server,
+    resolve_tool_name_collisions,
     restore_tool_call_routing_identity,
     should_allow_bare_name_approval_alias,
 )
@@ -106,7 +107,7 @@ from ..items import (
 from ..lifecycle import RunHooks
 from ..logger import log_tool_action_error, logger
 from ..memory import Session
-from ..models._plugins import bundled_plugin
+from ..models import _persistent_reasoning
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
@@ -208,15 +209,7 @@ from .tool_planning import (
     _select_function_tool_runs_for_resume,
     _validate_unresolved_function_calls,
 )
-from .tool_use_tracker import AgentToolUseTracker
-from .turn_preparation import (
-    get_all_tools,
-    get_handoffs,
-    get_output_schema,
-    plugin_needs_adapter_defaults,
-    prepare_adapter_defaults,
-    resolve_turn_tools,
-)
+from .turn_preparation import get_handoffs, get_output_schema
 
 _DEFAULT_NEST_HANDOFF_HISTORY = nest_handoff_history
 
@@ -393,7 +386,6 @@ async def execute_final_output_step(
     pre_step_items: list[RunItem],
     new_step_items: list[RunItem],
     final_output: Any,
-    accepts_followup: bool = False,
     hooks: RunHooks[Any],
     context_wrapper: RunContextWrapper[Any],
     tool_input_guardrail_results: list[ToolInputGuardrailResult],
@@ -416,7 +408,7 @@ async def execute_final_output_step(
         model_response=new_response,
         pre_step_items=pre_step_items,
         new_step_items=new_step_items,
-        next_step=NextStepFinalOutput(final_output, accepts_followup=accepts_followup),
+        next_step=NextStepFinalOutput(final_output),
         tool_input_guardrail_results=tool_input_guardrail_results,
         tool_output_guardrail_results=tool_output_guardrail_results,
         output_guardrail_results=[],
@@ -431,7 +423,6 @@ async def execute_final_output(
     pre_step_items: list[RunItem],
     new_step_items: list[RunItem],
     final_output: Any,
-    accepts_followup: bool = False,
     hooks: RunHooks[Any],
     context_wrapper: RunContextWrapper[Any],
     tool_input_guardrail_results: list[ToolInputGuardrailResult],
@@ -449,7 +440,6 @@ async def execute_final_output(
         pre_step_items=pre_step_items,
         new_step_items=new_step_items,
         final_output=final_output,
-        accepts_followup=accepts_followup,
         hooks=hooks,
         context_wrapper=context_wrapper,
         tool_input_guardrail_results=tool_input_guardrail_results,
@@ -804,14 +794,6 @@ async def execute_handoffs(
             # No filtering or nesting - session_step_items not needed.
             session_step_items = None
 
-        if handoff_input_data is not None:
-            # A retained summary predates the filter or nested history. Keep the
-            # new prefix in the destination's input without changing session items.
-            for items in (pre_step_items, new_step_items):
-                for index, item in enumerate(items):
-                    if isinstance(item, CompactionItem):
-                        items[index] = replace(item, _preserve_prefix=True)
-
         if handoff_output_committer is None and (
             handoff_output in new_step_items
             or (session_step_items is not None and handoff_output in session_step_items)
@@ -947,6 +929,8 @@ def _completed_tool_step_items(
             reasoning.append(item)
             continue
         if (
+            isinstance(item, ProviderItem) and _persistent_reasoning.is_timing_record(item.raw_item)
+        ) or (
             isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem))
             and get_mapping_or_attr(item.raw_item, "execution") == "server"
             and get_mapping_or_attr(item.raw_item, "status") == "completed"
@@ -1285,12 +1269,10 @@ async def execute_tools_and_side_effects(
                         tool_output_guardrail_results=tool_output_guardrail_results,
                     )
                 if output_schema is not None and not output_schema.is_plain_text():
-                    accepts_followup = False
                     if potential_final_output_text:
                         validation_error: ModelBehaviorError | None = None
                         try:
                             final_output = output_schema.validate_json(potential_final_output_text)
-                            accepts_followup = True
                         except ModelBehaviorError as error:
                             if _is_error_data_redacted(error):
                                 validation_error = error
@@ -1351,22 +1333,31 @@ async def execute_tools_and_side_effects(
                         if message_item is not None:
                             new_step_items.append(message_item)
 
-                else:
-                    final_output = potential_final_output_text or ""
-                    accepts_followup = True
-                return await execute_final_output_call(
-                    public_agent=public_agent,
-                    original_input=original_input,
-                    new_response=new_response,
-                    pre_step_items=pre_step_items,
-                    new_step_items=new_step_items,
-                    final_output=final_output,
-                    accepts_followup=accepts_followup,
-                    hooks=hooks,
-                    context_wrapper=context_wrapper,
-                    tool_input_guardrail_results=tool_input_guardrail_results,
-                    tool_output_guardrail_results=tool_output_guardrail_results,
-                )
+                    return await execute_final_output_call(
+                        public_agent=public_agent,
+                        original_input=original_input,
+                        new_response=new_response,
+                        pre_step_items=pre_step_items,
+                        new_step_items=new_step_items,
+                        final_output=final_output,
+                        hooks=hooks,
+                        context_wrapper=context_wrapper,
+                        tool_input_guardrail_results=tool_input_guardrail_results,
+                        tool_output_guardrail_results=tool_output_guardrail_results,
+                    )
+                if output_schema is None or output_schema.is_plain_text():
+                    return await execute_final_output_call(
+                        public_agent=public_agent,
+                        original_input=original_input,
+                        new_response=new_response,
+                        pre_step_items=pre_step_items,
+                        new_step_items=new_step_items,
+                        final_output=potential_final_output_text or "",
+                        hooks=hooks,
+                        context_wrapper=context_wrapper,
+                        tool_input_guardrail_results=tool_input_guardrail_results,
+                        tool_output_guardrail_results=tool_output_guardrail_results,
+                    )
 
     except Exception:
         _publish_completed_tools()
@@ -1430,7 +1421,7 @@ def _checkpoint_step(
         model_response=response,
         pre_step_items=list(pre_step_items),
         new_step_items=list(processed.new_items),
-        next_step=NextStepRunAgain(),
+        next_step=NextStepRunAgain(checkpoint_reason=response.checkpoint_reason),
         tool_input_guardrail_results=[],
         tool_output_guardrail_results=[],
         processed_response=processed,
@@ -1453,7 +1444,6 @@ async def resolve_interrupted_turn(
     error_handlers: RunErrorHandlers[TContext] | None = None,
     nest_handoff_history_fn: Callable[..., HandoffInputData] | None = None,
     agent_span: Span[AgentSpanData] | None = None,
-    tool_use_tracker: AgentToolUseTracker | None = None,
 ) -> SingleStepResult:
     """Continue an approval or finish processing a response accepted by the server."""
     public_agent = bindings.public_agent
@@ -1525,25 +1515,15 @@ async def resolve_interrupted_turn(
             hooks.on_llm_end(context_wrapper, public_agent, new_response),
         )
 
-    # Run-local tools have no executable binding when loading a snapshot. Only
-    # the current integration can supply one, via normal tool reconciliation.
-    pending_run_tools = {
-        item.call_id
-        for item in processed_response.new_items
-        if isinstance(item, ToolCallItem)
-        and item._run_local
-        and item.call_id is not None
-        and ("function_call_output", item.call_id) not in output_index
-    }
     if new_response.checkpoint_reason:
         return _checkpoint_step(
             original_input, original_pre_step_items, new_response, processed_response
         )
+
     if (
         isinstance(current_step, NextStepInterruption)
         and current_step.response_accepted
         and not recovered_outputs
-        and not pending_run_tools
         and not any(
             get_mapping_or_attr(output, "type") == "custom_tool_call"
             and (
@@ -2378,35 +2358,25 @@ async def resolve_interrupted_turn(
         if _approval_matches_agent(approval_item):
             _append_custom_reconciliation_call(approval_item.raw_item)
 
-    # Approval can execute before the next inference. Validate first, then
-    # check again after discovery callbacks can change the selected adapter.
-    conversation_id = run_state._conversation_id if run_state is not None else None
+    # An approved tool can run before the next model request. Check its storage
+    # boundary first, and again if a tool discovery callback changed the settings.
+    def validate_session() -> None:
+        conversation_id = run_state._conversation_id if run_state is not None else None
+        if not _persistent_reasoning.supports_session(session, conversation_id):
+            settings = public_agent.model_settings.resolve(bindings.model_settings_overrides)
+            _persistent_reasoning.validate_session(
+                session, settings.resolve(run_config.model_settings), False, conversation_id
+            )
 
-    def validate_tool_session() -> None:
-        if bundled_plugin.supports_session(session, conversation_id):
-            return
-        if tool_use_tracker is not None:
-            prepare_adapter_defaults(bindings, run_config, tool_use_tracker)
-        settings = bindings.base_settings.resolve(bindings.model_settings_overrides).resolve(
-            run_config.model_settings
-        )
-        bundled_plugin.validate_session(session, settings, False, conversation_id)
-
-    validate_tool_session()
+    validate_session()
     available_handoffs = await get_handoffs(execution_agent, context_wrapper)
     with execution_agent._use_mcp_handoff_snapshot(available_handoffs):
-        current_tool_inventory = await get_all_tools(execution_agent, context_wrapper)
-    validate_tool_session()
-    check_tools = plugin_needs_adapter_defaults(public_agent, run_config) and (
-        pending_run_tools
-        or bundled_plugin.has_tool_conflict(
-            current_tool_inventory, [item.tool_name for item in available_handoffs]
-        )
-    )
-    if tool_use_tracker is not None and check_tools:
-        prepare_adapter_defaults(bindings, run_config, tool_use_tracker)
-    resolved_tools, resolved_handoffs = resolve_turn_tools(
-        bindings, run_config, current_tool_inventory, available_handoffs
+        current_tool_inventory = await execution_agent.get_all_tools(context_wrapper)
+    validate_session()
+    resolved_tools, resolved_handoffs = resolve_tool_name_collisions(
+        current_tool_inventory,
+        available_handoffs,
+        collision_policy=run_config.tool_name_collision_policy,
     )
     configured_native_tools = tuple(
         tool
@@ -2548,7 +2518,7 @@ async def resolve_interrupted_turn(
         all_tools=classifier_tools,
         response=classifier_response,
         output_schema=get_output_schema(execution_agent),
-        handoffs=resolved_handoffs,
+        handoffs=cast(list[Handoff], resolved_handoffs),
         existing_items=classifier_existing_items,
         run_config=replace(run_config, tool_not_found_behavior="return_error_to_model"),
         server_manages_conversation=server_manages_conversation,
@@ -2692,11 +2662,6 @@ async def resolve_interrupted_turn(
         stale_function = stale_functions.get(call_id)
         original_binding = processed_response.mcp_tool_bindings.get(call_id)
         current_function = current_functions.get(call_id)
-        is_run_local = current_function is not None and current_function.function_tool._is_run_local
-        if call_id not in current_missing and (call_id in pending_run_tools) != is_run_local:
-            raise UserError(
-                "Cannot change the recipient of a pending call to or from a run-local tool."
-            )
         if current_function is not None:
             current_binding = current_function.function_tool._mcp_tool_binding
             missing_mcp_binding = (
@@ -3491,19 +3456,6 @@ def process_model_response(
     )
     _, response_completed_program_call_ids = _collect_program_parent_state(response.output)
 
-    def _dump_output_item(raw_item: Any) -> dict[str, Any]:
-        if isinstance(raw_item, dict):
-            return dict(raw_item)
-        if hasattr(raw_item, "model_dump"):
-            dumped = cast(Any, raw_item).model_dump(exclude_unset=True)
-            if isinstance(dumped, Mapping):
-                return dict(dumped)
-            return {"type": get_mapping_or_attr(raw_item, "type")}
-        return {
-            "type": get_mapping_or_attr(raw_item, "type"),
-            "id": get_mapping_or_attr(raw_item, "id"),
-        }
-
     for output in response.output:
         output_type = get_mapping_or_attr(output, "type")
         logger.debug(
@@ -3764,12 +3716,7 @@ def process_model_response(
                 continue
             compaction_raw.pop("created_by", None)
             items.append(
-                CompactionItem(
-                    agent=agent,
-                    raw_item=cast(TResponseInputItem, compaction_raw),
-                    _preserve_prefix=run_config is not None
-                    and run_config.call_model_input_filter is not None,
-                )
+                CompactionItem(agent=agent, raw_item=cast(TResponseInputItem, compaction_raw))
             )
             continue
         if output_type == "tool_search_call":
@@ -3824,8 +3771,9 @@ def process_model_response(
             )
             items.append(ToolCallItem(raw_item=output, agent=agent))
             tools_used.append("web_search")
-        elif bundled_plugin.is_replay_output(output):
-            items.append(ProviderItem(agent=agent, raw_item=_dump_output_item(output)))
+        elif _persistent_reasoning.is_replay_output(output):
+            replay_item = output.model_dump(exclude_unset=True, by_alias=True)
+            items.append(ProviderItem(agent=agent, raw_item=replay_item))
         elif isinstance(output, ResponseReasoningItem):
             items.append(ReasoningItem(raw_item=output, agent=agent))
         elif isinstance(output, ResponseComputerToolCall):
@@ -4173,7 +4121,6 @@ def process_model_response(
                     description=func_tool.description,
                     title=func_tool._mcp_title,
                     tool_origin=get_function_tool_origin(func_tool),
-                    _run_local=func_tool._is_run_local,
                 )
             )
             functions.append(

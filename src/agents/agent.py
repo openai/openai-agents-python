@@ -740,12 +740,7 @@ class Agent(AgentBase, Generic[TContext]):
             run_config = _coerce_run_config(run_config)
 
         def resolve_run_config(parent: RunConfig | None) -> RunConfig | None:
-            if run_config is not None:
-                return run_config
-            if parent is not None and parent.input_queue is not None:
-                # A nested agent must not consume messages addressed to the parent.
-                return dataclasses.replace(parent, input_queue=None)
-            return parent
+            return run_config if run_config is not None else parent
 
         def _is_supported_parameters(value: Any) -> bool:
             if not isinstance(value, type):
@@ -791,7 +786,7 @@ class Agent(AgentBase, Generic[TContext]):
         @agent_tool_input_guardrails()
         async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
             from .result import RunResultBase
-            from .run import _AGENT_DEFAULT_TURNS, Runner
+            from .run import DEFAULT_MAX_TURNS, Runner
             from .tool_context import ToolContext
 
             tool_name = (
@@ -824,7 +819,7 @@ class Agent(AgentBase, Generic[TContext]):
             if not isinstance(resolved_input, str) and not isinstance(resolved_input, list):
                 raise ModelBehaviorError("Agent tool called with invalid input")
 
-            resolved_max_turns = max_turns if max_turns is not None else _AGENT_DEFAULT_TURNS
+            resolved_max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
             resolved_run_config = resolve_run_config(
                 context.run_config if isinstance(context, ToolContext) else None
             )

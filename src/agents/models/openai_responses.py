@@ -32,6 +32,7 @@ from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseIncludable,
     ResponseIncompleteEvent,
+    ResponseOutputItemDoneEvent,
     ResponseStreamEvent,
     ResponseTextConfigParam,
     ToolParam as ResponsesToolParam,
@@ -102,10 +103,11 @@ from ._openai_websocket import (
     refresh_openai_client_api_key_if_supported,
 )
 from ._persistent_reasoning import (
+    StreamedOutput,
     checkpoint_reason,
     configure_request,
     has_persistent_reasoning,
-    request_instructions,
+    is_completion,
     request_settings,
     response_end_turn,
 )
@@ -751,6 +753,9 @@ class OpenAIResponsesModel(Model):
                     and not tracing.is_disabled()
                     and self._uses_official_openai_endpoint()
                 )
+                streamed_output = (
+                    StreamedOutput() if has_persistent_reasoning(model_settings) else None
+                )
                 stream = await self._fetch_response(
                     system_instructions,
                     input,
@@ -771,21 +776,23 @@ class OpenAIResponsesModel(Model):
                 try:
                     async for chunk in stream:
                         chunk_type = getattr(chunk, "type", None)
+                        if streamed_output is not None and isinstance(
+                            chunk, ResponseOutputItemDoneEvent
+                        ):
+                            streamed_output.add(chunk)
                         checkpoint = (
-                            checkpoint_reason(chunk.response)
-                            if isinstance(chunk, ResponseIncompleteEvent)
-                            and has_persistent_reasoning(model_settings)
+                            checkpoint_reason(chunk.response, streamed_output=streamed_output)
+                            if streamed_output is not None
+                            and isinstance(chunk, ResponseIncompleteEvent)
                             else None
                         )
                         if (
                             isinstance(chunk, ResponseCompletedEvent)
-                            and chunk.response.status in {"incomplete", "failed"}
-                            and has_persistent_reasoning(model_settings)
-                        ):
-                            raise response_terminal_failure_error(chunk.type, chunk.response)
-                        if isinstance(chunk, ResponseCompletedEvent) or (
-                            isinstance(chunk, ResponseIncompleteEvent) and checkpoint
-                        ):
+                            and (
+                                streamed_output is None
+                                or streamed_output.accept_completion(chunk.response)
+                            )
+                        ) or (isinstance(chunk, ResponseIncompleteEvent) and checkpoint):
                             if checkpoint:
                                 _mark_transport_request_without_usage(chunk.response)
                             end_turn = response_end_turn(chunk.response, model_settings)
@@ -815,9 +822,15 @@ class OpenAIResponsesModel(Model):
                                 span_response.span_data.response = chunk.response
                                 span_response.span_data.input = input
                         elif chunk_type in {
+                            "response.completed",
                             "response.failed",
                             "response.incomplete",
                         }:
+                            if isinstance(chunk, ResponseCompletedEvent):
+                                # Expose the original frame without accepting its output.
+                                object.__setattr__(
+                                    chunk, "_agents_control", _StreamResponseControl(rejected=True)
+                                )
                             terminal_response = getattr(chunk, "response", None)
                             terminal_failure_error = response_terminal_failure_error(
                                 cast(str, chunk_type),
@@ -966,9 +979,11 @@ class OpenAIResponsesModel(Model):
 
         if not stream:
             response = await client.responses.create(**create_kwargs)
-            if getattr(response, "status", None) in {"failed", "incomplete"} and not (
-                has_persistent_reasoning(model_settings) and checkpoint_reason(response)
-            ):
+            if has_persistent_reasoning(model_settings):
+                failed = not is_completion(response) and checkpoint_reason(response) is None
+            else:
+                failed = getattr(response, "status", None) in {"failed", "incomplete"}
+            if failed:
                 raise response_terminal_failure_error(f"response.{response.status}", response)
             _mark_transport_request_without_usage(response)
             return cast(Response, response)
@@ -1015,9 +1030,6 @@ class OpenAIResponsesModel(Model):
         stream: bool = False,
         prompt: ResponsePromptParam | None = None,
     ) -> dict[str, Any]:
-        system_instructions = request_instructions(
-            model_settings, system_instructions, has_prompt=prompt is not None
-        )
         model_settings = request_settings(model_settings)
         list_input = ItemHelpers.input_to_new_input_list(input)
         list_input = _to_dump_compatible(list_input)
@@ -1434,17 +1446,20 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
 
         final_response: Response | None = None
         terminal_event_type: str | None = None
+        streamed_output = StreamedOutput() if persistent else None
         async for event in events:
             event_type = getattr(event, "type", None)
-            if isinstance(event, ResponseCompletedEvent) and not (
-                persistent and event.response.status in {"incomplete", "failed"}
+            if streamed_output is not None and isinstance(event, ResponseOutputItemDoneEvent):
+                streamed_output.add(event)
+            elif isinstance(event, ResponseCompletedEvent) and (
+                streamed_output is None or streamed_output.accept_completion(event.response)
             ):
                 final_response = event.response
                 terminal_event_type = event.type
             elif (
                 isinstance(event, ResponseIncompleteEvent)
-                and persistent
-                and checkpoint_reason(event.response)
+                and streamed_output is not None
+                and checkpoint_reason(event.response, streamed_output=streamed_output)
             ):
                 final_response = event.response
                 terminal_event_type = event.type

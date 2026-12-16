@@ -3,7 +3,7 @@ from __future__ import annotations
 import abc
 import enum
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
@@ -66,10 +66,6 @@ class Model(abc.ABC):
     ) -> ModelSettings:
         """Adjust the inferred fields after the runner resolves explicit overrides."""
         return settings
-
-    def _live_input_mode(self) -> Literal["steer", "queue", "defer"]:
-        """Allow interruption, accept text on the next request, or wait for a later request."""
-        return "steer"
 
     async def _cleanup_on_run_end(self, owner: object) -> None:
         """Release run-scoped resources after the runner finishes using this model."""

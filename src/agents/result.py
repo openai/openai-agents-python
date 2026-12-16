@@ -174,7 +174,6 @@ def _populate_state_from_result(
                 state._tool_output_guardrail_results = list(
                     source_state._tool_output_guardrail_results
                 )
-                state._model_responses = list(source_state._model_responses)
                 state._last_processed_response = source_state._last_processed_response
                 state._previous_response_id = source_state._previous_response_id
                 state._current_turn = source_state._current_turn
@@ -609,7 +608,7 @@ class RunResult(RunResultBase):
     interruptions: list[ToolApprovalItem] = field(default_factory=list)
     """Pending tool approval requests (interruptions) for this run."""
     checkpoint_reason: str | None = field(default=None, kw_only=True)
-    """Why the provider paused this run. Resume with to_state() without approving a tool."""
+    """Why the provider paused this run. Save ``to_state()`` to resume without a tool approval."""
 
     def __post_init__(self) -> None:
         self._last_agent_ref = weakref.ref(self._last_agent)
@@ -807,7 +806,7 @@ class RunResultStreaming(RunResultBase):
         repr=False,
     )
     checkpoint_reason: str | None = field(default=None, kw_only=True)
-    """Why the provider paused this run. Resume with to_state() without approving a tool."""
+    """Why the provider paused this run. Save ``to_state()`` to resume without a tool approval."""
 
     def __post_init__(self, _run_impl_task: asyncio.Task[Any] | None) -> None:
         # Keep transient diagnostics outside the public dataclass shape.
@@ -960,11 +959,6 @@ class RunResultStreaming(RunResultBase):
         return error
 
     def _finalize_run_loop_failure(self, error: BaseException | None) -> None:
-        if isinstance(error, Exception) and not self.is_complete:
-            # A run can fail while acquiring its input queue, before the
-            # streaming loop gets a chance to wake a waiting consumer.
-            self.is_complete = True
-            self._event_queue.put_nowait(QueueCompleteSentinel())
         failure = self._run_loop_failure
         self._run_loop_failure_stage = (
             failure[1] if failure is not None and failure[0] is error else None

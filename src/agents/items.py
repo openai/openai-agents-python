@@ -402,9 +402,6 @@ class ToolCallItem(RunItemBase[Any]):
     _resolved_tool_name: str | None = field(default=None, kw_only=True, repr=False)
     """SDK-resolved tool name when the provider payload does not carry one."""
 
-    _run_local: bool = field(default=False, kw_only=True, repr=False, compare=False)
-    """An unfinished call must bind to a tool supplied by the current run."""
-
     @property
     def tool_name(self) -> str | None:
         """Return the tool name from the raw item, if available."""
@@ -546,9 +543,6 @@ class CompactionItem(RunItemBase[TResponseInputItem]):
     """Represents a compaction item from responses.compact."""
 
     type: Literal["compaction_item"] = "compaction_item"
-    # A filter can change the history before this summary without changing
-    # the summary itself. Only the SDK needs this replay constraint.
-    _preserve_prefix: bool = field(default=False, kw_only=True, repr=False, compare=False)
 
     def to_input_item(self) -> TResponseInputItem:
         """Converts this item into an input item suitable for passing to the model."""
@@ -727,6 +721,7 @@ class _StreamResponseControl:
 
     checkpoint_reason: str | None = None
     end_turn: bool | None = None
+    rejected: bool = False
 
 
 @pydantic.dataclasses.dataclass

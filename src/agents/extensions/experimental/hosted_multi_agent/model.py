@@ -31,7 +31,7 @@ from ....exceptions import UserError
 from ....handoffs import Handoff
 from ....items import TResponseInputItem
 from ....model_settings import ModelSettings
-from ....models._plugins import bundled_plugin
+from ....models._persistent_reasoning import reject_persistent_reasoning
 from ....models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
@@ -394,7 +394,7 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         tools: list[Tool],
         handoffs: list[Handoff],
     ) -> None:
-        bundled_plugin.reject_unsupported_settings(model_settings)
+        reject_persistent_reasoning(model_settings)
         if handoffs:
             raise UserError(
                 "OpenAI hosted multi-agent cannot be combined with SDK handoffs. "
@@ -577,11 +577,6 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         await self._close_active_response()
         self._request_lock = None
         self._request_lock_loop_ref = None
-
-    def _live_input_mode(self) -> Literal["queue", "defer"]:
-        # An open hosted response can only receive tool outputs. Let remote
-        # work settle before starting a new response with the user's text.
-        return "defer" if self._active_response is not None else "queue"
 
     async def _cleanup_on_run_end(self, owner: object) -> None:
         active = self._active_response
