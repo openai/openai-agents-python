@@ -483,9 +483,12 @@ jobs:
       - name: Install dependencies
         if: steps.changes.outputs.run == 'true'
         run: uv sync --all-extras --all-packages --group dev
-      - name: Run tests
+      - name: Run parallel tests
         if: steps.changes.outputs.run == 'true'
-        run: uv run pytest
+        run: uv run pytest -n auto --maxprocesses=9 --dist worksteal -m "not serial"
+      - name: Run serial tests
+        if: steps.changes.outputs.run == 'true'
+        run: uv run python .github/scripts/run_serial_tests.py
       - name: Skip tests
         if: steps.changes.outputs.run != 'true'
         run: echo "Skipping tests for non-code changes."
