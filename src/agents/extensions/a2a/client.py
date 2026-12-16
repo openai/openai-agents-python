@@ -24,6 +24,7 @@ from a2a.types import (
     Task,
     TaskState,
 )
+from google.protobuf import struct_pb2
 from google.protobuf.json_format import MessageToDict, ParseDict
 from google.protobuf.message import Message as Protobuf
 
@@ -213,7 +214,7 @@ class _Operation:
             card.CopyFrom(self.client._card)
         else:
             data = await self._fetch(self.client._card_url, client=self.client._card_http)
-            ParseDict(data, card, ignore_unknown_fields=True)
+            _parse_response(data, card)
             self.client._validate(card)
         return card
 
@@ -268,7 +269,8 @@ class _Operation:
         role = message["role"]
         if role != "ROLE_AGENT" and not (type(role) is int and role == Role.ROLE_AGENT):
             raise ValueError
-        reply = ParseDict(message, Message(), ignore_unknown_fields=True)
+        reply = Message()
+        _parse_response(message, reply)
         if (
             not reply.message_id.strip()
             or (reply.context_id and not reply.context_id.strip())
@@ -280,12 +282,79 @@ class _Operation:
         return reply
 
 
+def _parse_json_container(
+    data: dict[str, Any] | list[Any], target: struct_pb2.Struct | struct_pb2.Value
+) -> None:
+    # Populate containers in place so a peer's key is never part of a descendant's diagnostic path.
+    if isinstance(data, dict):
+        obj = target if isinstance(target, struct_pb2.Struct) else target.struct_value
+        obj.SetInParent()
+        for key, value in data.items():
+            if isinstance(value, (dict, list)):
+                _parse_json_container(value, obj.fields[key])
+            else:
+                obj[key] = value
+    elif isinstance(target, struct_pb2.Value):
+        items = target.list_value
+        items.SetInParent()
+        for value in data:
+            if isinstance(value, (dict, list)):
+                _parse_json_container(value, items.values.add())
+            else:
+                items.append(value)
+    else:
+        raise ValueError
+
+
+def _parse_response(data: object, message: Protobuf) -> None:
+    if not isinstance(data, dict):
+        ParseDict(data, message, ignore_unknown_fields=True)
+        return
+
+    # Empty containers preserve protobuf's field and oneof checks without carrying ancestor keys.
+    fields = {field.json_name: field for field in message.DESCRIPTOR.fields}
+    nested: list[tuple[str, Any]] = []
+    for name, value in data.items():
+        field = fields.get(name) or message.DESCRIPTOR.fields_by_name.get(name)
+        if field is None or field.message_type is None:
+            continue
+        child = field.message_type
+        if child.GetOptions().map_entry and child.fields_by_name["value"].message_type is None:
+            continue
+        if isinstance(value, (dict, list)):
+            nested.append((field.name, value))
+            data[name] = {} if isinstance(value, dict) else []
+        elif value is None and any(previous == field.name for previous, _ in nested):
+            # Only replay a clear that supersedes an already deferred field spelling.
+            nested.append((field.name, None))
+
+    ParseDict(data, message, ignore_unknown_fields=True)
+    # A later field spelling can replace or clear an earlier map or repeated field.
+    for name, value in nested:
+        message.ClearField(name)
+        if value is None:
+            continue
+        target = getattr(message, name)
+        if isinstance(target, (struct_pb2.Struct, struct_pb2.Value)):
+            _parse_json_container(value, target)
+        elif isinstance(target, Protobuf):
+            target.SetInParent()
+            _parse_response(value, target)
+        elif isinstance(value, list):
+            for item in value:
+                _parse_response(item, target.add())
+        else:
+            for key, item in value.items():
+                _parse_response(item, target[key])
+
+
 def _parse_task(data: dict[str, Any], task_id: str, context_id: str) -> Task:
     # Protobuf can truncate fractional JSON numbers to a valid enum before a continuation.
     state = data["status"]["state"]
     if state not in TaskState.keys() and not (type(state) is int and state in TaskState.values()):
         raise ValueError
-    task = ParseDict(data, Task(), ignore_unknown_fields=True)
+    task = Task()
+    _parse_response(data, task)
     if (
         not task.id.strip()
         or (task.context_id and not task.context_id.strip())
