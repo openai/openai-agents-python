@@ -2122,11 +2122,8 @@ async def test_transport_failure_preserves_only_the_retry_signals(
                     else '{"id":"argument-marker","created_at":' + "9" * 400 + "}"
                 )
             else:
-                value = (
-                    "[" * 12000 + "0" + "]" * 12000
-                    if failure == "deep"
-                    else "9" * (digit_limit + 1)
-                )
+                # Leave the arrays open so decoding fails even if the parser accepts this depth.
+                value = "[" * 12_000 + "0" if failure == "deep" else "9" * (digit_limit + 1)
                 wire = '{"argument-marker":' + value + "}"
             return httpx2.Response(
                 200,

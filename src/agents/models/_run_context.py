@@ -54,7 +54,8 @@ class _ModelResponseCheck(Protocol):
     websocket_response_started: bool
     response_completed: bool
 
-    async def before_send(self) -> None: ...
+    async def before_send(self) -> None:
+        """Recheck permission just before the adapter sends this request."""
 
     def check_stream_id(self, event: object) -> None: ...
 

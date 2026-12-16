@@ -222,7 +222,8 @@ async def test_long_case_bounds_context_and_retries_only_uncovered_notes(tmp_pat
     latest = await assistant.summarize(USER, model=retry)
     assert json.loads(retry.calls[0].input[0]["content"])["notes"] == ["note 32", "note 33"]
     assert latest and latest.through == 34 and latest.source_ids == tuple(map(str, range(34)))
-    assert latest == await Assistant(tmp_path / "state").summary(USER)
+    restored = await Assistant(tmp_path / "state").summary(USER)
+    assert restored == latest
 
 
 async def test_an_oversized_summary_preserves_the_previous_coverage(tmp_path: Path) -> None:

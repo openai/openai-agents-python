@@ -526,12 +526,14 @@ async def test_cancelled_worker_stops_after_a_callback_returns(host: Host, phase
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(host.sent) == int(phase == "deliver")
-    assert not await host.open().unresolved(OWNER)
+    unresolved = await host.open().unresolved(OWNER)
+    assert not unresolved
     await host.drain()
     assert sorted(d.occurrence_id for d in host.sent) == sorted(
         [first.occurrence_id, second.occurrence_id]
     )
-    assert all(check.state == "delivered" for check in await host.open().checks(OWNER))
+    checks = await host.open().checks(OWNER)
+    assert all(check.state == "delivered" for check in checks)
 
 
 async def test_cancel_during_evaluation_discards_the_proposal_before_authorization(
@@ -817,7 +819,8 @@ async def test_pre_send_failure_defers_without_starving_other_work(host: Host) -
     early = await host.drain()
     assert not early
     host.now = fresh.due_at
-    assert await host.drain() == [
+    deliveries = await host.drain()
+    assert deliveries == [
         Outcome(fresh.occurrence_id, "delivered"),
         Outcome(scheduled[0].occurrence_id, "delivered"),
     ]
@@ -840,10 +843,12 @@ async def test_held_delivery_discovery_lists_each_owner_once_without_payloads(ho
         authorize=authorize, evaluate=host.evaluate, deliver=uncertain
     )
     assert [o.state for o in outcomes] == ["uncertain"] * 3
-    assert await host.open().unresolved_scopes() == [NEIGHBOR, OWNER]
+    scopes = await host.open().unresolved_scopes()
+    assert scopes == [NEIGHBOR, OWNER]
     for held in await host.assistant.unresolved(OWNER):
         await host.assistant.reconcile(OWNER, held, delivered=True)
-    assert await host.open().unresolved_scopes() == [NEIGHBOR]
+    remaining = await host.open().unresolved_scopes()
+    assert remaining == [NEIGHBOR]
 
 
 @pytest.mark.parametrize("field", ["owner", "attempt", "condition", "future_revision"])
@@ -868,7 +873,8 @@ async def test_restored_delivery_must_match_its_row(host: Host, field: str) -> N
     with closing(sqlite3.connect(host.path)) as db, db:
         db.execute("UPDATE checks SET delivery=?", (json.dumps(data),))
 
-    assert await host.open().unresolved_scopes() == [OWNER]
+    scopes = await host.open().unresolved_scopes()
+    assert scopes == [OWNER]
     with pytest.raises(sqlite3.DatabaseError) as caught:
         await host.open().unresolved(OWNER)
     assert_redacted(caught.value, "stored-marker")
@@ -896,7 +902,8 @@ async def test_pending_check_cannot_overwrite_a_restored_reservation(host: Host)
     assert not host.authorizations and not host.sent
     with closing(sqlite3.connect(host.path)) as db, db:
         db.execute("UPDATE checks SET state='uncertain'")
-    assert await host.open().unresolved(OWNER) == [held]
+    unresolved = await host.open().unresolved(OWNER)
+    assert unresolved == [held]
 
 
 @pytest.mark.parametrize("record", ["check", "profile", "missing_profile", "future_turn"])
@@ -964,10 +971,13 @@ async def test_repeated_cancellation_during_delivery_drops_the_message_and_holds
             assert frame.f_code is not deliver.__code__
         error = error.__context__
 
-    assert (await host.open().checks(OWNER))[0].state == "uncertain"
-    assert not await host.drain()
+    checks = await host.open().checks(OWNER)
+    assert checks[0].state == "uncertain"
+    repeated = await host.drain()
+    assert not repeated
     assert len(host.sent) == 1
-    assert await host.open().unresolved(OWNER) == host.sent
+    unresolved = await host.open().unresolved(OWNER)
+    assert unresolved == host.sent
 
 
 @pytest.mark.parametrize("confirmed", [True, False])
