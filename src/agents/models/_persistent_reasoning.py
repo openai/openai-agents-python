@@ -15,6 +15,9 @@ from ..items import InputItem, ProviderItem, RunItem, TResponseInputItem
 
 if TYPE_CHECKING:
     from openai.types.responses import Response, ResponseIncludable, ResponseOutputItem, ToolParam
+    from openai.types.responses.response_configuration_update_item_param_param import (
+        Reasoning as PersistentReasoningConfig,
+    )
 
     from ..memory.session import Session
     from ..model_settings import ModelSettings
@@ -71,13 +74,18 @@ def restore_output(raw: Mapping[str, Any]) -> dict[str, Any]:
     return dict(raw)
 
 
+def persistent_reasoning_config() -> PersistentReasoningConfig:
+    """Build a fresh deadline for both the initial request and explicit renewal."""
+    return {"experimental": {"persistent": {"deadline": "24h"}}}
+
+
 def request_settings(settings: ModelSettings) -> ModelSettings:
     """Convert the SDK opt-in to native request settings without changing the agent."""
     if not settings.persistent_reasoning:
         return settings
     reasoning = settings.reasoning.model_dump(exclude_none=True) if settings.reasoning else {}
     reasoning.pop("effort", None)
-    reasoning["experimental"] = {"persistent": {"deadline": "24h"}}
+    reasoning.update(persistent_reasoning_config())
     return replace(
         settings, reasoning=Reasoning.model_validate(reasoning), persistent_reasoning=None
     )
@@ -104,8 +112,7 @@ def has_provider_history(
 ) -> bool:
     """Detect timing history before sending any input to an incompatible store."""
     return any(
-        isinstance(item, ProviderItem)
-        or (isinstance(item, InputItem) and is_timing_input(item.raw_item))
+        isinstance(item, (ProviderItem, InputItem)) and is_timing_input(item.raw_item)
         for item in reversed(history)
     ) or (
         not isinstance(original_input, str)
@@ -142,12 +149,30 @@ def response_end_turn(response: Response, settings: ModelSettings) -> bool | Non
     return None
 
 
+def _unfinished_call(item: ResponseOutputItem) -> bool:
+    # A completed response can still contain an unfinished request for a local action.
+    if item.type in {"function_call", "custom_tool_call"}:
+        return getattr(item, "status", None) not in (None, "completed")
+    return (
+        item.type
+        in {
+            "apply_patch_call",
+            "computer_call",
+            "local_shell_call",
+            "shell_call",
+            "tool_search_call",
+        }
+        and getattr(item, "status", None) != "completed"
+    )
+
+
 def is_completion(response: Response) -> bool:
     """An explicit failure or nonterminal status cannot confirm a tool call."""
     return (
         response.status in (None, "completed")
         and response.error is None
         and response.incomplete_details is None
+        and not any(_unfinished_call(item) for item in response.output)
     )
 
 
@@ -231,6 +256,7 @@ class StreamedOutput:
         if (
             type(index) is not int
             or index < 0
+            or _unfinished_call(event.item)
             or self._items.setdefault(index, event.item) != event.item
             or (key is not None and self._indices.setdefault(key, index) != index)
         ):
@@ -280,7 +306,7 @@ class StreamedOutput:
                 return None
             previous = index
             done = output.get(index)
-            # Either copy may omit encrypted reasoning. All other fields must agree.
+            # Either copy may omit encrypted reasoning or a completed function status.
             if isinstance(item, responses.ResponseReasoningItem) and isinstance(
                 done, responses.ResponseReasoningItem
             ):
@@ -288,6 +314,13 @@ class StreamedOutput:
                     item = item.model_copy(update={"encrypted_content": done.encrypted_content})
                 elif item.encrypted_content and not done.encrypted_content:
                     done = done.model_copy(update={"encrypted_content": item.encrypted_content})
+            elif isinstance(item, responses.ResponseFunctionToolCall) and isinstance(
+                done, responses.ResponseFunctionToolCall
+            ):
+                # Unfinished calls have already failed validation. Keep the terminal
+                # representation when only the optional status differs.
+                if done.status != item.status:
+                    done = done.model_copy(update={"status": item.status})
             if done is not None and done != item:
                 return None
             output[index] = item

@@ -3680,7 +3680,7 @@ def test_repository_release_policy_declares_v020_contract_surfaces() -> None:
         {
             "class_name": "RunState",
             "module": "agents.run_state",
-            "names": ["pending_input"],
+            "names": ["pending_input", "checkpoint_reason", "has_remaining_turns"],
         },
         {
             "class_name": "RetryPolicyContext",

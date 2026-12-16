@@ -59,7 +59,7 @@ from . import _debug
 from ._tool_identity import FunctionToolLookupKey, get_function_tool_lookup_key, tool_trace_name
 from .exceptions import AgentsException, ModelBehaviorError, UserError, _mark_error_data_redacted
 from .logger import logger
-from .models._response_output import ModelResponseOutputs
+from .models._response_output import ModelOutputItem, ModelResponseOutputs
 from .tool import (
     ToolOrigin,
     ToolOutputFileContent,
@@ -768,7 +768,7 @@ class ModelResponse:
 
 class ItemHelpers:
     @classmethod
-    def extract_last_content(cls, message: TResponseOutputItem) -> str:
+    def extract_last_content(cls, message: ModelOutputItem) -> str:
         """Extracts the last text content or refusal from a message."""
         if not isinstance(message, ResponseOutputMessage):
             return ""
@@ -793,7 +793,7 @@ class ItemHelpers:
             raise ModelBehaviorError(f"Unexpected content type: {type(last_content)}")
 
     @classmethod
-    def extract_last_text(cls, message: TResponseOutputItem) -> str | None:
+    def extract_last_text(cls, message: ModelOutputItem) -> str | None:
         """Extracts the last text content from a message, if any. Ignores refusals."""
         if isinstance(message, ResponseOutputMessage):
             if not message.content:
@@ -805,7 +805,7 @@ class ItemHelpers:
         return None
 
     @classmethod
-    def extract_text(cls, message: TResponseOutputItem) -> str | None:
+    def extract_text(cls, message: ModelOutputItem) -> str | None:
         """Extracts all text content from a message, if any. Ignores refusals."""
         if not isinstance(message, ResponseOutputMessage):
             return None
@@ -825,7 +825,7 @@ class ItemHelpers:
         return text or None
 
     @classmethod
-    def extract_refusal(cls, message: TResponseOutputItem) -> str | None:
+    def extract_refusal(cls, message: ModelOutputItem) -> str | None:
         """Extracts refusal content from a message, if any."""
         if not isinstance(message, ResponseOutputMessage):
             return None

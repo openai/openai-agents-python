@@ -108,6 +108,7 @@ from ._persistent_reasoning import (
     configure_request,
     has_persistent_reasoning,
     is_completion,
+    persistent_reasoning_config,
     request_settings,
     response_end_turn,
 )
@@ -533,6 +534,18 @@ class OpenAIResponsesModel(Model):
     Implementation of `Model` that uses the OpenAI Responses API.
     """
 
+    @staticmethod
+    def persistent_reasoning_update() -> TResponseInputItem:
+        """Build a fresh configuration update to start another 24-hour reasoning window.
+
+        After a reasoning deadline expires, stage the update with
+        `state.add_input([OpenAIResponsesModel.persistent_reasoning_update()])` and
+        resume the state with the original turn budget. The runner checks the staged
+        input with the configured input guardrails before the next request. If you
+        add only this update, the guardrails receive no user message.
+        """
+        return {"type": "configuration_update", "reasoning": persistent_reasoning_config()}
+
     def __init__(
         self,
         model: str | ChatModel,
@@ -797,10 +810,8 @@ class OpenAIResponsesModel(Model):
                                 _mark_transport_request_without_usage(chunk.response)
                             end_turn = response_end_turn(chunk.response, model_settings)
                             if checkpoint or end_turn is False:
-                                object.__setattr__(
-                                    chunk,
-                                    "_agents_control",
-                                    _StreamResponseControl(checkpoint, end_turn),
+                                chunk = Model.with_turn_decision(
+                                    chunk, end_turn=end_turn, checkpoint_reason=checkpoint
                                 )
                             final_response = chunk.response
                             if (
@@ -826,7 +837,7 @@ class OpenAIResponsesModel(Model):
                             "response.failed",
                             "response.incomplete",
                         }:
-                            if isinstance(chunk, ResponseCompletedEvent):
+                            if isinstance(chunk, (ResponseCompletedEvent, ResponseIncompleteEvent)):
                                 # Expose the original frame without accepting its output.
                                 object.__setattr__(
                                     chunk, "_agents_control", _StreamResponseControl(rejected=True)

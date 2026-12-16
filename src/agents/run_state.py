@@ -258,7 +258,7 @@ def _uses_local_mcp_approval(agent: Agent[Any]) -> bool:
 # 1. Keep schema versions shipped in releases readable.
 # 2. Unreleased schema versions may be renumbered or squashed before release when their
 #    intermediate snapshots are intentionally unsupported.
-# 3. Keep the default writer compatible unless the agent graph requires local MCP approvals.
+# 3. Keep the default writer compatible unless a run needs local MCP approvals or provider items.
 # 4. Forward compatibility is intentionally fail-fast (older SDKs reject newer or unsupported
 #    versions).
 # The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
@@ -331,7 +331,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
-    "1.28": "Preserves provider timing items, checkpoints and pending response decisions.",
+    "1.28": "Preserves provider timing items, active checkpoints and response turn decisions.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -890,7 +890,7 @@ class RunState(Generic[TContext, TAgent]):
     items, approval state, and optional server-managed conversation identifiers.
 
     Saves use schema 1.26 by default. Local MCP approval policies require 1.27.
-    Provider timing items, checkpoints and pending response decisions require 1.28,
+    Provider timing items, checkpoints and response turn decisions require 1.28,
     even when only a nested run needs them. Route these saves to compatible workers.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
@@ -1122,6 +1122,11 @@ class RunState(Generic[TContext, TAgent]):
         return None
 
     @property
+    def has_remaining_turns(self) -> bool:
+        """Return whether the turn limit allows another model call."""
+        return self._max_turns is None or self._current_turn < self._max_turns
+
+    @property
     def pending_input(self) -> list[TResponseInputItem]:
         """Return a copy of input currently staged for the next resumed model call."""
         return copy.deepcopy(self._pending_input)
@@ -1137,7 +1142,7 @@ class RunState(Generic[TContext, TAgent]):
 
         if not isinstance(self._current_step, NextStepInterruption | NextStepRunAgain):
             raise UserError("Cannot add input to a terminal RunState")
-        if self._max_turns is not None and self._current_turn >= self._max_turns:
+        if not self.has_remaining_turns:
             raise UserError("Cannot add input to a RunState with no remaining model turns")
         if isinstance(self._current_step, NextStepInterruption):
             if self._current_step.response_accepted:
@@ -1725,8 +1730,9 @@ class RunState(Generic[TContext, TAgent]):
 
     def _serialize_model_responses(self) -> list[dict[str, Any]]:
         """Serialize model responses."""
-        responses: list[dict[str, Any]] = [
-            {
+        responses: list[dict[str, Any]] = []
+        for resp in self._model_responses:
+            response: dict[str, Any] = {
                 "usage": serialize_usage(resp.usage),
                 # Provider records use wire keys such as text.format.schema, not schema_.
                 "output": [
@@ -1738,17 +1744,11 @@ class RunState(Generic[TContext, TAgent]):
                 "response_id": resp.response_id,
                 "request_id": resp.request_id,
             }
-            for resp in self._model_responses
-        ]
-        # A failed hook can leave an accepted response awaiting local processing.
-        if responses and getattr(self._current_step, "response_accepted", False):
-            last = self._model_responses[-1]
-            if last.end_turn is False:
-                responses[-1]["end_turn"] = False
-            if last.checkpoint_reason:
-                responses[-1]["checkpoint_reason"] = last.checkpoint_reason
-        elif responses and self.checkpoint_reason:
-            responses[-1]["checkpoint_reason"] = self.checkpoint_reason
+            if resp.end_turn is not None:
+                response["end_turn"] = resp.end_turn
+            if resp.checkpoint_reason is not None:
+                response["checkpoint_reason"] = resp.checkpoint_reason
+            responses.append(response)
         return responses
 
     def _serialize_input(self, input: str | list[Any]) -> str | list[Any]:
@@ -2397,7 +2397,10 @@ class RunState(Generic[TContext, TAgent]):
         )
 
         if isinstance(self._current_step, NextStepRunAgain):
-            return {"type": "next_step_run_again"}
+            step = {"type": "next_step_run_again"}
+            if self._current_step.checkpoint_reason is not None:
+                step["checkpoint_reason"] = self._current_step.checkpoint_reason
+            return step
 
         if self._current_step is None or not isinstance(self._current_step, NextStepInterruption):
             return None
@@ -4478,6 +4481,9 @@ def _has_provider_items(saved: Mapping[str, Any]) -> bool:
         for child in _nested_run_states(saved)
     ):
         return True
+    step = saved.get("current_step")
+    if isinstance(step, Mapping) and "checkpoint_reason" in step:
+        return True
     responses = saved.get("model_responses")
     if isinstance(responses, list) and any(
         isinstance(response, Mapping)
@@ -5052,9 +5058,9 @@ async def _build_run_state_from_json(
     if current_step_data and current_step_data.get("type") == "next_step_run_again":
         from .run_internal.run_steps import NextStepRunAgain
 
-        last = state._model_responses[-1] if state._model_responses else None
+        # The last response can still describe a checkpoint the caller already resumed.
         state._current_step = NextStepRunAgain(
-            checkpoint_reason=last.checkpoint_reason if last else None
+            checkpoint_reason=current_step_data.get("checkpoint_reason")
         )
     elif current_step_data and current_step_data.get("type") == "next_step_interruption":
         interruptions: list[ToolApprovalItem] = []
