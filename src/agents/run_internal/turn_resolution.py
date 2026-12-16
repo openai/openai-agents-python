@@ -3852,6 +3852,9 @@ def process_model_response(
                 tool_name=server.name,
                 agent_name=agent.name,
             )
+            if checked:
+                # Preflight drops duplicates by object identity. Keep repeated references distinct.
+                output = output.model_copy()
             items.append(MCPApprovalRequestItem(raw_item=output, agent=agent))
             mcp_approval_requests.append(
                 ToolRunMCPApprovalRequest(

@@ -727,6 +727,10 @@ async def test_unreplayed_result_reserves_its_id(tmp_path: Path, reuse: str) -> 
         ("changed_arguments", True),
         ("changed_call", False),
         ("call_before_request", False),
+        ("pending_call", False),
+        ("pending_call", True),
+        ("repeated_call", False),
+        ("repeated_later", True),
         ("denied_call", True),
         ("denied_failure", False),
         ("approved", False),
@@ -745,7 +749,7 @@ async def test_hosted_approval_reserves_its_invocation_id(
 
     def approve(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
         effects.append("approval")
-        return {"approve": case not in ("denied_call", "denied_failure")}
+        return {"approve": case not in ("pending_call", "denied_call", "denied_failure")}
 
     hosted = HostedMCPTool(
         tool_config={
@@ -798,6 +802,18 @@ async def test_hosted_approval_reserves_its_invocation_id(
         )
         if case == "call_before_request":
             steps = [[call, request, sibling]]
+        elif case == "pending_call":
+            steps = [[request, call, sibling]]
+        elif case == "denied_call":
+            # A scripted model may reuse the very same object for equivalent siblings.
+            steps = [[request, request], [call, sibling]]
+        elif case in ("repeated_call", "repeated_later"):
+            second = call.model_copy(update={"id": "second-call"})
+            if case == "repeated_later":
+                other = request.model_copy(update={"id": "another"})
+                steps = [[request], [call, other], [second, sibling]]
+            else:
+                steps = [[request], [call, second, sibling]]
         else:
             # Equivalent siblings ask only once, even if the next response conflicts.
             equivalent = request.model_copy(update={"arguments": r'{"r\u0061te": 1.0}'})
@@ -808,10 +824,15 @@ async def test_hosted_approval_reserves_its_invocation_id(
         [get_exact_output_stream_step(batch) for batch in steps] if stream else steps
     )
     agent = Agent(name="Worker", model=model, tools=[record, hosted])
+    announced: list[str] = []
+
+    def observe(payload: Any) -> None:
+        event = payload["event"]
+        if event.type == "run_item_stream_event" and event.name == "mcp_approval_requested":
+            announced.append(event.item.raw_item.id)
+
     if stream:
-        child = agent.as_tool(
-            "lookup", "Look up", on_stream=lambda _: None, failure_error_function=None
-        )
+        child = agent.as_tool("lookup", "Look up", on_stream=observe, failure_error_function=None)
         parent = ScriptedModel(
             [
                 [function_call("lookup", {"input": "go"}, call_id="child")],
@@ -839,7 +860,11 @@ async def test_hosted_approval_reserves_its_invocation_id(
         "approval_first": ["approval"],
         "changed_call": ["approval"],
         "denied_call": ["approval"],
+        "repeated_call": ["approval"],
+        "repeated_later": ["approval", "approval"],
     }.get(case, [])
+    if case == "denied_call":
+        assert announced == [request.id]
     assert not await app.history(OWNER, "chat")
 
 

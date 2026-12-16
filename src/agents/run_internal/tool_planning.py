@@ -400,31 +400,34 @@ def _check_mcp_call_references(response: ModelResponse, existing_items: Sequence
     if not linked:
         return
 
-    requests = {
-        item.raw_item.id: item.raw_item
-        for item in existing_items
-        if isinstance(item, MCPApprovalRequestItem)
-    }
+    requests: dict[str, McpApprovalRequest] = {}
+    approved: set[str] = set()
+    reported: set[str] = set()
+    for item in existing_items:
+        if isinstance(item, MCPApprovalRequestItem):
+            requests[item.raw_item.id] = item.raw_item
+        elif isinstance(item, MCPApprovalResponseItem) and item.raw_item["approve"]:
+            approved.add(item.raw_item["approval_request_id"])
+        elif isinstance(item, ToolCallItem) and isinstance(item.raw_item, McpCall):
+            if item.raw_item.approval_request_id is not None:
+                reported.add(item.raw_item.approval_request_id)
     requests.update(
         (item.id, item) for item in response.output if isinstance(item, McpApprovalRequest)
     )
-    denied = {
-        item.raw_item["approval_request_id"]
-        for item in existing_items
-        if isinstance(item, MCPApprovalResponseItem) and not item.raw_item["approve"]
-    }
     for request_id, call in linked:
         request = requests.get(request_id)
         if request is None:
             # A provider can reference an approval outside this run.
             continue
         if (
-            call.server_label != request.server_label
+            request_id in reported
+            or call.server_label != request.server_label
             or call.name != request.name
             or not _same_stream_arguments(request.arguments, call.arguments, allow_repair=False)
-            or (request_id in denied and _stream_status(call) != "failed")
+            or (request_id not in approved and _stream_status(call) != "failed")
         ):
             raise ModelBehaviorError("The hosted MCP call conflicts with its approval.")
+        reported.add(request_id)
 
 
 def _checked_provider_results(

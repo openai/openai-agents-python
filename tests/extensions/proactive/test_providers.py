@@ -4380,6 +4380,11 @@ async def test_agent_tool_checks_completion_before_running_a_child_action(
         ("terminal_missing_part", False, False),
         ("terminal_untyped_part", True, False),
         ("terminal_search_to_function", True, False),
+        ("terminal_search_progress", False, False),
+        ("terminal_mcp_fragment", True, False),
+        ("terminal_text_fragment", False, False),
+        ("terminal_tools_snapshot", True, False),
+        ("terminal_hosted_progress", True, True),
         ("terminal_hosted", False, True),
         ("terminal_hosted_formatting", False, True),
         ("terminal_hosted_fallback", True, True),
@@ -4560,6 +4565,12 @@ async def test_child_stream_requires_one_consistent_tool_completion(
             {**position, "type": "response.content_part.done", "content_index": 0, "part": None}
         ],
         "terminal_search_to_function": [{**position, "type": "response.web_search_call.completed"}],
+        "terminal_search_progress": [{**position, "type": "response.web_search_call.in_progress"}],
+        "terminal_mcp_fragment": [{**delta, "type": "response.mcp_call_arguments.delta"}, done],
+        "terminal_text_fragment": [
+            {**delta, "type": "response.output_text.delta", "content_index": 0, "logprobs": []},
+            done,
+        ],
         "terminal_bad_caller": [{**added, "item": {**added["item"], "caller": "program"}}],
         "terminal_late_target": [
             done,
@@ -4631,6 +4642,10 @@ async def test_child_stream_requires_one_consistent_tool_completion(
     variants["terminal_added_incomplete"] = [{**added, "item": incomplete}, done]
     variants["terminal_snapshot_incomplete"] = [
         {**snapshot, "response": {**terminal, "status": "in_progress", "output": [incomplete]}}
+    ]
+    tools_item = {"type": "additional_tools", "id": "extra", "role": "assistant", "tools": []}
+    variants["terminal_tools_snapshot"] = [
+        {**snapshot, "response": {**terminal, "status": "in_progress", "output": [tools_item]}}
     ]
     variants["snapshot_fallback"] = [done, snapshot]
     if case.endswith(("snapshot_gap", "snapshot_complete")):
@@ -4778,6 +4793,12 @@ async def test_child_stream_requires_one_consistent_tool_completion(
                 }
             variants[case] = [
                 {"type": "response.in_progress", "response": {**terminal, "output": [call, hosted]}}
+            ]
+        if case == "terminal_hosted_progress":
+            # The provider can replace the provisional ID, but not the tool family.
+            variants[case] = [
+                done,
+                {"type": "response.mcp_call.in_progress", "output_index": 1, "item_id": "early"},
             ]
         if case.endswith(("_completed", "_failed", "_moved")):
             variants[case] = [

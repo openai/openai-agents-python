@@ -800,6 +800,9 @@ def _stream_target(item: BaseModel, kind: str) -> dict[str, str]:
         or kind.endswith(("_call", "_output"))
         or kind in ("program", "mcp_list_tools", "mcp_approval_response")
     ):
+        # Bind concrete output items and their progress events, not response-level events.
+        if getattr(item, "type", None) == kind or kind in ("message", "reasoning", "compaction"):
+            return {"type": kind}
         return {}
     # The client stores fields outside its schema separately from declared fields.
     fields = (item.model_extra or {}) | vars(item)
@@ -1103,11 +1106,11 @@ class _CheckedStreamOutput:
             item = None
             kind = _stream_item_type(event)
             target = _stream_target(event, kind)
-        # Bare deltas can be provisional. A named route must have a position.
+        # A progress event fixes the item type, not its provisional ID or input.
         command = family == "response.shell_call_command" or (
             event.type == "response.shell_call_output_content.delta"
         )
-        binds_target = item is not None or command or bool(target and target.keys() != {"type"})
+        binds_target = item is not None or bool(target)
         # Item completions also arrive independently of output_item.done.
         # Audio and steering events have no output position.
         completion = (
@@ -1255,6 +1258,9 @@ class _CheckedStreamOutput:
                     self.incomplete = True
                     return
             for index, announced in self._targets.items():
+                # A trailing draft can disappear. Completed items and parts are checked below.
+                if index >= len(response.output) and announced["type"] in ("message", "reasoning"):
+                    continue
                 item = response.output[index]
                 target = _stream_target(item, item.type)
                 if index in self._items and target != announced:
