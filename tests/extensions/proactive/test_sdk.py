@@ -10,7 +10,14 @@ from typing import Any, Literal, cast
 import httpx2
 import pytest
 from openai import AsyncOpenAI
-from openai.types.responses import ResponseFileSearchToolCall, ResponseToolSearchOutputItem
+from openai.types.responses import (
+    ResponseCompactionItem,
+    ResponseCompletedEvent,
+    ResponseFileSearchToolCall,
+    ResponseOutputItemAddedEvent,
+    ResponseOutputItemDoneEvent,
+    ResponseToolSearchOutputItem,
+)
 from pydantic import BaseModel
 
 from agents import (
@@ -852,6 +859,50 @@ async def test_child_program_must_finish_before_returning_tool_output(
             await turn
         assert not extracted
         assert len(parent.calls) == 1
+
+
+@pytest.mark.parametrize("case", ["changed", "same", "provisional", "ordinary"])
+async def test_streamed_child_preserves_completed_compaction(case: str) -> None:
+    item = ResponseCompactionItem(type="compaction", id="comp-1", encrypted_content="first")
+    announced = (
+        ResponseOutputItemAddedEvent(
+            type="response.output_item.added", sequence_number=0, output_index=0, item=item
+        )
+        if case == "provisional"
+        else ResponseOutputItemDoneEvent(
+            type="response.output_item.done", sequence_number=0, output_index=0, item=item
+        )
+    )
+    final = ResponseCompactionItem(
+        type="compaction",
+        id=item.id,
+        encrypted_content="first" if case == "same" else "second",
+        created_by="server",
+    )
+    terminal = ResponseCompletedEvent(
+        type="response.completed",
+        sequence_number=1,
+        response=get_response_obj([final, function_call("read_note", {}, call_id="read")]),
+    )
+    model = ScriptedModel([ModelStep.stream([announced, terminal]), [assistant_message("ready")]])
+    child = Agent(name="Reader", model=model, tools=[read_note]).as_tool(
+        "ask", "Read a note", on_stream=lambda _: None, failure_error_function=None
+    )
+    parent = ScriptedModel(
+        [[function_call("ask", {"input": "read"}, call_id="ask")], [assistant_message("done")]]
+    )
+    agent = Agent(name="Parent", model=parent, tools=[child])
+    if case == "ordinary":
+        assert (await Runner.run(agent, "go")).final_output == "done"
+    else:
+        with pytest.raises(TurnRejected) if case == "changed" else nullcontext():
+            assert await run_text(
+                agent, "go", history=[], session_id="chat", view={}, tools=[]
+            ) == ("done", True)
+    if case == "changed":
+        assert len(model.calls) == len(parent.calls) == 1
+    else:
+        assert final.model_dump(exclude={"created_by"}) in model.calls[1].input
 
 
 @pytest.mark.parametrize("stream", [False, True])

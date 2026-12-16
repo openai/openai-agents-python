@@ -870,10 +870,10 @@ def _stream_status(item: ResponseOutputItem, *, default: str | None = "completed
 
 def _stream_call_identity(item: ResponseOutputItem) -> tuple[str, str, str] | str | None:
     if not is_tool_invocation_type(item.type):
-        if item.type in ("message", "reasoning", "compaction"):
+        if item.type in ("message", "reasoning"):
             return None
-        # Hosted actions and results have no local invocation digest. Freeze
-        # their declared fields, ignoring transport metadata and optional IDs.
+        # Freeze replayable fields of hosted actions, results and compaction
+        # items, ignoring transport metadata and optional IDs.
         fields = type(item).model_fields.keys() - {"id", "status"}
         if isinstance(item, McpCall):
             # Compare JSON arguments separately so formatting cannot invalidate fallback output.

@@ -76,7 +76,12 @@ from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
-from ..models._run_context import _CheckedModelError, model_run_context, model_run_context_stream
+from ..models._run_context import (
+    _CheckedModelError,
+    get_model_response_check,
+    model_run_context,
+    model_run_context_stream,
+)
 from ..models.fake_id import normalize_response_id
 from ..result import RunResultStreaming
 from ..run_config import ReasoningItemIdPolicy, RunConfig
@@ -100,6 +105,7 @@ from ..tracing.config import include_task_and_turn_spans
 from ..tracing.model_tracing import get_model_tracing_impl
 from ..tracing.span_data import AgentSpanData, TaskSpanData
 from ..usage import (
+    _REQUEST_WITHOUT_USAGE_ATTR,
     Usage,
     _extract_raw_usage_snapshot,
     _requests_for_response_without_usage,
@@ -2452,6 +2458,24 @@ async def start_streaming(
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
 
 
+def _stream_usage(response: Response, settings: ModelSettings) -> Usage:
+    # Rebuilding a terminal event from its public fields drops the adapter's
+    # normalized counters and its private marker for a request without usage.
+    check = get_model_response_check(settings)
+    confirmed = check.usage if check is not None and check.response_completed else None
+    if response.usage:
+        usage = _response_usage_to_usage(response.usage)
+        if confirmed is not None and usage.requests == 1 and not usage.request_usage_entries:
+            # Retry accounting mutates its input. Keep explicit adapter breakdowns intact.
+            return copy.deepcopy(confirmed)
+        return usage
+
+    if check is not None and _REQUEST_WITHOUT_USAGE_ATTR not in vars(response):
+        # A same-named JSON extra is not an adapter's request count.
+        return Usage(requests=confirmed.requests if confirmed is not None else 0)
+    return Usage(requests=_requests_for_response_without_usage(response))
+
+
 @asynccontextmanager
 async def _record_stream_usage_on_error(
     run_usage: Usage, failed_attempts: list[int], reported_usage: dict[int, Usage], *, checked: bool
@@ -2956,13 +2980,7 @@ async def run_single_turn_streamed(
                 # apply_retry_attempt_usage here would drop failed-attempt accounting and diverge
                 # from the non-streaming get_response_with_retry path.
                 usage = apply_retry_attempt_usage(
-                    (
-                        _response_usage_to_usage(terminal_response.usage)
-                        if terminal_response.usage
-                        # Defaults to zero requests, so adapters that fold several provider
-                        # responses into one and report counts separately are not double-counted.
-                        else Usage(requests=_requests_for_response_without_usage(terminal_response))
-                    ),
+                    _stream_usage(terminal_response, model_settings),
                     stream_failed_retry_attempts[0],
                     reported_usage,
                 )

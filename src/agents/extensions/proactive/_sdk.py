@@ -662,7 +662,9 @@ def _check_provider_response(response: object, *, tools: list[Tool] | None = Non
             arguments = from_json(response.arguments.encode("utf-8"), allow_inf_nan=False)
             if not isinstance(arguments, dict):
                 raise TurnRejected("The model returned non-object tool arguments.")
-            data["arguments"] = arguments
+            # Keep the parser's depth and Unicode checks, but let the strict
+            # encoder below see numbers hidden by a later key in the same object.
+            data["arguments"] = json.loads(response.arguments, object_pairs_hook=tuple)
         elif tools is not None and isinstance(response, ResponseCustomToolCall):
             # The SDK consumes editor input as JSON. Registered custom tools own their
             # input format and can accept plain text, including non-JSON patch formats.
@@ -675,7 +677,7 @@ def _check_provider_response(response: object, *, tools: list[Tool] | None = Non
                     ("operation" in payload or "operations" in payload) and len(payload) != 1
                 ):
                     raise TurnRejected("The model returned invalid editor input.")
-                data["input"] = payload
+                data["input"] = json.loads(response.input, object_pairs_hook=tuple)
         json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         raise TurnRejected("The provider returned an invalid response.") from None

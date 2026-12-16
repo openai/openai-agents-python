@@ -52,6 +52,7 @@ from agents import (
     AgentsException,
     ComputerTool,
     FileSearchTool,
+    FunctionTool,
     GuardrailFunctionOutput,
     Model,
     ModelProvider,
@@ -73,6 +74,7 @@ from agents import (
     ToolOutputImage,
     ToolSearchTool,
     TResponseInputItem,
+    Usage,
     UserError,
     function_tool,
     input_guardrail,
@@ -1023,6 +1025,7 @@ async def test_request_overrides_cannot_enable_hosted_delegation(
         "value",
         "child",
         "overflow",
+        "repeated_overflow",
         "metadata",
         "provider_data",
         "search",
@@ -1099,6 +1102,9 @@ async def test_invalid_response_cannot_run_tools_or_expose_the_profile(
             call.update(name="lookup", arguments=json.dumps({"input": marker, "x": float("nan")}))
         elif source == "overflow":
             call["arguments"] = '{"x": 1e999}'
+        elif source == "repeated_overflow":
+            # A tool can inspect all members, not just the last value in the dictionary.
+            call["arguments"] = '{"x": {"delay": 1e999, "delay": 0}}'
         elif source in ("metadata", "provider_data"):
             call[source] = {"score": "overflow-marker"}
         elif source == "search":
@@ -1751,23 +1757,50 @@ async def test_rejected_child_keeps_only_numeric_usage(
     assert "argument-marker" not in repr(vars(error))
 
 
-@pytest.mark.parametrize("status", ["incomplete", "completed"])
-async def test_partial_streamed_call_keeps_terminal_usage_without_dispatch(
-    tmp_path: Path, status: str
-) -> None:
-    reports: list[tuple[int, int]] = []
-    rejected: list[Exception] = []
+class _CopyingResponses(OpenAIResponsesModel):
+    async def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        async for event in super().stream_response(*args, **kwargs):
+            if isinstance(event, ResponseCompletedEvent):
+                event = ResponseCompletedEvent.model_validate_json(event.model_dump_json())
+            yield event
 
-    def report(context: RunContextWrapper[Any], error: Exception) -> str:
-        rejected.append(error)
-        return "unavailable"
+
+async def _parent_usage(tmp_path: Path, child: FunctionTool) -> Usage:
+    reports: list[Usage] = []
 
     class Hooks(RunHooks[Any]):
         async def on_agent_end(
             self, context: AgentHookContext[Any], agent: Agent[Any], output: Any
         ) -> None:
-            assert "argument-marker" not in repr(context.usage)
-            reports.append((context.usage.requests, context.usage.total_tokens))
+            if agent.name == "Parent":
+                reports.append(context.usage)
+
+    parent = ScriptedModel(
+        [[function_call("lookup", {"input": "hi"}, call_id="child")], [assistant_message("done")]]
+    )
+    receipt = await Assistant(tmp_path / "state").run(
+        Agent(name="Parent", model=parent, tools=[child]),
+        "hi",
+        scope=OWNER,
+        channel="chat",
+        request_id="one",
+        hooks=Hooks(),
+    )
+    assert receipt.output == "done"
+    (usage,) = reports
+    return usage
+
+
+@pytest.mark.parametrize("status", ["incomplete", "completed"])
+@pytest.mark.parametrize("adapter", [OpenAIResponsesModel, _CopyingResponses])
+async def test_partial_streamed_call_keeps_terminal_usage_without_dispatch(
+    tmp_path: Path, status: str, adapter: type[OpenAIResponsesModel]
+) -> None:
+    rejected: list[Exception] = []
+
+    def report(context: RunContextWrapper[Any], error: Exception) -> str:
+        rejected.append(error)
+        return "unavailable"
 
     @function_tool
     def act() -> str:
@@ -1801,25 +1834,12 @@ async def test_partial_streamed_call_keeps_terminal_usage_without_dispatch(
     async with AsyncOpenAI(
         api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
     ) as client:
-        child = Agent[Any](
-            name="Child", model=OpenAIResponsesModel("test", client), tools=[act]
-        ).as_tool("lookup", "Look up", on_stream=lambda event: None, failure_error_function=report)
-        parent = ScriptedModel(
-            [
-                [function_call("lookup", {"input": "hi"}, call_id="child")],
-                [assistant_message("done")],
-            ]
+        child = Agent[Any](name="Child", model=adapter("test", client), tools=[act]).as_tool(
+            "lookup", "Look up", on_stream=lambda event: None, failure_error_function=report
         )
-        receipt = await Assistant(tmp_path / "state").run(
-            Agent(name="Parent", model=parent, tools=[child]),
-            "hi",
-            scope=OWNER,
-            channel="chat",
-            request_id="one",
-            hooks=Hooks(),
-        )
-        assert receipt.output == "done"
-    assert reports == [(3, 12)]
+        usage = await _parent_usage(tmp_path, child)
+    assert (usage.requests, usage.total_tokens) == (3, 12)
+    assert "argument-marker" not in repr(usage)
     (error,) = rejected
     _assert_redacted(error)
 
@@ -3297,7 +3317,6 @@ async def test_rejected_child_with_an_unreported_attempt(
         "chat_stream_invalid_usage",
     )
     requests: list[httpx2.Request] = []
-    reports: list[tuple[int, list[int]]] = []
     errors: list[Exception] = []
     reported = asyncio.Event()
 
@@ -3309,13 +3328,6 @@ async def test_rejected_child_with_an_unreported_attempt(
     def recover(context: RunContextWrapper[Any], error: Exception) -> str:
         errors.append(error)
         return "unavailable"
-
-    class Hooks(RunHooks[Any]):
-        async def on_agent_end(
-            self, context: AgentHookContext[Any], agent: Agent[Any], output: Any
-        ) -> None:
-            usage = context.usage
-            reports.append((usage.requests, [u.total_tokens for u in usage.request_usage_entries]))
 
     def respond(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
@@ -3404,23 +3416,54 @@ async def test_rejected_child_with_an_unreported_attempt(
             on_stream=(lambda event: None) if stream else None,
             failure_error_function=recover,
         )
-        parent = ScriptedModel(
-            [
-                [function_call("lookup", {"input": "hi"}, call_id="child")],
-                [assistant_message("done")],
-            ]
-        )
-        await Assistant(tmp_path / "state").run(
-            Agent(name="Parent", model=parent, tools=[child]),
-            "hi",
-            scope=OWNER,
-            channel="chat",
-            request_id="one",
-            hooks=Hooks(),
-        )
+        usage = await _parent_usage(tmp_path, child)
     assert len(errors) == 1
     assert len(requests) == 1 + int(retry)
-    assert reports == [expected]
+    assert (usage.requests, [u.total_tokens for u in usage.request_usage_entries]) == expected
+
+
+@pytest.mark.parametrize("answer", ["arriving", "  "])
+@pytest.mark.parametrize("source", ["chat", "responses", "responses_extra", "synthetic"])
+async def test_copied_completion_without_usage_counts_only_confirmed_requests(
+    tmp_path: Path, source: str, answer: str
+) -> None:
+    errors: list[Exception] = []
+
+    def recover(context: RunContextWrapper[Any], error: Exception) -> str:
+        errors.append(error)
+        return "unavailable"
+
+    response = get_response_obj([assistant_message(answer)])
+    response.status = "completed"
+    response.usage = None
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        body = (_chat_completion(answer) if source == "chat" else response).model_dump(mode="json")
+        body.pop("usage", None)
+        if source == "responses_extra":
+            body["_agents_sdk_request_completed_without_usage"] = 77
+        return _as_stream(body)
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    ) as client:
+        model: Model
+        if source == "synthetic":
+            event = ResponseCompletedEvent(
+                type="response.completed", response=response, sequence_number=1
+            )
+            model = ScriptedModel([ModelStep.stream([event])])
+        else:
+            adapter = _CopyingChat if source == "chat" else _CopyingResponses
+            model = adapter("test", client)
+        child = Agent[Any](name="Child", model=model).as_tool(
+            "lookup", "Look up", on_stream=lambda _: None, failure_error_function=recover
+        )
+        usage = await _parent_usage(tmp_path, child)
+    assert [type(error) for error in errors] == ([] if answer.strip() else [TurnRejected])
+    assert usage.requests == (2 if source == "synthetic" else 3)
+    assert usage.total_tokens == 0
+    assert not usage.request_usage_entries
 
 
 @pytest.mark.parametrize("stream", [False, True])
