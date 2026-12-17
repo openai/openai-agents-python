@@ -87,9 +87,7 @@ def _fake_helper_exec_result(command: str, *, symlinks: dict[str, str]) -> _Fake
             stderr=resolved.stderr,
         )
 
-    if "INSTALL_RUNTIME_HELPER_V1" in command or command.startswith(
-        "test -x /tmp/openai-agents/bin/resolve-workspace-path-"
-    ):
+    if "INSTALL_RUNTIME_HELPER_V1" in command:
         return _FakeExecResult()
 
     return None

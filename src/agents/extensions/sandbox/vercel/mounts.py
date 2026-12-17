@@ -17,7 +17,7 @@ from ....sandbox.entries.mounts.base import MountStrategyBase
 from ....sandbox.errors import MountCommandError, MountConfigError
 from ....sandbox.materialization import MaterializedFile
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
-from ....sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER
+from ....sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_COMMAND
 from ....sandbox.types import ExecResult
 from ....sandbox.workspace_paths import sandbox_path_str
 from .sandbox import VercelSandboxSession
@@ -371,12 +371,11 @@ async def _assert_canonical_mount_path(
     mount_path: Path,
 ) -> None:
     mount_path_text = sandbox_path_str(mount_path)
-    helper_path = await session._ensure_runtime_helper_installed(RESOLVE_WORKSPACE_PATH_HELPER)
     root_path_text = sandbox_path_str(session._workspace_root_path())
     result = await _run_required_command(
         session,
-        str(helper_path),
-        [root_path_text, mount_path_text, "1"],
+        RESOLVE_WORKSPACE_PATH_COMMAND[0],
+        [*RESOLVE_WORKSPACE_PATH_COMMAND[1:], root_path_text, mount_path_text, "1"],
         context={"mount_path": mount_path_text},
     )
     resolved_path_text = result.stdout.decode("utf-8", errors="replace").strip()

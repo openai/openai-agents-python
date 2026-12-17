@@ -57,7 +57,6 @@ from ....sandbox.session.pty_types import (
     process_id_to_prune_from_meta,
     resolve_pty_write_yield_time_ms,
 )
-from ....sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER, RuntimeHelperScript
 from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
 from ....sandbox.session.tar_workspace import shell_tar_exclude_args
 from ....sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
@@ -479,9 +478,6 @@ class DaytonaSandboxSession(BaseSandboxSession):
 
     async def _validate_path_access(self, path: Path | str, *, for_write: bool = False) -> Path:
         return await self._validate_remote_path_access(path, for_write=for_write)
-
-    def _runtime_helpers(self) -> tuple[RuntimeHelperScript, ...]:
-        return (RESOLVE_WORKSPACE_PATH_HELPER,)
 
     async def _prepare_workspace_root(self) -> None:
         """Create the workspace root before SDK exec calls use it as cwd."""

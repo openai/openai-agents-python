@@ -40,7 +40,7 @@ from agents.sandbox.manifest import Environment
 from agents.sandbox.materialization import MaterializedFile
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.runtime_helpers import (
-    RESOLVE_WORKSPACE_PATH_HELPER,
+    RESOLVE_WORKSPACE_PATH_COMMAND,
     WORKSPACE_FINGERPRINT_HELPER,
 )
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
@@ -288,7 +288,6 @@ def _load_modal_module(
 
         def _exec(self, *command: object, **kwargs: object) -> object:
             _ = (command, kwargs)
-            resolve_helper_path = str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)
             fingerprint_helper_path = str(WORKSPACE_FINGERPRINT_HELPER.install_path)
 
             class _FakeStream:
@@ -296,18 +295,8 @@ def _load_modal_module(
                     self.read = _with_aio(lambda: payload)
 
             stdout = b""
-            if (
-                command[:2] == ("sh", "-c")
-                and isinstance(command[2], str)
-                and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in command[2]
-            ):
-                return types.SimpleNamespace(
-                    stdout=_FakeStream(),
-                    stderr=_FakeStream(),
-                    wait=_with_aio(lambda: 0),
-                )
-            if command and command[0] == resolve_helper_path:
-                stdout = str(command[2]).encode("utf-8")
+            if command[:4] == RESOLVE_WORKSPACE_PATH_COMMAND:
+                stdout = str(command[5]).encode("utf-8")
             if command and command[0] == fingerprint_helper_path:
                 stdout = (
                     b'{"fingerprint":"fake-workspace-fingerprint",'
@@ -2126,12 +2115,7 @@ async def test_modal_normalize_path_preserves_safe_leaf_symlink_path(
     ) -> ExecResult:
         _ = (timeout, shell, user)
         rendered = [str(part) for part in command]
-        if (
-            rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
-        ):
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
+        if tuple(rendered[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
             return ExecResult(stdout=b"/workspace/target.txt", stderr=b"", exit_code=0)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
@@ -2164,12 +2148,7 @@ async def test_modal_normalize_path_uses_posix_commands_for_windows_paths(
         _ = (timeout, shell, user)
         rendered = [str(part) for part in command]
         commands.append(rendered)
-        if (
-            rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
-        ):
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
+        if tuple(rendered[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
             return ExecResult(stdout=b"/workspace/link.txt", stderr=b"", exit_code=0)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
@@ -2177,10 +2156,14 @@ async def test_modal_normalize_path_uses_posix_commands_for_windows_paths(
 
     normalized = await session._validate_path_access(PureWindowsPath("/workspace/link.txt"))  # noqa: SLF001
 
-    helper_path = str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)
     assert normalized.as_posix() == "/workspace/link.txt"
-    assert commands[-1] == [helper_path, "/workspace", "/workspace/link.txt", "0"]
-    assert all("\\" not in arg for arg in commands[-1])
+    assert commands[-1] == [
+        *RESOLVE_WORKSPACE_PATH_COMMAND,
+        "/workspace",
+        "/workspace/link.txt",
+        "0",
+    ]
+    assert all("\\" not in arg for arg in commands[-1][4:])
 
 
 @pytest.mark.asyncio
@@ -2228,12 +2211,7 @@ async def test_modal_normalize_path_rejects_symlink_escape(
     ) -> ExecResult:
         _ = (timeout, shell, user)
         rendered = [str(part) for part in command]
-        if (
-            rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
-        ):
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
+        if tuple(rendered[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
             return ExecResult(stdout=b"", stderr=b"workspace escape", exit_code=111)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
@@ -2244,7 +2222,7 @@ async def test_modal_normalize_path_rejects_symlink_escape(
 
 
 @pytest.mark.asyncio
-async def test_modal_normalize_path_reinstalls_helper_after_runtime_replacement(
+async def test_modal_reinstalls_fingerprint_helper_after_runtime_replacement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     modal_module, _create_calls, _registry_tags = _load_modal_module(monkeypatch)
@@ -2268,43 +2246,39 @@ async def test_modal_normalize_path_reinstalls_helper_after_runtime_replacement(
         commands.append(rendered)
         if (
             rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
+            and WORKSPACE_FINGERPRINT_HELPER.install_marker in rendered[2]
         ):
             if state.sandbox_id is None:
                 state.sandbox_id = "sb-new"
             return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered == ["test", "-x", str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)]:
+        if rendered == ["test", "-x", str(WORKSPACE_FINGERPRINT_HELPER.install_path)]:
             return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
-            return ExecResult(stdout=b"/workspace/target.txt", stderr=b"", exit_code=0)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
     monkeypatch.setattr(session, "exec", _fake_exec)
 
-    assert (await session._validate_path_access("link.txt")).as_posix() == "/workspace/link.txt"
+    await session._ensure_runtime_helper_installed(WORKSPACE_FINGERPRINT_HELPER)
     first_run_commands = list(commands)
     commands.clear()
 
     state.sandbox_id = None
-    assert (await session._validate_path_access("link.txt")).as_posix() == "/workspace/link.txt"
+    await session._ensure_runtime_helper_installed(WORKSPACE_FINGERPRINT_HELPER)
     second_run_commands = list(commands)
     commands.clear()
 
-    assert (await session._validate_path_access("link.txt")).as_posix() == "/workspace/link.txt"
+    await session._ensure_runtime_helper_installed(WORKSPACE_FINGERPRINT_HELPER)
 
-    helper_path = str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)
+    helper_path = str(WORKSPACE_FINGERPRINT_HELPER.install_path)
     assert any(
-        cmd[:2] == ["sh", "-c"] and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in cmd[2]
+        cmd[:2] == ["sh", "-c"] and WORKSPACE_FINGERPRINT_HELPER.install_marker in cmd[2]
         for cmd in first_run_commands
     )
     assert any(
-        cmd[:2] == ["sh", "-c"] and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in cmd[2]
+        cmd[:2] == ["sh", "-c"] and WORKSPACE_FINGERPRINT_HELPER.install_marker in cmd[2]
         for cmd in second_run_commands
     )
-    assert any(cmd and cmd[0] == helper_path for cmd in second_run_commands)
     assert commands == [
         ["test", "-x", helper_path],
-        [helper_path, "/workspace", "/workspace/link.txt", "0"],
     ]
 
 
@@ -3169,18 +3143,9 @@ async def test_modal_write_chunks_large_payload_before_draining(
         def _exec(self, *command: object, **kwargs: object) -> object:
             _ = kwargs
             self.commands.append(command)
-            helper_path = str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)
             if command[:3] == ("mkdir", "-p", "--"):
                 return _FakeWaitResult()
-            if (
-                command[:2] == ("sh", "-c")
-                and isinstance(command[2], str)
-                and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in command[2]
-            ):
-                return _FakeWaitResult()
-            if command == ("test", "-x", helper_path):
-                return _FakeWaitResult()
-            if command and command[0] == helper_path:
+            if command[:4] == RESOLVE_WORKSPACE_PATH_COMMAND:
                 return _FakeWaitResult(stdout=b"/workspace/nested/file.bin")
             process = _FakeProcess(limit=5)
             self.processes.append(process)
