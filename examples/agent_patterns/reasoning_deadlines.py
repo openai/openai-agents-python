@@ -6,14 +6,25 @@ This example needs an OpenAI client that includes ResponseReasoningDeadline (tes
 
 The service sets the deadline. This application waits for expiry and requests at most one extension by default. Set max_renewals to zero to handle every pause yourself. The turn limit covers the whole run, including extensions.
 
-Start each task once. If the result is still paused, keep its RunState on the server for review. Do not restart from the prompt or retry an uncertain request automatically.
+Start each task once. If the result is still paused, keep its RunState, renewal count and previous deadline on the server for review. Do not restart from the prompt or retry an uncertain request automatically.
 """
 
 import asyncio
+from typing import Any
 
 from openai.types.responses import ResponseReasoningDeadline
 
-from agents import Agent, Model, ModelSettings, RunConfig, Runner, RunResult
+from agents import (
+    Agent,
+    Model,
+    ModelSettings,
+    OpenAIResponsesModel,
+    RunConfig,
+    Runner,
+    RunResult,
+    RunResultStreaming,
+    RunState,
+)
 from agents.testing import ModelStep, ScriptedModel, assistant_message
 
 
@@ -29,7 +40,7 @@ def make_agent(model: Model | str, *, compact: bool = False) -> Agent[None]:
     )
 
 
-def latest_deadline(result: RunResult) -> ResponseReasoningDeadline | None:
+def latest_deadline(result: RunResult | RunResultStreaming) -> ResponseReasoningDeadline | None:
     # The service can acknowledge an update several turns before the next pause.
     for response in reversed(result.raw_responses):
         for item in reversed(response.output):
@@ -38,57 +49,65 @@ def latest_deadline(result: RunResult) -> ResponseReasoningDeadline | None:
     return None
 
 
-async def run_with_renewals(
-    agent: Agent[None], task: str, *, max_turns: int, max_renewals: int = 1
-) -> RunResult:
+def stage_renewal(
+    result: RunResult | RunResultStreaming, *, renewals_sent: int, previous_deadline: str | None
+) -> tuple[RunState[Any], str | None] | None:
+    """Stage one renewal on an expired run, or return None to leave the result unchanged.
+
+    After a tool approval, pass the result of resuming the run. For a stream, drain stream_events() first. Keep the returned deadline for the next decision.
+
+    On resume, input guardrails see the staged configuration_update alone, not a user message. A guardrail that requires a user message will stop the renewal before the next model call.
+    """
+    if result.checkpoint_reason != "reasoning_deadline_exceeded":
+        return None
+
+    # Never send another update unless the service confirmed a different deadline.
+    latest = latest_deadline(result)
+    if renewals_sent and (
+        latest is None or latest.reason != "updated" or latest.deadline == previous_deadline
+    ):
+        return None
+
+    state = result.to_state()
+    if not state.has_remaining_turns:
+        return None
+    state.add_input([OpenAIResponsesModel.persistent_reasoning_update()])
+    return state, latest.deadline if latest else None
+
+
+async def main(agent: Agent[None], *, max_turns: int = 12, max_renewals: int = 1) -> RunResult:
+    """Renew expired deadlines without resetting the turn limit.
+
+    If the deadline expires on the last turn, this function returns a paused result. You can save result.to_state() for review. If the model instead requests another turn (end_turn=False), the runner raises MaxTurnsExceeded without returning a checkpoint.
+    """
     config = RunConfig(tracing_disabled=True)
-    result = await Runner.run(agent, task, max_turns=max_turns, run_config=config)
+    result = await Runner.run(
+        agent,
+        "Check this report: planned 150 units, shipped 120.",
+        max_turns=max_turns,
+        run_config=config,
+    )
     previous_deadline: str | None = None
     for renewals_sent in range(max_renewals):
-        # The run keeps its original turn limit and response history across resumes.
-        if not result.checkpoint_reason or len(result.raw_responses) >= max_turns:
-            break
-        state = result.to_state()
-        if state.checkpoint_reason != "reasoning_deadline_exceeded":
-            break
-
-        # Never send another update unless the service confirmed a different deadline.
-        latest = latest_deadline(result)
-        if renewals_sent and (
-            latest is None or latest.reason != "updated" or latest.deadline == previous_deadline
-        ):
-            break
-        previous_deadline = latest.deadline if latest else None
-        state.add_input(
-            [
-                {
-                    "type": "configuration_update",
-                    "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}},
-                }
-            ]
+        renewal = stage_renewal(
+            result, renewals_sent=renewals_sent, previous_deadline=previous_deadline
         )
+        if renewal is None:
+            break
+        state, previous_deadline = renewal
         result = await Runner.run(agent, state, run_config=config)
     return result
 
 
-async def main() -> None:
+if __name__ == "__main__":
     model = ScriptedModel(
         [
             ModelStep(checkpoint_reason="reasoning_deadline_exceeded"),
             [assistant_message("We shipped 120 of 150 planned units, a shortfall of 30.")],
         ]
     )
-    result = await run_with_renewals(
-        make_agent(model, compact=True),
-        "Check this report: planned 150 units, shipped 120.",
-        max_turns=12,
-        max_renewals=1,
-    )
+    result = asyncio.run(main(make_agent(model, compact=True)))
     if result.checkpoint_reason or result.interruptions:
         print("The run paused for review.")
     else:
         print(result.final_output)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
