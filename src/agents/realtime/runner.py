@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..exceptions import _is_error_data_redacted
 from ..run_context import TContext
 from .agent import RealtimeAgent
 from .config import (
@@ -67,13 +68,15 @@ class RealtimeRunner:
                     print(event)
             ```
         """
-        # Create and return the connection
-        session = RealtimeSession(
-            model=self._model,
-            agent=self._starting_agent,
-            context=context,
-            model_config=model_config,
-            run_config=self._config,
-        )
-
-        return session
+        try:
+            return RealtimeSession(
+                model=self._model,
+                agent=self._starting_agent,
+                context=context,
+                model_config=model_config,
+                run_config=self._config,
+            )
+        except ValueError as error:
+            if _is_error_data_redacted(error):
+                del self, context, model_config
+            raise
