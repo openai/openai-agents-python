@@ -21,12 +21,11 @@ service = removal_helpers.service
 
 
 def _removal_session(
-    backend: str, manifest: Manifest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    backend: str, manifest: Manifest, monkeypatch: pytest.MonkeyPatch
 ) -> SandboxSession:
     module = pytest.importorskip("agents.sandbox.sandboxes.unix_local", exc_type=ImportError)
     from agents.sandbox.snapshot import NoopSnapshot
 
-    from .test_runtime_helpers import _install_resolve_helper
     from .test_snapshot import _ResumeTrackingSession
 
     if backend == "local":
@@ -39,11 +38,6 @@ def _removal_session(
         session = _ResumeTrackingSession(workspace_root=Path(manifest.root))
         session.state.manifest = manifest
         # Execute the shipped resolver and real rm against disposable filesystem data.
-        monkeypatch.setattr(
-            session,
-            "_ensure_runtime_helper_installed",
-            AsyncMock(return_value=_install_resolve_helper(tmp_path)),
-        )
         monkeypatch.setattr(session, "_validate_path_access", session._validate_remote_path_access)
     return SandboxSession(session)
 
@@ -84,7 +78,6 @@ async def test_recursive_remove_preserves_nested_read_only_grant(
                 SandboxPathGrant(path=str(grant_path), read_only=True),
             ),
         ),
-        tmp_path,
         monkeypatch,
     )
 
@@ -130,7 +123,7 @@ async def test_recursive_remove_preserves_writable_precedence(
             SandboxPathGrant(path=str(target)),
         )
     session = _removal_session(
-        backend, Manifest(root=str(workspace), extra_path_grants=grants), tmp_path, monkeypatch
+        backend, Manifest(root=str(workspace), extra_path_grants=grants), monkeypatch
     )
 
     await session.rm(target, recursive=True)
@@ -161,7 +154,6 @@ async def test_remote_recursive_remove_unlinks_leaf_alias_only(
                 SandboxPathGrant(path=str(protected), read_only=True),
             ),
         ),
-        tmp_path,
         monkeypatch,
     )
 
@@ -193,7 +185,6 @@ async def test_unix_local_recursive_remove_as_user_preserves_nested_grant(
                 SandboxPathGrant(path=str(protected), read_only=True),
             ),
         ),
-        tmp_path,
         monkeypatch,
     )
     # Only the OS permission probe is simulated; use the real local deletion path.
