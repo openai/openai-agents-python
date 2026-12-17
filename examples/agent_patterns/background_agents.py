@@ -6,7 +6,6 @@ Run the scripted demo without an API key with
 
 import asyncio
 import json
-import re
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import closing
 
@@ -60,8 +59,7 @@ async def serve_billing(
             "For a bill comparison, call start_background_task with agent='billing'. "
             "Once accepted, give a single final answer confirming the check is underway "
             "and that you will report back. Keep it to about ten words. "
-            "Do not give progress updates. Keep task IDs private. "
-            "Use them only in tool calls. Check status or cancel only when asked. "
+            "Cancel billing only when the customer asks you to stop. "
             "For upgrades, use check_upgrade and explain eligibility and the next steps. "
             "When read_background_result returns, explain the verified change and totals "
             "in one short sentence. For any other task outcome, say you could "
@@ -91,15 +89,8 @@ class SpokenReplies:
         self._parts.append(text)
 
     async def finish_reply(self) -> None:
-        # Keep literal task IDs out of synthesis even when an ID spans several fragments.
-        text = re.sub(
-            r"(?i)(?:task\s+id:\s*)?[0-9a-f]{8}(?:-?[0-9a-f]{4}){3}-?[0-9a-f]{12}",
-            "",
-            "".join(self._parts),
-        ).strip()
+        text = "".join(self._parts)
         self._parts.clear()
-        if not text:
-            raise ValueError("The reply contains no speakable text.")
         await self._speak(text)
 
 

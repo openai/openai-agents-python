@@ -48,38 +48,16 @@ await background.run_chat(
 )
 ```
 
-Open one chat per authenticated session. Keep `incoming` open between messages. The SDK calls `send_text` for fragments or a whole checked answer, then awaits `finish_reply()` before starting the next turn. For voice, the example's `SpokenReplies` assembles the text and removes literal task IDs. Its `speak` callback can play audio as it arrives. Wait for the listener's player to acknowledge the last audio before returning. Raise on delivery failure and cancel the chat on disconnect.
+Open one chat per authenticated session. Keep `incoming` open between messages. On exit, the SDK closes that iterator if it supports `aclose()`. The SDK streams fragments marked as the final answer. For other replies or when guardrails apply, it sends the complete answer. It awaits `finish_reply()` before starting the next turn. For voice, the example's `SpokenReplies` assembles each reply. In its `speak` callback, wait for the listener's player to acknowledge the last audio. Raise on delivery failure. Cancel the chat on disconnect.
 
-`max_tasks` limits total starts for this chat. The supervisor can start a task, check its status or cancel it. A status check never returns the finding. The SDK starts a separate turn with only the result reader and waits for output checks to pass. Use read-only tools, bind them to the signed-in account and set timeouts. Closing the chat cancels unfinished work. Tasks live in memory.
+Different specialists can work at the same time. Each can have one pending task, including a result waiting for playback to end. The supervisor starts or cancels work by agent name. Cancellation suppresses the pending reply and requests local cancellation. Remote work may continue. `max_tasks` limits total starts for this chat, including cancelled tasks.
 
-These limits apply to both `run_chat()` and `prepare_reply()`. Use `BackgroundAgents` directly for custom runs, approvals or queued updates.
+When a task finishes, the supervisor gets a turn with only `read_background_result`. The SDK waits for the result read and output checks to pass before sending that reply. The session can save a reply before delivery. Closing the chat cancels local work. Reopening the session restores saved history but cannot resume unfinished tasks or redeliver missed replies.
 
-- Use plain `Agent` instances without hooks, handoffs or MCP servers. Leave `RunConfig.sandbox` and `RunConfig.call_model_input_filter` unset.
-- Use named model settings on every agent. The helpers reject explicit `extra_body` and `extra_args` overrides. They can replace an assignment or hide a result. Custom providers must honor the supplied input and tools. Set `model_settings=ModelSettings()` on an agent to bypass a provider's implicit defaults.
-- Exclude hosted MCP approval exchanges from history. Replaying an approval can start remote work. Both helpers block these approvals in model requests. Live input guardrails can see history before that check. Don't forward approvals to another agent.
-
-### Reply to a saved result after reconnecting
-
-A customer asks for a phone restock alert, then closes the chat. Your app saves the watch and checks inventory when stock changes. It can use `background.prepare_reply()` to have the supervisor explain the result without another user message.
-
-On reconnect, verify that the customer still owns the watch and wants the alert. Reuse any reply you already saved. Otherwise, prepare one before you start `run_chat()`.
-
-Here `session` is a `SQLiteSession` with complete turns. A history limit can separate a tool output from its call. Load both together or omit the incomplete turn. If saved reasoning IDs have expired, set `reasoning_item_id_policy="omit"` in your run config.
-
-Don't pass raw `OpenAIConversationsSession` items. They can contain server-assigned message IDs that the API rejects on replay. For a text-only watch, you can build the history from the user and assistant messages shown in the chat.
-
-```python
-text = await background.prepare_reply(
-    supervisor,
-    history=await session.get_items(),
-    agent_name="Inventory",
-    output="The blue phone is available for pickup at Pine Street.",
-)
-```
-
-Supply only a completed result your app has approved for this customer. The supervisor must read it through `read_background_result` and pass the output guardrails. The helper returns text. It never writes to the session, sends a message or resumes a worker.
-
-Save the text under the customer's watch ID. Recheck access, consent and stock before sending. If delivery fails, retry the same text with the same ID. The inbox must accept only one message per customer and watch. Include that message once in the history you restore.
+- Use plain text agents and async, read-only function tools. Bind each tool to the signed-in account. Specialists share the app's context, run configuration and tracing policy. They receive their assignment without the supervisor's history.
+- Use clients that honor cancellation. Set deadlines on network clients and channel writes. Leave the tool's `timeout` and `ModelSettings.timeout` unset. A second deadline can interrupt cleanup. A blocking call in a thread can outlive the chat.
+- Leave hooks, handoffs, MCP servers, `RunConfig.sandbox` and `RunConfig.call_model_input_filter` unset. Use named model settings. Explicit `extra_body` and `extra_args` can replace the input, so the SDK rejects them. For a provider-prefixed model or a custom provider's default model, pass `model_settings=ModelSettings()` on the agent. Custom providers must honor the supplied settings, input and tools.
+- Exclude hosted MCP approvals from saved history. Replaying an approval can start remote work. The SDK blocks these approvals in model requests, but input guardrails can see history before that check.
 
 ## Forcing tool use
 
