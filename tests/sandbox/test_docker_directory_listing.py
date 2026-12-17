@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import shutil
+import sys
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,31 @@ from examples.sandbox.tax_prep import _copy_output_dir
 requires_posix_shell = pytest.mark.skipif(
     os.name != "posix", reason="Runs local POSIX tools with POSIX file names"
 )
+
+
+@pytest.fixture
+def supports_raw_filenames(tmp_path: Path) -> bool:
+    probe = tmp_path / os.fsdecode(b"probe-\xff")
+    try:
+        probe.touch()
+    except OSError as exc:
+        if exc.errno == errno.EILSEQ:
+            return False
+        # A macOS sandbox can reject the name before the filesystem sees it.
+        if sys.platform == "darwin" and exc.errno == errno.EPERM:
+            control = tmp_path / "probe"
+            control.touch()
+            control.unlink()
+            return False
+        raise
+    probe.unlink()
+    return True
+
+
+@pytest.fixture
+def requires_raw_filenames(supports_raw_filenames: bool) -> None:
+    if not supports_raw_filenames:
+        pytest.skip("The temporary directory does not support non-UTF-8 filenames")
 
 
 class _ListingSession(DockerSandboxSession):
@@ -212,7 +239,7 @@ async def test_docker_pruning_uses_exact_names(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tools_kind", ["gnu", "busybox"])
 async def test_listing_with_only_sh_and_ls(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tools_kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tools_kind: str, supports_raw_filenames: bool
 ) -> None:
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -232,8 +259,9 @@ async def test_listing_with_only_sh_and_ls(
         "a -> b",
         " leading ",
         "文書",
-        os.fsdecode(b"raw-\xff"),
     ]
+    if supports_raw_filenames:
+        names.append(os.fsdecode(b"raw-\xff"))
     for name in names:
         (source / name).write_bytes(b"data")
     (source / "broken").symlink_to("missing")
@@ -253,6 +281,7 @@ async def test_listing_with_only_sh_and_ls(
 
 @requires_posix_shell
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("requires_raw_filenames")
 async def test_listing_preserves_invalid_utf8_bytes(tmp_path: Path) -> None:
     raw_path = os.fsencode(tmp_path) + b"/item-\xff"
     with open(raw_path, "wb") as stream:
@@ -336,6 +365,7 @@ def test_listing_preserves_device_metadata(metadata: bytes) -> None:
 @requires_posix_shell
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["file", "symlink"])
+@pytest.mark.usefixtures("requires_raw_filenames")
 async def test_docker_exec_rejects_raw_byte_filename_before_transport(
     tmp_path: Path, kind: str
 ) -> None:
@@ -665,6 +695,7 @@ async def test_listing_checks_drive_components_without_rejecting_timestamps() ->
 
 @requires_posix_shell
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("requires_raw_filenames")
 async def test_failed_raw_byte_export_reports_error_with_partial_sibling_update(
     tmp_path: Path,
 ) -> None:
@@ -697,15 +728,18 @@ async def test_failed_raw_byte_export_reports_error_with_partial_sibling_update(
 
 @requires_posix_shell
 @pytest.mark.asyncio
-async def test_prune_excludes_exact_hidden_and_raw_byte_names_without_alias(tmp_path: Path) -> None:
+async def test_prune_excludes_exact_hidden_and_raw_byte_names_without_alias(
+    tmp_path: Path, supports_raw_filenames: bool
+) -> None:
     source = tmp_path / "source"
     nested = source / "nested"
     nested.mkdir(parents=True)
     (nested / ".keep\nname").write_bytes(b"keep")
     (nested / ".skip\nname").write_bytes(b"secret")
-    raw = os.fsencode(nested) + b"/raw-\xff"
-    with open(raw, "wb") as stream:
-        stream.write(b"raw secret")
+    if supports_raw_filenames:
+        raw = os.fsencode(nested) + b"/raw-\xff"
+        with open(raw, "wb") as stream:
+            stream.write(b"raw secret")
     replacement = nested / "raw-\ufffd"
     replacement.write_bytes(b"literal replacement name")
     destination = tmp_path / "copy"
@@ -730,7 +764,7 @@ async def test_prune_excludes_exact_hidden_and_raw_byte_names_without_alias(tmp_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tools_kind", ["gnu", "busybox"])
 async def test_listing_batches_metadata_without_using_display_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tools_kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tools_kind: str, supports_raw_filenames: bool
 ) -> None:
     # BusyBox sh can bypass PATH and call its own ls applet directly. Use a
     # shell that invokes the counting wrapper for both versions of ls.
@@ -758,7 +792,9 @@ async def test_listing_batches_metadata_without_using_display_names(
     source = tmp_path / "long directory"
     source.mkdir()
     names = [f"file-{n:04d}" for n in range(300)]
-    names += ["a\nb", "a\tb", "a?b", ".hidden", "..secret", "-l", "文書", os.fsdecode(b"\xff")]
+    names += ["a\nb", "a\tb", "a?b", ".hidden", "..secret", "-l", "文書"]
+    if supports_raw_filenames:
+        names.append(os.fsdecode(b"\xff"))
     for number, name in enumerate(names):
         (source / name).write_bytes(b"x" * number)
     link = source / "a\rlink"

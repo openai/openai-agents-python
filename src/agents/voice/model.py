@@ -52,7 +52,7 @@ class TTSModelSettings:
     voice: TTSVoice | None = None
     """
     The voice to use for the TTS model. If not provided, the default voice for the respective model
-    will be used.
+    will be used. OpenAI Realtime does not support fable, onyx, or nova.
     """
 
     buffer_size: int = 120
@@ -85,7 +85,9 @@ class TTSModelSettings:
     """
 
     speed: float | None = None
-    """The speed with which the TTS model will read the text. Between 0.25 and 4.0."""
+    """The speed with which the TTS model will read the text. OpenAI Realtime supports 0.25 to 1.5.
+    The Speech API supports 0.25 to 4.0.
+    """
 
 
 class TTSModel(abc.ABC):

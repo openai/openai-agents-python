@@ -158,7 +158,7 @@ jobs:
         run: make sync
       - name: Run tests with coverage
         if: steps.changes.outputs.run == 'true' && matrix.python-version == '3.14'
-        run: make coverage
+        run: uv run python .github/scripts/run_parallel_coverage.py
       - name: Test realtime demo in Chromium
         if: steps.changes.outputs.run == 'true' && matrix.python-version == '3.14'
         run: |
@@ -483,9 +483,12 @@ jobs:
       - name: Install dependencies
         if: steps.changes.outputs.run == 'true'
         run: uv sync --all-extras --all-packages --group dev
-      - name: Run tests
+      - name: Run parallel tests
         if: steps.changes.outputs.run == 'true'
-        run: uv run pytest
+        run: uv run pytest -n auto --maxprocesses=9 --dist worksteal -m "not serial"
+      - name: Run serial tests
+        if: steps.changes.outputs.run == 'true'
+        run: uv run python .github/scripts/run_serial_tests.py
       - name: Skip tests
         if: steps.changes.outputs.run != 'true'
         run: echo "Skipping tests for non-code changes."

@@ -4,12 +4,12 @@ import pytest
 
 from agents.mcp import MCPServerStdio
 
-from .helpers import DummyStreamsContextManager, tee
+from .helpers import dummy_streams, tee
 from .model_compat import ListToolsResult, Tool as MCPTool
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_async_ctx_manager_works(
@@ -36,10 +36,11 @@ async def test_async_ctx_manager_works(
         assert server.session is not None, "Server should be connected"
 
     assert server.session is None, "Server should be disconnected"
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_manual_connect_disconnect_works(
@@ -67,3 +68,4 @@ async def test_manual_connect_disconnect_works(
 
     await server.cleanup()
     assert server.session is None, "Server should be disconnected"
+    mock_stdio_client.assert_called_once()

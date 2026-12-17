@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from typing import Any, TypeVar
 
 import httpx2
@@ -69,18 +69,23 @@ def _filter_openai_websocket_handshake_tracebacks(
 
     Stop at the first application frame. Its remaining traceback and existing
     cause/context belong to that application and must remain intact.
-    Responses can additionally redact entirely owned URI/parser exception data.
+    Callers can also redact entirely owned endpoint and header exception data.
     """
     owned_modules = {
         __name__,
         "agents.models.openai_responses",
         "agents.realtime.openai_realtime",
         "agents.voice.models.openai_stt",
+        "agents.voice.models.openai_tts",
+        "openai.resources.realtime.realtime",
+        "openai.lib._websocket",
+        "openai.lib.azure",
         "contextlib",
         "socket",
         "ssl",
     }
     parser_modules = {
+        "openai._httpx2",
         "httpx2._urls",
         "httpx2._urlparse",
         "websockets.uri",
@@ -98,6 +103,11 @@ def _filter_openai_websocket_handshake_tracebacks(
         remaining = current.__traceback__
         from_url_parser = False
         while remaining is not None:
+            # websockets builds handshake headers via the stdlib mapping mixin.
+            # Its globals belong to _collections_abc even when __name__ is collections.abc.
+            if remaining.tb_frame.f_code is getattr(MutableMapping.update, "__code__", None):
+                remaining = remaining.tb_next
+                continue
             namespace = remaining.tb_frame.f_globals
             name = namespace.get("__name__")
             if type(name) is not str or not (
@@ -117,14 +127,21 @@ def _filter_openai_websocket_handshake_tracebacks(
             remaining = remaining.tb_next
         BaseException.with_traceback(current, remaining)
         if remaining is None:
-            if redact_url_errors and from_url_parser:
+            if redact_url_errors and (from_url_parser or isinstance(current, UnicodeError)):
                 _redact_owned_url_parser_error(current)
             if redact_url_errors and type(current).__module__ == "websockets.exceptions":
-                from websockets.exceptions import InvalidURI
+                from websockets.exceptions import InvalidHeaderValue, InvalidProxy, InvalidURI
 
                 if type(current) is InvalidURI:
                     current.uri = "<redacted endpoint>"
                     current.args = (current.uri, current.msg)
+                elif type(current) is InvalidProxy:
+                    current.proxy = "<redacted proxy>"
+                    current.args = (current.proxy, current.msg)
+                elif type(current) is InvalidHeaderValue:
+                    # str(error) is used in speech traces. Never echo a rejected credential.
+                    current.value = "<redacted header>"
+                    current.args = (current.name, current.value)
             if current.__cause__ is not None:
                 pending.append(current.__cause__)
             if current.__context__ is not None:
@@ -148,7 +165,8 @@ async def await_openai_websocket_handshake(
 class OpenAIWebSocketHandshakeContext:
     """Keep the existing context-manager lifecycle after an owned handshake."""
 
-    def __init__(self, factory: Callable[[], Any]):
+    def __init__(self, factory: Callable[[], Any], *, redact_url_errors: bool = False):
+        self._redact_url_errors = redact_url_errors
         self._factory: Callable[[], Any] | None = factory
         self._manager: Any = None
 
@@ -159,7 +177,9 @@ class OpenAIWebSocketHandshakeContext:
 
     async def __aenter__(self) -> Any:
         try:
-            return await await_openai_websocket_handshake(self._enter)
+            return await await_openai_websocket_handshake(
+                self._enter, redact_url_errors=self._redact_url_errors
+            )
         except BaseException:
             self._manager = None
             raise

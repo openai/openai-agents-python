@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from openai import OpenAI
@@ -18,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 # logging.basicConfig(level=logging.INFO)
 # logging.getLogger("openai").setLevel(logging.DEBUG)
 
-OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-5.6-sol")
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6.2-sol")
 
 ENABLE_CODE_SNIPPET_EXCLUSION = True
 # gpt-4.5 needed this for better quality
@@ -41,9 +42,12 @@ languages = {
     # Add more languages here, e.g., "fr": "French"
 }
 
-# Initialize OpenAI client
-api_key = os.getenv("OPENAI_API_KEY")
-openai_client = OpenAI(api_key=api_key)
+
+# Keep the docs build and model check offline.
+@lru_cache(maxsize=1)
+def translation_client() -> OpenAI:
+    return OpenAI()
+
 
 # Define dictionaries for translation control
 do_not_translate = [
@@ -598,12 +602,13 @@ def restore_code_blocks(markdown: str, code_blocks: list[str], *, namespace: str
 
 
 def translate_chunk(chunk: str, instructions: str) -> str:
-    if OPENAI_MODEL.startswith("gpt-5"):
+    openai_client = translation_client()
+    if OPENAI_MODEL.startswith(("gpt-5", "gpt-6")):
         response = openai_client.responses.create(
             model=OPENAI_MODEL,
             instructions=instructions,
             input=chunk,
-            reasoning={"effort": "high"},
+            reasoning={"effort": "medium" if OPENAI_MODEL.startswith("gpt-6") else "high"},
             text={"verbosity": "medium"},
         )
     elif OPENAI_MODEL.startswith("o"):
@@ -711,34 +716,62 @@ def git_last_commit_timestamp(path: str) -> int:
         return 0
 
 
-def should_translate_based_on_translation(file_path: str) -> bool:
-    relative_path = os.path.relpath(file_path, source_dir)
-    ja_path = os.path.join(source_dir, "ja", relative_path)
-    en_timestamp = git_last_commit_timestamp(file_path)
-    if en_timestamp == 0:
-        return True
-    ja_timestamp = git_last_commit_timestamp(ja_path)
-    if ja_timestamp == 0:
-        return True
-    return ja_timestamp < en_timestamp
+# Match literal model IDs, including snapshots and provider-prefixed names.
+MODEL_ID = re.compile(
+    r"(?<![A-Za-z0-9_#-])(?:gpt-[a-z0-9]+|o[134]|computer-use-preview|whisper-1|tts-1|dall-e-[23])"
+    r"(?:[.-][a-z0-9]+)*(?![A-Za-z0-9_-])"
+)
 
 
-def refresh_heading_anchors(file_path: str, relative_path: str) -> None:
-    """Re-apply the English heading ids to existing translations without retranslating."""
-    with open(file_path, encoding="utf-8") as f:
-        content = f.read()
-    for lang_code in languages:
-        target_path = os.path.join(source_dir, lang_code, relative_path)
-        if not os.path.exists(target_path):
+def model_references(markdown: str) -> Counter[str]:
+    return Counter(MODEL_ID.findall(markdown))
+
+
+# Keep the offline check bounded without limiting the pages that can be published.
+MODEL_CHECK_MAX_BYTES = 1024 * 1024
+
+
+def _warning_path(path: Path) -> str:
+    return str(path).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _reject_links(path: Path) -> None:
+    for part in (*reversed(path.parents), path):
+        if part.is_symlink():
+            raise SystemExit(f"Unsafe documentation path {str(part)!r}: unexpected symlink.")
+
+
+def _checked_model_references(path: Path) -> Counter[str] | None:
+    _reject_links(path)
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise SystemExit(f"Unsafe documentation path {str(path)!r}: expected a regular file.")
+    with path.open("rb") as page:
+        data = page.read(MODEL_CHECK_MAX_BYTES + 1)
+    if len(data) > MODEL_CHECK_MAX_BYTES:
+        print(f"::warning::Skipping model check for {_warning_path(path)}. Page exceeds 1 MiB.")
+        return None
+    return model_references(data.decode("utf-8"))
+
+
+def check_models() -> None:
+    """Warn on drift in existing translations without delaying English publication."""
+    root = Path(source_dir)
+    _reject_links(root)
+    for source in sorted(root.rglob("*.md")):
+        relative = source.relative_to(root)
+        if relative.parts[0] in languages or "ref" in relative.parts:
             continue
-        with open(target_path, encoding="utf-8", newline="") as f:
-            translated_text = f.read()
-        updated_text = preserve_heading_anchors(content, translated_text, name=target_path)
-        if updated_text == translated_text:
-            continue
-        print(f"Refreshing heading anchors in {target_path}")
-        with open(target_path, "w", encoding="utf-8", newline="") as f:
-            f.write(updated_text)
+        expected = _checked_model_references(source)
+        for lang in languages:
+            target = root / lang / relative
+            actual = _checked_model_references(target)
+            if expected is not None and actual is not None and expected != actual:
+                print(
+                    f"::warning::Model drift in {_warning_path(target)}. "
+                    f"Missing {dict(expected - actual)}, extra {dict(actual - expected)}."
+                )
 
 
 def translate_single_source_file(
@@ -747,19 +780,27 @@ def translate_single_source_file(
     relative_path = os.path.relpath(file_path, source_dir)
     if "ref/" in relative_path.replace("\\", "/") or not file_path.endswith(".md"):
         return
-    if check_translation_outdated and not should_translate_based_on_translation(file_path):
-        print(f"Skipping {file_path}: The translated one is up-to-date.")
-        refresh_heading_anchors(file_path, relative_path)
-        return
 
+    timestamp = git_last_commit_timestamp(file_path) if check_translation_outdated else 0
+    content = Path(file_path).read_text(encoding="utf-8")
     for lang_code in languages:
-        target_dir = os.path.join(source_dir, lang_code)
-        target_path = os.path.join(target_dir, relative_path)
+        target_path = os.path.join(source_dir, lang_code, relative_path)
+        if (
+            timestamp
+            and os.path.isfile(target_path)
+            and git_last_commit_timestamp(target_path) >= timestamp
+        ):
+            with open(target_path, encoding="utf-8", newline="") as f:
+                translated = f.read()
+            if model_references(content) == model_references(translated):
+                updated = preserve_heading_anchors(content, translated, name=target_path)
+                if updated != translated:
+                    print(f"Refreshing heading anchors in {target_path}")
+                    with open(target_path, "w", encoding="utf-8", newline="") as f:
+                        f.write(updated)
+                continue
 
-        # Ensure the target directory exists
         os.makedirs(os.path.dirname(target_path), exist_ok=True)
-
-        # Translate and save the file
         translate_file(file_path, target_path, lang_code)
 
 
@@ -811,11 +852,15 @@ def main():
     )
     parser.add_argument(
         "--mode",
-        choices=["only-changes", "full"],
+        choices=["only-changes", "full", "check-models"],
         default="only-changes",
-        help="Translation mode. 'only-changes' translates only when the Japanese file is older than the English source.",
+        help="Refresh stale locales, translate in full, or check all existing model references offline.",
     )
     args = parser.parse_args()
+
+    if args.mode == "check-models":
+        check_models()
+        return
 
     check_translation_outdated = args.mode == "only-changes"
 

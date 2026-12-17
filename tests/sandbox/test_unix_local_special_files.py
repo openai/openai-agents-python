@@ -248,7 +248,6 @@ def test_regular_file_lease_rejected(tmp_path: Path, operation: str) -> None:
     import signal
 
     target = tmp_path / "file"
-    target.write_bytes(b"original")
     notified = False
 
     def on_lease_break(_signum, _frame):
@@ -258,7 +257,10 @@ def test_regular_file_lease_rejected(tmp_path: Path, operation: str) -> None:
     previous_handler = signal.signal(signal.SIGIO, on_lease_break)
     source = inspect.getsource(_lease_client) + '\n_lease_client(*__import__("sys").argv[1:])'
     try:
-        with target.open("r+b") as lease:
+        # A separate open for setup can conflict with the write lease.
+        with target.open("w+b") as lease:
+            lease.write(b"original")
+            lease.flush()
             fcntl.fcntl(lease, fcntl.F_SETLEASE, fcntl.F_WRLCK)
             with subprocess.Popen(
                 [sys.executable, "-c", source, str(tmp_path), operation],
