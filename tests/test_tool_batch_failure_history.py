@@ -25,6 +25,7 @@ from agents import (
     ToolOutputText,
     ToolsToFinalOutputResult,
     UserError,
+    get_tool_executions,
     input_guardrail,
     tool_input_guardrail,
     tool_output_guardrail,
@@ -148,7 +149,7 @@ async def test_completed_sibling_survives_tool_batch_failure(failure: str, strea
                 "handler": ToolExecutionRecord("email", "send_email", "failed"),
                 "hook": ToolExecutionRecord("email", "send_email", "failed"),
             }[failure]
-            assert result.tool_executions == (
+            assert get_tool_executions(result) == (
                 expected_email,
                 ToolExecutionRecord("ticket", "create_ticket", "succeeded"),
             )

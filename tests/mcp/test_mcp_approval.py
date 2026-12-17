@@ -15,6 +15,7 @@ from agents import (
     ToolExecutionRecord,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailData,
+    get_tool_executions,
 )
 from agents.exceptions import AgentsException, UserError
 from agents.run_state import RunState
@@ -1685,7 +1686,7 @@ async def test_mcp_result_flag_determines_outcome_without_changing_output(stream
     assert [item.output for item in result.new_items if item.type == "tool_call_output_item"] == [
         {"type": "text", "text": "same"}
     ]
-    assert result.tool_executions == (
+    assert get_tool_executions(result) == (
         ToolExecutionRecord("a", "lookup", "failed" if is_error else "succeeded"),
     )
 
@@ -1726,7 +1727,7 @@ async def test_prefetched_policy_preserves_rebound_failure_handler(copy_tool, mo
     assert [item.output for item in result.new_items if isinstance(item, ToolCallOutputItem)] == [
         "copied handler"
     ]
-    assert result.tool_executions == (ToolExecutionRecord("2", "hold", "failed"),)
+    assert get_tool_executions(result) == (ToolExecutionRecord("2", "hold", "failed"),)
     call.assert_awaited_once()
 
 

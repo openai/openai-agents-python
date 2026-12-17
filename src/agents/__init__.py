@@ -98,7 +98,7 @@ from .models.openai_responses import (
 from .prompts import DynamicPromptFunction, GenerateDynamicPromptData, Prompt
 from .repl import run_demo_loop
 from .responses_websocket_session import ResponsesWebSocketSession, responses_websocket_session
-from .result import AgentToolInvocation, RunResult, RunResultStreaming
+from .result import AgentToolInvocation, RunResult, RunResultStreaming, get_tool_executions
 from .retry import (
     ModelRetryAdvice,
     ModelRetryAdviceRequest,
@@ -486,6 +486,7 @@ __all__ = [
     "AgentToolInvocation",
     "RunResult",
     "RunResultStreaming",
+    "get_tool_executions",
     "ResponsesWebSocketSession",
     "RunConfig",
     "OutputGuardrailBlockedMessageArgs",

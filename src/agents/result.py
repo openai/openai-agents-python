@@ -89,6 +89,21 @@ class AgentToolInvocation:
         return cls(context.tool_name, context.tool_call_id, context.tool_arguments)
 
 
+def get_tool_executions(result: RunResult | RunResultStreaming) -> tuple[ToolExecutionRecord, ...]:
+    """Return the latest outcome for each function call in this run.
+
+    The snapshot includes pending approvals. For calls made by a nested agent,
+    pass that agent's result. In-memory resumes keep earlier outcomes. JSON
+    checkpoints omit them, so save the tuple separately if you need it later.
+
+    For a streamed run, keep the result and call this function after the stream
+    ends or raises. If `Runner.run()` raises, there is no result. Exceptions
+    do not include these records.
+    """
+    executions = getattr(result, "_tool_executions", None)
+    return executions.snapshot() if executions is not None else ()
+
+
 def _reconciled_result_owned_item_refs(
     result: RunResultBase,
     public_input: str | list[TResponseInputItem],
@@ -457,21 +472,6 @@ class RunResultBase(abc.ABC):
         # RunResult objects are runtime values; schema generation should treat them as instances
         # instead of recursively traversing internal dataclass annotations.
         return core_schema.is_instance_schema(cls)
-
-    @property
-    def tool_executions(self) -> tuple[ToolExecutionRecord, ...]:
-        """Return the latest observation for each function call in this run.
-
-        The snapshot includes calls awaiting approval. It excludes calls made
-        by nested agents. In-memory resumes keep earlier observations.
-        JSON checkpoints omit them. Save this tuple separately if needed.
-
-        For a streamed run, read the result after the stream ends or raises.
-        If `Runner.run()` raises, there is no result. Exceptions do not
-        include these records.
-        """
-        executions = getattr(self, "_tool_executions", None)
-        return executions.snapshot() if executions is not None else ()
 
     def _set_tool_executions(self, executions: _ToolExecutions) -> None:
         # Keep transient observations out of the public dataclass fields.
