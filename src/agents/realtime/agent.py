@@ -36,8 +36,9 @@ class RealtimeAgent(AgentBase, Generic[TContext]):
     - `outputType` is not supported, as RealtimeAgents do not support structured outputs.
     - `toolUseBehavior` is not supported, as all RealtimeAgents will be handled by the same model
       within a `RealtimeSession`.
-    - `voice` can be configured on an `Agent` level; however, it cannot be changed after the first
-      agent within a `RealtimeSession` has spoken.
+    - All agents in a session share the same voice.
+      Set `audio.output.voice` under `model_settings` in the `config` passed to `RealtimeRunner`.
+      You cannot change the voice after the model produces audio in the session.
 
     See `AgentBase` for base parameters that are shared with `Agent`s.
     """

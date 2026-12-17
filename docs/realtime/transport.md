@@ -61,7 +61,7 @@ The supported options are:
 -   `ping_interval`: Seconds between client keepalive pings. Set `None` to disable pings.
 -   `ping_timeout`: Seconds to wait for a pong before disconnecting. Set `None` to tolerate delayed pongs without a heartbeat timeout.
 -   `handshake_timeout`: Seconds to wait for the initial connection handshake.
--   `max_size`: Maximum incoming WebSocket message size in bytes. The SDK default is `None`, which leaves incoming message size unlimited; set an explicit limit when you need to bound per-message memory usage.
+-   `max_size`: Maximum size of each incoming WebSocket message, in bytes. The default is 8 MiB (`8 * 1024 * 1024` bytes). Set `max_size` to `None` to disable the limit.
 
 These settings configure the client connection rather than the Realtime API session. Continue to use `RealtimeModelConfig` for endpoint, authentication, call attachment, and playback settings.
 
