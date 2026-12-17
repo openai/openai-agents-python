@@ -582,10 +582,11 @@ async def resolve_enabled_function_tools(
         attr = tool.is_enabled
         if isinstance(attr, bool):
             return attr
-        result = attr(context_wrapper, get_public_agent(agent))
-        if inspect.isawaitable(result):
-            return bool(await result)
-        return bool(result)
+        with context_wrapper._inspect_live_approvals():
+            result = attr(context_wrapper, get_public_agent(agent))
+            if inspect.isawaitable(result):
+                return bool(await result)
+            return bool(result)
 
     function_tools = [tool for tool in agent.tools if isinstance(tool, FunctionTool)]
     if not function_tools:
@@ -1968,6 +1969,15 @@ class _FunctionToolBatchExecutor:
                 self.available_function_tools,
             ),
         )
+        if func_tool._agent_instance is not None:
+            # Reused contexts may receive a standing grant during policy or
+            # guardrail evaluation. Keep the pre-callback session available
+            # for every lookup, even after removing the other worker.
+            from ..run_state import _delegate_session
+
+            vars(current_approval_item)["_memory_session"] = (
+                tool_run._approved_delegate or _delegate_session(func_tool, tool_context.run_config)
+            )
         if tool_run._memory_request is not None:
             vars(current_approval_item)["_memory_request"] = tool_run._memory_request
             vars(current_approval_item)["_memory_grant"] = tool_run._memory_grant
@@ -2055,6 +2065,13 @@ class _FunctionToolBatchExecutor:
             )
 
         if approval_status is not False:
+            if tool_run._approved_invoker is not None and func_tool._agent_instance is not None:
+                tool_run._approved_delegate = vars(current_approval_item).get("_memory_session")
+                # A standing decision has authorized this invocation. Keep
+                # its exact decision if the child pauses, even if a new
+                # workspace would require a new decision for another call.
+                if tool_run._memory_request is not None:
+                    self.context_wrapper.approve_tool(current_approval_item)
             return None
 
         rejection_message = await resolve_approval_rejection_message(
@@ -2178,6 +2195,11 @@ class _FunctionToolBatchExecutor:
             raise UserError(
                 "Cannot resume a sandbox memory call whose handler changed after approval."
             )
+        if delegate := task_state.tool_run._approved_delegate:
+            from ..run_state import _check_delegate_session
+
+            _check_delegate_session(func_tool, tool_context.run_config, delegate)
+            vars(tool_context)["_approved_delegate"] = (func_tool, delegate)
         try:
             invocation_result = await _invoke_function_tool_with_metadata(
                 function_tool=func_tool,

@@ -21,7 +21,7 @@ from ..run_internal.agent_bindings import (
     bind_execution_agent,
     bind_public_agent,
 )
-from ..run_state import RunState, _MemoryCheckpointBindings
+from ..run_state import RunState, _InheritedWorkspace, _MemoryCheckpointBindings
 from ..tool_context import ToolContext
 from ..tracing import custom_span, get_current_trace
 from ..tracing.context import TraceCtxManager
@@ -85,7 +85,8 @@ class SandboxRuntime(Generic[TContext]):
         rollout_id: str | None = None,
         run_state: RunState[TContext] | None,
     ) -> None:
-        self._sandbox_config = run_config.sandbox if run_config is not None else None
+        sandbox = run_config.sandbox if run_config is not None else None
+        self._sandbox_config = sandbox
         self._tracing_disabled = run_config.tracing_disabled if run_config is not None else False
         self._run_config_model = run_config.model if run_config is not None else None
         self._workspace_scope = SandboxWorkspaceScope.from_cwd(
@@ -94,6 +95,13 @@ class SandboxRuntime(Generic[TContext]):
         # The runner resolves this before constructing the runtime. It can be None only when
         # sandbox is disabled or tests instantiate the runtime directly.
         self._rollout_id = rollout_id
+        self._inherited_workspace = (
+            run_state._inherited_workspace
+            if run_state is not None and run_state._inherited_workspace is not None
+            else _InheritedWorkspace(run_config)
+            if run_config is not None
+            else None
+        )
         self._run_state = run_state
         self._active_memory_capability: Memory | None = None
         self._session_manager = SandboxRuntimeSessionManager(
@@ -115,6 +123,11 @@ class SandboxRuntime(Generic[TContext]):
         session = self.current_session
         result._sandbox_session = session
         result._memory_checkpoint_bindings = self._session_manager.memory_checkpoint_bindings
+        if result._memory_checkpoint_bindings is not None:
+            result._inherited_workspace = self._inherited_workspace
+            # Applications can also start a checkpoint directly from this
+            # wrapper before the next run has supplied a configuration.
+            vars(result.context_wrapper)["_inherited_workspace"] = self._inherited_workspace
         if isinstance(result, RunResultStreaming):
 
             async def _cleanup_and_store() -> None:

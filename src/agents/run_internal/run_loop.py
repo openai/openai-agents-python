@@ -79,7 +79,7 @@ from ..result import RunResultStreaming
 from ..run_config import ReasoningItemIdPolicy, RunConfig
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
-from ..run_state import RunState
+from ..run_state import RunState, _observe_memory_discovery
 from ..sandbox.runtime import SandboxRuntime
 from ..stream_events import (
     AgentUpdatedStreamEvent,
@@ -2556,7 +2556,13 @@ async def _discover_turn_tools(
     turn = bindings.memory_turn
     if turn is not None:
         turn.bindings.record_turn_tools(bindings.public_agent)
-    tools = await get_all_tools(bindings.execution_agent, context)
+        turn.bindings.record_session_tools(bindings.public_agent, bindings.execution_agent)
+    state = turn.state if turn is not None else None
+    declared = state._declared_memory_tools.get(id(bindings.public_agent)) if state else None
+    with _observe_memory_discovery(
+        bindings.public_agent, declared, state._memory_declaration_snapshots if state else ()
+    ):
+        tools = await get_all_tools(bindings.execution_agent, context)
     if turn is not None and turn.state is not None:
         turn.approved = turn.state._check_prepared_memory_grants(
             bindings.public_agent, bindings.execution_agent, context, tools

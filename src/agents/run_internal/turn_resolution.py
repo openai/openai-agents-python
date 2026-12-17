@@ -110,10 +110,12 @@ from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
 from ..run_state import (
     RunState,
+    _delegate_session,
     _memory_grant,
     _memory_tool_invoker,
     _memory_tool_keys,
     _NestedApprovalOwner,
+    _observe_memory_discovery,
     _same_live_memory_grant,
     _selected_memory_grant,
 )
@@ -2179,6 +2181,7 @@ async def resolve_interrupted_turn(
         if (request := getattr(approval, "_memory_request", None)) is not None:
             vars(stable_approval)["_memory_request"] = request
             vars(stable_approval)["_memory_grant"] = getattr(approval, "_memory_grant", None)
+            vars(stable_approval)["_memory_session"] = getattr(approval, "_memory_session", None)
         validated_function_approval_items[approval] = stable_approval
         stable_function_approval_sources[id(stable_approval)] = approval
 
@@ -2326,9 +2329,22 @@ async def resolve_interrupted_turn(
         if _approval_matches_agent(approval_item):
             _append_custom_reconciliation_call(approval_item.raw_item)
 
-    available_handoffs = await get_handoffs(execution_agent, context_wrapper)
-    with execution_agent._use_mcp_handoff_snapshot(available_handoffs):
-        current_tool_inventory = await execution_agent.get_all_tools(context_wrapper)
+    if bindings.memory_turn is not None:
+        bindings.memory_turn.bindings.record_session_tools(public_agent, execution_agent)
+    declared = run_state._declared_memory_tools.get(id(public_agent)) if run_state else None
+    # A delegate can inherit the parent's live workspace. Capture that
+    # choice before any enablement predicate can replace the session.
+    delegate_tokens = {
+        id(tool): _delegate_session(tool, run_config)
+        for tool in (*public_agent.tools, *execution_agent.tools)
+        if isinstance(tool, FunctionTool) and tool._agent_instance is not None
+    }
+    with _observe_memory_discovery(
+        public_agent, declared, run_state._memory_declaration_snapshots if run_state else ()
+    ):
+        available_handoffs = await get_handoffs(execution_agent, context_wrapper)
+        with execution_agent._use_mcp_handoff_snapshot(available_handoffs):
+            current_tool_inventory = await execution_agent.get_all_tools(context_wrapper)
     if run_state is not None:
         run_state._observe_pending_memory_handlers(public_agent)
         # Pending turns discover their tools here instead of in the main
@@ -2599,9 +2615,16 @@ async def resolve_interrupted_turn(
             # child pauses, including turns where it isn't dispatched.
             current_run._memory_request = stale_run._memory_request
             current_run._memory_grant = stale_run._memory_grant
+            current_run._approved_delegate = stale_run._approved_delegate
             # Use the actual enabled wrapper after discovery, before dispatching this batch.
             # The parent may have needed to set up a sandbox to supply that wrapper.
             child = pending_result.to_state()
+            # A saved child resumes its own workspace through the original
+            # client. Its seed is no longer used. Keep the original binding
+            # for the client, injected session, wrapper and handler.
+            binding = current_run._approved_delegate
+            if binding and isinstance(child, RunState) and child._sandbox:
+                current_run._approved_delegate = (binding[0], None)
             if isinstance(child, RunState) and child._requires_handoff_input_guardrails:
                 resolve = current_run.function_tool._resolve_agent_tool_run_config
                 child_config = resolve(run_config) if resolve is not None else run_config
@@ -2921,7 +2944,11 @@ async def resolve_interrupted_turn(
             if candidate is None or declared is None:
                 continue
             current_tool = candidate.function_tool
-            if not any(declared.protects(key) for key in _memory_tool_keys(current_tool)):
+            # A capability can supply a delegate absent from the parent's
+            # public declarations. It also carried a witness on first dispatch.
+            if current_tool._agent_instance is None and not any(
+                declared.protects(key) for key in _memory_tool_keys(current_tool)
+            ):
                 continue
             old_grant = getattr(pending, "_memory_grant", None)
             original_action = stale_functions.get(pending_id or "")
@@ -2941,7 +2968,15 @@ async def resolve_interrupted_turn(
                 if original_action is not None:
                     # The same unanswered request still belongs to its original delegate.
                     candidate._approved_invoker = original_action._approved_invoker
+                    candidate._approved_delegate = original_action._approved_delegate
                     candidate._selected_local_invoker = original_action._selected_local_invoker
+                if current_tool._agent_instance is not None:
+                    candidate._approved_delegate = (
+                        candidate._approved_delegate
+                        or delegate_tokens.get(id(current_tool))
+                        or _delegate_session(current_tool, run_config)
+                    )
+                    vars(pending)["_memory_session"] = candidate._approved_delegate
                 continue
             # A reissued public call can have a new implementation even
             # when the tool object itself was edited in place.
@@ -2958,6 +2993,9 @@ async def resolve_interrupted_turn(
             candidate._memory_request = vars(reissued)["_memory_request"]
             candidate._memory_grant = current_grant
             candidate._approved_invoker = current_tool.on_invoke_tool
+            if current_tool._agent_instance is not None:
+                candidate._approved_delegate = _delegate_session(current_tool, run_config)
+                vars(reissued)["_memory_session"] = candidate._approved_delegate
             if bindings.memory_turn is not None:
                 sources = bindings.memory_turn.bindings.local_sources
                 if isinstance(current_grant, str):
@@ -2987,6 +3025,12 @@ async def resolve_interrupted_turn(
             selected._memory_grant = getattr(previous_request or prior, "_memory_grant", None)
             selected._approved_invoker = tool.on_invoke_tool
             if tool._agent_instance is not None:
+                selected._approved_delegate = (
+                    selected._approved_delegate
+                    or (prior._approved_delegate if prior is not None else None)
+                    or delegate_tokens.get(id(tool))
+                    or _delegate_session(tool, run_config)
+                )
                 selected._memory_parent = (
                     run_state._parent_memory_owners or run_state._restored_memory_owners
                 )
@@ -4417,6 +4461,8 @@ async def get_single_step_result_from_response(
                     if tool._agent_instance is not None:
                         memory = bindings.memory_turn.bindings
                         action._memory_parent = memory.parent or memory.owners
+                        if action._memory_parent:
+                            action._approved_delegate = _delegate_session(tool, run_config)
                     if (
                         any(declared.protects(key) for key in _memory_tool_keys(tool))
                         or action._memory_parent

@@ -5,7 +5,7 @@ import copy
 import threading
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Generic, cast
 
 from .._run_state_agent_identity import (
@@ -17,7 +17,7 @@ from ..agent import Agent
 from ..exceptions import _raise_data_redacted_error
 from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
 from ..run_context import TContext
-from ..run_state import RunState, _MemoryCheckpointBindings
+from ..run_state import RunState, _live_workspace_key, _MemoryCheckpointBindings
 from ..tracing import custom_span, get_current_trace
 from ._mount_security import (
     _manifest_has_configured_mount_authority,
@@ -62,6 +62,13 @@ class _SandboxSessionResources:
     @property
     def session(self) -> BaseSandboxSession:
         return self._session
+
+    @property
+    def owner(self) -> BaseSandboxClient[Any] | None:
+        return self._client if self._owns_session else None
+
+    def workspace_key(self, cwd: str | PurePath | None) -> str:
+        return _live_workspace_key(self._client, None if self._owns_session else self._session, cwd)
 
     @property
     def state(self) -> SandboxSessionState:
@@ -139,6 +146,9 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         run_state: RunState[TContext] | None,
     ) -> None:
         self._sandbox_config = sandbox_config
+        # The runtime fixes the directory when it creates its workspace
+        # scope, but a handoff can select a session before acquisition.
+        self._workspace_cwd = sandbox_config.cwd if sandbox_config is not None else None
         self._run_state = run_state
         resume_identity_root = starting_agent
         if (
@@ -165,6 +175,15 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             # A tied graph cannot be persisted. Its live workspace ordinals
             # still have owners and must be checked before a client resumes.
             owners = identities
+        # A custom handoff can visit a worker declared only by a parent.
+        # Keep any local keys (including a unique bare name) and use the
+        # enclosing route for an otherwise unreachable sibling.
+        self._memory_session_names = {agent.name for agent in owners.values()}
+        for route, owner in (parent or {}).items():
+            if route.startswith(f"{owner.name}#memory-v1:"):
+                self._memory_session_names.add(owner.name)
+                if route not in identities:
+                    self._stable_resume_keys_by_agent_id.setdefault(id(owner), route)
         if run_state is not None:
             if run_state._restored_memory_owners is None:
                 run_state._restored_memory_owners = owners
@@ -185,6 +204,10 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             # A different agent can pause again before this worker runs. Keep
             # its original bindings until its own discovery rechecks grants.
             self.memory_checkpoint_bindings.declared.update(run_state._declared_memory_tools)
+            # A fresh run can inherit a context containing protected grants.
+            # Classify those decisions before the first enablement callback,
+            # preserving unrelated ordinary approvals on the same parent.
+            run_state._declared_memory_tools.update(self.memory_checkpoint_bindings.declared)
         self._resources_by_agent: dict[int, _SandboxSessionResources] = {}
         self._current_agent_id: int | None = None
         self._acquired_agents: dict[int, SandboxAgent[TContext]] = {}
@@ -259,6 +282,10 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         self._current_agent_id = agent_id
 
         await resources.ensure_started()
+        if self.memory_checkpoint_bindings is not None:
+            self.memory_checkpoint_bindings.workspaces[agent_id] = resources.workspace_key(
+                self._workspace_cwd
+            )
         return resources.session
 
     def serialize_resume_state(self) -> dict[str, object] | None:
@@ -267,29 +294,48 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             if self._run_state is not None and isinstance(self._run_state._sandbox, dict)
             else None
         )
-        if self._sandbox_config is None:
-            return existing_payload
-        if self._sandbox_config.session is not None:
-            return None
         if self._current_agent_id is None:
             return existing_payload
-        if self._sandbox_config.client is None:
-            return existing_payload
-        resources = self._resources_by_agent.get(self._current_agent_id)
-        if resources is None:
-            return existing_payload
-        client = self._resolve_client()
-        current_agent = self._acquired_agents.get(self._current_agent_id)
-        if current_agent is None:
-            return existing_payload
-
-        sessions_by_agent = self._serialize_sessions_by_agent(client)
+        # The current worker can use an injected session even though
+        # earlier workers still own client-backed workspaces. Derive the
+        # summary from the same entries that will actually be retained.
+        entries = self._legacy_session_entries()
+        backend = existing_payload.get("backend_id") if existing_payload else None
+        summary = existing_payload.get("current_agent_key") if existing_payload else None
+        for agent_id, resources in self._resources_by_agent.items():
+            agent = self._acquired_agents.get(agent_id)
+            if agent is None:
+                continue
+            key = self._ensure_resume_key(agent)
+            source = self._resume_source_key_by_agent_id.get(agent_id)
+            if source is not None and source != key:
+                entries.pop(source, None)
+            owner = resources.owner
+            if owner is None:
+                entries.pop(key, None)
+                continue
+            if backend is not None and backend != owner.backend_id:
+                raise ValueError("Cannot save sandbox sessions from different backends together")
+            backend = owner.backend_id
+            entry = self._serialize_session_entry(
+                agent=agent, session_state=owner.serialize_session_state(resources.state)
+            )
+            if key.startswith(f"{agent.name}#memory-v1:"):
+                entry["agent_key"] = key
+            entries[key] = entry
+            if agent_id == self._current_agent_id or summary not in entries:
+                summary = key
+        if not entries:
+            return None
+        if not isinstance(summary, str) or summary not in entries:
+            summary = next(iter(entries))
+        retained = entries[summary]
         return {
-            "backend_id": client.backend_id,
-            "current_agent_key": self._ensure_resume_key(current_agent),
-            "current_agent_name": current_agent.name,
-            "session_state": client.serialize_session_state(resources.state),
-            "sessions_by_agent": sessions_by_agent,
+            "backend_id": backend,
+            "current_agent_key": summary,
+            "current_agent_name": self._agent_name_from_entry(key=summary, entry=retained),
+            "session_state": self._session_payload_from_entry(retained),
+            "sessions_by_agent": entries,
         }
 
     async def cleanup(self) -> dict[str, object] | None:
@@ -329,9 +375,19 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         capabilities: list[Capability],
         is_resumed_state: bool,
     ) -> _SandboxSessionResources:
-        sandbox_config = self._require_sandbox_config()
-        concurrency_limits = self._resolve_concurrency_limits()
-        archive_limits = self._resolve_archive_limits()
+        sandbox_config = self._sandbox_config
+        if sandbox_config is None:
+            raise ValueError("Sandbox runtime is disabled for this run")
+        origin = getattr(sandbox_config, "_workspace_origin", None)
+        if origin is not None and origin[0] is not agent:
+            sandbox_config = cast(SandboxRunConfig, origin[1])
+        # Use one selection throughout setup, including across async callbacks.
+        sandbox_config = copy.copy(sandbox_config)
+        concurrency_limits = sandbox_config.concurrency_limits
+        concurrency_limits.validate()
+        archive_limits = sandbox_config.archive_limits
+        if archive_limits is not None:
+            archive_limits.validate()
         if sandbox_config.session is not None:
             self._configure_session(
                 sandbox_config.session,
@@ -358,9 +414,13 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 owns_session=False,
             )
 
-        client = self._resolve_client()
+        client = sandbox_config.client
+        if client is None:
+            raise ValueError(
+                "Sandbox execution requires `run_config.sandbox.client` "
+                "unless a live session is provided"
+            )
         explicit_state = sandbox_config.session_state
-        resume_from_run_state = False
         resumed_payload = self._resume_state_payload_for_agent(
             client=client,
             agent=agent,
@@ -372,14 +432,15 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 explicit_state,
                 payload=resumed_payload,
             )
-            resume_from_run_state = True
 
         if explicit_state is not None:
             explicit_state = self._process_resumed_state_manifest(
                 agent=agent,
                 capabilities=capabilities,
                 session_state=explicit_state,
-                trusted_manifest=self._resolve_trusted_resume_manifest(agent=agent),
+                trusted_manifest=sandbox_config.manifest
+                if sandbox_config.manifest is not None
+                else agent.default_manifest,
                 provider_backend_id=client.backend_id,
             )
             span_cm = (
@@ -403,10 +464,14 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 owns_session=True,
             )
 
-        effective_manifest = self._resolve_manifest(
-            agent=agent,
-            resume_from_run_state=resume_from_run_state,
-        )
+        effective_manifest = sandbox_config.manifest
+        if effective_manifest is None:
+            approved = getattr(sandbox_config, "_approved_default", None)
+            effective_manifest = (
+                approved[1]
+                if approved is not None and approved[0] is agent
+                else agent.default_manifest
+            )
         run_as_user = self._agent_run_as_user(agent)
         if effective_manifest is not None or run_as_user is not None:
             effective_manifest = self._process_manifest(
@@ -443,19 +508,6 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         self._ensure_session_manifest_has_run_as_user(session=session, agent=agent)
         return _SandboxSessionResources(session=session, client=client, owns_session=True)
 
-    def _resolve_concurrency_limits(self) -> SandboxConcurrencyLimits:
-        sandbox_config = self._require_sandbox_config()
-        limits = sandbox_config.concurrency_limits
-        limits.validate()
-        return limits
-
-    def _resolve_archive_limits(self) -> SandboxArchiveLimits | None:
-        sandbox_config = self._require_sandbox_config()
-        limits = sandbox_config.archive_limits
-        if limits is not None:
-            limits.validate()
-        return limits
-
     def _configure_session(
         self,
         session: BaseSandboxSession,
@@ -485,15 +537,19 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
 
         sessions_by_agent = resumed.get("sessions_by_agent")
         stable_key = self._stable_resume_key_for_agent(agent)
-        if stable_key is not None and stable_key.startswith(f"{agent.name}#memory-v1:"):
+        if agent.name in self._memory_session_names:
+            if stable_key is None:
+                return None
             # Only this worker's retained entry can authorize resuming its workspace.
             # The summary can refer to the last worker active before a handoff.
             if not isinstance(sessions_by_agent, dict) or stable_key not in sessions_by_agent:
                 return None
             entry = sessions_by_agent[stable_key]
+            # A child-local bare key has no extra marker on the wire.
+            expected = stable_key if stable_key.startswith(f"{agent.name}#memory-v1:") else None
             if (
                 not isinstance(entry, dict)
-                or entry.get("agent_key") != stable_key
+                or entry.get("agent_key") != expected
                 or entry.get("agent_name") != agent.name
                 or not isinstance(entry.get("session_state"), dict)
                 or self._assign_resumed_agent_key(agent) != stable_key
@@ -542,20 +598,6 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             return payload
         return None
 
-    def _resolve_client(self) -> BaseSandboxClient[Any]:
-        sandbox_config = self._require_sandbox_config()
-        if sandbox_config.client is None:
-            raise ValueError(
-                "Sandbox execution requires `run_config.sandbox.client` "
-                "unless a live session is provided"
-            )
-        return sandbox_config.client
-
-    def _require_sandbox_config(self) -> SandboxRunConfig:
-        if self._sandbox_config is None:
-            raise ValueError("Sandbox runtime is disabled for this run")
-        return self._sandbox_config
-
     @staticmethod
     def _resolve_snapshot_spec(
         snapshot: SnapshotSpec | SnapshotBase | None,
@@ -566,35 +608,6 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             return resolve_default_local_snapshot_spec()
         except OSError:
             return NoopSnapshotSpec()
-
-    def _resolve_manifest(
-        self,
-        *,
-        agent: SandboxAgent[TContext],
-        resume_from_run_state: bool,
-    ) -> Manifest | None:
-        sandbox_config = self._require_sandbox_config()
-        if sandbox_config.session is not None:
-            return cast(Manifest | None, getattr(sandbox_config.session.state, "manifest", None))
-        if sandbox_config.session_state is not None:
-            return cast(Manifest | None, getattr(sandbox_config.session_state, "manifest", None))
-        if resume_from_run_state:
-            return None
-        if sandbox_config.manifest is not None:
-            return sandbox_config.manifest
-        return agent.default_manifest
-
-    def _resolve_trusted_resume_manifest(
-        self,
-        *,
-        agent: SandboxAgent[TContext],
-    ) -> Manifest | None:
-        sandbox_config = self._require_sandbox_config()
-        return (
-            sandbox_config.manifest
-            if sandbox_config.manifest is not None
-            else agent.default_manifest
-        )
 
     @staticmethod
     def _process_manifest(
@@ -973,7 +986,9 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
 
         key = _allocate_unique_agent_identity(
             self._resume_agent_base_key(agent),
-            self._used_resume_keys(),
+            # An unseen dynamic destination must not take a declared
+            # worker's key just because that worker has yet to run.
+            self._used_resume_keys().union(self._stable_resume_keys_by_agent_id.values()),
         )
         self._resume_keys_by_agent_id[agent_id] = key
         return key
@@ -1002,7 +1017,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             self._resume_keys_by_agent_id[agent_id] = stable_key
             return stable_key
 
-        if stable_key is not None and stable_key.startswith(f"{agent.name}#memory-v1:"):
+        if agent.name in self._memory_session_names:
             return None
 
         # Name fallback supports older ordinary sessions. A worker introduced
@@ -1096,28 +1111,6 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         if current_agent_id is not None:
             return {str(current_agent_id): copy.deepcopy(payload)}
         return {}
-
-    def _serialize_sessions_by_agent(
-        self,
-        client: BaseSandboxClient[Any],
-    ) -> dict[str, object]:
-        sessions_by_agent = self._legacy_session_entries()
-        for agent_id, agent_resources in self._resources_by_agent.items():
-            agent = self._acquired_agents.get(agent_id)
-            if agent is None:
-                continue
-            resume_key = self._ensure_resume_key(agent)
-            source_key = self._resume_source_key_by_agent_id.get(agent_id)
-            if source_key is not None and source_key != resume_key:
-                sessions_by_agent.pop(source_key, None)
-            entry = self._serialize_session_entry(
-                agent=agent,
-                session_state=client.serialize_session_state(agent_resources.state),
-            )
-            if resume_key.startswith(f"{agent.name}#memory-v1:"):
-                entry["agent_key"] = resume_key
-            sessions_by_agent[resume_key] = entry
-        return sessions_by_agent
 
     def _used_resume_keys(self) -> set[str]:
         used = set(self._legacy_session_entries())

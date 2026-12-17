@@ -642,6 +642,13 @@ class FunctionTool:
 
     __wrapped__ = _FunctionToolWrappedCallableDescriptor()
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        # A slotted handler's checkpoint identity belongs to this binding
+        # only. Replacing the handler must release its captured resources.
+        if name == "on_invoke_tool" and self.__dict__.get(name) is not value:
+            self.__dict__.pop("_memory_callback_anchor", None)
+        object.__setattr__(self, name, value)
+
     def __post_init__(self):
         self.allowed_callers = _normalize_tool_allowed_callers(
             self.allowed_callers,

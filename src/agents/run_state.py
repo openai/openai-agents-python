@@ -6,14 +6,18 @@ import asyncio
 import copy
 import dataclasses
 import hashlib
+import inspect
 import json
 import math
 import re
 import weakref
 from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import cache
+from functools import cache, partial
+from pathlib import PurePath
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, cast, get_args
 from uuid import uuid4
 
@@ -168,6 +172,7 @@ from .util._json import _to_dump_compatible
 if TYPE_CHECKING:
     from .guardrail import InputGuardrailResult, OutputGuardrailResult
     from .items import ModelResponse, RunItem
+    from .run_config import RunConfig, SandboxRunConfig
     from .run_internal.run_steps import (
         NextStepInterruption,
         NextStepRunAgain,
@@ -260,9 +265,14 @@ class _MemoryCheckpointError(UserError):
 
 def _memory_tool_invoker(tool: FunctionTool) -> object:
     callback = tool.on_invoke_tool
-    # dataclasses.replace rebinds error handling to the copy but keeps
-    # the same invocation implementation.
+    # function_tool creates a new invocation wrapper for each registration.
+    # The SDK descriptor exposes its original application function only
+    # while the SDK wrapper is intact. Delegates own distinct sessions.
     if type(callback) is _FailureHandlingFunctionToolInvoker:
+        if tool._agent_instance is None and inspect.isfunction(
+            fn := getattr(tool, "__wrapped__", None)
+        ):
+            return fn
         return callback._invoke_tool_impl
     return callback
 
@@ -272,6 +282,8 @@ def _handler_digest(tool: FunctionTool) -> str:
     # rather than the common SDK invocation wrapper. This is a consistency
     # check for trusted equivalent graphs, never proof of executable code.
     callback = getattr(tool, "__wrapped__", _memory_tool_invoker(tool))
+    while isinstance(callback, partial):
+        callback = callback.func
     return hashlib.sha256(_callable_identity_name(callback).encode()).hexdigest()
 
 
@@ -287,19 +299,52 @@ def _memory_tool_registration(tool: FunctionTool) -> int:
     return id(tool if tool._agent_instance is not None else _memory_tool_invoker(tool))
 
 
+@dataclass(eq=False)
+class _CallbackAnchor:
+    callback: object
+
+
+def _invoker_ref(tool: FunctionTool, callback: object) -> Callable[[], object | None]:
+    """Remember a callback without keeping a retired registration alive."""
+    try:
+        return weakref.ref(callback)
+    except TypeError:
+        # A non-weakrefable callable needs a weakly identifiable owner.
+        # FunctionTool drops this anchor when the public binding changes.
+        anchor = vars(tool).get("_memory_callback_anchor")
+        if not isinstance(anchor, _CallbackAnchor) or anchor.callback is not callback:
+            anchor = _CallbackAnchor(callback)
+            vars(tool)["_memory_callback_anchor"] = anchor
+        ref = weakref.ref(anchor)
+        return lambda: current.callback if (current := ref()) is not None else None
+
+
 class _InvokerIdentity:
     """Live witness for a callback, owned by its registration alone."""
 
     def __init__(self, tool: FunctionTool, callback: object):
         self.tool = weakref.ref(tool)
-        self.callback = callback
+        # Discovery can replace the initially declared callback and then
+        # fail. The surviving tool must not keep its old resources alive.
+        self._callback_ref = _invoker_ref(tool, callback)
         prior = getattr(tool, "_memory_invoker_identity", None)
         self.registration: str = (
             prior.registration
             if isinstance(prior, _InvokerIdentity) and prior.tool() is tool
             else uuid4().hex
         )
-        self.token = f"capability:{self.registration}:{uuid4().hex}:{_handler_digest(tool)}"
+        # A fresh session may rebuild a template. Discovery can then
+        # replace its implementation without changing its public name.
+        self.reselected = isinstance(prior, _InvokerIdentity) and prior.tool() is tool
+        self.selection = uuid4().hex
+        self.restored_source: str | None = None
+        self.selected_from: str | None = None
+        self.template_for: str | None = None
+        self.token = f"capability:{self.registration}:{self.selection}:{_handler_digest(tool)}"
+
+    @property
+    def callback(self) -> object | None:
+        return self._callback_ref()
 
 
 def _invoker_identity(tool: FunctionTool, callback: object) -> _InvokerIdentity:
@@ -315,9 +360,137 @@ def _invoker_identity(tool: FunctionTool, callback: object) -> _InvokerIdentity:
     return witness
 
 
+# Do not serialize a partial's arguments or keep a session alive through
+# its callback. A copied declaration may still use the exact same invoker.
+@dataclass
+class _LiveMemoryIdentity:
+    ref: weakref.ReferenceType[Any]
+    token: str = field(default_factory=lambda: uuid4().hex)
+    # Only remember changed handlers on a live owner. Keep successful
+    # restores scoped to the run, including when the root is long-lived.
+    original_owner: str | None = None
+    declarations: dict[tuple[str, str], str] = field(default_factory=dict)
+    # A retry may replace a child with a new Agent or rebuild its wrappers.
+    # The root keeps the original declaration at each independent graph route.
+    routes: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    # Only a callback that displaced another during discovery gets a
+    # negative binding. Shared enablement predicates hold no graph state.
+    substitutions: set[tuple[str, str]] = field(default_factory=set)
+
+
+_live_public_invokers: dict[int, _LiveMemoryIdentity] = {}
+_slotted_invokers: weakref.WeakValueDictionary[str, _InvokerIdentity] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _live_public_token(tool: FunctionTool) -> str:
+    callback = _memory_tool_invoker(tool)
+    token = _weak_callback_token(callback)
+    if token is not None:
+        return token
+    # A slotted callable may lack weak-reference support. Its original
+    # tool owns a weakly identifiable witness that a copy can consult.
+    witness = _invoker_identity(tool, callback)
+    _slotted_invokers[witness.selection] = witness
+    return witness.selection
+
+
+def _weak_callback_token(callback: object) -> str | None:
+    identity = _live_memory_identity(callback)
+    return identity.token if identity is not None else None
+
+
+def _live_memory_identity(callback: object) -> _LiveMemoryIdentity | None:
+    key = id(callback)
+    entry = _live_public_invokers.get(key)
+    if entry is not None and entry.ref() is callback:
+        return entry
+
+    def forget(ref: weakref.ReferenceType[Any]) -> None:
+        current = _live_public_invokers.get(key)
+        if current is not None and current.ref is ref:
+            del _live_public_invokers[key]
+
+    try:
+        value = _LiveMemoryIdentity(weakref.ref(callback, forget))
+    except TypeError:
+        return None
+    return _live_public_invokers.setdefault(key, value)
+
+
+def _opaque_handler(tool: FunctionTool) -> bool:
+    return not inspect.isfunction(getattr(tool, "__wrapped__", _memory_tool_invoker(tool)))
+
+
+def _public_handler_source(tool: FunctionTool, owner: Agent[Any] | None = None) -> str:
+    callback = _memory_tool_invoker(tool)
+    witness = _invoker_identity(tool, callback)
+    prefix = f"{_public_handler_key(tool)}:{witness.registration}"
+    if _opaque_handler(tool):
+        return f"{prefix}:{_live_public_token(tool)}:live"
+    if witness.selected_from is not None:
+        return f"{prefix}:{_live_public_token(tool)}:{witness.selected_from}:selected"
+    if owner is not None:
+        # After a failed discovery a copy can retain a new callback but
+        # lose the registration ID. A live owner must still present the
+        # original callback. A rebuilt graph binds its own declaration.
+        identity = _live_memory_identity(owner)
+        if identity is not None:
+            # A visibility predicate can be shared by unrelated factories.
+            # Keep the registration and owner as separate witnesses instead.
+            token = _live_public_token(tool)
+            return f"{prefix}:{token}:{identity.original_owner or identity.token}:declared"
+    return f"{prefix}:{witness.selection}"
+
+
+def _public_handler_name(source: object) -> object:
+    return (
+        ":".join(source.split(":", 2)[:2])
+        if isinstance(source, str) and source.startswith("public:")
+        else source
+    )
+
+
+def _matches_public_handler(tool: FunctionTool, source: object) -> bool:
+    if not isinstance(source, str) or _public_handler_key(tool) != _public_handler_name(source):
+        return False
+    parts = source.split(":")
+    if len(parts) == 5 and parts[-1] == "live":
+        if not _opaque_handler(tool):
+            return False
+        original = _slotted_invokers.get(parts[3])
+        if original is not None:
+            return original.callback is _memory_tool_invoker(tool)
+        return _live_public_token(tool) == parts[3]
+    if _opaque_handler(tool):
+        return False
+    witness = getattr(tool, "_memory_invoker_identity", None)
+    if not isinstance(witness, _InvokerIdentity) or witness.tool() is not tool:
+        return True
+    if len(parts) >= 4 and parts[2] == witness.registration:
+        selection = witness.selection
+        if source.endswith((":declared", ":selected")):
+            selection = _live_public_token(tool)
+        return witness.callback is _memory_tool_invoker(tool) and parts[3] == selection
+    return source != witness.restored_source or witness.callback is _memory_tool_invoker(tool)
+
+
+def _delegate_invoker_changed(tool: FunctionTool) -> bool:
+    expected = getattr(tool._resolve_agent_tool_run_config, "_agent_tool_invoker", None)
+    return expected is not None and expected is not _memory_tool_invoker(tool)
+
+
+@dataclass(frozen=True)
+class _DelegateRegistration:
+    token: str
+
+
 def _memory_grant(
     tool: FunctionTool, *, capability: bool = False
 ) -> tuple[weakref.ReferenceType[Any], weakref.ReferenceType[Any]] | str | None:
+    if tool._agent_instance is not None and _delegate_invoker_changed(tool):
+        return None
     # Built-in session tools have a new instance on every workspace bind.
     # Only the exact SDK implementation can carry that grant to a new session.
     callback = _memory_tool_invoker(tool)
@@ -335,10 +508,23 @@ def _memory_grant(
     if capability and tool._agent_instance is None:
         # Only the same custom registration can carry an always-approve
         # decision across binds. A rebuilt callback needs a fresh decision.
-        return _invoker_identity(tool, callback).token
-    registration = tool if tool._agent_instance is not None else callback
+        identity = _invoker_identity(tool, callback)
+        if identity.reselected:
+            selected = _live_public_token(tool)
+            # Keep the registration for standing grants, and the actual
+            # callback for a pending call rebuilt from a fresh template.
+            return f"capability:{identity.registration}:{selected}:{_handler_digest(tool)}:selected"
+        return identity.token
+    if tool._agent_instance is not None:
+        # A standing grant must not silently follow an in-place session edit.
+        token = _delegate_token(tool)
+        binding = vars(tool).get("_memory_delegate_registration")
+        if not isinstance(binding, _DelegateRegistration) or binding.token != token:
+            binding = _DelegateRegistration(token)
+            vars(tool)["_memory_delegate_registration"] = binding
+        return weakref.ref(tool), weakref.ref(binding)
     try:
-        return weakref.ref(registration), weakref.ref(callback)
+        return weakref.ref(callback), weakref.ref(callback)
     except TypeError:
         # A slotted callable need not support weak references. Keep the
         # witness on its tool so the wrapper cannot retain a dead callback.
@@ -362,6 +548,7 @@ def _same_live_memory_grant(
         if not (
             isinstance(a, _InvokerIdentity)
             and isinstance(b, _InvokerIdentity)
+            and a.callback is not None
             and a.callback is b.callback
             and (old := a.tool()) is not None
             and old._agent_instance is None
@@ -399,6 +586,7 @@ def _local_registrations(tools: Sequence[Tool], key: str) -> set[int]:
 @dataclass(frozen=True)
 class _MemoryToolDeclarations:
     routed: bool
+    owner_identity: _LiveMemoryIdentity | None
     # Hold the original invokers themselves. A FunctionTool can be edited in
     # place, so rereading the old tool cannot prove which callback was approved.
     invokers: dict[int, object]
@@ -406,9 +594,13 @@ class _MemoryToolDeclarations:
     registrations: dict[str, dict[int, Agent[Any] | str]]
     observed: bool
     delegate_keys: frozenset[str]
+    delegates: dict[int, str]
     # Disabled tools are missing from the resolved action list, but their
     # predicates may already have selected an implementation during load.
-    observed_locals: dict[int, tuple[object, str]] = field(default_factory=dict)
+    observed_locals: dict[int, tuple[object, str, tuple[str, ...]]] = field(default_factory=dict)
+
+    # Both pending calls and standing grants bind before the first lookup.
+    restored_sources: set[tuple[str, str]] = field(default_factory=set)
 
     @staticmethod
     def public_locals(owner: Agent[Any], key: str) -> list[FunctionTool]:
@@ -421,10 +613,131 @@ class _MemoryToolDeclarations:
             and key in _memory_tool_keys(t)
         ]
 
-    def observe_local(self, tool: FunctionTool, expected: str | None = None) -> None:
+    def matches_selection(
+        self, tool: FunctionTool, key: str, expected: object, *, before_discovery: bool = False
+    ) -> bool:
+        if not isinstance(expected, str):
+            return False
+        if before_discovery and expected.endswith(":declared"):
+            self.restored_sources.add((key, expected))
+        original = self.invokers.get(id(tool))
+        if original is None:
+            # Resolve every copy against the declaration from restoration.
+            # A disabled callback may have mutated the tool in the meantime.
+            original = self.pending_local(key, expected)
+            if original is None:
+                return False
+        if before_discovery and original is not None and expected.endswith(":selected"):
+            fields = expected.split(":")
+            if len(fields) == 6 and _weak_callback_token(original) == fields[4]:
+                _invoker_identity(tool, original).template_for = expected
+        if not _matches_public_handler(tool, expected):
+            return False
+        if expected.endswith(":live"):
+            return True
+        if expected.endswith(":declared"):
+            parts = expected.split(":")
+            if len(parts) != 6:
+                return False
+            token = _live_public_token(tool)
+            owner = self.owner_identity
+            name = _public_handler_key(tool)
+            peers = self.registrations.get(key, {}).values()
+            shared = sum(peer == name for peer in peers if isinstance(peer, str)) > 1
+            if not shared:
+                if owner is None:
+                    return False
+                seen = owner.declarations.get((key, expected), token)
+                current = _live_memory_identity(_memory_tool_invoker(tool))
+                if parts[3] != token and (
+                    (owner.original_owner or owner.token) == parts[4]
+                    or current is None
+                    or seen != current.token
+                    or (key, expected) in current.substitutions
+                ):
+                    return False
+            # The shared-key check drops ambiguous grants across aliases
+            # and requests a fresh decision for the selected peer.
+            if parts[3] == token:
+                _invoker_identity(tool, _memory_tool_invoker(tool)).restored_source = expected
+                return True
+        witness = getattr(tool, "_memory_invoker_identity", None)
+        if (
+            isinstance(witness, _InvokerIdentity)
+            and witness.tool() is tool
+            and (witness.restored_source == expected or f":{witness.registration}:" in expected)
+        ):
+            return True
+        # On a rebuilt graph, capture a matching declaration before adopting
+        # any selection made by discovery. Another partial or closure with
+        # the same name must not take its place, even on a second attempt.
+        if expected.endswith(":selected"):
+            # A copy may start with the selected handler, or with its
+            # original template. Neither may switch to a different closure
+            # from the same factory. Remember a template across retries if
+            # discovery mutates the tool and then fails or disables it.
+            parts = expected.split(":")
+            if len(parts) != 6:
+                return False
+            callback = _memory_tool_invoker(tool)
+            template = parts[4]
+            live_template = original is not None and _weak_callback_token(original) == template
+            if _live_public_token(tool) != parts[3] and (
+                before_discovery
+                or original is None
+                or original is callback
+                or live_template
+                # A newly built graph cannot distinguish two selections
+                # with the template's own qualified name by name alone.
+                or self.registrations.get(key, {}).get(id(original))
+                == _public_handler_name(expected)
+                or (
+                    isinstance(witness, _InvokerIdentity)
+                    and witness.tool() is tool
+                    and witness.template_for == expected
+                )
+            ):
+                return False
+            selected = _invoker_identity(tool, callback)
+            selected.restored_source = expected
+            # On an equivalent rebuilt graph, subsequent snapshots use
+            # that graph's template. A selected copy keeps the original.
+            selected.selected_from = (
+                _weak_callback_token(original)
+                if original is not None and original is not callback
+                else template
+            )
+            return True
+        if original is None or self.registrations.get(key, {}).get(
+            id(original)
+        ) != _public_handler_name(expected):
+            original = _memory_tool_invoker(tool)
+        _invoker_identity(tool, original).restored_source = expected
+        return original is _memory_tool_invoker(tool)
+
+    def observe_local(
+        self, tool: FunctionTool, expected: str | None = None, key: str | None = None
+    ) -> None:
         registration = id(tool)
         if registration not in self.invokers:
-            return
+            # A previously disabled template may be copied before the
+            # first successful discovery. Keep its selection on the
+            # original declaration so a later copy cannot replace it.
+            if key is None or expected is None:
+                return
+            original = self.pending_local(key, expected)
+            if original is None:
+                return
+            source = next(
+                (tool_id for tool_id, invoker in self.invokers.items() if invoker is original), None
+            )
+            if source is None:
+                return
+            registration = source
+        if expected is not None and _public_memory_source(expected):
+            if not _matches_public_handler(tool, expected):
+                return
+            expected = _public_handler_key(tool)
         observed = self.observed_locals.get(registration)
         # Keep the first matching live callback. Two closures from one
         # factory can have the same public name on the same registration.
@@ -432,7 +745,11 @@ class _MemoryToolDeclarations:
             return
         key = _public_handler_key(tool)
         if expected is None or expected == key:
-            self.observed_locals[registration] = (_memory_tool_invoker(tool), key)
+            self.observed_locals[registration] = (
+                _memory_tool_invoker(tool),
+                key,
+                _memory_tool_keys(tool),
+            )
 
     def pending_local(self, key: str, expected: object) -> object | None:
         original = self.unique_locals.get(key)
@@ -442,10 +759,20 @@ class _MemoryToolDeclarations:
         # Match the saved name against the original declarations, including
         # aliases that have since disappeared. Never decide by order.
         registrations = self.registrations.get(key, {})
+        if isinstance(expected, str) and expected.endswith(":selected"):
+            # The template may be disabled before it ever selects the
+            # named callback. Its saved identity distinguishes it from
+            # unrelated disabled aliases even if it was copied.
+            parts = expected.split(":")
+            if len(parts) == 6:
+                for invoker in self.invokers.values():
+                    if id(invoker) in registrations and _weak_callback_token(invoker) == parts[4]:
+                        return invoker
         matches = {
             id(invoker): invoker
-            for tool_id, (_, name) in self.observed_locals.items()
-            if name == expected
+            for tool_id, (_, name, keys) in self.observed_locals.items()
+            if key in keys
+            and name == _public_handler_name(expected)
             and (invoker := self.invokers.get(tool_id)) is not None
             and id(invoker) in registrations
         }
@@ -457,24 +784,663 @@ class _MemoryToolDeclarations:
         current = self.public_locals(owner, key)
         original = self.pending_local(key, expected)
         if self.unique_locals.get(key) is None:
-            current = [tool for tool in current if _public_handler_key(tool) == expected]
+            current = [
+                tool
+                for tool in current
+                if _public_handler_key(tool) == _public_handler_name(expected)
+            ]
         if selected is not None and not any(t is selected for t in current):
             raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
-        # Copies sharing the same invoker count as a single implementation.
-        # Every copy must still be one of the original declarations.
+        # A copy rebinds the error wrapper and has a different object ID.
+        # It must invoke the callback selected during discovery, which need
+        # not be the one initially installed on the declaration. Do not
+        # accept a stale copy even when both callbacks have the same name.
+        callbacks = {
+            id(callback): callback
+            for tool_id, (callback, name, keys) in self.observed_locals.items()
+            if key in keys
+            and name == _public_handler_name(expected)
+            and self.invokers.get(tool_id) is original
+        }
+        implementation = next(iter(callbacks.values()), original)
         for tool in current:
-            observed = self.observed_locals.get(id(tool))
             if (
                 original is None
-                or self.invokers.get(id(tool)) is not original
-                or (observed[0] if observed is not None else original)
-                is not _memory_tool_invoker(tool)
-                or _memory_tool_invoker(current[0]) is not _memory_tool_invoker(tool)
+                or (
+                    _public_handler_key(tool) == _public_handler_name(expected)
+                    and not self.matches_selection(tool, key, expected)
+                )
+                or len(callbacks) > 1
+                or self.invokers.get(id(tool), original) is not original
+                or _memory_tool_invoker(tool) is not implementation
             ):
                 raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
 
     def protects(self, key: str) -> bool:
         return self.routed or key in self.delegate_keys
+
+
+def _saved_public_declarations(data: Mapping[str, Any]) -> Iterator[str]:
+    """Find pending and standing declarations without invoking any tool factories."""
+    for saved in _saved_run_states(data):
+        response = saved.get("last_processed_response")
+        if isinstance(response, Mapping):
+            sources = response.get("memory_local_sources")
+            if isinstance(sources, Mapping):
+                yield from (value for value in sources.values() if isinstance(value, str))
+        context = saved.get("context")
+        if isinstance(context, Mapping):
+            approvals = context.get("function_tool_approvals")
+            if isinstance(approvals, list):
+                for entry in approvals:
+                    decision = entry.get("decision") if isinstance(entry, Mapping) else None
+                    if isinstance(decision, Mapping):
+                        source = decision.get("memory_handler")
+                        if isinstance(source, str):
+                            yield source
+
+
+def _delegate_config(tool: FunctionTool, parent: RunConfig | None) -> RunConfig | None:
+    resolver = tool._resolve_agent_tool_run_config
+    if inspect.isfunction(resolver) and getattr(resolver, "_agent_tool_invoker", None) is not None:
+        resolved: RunConfig | None = resolver(parent)
+        return resolved
+    return None
+
+
+def _delegate_token(tool: FunctionTool) -> str:
+    # Capture the explicit seed too for standing grants and before the
+    # first lookup on restore. A pending invocation then binds its own
+    # workspace independently of future fresh calls.
+    registration, seed = _delegate_session(tool, None)
+    return f"{registration}/{seed or ''}"
+
+
+class _InheritedWorkspace:
+    """Recheck a live parent on save, without retaining clients in completed results."""
+
+    def __init__(self, parent: RunConfig) -> None:
+        # A delegate's private copy holds the inputs selected on entry.
+        # Recheck the application's live workspace after a handoff instead.
+        original = getattr(parent.sandbox, "_inherited_workspace", None)
+        if isinstance(original, _InheritedWorkspace):
+            self._config: weakref.ReferenceType[RunConfig] = original._config
+            self._sandbox: weakref.ReferenceType[SandboxRunConfig] | None = original._sandbox
+            return
+        self._config = weakref.ref(parent)
+        # A caller can supply an inline RunConfig around a shared sandbox.
+        self._sandbox = weakref.ref(parent.sandbox) if parent.sandbox is not None else None
+
+    def available(self) -> bool:
+        return self._config() is not None or self.current() is not None
+
+    def current(self) -> SandboxRunConfig | None:
+        if (config := self._config()) is not None:
+            return config.sandbox
+        return self._sandbox() if self._sandbox is not None else None
+
+
+def _has_live_workspace(tool: FunctionTool, inherited: _InheritedWorkspace | None) -> bool:
+    # An inline RunConfig and its sandbox can both expire before a result
+    # is saved. Only compare live configurations when still observable.
+    return _delegate_config(tool, None) is not None or (
+        inherited is not None and inherited.available()
+    )
+
+
+def _workspace_fields(value: Any) -> dict[str, Any] | None:
+    """The public fields which can select a workspace, including frozen options."""
+    if isinstance(value, BaseModel):
+        from .sandbox.manifest import Manifest
+        from .sandbox.session.sandbox_session_state import SandboxSessionState
+
+        # Mount entries require provenance validation by the session manager.
+        if isinstance(value, Manifest):
+            return None
+        fields = {
+            name: getattr(value, name) for name in type(value).model_fields if hasattr(value, name)
+        }
+        if isinstance(value, SandboxSessionState):
+            fields.pop("manifest", None)
+        return fields
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
+    return None
+
+
+def _copy_memory_workspace(
+    sandbox: SandboxRunConfig, worker: Agent[Any] | None, *, include_creation: bool
+) -> SandboxRunConfig:
+    """Hold the chosen handles and isolate the data used by the provider after callbacks."""
+    approved = copy.copy(sandbox)
+    # A later handoff to a new worker still selects its own live workspace.
+    vars(approved)["_workspace_origin"] = (worker, sandbox)
+    if sandbox.session is not None or not include_creation:
+        return approved
+    # Provider data can contain any of Python's collection types. Let
+    # deepcopy preserve their type, sharing and cycles. Only the session
+    # manager may copy mount entries after checking their provenance.
+    memo: dict[int, Any] = {}
+    if sandbox.session_state is not None:
+        manifest = sandbox.session_state.manifest
+        memo[id(manifest)] = manifest.model_copy()
+    _workspace_seed(sandbox, worker, memo)
+    if (seed := sandbox.session_state) is not None:
+        approved.session_state = copy.deepcopy(seed, memo)
+    else:
+        approved.options, approved.snapshot = copy.deepcopy(
+            (sandbox.options, sandbox.snapshot), memo
+        )
+        if sandbox.manifest is not None:
+            approved.manifest = sandbox.manifest.model_copy()
+        elif worker is not None:
+            default = getattr(worker, "default_manifest", None)
+            vars(approved)["_approved_default"] = (
+                worker,
+                default.model_copy() if default is not None else None,
+            )
+    return approved
+
+
+def _memory_runtime_config(
+    config: RunConfig, state: RunState[Any, Any] | None, context: Any
+) -> RunConfig:
+    """Keep the selected worker's inputs separate from the live callback configuration."""
+    prepared = (
+        vars(context).pop("_approved_workspace", None)
+        if isinstance(context, RunContextWrapper)
+        else None
+    )
+    if state is not None and (state._restored_memory_owners or state._parent_memory_owners):
+        sandbox = config.sandbox
+        state._check_direct_workspace(sandbox)
+        if state._direct_workspace is not None and sandbox is not None:
+            if prepared is None:
+                prepared = _copy_memory_workspace(
+                    sandbox, state._current_agent, include_creation=not state._sandbox
+                )
+            else:
+                # A paused child may already have handed off to the actual worker.
+                _, original = vars(prepared)["_workspace_origin"]
+                vars(prepared)["_workspace_origin"] = (state._current_agent, original)
+    if prepared is None:
+        return config
+    bound = copy.copy(config)
+    bound.sandbox = prepared
+    return bound
+
+
+def _delegate_session(
+    tool: FunctionTool, parent: RunConfig | None, inherited: _InheritedWorkspace | None = None
+) -> tuple[str, str | None]:
+    """Bind the live registration and, separately, the fallback for a fresh workspace."""
+    parts = [
+        _weak_callback_token(tool),
+        _live_public_token(tool),
+        _weak_callback_token(tool._agent_instance),
+    ]
+    config = _delegate_config(tool, parent)
+    # Saving a result has no parent argument. Recover both live wrappers
+    # so rebuilding just the sandbox preserves the provider identity.
+    if config is None and inherited is not None:
+        config = inherited._config()
+    sandbox = (
+        config.sandbox
+        if config is not None
+        else inherited.current()
+        if inherited is not None
+        else None
+    )
+    registration, fallback = _workspace_key(
+        sandbox, tool._agent_instance, creation=True, config=config
+    )
+    identity = ":".join(value or "-" for value in parts)
+    return f"{identity}|{registration}", fallback
+
+
+def _acquired_delegate(registration: str, workspace: str) -> str:
+    """Keep the original tool and handler while binding the worker reached by a handoff."""
+    identity, _, original = registration.partition("|")
+    # An inherited configuration has no workspace on the tool declaration.
+    return f"{identity}|{workspace}" if original else registration
+
+
+def _live_workspace_key(client: object, session: object, cwd: str | PurePath | None) -> str:
+    """Identify the session or owning client, with the runtime's effective working directory."""
+    from .sandbox.workspace_paths import normalize_sandbox_cwd
+
+    directory = normalize_sandbox_cwd(cwd).as_posix() if cwd is not None else ""
+    kind, handle = ("session", session) if session is not None else ("client", client)
+    digest = hashlib.sha256(directory.encode()).hexdigest()
+    return f"{kind}:{_weak_callback_token(handle) or '-'}:{digest}"
+
+
+def _workspace_key(
+    sandbox: SandboxRunConfig | None,
+    worker: Agent[Any] | None = None,
+    *,
+    creation: bool = False,
+    config: RunConfig | None = None,
+) -> tuple[str, str | None]:
+    """Only a fresh workspace needs the fallback seed as well as the live handle."""
+    if creation and (sandbox is None or sandbox.session is not None):
+        # Injected sessions no longer use the provider's creation inputs.
+        for owner in (config, sandbox):
+            if owner is not None:
+                vars(owner).pop("_opaque_workspace_inputs", None)
+    if sandbox is None:
+        return "", "-" if creation else None
+    live = _live_workspace_key(sandbox.client, sandbox.session, sandbox.cwd)
+    if not creation:
+        return live, None
+    return live, "-" if sandbox.session is not None else _workspace_seed(
+        sandbox, worker, config=config
+    )
+
+
+@dataclass(eq=False)
+class _ProviderHandle:
+    value: object
+    token: str = field(default_factory=lambda: uuid4().hex)
+
+
+# A slotted provider handle may not support weak references. Share its
+# identity across configurations, without extending their lifetime.
+_provider_handles: weakref.WeakValueDictionary[int, _ProviderHandle] = weakref.WeakValueDictionary()
+
+
+def _workspace_seed(
+    sandbox: SandboxRunConfig,
+    worker: Agent[Any] | None,
+    memo: dict[int, Any] | None = None,
+    *,
+    config: RunConfig | None = None,
+) -> str:
+    from .sandbox.session.base_sandbox_session import BaseSandboxSession
+    from .sandbox.session.sandbox_client import BaseSandboxClient
+    from .sandbox.session.sandbox_session_state import SandboxSessionState
+
+    # A client resumes an explicit state in preference to creating
+    # from a snapshot. Bind the effective seed by identity and value.
+    # A callback can change the snapshot on the very same object.
+    state = sandbox.session_state
+    seed = state if state is not None else sandbox.snapshot
+    # Compare workspace selectors by typed value. In particular, a
+    # cleared path or option can be replaced at the same address.
+    # A tool can be shared by unrelated runs. Keep non-weak-referenceable
+    # provider handles on the live configuration that supplied them. Either
+    # wrapper may be replaced while the other one is still in use.
+    owners = [vars(sandbox)]
+    if config is not None:
+        owners.append(vars(config))
+    models: list[tuple[BaseModel, dict[str, Any]]] = []
+    views: list[Mapping[Any, Any]] = []
+    opaque: dict[int, _ProviderHandle] = {}
+
+    containers: dict[int, int] = {}
+
+    def reference(value: object) -> object:
+        # This is a provider handle, not configuration data. Keep its
+        # identity even if it lives inside typed data or cannot be copied.
+        if memo is not None:
+            memo[id(value)] = value
+        if token := _weak_callback_token(value):
+            return "ref", token
+        key = id(value)
+        handle = _provider_handles.get(key)
+        if handle is None:
+            handle = _provider_handles.setdefault(key, _ProviderHandle(value))
+        opaque[key] = handle
+        return "ref", handle.token
+
+    def selector(value: object) -> object:
+        if value is None or type(value) in (str, float, int, bool):
+            return type(value).__name__, value
+        if isinstance(value, PurePath):
+            return "path", str(value)
+        if type(value) is bytes:
+            return "bytes", value.hex()
+        # Snapshot factories are live registrations, including callable
+        # dataclasses. Their fields cannot identify the provider they open.
+        if callable(value) or isinstance(value, (BaseSandboxClient, BaseSandboxSession)):
+            return reference(value)
+        model_fields = _workspace_fields(value)
+        if model_fields is not None or isinstance(value, (Mapping, Sequence, set, frozenset)):
+            if id(value) in containers:
+                return "seen", containers[id(value)]
+            containers[id(value)] = len(containers)
+            if model_fields is not None:
+                if isinstance(value, BaseModel) and memo is not None:
+                    # Keep private provider state, such as locks, by reference.
+                    # Detach exactly the declared data used for comparison.
+                    memo[id(value)] = value.model_copy()
+                    models.append((value, model_fields))
+                return (
+                    "model",
+                    _weak_callback_token(type(value)),
+                    [
+                        (key, selector(field_value))
+                        for key, field_value in sorted(model_fields.items())
+                    ],
+                    # An alias can leave an extra with the same spelling as
+                    # a declared field. Preserve the two Pydantic namespaces.
+                    selector(value.model_extra) if isinstance(value, BaseModel) else None,
+                )
+            kind = _weak_callback_token(type(value))
+            if isinstance(value, Mapping):
+                keys = [(selector(k), k) for k in value]
+                # Plain mappings compare by value. Ordered mappings can
+                # deliberately encode the provider's preferred route.
+                if type(value) in (dict, MappingProxyType):
+                    keys.sort(key=lambda pair: json.dumps(pair[0]))
+                if isinstance(value, MappingProxyType) and memo is not None:
+                    # A read-only view still shares a mutable backing map.
+                    # Register it before copying to preserve cycles and aliases.
+                    views.append(value)
+                return kind, [(key, selector(value[k])) for key, k in keys]
+            if isinstance(value, (set, frozenset)):
+                return kind, sorted((selector(item) for item in value), key=json.dumps)
+            if isinstance(value, Sequence):
+                return kind, [selector(item) for item in value]
+        return reference(value)
+
+    fields: list[object] = []
+    if seed is not None:
+        fields.append((_weak_callback_token(seed), selector(seed)))
+    if state is None and (options := sandbox.options) is not None:
+        fields.append(("options", selector(options)))
+    if memo is None:
+        for owner in owners:
+            if opaque:
+                owner["_opaque_workspace_inputs"] = opaque
+            else:
+                owner.pop("_opaque_workspace_inputs", None)
+    else:
+        # Register every live handle and model before detaching shared data.
+        backing: dict[int, dict[Any, Any]] = {id(view): {} for view in views}
+        for view in views:
+            memo[id(view)] = MappingProxyType(backing[id(view)])
+        for view in views:
+            backing[id(view)].update(copy.deepcopy(dict(view), memo))
+        for model, data in models:
+            clone = memo[id(model)]
+            for name, value in data.items():
+                vars(clone)[name] = copy.deepcopy(value, memo)
+            if model.model_extra is not None:
+                object.__setattr__(
+                    clone, "__pydantic_extra__", copy.deepcopy(model.model_extra, memo)
+                )
+            if isinstance(model, SandboxSessionState):
+                vars(clone)["manifest"] = memo.get(id(model.manifest), model.manifest)
+    fallback = hashlib.sha256(json.dumps(fields).encode()).hexdigest() if fields else "-"
+    # On local providers the root can determine both the active
+    # directory and the owner of cleanup. Bind only the effective
+    # root, never the contents or credentials of a manifest.
+    manifest = state.manifest if state is not None else sandbox.manifest
+    if manifest is None:
+        manifest = getattr(worker, "default_manifest", None)
+    root = manifest.root if manifest is not None else None
+    if root is not None:
+        fallback = f"{fallback}:{hashlib.sha256(root.encode()).hexdigest()}"
+    return fallback
+
+
+def _check_delegate_session(
+    tool: FunctionTool,
+    parent: RunConfig | None,
+    expected: tuple[str, str | None],
+    inherited: _InheritedWorkspace | None = None,
+) -> None:
+    registration, seed = _delegate_session(tool, parent, inherited)
+    if expected[0] != registration or (expected[1] is not None and expected[1] != seed):
+        raise UserError(
+            "Cannot resume a sandbox memory call with a different agent tool registration."
+        )
+
+
+def _bind_memory_sessions(
+    config: RunConfig | None, state: RunState[Any, Any] | None, context: object = None
+) -> None:
+    """Bind inherited workspaces before any application callbacks can change them."""
+    from .agent_tool_state import get_agent_tool_resume_state, peek_agent_tool_run_result
+
+    # A reused configuration can stop supplying a provider even on a
+    # run with no agent tools. Retire only inputs it no longer supplies.
+    if config is not None and any(
+        owner is not None and "_opaque_workspace_inputs" in vars(owner)
+        for owner in (config, config.sandbox)
+    ):
+        _workspace_key(config.sandbox, creation=True, config=config)
+    if state is not None and config is not None:
+        state._inherited_workspace = _InheritedWorkspace(config)
+    # Session identities are never serialized. A restored grant can first be
+    # used many turns after the interruption, including in a nested runner.
+    for wrapper in (state._context if state is not None else None, context):
+        if not isinstance(wrapper, RunContextWrapper):
+            continue
+        for record in wrapper._approvals.values():
+            grant = record.live_memory_grant
+            if record.live_memory_session is not None or not isinstance(grant, tuple):
+                continue
+            tool = grant[0]()
+            if isinstance(tool, FunctionTool) and tool._agent_instance is not None:
+                record.live_memory_session = _delegate_session(tool, config)
+    if state is None or state._last_processed_response is None:
+        return
+    for call in state._last_processed_response.functions:
+        tool = call.function_tool
+        if tool._agent_instance is None:
+            continue
+        # A pending delegate may have only an exact approval, or be
+        # waiting on a child. Preparation can run before tool discovery.
+        if call._approved_delegate is None and (
+            state._parent_memory_owners or state._restored_memory_owners
+        ):
+            call._approved_delegate = _delegate_session(tool, config)
+        pending = peek_agent_tool_run_result(
+            call.tool_call, scope_id=state._agent_tool_state_scope_id
+        )
+        child = (
+            pending.to_state()
+            if isinstance(pending, _SerializedAgentToolRunResult)
+            else get_agent_tool_resume_state(pending)
+        )
+        if isinstance(child, RunState):
+            child_config = _delegate_config(tool, config)
+            if (
+                child_config is not None
+                and child._current_agent is not tool._agent_instance
+                and (child._restored_memory_owners or child._parent_memory_owners)
+            ):
+                child._check_direct_workspace(child_config.sandbox)
+            _bind_memory_sessions(child_config, child)
+
+
+@dataclass(frozen=True)
+class _MemoryDeclaration:
+    root: _LiveMemoryIdentity
+    owner: _LiveMemoryIdentity
+    role: str
+    key: str
+    sources: frozenset[str]
+    token: str
+    name: str
+    target: weakref.ReferenceType[Agent[Any]] | None = None
+
+    def check_delegate(
+        self, owner: Agent[Any], tool: FunctionTool, *, check_seed: bool = True
+    ) -> None:
+        if (
+            self.target is not None
+            and self.owner.ref() is owner
+            and self.target() is tool._agent_instance
+            and self.key in _memory_tool_keys(tool)
+            and self.token != _delegate_token(tool)
+        ):
+            if not check_seed and self.token.partition("/")[0] == _delegate_session(tool, None)[0]:
+                return
+            raise _MemoryCheckpointError(
+                "Cannot resume a sandbox memory call with a different agent tool registration."
+            )
+
+    def observe(self) -> None:
+        # Discovery can refresh the tool list with copies. Inspect the
+        # implementations offered at this route and key, not wrapper identity.
+        owner = self.owner.ref()
+        if owner is None:
+            return
+        if self.target is None:
+            current = {
+                _live_public_token(tool)
+                for tool in _MemoryToolDeclarations.public_locals(owner, self.key)
+                if _public_handler_key(tool) == self.name
+            }
+        else:
+            current = {
+                _delegate_token(tool)
+                for tool in owner.tools
+                if isinstance(tool, FunctionTool)
+                and tool._agent_instance is not None
+                and tool._agent_instance is self.target()
+                and self.key in _memory_tool_keys(tool)
+            }
+        if current == {self.token}:
+            return
+        for source in self.sources:
+            original = self.owner.declarations.setdefault((self.key, source), self.token)
+            self.root.routes.setdefault((self.role, self.key, source), original)
+
+
+def _bind_memory_graph_declarations(
+    initial_agent: Agent[Any], data: Mapping[str, Any]
+) -> tuple[_MemoryDeclaration, ...]:
+    # Before ANY parent predicate runs, snapshot each declaration at its
+    # own graph route. A same-name sibling can share the callable digest
+    # without sharing the decision, even if discovery aborts or is cancelled.
+    sources: dict[object, set[str]] = {}
+    for source in _saved_public_declarations(data):
+        if source.startswith("public:") and source.endswith(":declared"):
+            sources.setdefault(_public_handler_name(source), set()).add(source)
+    if (root := _live_memory_identity(initial_agent)) is None:
+        return ()
+    snapshots: list[_MemoryDeclaration] = []
+    bindings = _MemoryCheckpointBindings({}, None, {}, {})
+    graph = _build_agent_identity_map(initial_agent)
+    roles = {id(agent): role for role, agent in graph.items()}
+    # Scope failed delegate lookups to this checkpoint. Do not pin a
+    # reconstructed graph's wrappers for unrelated future runs.
+    ownership = next(
+        (
+            identity.get("ownership")
+            for saved in _saved_run_states(data)
+            if isinstance(identity := saved.get("memory_agent_identities_v1"), Mapping)
+        ),
+        None,
+    )
+    for role, owner in graph.items():
+        bindings.record_turn_tools(owner)
+        declared = bindings.declared[id(owner)]
+        identity = declared.owner_identity
+        if identity is None:
+            continue
+        if isinstance(ownership, str):
+            for delegate in owner.tools:
+                if not isinstance(delegate, FunctionTool) or delegate._agent_instance is None:
+                    continue
+                target = delegate._agent_instance
+                if id(target) not in roles:
+                    continue
+                source = f"delegate:{ownership}:{roles[id(target)]}"
+                for key in _memory_tool_keys(delegate):
+                    token = (
+                        root.routes.get((role, key, source))
+                        or identity.declarations.get((key, source))
+                        or _delegate_token(delegate)
+                    )
+                    snapshots.append(
+                        _MemoryDeclaration(
+                            root,
+                            identity,
+                            role,
+                            key,
+                            frozenset([source]),
+                            token,
+                            source,
+                            weakref.ref(target),
+                        )
+                    )
+        for key, entries in declared.registrations.items():
+            for tool in declared.public_locals(owner, key):
+                name = _public_handler_key(tool)
+                if name not in sources or list(entries.values()).count(name) != 1:
+                    continue
+                for source in sources[name]:
+                    if prior := root.routes.get((role, key, source)):
+                        identity.declarations.setdefault((key, source), prior)
+                snapshots.append(
+                    _MemoryDeclaration(
+                        root,
+                        identity,
+                        role,
+                        key,
+                        frozenset(sources[name]),
+                        _live_public_token(tool),
+                        name,
+                    )
+                )
+    return tuple(snapshots)
+
+
+def _inherit_memory_declarations(original: Agent[Any], clone: Agent[Any]) -> None:
+    evidence = _live_public_invokers.get(id(original))
+    if evidence is None or evidence.ref() is not original:
+        return
+    if copied := _live_memory_identity(clone):
+        copied.original_owner = evidence.original_owner or evidence.token
+        copied.declarations.update(evidence.declarations)
+        copied.routes.update(evidence.routes)
+
+
+@contextmanager
+def _observe_memory_discovery(
+    owner: Agent[Any],
+    declared: _MemoryToolDeclarations | None,
+    snapshots: tuple[_MemoryDeclaration, ...] = (),
+) -> Iterator[None]:
+    """Reject transferred approvals even after a failed lookup and a cloned retry."""
+    try:
+        with _observe_local_discovery(owner, declared):
+            yield
+    finally:
+        for snapshot in snapshots:
+            snapshot.observe()
+
+
+@contextmanager
+def _observe_local_discovery(
+    owner: Agent[Any], declared: _MemoryToolDeclarations | None
+) -> Iterator[None]:
+    if declared is None or not declared.restored_sources:
+        yield
+        return
+    # Predicates can edit a registration, remove it, or replace the entire
+    # list. Inspect both inventories, including on failure or cancellation.
+    before = tuple(owner.tools)
+    try:
+        yield
+    finally:
+        for key, source in declared.restored_sources:
+            original = declared.registrations.get(key, {})
+            for tool in (*before, *owner.tools):
+                if not isinstance(tool, FunctionTool) or tool._agent_instance is not None:
+                    continue
+                if key not in _memory_tool_keys(tool):
+                    continue
+                callback = _memory_tool_invoker(tool)
+                if id(callback) not in original and (
+                    identity := _live_memory_identity(_memory_tool_invoker(tool))
+                ):
+                    identity.substitutions.add((key, source))
 
 
 def _has_matching_handler_peer(tool: FunctionTool, inventory: Sequence[Tool], key: str) -> bool:
@@ -509,14 +1475,25 @@ def _selected_memory_grant(
         declared is not None
         and (id(tool) in declared.invokers or active in declared.registrations.get(key, {}))
     ):
+        if declared is not None:
+            original = declared.invokers.get(id(tool))
+            callback = _memory_tool_invoker(tool)
+            if original is not None and original is not callback:
+                # Different selections can share a name even when the
+                # template itself has a distinct qualified name.
+                _invoker_identity(tool, callback).selected_from = _weak_callback_token(original)
         return _memory_grant(tool)
 
     # A disabled peer can disappear before resume. Record the selected
     # handler even when several session tools share its approval key.
     grant = _memory_grant(tool, capability=True)
     capability = _capability_source(grant)
-    if capability is not None and _has_matching_handler_peer(tool, inventory, key):
-        # Same-factory closures cannot be distinguished by qualified name.
+    handler = getattr(tool, "__wrapped__", _memory_tool_invoker(tool))
+    if capability is not None and (
+        not inspect.isroutine(handler) or _has_matching_handler_peer(tool, inventory, key)
+    ):
+        # Callable objects (including partials with bound arguments) and
+        # same-factory peers cannot be distinguished by qualified name.
         # Only the live registration can prove which one was selected.
         return capability + ":live"
     return grant
@@ -540,6 +1517,7 @@ class _MemoryCheckpointBindings:
     saved_grants: dict[_FunctionToolApprovalKey, frozenset[str]]
     graph: dataclasses.InitVar[Mapping[str, Agent[Any]]]
     local_sources: dict[str, bool | str] = field(default_factory=dict)
+    workspaces: dict[int, str] = field(default_factory=dict, init=False)
     declared: dict[int, _MemoryToolDeclarations] = field(default_factory=dict, init=False)
 
     def __post_init__(self, graph: Mapping[str, Agent[Any]]) -> None:
@@ -547,6 +1525,19 @@ class _MemoryCheckpointBindings:
             for route, owner in routes.items():
                 routed = route.startswith(f"{owner.name}#memory-v1:")
                 self._record_tools(owner, routed)
+
+    def record_session_tools(self, owner: Agent[Any], prepared: Agent[Any]) -> None:
+        # Session tools only exist after binding. Witness them before any
+        # predicate can select a different function on the same template.
+        declared = self.declared.get(id(owner))
+        if declared is not None and prepared is not owner:
+            for tool in prepared.tools:
+                if (
+                    isinstance(tool, FunctionTool)
+                    and tool._agent_instance is None
+                    and id(tool) not in declared.invokers
+                ):
+                    _invoker_identity(tool, _memory_tool_invoker(tool))
 
     def record_turn_tools(self, owner: Agent[Any]) -> None:
         # Start hooks can install public tools. Only new model turns refresh
@@ -591,7 +1582,18 @@ class _MemoryCheckpointBindings:
                     if tool._agent_instance is None and unique.setdefault(key, fn) is not fn:
                         unique[key] = None
             self.declared[id(owner)] = _MemoryToolDeclarations(
-                routed, invokers, unique, registrations, observed, delegate_keys
+                routed,
+                _live_memory_identity(owner),
+                invokers,
+                unique,
+                registrations,
+                observed,
+                delegate_keys,
+                {
+                    id(t): _delegate_session(t, None)[0]
+                    for t in owner.tools
+                    if isinstance(t, FunctionTool) and t._agent_instance is not None
+                },
             )
 
 
@@ -600,6 +1602,16 @@ def _validate_memory_registration(
 ) -> None:
     if tool._agent_instance is None:
         return
+    # A delegate callback closes over its own run configuration. The
+    # target agent alone cannot prove that the session is still the same.
+    if _delegate_invoker_changed(tool) or (
+        declared is not None
+        and id(tool) in declared.delegates
+        and declared.delegates[id(tool)] != _delegate_session(tool, None)[0]
+    ):
+        raise _MemoryCheckpointError(
+            "Cannot resume a sandbox memory call with a different agent tool registration."
+        )
     # Two registrations can give the same worker different sandbox sessions.
     # Check the declared wrappers, even when only one is currently enabled.
     for key in _memory_tool_keys(tool):
@@ -1440,8 +2452,14 @@ class RunState(Generic[TContext, TAgent]):
         self._starting_agent = starting_agent
         # None precedes session allocation. An empty map is an observed
         # graph without competing memory workers.
+        self._inherited_workspace: _InheritedWorkspace | None = getattr(
+            context, "_inherited_workspace", None
+        )
+        self._direct_workspace: tuple[str, str | None] | None = None
+        self._child_workspace: str | None = None
         self._restored_memory_owners: dict[str, Agent[Any]] | None = None
         self._declared_memory_tools: dict[int, _MemoryToolDeclarations] = {}
+        self._memory_declaration_snapshots: tuple[_MemoryDeclaration, ...] = ()
         self._memory_local_sources: dict[str, bool | str] = {}
         self._saved_memory_grants: dict[_FunctionToolApprovalKey, frozenset[str]] = {}
         # A nested run still resolves its local sessions against its own graph.
@@ -1624,10 +2642,9 @@ class RunState(Generic[TContext, TAgent]):
                         raw_item=copied_raw_item,
                     )
                 )
-                if (request := getattr(item, "_memory_request", None)) is not None:
-                    vars(interruptions[-1])["_memory_request"] = request
-                if (grant := getattr(item, "_memory_grant", None)) is not None:
-                    vars(interruptions[-1])["_memory_grant"] = grant
+                for attr in ("_memory_request", "_memory_grant", "_memory_session"):
+                    if attr in vars(item):
+                        vars(interruptions[-1])[attr] = vars(item)[attr]
         except Exception as error:
             _detach_source_exception_traceback(error)
             copy_error = UserError(
@@ -2075,6 +3092,15 @@ class RunState(Generic[TContext, TAgent]):
                     and _memory_tool_registration(tool) in registrations
                     and declared.invokers.get(id(tool)) is _memory_tool_invoker(tool)
                 ):
+                    if tool._agent_instance is not None:
+                        # A standing decision can be restored at an unrelated
+                        # pause. Check the graph as it was before the first
+                        # parent lookup, just as for a pending delegation.
+                        try:
+                            for snapshot in self._memory_declaration_snapshots:
+                                snapshot.check_delegate(owner, tool)
+                        except _MemoryCheckpointError:
+                            return None
                     return _memory_grant(tool)
         return None
 
@@ -2175,6 +3201,13 @@ class RunState(Generic[TContext, TAgent]):
         # An exact decision belongs to a pending invocation in this
         # checkpoint. A reused wrapper may carry an unfinished call from
         # another run, even with the same ID and arguments.
+        def completed(call_id: str) -> bool:
+            return (
+                self._context is not None
+                and (invocation := self._context._tool_invocations.get(call_id)) is not None
+                and invocation.completed
+            )
+
         if record.approved:
             pending_ids = {
                 get_tool_approval_item_call_id(item): getattr(item, "_memory_request", None)
@@ -2206,11 +3239,7 @@ class RunState(Generic[TContext, TAgent]):
                     call_id in pending_ids
                     and pending_ids[call_id] == record.live_memory_requests.get(call_id)
                 )
-                or (
-                    self._context is not None
-                    and (invocation := self._context._tool_invocations.get(call_id)) is not None
-                    and invocation.completed
-                )
+                or completed(call_id)
             ]
         registered = _registered_tools(inventory, key.tool_key)
         declared = self._declared_memory_tools.get(id(key.agent))
@@ -2239,13 +3268,18 @@ class RunState(Generic[TContext, TAgent]):
                     matches = (
                         selected is not None
                         and selected._agent_instance is None
-                        and _public_handler_key(selected) == grant
+                        and declared is not None
+                        and declared.matches_selection(selected, key.tool_key, grant)
                     )
                     if matches and selected is not None:
                         record.live_memory_grant = _memory_grant(selected)
             elif isinstance(grant, str):
                 # Only routed checkpoints carry the grant into session preparation.
                 # Otherwise a generated handler cannot be verified after restore.
+                capability = _capability_source(grant)
+                # The live marker requires the original registration, whose
+                # full token (including selection) we compare on every bind.
+                token = capability.removesuffix(":live") if capability else grant
                 matches = (
                     persist_source and not registered
                     if saved is None
@@ -2253,7 +3287,7 @@ class RunState(Generic[TContext, TAgent]):
                         len(registered) == 1
                         and not _registered_tools(key.agent.tools, key.tool_key)
                         and all(
-                            _memory_grant(tool, capability=grant.startswith("capability:")) == grant
+                            _memory_grant(tool, capability=capability is not None) == token
                             for tool in inventory
                             if isinstance(tool, FunctionTool)
                             and key.tool_key in _memory_tool_keys(tool)
@@ -2318,13 +3352,13 @@ class RunState(Generic[TContext, TAgent]):
                     matching = {
                         _memory_tool_registration(tool)
                         for tool in public
-                        if _public_handler_key(tool) == source
+                        if _matches_public_handler(tool, source)
                     }
                     if len(original_locals) > 1:
                         matching.update(
                             registration
                             for registration, name in original_locals.items()
-                            if name == source
+                            if name == _public_handler_name(source)
                         )
                     # A disabled tool may install its handler only on
                     # enablement. Keep the unresolved decision until then.
@@ -2339,7 +3373,11 @@ class RunState(Generic[TContext, TAgent]):
         removed = {
             call_id
             for call_id in record.approved
-            if call_id not in bound_calls and (saved is None or call_id in saved)
+            # Completed decisions remain available for inspection. They can
+            # no longer authorize any of the competing registrations.
+            if call_id not in bound_calls
+            and not completed(call_id)
+            and (saved is None or call_id in saved)
         }
         if removed:
             # A deferred tool can mirror a per-call grant under its bare name.
@@ -2421,6 +3459,9 @@ class RunState(Generic[TContext, TAgent]):
         """Return whether a protected local action uses a declared function."""
         declared = self._declared_memory_tools.get(id(owner))
         _validate_memory_registration(inventory, selected, declared)
+        if selected._agent_instance is not None:
+            for snapshot in self._memory_declaration_snapshots:
+                snapshot.check_delegate(owner, selected, check_seed=False)
         bound = selected if saving else previous
         keys = _memory_tool_keys(selected)
         active = _memory_tool_registration(selected)
@@ -2456,7 +3497,7 @@ class RunState(Generic[TContext, TAgent]):
         session_source = isinstance(source, str) and not _public_memory_source(source)
         capability = _capability_source(source)
         if _public_memory_source(source):
-            if source != _public_handler_key(selected):
+            if not _matches_public_handler(selected, source):
                 raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
             source = True
         if bound is None and source is True and keys:
@@ -2495,17 +3536,23 @@ class RunState(Generic[TContext, TAgent]):
                 # A fresh session may rebuild the registration, but its
                 # selected handler still belongs to the original request.
                 token = capability.removesuffix(":live")
-                _, registration, _, digest = token.split(":")
+                _, registration, selection, digest = token.removesuffix(":selected").split(":")
                 require_live = (
                     capability != token
-                    or registration == identity.registration
+                    or _opaque_handler(selected)
                     or any(
                         _has_matching_handler_peer(selected, inventory.tools, key) for key in keys
                     )
                 )
-                if digest != _handler_digest(selected) or (
-                    require_live and token != identity.token
-                ):
+                if token.endswith(":selected"):
+                    matches = selection == _live_public_token(selected) and (
+                        not require_live or registration == identity.registration
+                    )
+                else:
+                    matches = token == identity.token or not (
+                        require_live or identity.reselected or registration == identity.registration
+                    )
+                if digest != _handler_digest(selected) or not matches:
                     raise _MemoryCheckpointError(_CHANGED_MEMORY_HANDLER)
                 source = False
             expected = source if isinstance(source, str) else None
@@ -2591,6 +3638,23 @@ class RunState(Generic[TContext, TAgent]):
                 self._restrict_shared_memory_grants(
                     owner.tools, key, record, records, persist_source=routed
                 )
+            # A restored decision has no portable session identifier. Do not
+            # let saving after an application callback turn an obsolete
+            # standing grant into a new one for the replacement workspace.
+            grant = record.live_memory_grant
+            if (
+                record.default_decision is True
+                and record.live_memory_session is not None
+                and isinstance(grant, tuple)
+                and isinstance(delegate := grant[0](), FunctionTool)
+                and delegate._agent_instance is not None
+                and _has_live_workspace(delegate, self._inherited_workspace)
+                and record.live_memory_session
+                != _delegate_session(delegate, None, self._inherited_workspace)
+            ):
+                record.default_decision = None
+                record.sticky_scope = None
+                record.live_memory_grant = None
             included[key] = protected
         for key, protected in included.items():
             owner = key.agent
@@ -2637,7 +3701,7 @@ class RunState(Generic[TContext, TAgent]):
                             and tool._agent_instance is None
                             and key.tool_key in _memory_tool_keys(tool)
                         ):
-                            decision["memory_handler"] = _public_handler_key(tool)
+                            decision["memory_handler"] = _public_handler_source(tool, owner)
                             break
             serialized.append(
                 {
@@ -3163,6 +4227,16 @@ class RunState(Generic[TContext, TAgent]):
             )
         self._validate_memory_owners({key: agents[key] for key in memory_keys})
         memory_owners = self._parent_memory_owners or (agents if memory_keys else None)
+        # A custom handoff can select a worker declared only by a parent.
+        # Its bare name would resolve to a sibling in the child graph and
+        # the child's approvals would be lost. Live resume is still safe.
+        if (
+            memory_owners
+            and self._current_agent is not None
+            and id(self._current_agent) not in agent_identity_keys_by_id
+            and any(owner.name == self._current_agent.name for owner in memory_owners.values())
+        ):
+            raise _MemoryCheckpointError(_AMBIGUOUS_MEMORY_WORKERS)
         function_tool_approvals = self._serialize_function_tool_approvals(
             agent_identity_keys_by_id, protect_delegates=bool(memory_owners)
         )
@@ -3309,6 +4383,25 @@ class RunState(Generic[TContext, TAgent]):
             )
         return result
 
+    def _check_direct_workspace(self, sandbox: SandboxRunConfig | None) -> None:
+        """Bind once, before callbacks. Retrying a failed setup must not rebind the approval."""
+        from .sandbox.sandbox_agent import SandboxAgent
+
+        if not isinstance(self._current_agent, SandboxAgent):
+            return
+        if self._direct_workspace is None:
+            if sandbox is not None:
+                self._direct_workspace = _workspace_key(
+                    sandbox, self._current_agent, creation=not self._sandbox
+                )
+            return
+        if self._direct_workspace != _workspace_key(
+            sandbox, self._current_agent, creation=self._direct_workspace[1] is not None
+        ):
+            raise _MemoryCheckpointError(
+                "Cannot resume an approved sandbox memory call in a different workspace."
+            )
+
     def _validate_memory_owners(self, owners: Mapping[str, Agent[Any]]) -> None:
         # Both additions and removals matter. A competing worker introduced
         # by a start hook had no recorded route at session allocation.
@@ -3321,6 +4414,13 @@ class RunState(Generic[TContext, TAgent]):
         ):
             raise _MemoryCheckpointError(_AMBIGUOUS_MEMORY_WORKERS)
 
+        if (
+            self._direct_workspace is not None
+            and self._inherited_workspace is not None
+            and self._inherited_workspace.available()
+        ):
+            self._check_direct_workspace(self._inherited_workspace.current())
+
         # Disabled tools are absent from the resolved actions. Check their
         # original declaration before either saving again or taking the next
         # turn's snapshot, which would otherwise adopt a replacement handler.
@@ -3332,6 +4432,12 @@ class RunState(Generic[TContext, TAgent]):
             if not _public_memory_source(self._memory_local_sources[call_id]):
                 continue
             for tool_key in tool_keys:
+                if self._context is not None:
+                    record = self._context._approvals.get(_FunctionToolApprovalKey(owner, tool_key))
+                    if self._context._get_approval_status_for_record(record, call_id) is False:
+                        # A denial is deliverable without selecting a handler.
+                        # Recheck the original declaration on any reversal.
+                        continue
                 declared.check_local(owner, tool_key, self._memory_local_sources[call_id])
 
     def _observe_pending_memory_handlers(self, owner: Agent[Any]) -> None:
@@ -3342,7 +4448,7 @@ class RunState(Generic[TContext, TAgent]):
             expected = self._memory_local_sources[call_id]
             if isinstance(expected, str) and _public_memory_source(expected) and keys:
                 for tool in declared.public_locals(owner, keys[-1]):
-                    declared.observe_local(tool, expected)
+                    declared.observe_local(tool, expected, keys[-1])
 
     def _has_memory_worker_bindings(self) -> bool:
         if self._restored_memory_owners or self._parent_memory_owners:
@@ -3409,11 +4515,26 @@ class RunState(Generic[TContext, TAgent]):
                     saving=True,
                 )
                 if declared is not None:
-                    local_sources.setdefault(
-                        action.tool_call.call_id,
-                        _public_handler_key(action.function_tool) if declared else False,
-                    )
+                    if declared:
+                        local_sources[action.tool_call.call_id] = _public_handler_source(
+                            action.function_tool, self._current_agent
+                        )
+                    else:
+                        local_sources.setdefault(action.tool_call.call_id, False)
                 target = action.function_tool._agent_instance
+                # Do not let a failed lookup export a changed workspace as
+                # an approved call. A started child can have its own snapshot.
+                if (
+                    target is not None
+                    and (binding := action._approved_delegate)
+                    and _has_live_workspace(action.function_tool, self._inherited_workspace)
+                ):
+                    child = entry.get("agent_run_state")
+                    if isinstance(child, Mapping) and child.get("sandbox"):
+                        binding = (binding[0], None)
+                    _check_delegate_session(
+                        action.function_tool, None, binding, self._inherited_workspace
+                    )
                 if target is not None and id(target) not in keys:
                     raise _MemoryCheckpointError(_AMBIGUOUS_MEMORY_WORKERS)
                 entry["memory_target"] = keys.get(id(target))
@@ -3832,14 +4953,29 @@ class RunState(Generic[TContext, TAgent]):
                 )
                 state_json["sandbox"] = sanitized_sandbox
 
-            return await _build_run_state_from_json(
-                initial_agent=initial_agent,
-                state_json=state_json,
-                context_override=context_override,
-                context_deserializer=context_deserializer,
-                strict_context=strict_context,
-                validation_error_factory=validation_error_factory,
-            )
+            # Discovery awaits application callbacks. Use the same private checkpoint
+            # for owner validation and subsequent session restoration, even if the
+            # caller reuses or edits its JSON while the run is suspended.
+            snapshots: tuple[_MemoryDeclaration, ...] = ()
+            if any(
+                "memory_agent_identities_v1" in saved for saved in _saved_run_states(state_json)
+            ):
+                state_json = copy.deepcopy(state_json)
+                snapshots = _bind_memory_graph_declarations(initial_agent, state_json)
+
+            try:
+                return await _build_run_state_from_json(
+                    initial_agent=initial_agent,
+                    snapshots=snapshots,
+                    state_json=state_json,
+                    context_override=context_override,
+                    context_deserializer=context_deserializer,
+                    strict_context=strict_context,
+                    validation_error_factory=validation_error_factory,
+                )
+            finally:
+                for snapshot in snapshots:
+                    snapshot.observe()
         except BaseException as error:
             trusted_error_message = _trusted_run_state_validation_message(
                 error,
@@ -4516,6 +5652,7 @@ async def _restore_pending_nested_agent_tool_runs(
     strict_context: bool = False,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
     memory_owners: Mapping[str, Agent[Any]] | None = None,
+    snapshots: tuple[_MemoryDeclaration, ...] = (),
     pending_contexts: list[_ContextUpdate] | None = None,
 ) -> None:
     """Rehydrate nested agent-as-tool run state into the ephemeral tool-call cache."""
@@ -4545,6 +5682,7 @@ async def _restore_pending_nested_agent_tool_runs(
                 initial_agent=nested_root_agent,
                 state_json=dict(nested_state_data),
                 memory_owners=memory_owners,
+                snapshots=snapshots,
                 pending_contexts=pending_contexts,
                 context_deserializer=context_deserializer,
                 strict_context=strict_context,
@@ -4594,6 +5732,7 @@ async def _deserialize_processed_response(
     memory_owners: Mapping[str, Agent[Any]] | None = None,
     memory_declarations: _MemoryToolDeclarations | None = None,
     memory_local_sources: Mapping[str, bool | str] | None = None,
+    snapshots: tuple[_MemoryDeclaration, ...] = (),
     pending_contexts: list[_ContextUpdate] | None = None,
 ) -> ProcessedResponse:
     """Deserialize a ProcessedResponse from JSON data.
@@ -4627,28 +5766,72 @@ async def _deserialize_processed_response(
         if has_mcp_approval_policy(binding) and record is not None and not record.completed:
             record.reserve_mcp_request()
 
-    if not hasattr(current_agent, "get_all_tools"):
-        all_tools = []
-    elif pending_contexts is None:
-        all_tools = await current_agent.get_all_tools(context)
-    else:
-        # Discovery runs application callbacks before the saved recipients
-        # are known. A callback can retain or serialize its wrapper, even
-        # when the restore later fails. Never lend it an unbound grant.
-        discovery = context._copy_for_run_state()
-        for decision in discovery._approvals.values():
-            decision.approved.clear()
-            if decision.default_decision is True:
-                decision.default_decision = None
-                decision.sticky_scope = None
-            decision.live_memory_grant = None
-            decision.live_memory_requests.clear()
-            decision.live_mcp_grants.clear()
-        before_discovery = _context_snapshot(discovery)
-        with discovery._inspect_approvals_from(context):
-            all_tools = await current_agent.get_all_tools(discovery)
-        if _context_snapshot(discovery) != before_discovery:
-            raise validation_error_factory(_CHANGED_CALLER_CONTEXT, UserError)
+    interruptions: list[ToolApprovalItem] = []
+    for interruption_data in processed_response_data.get("interruptions", []):
+        approval_item = _deserialize_tool_approval_item(
+            interruption_data,
+            agent_map=agent_map,
+            agent_identity_map=agent_identity_map,
+            fallback_agent=current_agent,
+            validation_error_factory=validation_error_factory,
+        )
+        if approval_item is not None:
+            interruptions.append(approval_item)
+
+    if memory_declarations is not None and memory_local_sources:
+        # Bind matching public declarations before even the first discovery
+        # callback. A failed or disabled lookup may leave a replacement on
+        # the registration, which a retry must not mistake for the original.
+        pending_keys: dict[str, tuple[str, ...]] = {}
+        # Disabled functions disappear from the action list on a second
+        # save. Their interruptions still carry the canonical lookup key.
+        for item in interruptions:
+            call_id = get_tool_approval_item_call_id(item)
+            if item.agent is current_agent and call_id:
+                pending_keys[call_id] = get_function_tool_approval_keys(
+                    tool_name=item.tool_name,
+                    tool_namespace=item.tool_namespace,
+                    tool_lookup_key=item.tool_lookup_key,
+                )
+        for entry in processed_response_data.get("functions", []):
+            call = entry.get("tool_call") if isinstance(entry, Mapping) else None
+            if not isinstance(call, Mapping) or not isinstance(call.get("name"), str):
+                continue
+            lookup = get_function_tool_lookup_key(call["name"], call.get("namespace"))
+            pending_keys.setdefault(
+                call.get("call_id", ""),
+                get_function_tool_approval_keys(tool_name=call["name"], tool_lookup_key=lookup),
+            )
+        for pending_id, names in pending_keys.items():
+            source = memory_local_sources.get(pending_id)
+            if names and isinstance(source, str) and _public_memory_source(source):
+                for candidate in memory_declarations.public_locals(current_agent, names[-1]):
+                    memory_declarations.matches_selection(
+                        candidate, names[-1], source, before_discovery=True
+                    )
+    with _observe_memory_discovery(current_agent, memory_declarations, snapshots):
+        if not hasattr(current_agent, "get_all_tools"):
+            all_tools = []
+        elif pending_contexts is None:
+            all_tools = await current_agent.get_all_tools(context)
+        else:
+            # Discovery runs application callbacks before the saved recipients
+            # are known. A callback can retain or serialize its wrapper, even
+            # when the restore later fails. Never lend it an unbound grant.
+            discovery = context._copy_for_run_state()
+            for decision in discovery._approvals.values():
+                decision.approved.clear()
+                if decision.default_decision is True:
+                    decision.default_decision = None
+                    decision.sticky_scope = None
+                decision.live_memory_grant = None
+                decision.live_memory_requests.clear()
+                decision.live_mcp_grants.clear()
+            before_discovery = _context_snapshot(discovery)
+            with discovery._inspect_approvals_from(context):
+                all_tools = await current_agent.get_all_tools(discovery)
+            if _context_snapshot(discovery) != before_discovery:
+                raise validation_error_factory(_CHANGED_CALLER_CONTEXT, UserError)
 
     if memory_declarations is not None and memory_local_sources:
         for tool in current_agent.tools:
@@ -4804,6 +5987,53 @@ async def _deserialize_processed_response(
                 cast(str | None, tool_data.get("namespace")),
             )
 
+        def _resolve_rejected_registration(
+            entry: Mapping[str, Any],
+            lookup: FunctionToolLookupKey | None,
+            enabled: FunctionTool | None,
+        ) -> FunctionTool | None:
+            # A denial can disable its handler and enable a different alias.
+            # Preserve the original recipient as the *prior* action so that
+            # reversing the decision still requires a match at dispatch.
+            call = entry.get("tool_call")
+            if (
+                memory_declarations is None
+                or entry.get("agent_run_state") is not None
+                or lookup is None
+                or not isinstance(call, Mapping)
+                or not isinstance(call_id := call.get("call_id"), str)
+                or not isinstance(name := call.get("name"), str)
+            ):
+                return enabled
+            keys = get_function_tool_approval_keys(tool_name=name, tool_lookup_key=lookup)
+            if not keys:
+                return enabled
+            key = keys[-1]
+            record = context._approvals.get(_FunctionToolApprovalKey(current_agent, key))
+            if context._get_approval_status_for_record(record, call_id) is not False:
+                return enabled
+            target = entry["memory_target"]
+            source = (memory_local_sources or {}).get(call_id)
+            owner = memory_owners.get(target) if memory_owners and isinstance(target, str) else None
+            if owner is None:
+                if target is not None or source is None:
+                    return enabled
+                # No local handler needs to execute a rejection. Keep the
+                # saved public or session source for a possible reversal,
+                # even if rejection has enabled a delegate with this name.
+                return None
+            return next(
+                (
+                    declared
+                    for declared in current_agent.tools
+                    if isinstance(declared, FunctionTool)
+                    and id(declared) in memory_declarations.invokers
+                    and key in _memory_tool_keys(declared)
+                    and declared._agent_instance is owner
+                ),
+                enabled,
+            )
+
         def _deserialize_function_actions() -> list[_DeserializedFunctionAction]:
             """Deserialize function actions and normalize their optional nested run state."""
             deserialized: list[_DeserializedFunctionAction] = []
@@ -4813,11 +6043,19 @@ async def _deserialize_processed_response(
                 tool_name = _resolve_function_tool_name(entry)
                 function_tool = tools_map.get(tool_name) if tool_name else None
                 if "memory_target" in entry:
+                    function_tool = _resolve_rejected_registration(entry, tool_name, function_tool)
                     if function_tool is not None:
                         try:
                             _validate_memory_registration(
                                 current_agent, function_tool, memory_declarations
                             )
+                            if function_tool._agent_instance is not None:
+                                nested = entry.get("agent_run_state")
+                                saved = isinstance(nested, Mapping) and bool(nested.get("sandbox"))
+                                for snapshot in snapshots:
+                                    snapshot.check_delegate(
+                                        current_agent, function_tool, check_seed=not saved
+                                    )
                         except _MemoryCheckpointError:
                             raise validation_error_factory(
                                 _AMBIGUOUS_MEMORY_WORKERS, UserError
@@ -4867,6 +6105,14 @@ async def _deserialize_processed_response(
 
                 nested_state_data = entry.get("agent_run_state")
                 action = ToolRunFunction(tool_call=tool_call, function_tool=function_tool)
+                # Explicit configurations are already known at restore time.
+                # Inherited ones bind at runner entry, before preparation.
+                if (
+                    memory_declarations is not None
+                    and function_tool._agent_instance is not None
+                    and _delegate_config(function_tool, None) is not None
+                ):
+                    action._approved_delegate = _delegate_session(function_tool, None)
                 if (
                     isinstance(nested_state_data, Mapping)
                     and function_tool._agent_instance is not None
@@ -4887,8 +6133,8 @@ async def _deserialize_processed_response(
                     is not None
                     and id(original) in memory_declarations.registrations.get(keys[-1], {})
                 ):
-                    if memory_local_sources[tool_call.call_id] != _public_handler_key(
-                        function_tool
+                    if not memory_declarations.matches_selection(
+                        function_tool, keys[-1], memory_local_sources[tool_call.call_id]
                     ):
                         raise validation_error_factory(_CHANGED_MEMORY_HANDLER, UserError)
                     action._selected_local_invoker = _memory_tool_invoker(function_tool)
@@ -5009,6 +6255,7 @@ async def _deserialize_processed_response(
         function_actions=function_actions,
         memory_owners=memory_owners,
         scope_id=scope_id,
+        snapshots=snapshots,
         pending_contexts=pending_contexts,
         context_deserializer=context_deserializer,
         strict_context=strict_context,
@@ -5042,18 +6289,6 @@ async def _deserialize_processed_response(
                     mcp_tool=mcp_tool,
                 )
             )
-
-    interruptions: list[ToolApprovalItem] = []
-    for interruption_data in processed_response_data.get("interruptions", []):
-        approval_item = _deserialize_tool_approval_item(
-            interruption_data,
-            agent_map=agent_map,
-            agent_identity_map=agent_identity_map,
-            fallback_agent=current_agent,
-            validation_error_factory=validation_error_factory,
-        )
-        if approval_item is not None:
-            interruptions.append(approval_item)
 
     guardrail_start = processed_response_data.get("tool_output_guardrail_result_start")
     if guardrail_start is not None and (type(guardrail_start) is not int or guardrail_start < 0):
@@ -5791,6 +7026,7 @@ async def _build_run_state_from_json(
     strict_context: bool = False,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
     memory_owners: Mapping[str, Agent[Any]] | None = None,
+    snapshots: tuple[_MemoryDeclaration, ...] = (),
     pending_contexts: list[_ContextUpdate] | None = None,
 ) -> RunState[Any, Agent[Any]]:
     """Shared helper to rebuild RunState from JSON payload.
@@ -6066,16 +7302,8 @@ async def _build_run_state_from_json(
             and record.default_decision is True
             and (memory_keys or memory_owners)
         ):
-            # When the selected function is already present, bind it now
-            # so an edit between loading and running cannot replace it.
-            if not grant.startswith("public:") or not any(
-                isinstance(t, FunctionTool)
-                and t._agent_instance is None
-                and key.tool_key in _memory_tool_keys(t)
-                and _public_handler_key(t) == grant
-                for t in owner.tools
-            ):
-                record.live_memory_grant = grant
+            # Bind public handlers after capturing the original declarations.
+            record.live_memory_grant = grant
         context._approvals[key] = record
     if (schema_major, schema_minor) >= (1, 15):
         context._mark_restored_unbound_approval_call_ids()
@@ -6123,6 +7351,22 @@ async def _build_run_state_from_json(
             state._saved_memory_grants,
             agent_identity_map,
         ).declared
+        for saved_key, saved_record in context._approvals.items():
+            if not isinstance(saved_key, _FunctionToolApprovalKey):
+                continue
+            grant_source = saved_record.live_memory_grant
+            if not isinstance(grant_source, str) or not _public_memory_source(grant_source):
+                continue
+            declarations = state._declared_memory_tools.get(id(saved_key.agent))
+            if declarations is None:
+                continue
+            for public_tool in declarations.public_locals(saved_key.agent, saved_key.tool_key):
+                if declarations.matches_selection(
+                    public_tool, saved_key.tool_key, grant_source, before_discovery=True
+                ):
+                    saved_record.live_memory_grant = _memory_grant(public_tool)
+                    break
+        state._memory_declaration_snapshots = snapshots
         state._bind_live_memory_grants()
     state._schema_version = schema_version
     state._requires_handoff_input_guardrails = state_json.get(
@@ -6178,8 +7422,8 @@ async def _build_run_state_from_json(
                     or (
                         isinstance(value, str)
                         and re.fullmatch(
-                            r"public:[0-9a-f]{64}|capability:[0-9a-f]{32}:[0-9a-f]{32}:"
-                            r"[0-9a-f]{64}(?::live)?",
+                            r"public:[0-9a-f]{64}(?::[0-9a-f]{32}:[0-9a-f]{32}(?::live|:[0-9a-f]{32}:(?:selected|declared))?)?|capability:[0-9a-f]{32}:[0-9a-f]{32}:"
+                            r"[0-9a-f]{64}(?::selected)?(?::live)?",
                             value,
                         )
                         is not None
@@ -6200,6 +7444,7 @@ async def _build_run_state_from_json(
             memory_declarations=state._declared_memory_tools.get(id(current_agent)),
             memory_local_sources=state._memory_local_sources,
             scope_id=state._agent_tool_state_scope_id,
+            snapshots=snapshots,
             pending_contexts=pending_contexts,
             context_deserializer=context_deserializer,
             strict_context=strict_context,
@@ -6441,7 +7686,7 @@ async def _build_run_state_from_json(
                 state._find_nested_approval_owner(approval_item) if protected_requests else None
             )
             if child_owner is not None:
-                for attr in ("_memory_request", "_memory_grant"):
+                for attr in ("_memory_request", "_memory_grant", "_memory_session"):
                     if attr in vars(child_owner.item):
                         vars(approval_item)[attr] = vars(child_owner.item)[attr]
             elif approval_item.agent is current_agent and state._last_processed_response:
@@ -6487,8 +7732,9 @@ async def _build_run_state_from_json(
                                 _public_memory_source(source)
                                 and pending_record.default_decision is True
                                 and pending_action is not None
-                                and pending_record.live_memory_grant
-                                == _public_handler_key(pending_action.function_tool)
+                                and _matches_public_handler(
+                                    pending_action.function_tool, pending_record.live_memory_grant
+                                )
                                 and pending_action._selected_local_invoker is not None
                                 and isinstance(pending_action._memory_grant, tuple)
                                 and declared_owner is not None

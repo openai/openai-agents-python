@@ -252,10 +252,11 @@ class AgentBase(Generic[TContext]):
             attr = handoff_obj.is_enabled
             if isinstance(attr, bool):
                 return attr
-            res = attr(run_context, self)
-            if inspect.isawaitable(res):
-                return bool(await res)
-            return bool(res)
+            with run_context._inspect_live_approvals():
+                res = attr(run_context, self)
+                if inspect.isawaitable(res):
+                    return bool(await res)
+                return bool(res)
 
         for handoff_item in getattr(self, "handoffs", ()):
             if isinstance(handoff_item, Handoff):
@@ -320,10 +321,11 @@ class AgentBase(Generic[TContext]):
             attr = tool.is_enabled
             if isinstance(attr, bool):
                 return attr
-            res = attr(run_context, get_public_agent(self))
-            if inspect.isawaitable(res):
-                return bool(await res)
-            return bool(res)
+            with run_context._inspect_live_approvals():
+                res = attr(run_context, get_public_agent(self))
+                if inspect.isawaitable(res):
+                    return bool(await res)
+                return bool(res)
 
         results = await gather_with_cancel(*(_check_tool_enabled(t) for t in tools))
         enabled: list[Tool] = [
@@ -638,6 +640,10 @@ class Agent(AgentBase, Generic[TContext]):
         elif "model_settings" not in kwargs:
             # A shallow clone shares the settings and their original defaults.
             cloned._implicit_model_settings = self._implicit_model_settings
+        # A shallow clone may keep a handler installed by failed discovery.
+        from .run_state import _inherit_memory_declarations
+
+        _inherit_memory_declarations(self, cloned)
         return cloned
 
     def _implicit_request_fields(self) -> set[str]:
@@ -823,6 +829,28 @@ class Agent(AgentBase, Generic[TContext]):
             resolved_run_config = resolve_run_config(
                 context.run_config if isinstance(context, ToolContext) else None
             )
+            approved_workspace = None
+            if binding := getattr(context, "_approved_delegate", None):
+                from .run_state import (
+                    _check_delegate_session,
+                    _copy_memory_workspace,
+                    _InheritedWorkspace,
+                )
+
+                # Input builders can yield and change the delegate after its
+                # start hook. Pin this invocation's session before entering
+                # the child runner, which can itself await hooks and setup.
+                selected, token = binding
+                parent_config = context.run_config if isinstance(context, ToolContext) else None
+                _check_delegate_session(selected, parent_config, token)
+                if resolved_run_config is not None and resolved_run_config.sandbox is not None:
+                    sandbox = resolved_run_config.sandbox
+                    approved_workspace = _copy_memory_workspace(
+                        sandbox, self, include_creation=token[1] is not None
+                    )
+                    vars(approved_workspace)["_inherited_workspace"] = _InheritedWorkspace(
+                        resolved_run_config
+                    )
             tool_state_scope_id = get_agent_tool_state_scope(context)
             if isinstance(context, ToolContext):
                 # Use a fresh ToolContext to avoid sharing approval state with parent runs.
@@ -838,6 +866,10 @@ class Agent(AgentBase, Generic[TContext]):
                     run_config=resolved_run_config,
                 )
                 set_agent_tool_state_scope(nested_context, tool_state_scope_id)
+                # Keep the application config live through every delegate. Only
+                # the runtime for the approved worker gets the private snapshot.
+                if approved_workspace is not None:
+                    vars(nested_context)["_approved_workspace"] = approved_workspace
                 # A worker can look unique in isolation. Its first approval
                 # already belongs to the route chosen by the enclosing run.
                 if (parent := getattr(context, "_memory_parent", None)) is not None:
@@ -1135,6 +1167,10 @@ class Agent(AgentBase, Generic[TContext]):
             interruptions = getattr(run_result, "interruptions", None)
             if isinstance(context, ToolContext) and context.tool_call is not None and interruptions:
                 if should_record_run_result:
+                    # A cached result must not keep the cache's weak key alive.
+                    wrapper = run_result.context_wrapper
+                    if isinstance(wrapper, ToolContext) and wrapper.tool_call is context.tool_call:
+                        wrapper.tool_call = context.tool_call.model_copy()
                     record_agent_tool_run_result(
                         context.tool_call,
                         run_result,
@@ -1197,6 +1233,9 @@ class Agent(AgentBase, Generic[TContext]):
         if not tool_name:
             run_agent_tool._agent_tool_default_identity = (self.name, tool_name_resolved)
         run_agent_tool._agent_instance = self
+        # The resolver and invocation must describe the same session, even
+        # when dataclasses.replace rebinds the error wrapper for a namespace.
+        vars(resolve_run_config)["_agent_tool_invoker"] = _run_agent_impl
         run_agent_tool._resolve_agent_tool_run_config = resolve_run_config
 
         return run_agent_tool

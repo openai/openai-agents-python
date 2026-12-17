@@ -75,6 +75,9 @@ class ToolRunFunction:
     function_tool: FunctionTool
     _approval_evaluation: FunctionToolApproval | None = dataclasses.field(default=None, repr=False)
     _approved_invoker: object | None = dataclasses.field(default=None, repr=False, compare=False)
+    _approved_delegate: tuple[str, str | None] | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
     _memory_parent: Mapping[str, Agent[Any]] | None = dataclasses.field(
         default=None, repr=False, compare=False
     )

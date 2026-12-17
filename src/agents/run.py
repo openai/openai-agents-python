@@ -169,7 +169,7 @@ from .run_internal.tool_use_tracker import (
     hydrate_tool_use_tracker,
     serialize_tool_use_tracker,
 )
-from .run_state import RunState
+from .run_state import RunState, _bind_memory_sessions, _InheritedWorkspace, _memory_runtime_config
 from .sandbox.memory.rollouts import terminal_metadata_for_exception
 from .sandbox.runtime import SandboxRuntime
 from .tool import dispose_resolved_computers
@@ -592,6 +592,11 @@ class AgentRunner:
                 try:
                     if isinstance(input, RunState):
                         input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
+                    _bind_memory_sessions(
+                        run_config,
+                        input if isinstance(input, RunState) else None,
+                        kwargs.get("context"),
+                    )
                     if run_config.tracing_disabled:
                         workflow_name, trace_id, group_id, metadata, tracing = (
                             resolve_trace_settings(
@@ -661,6 +666,7 @@ class AgentRunner:
         run_state: RunState[TContext] | None = (
             cast(RunState[TContext], input) if is_resumed_state else None
         )
+        runtime_config = _memory_runtime_config(run_config, run_state, context)
         resolved_reasoning_item_id_policy: ReasoningItemIdPolicy | None = (
             run_config.reasoning_item_id_policy
             if run_config.reasoning_item_id_policy is not None
@@ -866,6 +872,8 @@ class AgentRunner:
                     previous_response_id=previous_response_id,
                     auto_previous_response_id=auto_previous_response_id,
                 )
+                # A reused context can carry a prior run's workspace.
+                run_state._inherited_workspace = _InheritedWorkspace(run_config)
                 run_state._reasoning_item_id_policy = resolved_reasoning_item_id_policy
                 run_state.set_trace(get_current_trace())
 
@@ -881,7 +889,7 @@ class AgentRunner:
             try:
                 sandbox_runtime = SandboxRuntime(
                     starting_agent=starting_agent,
-                    run_config=run_config,
+                    run_config=runtime_config,
                     rollout_id=_sandbox_memory_rollout_id(
                         run_config=run_config,
                         conversation_id=conversation_id,
@@ -2709,6 +2717,11 @@ class AgentRunner:
 
         if isinstance(input, RunState):
             input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
+        _bind_memory_sessions(run_config, input if isinstance(input, RunState) else None, context)
+
+        runtime_config = _memory_runtime_config(
+            run_config, input if isinstance(input, RunState) else None, context
+        )
 
         # Synchronous setup can invoke application providers before the task starts.
         # Restore caller context before creating the independently masked background task.
@@ -2808,6 +2821,8 @@ class AgentRunner:
                     previous_response_id=previous_response_id,
                     auto_previous_response_id=auto_previous_response_id,
                 )
+                # A reused context can carry a prior run's workspace.
+                run_state._inherited_workspace = _InheritedWorkspace(run_config)
 
             resolved_reasoning_item_id_policy: ReasoningItemIdPolicy | None = (
                 run_config.reasoning_item_id_policy
@@ -2865,7 +2880,7 @@ class AgentRunner:
 
             sandbox_runtime = SandboxRuntime(
                 starting_agent=starting_agent,
-                run_config=run_config,
+                run_config=runtime_config,
                 rollout_id=_sandbox_memory_rollout_id(
                     run_config=run_config,
                     conversation_id=conversation_id,
@@ -2961,8 +2976,10 @@ class AgentRunner:
                 streamed_result._tool_use_tracker_snapshot = (
                     run_state.get_tool_use_tracker_snapshot()
                 )
-            if sandbox_runtime.enabled:
-                sandbox_runtime.apply_result_metadata(streamed_result)
+            # A retry can fail while settling a pending Session write, before
+            # the first turn. Child workers have owners even without a parent
+            # workspace. Preserve those bindings on the detached result.
+            sandbox_runtime.apply_result_metadata(streamed_result)
 
         # Kick off the actual agent loop in the background and return the streamed result object.
         async def run_loop_impl() -> None:

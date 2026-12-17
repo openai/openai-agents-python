@@ -214,6 +214,7 @@ class _ApprovalRecord:
         # Only dataclass fields are transported by Pydantic and Temporal.
         self.live_mcp_grants: set[str] = set()
         self.live_memory_requests: dict[str, str] = {}
+        self.live_memory_session: tuple[str, str | None] | None = None
         # A reused wrapper can outlive its RunState. Keep the approved
         # registration and invoker without retaining the worker graph.
         self.live_memory_grant: (
@@ -976,10 +977,31 @@ class RunContextWrapper(Generic[TContext]):
             view.clear()
             _discovery_queries.reset(token)
 
+    @contextmanager
+    def _inspect_live_approvals(self) -> Iterator[None]:
+        """Keep enablement checks consistent after reissuing saved requests.
+
+        An enablement callback may still refer to an original interruption.
+        Only inspection can match that invocation without the new live token.
+        """
+        view = _discovery_queries.get()
+        if (view and id(self) in view) or not any(
+            record.has_live_memory_decision for record in self._approvals.values()
+        ):
+            yield
+            return
+        with self._inspect_approvals_from(self):
+            yield
+
+    def _for_execution(self) -> RunContextWrapper[TContext]:
+        """Detach nested runs from the discovery callback's inspection view."""
+        view = _discovery_queries.get()
+        return self._copy_for_run_state() if view and id(self) in view else self
+
     def is_tool_approved(self, tool_name: str, call_id: str) -> bool | None:
         """Return True/False/None for the given tool call."""
         view = _discovery_queries.get()
-        if view is not None and (source := view.get(id(self))) is not None:
+        if view is not None and (source := view.get(id(self))) is not None and source is not self:
             return source.is_tool_approved(tool_name, call_id)
         hosted_query_record = self._approvals.get(("hosted_mcp_query", tool_name, call_id))
         hosted_query_status = self._get_per_call_approval_status_for_record(
@@ -1167,7 +1189,7 @@ class RunContextWrapper(Generic[TContext]):
         # An exact approval may supersede a standing rejection. Both public
         # inspection methods must see the same decisions during discovery.
         view = _discovery_queries.get()
-        if view is not None and (source := view.get(id(self))) is not None:
+        if view is not None and (source := view.get(id(self))) is not None and source is not self:
             return source.get_rejection_message(
                 tool_name,
                 call_id,
@@ -1400,6 +1422,9 @@ class RunContextWrapper(Generic[TContext]):
                 approval_entry.live_memory_grant = (
                     getattr(approval_item, "_memory_grant", None) if approve else None
                 )
+                approval_entry.live_memory_session = (
+                    getattr(approval_item, "_memory_session", None) if approve else None
+                )
                 approval_entry.default_decision = approve
                 approval_entry.sticky_rejection_message = rejection_message
             if call_id is None:
@@ -1473,6 +1498,32 @@ class RunContextWrapper(Generic[TContext]):
         Agent-owned function decisions require an invocation carrying the agent. Use
         ``is_tool_approved`` for name-only inspection of an unambiguous function decision.
         """
+        view = _discovery_queries.get()
+        source = view.get(id(self)) if view is not None else None
+        # Reconstructing bindings while inspecting a pending sibling must
+        # change neither the checkpoint nor the callback's own records.
+        context = source._copy_for_run_state() if source is not None else self
+        return context._resolve_approval_status(
+            tool_name,
+            call_id,
+            tool_namespace=tool_namespace,
+            existing_pending=existing_pending,
+            tool_lookup_key=tool_lookup_key,
+            current_invocation=current_invocation,
+            inspecting=source is not None,
+        )
+
+    def _resolve_approval_status(
+        self,
+        tool_name: str,
+        call_id: str,
+        *,
+        tool_namespace: str | None,
+        existing_pending: ToolApprovalItem | None,
+        tool_lookup_key: FunctionToolLookupKey | None,
+        current_invocation: ToolApprovalItem | None,
+        inspecting: bool,
+    ) -> bool | None:
         if not isinstance(call_id, str) or not call_id:
             raise ModelBehaviorError("Approval-gated tool calls require a non-empty call ID.")
         if existing_pending is not None:
@@ -1610,7 +1661,14 @@ class RunContextWrapper(Generic[TContext]):
         # predicate or guardrail awaits. Verify the actual decision here.
         pending = existing_pending or selected_invocation
         request = getattr(pending, "_memory_request", None)
-        if status is True and (request is not None or matched_record.has_live_memory_decision):
+        # A saved request gets its live token only after discovery has
+        # resolved the recipients. Inspection still matches the canonical
+        # owner, key and invocation. Execution always checks the live token.
+        if (
+            not inspecting
+            and status is True
+            and (request is not None or matched_record.has_live_memory_decision)
+        ):
             if self._get_per_call_approval_status_for_record(matched_record, call_id) is True:
                 if matched_record.live_memory_requests.get(call_id) != request:
                     return None
@@ -1639,6 +1697,19 @@ class RunContextWrapper(Generic[TContext]):
                     candidate_action._approved_invoker = (
                         candidate_action.function_tool.on_invoke_tool
                     )
+            # A delegate can inherit a session from the current Runner.
+            # Grants can arrive while a callback is running. Compare the
+            # session chosen before discovery with the one in the grant.
+            session = getattr(current_invocation, "_memory_session", None)
+            if session is not None and matched_record.default_decision is True:
+                if matched_record.live_memory_session is None:
+                    matched_record.live_memory_session = session
+                elif (
+                    matched_record.live_memory_session != session
+                    and self._get_per_call_approval_status_for_record(matched_record, call_id)
+                    is not True
+                ):
+                    return None
         if matched_record.default_decision is not None:
             if (
                 matched_record.sticky_scope is None

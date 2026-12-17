@@ -108,10 +108,11 @@ async def get_handoffs(agent: Agent[Any], context_wrapper: RunContextWrapper[Any
         attr = handoff_obj.is_enabled
         if isinstance(attr, bool):
             return attr
-        res = attr(context_wrapper, agent)
-        if inspect.isawaitable(res):
-            return bool(await res)
-        return bool(res)
+        with context_wrapper._inspect_live_approvals():
+            res = attr(context_wrapper, agent)
+            if inspect.isawaitable(res):
+                return bool(await res)
+            return bool(res)
 
     results = await gather_with_cancel(*(check_handoff_enabled(h) for h in handoffs))
     enabled: list[Handoff] = [h for h, ok in zip(handoffs, results, strict=False) if ok]

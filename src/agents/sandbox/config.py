@@ -36,6 +36,14 @@ class _MemoryModelDefault(str):
     def __set_name__(self, owner: type, name: str) -> None:
         self._name = name
 
+    # The descriptor name controls field discovery only. Defaults compare
+    # and hash by their model ID, just like explicitly supplied strings.
+    def __eq__(self, other: object) -> bool:
+        return str.__eq__(self, other)
+
+    def __hash__(self) -> int:
+        return str.__hash__(self)
+
     def __get__(self, instance: object, owner: type) -> str:
         # Dataclasses reads inherited defaults before it installs the
         # subclass's fields. Adding only annotation metadata must not pin

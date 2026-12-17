@@ -20,6 +20,7 @@ from .exceptions import (
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
     RunErrorDetails,
+    UserError,
     _await_data_redacted_error_boundary,
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
@@ -52,6 +53,7 @@ from .run_internal.run_steps import (
 )
 from .run_state import (
     RunState,
+    _InheritedWorkspace,
     _MemoryCheckpointBindings,
     _PendingSessionWrite,
     _validate_nested_checkpoint,
@@ -202,6 +204,12 @@ def _populate_state_from_result(
     bindings = result._memory_checkpoint_bindings
     state._restored_memory_owners = dict(bindings.owners) if bindings else {}
     if bindings is not None:
+        state._inherited_workspace = result._inherited_workspace
+        # A ToolContext also captures declarations for ordinary agent tools.
+        # Only protected graphs pin a client or injected session on resume.
+        if bindings.owners or bindings.parent:
+            if workspace := bindings.workspaces.get(id(state._current_agent)):
+                state._direct_workspace = (workspace, None)
         state._declared_memory_tools = dict(bindings.declared)
         state._parent_memory_owners = bindings.parent
         # When the runner presents a resolved action again, its current
@@ -284,6 +292,34 @@ def _copy_pending_nested_agent_tool_states(state: RunState[Any], result: RunResu
             resolved_interruptions = pending_interruptions
         if not isinstance(nested_state, RunState) or nested_state is state:
             continue
+        workspace = (
+            nested_state._direct_workspace[0]
+            if nested_state._direct_workspace is not None
+            else nested_state._child_workspace
+        )
+        if workspace is not None:
+            from .run_state import _acquired_delegate, _delegate_config
+
+            # An ordinary relay with no explicit config passes the same
+            # workspace through to its child. Stop at a configured boundary.
+            if _delegate_config(function_run.function_tool, None) is None:
+                if state._child_workspace not in (None, workspace):
+                    raise UserError("Cannot restore conflicting inherited sandbox workspaces.")
+                state._child_workspace = workspace
+            if binding := function_run._approved_delegate:
+                function_run._approved_delegate = (_acquired_delegate(binding[0], workspace), None)
+            tool_id = id(function_run.function_tool)
+            owner_id = id(state._current_agent)
+            declared = state._declared_memory_tools.get(owner_id)
+            original = declared.delegates.get(tool_id) if declared is not None else None
+            if declared is not None and original:
+                state._declared_memory_tools[owner_id] = replace(
+                    declared,
+                    delegates={
+                        **declared.delegates,
+                        tool_id: _acquired_delegate(original, workspace),
+                    },
+                )
         record_agent_tool_resume_state(
             function_run.tool_call,
             nested_state,
@@ -462,6 +498,9 @@ class RunResultBase(abc.ABC):
         repr=False,
     )
     """Session item occurrences already represented verbatim in SDK-default nested history."""
+    _inherited_workspace: _InheritedWorkspace | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _memory_checkpoint_bindings: _MemoryCheckpointBindings | None = field(
         default=None, init=False, repr=False, compare=False
     )

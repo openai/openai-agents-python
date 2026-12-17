@@ -58,6 +58,8 @@ from agents.run_internal.run_loop import (
     SingleStepResult,
 )
 from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
+from agents.sandbox import SandboxAgent
+from agents.sandbox.capabilities import Memory
 from agents.sandbox.runtime import SandboxRuntime
 from agents.testing import ScriptedModel
 from agents.tool import Tool
@@ -1239,7 +1241,9 @@ async def test_callback_failure_retry_delivers_output_to_session(
     assert effects == [7]
 
 
-async def _approved_session_state(streamed: bool, session: Session | None = None):
+async def _approved_session_state(
+    streamed: bool, session: Session | None = None, *, workers: bool = False
+):
     effects: list[int] = []
 
     @tool(needs_approval=True)
@@ -1254,7 +1258,13 @@ async def _approved_session_state(streamed: bool, session: Session | None = None
             [get_text_message("fresh")],
         ]
     )
-    agent = Agent(name="payment", model=model, tools=[charge])
+    tools: list[Tool] = [charge]
+    if workers:
+        tools.extend(
+            SandboxAgent[Any](name="worker", capabilities=[Memory(read=None)]).as_tool(key, key)
+            for key in ("east", "west")
+        )
+    agent = Agent(name="payment", model=model, tools=tools)
     session = session if session is not None else _FailingResumeSession()
     paused = await _run_session_resume(agent, "charge 7", session, streamed)
     state = paused.to_state()
@@ -1603,14 +1613,26 @@ async def test_resumed_session_append_cancellation_retains_recoverable_state(
 
 
 @pytest.mark.asyncio
-async def test_failed_streamed_result_checkpoint_retains_detached_pending_write() -> None:
-    agent, model, session, state, effects = await _approved_session_state(True)
+@pytest.mark.parametrize("workers", [False, True])
+async def test_failed_streamed_result_checkpoint_retains_detached_pending_write(
+    workers: bool,
+) -> None:
+    agent, model, session, state, effects = await _approved_session_state(True, workers=workers)
     session.failure = "before"
     result = Runner.run_streamed(agent, state, session=session)
     with pytest.raises(RuntimeError, match="session append failed"):
         async for _ in result.stream_events():
             pass
     snapshot = result.to_state()
+    if workers:
+        # The second write fails before preparation of any new turn.
+        state = await RunState.from_string(agent, snapshot.to_string())
+        session.failure = "before"
+        result = Runner.run_streamed(agent, state, session=session)
+        with pytest.raises(RuntimeError, match="session append failed"):
+            async for _ in result.stream_events():
+                pass
+        snapshot = await RunState.from_string(agent, result.to_state().to_string())
     payload = snapshot.to_json()
     payload["pending_session_write"]["items"][0]["output"] = "changed snapshot"
     assert state.to_json()["pending_session_write"]["items"][0]["output"] == "receipt-7"

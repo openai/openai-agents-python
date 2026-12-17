@@ -392,6 +392,8 @@ def resolve_resumed_context(
     context into ``Runner.run`` / ``Runner.run_streamed`` so this same path
     applies there.
     """
+    if run_state._context is not None:
+        run_state._context = run_state._context._for_execution()
     if context is not None:
         existing_context = run_state._context
         if existing_context is not None:
@@ -419,7 +421,7 @@ def ensure_context_wrapper(
 ) -> RunContextWrapper[TContext]:
     """Normalize a context value into a RunContextWrapper."""
     if isinstance(context, RunContextWrapper):
-        return context
+        return context._for_execution()
     return RunContextWrapper(context=cast(TContext, context))
 
 

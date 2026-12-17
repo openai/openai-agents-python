@@ -4,7 +4,7 @@ import asyncio
 import io
 import json
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, cast, get_type_hints
@@ -887,6 +887,17 @@ def test_memory_uses_current_models_for_default_settings() -> None:
     assert config is not None
     assert config.phase_one_model == "gpt-6-luna"
     assert config.phase_two_model == "gpt-6.2-sol"
+
+
+def test_memory_dataclass_defaults_compare_and_hash_as_model_ids() -> None:
+    defaults = {item.name: item.default for item in fields(MemoryGenerateConfig)}
+    extraction = defaults["phase_one_model"]
+    consolidation = defaults["phase_two_model"]
+    assert extraction != consolidation
+    assert {extraction: "first", consolidation: "second"} == {
+        "gpt-6-luna": "first",
+        "gpt-6.2-sol": "second",
+    }
 
 
 def test_memory_validated_defaults_preserve_automatic_model_selection() -> None:
