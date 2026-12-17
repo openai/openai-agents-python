@@ -1,0 +1,32 @@
+name: Compare coverage
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/coverage-comparison.yml
+      - .github/scripts/compare_coverage.py
+      - .github/scripts/coverage_worker.py
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENAI_API_KEY: fake-for-tests
+      UV_FROZEN: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # setup-uv v9.0.0
+        with:
+          version: "0.11.14"
+          python-version: "3.14"
+          enable-cache: true
+          prune-cache: true
+      - run: make sync
+      - name: Compare serial and parallel coverage on the same runner
+        run: uv run python .github/scripts/compare_coverage.py
