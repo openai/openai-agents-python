@@ -61,6 +61,7 @@ from .tool_execution import (
     run_native_tool_post_invoke,
     serialize_shell_output,
     truncate_shell_outputs,
+    validate_tool_settings,
     with_tool_function_span,
 )
 
@@ -143,6 +144,7 @@ class ComputerAction:
                     else _coro.noop_coroutine()
                 ),
             )
+            validate_tool_settings(agent, config)
 
             try:
                 output = await cls._execute_action_and_capture(computer, action.tool_call)
@@ -427,6 +429,7 @@ class LocalShellAction:
                 else _coro.noop_coroutine()
             ),
         )
+        validate_tool_settings(agent, config)
 
         request = LocalShellCommandRequest(
             ctx_wrapper=context_wrapper,
@@ -559,6 +562,7 @@ class ShellAction:
                     else _coro.noop_coroutine()
                 ),
             )
+            validate_tool_settings(agent, config)
             if call._validate_binding is not None:
                 call._validate_binding()
             request = ShellCommandRequest(ctx_wrapper=context_wrapper, data=shell_call)
@@ -796,6 +800,7 @@ class CustomToolAction:
                     else _coro.noop_coroutine()
                 ),
             )
+            validate_tool_settings(agent, config)
 
             try:
                 result = custom_tool.on_invoke_tool(tool_context, tool_input)
@@ -1013,6 +1018,7 @@ class ApplyPatchAction:
                     else _coro.noop_coroutine()
                 ),
             )
+            validate_tool_settings(agent, config)
 
             if call._validate_binding is not None:
                 call._validate_binding()

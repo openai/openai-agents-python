@@ -694,6 +694,10 @@ class Agent(AgentBase, Generic[TContext]):
         2. In handoffs, the new agent takes over the conversation. In this tool, the new agent is
            called as a tool, and the conversation is continued by the original agent.
 
+        An agent tool cannot return a reasoning checkpoint to its caller. Run agents that
+        use persistent reasoning at the top level. To disable an inherited setting, pass
+        ``run_config=RunConfig(model_settings=ModelSettings(persistent_reasoning=False))``.
+
         Args:
             tool_name: The name of the tool. If not provided, the agent's name will be used.
             tool_description: The description of the tool, which should indicate what it does and
@@ -786,12 +790,11 @@ class Agent(AgentBase, Generic[TContext]):
                     f"Failed to serialize structured tool input for {tool_name}: {exc}"
                 ) from exc
 
-        from .run_internal.guardrails import agent_tool_input_guardrails
-
-        @agent_tool_input_guardrails()
         async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
+            from .models._persistent_reasoning import validate_agent_tool
             from .result import RunResultBase
             from .run import DEFAULT_MAX_TURNS, Runner
+            from .run_internal.guardrails import agent_tool_run_scope
             from .tool_context import ToolContext
 
             tool_name = (
@@ -815,6 +818,15 @@ class Agent(AgentBase, Generic[TContext]):
             if validation_failed:
                 raise ModelBehaviorError(base_message)
 
+            resolved_run_config = resolve_run_config(
+                context.run_config if isinstance(context, ToolContext) else None
+            )
+
+            def child_settings() -> ModelSettings:
+                overrides = resolved_run_config.model_settings if resolved_run_config else None
+                return self.model_settings.resolve(overrides)
+
+            validate_agent_tool(child_settings())
             params_data = _normalize_tool_input(parsed_params, tool_name)
             resolved_input = await resolve_agent_tool_input(
                 params=params_data,
@@ -825,9 +837,6 @@ class Agent(AgentBase, Generic[TContext]):
                 raise ModelBehaviorError("Agent tool called with invalid input")
 
             resolved_max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
-            resolved_run_config = resolve_run_config(
-                context.run_config if isinstance(context, ToolContext) else None
-            )
             tool_state_scope_id = get_agent_tool_state_scope(context)
             if isinstance(context, ToolContext):
                 # Use a fresh ToolContext to avoid sharing approval state with parent runs.
@@ -999,24 +1008,28 @@ class Agent(AgentBase, Generic[TContext]):
                     resume_state._context.usage = context.usage
 
             if run_result is None:
+                if input_builder is not None and resume_state is None:
+                    # A fresh run can save the builder's input before its first model call.
+                    validate_agent_tool(child_settings(), resolved_input)
                 if on_stream is not None:
                     stream_handler = on_stream
-                    run_result_streaming = Runner.run_streamed(
-                        starting_agent=cast(Agent[Any], self),
-                        input=resume_state if resume_state is not None else resolved_input,
-                        # On resume, pass the parent application context so
-                        # resolve_resumed_context can update the nested restored
-                        # wrapper's .context without dropping nested approvals.
-                        context=cast(Any, nested_context),
-                        run_config=resolved_run_config,
-                        max_turns=resolved_max_turns,
-                        hooks=hooks,
-                        previous_response_id=None
-                        if resume_state is not None
-                        else previous_response_id,
-                        conversation_id=None if resume_state is not None else conversation_id,
-                        session=session,
-                    )
+                    with agent_tool_run_scope(validate_agent_tool):
+                        run_result_streaming = Runner.run_streamed(
+                            starting_agent=cast(Agent[Any], self),
+                            input=resume_state if resume_state is not None else resolved_input,
+                            # On resume, pass the parent application context so
+                            # resolve_resumed_context can update the nested restored
+                            # wrapper's .context without dropping nested approvals.
+                            context=cast(Any, nested_context),
+                            run_config=resolved_run_config,
+                            max_turns=resolved_max_turns,
+                            hooks=hooks,
+                            previous_response_id=None
+                            if resume_state is not None
+                            else previous_response_id,
+                            conversation_id=None if resume_state is not None else conversation_id,
+                            session=session,
+                        )
                     # Keep callbacks decoupled from event consumption within a bounded backlog.
                     # Reserve one extra slot for completion, including on failure/cancellation.
                     event_queue: asyncio.Queue[AgentToolStreamEvent | None] = asyncio.Queue(
@@ -1114,22 +1127,23 @@ class Agent(AgentBase, Generic[TContext]):
                         raise
                     run_result = run_result_streaming
                 else:
-                    run_result = await Runner.run(
-                        starting_agent=cast(Agent[Any], self),
-                        input=resume_state if resume_state is not None else resolved_input,
-                        # On resume, pass the parent application context so
-                        # resolve_resumed_context can update the nested restored
-                        # wrapper's .context without dropping nested approvals.
-                        context=cast(Any, nested_context),
-                        run_config=resolved_run_config,
-                        max_turns=resolved_max_turns,
-                        hooks=hooks,
-                        previous_response_id=None
-                        if resume_state is not None
-                        else previous_response_id,
-                        conversation_id=None if resume_state is not None else conversation_id,
-                        session=session,
-                    )
+                    with agent_tool_run_scope(validate_agent_tool):
+                        run_result = await Runner.run(
+                            starting_agent=cast(Agent[Any], self),
+                            input=resume_state if resume_state is not None else resolved_input,
+                            # On resume, pass the parent application context so
+                            # resolve_resumed_context can update the nested restored
+                            # wrapper's .context without dropping nested approvals.
+                            context=cast(Any, nested_context),
+                            run_config=resolved_run_config,
+                            max_turns=resolved_max_turns,
+                            hooks=hooks,
+                            previous_response_id=None
+                            if resume_state is not None
+                            else previous_response_id,
+                            conversation_id=None if resume_state is not None else conversation_id,
+                            session=session,
+                        )
             assert run_result is not None
             if getattr(run_result, "checkpoint_reason", None) is not None:
                 raise _AgentToolCheckpointError(

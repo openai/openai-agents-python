@@ -64,6 +64,7 @@ from .blocked_output import (
     _identity_sequence_start,
     _should_defer_interrupted_session_items,
 )
+from .guardrails import validate_run_settings
 from .items import (
     _TOOL_CALL_TO_OUTPUT_TYPE,
     NestedHistoryOwnedItem,
@@ -641,7 +642,9 @@ async def prepare_input_with_session(
     deduplicated = deduplicate_input_items_preferring_latest(normalized)
 
     appended_as_inputs = [ensure_input_item_format(item) for item in appended_items]
-    return deduplicated, normalize_input_items_for_api(appended_as_inputs)
+    to_append = normalize_input_items_for_api(appended_as_inputs)
+    validate_run_settings(items=to_append)
+    return deduplicated, to_append
 
 
 async def persist_session_items_for_guardrail_trip(
@@ -800,7 +803,7 @@ def update_run_state_after_resume(
 ) -> None:
     """Update run state fields after resolving an interruption."""
     run_state._original_input = copy_input_items(turn_result.original_input)
-    run_state._generated_items = generated_items
+    run_state._generated_items = list(generated_items)
     if session_items is not None:
         run_state._session_items = list(session_items)
     next_step = turn_result.next_step

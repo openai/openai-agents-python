@@ -105,7 +105,6 @@ from ..items import (
 )
 from ..lifecycle import RunHooks
 from ..logger import log_tool_action_error, logger
-from ..memory import Session
 from ..models import _persistent_reasoning
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
@@ -191,6 +190,7 @@ from .tool_execution import (
     process_hosted_mcp_approvals,
     resolve_approval_rejection_message,
     should_keep_hosted_mcp_item,
+    validate_tool_settings,
 )
 from .tool_planning import (
     _append_mcp_callback_results,
@@ -1433,7 +1433,6 @@ async def resolve_interrupted_turn(
     hooks: RunHooks[TContext],
     context_wrapper: RunContextWrapper[TContext],
     run_config: RunConfig,
-    session: Session | None = None,
     server_manages_conversation: bool = False,
     run_state: RunState | None = None,
     error_handlers: RunErrorHandlers[TContext] | None = None,
@@ -2357,21 +2356,13 @@ async def resolve_interrupted_turn(
         if _approval_matches_agent(approval_item):
             _append_custom_reconciliation_call(approval_item.raw_item)
 
-    # An approved tool can run before the next model request. Check its storage
-    # boundary first, and again if a tool discovery callback changed the settings.
-    def validate_session() -> None:
-        conversation_id = run_state._conversation_id if run_state is not None else None
-        if not _persistent_reasoning.supports_session(session, conversation_id):
-            settings = public_agent.model_settings.resolve(bindings.model_settings_overrides)
-            _persistent_reasoning.validate_session(
-                session, settings.resolve(run_config.model_settings), False, conversation_id
-            )
-
-    validate_session()
+    # Approved work can run before the next model request. Check the current
+    # settings before and after tool discovery, which can change them.
+    validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
     available_handoffs = await get_handoffs(execution_agent, context_wrapper)
     with execution_agent._use_mcp_handoff_snapshot(available_handoffs):
         current_tool_inventory = await execution_agent.get_all_tools(context_wrapper)
-    validate_session()
+    validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
     resolved_tools, resolved_handoffs = resolve_tool_name_collisions(
         current_tool_inventory,
         available_handoffs,
