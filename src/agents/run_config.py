@@ -367,15 +367,18 @@ class RunInputQueue:
     from another task or a stream handler to queue a follow-up after the initial request.
     Call ``updates.steer(text)`` to interrupt an open request when safe. The runner checks
     new messages with input guardrails before including them in the next request.
-    A completed answer can trigger a follow-up. For streams, finish handling each event
-    and keep consuming the stream so the runner can decide whether to continue.
+
+    A queued message can start another turn after the agent answers. End hooks and
+    output guardrails can run more than once. Wait for ``Runner.run()`` to return or
+    finish consuming ``result.stream_events()`` before you publish ``result.final_output``
+    or close resources the run still needs.
 
     A local Session write that has started settles before cancellation so a saved
     message doesn't return to the queue. Configure timeouts on the Session client.
     Approvals, explicit stops and turn limits still apply. Unconsumed messages stay
-    in this queue. Pass it again on resume. The queue is local to this process and
-    is not saved in ``RunState`` or inherited by nested agent tools. For durable delivery,
-    use ``RunState.add_input()`` on a paused run and save that state before resuming.
+    in this queue. Pass it again on resume or call ``updates.take_pending_input()``
+    after the run stops to recover the messages. The queue is local to this process.
+    ``RunState`` does not save it, and nested agent tools do not inherit it.
     """
 
     def __init__(self) -> None:
@@ -412,6 +415,25 @@ class RunInputQueue:
         """Return a copy of the messages the runner has yet to take."""
         return list(self._messages)
 
+    def take_pending_input(self) -> list[str]:
+        """Remove and return all queued messages in the order they arrived.
+
+        If an active run owns the queue, this raises ``UserError`` without removing messages.
+
+        If an input guardrail rejects a follow-up, ``state.clear_pending_input()`` does
+        not remove it from the queue. After the run stops, call ``updates.take_pending_input()``.
+        Use ``updates.add_input(text)`` to queue the replacement and any messages you
+        want to keep before resuming with the same queue.
+
+        To transfer messages to a paused ``RunState`` instead, call ``state.add_input(text)``
+        for each returned string. Keep the list until you save the state.
+        """
+        if self._steering is not None:
+            raise UserError("Cannot take pending input while an active run owns the queue")
+        messages = self._messages
+        self._messages = []
+        return messages
+
     def _restore(self, items: list[TResponseInputItem]) -> None:
         # Only this queue contributes staged input to a fresh run.
         self._messages[:0] = [
@@ -420,16 +442,16 @@ class RunInputQueue:
 
 
 @contextmanager
-def _input_queue_scope(queue: RunInputQueue | None) -> Iterator[None]:
-    """Claim the queue for the run and release it even after cancellation."""
+def _input_queue_scope(queue: RunInputQueue | None) -> Iterator[asyncio.Future[None] | None]:
+    """Claim the queue and give the first request its steering signal."""
     if queue is None:
-        yield
+        yield None
         return
     if queue._steering is not None:
         raise UserError("A RunInputQueue can belong to only one active run")
     queue._steering = asyncio.get_running_loop().create_future()
     try:
-        yield
+        yield queue._steering
     finally:
         queue._steering = None
 
@@ -483,10 +505,16 @@ class RunConfig:
     """
 
     input_guardrails: list[InputGuardrail[Any]] | None = None
-    """A list of input guardrails to run on the initial run input."""
+    """Guardrails for the initial input and each batch of pending messages from
+    ``RunState`` or ``RunInputQueue``. Before sending a batch to the model, the runner
+    waits for these guardrails and the current agent's input guardrails to pass.
+    """
 
     output_guardrails: list[OutputGuardrail[Any]] | None = None
-    """A list of output guardrails to run on the final output of the run."""
+    """Guardrails that check each answer after ``RunHooks.on_agent_end`` and
+    ``AgentHooks.on_end``. With live input, the runner can check several answers in
+    one run. On success, ``result.final_output`` contains only the last answer.
+    """
 
     tracing_disabled: bool = False
     """Whether tracing is disabled for the agent run. If disabled, we will not trace the agent run.
@@ -604,8 +632,9 @@ class RunConfig:
     These checks block even when a guardrail normally runs in parallel. With local history,
     they see the destination's input after handoff and model input filters. With a fresh
     ``auto_previous_response_id=True`` chain, they also see earlier items from this run,
-    including tool results already sent to the server. Run-level input guardrails do not
-    run again. Source tools, handoff callbacks, and destination setup may already have run.
+    including tool results already sent to the server. A handoff alone does not trigger
+    run-level input guardrails. Source tools, handoff callbacks, and destination setup
+    may already have run.
 
     A guarded handoff raises ``UserError`` before the destination's first model call if it
     uses ``conversation_id``, starts with a ``previous_response_id``, or resumes server-managed

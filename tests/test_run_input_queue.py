@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from collections.abc import AsyncIterator
+from typing import Any, Literal
 from unittest.mock import Mock
 
+import httpx2
 import pytest
 from openai import AsyncOpenAI
+from openai.types.responses import ResponseTextDeltaEvent
 
 from agents import (
     Agent,
+    AgentHookContext,
     CodeInterpreterTool,
     FileSearchTool,
     GuardrailFunctionOutput,
@@ -19,9 +23,14 @@ from agents import (
     ImageGenerationTool,
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
+    Model,
+    ModelBehaviorError,
+    ModelProvider,
     ModelResponse,
     ModelRetrySettings,
     ModelSettings,
+    ModelTimeoutError,
+    OpenAIResponsesModel,
     OutputGuardrailTripwireTriggered,
     ProgrammaticToolCallingTool,
     RetryDecision,
@@ -212,6 +221,120 @@ async def test_steering_drops_unread_output_and_retains_completed_work(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+async def test_steering_consumes_a_turn_before_a_deadline_checkpoint(stream: bool) -> None:
+    updates = RunInputQueue()
+
+    def change_plan(call: ModelCall) -> ModelStep:
+        updates.steer("Use the revised totals")
+        return ModelStep(output=[get_text_message("Superseded")])
+
+    model = ScriptedModel(
+        [ModelStep.respond(change_plan), ModelStep(checkpoint_reason="reasoning_deadline_exceeded")]
+    )
+    agent = Agent(name="Worker", model=model)
+    paused = await _run(agent, updates, stream, max_turns=2)
+
+    assert paused.checkpoint_reason == "reasoning_deadline_exceeded"
+    assert len(model.calls) == 2 and len(paused.raw_responses) == 1
+    state = await RunState.from_string(agent, paused.to_state().to_string())
+    assert not state.has_remaining_turns
+    with pytest.raises(UserError, match="no remaining model turns"):
+        state.add_input("Continue")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["ordinary", "completed", "incomplete"])
+@pytest.mark.parametrize("order", ["inline", "steer-first", "reply-first"])
+async def test_steer_preserves_a_ready_adapter_checkpoint(reply: str, order: str) -> None:
+    from openai.types.responses import ResponseCompletedEvent, ResponseIncompleteEvent
+
+    updates = RunInputQueue()
+    release = asyncio.Event()
+
+    def produce() -> None:
+        if order == "reply-first":
+            release.set()
+        updates.steer("Change direction")
+        if order == "steer-first":
+            release.set()
+
+    async def pause(call: ModelCall) -> ModelStep:
+        usage = Usage(requests=1, input_tokens=2, output_tokens=3, total_tokens=5)
+        if order == "inline":
+            produce()
+        else:
+            # Release the adapter and signal the correction in the same turn of the loop.
+            asyncio.get_running_loop().call_soon(produce)
+            await release.wait()
+        if reply == "ordinary":
+            return ModelStep(checkpoint_reason="yield", usage=usage)
+        # The first event must be the checkpoint, with no earlier opportunity to cancel.
+        response = get_response_obj([], usage=usage)
+        event = (
+            ResponseCompletedEvent(type="response.completed", response=response, sequence_number=0)
+            if reply == "completed"
+            else ResponseIncompleteEvent(
+                type="response.incomplete", response=response, sequence_number=0
+            )
+        )
+        return ModelStep.stream([Model.with_turn_decision(event, checkpoint_reason="yield")])
+
+    model = ScriptedModel([ModelStep.respond(pause), [get_text_message("Done")]])
+    agent = Agent(name="Worker", model=model)
+    paused = await _run(agent, updates, reply != "ordinary")
+    assert paused.checkpoint_reason == "yield" and paused.final_output is None
+    assert len(model.calls) == paused.context_wrapper.usage.requests == 1
+    assert paused.context_wrapper.usage.total_tokens == 5
+    assert updates.pending_input == ["Change direction"]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["ordinary", "incomplete", "mismatched"])
+async def test_steer_preserves_the_native_deadline_decision(reply: str) -> None:
+    from tests.test_persistent_reasoning import _expired, _reply
+
+    updates = RunInputQueue()
+    requests = 0
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        # Exercise the adapter's validated HTTP and streaming expiry decisions.
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            updates.steer("Use the new total")
+            if reply == "mismatched":
+                # The adapter rejects an incomplete payload in a completed event.
+                frame = {"type": "response.completed", "response": _expired(), "sequence_number": 0}
+                return httpx2.Response(
+                    200,
+                    content=f"data: {json.dumps(frame)}\n\n",
+                    headers={"content-type": "text/event-stream"},
+                )
+        return _reply(request, _expired())
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(store=False, persistent_reasoning=True),
+        )
+        if reply == "mismatched":
+            with pytest.raises(ModelBehaviorError, match="response.completed"):
+                await _run(agent, updates, True)
+        else:
+            paused = await _run(agent, updates, reply != "ordinary")
+            assert paused.final_output is None
+            state = await RunState.from_string(agent, paused.to_state().to_string())
+            assert state.checkpoint_reason == "reasoning_deadline_exceeded"
+            assert state.pending_input == []
+        assert requests == 1 and updates.pending_input == ["Use the new total"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 async def test_steer_wins_before_an_unread_action_and_keeps_known_usage(stream: bool) -> None:
     updates = RunInputQueue()
     actions: list[str] = []
@@ -244,12 +367,14 @@ async def test_steer_wins_before_an_unread_action_and_keeps_known_usage(stream: 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_steer_supersedes_a_scheduled_retry(stream: bool) -> None:
+@pytest.mark.parametrize("delay", [0, 30])
+async def test_steer_supersedes_a_scheduled_retry(stream: bool, delay: int) -> None:
     updates = RunInputQueue()
 
     def retry(context: RetryPolicyContext) -> RetryDecision:
+        # With no delay the correction reaches the model task before it starts the retry.
         asyncio.get_running_loop().call_soon(updates.steer, "Check another source")
-        return RetryDecision(retry=True, delay=30)
+        return RetryDecision(retry=True, delay=delay)
 
     model = ScriptedModel(
         [ModelStep.raise_error(RuntimeError("try later")), [get_text_message("Updated")]]
@@ -325,6 +450,185 @@ async def test_steer_queues_input_when_restarting_could_repeat_remote_work(
     assert "First" in str(result.to_input_list())
     assert model.calls[-1].input[-1] == {"role": "user", "content": "Review the result"}
     assert not updates.pending_input
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("on_retry", [False, True])
+async def test_steering_checks_the_effective_request_after_hooks_and_retries(
+    stream: bool, on_retry: bool
+) -> None:
+    updates = RunInputQueue()
+    settings = ModelSettings(temperature=0.2)
+
+    class Hooks(RunHooks[Any]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[Any],
+            agent: Agent[Any],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            if not on_retry:
+                agent.model_settings.extra_args = {"web_search_options": {}}
+
+    halfway = asyncio.Event()
+
+    def retry(context: RetryPolicyContext) -> RetryDecision:
+        settings.extra_args = {"web_search_options": {}}
+        updates.steer("Check the result")
+        asyncio.get_running_loop().call_later(0.05, halfway.set)
+        return RetryDecision(retry=True, delay=0.1)
+
+    def search(call: ModelCall) -> ModelStep:
+        assert call.model_settings.extra_args == {"web_search_options": {}}
+        if on_retry:
+            # The correction must not wake a retry that still has to run.
+            assert halfway.is_set()
+        else:
+            updates.steer("Check the result")
+        return ModelStep(output=[get_text_message("Search result")])
+
+    model = ScriptedModel([])
+    if on_retry:
+        settings.retry = ModelRetrySettings(max_retries=1, policy=retry)
+        model.enqueue(ModelStep.raise_error(ConnectionError("Retry")))
+    model.enqueue(ModelStep.respond(search))
+    model.enqueue([get_text_message("Checked")])
+    agent = Agent(name="Worker", model=model, model_settings=settings)
+    result = await _run(agent, updates, stream, hooks=Hooks())
+    assert result.final_output == "Checked" and len(result.raw_responses) == 2
+    assert "Search result" in str(model.calls[-1].input)
+    assert model.calls[-1].input[-1] == {"role": "user", "content": "Check the result"}
+    assert not updates.pending_input
+
+
+@pytest.mark.asyncio
+async def test_steer_after_session_save_precedes_the_first_stream_pull() -> None:
+    updates = RunInputQueue()
+
+    class Session(SimpleListSession):
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            await super().add_items(items)
+            if items and items[0].get("content") == "Check":
+                asyncio.get_running_loop().call_soon(updates.steer, "Correction")
+
+    model = ScriptedModel([[get_text_message("Revised")]])
+    agent = Agent(name="Worker", model=model)
+    result = await _run(agent, updates, True, session=Session(), max_turns=1)
+    assert result.final_output == "Revised"
+    assert len(model.calls) == result.context_wrapper.usage.requests == 1
+    assert model.calls[0].input == [
+        {"role": "user", "content": "Check"},
+        {"role": "user", "content": "Correction"},
+    ]
+    assert not updates.pending_input
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_steer_during_session_load_prevents_stale_dispatch(stream: bool) -> None:
+    updates = RunInputQueue()
+    loading, resume = asyncio.Event(), asyncio.Event()
+    actions: list[str] = []
+    correction: TResponseInputItem = {"role": "user", "content": "Cancel the update"}
+
+    class LoadingSession(SimpleListSession):
+        async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
+            loading.set()
+            await resume.wait()
+            return await super().get_items(limit)
+
+    @function_tool
+    def update() -> str:
+        actions.append("updated")
+        return "done"
+
+    def plan(call: ModelCall) -> ModelStep:
+        if call.input[-1] == correction:
+            return ModelStep(output=[get_text_message("Cancelled")])
+        return ModelStep(output=[get_function_tool_call("update", "{}", "old")])
+
+    session = LoadingSession()
+    model = ScriptedModel([ModelStep.respond(plan), [get_text_message("Too late")]])
+    agent = Agent(name="Worker", model=model, tools=[update])
+    task = asyncio.create_task(_run(agent, updates, stream, "Update", session=session))
+    try:
+        await asyncio.wait_for(loading.wait(), timeout=2)
+        updates.steer("Cancel the update")
+    finally:
+        resume.set()
+    result = await asyncio.wait_for(task, timeout=2)
+    assert actions == []
+    assert model.calls[0].input == [{"role": "user", "content": "Update"}, correction]
+    assert len(model.calls) == result.context_wrapper.usage.requests == 1
+    assert result.final_output == "Cancelled" and not updates.pending_input
+    assert (await session.get_items()).count(correction) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_one", [False, True])
+async def test_steer_skips_only_unread_deltas_of_the_abandoned_stream(read_one: bool) -> None:
+    updates = RunInputQueue()
+    buffered = asyncio.Event()
+
+    def first(call: ModelCall) -> ModelStep:
+        updates.add_input("Continue")
+        return ModelStep(output=[get_text_message("First")])
+
+    async def old(call: ModelCall) -> AsyncIterator[ResponseTextDeltaEvent]:
+        for i in range(3):
+            yield ResponseTextDeltaEvent(
+                type="response.output_text.delta",
+                delta=f"old-{i}",
+                sequence_number=i,
+                content_index=0,
+                output_index=0,
+                item_id="old",
+                logprobs=[],
+            )
+        buffered.set()
+        await asyncio.Event().wait()
+
+    model = ScriptedModel(
+        [ModelStep.respond(first), ModelStep.stream(old), [get_text_message("Replacement")]]
+    )
+    agent = Agent(name="Worker", model=model)
+    result = Runner.run_streamed(agent, "Start", run_config=RunConfig(input_queue=updates))
+    await asyncio.wait_for(buffered.wait(), timeout=2)
+    if not read_one:
+        updates.steer("Change direction")
+    deltas = []
+    async for event in result.stream_events():
+        if event.type == "raw_response_event" and isinstance(event.data, ResponseTextDeltaEvent):
+            deltas.append(event.data.delta)
+            if read_one and event.data.delta == "old-0":
+                updates.steer("Change direction")
+    assert deltas == ["First", *(["old-0"] if read_one else []), "Replacement"]
+    assert result.final_output == "Replacement"
+    assert len(result.raw_responses) == 2 and not updates.pending_input
+    assert model.calls[-1].input[-1] == {"role": "user", "content": "Change direction"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_custom_model_can_queue_steering_without_replaying_work(stream: bool) -> None:
+    updates = RunInputQueue()
+
+    class QueueOnlyModel(ScriptedModel):
+        def get_live_input_mode(self) -> Literal["queue"]:
+            return "queue"
+
+    def first(call: ModelCall) -> ModelStep:
+        updates.steer("Follow up")
+        return ModelStep(output=[get_text_message("Already committed")])
+
+    model = QueueOnlyModel([ModelStep.respond(first), [get_text_message("Done")]])
+    result = await _run(Agent(name="Worker", model=model), updates, stream)
+    assert len(result.raw_responses) == len(model.calls) == 2
+    assert "Already committed" in str(model.calls[1].input)
+    assert model.calls[1].input.count({"role": "user", "content": "Follow up"}) == 1
+    assert result.final_output == "Done" and not updates.pending_input
 
 
 @pytest.mark.asyncio
@@ -462,6 +766,11 @@ async def test_updates_while_answering_preserve_order_and_guardrails(
     session = None if stored else SimpleListSession()
     checked: list[Any] = []
     answers: list[str] = []
+    ended: list[str] = []
+
+    class Hooks(RunHooks[Any]):
+        async def on_agent_end(self, context: Any, agent: Agent[Any], output: Any) -> None:
+            ended.append(output)
 
     @input_guardrail(run_in_parallel=False)
     async def check_input(
@@ -493,7 +802,10 @@ async def test_updates_while_answering_preserve_order_and_guardrails(
         input_guardrails=[check_input],
         output_guardrails=[] if stored else [check_answer],
     )
-    result = await _run(agent, updates, stream, session=session, auto_previous_response_id=stored)
+    result = await _run(
+        agent, updates, stream, session=session, auto_previous_response_id=stored, hooks=Hooks()
+    )
+    assert ended == ["First", "Revised"]
     assert result.final_output == "Revised"
     assert answers == ([] if stored else ["First", "Revised"])
     messages = [
@@ -1122,6 +1434,79 @@ async def test_live_input_respects_terminal_policies(stream: bool, stop: str) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("named", [False, True])
+async def test_handoff_uses_receiving_model_to_admit_live_input(stream: bool, named: bool) -> None:
+    updates = RunInputQueue()
+    session = SimpleListSession()
+    events: list[str] = []
+    message: TResponseInputItem = {"role": "user", "content": "For the recipient"}
+
+    class Recipient(ScriptedModel):
+        def get_live_input_mode(self) -> Literal["queue", "defer"]:
+            return "queue" if self.calls else "defer"
+
+    async def first(call: ModelCall) -> ModelStep:
+        assert message not in call.input
+        assert message not in await session.get_items()
+        assert updates.pending_input == ["For the recipient"]
+        events.append("first")
+        return ModelStep(output=[get_text_message("Settled")])
+
+    recipient = Recipient([ModelStep.respond(first), [get_text_message("Done")]])
+
+    class Provider(ModelProvider):
+        def get_model(self, model_name: str | None) -> Recipient:
+            assert model_name == "recipient"
+            events.append("lookup")
+            return recipient
+
+    class Hooks(RunHooks[Any]):
+        async def on_agent_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
+            events.append(agent.name)
+
+    @input_guardrail(run_in_parallel=False)
+    def check(
+        context: RunContextWrapper[Any], agent: Agent[Any], data: str | list[TResponseInputItem]
+    ) -> GuardrailFunctionOutput:
+        assert data == [message]
+        events.append("guardrail")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    target = Agent(
+        name="Target", model="recipient" if named else recipient, input_guardrails=[check]
+    )
+
+    def handoff(call: ModelCall) -> ModelStep:
+        updates.add_input("For the recipient")
+        return ModelStep(output=[get_handoff_tool_call(target)])
+
+    owner = Agent(
+        name="Owner", model=ScriptedModel([ModelStep.respond(handoff)]), handoffs=[target]
+    )
+    config = RunConfig(input_queue=updates, model_provider=Provider())
+    if stream:
+        result = Runner.run_streamed(
+            owner, "Check", run_config=config, session=session, hooks=Hooks()
+        )
+        async for _ in result.stream_events():
+            pass
+        answer = result.final_output
+    else:
+        answer = (
+            await Runner.run(owner, "Check", run_config=config, session=session, hooks=Hooks())
+        ).final_output
+
+    assert answer == "Done"
+    lookup = ["lookup"] if named else []
+    assert events == ["Owner", "Target", *lookup, "first", *lookup, "guardrail"]
+    assert len(recipient.calls) == 2
+    assert recipient.calls[1].input.count(message) == 1
+    assert (await session.get_items()).count(message) == 1
+    assert not updates.pending_input
+
+
+@pytest.mark.asyncio
 async def test_update_follows_handoff_but_stays_out_of_nested_tools() -> None:
     updates = RunInputQueue()
 
@@ -1229,6 +1614,91 @@ async def test_changing_config_cannot_consume_another_runs_messages(stream: bool
 
 
 @pytest.mark.asyncio
+async def test_steer_before_the_stream_task_starts_reaches_the_first_request() -> None:
+    updates = RunInputQueue()
+    model = ScriptedModel([[get_text_message("Revised")]])
+    agent = Agent(name="Worker", model=model)
+
+    # A waiting producer gets the next turn on the loop, before the new stream task.
+    asyncio.get_running_loop().call_soon(updates.steer, "Change direction")
+    result = Runner.run_streamed(
+        agent, "Check", run_config=RunConfig(input_queue=updates), max_turns=1
+    )
+    async for _ in result.stream_events():
+        pass
+
+    assert len(model.calls) == result.context_wrapper.usage.requests == 1
+    assert model.calls[0].input == [
+        {"role": "user", "content": "Check"},
+        {"role": "user", "content": "Change direction"},
+    ]
+    assert result.final_output == "Revised" and not updates.pending_input
+
+
+@pytest.mark.asyncio
+async def test_immediate_stream_cancellation_releases_the_claimed_queue() -> None:
+    updates = RunInputQueue()
+    updates.add_input("Keep this")
+    model = ScriptedModel([])
+    result = Runner.run_streamed(
+        Agent(name="Worker", model=model), "Check", run_config=RunConfig(input_queue=updates)
+    )
+    try:
+        with pytest.raises(UserError, match="active run"):
+            updates.take_pending_input()
+    finally:
+        result.cancel()
+        async for _ in result.stream_events():
+            pass
+    assert updates.take_pending_input() == ["Keep this"] and not model.calls
+
+
+@pytest.mark.asyncio
+async def test_competing_stream_leaves_a_paused_run_unchanged() -> None:
+    updates = RunInputQueue()
+    config = RunConfig(input_queue=updates)
+    model = ScriptedModel([ModelStep(checkpoint_reason="pause"), [get_text_message("Done")]])
+    agent = Agent(name="Paused", model=model)
+    paused = await Runner.run(agent, "Start", context={"draft": "original"})
+    state = paused.to_state()
+    owner = Runner.run_streamed(
+        Agent(name="Owner", model=ScriptedModel([])), "Other run", run_config=config
+    )
+    try:
+        with pytest.raises(UserError, match="active run"):
+            Runner.run_streamed(
+                agent,
+                state,
+                context={"draft": "rejected"},
+                run_config=RunConfig(input_queue=updates, run_handoff_input_guardrails=True),
+            )
+    finally:
+        owner.cancel()
+        async for _ in owner.stream_events():
+            pass
+
+    result = await Runner.run(agent, state, run_config=config)
+    assert result.final_output == "Done" and len(model.calls) == 2
+    assert result.context_wrapper.context == {"draft": "original"}
+
+
+@pytest.mark.asyncio
+async def test_stream_scheduling_failure_releases_the_queue() -> None:
+    updates = RunInputQueue()
+    updates.add_input("Keep this")
+    agent = Agent(name="Worker", model=ScriptedModel([]))
+    loop = asyncio.get_running_loop()
+    factory = loop.get_task_factory()
+    try:
+        loop.set_task_factory(Mock(side_effect=RuntimeError("Cannot schedule stream")))
+        with pytest.raises(RuntimeError, match="Cannot schedule stream"):
+            Runner.run_streamed(agent, "Check", run_config=RunConfig(input_queue=updates))
+    finally:
+        loop.set_task_factory(factory)
+    assert updates.take_pending_input() == ["Keep this"]
+
+
+@pytest.mark.asyncio
 async def test_streams_capture_distinct_queues_before_the_tasks_start() -> None:
     config = RunConfig()
     streams: list[RunResultStreaming] = []
@@ -1330,6 +1800,89 @@ async def test_arrival_during_guardrails_waits_for_its_own_check(stream: bool) -
             == model.calls[index].input[-1:]
             == [{"role": "user", "content": message}]
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["immediate", "after_turn"])
+@pytest.mark.parametrize("first", ["none", "unreported", "reported"])
+async def test_cancel_on_raw_completion_keeps_reported_usage(
+    mode: Literal["immediate", "after_turn"], first: str
+) -> None:
+    from openai.types.responses import ResponseCompletedEvent
+
+    from agents.models._response_terminal import response_terminal_failure_error
+
+    model = ScriptedModel()
+    expected = []
+    if first == "unreported":
+        model.enqueue(ModelStep.raise_error(ConnectionError("Retry")))
+        expected.append(0)
+    elif first == "reported":
+        previous = Usage(requests=1, input_tokens=1, output_tokens=2, total_tokens=3)
+        error = response_terminal_failure_error(
+            "response.incomplete", get_response_obj([], usage=previous)
+        )
+        model.enqueue(ModelStep.raise_error(error))
+        expected.append(3)
+    usage = Usage(requests=1, input_tokens=2, output_tokens=3, total_tokens=5)
+    model.enqueue(ModelStep(output=[get_text_message("Answer")], usage=usage))
+    expected.append(5)
+    retry = ModelRetrySettings(max_retries=1, policy=lambda _: RetryDecision(retry=True, delay=0))
+    result = Runner.run_streamed(
+        Agent(name="Worker", model=model, model_settings=ModelSettings(retry=retry)),
+        "Start",
+        run_config=RunConfig(input_queue=RunInputQueue()),
+    )
+    seen = []
+    async for event in result.stream_events():
+        if event.type == "raw_response_event" and isinstance(event.data, ResponseCompletedEvent):
+            assert event.data.response.usage is not None
+            seen.append(event.data.response.usage.total_tokens)
+            result.cancel(mode=mode)
+    actual = result.context_wrapper.usage
+    assert seen == [5] and actual.requests == len(model.calls) == len(expected)
+    assert actual.total_tokens == sum(expected)
+    assert [entry.total_tokens for entry in actual.request_usage_entries] == expected
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_cancel_keeps_requests_confirmed_by_the_adapter_without_token_totals() -> None:
+    from tests.test_persistent_reasoning import _reply
+
+    sent: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request)
+        if len(sent) == 1:
+            return httpx2.Response(429, json={"error": {"message": "Try again"}})
+        payload = get_response_obj([get_text_message("Done")], "resp_test").model_dump()
+        return _reply(request, dict(payload, status="completed", usage=None))
+
+    async with AsyncOpenAI(
+        api_key="offline",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        retry = ModelRetrySettings(
+            max_retries=1, policy=lambda _: RetryDecision(retry=True, delay=0)
+        )
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(retry=retry),
+        )
+        result = Runner.run_streamed(
+            agent, "Start", run_config=RunConfig(input_queue=RunInputQueue())
+        )
+        async for event in result.stream_events():
+            if event.type == "raw_response_event" and event.data.type == "response.completed":
+                assert event.data.response.usage is None
+                result.cancel()
+
+    assert result.final_output is None
+    assert result.context_wrapper.usage.requests == len(sent) == 2
+    assert result.context_wrapper.usage.total_tokens == 0
 
 
 @pytest.mark.asyncio
@@ -1624,7 +2177,15 @@ async def test_steering_at_turn_limit_keeps_unaccepted_input_pending(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reply", ["response", "creation_event", "completion_event", "ready_completion"]
+    "reply",
+    [
+        "response",
+        "late_checkpoint",
+        "late_stream_checkpoint",
+        "creation_event",
+        "completion_event",
+        "ready_completion",
+    ],
 )
 async def test_steer_discards_a_reply_but_keeps_reported_usage(reply: str) -> None:
     from openai.types.responses import ResponseCompletedEvent
@@ -1644,8 +2205,17 @@ async def test_steer_discards_a_reply_but_keeps_reported_usage(reply: str) -> No
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
                 pass
-        output = [get_function_tool_call("record", "{}", "old")]
         usage = Usage(requests=1, input_tokens=2, output_tokens=3, total_tokens=5)
+        if reply == "late_checkpoint":
+            return ModelStep(checkpoint_reason="yield", usage=usage)
+        if reply == "late_stream_checkpoint":
+            event = ResponseCompletedEvent(
+                type="response.completed",
+                response=get_response_obj([], usage=usage),
+                sequence_number=0,
+            )
+            return ModelStep.stream([Model.with_turn_decision(event, checkpoint_reason="yield")])
+        output = [get_function_tool_call("record", "{}", "old")]
         if reply in {"completion_event", "ready_completion"}:
             event = ResponseCompletedEvent(
                 type="response.completed",
@@ -1666,7 +2236,8 @@ async def test_steer_discards_a_reply_but_keeps_reported_usage(reply: str) -> No
         ]
     )
     agent = Agent(name="Worker", model=model, tools=[record])
-    result = await asyncio.wait_for(_run(agent, updates, reply != "response"), timeout=2)
+    stream = reply not in {"response", "late_checkpoint"}
+    result = await asyncio.wait_for(_run(agent, updates, stream), timeout=2)
     assert result.final_output == "Updated" and not actions
     assert len(result.raw_responses) == 1 and not updates.pending_input
     assert model.calls[-1].input[-1] == {"role": "user", "content": "Skip the action"}
@@ -1676,6 +2247,396 @@ async def test_steer_discards_a_reply_but_keeps_reported_usage(reply: str) -> No
     assert usage.requests == 2 and usage.total_tokens == sum(expected)
     assert [entry.total_tokens for entry in usage.request_usage_entries] == expected
     assert (await _run(agent, updates, False)).final_output == "Next run"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("timed", [False, True])
+@pytest.mark.parametrize("reply", ["completion", "rejection", "retried", "unreported", "mixed"])
+@pytest.mark.parametrize("timing", ["ready", "before-cleanup", "during-cleanup"])
+async def test_cancel_during_steer_keeps_late_usage(
+    stream: bool, timed: bool, reply: str, timing: str
+) -> None:
+    from openai.types.responses import ResponseCompletedEvent
+
+    from agents.models._response_terminal import response_terminal_failure_error
+
+    updates = RunInputQueue()
+    started, ready = asyncio.Event(), asyncio.Event()
+    closing, release = asyncio.Event(), asyncio.Event()
+    usage = Usage(requests=1, input_tokens=2, output_tokens=3, total_tokens=5)
+    response = get_response_obj([get_text_message("Discarded")], usage=usage)
+    unreported = reply in {"unreported", "mixed"}
+    if unreported:
+        response.usage = None
+
+    async def finish(call: ModelCall) -> ModelStep:
+        started.set()
+        try:
+            await ready.wait()
+        except asyncio.CancelledError:
+            if timing == "ready":
+                raise
+            closing.set()
+            await release.wait()
+        if reply == "rejection":
+            raise response_terminal_failure_error("response.incomplete", response)
+        if not stream:
+            if unreported:
+                raise ModelBehaviorError("No usage report")
+            return ModelStep(output=[get_text_message("Discarded")], usage=usage)
+        event = ResponseCompletedEvent(
+            type="response.completed", response=response, sequence_number=0
+        )
+        return ModelStep.stream([event])
+
+    previous = Usage(requests=1, input_tokens=1, output_tokens=2, total_tokens=3)
+    model = ScriptedModel([ModelStep(checkpoint_reason="pause", usage=previous)])
+    retry = None
+    if reply in {"retried", "mixed"}:
+        model.enqueue(ModelStep.raise_error(ConnectionError("Retry")))
+        if reply == "mixed":
+            # The second report confirms the first attempt. The last call reports nothing.
+            error = response_terminal_failure_error(
+                "response.incomplete", get_response_obj([], usage=usage)
+            )
+            model.enqueue(ModelStep.raise_error(error))
+        retry = ModelRetrySettings(
+            max_retries=2 if reply == "mixed" else 1,
+            policy=lambda _: RetryDecision(retry=True, delay=0),
+        )
+    model.enqueue(ModelStep.respond(finish))
+    settings = ModelSettings(timeout=2 if timed else None, retry=retry)
+    agent = Agent(name="Worker", model=model, model_settings=settings)
+    state = (await Runner.run(agent, "Start", max_turns=2)).to_state()
+    config = RunConfig(input_queue=updates)
+    result = (
+        Runner.run_streamed(agent, state, run_config=config)
+        if stream
+        else asyncio.create_task(Runner.run(agent, state, run_config=config))
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        updates.steer("Revised")
+        if timing == "ready":
+            # Let the adapter settle before the runner wakes to process the steer.
+            ready.set()
+            asyncio.get_running_loop().call_soon(result.cancel)
+        else:
+            if timing == "during-cleanup":
+                await asyncio.wait_for(closing.wait(), timeout=2)
+            result.cancel()
+    finally:
+        release.set()
+    if isinstance(result, RunResultStreaming):
+        async for event in result.stream_events():
+            assert event.type != "raw_response_event"
+        assert result.final_output is None and len(result.raw_responses) == 1
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(result, timeout=2)
+    # Cancelling the drain must not give back a dispatched turn on either handle.
+    saved = [state]
+    if isinstance(result, RunResultStreaming):
+        saved.append(result.to_state())
+    for snapshot in saved:
+        restored = await RunState.from_string(agent, snapshot.to_string())
+        assert not restored.has_remaining_turns
+        with pytest.raises(MaxTurnsExceeded):
+            await Runner.run(agent, restored, run_config=config)
+    assert len(model.calls) == {"retried": 3, "mixed": 4}.get(reply, 2)
+    assert updates.take_pending_input() == ["Revised"]
+    actual = state.to_json()["context"]["usage"]
+    expected = [3] if reply == "unreported" else [3, 5]
+    if reply in {"retried", "mixed"}:
+        expected = [3, 0, 5]
+    assert actual["requests"] == len(expected) and actual["total_tokens"] == sum(expected)
+    assert [entry["total_tokens"] for entry in actual["request_usage_entries"]] == expected
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_keeps_usage_during_timeout_cleanup() -> None:
+    updates = RunInputQueue()
+    usage = Usage(requests=1, input_tokens=2, output_tokens=3, total_tokens=5)
+
+    async def finish(call: ModelCall) -> ModelStep:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            updates.steer("Revised")
+            asyncio.get_running_loop().call_soon(running.cancel)
+            return ModelStep(output=[get_text_message("Discarded")], usage=usage)
+        raise AssertionError("The attempt should time out")
+
+    model = ScriptedModel([ModelStep(checkpoint_reason="pause"), ModelStep.respond(finish)])
+    agent = Agent(name="Worker", model=model)
+    state = (await Runner.run(agent, "Start", max_turns=2)).to_state()
+    agent.model_settings.timeout = 0.1
+    running = asyncio.create_task(
+        Runner.run(agent, state, run_config=RunConfig(input_queue=updates))
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(running, timeout=2)
+    assert not state.has_remaining_turns and updates.pending_input == ["Revised"]
+    actual = state.to_json()["context"]["usage"]
+    assert actual["requests"] == 2 and actual["total_tokens"] == 5
+
+
+class _StreamAdapter(ScriptedModel, AsyncIterator[Any]):
+    # Expose the adapter's own iterator so the runner sees the read and close separately.
+    def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        return self
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [False, True], ids=["timeout-only", "live"])
+@pytest.mark.parametrize("outcome", ["error", "missing", "completed", "incomplete"])
+async def test_cancelled_stream_cleanup_preserves_the_published_read(
+    live: bool, outcome: str
+) -> None:
+    from openai.types.responses import ResponseCompletedEvent, ResponseIncompleteEvent
+
+    from agents.models._response_terminal import response_terminal_failure_error
+
+    updates = RunInputQueue() if live else None
+    closing, release = asyncio.Event(), asyncio.Event()
+    usage = Usage(requests=1, input_tokens=2, output_tokens=3, total_tokens=5)
+    response = get_response_obj([], usage=usage)
+    rejection = response_terminal_failure_error("response.incomplete", response)
+
+    class Adapter(_StreamAdapter):
+        sent = False
+
+        async def __anext__(self) -> Any:
+            if outcome == "error":
+                raise rejection
+            if self.sent or outcome == "missing":
+                raise StopAsyncIteration
+            self.sent = True
+            event = (
+                ResponseCompletedEvent(
+                    type="response.completed", response=response, sequence_number=0
+                )
+                if outcome == "completed"
+                else ResponseIncompleteEvent(
+                    type="response.incomplete", response=response, sequence_number=0
+                )
+            )
+            return Model.with_turn_decision(event, checkpoint_reason="pause")
+
+        async def aclose(self) -> None:
+            closing.set()
+            await release.wait()
+            reader = asyncio.create_task(asyncio.Event().wait())
+            reader.cancel()
+            await reader
+
+    settings = ModelSettings(timeout=None if live else 1)
+    result = Runner.run_streamed(
+        Agent(name="Worker", model=Adapter(), model_settings=settings),
+        "Start",
+        run_config=RunConfig(input_queue=updates),
+    )
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        if updates is not None:
+            updates.steer("Change direction")
+    finally:
+        release.set()
+    if outcome in {"error", "missing"}:
+        with pytest.raises(ModelBehaviorError) as caught:
+            async for _ in result.stream_events():
+                pass
+        if outcome == "error":
+            assert caught.value is rejection
+        else:
+            assert "stream ended" in str(caught.value)
+        assert result.failure_stage == "model"
+    else:
+        async for _ in result.stream_events():
+            pass
+        assert result.checkpoint_reason == "pause" and len(result.raw_responses) == 1
+    assert result.context_wrapper.usage.total_tokens == (0 if outcome == "missing" else 5)
+    if updates is not None:
+        assert updates.take_pending_input() == ["Change direction"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [False, True], ids=["timeout-only", "live"])
+@pytest.mark.parametrize("pause", [False, True], ids=["answer", "pause"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+async def test_terminal_usage_on_interrupted_close(live: bool, pause: bool, cancel: bool) -> None:
+    from openai.types.responses import ResponseCompletedEvent, ResponseIncompleteEvent
+
+    closing = asyncio.Event()
+    usage = Usage(requests=1, input_tokens=2, output_tokens=3, total_tokens=5)
+    response = get_response_obj([get_text_message("Answer")], usage=usage)
+
+    class Adapter(_StreamAdapter):
+        sent = False
+
+        async def __anext__(self) -> Any:
+            if self.sent:
+                raise StopAsyncIteration
+            self.sent = True
+            if pause:
+                event = ResponseIncompleteEvent(
+                    type="response.incomplete", response=response, sequence_number=0
+                )
+                return Model.with_turn_decision(event, checkpoint_reason="pause")
+            return ResponseCompletedEvent(
+                type="response.completed", response=response, sequence_number=0
+            )
+
+        async def aclose(self) -> None:
+            closing.set()
+            await asyncio.Event().wait()
+
+    settings = ModelSettings(timeout=2 if cancel else 0.1)
+    result = Runner.run_streamed(
+        Agent(name="Worker", model=Adapter(), model_settings=settings),
+        "Start",
+        run_config=RunConfig(input_queue=RunInputQueue() if live else None),
+    )
+    if cancel:
+        await asyncio.wait_for(closing.wait(), timeout=1)
+        result.cancel()
+        async for _ in result.stream_events():
+            pass
+    else:
+        with pytest.raises(ModelTimeoutError):
+            async for _ in result.stream_events():
+                pass
+    assert result.final_output is None and result.checkpoint_reason is None
+    actual = result.context_wrapper.usage
+    assert actual.requests == 1 and actual.total_tokens == 5
+    assert [entry.total_tokens for entry in actual.request_usage_entries] == [5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [False, True], ids=["timeout-only", "live"])
+async def test_caller_cancel_during_timeout_waits_for_the_stream_owner(live: bool) -> None:
+    updates = RunInputQueue() if live else None
+    started, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    read: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    # A separate aclose lets the caller observe read cancellation before cleanup finishes.
+    class Adapter(_StreamAdapter):
+        async def __anext__(self) -> Any:
+            started.set()
+            await read
+            raise AssertionError("The read should time out")
+
+        async def aclose(self) -> None:
+            try:
+                await release.wait()
+            finally:
+                closed.set()
+
+    result = Runner.run_streamed(
+        Agent(name="Worker", model=Adapter(), model_settings=ModelSettings(timeout=0.1)),
+        "Start",
+        run_config=RunConfig(input_queue=updates),
+    )
+
+    async def drain() -> None:
+        async for _ in result.stream_events():
+            pass
+
+    consumer = asyncio.create_task(drain())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        if updates is not None:
+            updates.add_input("Keep this")
+        read.add_done_callback(lambda _: result.cancel())
+        done, _ = await asyncio.wait({consumer}, timeout=1)
+        assert consumer in done
+        await consumer
+        assert read.cancelled() and closed.is_set()
+        if updates is not None:
+            assert updates.take_pending_input() == ["Keep this"]
+    finally:
+        release.set()
+        await asyncio.gather(consumer, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timing", ["during-close", "close-timeout", "late-rejection"])
+async def test_steer_preserves_a_stream_read_failure_during_close(timing: str) -> None:
+    from agents.models._response_terminal import response_terminal_failure_error
+
+    updates = RunInputQueue()
+    reading, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    events: list[str] = []
+    usage = Usage(requests=1, input_tokens=2, output_tokens=3, total_tokens=5)
+    rejection = response_terminal_failure_error(
+        "response.incomplete", get_response_obj([], usage=usage)
+    )
+
+    # ScriptedModel normally closes its iterator before exposing a read failure to the runner.
+    class Stream:
+        def __aiter__(self) -> Stream:
+            return self
+
+        async def __anext__(self) -> Any:
+            reading.set()
+            if timing == "late-rejection":
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    pass
+            events.append("rejected")
+            raise rejection
+
+        async def aclose(self) -> None:
+            closing.set()
+            await release.wait()
+            events.append("closed")
+
+    class Adapter(ScriptedModel):
+        def stream_response(self, *args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+            if not events:
+                return Stream()
+            events.append("replacement")
+            return super().stream_response(*args, **kwargs)
+
+    model = Adapter([[get_text_message("Updated")]])
+    settings = ModelSettings(timeout=None if timing == "during-close" else 0.1)
+    result = Runner.run_streamed(
+        Agent(name="Worker", model=model, model_settings=settings),
+        "Start",
+        run_config=RunConfig(input_queue=updates),
+    )
+
+    async def drain() -> None:
+        async for _ in result.stream_events():
+            pass
+
+    try:
+        ready = reading if timing == "late-rejection" else closing
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        updates.steer("Change direction")
+        if timing == "during-close":
+            # Let the waiting runner observe steering before the iterator completes cleanup.
+            asyncio.get_running_loop().call_soon(release.set)
+            with pytest.raises(ModelBehaviorError) as caught:
+                await asyncio.wait_for(drain(), timeout=2)
+            assert caught.value is rejection and events == ["rejected", "closed"]
+        elif timing == "close-timeout":
+            with pytest.raises(ModelTimeoutError):
+                await asyncio.wait_for(drain(), timeout=2)
+            assert events == ["rejected"]
+        else:
+            await asyncio.wait_for(drain(), timeout=2)
+            assert result.final_output == "Updated" and events == ["rejected", "replacement"]
+            assert not updates.pending_input
+        assert result.context_wrapper.usage.total_tokens == 5
+        assert result.context_wrapper.usage.requests == (2 if timing == "late-rejection" else 1)
+        if timing != "late-rejection":
+            assert result.failure_stage == "model" and result.final_output is None
+            assert updates.pending_input == ["Change direction"]
+    finally:
+        release.set()
 
 
 @pytest.mark.asyncio
@@ -1785,3 +2746,42 @@ async def test_cancel_during_sqlite_append_does_not_replay_live_input(stream: bo
         assert (await session.get_items()).count(message) == 1
     finally:
         session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_take_pending_input_replaces_rejected_live_input(stream: bool) -> None:
+    updates = RunInputQueue()
+
+    @input_guardrail(run_in_parallel=False)
+    async def guard(
+        context: RunContextWrapper[Any], agent: Agent[Any], data: str | list[TResponseInputItem]
+    ) -> GuardrailFunctionOutput:
+        blocked = "Blocked" in str(data)
+        if blocked:
+            with pytest.raises(UserError, match="active run"):
+                updates.take_pending_input()
+            updates.add_input("Later")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=blocked)
+
+    model = ScriptedModel([ModelStep(checkpoint_reason="pause"), [get_text_message("Done")]])
+    agent = Agent(name="Worker", model=model, input_guardrails=[guard])
+    state = (await Runner.run(agent, "Start")).to_state()
+    updates.add_input("Blocked")
+    with pytest.raises(InputGuardrailTripwireTriggered):
+        await _run(agent, updates, stream, state)
+
+    state.clear_pending_input()
+    messages = updates.take_pending_input()
+    assert messages == ["Blocked", "Later"]
+    assert not updates.pending_input
+
+    # Keep the later message in the state and reuse the same queue for the replacement.
+    state.add_input(messages[1])
+    updates.add_input("Replacement")
+    finished = await _run(agent, updates, stream, state)
+    assert finished.final_output == "Done" and not updates.pending_input
+    assert len(model.calls) == 2
+    assert model.calls[-1].input == [
+        {"role": "user", "content": text} for text in ("Start", "Later", "Replacement")
+    ]

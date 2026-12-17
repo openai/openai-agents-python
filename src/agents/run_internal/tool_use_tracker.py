@@ -61,10 +61,8 @@ class AgentToolUseTracker:
         self.agent_to_tools: list[tuple[Agent[Any], list[str]]] = []
         # Model instances are tracked by identity for run-scoped resource cleanup.
         self.models: list[Model] = []
-        self.last_model: Model | None = None
 
     def record_model(self, model: Model) -> None:
-        self.last_model = model
         if not any(existing is model for existing in self.models):
             self.models.append(model)
 

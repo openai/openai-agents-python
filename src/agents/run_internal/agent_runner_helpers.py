@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -73,6 +74,7 @@ __all__ = [
     "get_unsent_tool_call_ids_for_interrupted_state",
     "input_guardrails_triggered",
     "record_accepted_turn",
+    "record_cancelled_steer",
     "validate_output_guardrails_with_server_managed_conversation",
     "validate_session_conversation_settings",
     "resolve_trace_settings",
@@ -594,6 +596,22 @@ def append_model_response_if_new(
 def input_guardrails_triggered(results: list[InputGuardrailResult]) -> bool:
     """Return True when any guardrail tripwire has fired."""
     return any(result.output.tripwire_triggered for result in results)
+
+
+def record_cancelled_steer(
+    run_state: RunState[Any] | None,
+    steer: asyncio.Future[None] | None,
+    current_turn: int,
+    dispatched_turn: int,
+) -> None:
+    """Cancellation during cleanup can bypass the normal steering result."""
+    if (
+        run_state is not None
+        and steer is not None
+        and steer.done()
+        and current_turn == dispatched_turn
+    ):
+        run_state._current_turn = current_turn
 
 
 def record_accepted_turn(

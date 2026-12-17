@@ -70,8 +70,19 @@ class Model(abc.ABC):
         """Adjust the inferred fields after the runner resolves explicit overrides."""
         return settings
 
-    def _live_input_mode(self) -> Literal["steer", "queue", "defer"]:
-        """Allow interruption, accept text on the next request, or wait for a later request."""
+    def get_live_input_mode(self) -> Literal["steer", "queue", "defer"]:
+        """Tell the runner how this model can accept live input.
+
+        Return ``"steer"`` (the default) if the runner can cancel an open request
+        and safely start another. The runner also checks the request's tools and
+        conversation settings before interrupting.
+
+        Return ``"queue"`` if cancelling the local request could leave remote work
+        running. The runner lets the request finish and delivers the correction
+        as a follow-up. Return ``"defer"`` while a protocol requires other input
+        first, such as outstanding tool results. The runner checks again before
+        taking messages from the queue.
+        """
         return "steer"
 
     async def _cleanup_on_run_end(self, owner: object) -> None:

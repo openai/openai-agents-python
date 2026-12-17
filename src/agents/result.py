@@ -50,7 +50,7 @@ from .run_internal.run_steps import (
     QueueCompleteSentinel,
 )
 from .run_state import RunState, _PendingSessionWrite, _validate_nested_checkpoint
-from .stream_events import StreamEvent
+from .stream_events import RawResponsesStreamEvent, StreamEvent
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import Trace
 from .tracing.traces import TraceState
@@ -67,6 +67,13 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 _FailureStage = Literal["model", "input_guardrail", "output_guardrail"]
+
+
+@dataclass(kw_only=True)
+class _BufferedModelEvent(RawResponsesStreamEvent):
+    """Raw output that the consumer may still need to skip after a steer."""
+
+    superseded: Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -1192,6 +1199,10 @@ class RunResultStreaming(RunResultBase):
 
                 item_acknowledgement_pending = True
                 try:
+                    if isinstance(item, _BufferedModelEvent):
+                        if item.superseded():
+                            continue
+                        item = RawResponsesStreamEvent(data=item.data)
                     yield item
                 finally:
                     acknowledge_item()

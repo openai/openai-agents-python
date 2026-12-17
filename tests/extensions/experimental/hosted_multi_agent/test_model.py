@@ -429,8 +429,6 @@ async def test_live_input_waits_for_a_new_hosted_response(
     updates = RunInputQueue()
     limited = delivery == "limit"
     replacement = ScriptedModel()
-    if delivery == "provider":
-        replacement.enqueue([get_text_message("Settled")])
     replacement.enqueue([get_text_message("Revised")])
     call = {
         "id": "fc_work",
@@ -486,10 +484,9 @@ async def test_live_input_waits_for_a_new_hosted_response(
     assert answer == ("Settled" if limited else "Revised")
     messages = ["First update", "Second update"]
     if delivery in {"switch", "provider"}:
-        # A provider can choose a different model only at dispatch. Do not call it
-        # early or let a previously open response block all future messages.
-        assert provider.requested_names == [None] * (1 if delivery == "switch" else 3)
-        assert len(replacement.calls) == (1 if delivery == "switch" else 2)
+        # Resolve the receiver once for this request. Its first call accepts both updates.
+        assert provider.requested_names == [None] * (1 if delivery == "switch" else 2)
+        assert len(replacement.calls) == 1
         assert not updates.pending_input
         assert replacement.calls[-1].input[-2:] == [
             {"role": "user", "content": text} for text in messages
