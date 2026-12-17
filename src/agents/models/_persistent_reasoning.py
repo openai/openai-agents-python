@@ -10,7 +10,7 @@ from openai.types import responses
 from openai.types.shared import Reasoning
 from pydantic import ValidationError
 
-from ..exceptions import UserError
+from ..exceptions import UserError, _AgentToolCheckpointError
 from ..items import InputItem, ProviderItem, RunItem, TResponseInputItem
 
 if TYPE_CHECKING:
@@ -56,11 +56,18 @@ def is_timing_record(item: Mapping[str, Any]) -> bool:
 def is_timing_input(item: object) -> bool:
     if not isinstance(item, Mapping):
         return False
-    if is_timing_record(item):
-        return True
-    if item.get("type") != "configuration_update":
+    return is_timing_record(item) or _is_persistent_update(item)
+
+
+def _is_persistent_update(item: object) -> bool:
+    if not isinstance(item, Mapping) or item.get("type") != "configuration_update":
         return False
-    reasoning = item.get("reasoning")
+    return _is_persistent_reasoning(item.get("reasoning"))
+
+
+def _is_persistent_reasoning(reasoning: object) -> bool:
+    if isinstance(reasoning, Reasoning):
+        reasoning = reasoning.model_dump(exclude_none=True)
     experimental = reasoning.get("experimental") if isinstance(reasoning, Mapping) else None
     return isinstance(experimental, Mapping) and experimental.get("persistent") is not None
 
@@ -92,12 +99,38 @@ def request_settings(settings: ModelSettings) -> ModelSettings:
 
 
 def has_persistent_reasoning(settings: ModelSettings) -> bool:
-    if settings.persistent_reasoning:
-        return True
-    if settings.reasoning is None:
+    return bool(settings.persistent_reasoning) or _is_persistent_reasoning(settings.reasoning)
+
+
+def _requests_deadline(settings: ModelSettings | None) -> bool:
+    if settings is None:
         return False
-    experimental = settings.reasoning.model_dump(exclude_none=True).get("experimental")
-    return isinstance(experimental, Mapping) and experimental.get("persistent") is not None
+    if has_persistent_reasoning(settings):
+        return True
+    # Raw request overrides can set the same deadline without the typed setting.
+    args = settings.extra_args or {}
+    for body in (args, settings.extra_body, args.get("extra_body")):
+        if not isinstance(body, Mapping):
+            continue
+        if _is_persistent_reasoning(body.get("reasoning")):
+            return True
+        items = body.get("input")
+        if isinstance(items, (list, tuple)) and any(_is_persistent_update(item) for item in items):
+            return True
+    return False
+
+
+def validate_agent_tool(
+    settings: ModelSettings | None, items: str | Sequence[TResponseInputItem] = ()
+) -> None:
+    """A parent cannot receive or renew a child agent's reasoning checkpoint."""
+    if _requests_deadline(settings) or (
+        not isinstance(items, str) and any(_is_persistent_update(item) for item in items)
+    ):
+        raise _AgentToolCheckpointError(
+            "Persistent reasoning requires a top-level agent. Disable it on the agent tool "
+            "or run the child separately with Runner."
+        )
 
 
 def reject_persistent_reasoning(settings: ModelSettings) -> None:
@@ -130,16 +163,14 @@ def supports_session(session: Session | None, conversation_id: str | None) -> bo
     return not isinstance(session, OpenAIConversationsSession)
 
 
-def validate_session(
-    session: Session | None,
+def validate_conversations(
     settings: ModelSettings | None,
-    has_history: bool,
-    conversation_id: str | None,
+    items: Sequence[TResponseInputItem] = (),
+    *,
+    has_history: bool = False,
 ) -> None:
     """Reject timing history before a tool can run against an incompatible store."""
-    if not supports_session(session, conversation_id) and (
-        has_history or (settings is not None and has_persistent_reasoning(settings))
-    ):
+    if has_history or _requests_deadline(settings) or has_provider_history(items):
         raise UserError("Conversations cannot store persistent reasoning history.")
 
 

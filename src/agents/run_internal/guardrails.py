@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
@@ -16,6 +16,7 @@ from ..guardrail import (
     OutputGuardrailResult,
 )
 from ..items import TResponseInputItem
+from ..model_settings import ModelSettings
 from ..result import RunResultStreaming
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import Span, SpanError, guardrail_span
@@ -32,8 +33,12 @@ __all__ = [
 ]
 
 
+RunSettingsCheck = Callable[[ModelSettings | None, Sequence[TResponseInputItem]], None]
+
+
 @dataclass
 class _InputGuardrailToolGate:
+    settings_checks: tuple[RunSettingsCheck, ...] = ()
     should_cancel: Callable[[], bool] | None = None
     rejection: InputGuardrailResult | None = None
     task: asyncio.Task[Any] | None = None
@@ -44,8 +49,8 @@ class _InputGuardrailToolGate:
 _input_guardrail_tool_gate: ContextVar[_InputGuardrailToolGate | None] = ContextVar(
     "input_guardrail_tool_gate", default=None
 )
-_agent_tool_parent: ContextVar[_InputGuardrailToolGate | None] = ContextVar(
-    "agent_tool_parent", default=None
+_agent_tool_parent: ContextVar[tuple[_InputGuardrailToolGate | None, RunSettingsCheck] | None] = (
+    ContextVar("agent_tool_parent", default=None)
 )
 
 
@@ -55,14 +60,31 @@ def track_input_guardrail_task(task: asyncio.Task[Any]) -> None:
         gate.task = task
 
 
-@asynccontextmanager
-async def agent_tool_input_guardrails() -> AsyncIterator[None]:
-    """Pass the calling run's guardrail gate to the agent used as a tool."""
-    token = _agent_tool_parent.set(_input_guardrail_tool_gate.get())
+@contextmanager
+def agent_tool_run_scope(check: RunSettingsCheck) -> Iterator[None]:
+    """Pass the parent gate and tool restriction to just the delegated run."""
+    token = _agent_tool_parent.set((_input_guardrail_tool_gate.get(), check))
     try:
         yield
     finally:
         _agent_tool_parent.reset(token)
+
+
+def validate_run_settings(
+    settings: ModelSettings | None = None,
+    items: Sequence[TResponseInputItem] = (),
+    *,
+    prepared_overrides: ModelSettings | None = None,
+    overrides: ModelSettings | None = None,
+) -> None:
+    """Check the effective request or action after callbacks can change it."""
+    gate = _input_guardrail_tool_gate.get()
+    if gate is None or not gate.settings_checks:
+        return
+    if settings is not None and (prepared_overrides is not None or overrides is not None):
+        settings = settings.resolve(prepared_overrides).resolve(overrides)
+    for check in gate.settings_checks:
+        check(settings, items)
 
 
 async def wait_for_parent_input_guardrails() -> None:
@@ -78,10 +100,18 @@ async def wait_for_parent_input_guardrails() -> None:
 @contextmanager
 def input_guardrail_tool_gate_scope(
     should_cancel: Callable[[], bool] | None = None,
+    *,
+    settings_check: RunSettingsCheck | None = None,
 ) -> Iterator[None]:
     """Keep rejection and tool cancellation local to one Runner invocation."""
     # Only the delegated run waits. Its input guardrails can run their own validator agents.
-    gate = _InputGuardrailToolGate(should_cancel=should_cancel, parent=_agent_tool_parent.get())
+    gate = _InputGuardrailToolGate(should_cancel=should_cancel)
+    delegated = _agent_tool_parent.get()
+    if delegated is not None:
+        gate.parent, child_check = delegated
+        gate.settings_checks = (child_check,)
+    if settings_check is not None:
+        gate.settings_checks += (settings_check,)
     parent_token = _agent_tool_parent.set(None)
     token = _input_guardrail_tool_gate.set(gate)
     try:

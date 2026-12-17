@@ -63,6 +63,7 @@ from .blocked_output import (
     _identity_sequence_start,
     _should_defer_interrupted_session_items,
 )
+from .guardrails import validate_run_settings
 from .items import (
     _TOOL_CALL_TO_OUTPUT_TYPE,
     NestedHistoryOwnedItem,
@@ -96,6 +97,7 @@ from .tool_execution import extract_tool_call_id
 __all__ = [
     "admit_pending_input",
     "commit_server_response",
+    "discard_unaccepted_input",
     "prepare_input_with_session",
     "persist_session_items_for_guardrail_trip",
     "reconcile_nested_history_owned_session_item_refs",
@@ -209,6 +211,27 @@ async def admit_pending_input(
     return admission_items
 
 
+def discard_unaccepted_input(
+    *,
+    tracker: OpenAIServerConversationTracker,
+    admission_items: list[InputItem],
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+) -> set[str]:
+    """Remove unconfirmed occurrences from live history, leaving caller input pending."""
+    admission_ids = {item.input_id for item in admission_items}
+    accepted_ids = admission_ids & tracker.accepted_input_item_ids
+    omitted = admission_ids - accepted_ids
+    if omitted:
+        for items in (generated_items, session_items):
+            items[:] = [
+                item
+                for item in items
+                if not (isinstance(item, InputItem) and item.input_id in omitted)
+            ]
+    return accepted_ids
+
+
 def commit_server_response(
     *,
     run_state: RunState[Any],
@@ -226,22 +249,12 @@ def commit_server_response(
         return False
 
     if admission_items:
-        admission_ids = {item.input_id for item in admission_items}
-        accepted_ids = admission_ids & tracker.accepted_input_item_ids
-
-        def retain_accepted_admissions(items: list[RunItem]) -> None:
-            items[:] = [
-                item
-                for item in items
-                if not (
-                    isinstance(item, InputItem)
-                    and item.input_id in admission_ids
-                    and item.input_id not in accepted_ids
-                )
-            ]
-
-        retain_accepted_admissions(generated_items)
-        retain_accepted_admissions(session_items)
+        accepted_ids = discard_unaccepted_input(
+            tracker=tracker,
+            admission_items=admission_items,
+            generated_items=generated_items,
+            session_items=session_items,
+        )
         run_state._pending_input = copy.deepcopy(
             [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
         )
@@ -619,7 +632,9 @@ async def prepare_input_with_session(
     deduplicated = deduplicate_input_items_preferring_latest(normalized)
 
     appended_as_inputs = [ensure_input_item_format(item) for item in appended_items]
-    return deduplicated, normalize_input_items_for_api(appended_as_inputs)
+    to_append = normalize_input_items_for_api(appended_as_inputs)
+    validate_run_settings(items=to_append)
+    return deduplicated, to_append
 
 
 async def persist_session_items_for_guardrail_trip(
@@ -778,7 +793,7 @@ def update_run_state_after_resume(
 ) -> None:
     """Update run state fields after resolving an interruption."""
     run_state._original_input = copy_input_items(turn_result.original_input)
-    run_state._generated_items = generated_items
+    run_state._generated_items = list(generated_items)
     if session_items is not None:
         run_state._session_items = list(session_items)
     next_step = turn_result.next_step

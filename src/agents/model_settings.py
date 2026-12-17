@@ -228,7 +228,9 @@ class ModelSettings:
     A fixed effort on a higher-priority override turns off the inherited shorthand.
     This does not change instructions, turn limits or context management.
 
-    A safe expiry returns a checkpoint, not a final answer. You decide whether to renew and resume.
+    On a safe expiry, the runner returns a checkpoint. You decide whether to renew and resume.
+    Use this setting on a top-level agent. An agent called through ``Agent.as_tool()`` cannot
+    pass a checkpoint to the parent.
     """
 
     if TYPE_CHECKING:

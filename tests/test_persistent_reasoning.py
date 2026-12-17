@@ -11,6 +11,7 @@ import pytest
 from openai import AsyncOpenAI, InternalServerError
 from openai.types.responses import (
     ResponseCompletedEvent,
+    ResponseCustomToolCall,
     ResponseIncompleteEvent,
     ResponseOutputItemDoneEvent,
     ResponseReasoningItem,
@@ -21,6 +22,8 @@ from agents import (
     Agent,
     AgentHookContext,
     AgentHooks,
+    ApplyPatchTool,
+    CustomTool,
     GuardrailFunctionOutput,
     InputGuardrailTripwireTriggered,
     ItemHelpers,
@@ -43,6 +46,7 @@ from agents import (
     RunResult,
     RunResultStreaming,
     RunState,
+    ShellTool,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailData,
     ToolOutputGuardrailData,
@@ -57,9 +61,11 @@ from agents import (
 from agents.models.interface import ModelTracing
 from agents.sandbox.memory.rollouts import terminal_metadata_for_result
 from agents.testing import ModelStep, ScriptedModel
+from agents.tool_context import ToolContext
 from tests.model_test_helpers import get_response_obj
 from tests.models.test_openai_responses import DummyWSConnection
 from tests.test_responses import get_function_tool_call, get_text_message
+from tests.utils.hitl import RecordingEditor, make_apply_patch_dict, make_shell_call
 from tests.utils.simple_session import SimpleListSession
 
 _EXPIRY = "reasoning_deadline_exceeded"
@@ -934,7 +940,9 @@ async def test_conversations_rejects_timing_history_before_the_first_batch() -> 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("mode", ["shorthand", "native", "hook", "disabled", "hook_off"])
+@pytest.mark.parametrize(
+    "mode", ["shorthand", "native", "hook", "disabled", "hook_off", "llm_hook", "llm_update"]
+)
 async def test_conversations_checks_settings_before_calling_the_model(
     stream: bool, mode: str
 ) -> None:
@@ -948,6 +956,18 @@ async def test_conversations_checks_settings_before_calling_the_model(
         async def on_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
             agent.model_settings = ModelSettings(persistent_reasoning=mode == "hook")
 
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[Any],
+            agent: Agent[Any],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            if mode == "llm_hook":
+                agent.model_settings.persistent_reasoning = True
+            elif mode == "llm_update":
+                input_items.append(_update())
+
     model = ScriptedModel([[get_text_message("Done")]])
     settings = (
         ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
@@ -958,7 +978,7 @@ async def test_conversations_checks_settings_before_calling_the_model(
         name="Worker",
         model=model,
         model_settings=settings,
-        hooks=ChangeMode() if mode.startswith("hook") else None,
+        hooks=ChangeMode() if mode.startswith(("hook", "llm_")) else None,
     )
     async with AsyncOpenAI(
         api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
@@ -976,8 +996,105 @@ async def test_conversations_checks_settings_before_calling_the_model(
             with pytest.raises(UserError, match="Conversations"):
                 await _run(agent, "Check", stream, session=session)
             assert not model.calls
-            if mode != "hook":
+            if mode in {"shorthand", "native"}:
                 assert not requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream, snapshot", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("approval", [False, True])
+@pytest.mark.parametrize("source", ["session", "pending", "cleared"])
+async def test_rejected_renewal_preserves_the_last_turn(
+    stream: bool, snapshot: bool, approval: bool, source: str
+) -> None:
+    actions: list[str] = []
+
+    @function_tool(needs_approval=True)
+    async def record() -> str:
+        actions.append("record")
+        return "ok"
+
+    @output_guardrail
+    def check(
+        context: RunContextWrapper[Any], agent: Agent[Any], output: Any
+    ) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    class Renew(AgentHooks[Any]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[Any],
+            agent: Agent[Any],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            input_items.append(_update())
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json={"object": "list", "data": [], "has_more": False})
+
+    first = (
+        ModelStep(output=[get_function_tool_call("record", "{}", "work")])
+        if approval
+        else ModelStep(checkpoint_reason="pause")
+    )
+    model = ScriptedModel([first, [get_text_message("Done")]])
+    server = source != "session"
+    agent = Agent(
+        name="Worker", model=model, tools=[record], output_guardrails=[] if server else [check]
+    )
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        session = (
+            None
+            if server
+            else OpenAIConversationsSession(conversation_id="conv_1", openai_client=client)
+        )
+        paused = await Runner.run(
+            agent,
+            "Continue",
+            session=session,
+            conversation_id="conv_1" if server else None,
+            max_turns=2,
+        )
+        state = paused.to_state()
+        message: TResponseInputItem = {"role": "user", "content": "Continue"}
+        if server:
+            # Only the new occurrence is provisional. Keep the earlier, identical input.
+            state.add_input("Continue")
+        if approval:
+            state.approve(paused.interruptions[0])
+        agent.hooks = Renew()
+        retry = state
+        if stream:
+            result = Runner.run_streamed(agent, state, session=session)
+            with pytest.raises(UserError, match="Conversations"):
+                async for _ in result.stream_events():
+                    pass
+            if snapshot:
+                retry = result.to_state()
+                assert retry.has_remaining_turns
+        else:
+            with pytest.raises(UserError, match="Conversations"):
+                await Runner.run(agent, state, session=session)
+        assert len(model.calls) == 1 and state.has_remaining_turns
+        assert actions == (["record"] if approval else [])
+
+        agent.hooks = None
+        restored = await RunState.from_string(agent, retry.to_string())
+        if server:
+            assert restored.pending_input == [message]
+        if source == "cleared":
+            restored.clear_pending_input()
+        done = await _run(agent, restored, not stream, session=session)
+        assert done.final_output == "Done" and len(model.calls) == 2
+        if server:
+            admitted = int(source == "pending")
+            assert model.calls[-1].input.count(message) == admitted
+            assert done.to_input_list().count(message) == 1 + admitted
+        assert not done.to_state().has_remaining_turns
+        assert actions == (["record"] if approval else [])
 
 
 @pytest.mark.asyncio
@@ -1096,6 +1213,7 @@ async def test_exhausted_turns_do_not_publish_a_held_checkpoint(stream: bool, ou
         "hook_off",
         "ordinary",
         "discovery",
+        "tool_start",
     ],
 )
 async def test_conversations_validates_current_settings_without_reordering_approval(
@@ -1138,6 +1256,12 @@ async def test_conversations_validates_current_settings_without_reordering_appro
             actions.append("start")
             agent.model_settings = ModelSettings(persistent_reasoning=mode == "hook_on")
 
+        async def on_tool_start(
+            self, context: RunContextWrapper[Any], agent: Agent[Any], tool: Any
+        ) -> None:
+            if mode == "tool_start":
+                config.model_settings = ModelSettings(persistent_reasoning=True)
+
     async def handler(request: httpx2.Request) -> httpx2.Response:
         actions.append(request.method)
         return httpx2.Response(200, json={"object": "list", "data": [], "has_more": False})
@@ -1154,7 +1278,7 @@ async def test_conversations_validates_current_settings_without_reordering_appro
             native if mode == "native" else ModelSettings(persistent_reasoning=True)
         )
         hooks = RunHooks()
-    elif mode.startswith("hook"):
+    elif mode.startswith("hook") or mode == "tool_start":
         agent.hooks = ChangeMode()
         agent.model_settings = ModelSettings(persistent_reasoning=mode == "hook_off")
     else:
@@ -1185,7 +1309,10 @@ async def test_conversations_validates_current_settings_without_reordering_appro
                 assert actions.count("tool") == 1 and actions.index("tool") < actions.index(event)
             else:
                 # Explicit incompatible settings or discovery changes block the call itself.
-                assert actions == (["enabled"] if mode == "discovery" else [])
+                if mode == "tool_start":
+                    assert "tool" not in actions
+                else:
+                    assert actions == (["enabled"] if mode == "discovery" else [])
             assert len(model.calls) == 1
         assert starts == (["Worker"] if mode == "hook_on" else [])
 
@@ -1326,6 +1453,273 @@ async def test_child_checkpoint_is_never_extracted_as_a_tool_answer(stream: bool
     with pytest.raises(UserError, match="top-level agent"):
         await _run(parent, "Check", stream)
     assert len(parent_model.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "source",
+    ["agent", "inherited", "tool", "hook", "llm_hook", "update", "args", "body", "update_body"],
+)
+async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
+    stream: bool, source: str
+) -> None:
+    actions: list[str] = []
+
+    @function_tool
+    async def record() -> str:
+        actions.append("record")
+        return "done"
+
+    class Hooks(AgentHooks[Any]):
+        async def on_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
+            actions.append("start")
+            if source == "hook":
+                agent.model_settings = ModelSettings(persistent_reasoning=True)
+
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[Any],
+            agent: Agent[Any],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            if source == "llm_hook":
+                agent.model_settings.persistent_reasoning = True
+            elif source == "update":
+                input_items.append(_update())
+
+    child_model = ScriptedModel(
+        [[get_function_tool_call("record", "{}", "work")], ModelStep(checkpoint_reason=_EXPIRY)]
+    )
+    settings = ModelSettings(persistent_reasoning=source == "agent")
+    if source == "args":
+        settings.extra_args = {"reasoning": _NATIVE}
+    elif source == "body":
+        settings.extra_body = {"reasoning": _NATIVE}
+    elif source == "update_body":
+        settings.extra_args = {"extra_body": {"input": [_update()]}}
+    child = Agent(
+        name="Child",
+        model=child_model,
+        model_settings=settings,
+        hooks=Hooks(),
+        tools=[record],
+    )
+    config = RunConfig(model_settings=ModelSettings(persistent_reasoning=True))
+    tool = child.as_tool(
+        "child",
+        "Check",
+        needs_approval=True,
+        on_stream=(lambda event: None) if stream else None,
+        run_config=RunConfig(
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
+        )
+        if source == "tool"
+        else None,
+    )
+    parent_model = ScriptedModel([[get_function_tool_call("child", '{"input":"Check"}', "child")]])
+    parent = Agent(name="Parent", model=parent_model, tools=[tool])
+    first = await _run(parent, "Check", stream)
+    saved = first.to_state()
+    saved.approve(first.interruptions[0])
+    snapshot = saved.to_string()
+    # Retrying the same accepted outer call must never reach the child's record tool.
+    for _ in range(2):
+        state = await RunState.from_string(parent, snapshot)
+        with pytest.raises(UserError, match="top-level agent"):
+            await _run(parent, state, stream, run_config=config if source == "inherited" else None)
+    if source in {"agent", "inherited", "tool", "args", "body", "update_body"}:
+        assert actions == []
+    else:
+        assert actions and set(actions) == {"start"}
+    assert not child_model.calls and len(parent_model.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("kind", "enable_at"),
+    [
+        ("function", "discovery"),
+        ("function", "invocation"),
+        ("function", "tool_start"),
+        ("custom", "tool_start"),
+        ("shell", "tool_start"),
+        ("patch", "tool_start"),
+    ],
+)
+async def test_agent_tool_rechecks_before_approved_work(
+    stream: bool, kind: str, enable_at: str
+) -> None:
+    config = RunConfig()
+    resuming = False
+    actions: list[str] = []
+    checks = 0
+
+    def enabled(*_: Any) -> bool:
+        nonlocal checks
+        if resuming:
+            checks += 1
+            if (enable_at == "discovery" and checks == 1) or (
+                enable_at == "invocation" and checks == 2
+            ):
+                config.model_settings = ModelSettings(persistent_reasoning=True)
+        return True
+
+    class Hooks(AgentHooks[Any]):
+        async def on_tool_start(
+            self, context: RunContextWrapper[Any], agent: Agent[Any], tool: Any
+        ) -> None:
+            if resuming and enable_at == "tool_start":
+                config.model_settings = ModelSettings(persistent_reasoning=True)
+
+    def record_action(*_: Any) -> str:
+        actions.append("record")
+        return "done"
+
+    @function_tool(needs_approval=True, is_enabled=enabled)
+    async def record() -> str:
+        return record_action()
+
+    editor = RecordingEditor()
+    tool: Any = record
+    call: Any = get_function_tool_call("record", "{}", "work")
+    if kind == "custom":
+        tool = CustomTool(
+            name="record", description="Record", on_invoke_tool=record_action, needs_approval=True
+        )
+        call = ResponseCustomToolCall(
+            type="custom_tool_call",
+            name="record",
+            call_id="work",
+            input="check",
+        )
+    elif kind == "shell":
+        tool = ShellTool(executor=record_action, needs_approval=True)
+        call = make_shell_call("work", status="completed")
+    elif kind == "patch":
+        tool = ApplyPatchTool(editor=editor, needs_approval=True)
+        call = make_apply_patch_dict("work")
+        call.update(id="patch_work", status="completed")
+
+    complete = ResponseCompletedEvent(
+        type="response.completed", response=get_response_obj([call]), sequence_number=0
+    )
+    child = Agent(
+        name="Child",
+        model=ScriptedModel(
+            [ModelStep.stream([complete], output=[call]), [get_text_message("Done")]]
+        ),
+        tools=[tool],
+        hooks=Hooks(),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    parent = Agent(
+        name="Parent",
+        model=ScriptedModel([[get_function_tool_call("child", '{"input":"Check"}', "outer")]]),
+        tools=[
+            child.as_tool(
+                "child",
+                "Check",
+                run_config=config,
+                on_stream=(lambda event: None) if stream else None,
+            )
+        ],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    paused = await _run(parent, "Check", stream)
+    assert len(paused.interruptions) == 1
+    state = await RunState.from_string(parent, paused.to_state().to_string())
+    state.approve(state.get_interruptions()[0])
+    resuming = True
+    with pytest.raises(UserError, match="top-level agent"):
+        await _run(parent, state, stream)
+    assert not actions and not editor.operations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("source", ["builder", "session"])
+async def test_direct_agent_tool_rejects_deadline_after_input_builder(
+    stream: bool, source: str
+) -> None:
+    independent = Agent(
+        name="Independent",
+        model=ScriptedModel([ModelStep(checkpoint_reason=_EXPIRY)]),
+        model_settings=ModelSettings(persistent_reasoning=True),
+    )
+    pauses: list[str | None] = []
+
+    async def build(_: Any) -> str | list[TResponseInputItem]:
+        if pauses:
+            return "Check"
+        # A builder can own an independent run and handle its checkpoints itself.
+        pauses.append((await _run(independent, "Check", stream)).checkpoint_reason)
+        return [_update()] if source == "builder" else "Check"
+
+    def merge(
+        history: list[TResponseInputItem], new: list[TResponseInputItem]
+    ) -> list[TResponseInputItem]:
+        return [*history, *new, _update()]
+
+    config = RunConfig(session_input_callback=merge if source == "session" else None)
+    child_model = ScriptedModel([[get_text_message("checked")]])
+    session = SimpleListSession()
+    tool = Agent(name="Child", model=child_model).as_tool(
+        "child",
+        "Check",
+        input_builder=build,
+        run_config=config,
+        session=session,
+        on_stream=(lambda event: None) if stream else None,
+    )
+    arguments = '{"input":"Check"}'
+    context = ToolContext(
+        context=None, tool_name="child", tool_call_id="outer", tool_arguments=arguments
+    )
+    with pytest.raises(UserError, match="top-level agent"):
+        await tool.on_invoke_tool(context, arguments)
+    assert pauses == [_EXPIRY]
+    assert not child_model.calls and not await session.get_items()
+    config.session_input_callback = None
+    assert await tool.on_invoke_tool(context, arguments) == "checked"
+    assert len(child_model.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_persistent_parent_can_run_an_ordinary_child(stream: bool) -> None:
+    child_model = ScriptedModel([[get_text_message("checked")]])
+    child = Agent(
+        name="Child",
+        model=child_model,
+        model_settings=ModelSettings(
+            persistent_reasoning=True, extra_body={"reasoning": {"summary": "auto"}}
+        ),
+    )
+    tool = child.as_tool(
+        "child",
+        "Check",
+        run_config=RunConfig(model_settings=ModelSettings(persistent_reasoning=False)),
+        on_stream=(lambda event: None) if stream else None,
+    )
+    parent_model = ScriptedModel(
+        [[get_function_tool_call("child", '{"input":"Check"}')], [get_text_message("Done")]]
+    )
+    parent = Agent(name="Parent", model=parent_model, tools=[tool])
+    result = await _run(
+        parent,
+        "Check",
+        stream,
+        run_config=RunConfig(model_settings=ModelSettings(persistent_reasoning=True)),
+    )
+    assert result.final_output == "Done"
+    assert (
+        len(child_model.calls) == 1
+        and child_model.calls[0].model_settings.persistent_reasoning is False
+    )
+    assert all(call.model_settings.persistent_reasoning for call in parent_model.calls)
 
 
 def test_reasoning_overrides_replace_the_inherited_mode_but_summary_keeps_it() -> None:
