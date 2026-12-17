@@ -48,7 +48,7 @@ async def ask_order_agent(agent: Agent, request: OrderRequest) -> str:
     return str(result.final_output)
 
 
-def session_config(backend_model: str = "gpt-5.6-luna") -> dict:
+def session_config(backend_model: str = "gpt-6-luna") -> dict:
     return {
         "model": "gpt-live-1.1",
         "wake_policy": {"type": "speech"},
