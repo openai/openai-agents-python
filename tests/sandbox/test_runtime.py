@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, ClassVar, Literal, TypedDict, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from openai.types.responses.response_output_item import LocalShellCall, LocalShellCallAction
@@ -22,7 +23,16 @@ from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 
 import agents._debug as _debug
 import agents.sandbox.runtime_agent_preparation as runtime_agent_preparation_module
-from agents import Agent, AgentHooks, LocalShellTool, RunHooks, Runner, function_tool
+from agents import (
+    Agent,
+    AgentHooks,
+    ComputerProvider,
+    ComputerTool,
+    LocalShellTool,
+    RunHooks,
+    Runner,
+    function_tool,
+)
 from agents._run_state_agent_identity import _build_agent_identity_map
 from agents.exceptions import InputGuardrailTripwireTriggered, UserError
 from agents.guardrail import GuardrailFunctionOutput, InputGuardrail, OutputGuardrail
@@ -109,6 +119,7 @@ from agents.testing import ModelStep, ScriptedModel, scripted_sandbox_session
 from agents.tool import FunctionTool, Tool
 from agents.tool_context import ToolContext
 from agents.tracing import custom_span, get_current_span, get_current_trace, trace
+from tests.test_computer_tool_lifecycle import FakeComputer
 from tests.test_responses import (
     get_final_output_message,
     get_function_tool,
@@ -3120,6 +3131,69 @@ async def test_runner_omits_sandbox_resume_state_when_cleanup_fails() -> None:
     assert result._sandbox_resume_state is None
     assert result._sandbox_session is None
     assert state._sandbox is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["model", "memory", "pre_stop", "dispose"])
+async def test_runner_releases_resources_when_cancelled_during_teardown(stage: str) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pause() -> None:
+        entered.set()
+        await release.wait()
+
+    # Scripted responses alone cannot suspend the model's run-end hook.
+    class CleanupModel(ScriptedModel):
+        async def _cleanup_on_run_end(self, owner: object) -> None:
+            if stage == "model":
+                await pause()
+
+    # Pause real rollout storage at the session boundary before any generation work is queued.
+    class WritingSession(_FakeSession):
+        async def mkdir(
+            self, path: Path | str, *, parents: bool = False, user: str | User | None = None
+        ) -> None:
+            await pause()
+
+    session = WritingSession(Manifest()) if stage == "memory" else _FakeSession(Manifest())
+    client = _FakeClient(session)
+    if stage == "pre_stop":
+        client.session.register_pre_stop_hook(pause)
+
+    disposed_by: list[asyncio.Task[Any] | None] = []
+
+    async def dispose(**kwargs: Any) -> None:
+        disposed_by.append(asyncio.current_task())
+        if stage == "dispose":
+            await pause()
+
+    provider = ComputerProvider[FakeComputer](
+        create=AsyncMock(return_value=FakeComputer()), dispose=dispose
+    )
+    agent = SandboxAgent(
+        name="sandbox",
+        model=CleanupModel(steps=[[get_final_output_message(text)] for text in ("one", "two")]),
+        capabilities=[Memory(read=None)] if stage == "memory" else [],
+        tools=[ComputerTool(computer=provider)],
+    )
+    run = asyncio.create_task(Runner.run(agent, "first", run_config=_sandbox_run_config(client)))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+    finally:
+        run.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    assert session.shutdown_calls == client.delete_calls == 1
+    assert disposed_by == [run]
+    assert {"agent", "task"} <= {span.span_data.type for span in fetch_ordered_spans()}
+
+    # A new run on the same agent must be able to acquire the released concurrency guard.
+    agent.capabilities = []
+    other = _FakeClient(_FakeSession(Manifest()))
+    result = await Runner.run(agent, "second", run_config=_sandbox_run_config(other))
+    assert result.final_output == "two" and other.delete_calls == 1
 
 
 @pytest.mark.asyncio

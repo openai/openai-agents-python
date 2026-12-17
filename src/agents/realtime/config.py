@@ -301,7 +301,17 @@ class RealtimeRunConfig(TypedDict):
     """SDK-side execution settings for local realtime tool calls."""
 
     tool_error_formatter: NotRequired[ToolErrorFormatter]
-    """Optional callback that formats tool error messages returned to the model."""
+    """Optional callback that formats tool approval rejection messages returned to the model.
+
+    Realtime calls this with ``kind="approval_rejected"`` only when no explicit rejection
+    message is set. An explicit ``rejection_message`` takes precedence. Returning ``None``
+    or raising an exception keeps the SDK default rejection message.
+
+    This callback does not format function-tool exceptions or unknown-tool errors.
+    The ordinary ``Runner`` supports broader formatting through ``RunConfig.tool_error_formatter``.
+    For a per-function error message in Realtime, set ``failure_error_function`` on
+    ``@tool``. Return only application-approved details for the model to see.
+    """
 
     # TODO (rm) Add history audio storage config
 

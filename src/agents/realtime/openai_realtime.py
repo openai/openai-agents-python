@@ -179,7 +179,7 @@ DEFAULT_MODEL_SETTINGS: RealtimeSessionModelSettings = {
     "input_audio_format": "pcm16",
     "output_audio_format": "pcm16",
     "input_audio_transcription": {
-        "model": "gpt-4o-mini-transcribe",
+        "model": "gpt-live-transcribe",
     },
     "turn_detection": {"type": "semantic_vad", "interrupt_response": True},
 }

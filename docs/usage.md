@@ -1,6 +1,6 @@
 # Usage
 
-The Agents SDK automatically tracks token usage for every run. You can access it from the run context and use it to monitor costs, enforce limits, or record analytics.
+The SDK tracks token usage across model calls in a run. Use `result.context_wrapper.usage` to monitor usage and estimate costs.
 
 ## What is tracked
 
@@ -15,6 +15,8 @@ The Agents SDK automatically tracks token usage for every run. You can access it
   - `output_tokens_details.reasoning_tokens`
 
 A failed model turn can still contribute to these totals. For example, if a streamed turn ends in `ModelBehaviorError` after the model reports usage for the final attempt, `requests` includes the runner's retries. Token totals include only reported usage. If an attempt fails without reporting usage, the SDK cannot tell how many tokens it consumed.
+
+If `result.stream_events()` raises a connection error, treat the run totals as incomplete. The SDK can omit the last request and its tokens from the totals and `request_usage_entries`. This can happen even if your app received a `response.completed` event with usage for that request.
 
 ## Accessing usage from a run
 
@@ -45,7 +47,7 @@ Review the adapter-specific notes in the [Third-party adapters](models/index.md#
 
 ## Per-request usage tracking
 
-The SDK automatically tracks usage for each API request in `request_usage_entries`, useful for detailed cost calculation and monitoring context window consumption.
+Use `request_usage_entries` to see how many tokens the SDK counted for each request.
 
 ```python
 result = await Runner.run(agent, "What's the weather in Tokyo?")
