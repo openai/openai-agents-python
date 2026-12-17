@@ -5228,7 +5228,7 @@
 <li><code>ping_interval</code>: Seconds between client keepalive pings. Set <code>None</code> to disable pings.</li>
 <li><code>ping_timeout</code>: Seconds to wait for a pong before disconnecting. Set <code>None</code> to tolerate delayed pongs without a heartbeat timeout.</li>
 <li><code>handshake_timeout</code>: Seconds to wait for the initial connection handshake.</li>
-<li><code>max_size</code>: Maximum incoming WebSocket message size in bytes. The SDK default is <code>None</code>, which leaves incoming message size unlimited; set an explicit limit when you need to bound per-message memory usage.</li>
+<li><code>max_size</code> sets the size limit in bytes for each incoming WebSocket message. The default is 8 MiB. The client closes the connection if a message exceeds the limit. Set <code>max_size</code> to <code>None</code> to disable the limit.</li>
 </ul>
 <p>These settings configure the client connection rather than the Realtime API session. Continue to use <code>RealtimeModelConfig</code> for endpoint, authentication, call attachment, and playback settings.</p>
 <h2 id="sip-attach-is-the-telephony-path">SIP attach is the telephony path</h2>
