@@ -56,7 +56,7 @@ from agents.sandbox.materialization import MaterializedFile
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.dependencies import Dependencies
 from agents.sandbox.session.runtime_helpers import (
-    RESOLVE_WORKSPACE_PATH_HELPER,
+    RESOLVE_WORKSPACE_PATH_COMMAND,
     WORKSPACE_FINGERPRINT_HELPER,
 )
 from agents.sandbox.snapshot import NoopSnapshot, SnapshotBase
@@ -358,8 +358,8 @@ class _FakeE2BCommands:
             return _FakeE2BResult()
         if _is_helper_present_command(command):
             return _FakeE2BResult()
-        if parts and parts[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
-            return _FakeE2BResult(stdout=parts[2])
+        if tuple(parts[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
+            return _FakeE2BResult(stdout=parts[5])
         if parts and parts[0] == str(WORKSPACE_FINGERPRINT_HELPER.install_path):
             return _FakeE2BResult(
                 stdout='{"fingerprint":"fake-workspace-fingerprint","version":"workspace_tar_sha256_v1"}\n'
@@ -843,12 +843,16 @@ def _visible_command_calls(sandbox: _FakeE2BSandbox) -> list[dict[str, object]]:
 
 
 def _is_helper_install_command(command: str) -> bool:
-    return RESOLVE_WORKSPACE_PATH_HELPER.install_marker in command
+    return WORKSPACE_FINGERPRINT_HELPER.install_marker in command
 
 
 def _is_helper_invoke_command(command: str) -> bool:
     parts = shlex.split(command)
-    return bool(parts) and parts[0].startswith("/tmp/openai-agents/bin/")
+    return (
+        tuple(parts[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND
+        or bool(parts)
+        and parts[0].startswith("/tmp/openai-agents/bin/")
+    )
 
 
 def _is_helper_present_command(command: str) -> bool:
@@ -998,12 +1002,14 @@ async def test_e2b_mkdir_probes_the_parent_with_a_posix_path() -> None:
 
 
 @pytest.mark.asyncio
-async def test_e2b_start_installs_runtime_helpers() -> None:
+async def test_e2b_start_needs_no_resolver_installation() -> None:
     session, sandbox = _session(workspace_root_ready=False)
 
     await session.start()
 
-    assert any(_is_helper_install_command(str(call["command"])) for call in sandbox.commands.calls)
+    assert not any(
+        _is_helper_install_command(str(call["command"])) for call in sandbox.commands.calls
+    )
 
 
 @pytest.mark.asyncio
@@ -1557,12 +1563,7 @@ async def test_e2b_normalize_path_preserves_safe_leaf_symlink_path(
     ) -> ExecResult:
         _ = (timeout, shell, user)
         rendered = [str(part) for part in command]
-        if (
-            rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
-        ):
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
+        if tuple(rendered[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
             return ExecResult(stdout=b"/workspace/target.txt", stderr=b"", exit_code=0)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
@@ -1587,12 +1588,7 @@ async def test_e2b_normalize_path_rejects_symlink_escape(
     ) -> ExecResult:
         _ = (timeout, shell, user)
         rendered = [str(part) for part in command]
-        if (
-            rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
-        ):
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
+        if tuple(rendered[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
             return ExecResult(stdout=b"", stderr=b"workspace escape", exit_code=111)
         raise AssertionError(f"unexpected command: {rendered!r}")
 

@@ -54,6 +54,7 @@ from ..memory.session import (
     _get_session_wrapper,
     _HistoryWindow,
 )
+from ..model_settings import ModelSettings
 from ..models.fake_id import FAKE_RESPONSES_ID
 from ..run_config import RunConfig
 from ..run_context import RunContextWrapper
@@ -63,6 +64,7 @@ from .blocked_output import (
     _identity_sequence_start,
     _should_defer_interrupted_session_items,
 )
+from .guardrails import validate_run_settings
 from .items import (
     _TOOL_CALL_TO_OUTPUT_TYPE,
     NestedHistoryOwnedItem,
@@ -76,6 +78,7 @@ from .items import (
     ensure_input_item_format,
     ensure_nested_history_run_item_occurrence_key,
     fingerprint_input_item,
+    has_opaque_model_history,
     nested_history_run_item_occurrence_key,
     normalize_input_items_for_api,
     order_current_turn_tool_outputs,
@@ -96,6 +99,7 @@ from .tool_execution import extract_tool_call_id
 __all__ = [
     "admit_pending_input",
     "commit_server_response",
+    "discard_unaccepted_input",
     "prepare_input_with_session",
     "persist_session_items_for_guardrail_trip",
     "reconcile_nested_history_owned_session_item_refs",
@@ -131,12 +135,19 @@ def prepare_compaction_model_input(
     session: Session | None,
     wrapper: RunContextWrapper[Any],
     input_items: list[TResponseInputItem],
+    model_settings: ModelSettings,
 ) -> tuple[str, ...] | None:
     """Snapshot the model input without retaining mutable or plaintext history."""
     if session is None or not is_openai_responses_compaction_aware_session(session):
         return None
     # A failed request must not reuse evidence from an earlier model exchange.
     wrapper._session_compaction_model_exchange = ((), None)  # type: ignore[attr-defined]
+    # Standalone compaction rejects configuration changes, including changes in a stored
+    # response's ancestry. Require a locally inspectable exchange before authorizing it.
+    if has_opaque_model_history(model_settings, input_items) or any(
+        item.get("type") == "configuration_update" for item in input_items
+    ):
+        return None
     ignore_ids = _ignore_ids_for_matching(session)
     return tuple(
         digest
@@ -158,6 +169,8 @@ def record_compaction_model_response(
     response_items = apply_reasoning_item_id_policy(
         response.to_input_items(), reasoning_item_id_policy
     )
+    if any(item.get("type") == "configuration_update" for item in response_items):
+        return
     ignore_ids = _ignore_ids_for_matching(session)
     response_digests = tuple(
         digest
@@ -209,6 +222,27 @@ async def admit_pending_input(
     return admission_items
 
 
+def discard_unaccepted_input(
+    *,
+    tracker: OpenAIServerConversationTracker,
+    admission_items: list[InputItem],
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+) -> set[str]:
+    """Remove unconfirmed occurrences from live history, leaving caller input pending."""
+    admission_ids = {item.input_id for item in admission_items}
+    accepted_ids = admission_ids & tracker.accepted_input_item_ids
+    omitted = admission_ids - accepted_ids
+    if omitted:
+        for items in (generated_items, session_items):
+            items[:] = [
+                item
+                for item in items
+                if not (isinstance(item, InputItem) and item.input_id in omitted)
+            ]
+    return accepted_ids
+
+
 def commit_server_response(
     *,
     run_state: RunState[Any],
@@ -226,22 +260,12 @@ def commit_server_response(
         return False
 
     if admission_items:
-        admission_ids = {item.input_id for item in admission_items}
-        accepted_ids = admission_ids & tracker.accepted_input_item_ids
-
-        def retain_accepted_admissions(items: list[RunItem]) -> None:
-            items[:] = [
-                item
-                for item in items
-                if not (
-                    isinstance(item, InputItem)
-                    and item.input_id in admission_ids
-                    and item.input_id not in accepted_ids
-                )
-            ]
-
-        retain_accepted_admissions(generated_items)
-        retain_accepted_admissions(session_items)
+        accepted_ids = discard_unaccepted_input(
+            tracker=tracker,
+            admission_items=admission_items,
+            generated_items=generated_items,
+            session_items=session_items,
+        )
         run_state._pending_input = copy.deepcopy(
             [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
         )
@@ -619,7 +643,9 @@ async def prepare_input_with_session(
     deduplicated = deduplicate_input_items_preferring_latest(normalized)
 
     appended_as_inputs = [ensure_input_item_format(item) for item in appended_items]
-    return deduplicated, normalize_input_items_for_api(appended_as_inputs)
+    to_append = normalize_input_items_for_api(appended_as_inputs)
+    validate_run_settings(items=to_append)
+    return deduplicated, to_append
 
 
 async def persist_session_items_for_guardrail_trip(
@@ -743,7 +769,7 @@ def resumed_turn_items(
     """Order this attempt's pending outputs and preserve previously published history."""
     boundary = _current_response_boundary((), run_state._last_processed_response, run_state)
     call_positions: dict[str, int] = {}
-    for index, output in enumerate(turn_result.model_response.output):
+    for index, output in enumerate(turn_result.model_response._ordered_output()):
         if (call_id := extract_tool_call_id(output)) is not None:
             call_positions.setdefault(call_id, index)
     generated_items = list(turn_result.pre_step_items) + list(turn_result.new_step_items)
@@ -778,7 +804,7 @@ def update_run_state_after_resume(
 ) -> None:
     """Update run state fields after resolving an interruption."""
     run_state._original_input = copy_input_items(turn_result.original_input)
-    run_state._generated_items = generated_items
+    run_state._generated_items = list(generated_items)
     if session_items is not None:
         run_state._session_items = list(session_items)
     next_step = turn_result.next_step

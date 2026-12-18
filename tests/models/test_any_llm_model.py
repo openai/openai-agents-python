@@ -116,19 +116,34 @@ def _import_any_llm_module(
     fake_any_llm: Any = pytypes.ModuleType("any_llm")
     fake_any_llm.AnyLLM = FakeAnyLLMFactory
 
-    # Importing the submodule fresh replaces both bindings that other code resolves
-    # it through: the ``sys.modules`` entry and the ``any_llm_model`` attribute on the
-    # parent package. Route both through ``monkeypatch`` so teardown restores them
-    # together; otherwise a later ``from agents.extensions.models import any_llm_model``
-    # would still see the stub-backed module while ``sys.modules`` has the original.
     parent_package = importlib.import_module("agents.extensions.models")
-    monkeypatch.delitem(sys.modules, "agents.extensions.models.any_llm_model", raising=False)
-    monkeypatch.delattr(parent_package, "any_llm_model", raising=False)
+    module_name = "agents.extensions.models.any_llm_model"
+    # Setting temporary bindings records their original absence on a first import.
+    # Remove them so the normal import machinery loads a fresh adapter.
+    monkeypatch.setitem(sys.modules, module_name, fake_any_llm)
+    monkeypatch.setattr(parent_package, "any_llm_model", fake_any_llm, raising=False)
+    monkeypatch.delitem(sys.modules, module_name)
+    monkeypatch.delattr(parent_package, "any_llm_model")
     monkeypatch.setitem(sys.modules, "any_llm", fake_any_llm)
 
-    module = importlib.import_module("agents.extensions.models.any_llm_model")
+    module = importlib.import_module(module_name)
     monkeypatch.setattr(module, "AnyLLM", FakeAnyLLMFactory, raising=True)
     return module, create_calls
+
+
+def test_first_any_llm_import_leaves_no_module_bindings(monkeypatch: pytest.MonkeyPatch) -> None:
+    parent_package = importlib.import_module("agents.extensions.models")
+    module_name = "agents.extensions.models.any_llm_model"
+    monkeypatch.delitem(sys.modules, module_name, raising=False)
+    monkeypatch.delattr(parent_package, "any_llm_model", raising=False)
+
+    with pytest.MonkeyPatch.context() as patch:
+        module, _ = _import_any_llm_module(patch, FakeAnyLLMProvider(supports_responses=False))
+        assert sys.modules[module_name] is module
+        assert parent_package.any_llm_model is module
+
+    assert module_name not in sys.modules
+    assert not hasattr(parent_package, "any_llm_model")
 
 
 def test_import_any_llm_module_restores_module_bindings_on_teardown() -> None:

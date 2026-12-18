@@ -10,12 +10,12 @@ from agents.mcp import MCPServerStdio
 from agents.mcp._compat import tool_input_schema
 from agents.run_context import RunContextWrapper
 
-from .helpers import DummyStreamsContextManager, tee
+from .helpers import dummy_streams, tee
 from .model_compat import ListToolsResult, Tool as MCPTool
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_server_caching_works(
@@ -65,10 +65,11 @@ async def test_server_caching_works(
         # Without invalidating the cache, calling list_tools() again should return the cached value
         result_tools = await server.list_tools(run_context, agent)
         assert result_tools == tools
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.call_tool", new_callable=AsyncMock)
 @patch("mcp.client.session.ClientSession.list_tools")
@@ -160,10 +161,11 @@ async def test_cache_invalidation_during_refresh_is_preserved(
         with pytest.raises(UserError, match="missing required parameters: latest"):
             await server.call_tool("tool1", {})
         assert mock_call_tool.call_count == 1
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_older_concurrent_refresh_does_not_overwrite_newer_cache(
@@ -226,10 +228,11 @@ async def test_older_concurrent_refresh_does_not_overwrite_newer_cache(
         assert (server.cached_tools or [])[0].description == "second-started"
         assert tool_input_schema((server.cached_tools or [])[0]) == {"required": ["latest"]}
         assert request_count == 2
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_older_refresh_publishes_when_newer_refresh_fails(
@@ -287,10 +290,11 @@ async def test_older_refresh_publishes_when_newer_refresh_fails(
         cached_result = await server.list_tools()
         assert cached_result[0].description == "first-started"
         assert request_count == 2
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_paginated_tools_are_cached_before_filtering(
@@ -320,10 +324,11 @@ async def test_paginated_tools_are_cached_before_filtering(
         call(),
         call(params=PaginatedRequestParams(cursor="")),
     ]
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_list_tools_does_not_expose_the_tools_cache(
@@ -348,10 +353,11 @@ async def test_list_tools_does_not_expose_the_tools_cache(
             "tool2",
         ]
         assert mock_list_tools.call_count == 1, "the cache should still be serving both tools"
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_list_tools_does_not_expose_the_cache_with_a_no_op_static_filter(
@@ -375,10 +381,11 @@ async def test_list_tools_does_not_expose_the_cache_with_a_no_op_static_filter(
             "tool2",
         ]
         assert mock_list_tools.call_count == 1
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_cached_tools_returns_a_snapshot(
@@ -419,10 +426,11 @@ async def test_cached_tools_returns_a_snapshot(
         assert later_listed[0].description is None
         assert tool_input_schema((later_cached or [])[0]).get("required") == ["q"]
         assert tool_input_schema(later_listed[0]).get("required") == ["q"]
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_list_tools_snapshots_tool_objects(
@@ -457,10 +465,11 @@ async def test_list_tools_snapshots_tool_objects(
         assert tool_input_schema(later[0]).get("required") == ["q"]
         assert tool_input_schema((server.cached_tools or [])[0]).get("required") == ["q"]
         assert mock_list_tools.call_count == 1
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.call_tool", new_callable=AsyncMock)
 @patch("mcp.client.session.ClientSession.list_tools")
@@ -495,10 +504,11 @@ async def test_list_tools_mutation_cannot_bypass_required_parameter_validation(
         with pytest.raises(UserError, match="missing required parameters: q"):
             await server.call_tool("tool1", {})
         assert mock_call_tool.call_count == 0
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.call_tool", new_callable=AsyncMock)
 @patch("mcp.client.session.ClientSession.list_tools")
@@ -552,10 +562,11 @@ async def test_dynamic_filter_mutation_cannot_corrupt_cached_tool_schemas(
         with pytest.raises(UserError, match="missing required parameters: q"):
             await server.call_tool("tool1", {})
         assert mock_call_tool.call_count == 0
+    mock_stdio_client.assert_called_once()
 
 
 @pytest.mark.asyncio
-@patch("mcp.client.stdio.stdio_client", return_value=DummyStreamsContextManager())
+@patch("agents.mcp.server.stdio_client", side_effect=dummy_streams)
 @patch("mcp.client.session.ClientSession.initialize", new_callable=AsyncMock, return_value=None)
 @patch("mcp.client.session.ClientSession.list_tools")
 async def test_cached_tools_distinguishes_missing_and_empty_listings(
@@ -575,3 +586,4 @@ async def test_cached_tools_distinguishes_missing_and_empty_listings(
         server.invalidate_tools_cache()
         assert await server.list_tools() == [tool]
         assert mock_list_tools.await_count == 2
+    mock_stdio_client.assert_called_once()

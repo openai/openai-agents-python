@@ -94,7 +94,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
 
     Works with OpenAI Responses API models only. Wraps any Session (except
     OpenAIConversationsSession) and automatically calls the OpenAI responses.compact
-    API after each turn when the decision hook returns True.
+    API after each turn when the decision hook returns True. The runner skips
+    automatic compaction when the exchange contains a configuration update or
+    refers to history it cannot inspect.
 
     Automatic compaction matches stored history against the latest successful model
     exchange, preserving order and repeated occurrences. Native SQLite, async SQLite, and
@@ -307,6 +309,12 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         is_automatic = wrapper is not None and getattr(
             wrapper, "_session_compaction_is_automatic", False
         )
+        model_exchange: tuple[tuple[str, ...], ReasoningItemIdPolicy | None] = getattr(
+            wrapper, "_session_compaction_model_exchange", ((), None)
+        )
+        model_items, reasoning_item_id_policy = model_exchange
+        if is_automatic and not model_items:
+            return
         if not is_automatic and self.max_rollback_items is not None:
             # Check before even a default-unlimited candidate read. Time-filtered
             # stores can change during the request despite the wrapper mutation lock.
@@ -336,10 +344,6 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         snapshot: _CompactionSnapshot | None = None
         suffix_start = 0
         if is_automatic:
-            model_exchange: tuple[tuple[str, ...], ReasoningItemIdPolicy | None] = getattr(
-                wrapper, "_session_compaction_model_exchange", ((), None)
-            )
-            model_items, reasoning_item_id_policy = model_exchange
             approved_session_items = session_items
             approved_mode = resolved_mode
             if read_snapshot is None:

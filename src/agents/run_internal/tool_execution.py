@@ -115,6 +115,7 @@ from .approvals import append_approval_error_output
 from .guardrails import (
     cancel_tools_on_input_guardrail_rejection,
     raise_if_input_guardrail_rejected,
+    validate_run_settings,
 )
 from .items import (
     REJECTION_MESSAGE,
@@ -1578,6 +1579,15 @@ def _uses_programmatic_output_schema(
     return function_tool.output_json_schema is not None and _is_programmatic_tool_call(tool_call)
 
 
+def validate_tool_settings(
+    agent: Agent[Any], config: RunConfig, prepared_overrides: ModelSettings | None = None
+) -> None:
+    """An approval or start hook can change settings before the next model request."""
+    validate_run_settings(
+        agent.model_settings, prepared_overrides=prepared_overrides, overrides=config.model_settings
+    )
+
+
 class _FunctionToolBatchExecutor:
     """Own the mutable state needed to execute and arbitrate a function-tool batch."""
 
@@ -1596,6 +1606,7 @@ class _FunctionToolBatchExecutor:
         tool_input_guardrail_results: list[ToolInputGuardrailResult] | None,
         tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None,
     ) -> None:
+        self.bindings = bindings
         self.execution_agent = bindings.execution_agent
         self.public_agent = bindings.public_agent
         self.tool_runs = tool_runs
@@ -2157,6 +2168,9 @@ class _FunctionToolBatchExecutor:
     ) -> Any:
         bypass_output_schema = False
         raise_if_input_guardrail_rejected()
+        validate_tool_settings(
+            self.public_agent, self.config, self.bindings.model_settings_overrides
+        )
         try:
             invocation_result = await _invoke_function_tool_with_metadata(
                 function_tool=func_tool,

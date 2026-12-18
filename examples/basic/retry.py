@@ -70,7 +70,6 @@ async def main() -> None:
         return decision
 
     retry = ModelRetrySettings(
-        max_retries=4,
         backoff={
             "initial_delay": 0.5,
             "max_delay": 5.0,
@@ -80,18 +79,16 @@ async def main() -> None:
         policy=policy,
     )
 
-    # RunConfig-level model_settings are shared defaults for the run.
-    # If an Agent also defines model_settings, the Agent wins for overlapping
-    # keys, while nested objects like retry/backoff are merged.
+    # RunConfig wins for retry and backoff fields set at both levels.
+    # Share the policy and backoff here, leaving max_retries unset so each
+    # agent keeps its own retry limit.
     run_config = RunConfig(model_settings=ModelSettings(retry=retry))
 
     agent = Agent(
         name="Assistant",
         instructions="You are a concise assistant. Answer in 3 short bullet points at most.",
-        # This Agent repeats the same retry config for clarity. In real code you
-        # can keep shared defaults in RunConfig and only put per-agent overrides
-        # here when you need different retry behavior.
-        model_settings=ModelSettings(retry=retry),
+        # RunConfig leaves max_retries unset, so this agent allows four retries.
+        model_settings=ModelSettings(retry=ModelRetrySettings(max_retries=4)),
     )
 
     print(

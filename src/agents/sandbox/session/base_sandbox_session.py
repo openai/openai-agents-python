@@ -46,7 +46,7 @@ from . import archive_ops, manifest_ops, snapshot_lifecycle
 from .dependencies import Dependencies
 from .pty_types import PtyExecUpdate
 from .runtime_helpers import (
-    RESOLVE_WORKSPACE_PATH_HELPER,
+    RESOLVE_WORKSPACE_PATH_COMMAND,
     WORKSPACE_FINGERPRINT_HELPER,
     RuntimeHelperScript,
 )
@@ -851,14 +851,13 @@ class BaseSandboxSession(abc.ABC):
         workspace_path = path_policy.normalize_sandbox_path(path, for_write=for_write)
         original_path = coerce_posix_path(path)
         access_mode = "2" if recursive_remove else "1" if for_write else "0"
-        helper_path = await self._ensure_runtime_helper_installed(RESOLVE_WORKSPACE_PATH_HELPER)
         extra_grant_args = tuple(
             arg
             for root, read_only in path_policy.extra_path_grant_rules()
             for arg in (root.as_posix(), "1" if read_only else "0")
         )
         command = (
-            str(helper_path),
+            *RESOLVE_WORKSPACE_PATH_COMMAND,
             root.as_posix(),
             workspace_path.as_posix(),
             access_mode,

@@ -70,7 +70,6 @@ from ..logger import (
 )
 from ..memory import Session
 from ..model_settings import ModelSettings
-from ..models import _persistent_reasoning
 from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
@@ -148,6 +147,7 @@ from .guardrails import (
     run_single_input_guardrail,
     run_single_output_guardrail,
     track_input_guardrail_task,
+    validate_run_settings,
     wait_for_parent_input_guardrails,
 )
 from .items import (
@@ -156,6 +156,7 @@ from .items import (
     deduplicate_input_items_preferring_latest,
     ensure_input_item_format,
     ensure_nested_history_run_item_occurrence_key,
+    has_opaque_model_history,
     normalize_resumed_input,
     prepare_model_input_items,
     reconcile_nested_history_owned_input_after_rewrite,
@@ -192,6 +193,7 @@ from .session_persistence import (
     commit_server_response,
     defer_interrupted_session_write,
     discard_held_current_response,
+    discard_unaccepted_input,
     extend_held_session_write,
     persist_resumed_turn,
     persist_session_items_for_guardrail_trip,
@@ -1159,6 +1161,11 @@ async def start_streaming(
         pending_input_admission_items: list[InputItem] = []
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
+        def _commit_model_turn() -> None:
+            streamed_result.current_turn = current_turn
+            if run_state is not None and _has_output_guardrails(current_agent, run_config):
+                run_state._current_turn = current_turn
+
         def _commit_server_response(
             model_response: ModelResponse,
             processed_response: ProcessedResponse | None,
@@ -1511,7 +1518,6 @@ async def start_streaming(
                     base_session_items = list(run_state._session_items)
                     try:
                         turn_result = await resolve_interrupted_turn(
-                            session=session,
                             agent_span=current_span,
                             bindings=current_bindings,
                             original_input=run_state._original_input,
@@ -1801,12 +1807,12 @@ async def start_streaming(
                     run_state._session_items = list(streamed_result.new_items)
 
             current_turn += 1
-            streamed_result.current_turn = current_turn
             streamed_result._current_turn_persisted_item_count = 0
             if run_state is not None:
                 run_state._current_turn_persisted_item_count = 0
 
             if max_turns is not None and current_turn > max_turns:
+                streamed_result.current_turn = current_turn
                 _error_tracing.attach_error_to_span(
                     current_span,
                     SpanError(
@@ -1978,7 +1984,8 @@ async def start_streaming(
                         model_responses=streamed_result.raw_responses,
                         tool_input_guardrail_results=accepted_tool_input_guardrail_results,
                         tool_output_guardrail_results=accepted_tool_output_guardrail_results,
-                        current_turn=current_turn,
+                        # Keep the last committed turn until the request passes validation.
+                        current_turn=current_turn - 1,
                     )
 
                 blocked_output_owner_starts = _BlockedOutputOwnerStarts(
@@ -2047,6 +2054,7 @@ async def start_streaming(
                         error_handlers=error_handlers,
                         agent_span=current_span,
                         on_response_accepted=_commit_server_response,
+                        on_model_dispatch=_commit_model_turn,
                         on_response_hooks_started=_mark_response_hooks_started,
                         run_state=run_state,
                         on_tool_execution_error=partial_tool_results.append,
@@ -2134,6 +2142,13 @@ async def start_streaming(
                             logger.warning("Failed to save completed tools after a tool error")
                     raise
                 finally:
+                    if pending_input_admission_items and server_conversation_tracker is not None:
+                        discard_unaccepted_input(
+                            tracker=server_conversation_tracker,
+                            admission_items=pending_input_admission_items,
+                            generated_items=streamed_result._model_input_items,
+                            session_items=streamed_result.new_items,
+                        )
                     if current_turn_span is not None:
                         attach_usage_to_span(
                             current_turn_span,
@@ -2540,22 +2555,7 @@ def _prepare_request_input(
         # A local filter can return one-shot content. Materialize it once for both consumers.
         prepared = ItemHelpers.input_to_new_input_list(prepared)
 
-    # Request overrides can supply a different conversation or replace the checked input.
-    extra_args = settings.extra_args or {}
-    overrides = (extra_args, settings.extra_body, extra_args.get("extra_body"))
-    history_keys = {"conversation", "previous_response_id", "input", "messages"}
-    opaque = any(
-        isinstance(body, Mapping) and not history_keys.isdisjoint(body) for body in overrides
-    )
-    # An item reference can omit its type. Its ID names content held on the server.
-    opaque = opaque or any(
-        isinstance(item, Mapping)
-        and (
-            item.get("type") == "item_reference"
-            or (item.get("type") is None and "id" in item and "role" not in item)
-        )
-        for item in prepared
-    )
+    opaque = has_opaque_model_history(settings, prepared)
     if tracker is not None:
         # A later response can inherit an override or reference from any earlier source request.
         # Conflicting versions discarded here also cannot be reconstructed from the local run.
@@ -2568,6 +2568,19 @@ def _prepare_request_input(
             "a fresh auto_previous_response_id run without server references or input overrides."
         )
     return prepared
+
+
+def _model_attempt_input(
+    items: list[TResponseInputItem],
+    settings: ModelSettings,
+    on_model_dispatch: Callable[[], None] | None,
+) -> list[TResponseInputItem]:
+    """Validate the actual request after hooks, including on retries."""
+    items = items if isinstance(items, list) else list(items)
+    validate_run_settings(settings, items)
+    if on_model_dispatch is not None:
+        on_model_dispatch()
+    return items
 
 
 def handoff_input_check(
@@ -2621,6 +2634,7 @@ async def run_single_turn_streamed(
     on_response_hooks_started: Callable[[], None] | None = None,
     run_state: RunState[Any] | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
+    on_model_dispatch: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     """Run a single streamed turn and emit events as results arrive."""
     await wait_for_parent_input_guardrails()
@@ -2706,12 +2720,7 @@ async def run_single_turn_streamed(
         has_tools=bool(all_tools or handoffs),
     )
     model_settings = maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
-    _persistent_reasoning.validate_session(
-        session,
-        model_settings,
-        False,
-        server_conversation_tracker.conversation_id if server_conversation_tracker else None,
-    )
+    validate_run_settings(model_settings)
 
     final_response: ModelResponse | None = None
     done_events: list[ResponseOutputItemDoneEvent] = []
@@ -2846,7 +2855,7 @@ async def run_single_turn_streamed(
     reported_usage: dict[int, Usage] = {}
 
     compaction_input_digests = prepare_compaction_model_input(
-        session, context_wrapper, filtered.input
+        session, context_wrapper, filtered.input, model_settings
     )
 
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
@@ -2855,7 +2864,7 @@ async def run_single_turn_streamed(
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
         return model.stream_response(
             filtered.instructions,
-            filtered.input,
+            _model_attempt_input(filtered.input, model_settings, on_model_dispatch),
             model_settings,
             all_tools,
             output_schema,
@@ -2991,7 +3000,7 @@ async def run_single_turn_streamed(
                     stream_failed_retry_attempts[0],
                     reported_usage,
                 )
-                final_response = ModelResponse(
+                final_response = ModelResponse._from_provider_output(
                     output=terminal_response.output,
                     checkpoint_reason=control.checkpoint_reason if control else None,
                     end_turn=control.end_turn if control else None,
@@ -3124,6 +3133,7 @@ async def run_single_turn(
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
+    on_model_dispatch: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     """Run a single non-streaming turn of the agent loop."""
     await wait_for_parent_input_guardrails()
@@ -3202,6 +3212,7 @@ async def run_single_turn(
         session_items_to_rewind=session_items_to_rewind,
         prompt_cache_key_resolver=prompt_cache_key_resolver,
         defer_llm_end_hooks=True,
+        on_model_dispatch=on_model_dispatch,
         check_input=check_input,
         reasoning_item_id_policy=reasoning_item_id_policy,
     )
@@ -3269,6 +3280,7 @@ async def get_new_response(
     defer_llm_end_hooks: bool = False,
     reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
+    on_model_dispatch: Callable[[], None] | None = None,
 ) -> ModelResponse:
     """Call the model and return the raw response, handling retries and hooks."""
     public_agent = bindings.public_agent
@@ -3291,12 +3303,7 @@ async def get_new_response(
         has_tools=bool(all_tools or handoffs),
     )
     model_settings = maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
-    _persistent_reasoning.validate_session(
-        session,
-        model_settings,
-        False,
-        server_conversation_tracker.conversation_id if server_conversation_tracker else None,
-    )
+    validate_run_settings(model_settings)
 
     filtered.input = _prepare_request_input(
         filtered.input,
@@ -3367,7 +3374,7 @@ async def get_new_response(
             server_conversation_tracker.rewind_input(filtered.input)
 
     compaction_input_digests = prepare_compaction_model_input(
-        session, context_wrapper, filtered.input
+        session, context_wrapper, filtered.input, model_settings
     )
     with (
         model_run_context(tool_use_tracker),
@@ -3376,7 +3383,7 @@ async def get_new_response(
         new_response = await get_response_with_retry(
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
-                input=filtered.input,
+                input=_model_attempt_input(filtered.input, model_settings, on_model_dispatch),
                 model_settings=model_settings,
                 tools=all_tools,
                 output_schema=output_schema,

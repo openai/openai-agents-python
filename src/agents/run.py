@@ -108,7 +108,11 @@ from .run_internal.error_handlers import (
     build_run_error_data,
     resolve_run_error_handler_result,
 )
-from .run_internal.guardrails import input_guardrail_tool_gate_scope, track_input_guardrail_task
+from .run_internal.guardrails import (
+    RunSettingsCheck,
+    input_guardrail_tool_gate_scope,
+    track_input_guardrail_task,
+)
 from .run_internal.items import (
     copy_input_items,
     ensure_nested_history_run_item_occurrence_key,
@@ -152,6 +156,7 @@ from .run_internal.session_persistence import (
     commit_server_response,
     defer_interrupted_session_write,
     discard_held_current_response,
+    discard_unaccepted_input,
     extend_held_session_write,
     persist_resumed_turn,
     persist_session_items_for_guardrail_trip,
@@ -288,11 +293,11 @@ def _validate_initial_session(
     run_config: RunConfig,
     input: str | list[TResponseInputItem] | RunState[Any],
     has_hooks: bool,
-) -> None:
+) -> RunSettingsCheck | None:
     if isinstance(input, RunState) and conversation_id is None:
         conversation_id = input._conversation_id
     if _persistent_reasoning.supports_session(session, conversation_id):
-        return
+        return None
     if isinstance(input, RunState):
         # Approved work can run before the next model call, even after an opt-out.
         history = _persistent_reasoning.has_provider_history(
@@ -306,7 +311,8 @@ def _validate_initial_session(
         if has_hooks or agent.hooks is not None
         else agent.model_settings.resolve(run_config.model_settings)
     )
-    _persistent_reasoning.validate_session(session, settings, history, conversation_id)
+    _persistent_reasoning.validate_conversations(settings, has_history=history)
+    return _persistent_reasoning.validate_conversations
 
 
 class Runner:
@@ -648,7 +654,7 @@ class AgentRunner:
                         if isinstance(input, RunState) and input._current_agent is not None
                         else starting_agent
                     )
-                    _validate_initial_session(
+                    settings_check = _validate_initial_session(
                         kwargs.get("session"),
                         kwargs.get("conversation_id"),
                         configuration_agent,
@@ -659,7 +665,8 @@ class AgentRunner:
                     with (
                         agent_tool_configuration_run(configuration_agent),
                         input_guardrail_tool_gate_scope(
-                            should_cancel_parallel_model_task_on_input_guardrail_trip
+                            should_cancel_parallel_model_task_on_input_guardrail_trip,
+                            settings_check=settings_check,
                         ),
                     ):
                         return await self._run_impl(starting_agent, input, **kwargs)
@@ -995,6 +1002,10 @@ class AgentRunner:
                 def _attempt_input_guardrail_results() -> list[InputGuardrailResult]:
                     return input_guardrail_results[input_guardrail_attempt_start:]
 
+                def _commit_model_turn() -> None:
+                    if run_state is not None and _has_output_guardrails(current_agent, run_config):
+                        run_state._current_turn = current_turn
+
                 def _commit_server_response(
                     model_response: ModelResponse,
                     processed_response: ProcessedResponse | None,
@@ -1253,7 +1264,6 @@ class AgentRunner:
                             )
 
                             turn_result = await resolve_interrupted_turn(
-                                session=session,
                                 agent_span=current_span,
                                 bindings=current_bindings,
                                 original_input=original_input,
@@ -1801,7 +1811,8 @@ class AgentRunner:
                             model_responses=model_responses,
                             tool_input_guardrail_results=tool_input_guardrail_results,
                             tool_output_guardrail_results=tool_output_guardrail_results,
-                            current_turn=current_turn,
+                            # Keep the last committed turn until the request passes validation.
+                            current_turn=current_turn - 1,
                         )
 
                     blocked_output_owner_starts = _BlockedOutputOwnerStarts(
@@ -1905,6 +1916,7 @@ class AgentRunner:
                                         error_handlers=error_handlers,
                                         agent_span=current_span,
                                         on_response_accepted=_commit_server_response,
+                                        on_model_dispatch=_commit_model_turn,
                                         on_response_hooks_started=_mark_response_hooks_started,
                                         run_state=run_state,
                                         on_tool_execution_error=partial_tool_results.append,
@@ -2025,6 +2037,7 @@ class AgentRunner:
                                 error_handlers=error_handlers,
                                 agent_span=current_span,
                                 on_response_accepted=_commit_server_response,
+                                on_model_dispatch=_commit_model_turn,
                                 on_response_hooks_started=_mark_response_hooks_started,
                                 run_state=run_state,
                                 on_tool_execution_error=partial_tool_results.append,
@@ -2084,6 +2097,16 @@ class AgentRunner:
                             raise error.error from None
                         raise
                     finally:
+                        if (
+                            pending_input_admission_items
+                            and server_conversation_tracker is not None
+                        ):
+                            discard_unaccepted_input(
+                                tracker=server_conversation_tracker,
+                                admission_items=pending_input_admission_items,
+                                generated_items=generated_items,
+                                session_items=session_items,
+                            )
                         if current_turn_span is not None:
                             attach_usage_to_span(
                                 current_turn_span,
@@ -2918,7 +2941,7 @@ class AgentRunner:
                 if run_state is not None and run_state._current_agent is not None
                 else starting_agent
             )
-            _validate_initial_session(
+            settings_check = _validate_initial_session(
                 session,
                 conversation_id,
                 schema_agent,
@@ -3078,7 +3101,7 @@ class AgentRunner:
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
                 agent_tool_configuration_run(configuration_agent),
-                input_guardrail_tool_gate_scope(),
+                input_guardrail_tool_gate_scope(settings_check=settings_check),
                 track_span_usage(),
             ):
                 await start_streaming(

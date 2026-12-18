@@ -4,10 +4,9 @@ from typing import Any
 
 import pytest
 
-from agents import (
-    RunState,
-)
+from agents import Agent, ModelSettings, Runner, RunState
 from agents.items import TResponseInputItem
+from agents.testing import ModelStep, ScriptedModel, assistant_message
 from tests.utils.simple_session import SimpleListSession
 
 from .helpers import (
@@ -37,6 +36,20 @@ class _CompactionRecordingSession(SimpleListSession):
 
     async def run_compaction(self, args: Any = None) -> None:
         self.compactions.append(dict(args or {}))
+
+
+@pytest.mark.asyncio
+async def test_custom_compaction_still_tracks_responses_with_adapter_request_options() -> None:
+    session = _CompactionRecordingSession()
+    model = ScriptedModel([ModelStep(output=[assistant_message("Done")], response_id="resp_done")])
+    agent = Agent(
+        name="Worker", model=model, model_settings=ModelSettings(extra_args={"input": "override"})
+    )
+
+    result = await Runner.run(agent, "Check", session=session)
+
+    assert result.final_output == "Done"
+    assert session.compactions == [{"response_id": "resp_done", "force": False}]
 
 
 @pytest.mark.asyncio
