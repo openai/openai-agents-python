@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -20,7 +21,9 @@ from agents import (
     UserError,
     function_tool,
 )
-from agents.testing import ScriptedModel
+from agents.decorators import tool
+from agents.run_internal.run_cancellation import _run_with_cancellation
+from agents.testing import ScriptedModel, function_call
 from agents.tool_context import ToolContext
 from agents.tool_guardrails import tool_input_guardrail, tool_output_guardrail
 
@@ -675,3 +678,33 @@ if __name__ == "__main__":
         print("✅ All basic tests passed!")
 
     asyncio.run(main())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["normal", "streamed", "scoped"])
+async def test_frozen_output_check_error_remains_the_tool_error_cause(entry: str) -> None:
+    @dataclass(frozen=True)
+    class UnknownReceipt(Exception):
+        receipt: str
+
+    failure = UnknownReceipt("receipt")
+
+    @tool_output_guardrail
+    async def verify(data: ToolOutputGuardrailData) -> ToolGuardrailFunctionOutput:
+        raise failure
+
+    @tool(tool_output_guardrails=[verify])
+    async def lookup() -> str:
+        return "receipt"
+
+    model = ScriptedModel([[function_call("lookup", {}, call_id="read")]])
+    agent = Agent(name="reader", model=model, tools=[lookup])
+    with pytest.raises(UserError) as caught:
+        if entry == "streamed":
+            async for _ in Runner.run_streamed(agent, "read").stream_events():
+                pass
+        elif entry == "scoped":
+            await _run_with_cancellation(lambda: Runner.run(agent, "read"))
+        else:
+            await Runner.run(agent, "read")
+    assert caught.value.__cause__ is failure

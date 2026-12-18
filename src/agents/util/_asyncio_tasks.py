@@ -1,8 +1,27 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar, cast, overload
+from collections.abc import Awaitable, Callable, Coroutine
+from concurrent.futures import Future
+from contextvars import copy_context
+from functools import partial
+from typing import Any, ParamSpec, TypeVar, overload
+
+from ..exceptions import _detach_data_redacted_error_traceback
+from ..run_internal._asyncio_progress import follow_tool_progress
+from ..run_internal.run_cancellation import (
+    _accept_current_stop,
+    _await_callback,
+    _await_tool_worker,
+    _create_callback_task,
+    _dispatch_stopped,
+    _drain_cancelled_tasks,
+    _in_run_scope,
+    _is_registered_callback,
+    _stop_allows_result,
+    _stop_source,
+    _stop_task,
+)
 
 T = TypeVar("T")
 T1 = TypeVar("T1")
@@ -13,6 +32,70 @@ T5 = TypeVar("T5")
 T6 = TypeVar("T6")
 TProducer = TypeVar("TProducer")
 TConsumer = TypeVar("TConsumer")
+P = ParamSpec("P")
+
+
+def run_sync_tool(
+    callback: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+) -> Coroutine[Any, Any, T]:
+    """Withdraw queued work or wait for the running tool to finish using the workspace."""
+    source = _stop_source()
+    if source is None:
+        return asyncio.to_thread(callback, *args, **kwargs)
+
+    def invoke() -> tuple[T] | None:
+        if _dispatch_stopped(source):
+            return None
+        try:
+            return (callback(*args, **kwargs),)
+        except StopIteration as error:
+            # Older event loops cannot deliver StopIteration through a Future.
+            raise RuntimeError(
+                "StopIteration interacts badly with generators and cannot be raised into a Future"
+            ) from error
+
+    queued: Callable[[], tuple[T] | None] | None = partial(copy_context().run, invoke)
+    # The executor's asyncio Future can be cancelled before the thread exits.
+    lifetime: Future[bool] = Future()
+
+    def worker() -> tuple[T] | None:
+        nonlocal queued
+        if not lifetime.set_running_or_notify_cancel():
+            return None
+        work, queued = queued, None
+        assert work is not None
+        failed = False
+        try:
+            return work()
+        except BaseException as error:
+            failed = True
+            # A cancelled waiter will never read this failure.
+            _detach_data_redacted_error_traceback(error)
+            # On Python 3.10 a bare raise would restore the original traceback.
+            raise error  # noqa: TRY201
+        finally:
+            del work
+            lifetime.set_result(failed)
+
+    async def run() -> T:
+        nonlocal queued
+        try:
+            result = await _await_tool_worker(
+                asyncio.get_running_loop().run_in_executor(None, worker),
+                failed=lambda: lifetime.done() and lifetime.result(),
+            )
+            if result is None:
+                raise asyncio.CancelledError
+            return result[0]
+        except asyncio.CancelledError:
+            _accept_current_stop()
+            if lifetime.cancel():
+                queued = None
+            elif not lifetime.done():
+                await _drain_cancelled_tasks(asyncio.wrap_future(lifetime), preserve_error=True)
+            raise
+
+    return run()
 
 
 def _consume_future_exception(future: asyncio.Future[Any]) -> None:
@@ -21,6 +104,28 @@ def _consume_future_exception(future: asyncio.Future[Any]) -> None:
         future.exception()
     except asyncio.CancelledError:
         pass
+
+
+async def gather_workspace_io(*operations: Awaitable[None]) -> None:
+    """Wait for the last operation to release the workspace, even if another fails."""
+    if _in_run_scope():
+        tasks = [_schedule(operation) for operation in operations]
+        await follow_tool_progress(tasks, gather_with_cancel(*tasks))
+    else:
+        await asyncio.gather(*operations)
+
+
+def _schedule(awaitable: Awaitable[T]) -> asyncio.Future[T]:
+    # Match ensure_future's distinction between existing tasks and new work.
+    if not _in_run_scope() or asyncio.isfuture(awaitable):
+        return asyncio.ensure_future(awaitable)
+    if asyncio.iscoroutine(awaitable):
+        return _create_callback_task(awaitable)
+
+    async def wait() -> T:
+        return await awaitable
+
+    return _create_callback_task(wait())
 
 
 @overload
@@ -112,10 +217,10 @@ async def gather_with_cancel(
 
     ``cancelled_children`` records children whose cancellation cleanup is already
     owned by the caller. A sibling failure gives them ``cancelled_children_timeout``
-    seconds to finish before cancelling again. Parent cancellation always cancels
-    all unfinished children without waiting for that grace period.
+    seconds to publish their results. Parent cancellation skips this grace period.
+    Opted-in runs interrupt each such task once and wait for its cleanup.
     """
-    tasks = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
+    tasks = [_schedule(awaitable) for awaitable in awaitables]
     gather_future = asyncio.gather(*tasks)
     gather_future.add_done_callback(_consume_future_exception)
     child_failed = False
@@ -131,7 +236,10 @@ async def gather_with_cancel(
     except GeneratorExit:
         # Coroutine closure cannot suspend; the owner must tear down child tasks.
         raise
-    except BaseException:
+    except BaseException as error:
+        if isinstance(error, asyncio.CancelledError):
+            _accept_current_stop()
+        allow_result = child_failed or _stop_allows_result()
         owned_pending: list[asyncio.Future[Any]] = []
         for task in tasks:
             if task.done():
@@ -139,20 +247,22 @@ async def gather_with_cancel(
             if child_failed and cancelled_children is not None and task in cancelled_children:
                 owned_pending.append(task)
             else:
-                task.cancel()
+                _stop_task(task, allow_result=allow_result)
         if owned_pending:
             try:
                 _, pending = await asyncio.wait(owned_pending, timeout=cancelled_children_timeout)
             except BaseException:
                 # Unlike gather, wait does not forward parent cancellation to children.
                 for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                    _stop_task(task)
+                await _drain_cancelled_tasks(*tasks)
                 raise
-            for task in cast(set[asyncio.Task[Any]], pending):
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            for remaining in pending:
+                _stop_task(remaining)
+            if pending and _in_run_scope():
+                # The Runner joins registered tasks after publication closes.
+                tasks = [t for t in tasks if t not in pending or not _is_registered_callback(t)]
+        await _drain_cancelled_tasks(*tasks, preserve_error=True)
         raise
 
 
@@ -173,15 +283,15 @@ async def run_producer_consumer(
     the producer must not wait to signal completion in those cases. Before awaiting cancelled
     tasks, ``on_failure`` runs synchronously so callers can stop upstream work during cleanup.
     """
-    producer_task = asyncio.ensure_future(producer)
-    consumer_task = asyncio.ensure_future(consumer)
+    producer_task = _schedule(producer)
+    consumer_task = _schedule(consumer)
     tasks = (producer_task, consumer_task)
 
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         if consumer_task in done:
             consumer_result = consumer_task.result()
-            producer_result = await producer_task
+            producer_result = await _await_callback(producer_task)
             return producer_result, consumer_result
 
         try:
@@ -189,19 +299,18 @@ async def run_producer_consumer(
         except BaseException as exc:
             if isinstance(exc, fail_fast_exceptions):
                 raise
-            await consumer_task
+            await _await_callback(consumer_task)
             raise
 
-        consumer_result = await consumer_task
+        consumer_result = await _await_callback(consumer_task)
         return producer_result, consumer_result
     except GeneratorExit:
         # Coroutine closure cannot suspend; the owner must tear down child tasks.
         raise
     except BaseException:
         for task in tasks:
-            if not task.done():
-                task.cancel()
+            _stop_task(task)
         if on_failure is not None:
             on_failure()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await _drain_cancelled_tasks(*tasks, preserve_error=True)
         raise

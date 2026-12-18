@@ -18,6 +18,7 @@ from pydantic_core import PydanticSerializationError
 from typing_extensions import assert_never
 
 from .._config_coercion import coerce_pydantic_config
+from ..run_internal.run_cancellation import _start_if_active
 from ..util._asyncio_tasks import gather_with_cancel
 from ._mount_security import redact_mount_validation_error_data_sync
 from .entries import BaseEntry, Dir, LocalDir, LocalFile, Mount, resolve_workspace_path
@@ -239,7 +240,9 @@ class Environment(BaseModel):
         # can reach a secret store or the network. A bare gather returns on the first
         # failure and leaves the rest running, which is how a rejected lookup ends up
         # with sibling fetches still in flight after the manifest has already failed.
-        values = await gather_with_cancel(*[normalized[key].value.resolve() for key in keys])
+        values = await gather_with_cancel(
+            *(_start_if_active(entry.value.resolve) for entry in normalized.values()),
+        )
         return dict(zip(keys, values, strict=False))
 
 

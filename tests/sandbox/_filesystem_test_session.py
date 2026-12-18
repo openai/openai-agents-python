@@ -176,6 +176,8 @@ class FilesystemTestSandboxSession(BaseSandboxSession):
 class FilesystemTestSandboxClient(UnixLocalSandboxClient):
     """Client test double that creates ``FilesystemTestSandboxSession`` instances."""
 
+    session_class = FilesystemTestSandboxSession
+
     async def create(
         self,
         *,
@@ -199,7 +201,7 @@ class FilesystemTestSandboxClient(UnixLocalSandboxClient):
             workspace_root_owned=workspace_root_owned,
         )
         return self._wrap_session(
-            FilesystemTestSandboxSession(state=state),
+            self.session_class(state=state),
             instrumentation=self._instrumentation,
         )
 
@@ -212,7 +214,7 @@ class FilesystemTestSandboxClient(UnixLocalSandboxClient):
     async def resume(self, state: SandboxSessionState) -> SandboxSession:
         unix_state = cast(UnixLocalSandboxSessionState, state)
         return self._wrap_session(
-            FilesystemTestSandboxSession(state=unix_state),
+            self.session_class(state=unix_state),
             instrumentation=self._instrumentation,
         )
 

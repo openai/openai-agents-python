@@ -7,6 +7,7 @@ from typing import Any
 from ...._tool_invocation import tool_invocation_approval_scope
 from ....editor import ApplyPatchEditor, ApplyPatchOperation, ApplyPatchResult
 from ....run_context import RunContextWrapper
+from ....run_internal.run_cancellation import _raise_if_stopped
 from ....tool import (
     ApplyPatchApprovalFunction,
     ApplyPatchOnApprovalFunction,
@@ -245,6 +246,7 @@ class SandboxApplyPatchTool(CustomTool):
         )
         assert scope_identity is not None
         for operation in operations:
+            _raise_if_stopped()
             operation.call_id = call_id
             needs_approval = await evaluate_needs_approval_setting(
                 self.needs_approval,
@@ -271,6 +273,7 @@ class SandboxApplyPatchTool(CustomTool):
 
         operation_outputs: list[str] = []
         for operation in operations:
+            _raise_if_stopped()
             operation.ctx_wrapper = ctx
             operation.call_id = ctx.tool_call_id
             if operation.type == "create_file":
