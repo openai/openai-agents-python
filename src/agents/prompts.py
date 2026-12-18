@@ -15,6 +15,7 @@ from agents.util._types import MaybeAwaitable
 
 from .exceptions import UserError
 from .run_context import RunContextWrapper
+from .run_internal.run_cancellation import _raise_if_stopped
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -67,6 +68,7 @@ class PromptUtil:
         if isinstance(prompt, dict):
             resolved_prompt = _coerce_prompt_dict(prompt)
         else:
+            _raise_if_stopped()
             func_result = prompt(GenerateDynamicPromptData(context=context, agent=agent))
             if inspect.isawaitable(func_result):
                 resolved_prompt = await func_result

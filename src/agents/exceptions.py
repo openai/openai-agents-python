@@ -168,6 +168,27 @@ def _detach_data_redacted_error_traceback(error: BaseException) -> None:
             descriptor.__set__(error, None)
 
 
+def _data_redacted_cancellation_source(
+    error: BaseException, *, nested: bool = False
+) -> BaseException | None:
+    """Find a marked cancellation wrapped by one or more Python 3.10 task results."""
+    seen: set[int] = set()
+    while issubclass(type(error), asyncio.CancelledError) and id(error) not in seen:
+        seen.add(id(error))
+        try:
+            context = cast(Any, BaseException.__context__).__get__(error, type(error))
+        except Exception:
+            return None
+        if not issubclass(type(context), asyncio.CancelledError):
+            return None
+        if _is_error_data_redacted(context):
+            return cast(BaseException, context)
+        if not nested:
+            return None
+        error = context
+    return None
+
+
 async def _await_data_redacted_error_boundary(
     awaitable_factory: Callable[[], Awaitable[Any]],
 ) -> Any:

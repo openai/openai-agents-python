@@ -20,6 +20,12 @@ from ..run_internal.agent_bindings import (
     bind_execution_agent,
     bind_public_agent,
 )
+from ..run_internal.run_cancellation import (
+    _in_run_scope,
+    _owner_cancelled,
+    _raise_if_stopped,
+    _run_cleanup,
+)
 from ..run_state import RunState
 from ..tracing import custom_span, get_current_trace
 from ..tracing.context import TraceCtxManager
@@ -127,7 +133,10 @@ class SandboxRuntime(Generic[TContext]):
                     if self.enabled and self._tracing_disabled
                     else nullcontext()
                 ):
-                    try:
+
+                    async def save_memory() -> None:
+                        if _owner_cancelled():
+                            return
                         try:
                             await self.enqueue_memory_result(
                                 result,
@@ -139,8 +148,21 @@ class SandboxRuntime(Generic[TContext]):
                                 "Failed to enqueue sandbox memory after streamed run",
                                 error,
                             )
-                        payload = await self.cleanup()
-                        result._sandbox_resume_state = payload
+
+                    async def release() -> None:
+                        result._sandbox_resume_state = await self.cleanup()
+
+                    try:
+                        if _in_run_scope():
+                            try:
+                                await result._await_stream_release(
+                                    _run_cleanup("persisting", save_memory), saving=True
+                                )
+                            finally:
+                                await result._await_stream_release(release())
+                        else:
+                            await save_memory()
+                            await release()
                     finally:
                         result._sandbox_session = None
 
@@ -204,9 +226,6 @@ class SandboxRuntime(Generic[TContext]):
             memory=self._active_memory_capability,
         )
 
-    def _set_active_memory_capability(self, agent: Agent[TContext]) -> None:
-        self._active_memory_capability = _get_memory_capability(agent)
-
     async def prepare_agent(
         self,
         *,
@@ -216,7 +235,10 @@ class SandboxRuntime(Generic[TContext]):
         is_resumed_state: bool,
     ) -> _SandboxPreparedAgent[TContext]:
         self.assert_agent_supported(current_agent)
-        self._set_active_memory_capability(current_agent)
+        memory = _get_memory_capability(current_agent)
+        # In a scoped handoff, change memory settings together with session selection.
+        if not _in_run_scope() or not isinstance(current_agent, SandboxAgent):
+            self._active_memory_capability = memory
         if not isinstance(current_agent, SandboxAgent):
             return _SandboxPreparedAgent(
                 bindings=bind_public_agent(current_agent),
@@ -232,9 +254,11 @@ class SandboxRuntime(Generic[TContext]):
             else nullcontext(None)
         )
         with span_cm:
+            _raise_if_stopped()
             self._session_manager.acquire_agent(current_agent)
             cached_preparation = self._prepared_agents.get(id(current_agent))
             prepared_capabilities = clone_capabilities(current_agent.capabilities)
+            self._active_memory_capability = memory
             session = await self._session_manager.ensure_session(
                 agent=current_agent,
                 capabilities=prepared_capabilities,
@@ -246,6 +270,7 @@ class SandboxRuntime(Generic[TContext]):
                 scope=self._workspace_scope,
                 run_as=run_as,
             )
+            _raise_if_stopped()
             prepared_agent: Agent[TContext]
             if cached_preparation is not None and cached_preparation.session is session:
                 # Reuse the cached execution agent's bound capability instances so context
@@ -361,6 +386,7 @@ async def _validate_workspace_scope(
 
     resolved_cwd = sandbox_path_str(session.normalize_path(cast(Path | str, scope.anchor("."))))
     for test_flag in ("-d", "-x"):
+        _raise_if_stopped()
         result = await session.exec(
             "test",
             test_flag,

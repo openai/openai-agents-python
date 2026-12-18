@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import threading
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -16,6 +17,12 @@ from ..agent import Agent
 from ..exceptions import _raise_data_redacted_error
 from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
 from ..run_context import TContext
+from ..run_internal.run_cancellation import (
+    _in_run_scope,
+    _owner_cancelled,
+    _raise_if_stopped,
+    _run_cleanup,
+)
 from ..run_state import RunState
 from ..tracing import custom_span, get_current_trace
 from ._mount_security import (
@@ -66,12 +73,21 @@ class _SandboxSessionResources:
     def state(self) -> SandboxSessionState:
         return self._session.state
 
+    @property
+    def can_persist(self) -> bool:
+        # Scoped cleanup may release an acquired session that never finished starting.
+        return self._started or not _in_run_scope()
+
     async def ensure_started(self) -> None:
         if self._started and await self._session.running():
             return
-        if not self._owns_session and await self._session.running():
-            self._started = True
-            return
+        if not self._owns_session:
+            _raise_if_stopped()
+            if await self._session.running():
+                self._started = True
+                return
+        # Acquired sessions are already registered for cleanup at this point.
+        _raise_if_stopped()
         await self._session.start()
         self._started = True
 
@@ -84,35 +100,36 @@ class _SandboxSessionResources:
                 return
             self._cleaned = True
 
+            # Check startup before independent cleanup masks the scope during pre-stop hooks.
+            can_snapshot = self.can_persist
             cleanup_error: BaseException | None = None
-            try:
+
+            async def persist() -> None:
                 await self._session.run_pre_stop_hooks()
-            except BaseException as exc:  # pragma: no cover
-                cleanup_error = exc
-            if cleanup_error is None and not self._session._pre_stop_hooks_failed:
-                try:
+                if (
+                    can_snapshot
+                    and not self._session._pre_stop_hooks_failed
+                    and not _owner_cancelled()
+                ):
                     await self._session.stop()
-                except BaseException as exc:  # pragma: no cover
-                    if cleanup_error is None:
-                        cleanup_error = exc
-            try:
-                await self._session.shutdown()
-            except BaseException as exc:  # pragma: no cover
-                if cleanup_error is None:
-                    cleanup_error = exc
-            finally:
+
+            async def attempt(close: Callable[[], Awaitable[object]]) -> None:
+                nonlocal cleanup_error
                 try:
-                    if self._client is not None and isinstance(self._session, SandboxSession):
-                        await self._client.delete(self._session)
-                except BaseException as exc:  # pragma: no cover
+                    await close()
+                except BaseException as exc:
                     if cleanup_error is None:
                         cleanup_error = exc
-                finally:
-                    try:
-                        await self._session._aclose_dependencies()
-                    except BaseException as exc:  # pragma: no cover
-                        if cleanup_error is None:
-                            cleanup_error = exc
+
+            async def release() -> None:
+                await attempt(self._session.shutdown)
+                client, session = self._client, self._session
+                if client is not None and isinstance(session, SandboxSession):
+                    await attempt(lambda: client.delete(session))
+                await attempt(self._session._aclose_dependencies)
+
+            await attempt(lambda: _run_cleanup("persisting", persist))
+            await _run_cleanup("protected", release)
             if cleanup_error is not None:
                 raise cleanup_error
 
@@ -217,15 +234,18 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         agent_id = id(agent)
         resources = self._resources_by_agent.get(agent_id)
         if resources is None:
+            if _in_run_scope():
+                self._current_agent_id = None
             resources = await self._create_resources(
                 agent=agent,
                 capabilities=capabilities,
                 is_resumed_state=is_resumed_state,
             )
             self._resources_by_agent[agent_id] = resources
-        self._current_agent_id = agent_id
-
+        # A registered session is always released. Only expose it to memory once eligible.
+        self._current_agent_id = agent_id if resources.can_persist else None
         await resources.ensure_started()
+        self._current_agent_id = agent_id
         return resources.session
 
     def serialize_resume_state(self) -> dict[str, object] | None:
@@ -310,6 +330,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 capabilities=capabilities,
                 session=sandbox_config.session,
             )
+            _raise_if_stopped()
             if manifest_update.entries_to_apply:
                 await sandbox_config.session._apply_entry_batch(
                     manifest_update.entries_to_apply,
@@ -604,6 +625,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 provider_backend_id=session.state.type,
             )
             running = await session.running()
+            _raise_if_stopped()
             await session._validate_manifest_application(
                 manifest=current_manifest,
                 session_running=running,
@@ -619,6 +641,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             provider_backend_id=session.state.type,
         )
         running = await session.running()
+        _raise_if_stopped()
         await session._validate_manifest_application(
             manifest=processed_manifest,
             session_running=running,

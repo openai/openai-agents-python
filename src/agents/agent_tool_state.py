@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import copy
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, TypeGuard
 
 from ._tool_invocation import tool_invocation_identity_and_scope
 
 if TYPE_CHECKING:
     from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 
+    from .items import ToolApprovalItem
     from .result import RunResult, RunResultStreaming
+    from .run_state import RunState
+    from .tool_context import ToolContext
 
 ToolCallSignature = tuple[str, str, str, str, str | None, str | None]
 ScopedToolCallSignature = tuple[str | None, ToolCallSignature]
@@ -18,17 +22,100 @@ ScopedToolCallObject = tuple[str | None, int]
 
 @dataclass
 class _AgentToolResumeCheckpoint:
-    state: Any
+    state: RunState
     approval_identities: frozenset[tuple[str, str, str, str]]
     has_mcp_approval: bool = False
+    continuation: Literal["active", "spent", "lost_result"] = "active"
 
     @property
     def interruptions(self) -> list[Any]:
+        if self.continuation == "spent":
+            return []
         interruptions = self.state.get_interruptions()
         return interruptions if isinstance(interruptions, list) else []
 
-    def to_state(self) -> Any:
+    def to_state(self) -> RunState:
         return self.state
+
+
+def _holds_unsettled_child(result: Any) -> TypeGuard[_AgentToolResumeCheckpoint]:
+    return (
+        isinstance(result, _AgentToolResumeCheckpoint)
+        and has_pending_agent_tool_run(result)
+        and result.state._unsettled_response() is not None
+    )
+
+
+def _interruptions_for_checkpoint(result: Any) -> list[Any] | None:
+    """Return None if there's no child checkpoint, or its possibly empty questions."""
+    items = getattr(result, "interruptions", None)
+    if isinstance(items, list) and callable(getattr(result, "to_state", None)):
+        if items or _holds_unsettled_child(result):
+            return items
+    return None
+
+
+def _questions_to_offer(result: Any) -> list[ToolApprovalItem]:
+    """Keep the issued records inspectable, even when the child no longer needs an answer."""
+    issued: list[ToolApprovalItem] = getattr(result, "interruptions", None) or []
+    if issued and _holds_unsettled_child(result):
+        child = result.state
+        return [
+            item
+            for item in issued
+            if not child._approval_has_receipt(
+                item, owner=child._find_nested_approval_owner(item, read_only=True)
+            )
+        ]
+    return issued
+
+
+class _IssuedApproval:
+    """Keep one decision owner for questions held by a parent's live retry plan."""
+
+    def __init__(self, view: RunState) -> None:
+        # Inspection must be read-only, including before the first decision or snapshot.
+        self.view = view
+        self._detached = False
+
+    def checkpoint(self, result: RunResult | RunResultStreaming) -> RunState:
+        if not self._detached:
+            self.view = result.to_state()
+            self._detached = True
+        return self.view
+
+
+def _approval_owner_state(result: Any, *, read_only: bool = False) -> RunState | None:
+    if isinstance(result, _AgentToolResumeCheckpoint):
+        return result.state
+    issued = getattr(result, "_issued_approval", None)
+    if isinstance(issued, _IssuedApproval):
+        return issued.view if read_only else issued.checkpoint(result)
+    return None
+
+
+def _nested_decision_state(result: Any) -> RunState:
+    """Use the cached child's actual decision when resuming or reading it."""
+    state = _approval_owner_state(result)
+    return result.to_state() if state is None else state
+
+
+def _checkpoint_for_parent(result: Any, *, detach: bool) -> RunState | None:
+    """Carry retry work only for a child this parent still owns."""
+    from .run_state import RunState
+
+    state = _approval_owner_state(result)
+    if state is None:
+        state = result.to_state()
+    elif detach:
+        state = state._copy_for_result_checkpoint()
+    if not isinstance(state, RunState):
+        return None
+    if state._unsettled_response() is not None and not _holds_unsettled_child(result):
+        # Keep lost-result records inspectable without reviving an in-flight resume.
+        state = copy.copy(state)
+        state._terminal_unrecoverable = True
+    return state
 
 
 _AGENT_TOOL_STATE_SCOPE_ATTR = "_agent_tool_state_scope_id"
@@ -197,8 +284,15 @@ def record_agent_tool_resume_state(
 
 
 def get_agent_tool_resume_state(run_result: Any) -> Any | None:
-    """Return the live nested RunState stored in an in-flight resume checkpoint."""
+    """Return the nested state, including a retired state's approval and handoff evidence."""
     return run_result.state if isinstance(run_result, _AgentToolResumeCheckpoint) else None
+
+
+def has_pending_agent_tool_run(run_result: Any) -> bool:
+    """Return whether a nested approval or in-flight resume still permits continuation."""
+    if isinstance(run_result, _AgentToolResumeCheckpoint):
+        return run_result.continuation == "active"
+    return bool(getattr(run_result, "interruptions", None))
 
 
 def agent_tool_resume_has_mcp_approval(run_result: Any) -> bool:
@@ -263,6 +357,21 @@ def peek_agent_tool_run_result(
 
     candidate_id = next(iter(candidate_ids))
     return _agent_tool_run_results_by_obj.get(candidate_id)
+
+
+def _retire_agent_tool_resume(
+    context: ToolContext | None, state: RunState, *, lost_child: bool, finished: bool
+) -> None:
+    """Keep the child's approval decisions without granting another invocation."""
+    if not (lost_child or finished) or context is None or (call := context.tool_call) is None:
+        return
+    scope_id = get_agent_tool_state_scope(context)
+    pending = peek_agent_tool_run_result(call, scope_id=scope_id)
+    if isinstance(pending, _AgentToolResumeCheckpoint) and pending.state is state:
+        if lost_child:
+            pending.continuation = "lost_result"
+        elif finished:
+            pending.continuation = "spent"
 
 
 def drop_agent_tool_run_result(

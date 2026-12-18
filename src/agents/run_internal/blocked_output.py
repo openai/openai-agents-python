@@ -10,6 +10,7 @@ from typing import Any, TypeVar, cast
 from openai.types.responses import ResponseFunctionToolCall
 from openai.types.responses.response_function_tool_call import CallerDirect
 
+from .._tool_invocation import tool_output_identity
 from ..agent import Agent
 from ..exceptions import (
     AgentsException,
@@ -20,7 +21,14 @@ from ..exceptions import (
     _prepare_data_redacted_error,
 )
 from ..guardrail import GuardrailFunctionOutput, OutputGuardrailResult
-from ..items import ModelResponse, RunItem, ToolCallItem, ToolCallOutputItem
+from ..items import (
+    HandoffOutputItem,
+    MCPApprovalResponseItem,
+    ModelResponse,
+    RunItem,
+    ToolCallItem,
+    ToolCallOutputItem,
+)
 from ..memory import Session
 from ..result import RunResultStreaming
 from ..run_config import (
@@ -230,6 +238,12 @@ def _resolve_output_guardrail_blocked_message(
     return resolved
 
 
+def _receipt_types(response: ProcessedResponse | None) -> tuple[type[RunItem], ...]:
+    if response is not None and response._pending_publication is not None:
+        return ToolCallOutputItem, MCPApprovalResponseItem, HandoffOutputItem
+    return (ToolCallOutputItem,)
+
+
 @_dc.dataclass(frozen=True)
 class _CurrentResponseBoundary:
     """A current-response suffix proven only by lifecycle position or object identity."""
@@ -239,6 +253,40 @@ class _CurrentResponseBoundary:
     generated_start: int | None
     session_start: int | None
     proven: bool
+    receipt_types: tuple[type[RunItem], ...]
+    unpublished_prefix: bool = False
+
+    @property
+    def generated_output_start(self) -> int | None:
+        if self.generated_start is None:
+            return None
+        return self.generated_start + len(self.processed_items)
+
+    @property
+    def session_output_start(self) -> int | None:
+        if self.session_start is None or self.unpublished_prefix:
+            return self.session_start
+        return self.session_start + len(self.processed_items)
+
+    def pending_items(
+        self, generated: Sequence[RunItem], published: Sequence[RunItem]
+    ) -> list[RunItem]:
+        """Collect the response items still due to the given public view."""
+        if not self.proven or self.generated_start is None:
+            return []
+        if self.unpublished_prefix:
+            return list(generated[self.generated_start :])
+        answers = {
+            tool_output_identity(item.raw_item)
+            for item in published
+            if isinstance(item, self.receipt_types)
+        }
+        return [
+            item
+            for item in generated[self.generated_output_start :]
+            if isinstance(item, self.receipt_types)
+            and tool_output_identity(item.raw_item) not in answers
+        ]
 
 
 @_dc.dataclass(frozen=True)
@@ -304,12 +352,11 @@ def _synchronize_accepted_run_state(
     current_turn: int,
 ) -> None:
     """Capture accepted run history before a guardrail-owned model response begins."""
-    run_state._generated_items = list(generated_items)
-    run_state._session_items = list(session_items)
     run_state._model_responses = list(model_responses)
     run_state._tool_input_guardrail_results = list(tool_input_guardrail_results)
     run_state._tool_output_guardrail_results = list(tool_output_guardrail_results)
     run_state._current_turn = current_turn
+    run_state._retain_history(list(generated_items), session_items)
 
 
 def _should_defer_interrupted_session_items(
@@ -369,7 +416,7 @@ def _identity_sequence_start(
 def _current_response_boundary(
     new_items: Sequence[RunItem],
     processed_response: ProcessedResponse | None,
-    run_state: RunState[Any] | None,
+    run_state: RunState[Any, Any] | None,
 ) -> _CurrentResponseBoundary:
     """Collect one response using only SDK lifecycle position and exact object identity."""
     processed_items = tuple(processed_response.new_items) if processed_response is not None else ()
@@ -380,6 +427,7 @@ def _current_response_boundary(
     )
     generated_start = None
     session_start = None
+    unpublished = False
     proven = run_state is None or not processed_items or supplied_start is not None
     suffixes: list[RunItem] = []
     if run_state is not None:
@@ -390,6 +438,16 @@ def _current_response_boundary(
             if generated_start is not None:
                 suffixes.extend(run_state._generated_items[generated_start:])
                 proven = True
+            if (
+                generated_start is not None
+                and session_start is None
+                and processed_response is not None
+                and processed_response._pending_publication == "response"
+            ):
+                # The accepted server response is entirely in execution history.
+                # Its public suffix is still empty.
+                unpublished = True
+                session_start = len(run_state._session_items)
             if session_start is not None:
                 suffixes.extend(run_state._session_items[session_start:])
                 proven = True
@@ -420,6 +478,8 @@ def _current_response_boundary(
         generated_start=generated_start,
         session_start=session_start,
         proven=proven,
+        receipt_types=_receipt_types(processed_response),
+        unpublished_prefix=unpublished,
     )
 
 

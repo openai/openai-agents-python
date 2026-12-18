@@ -9,6 +9,7 @@ from typing import Any, TypeAlias
 from pydantic import Field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
+from .run_internal.run_cancellation import _recovery_stopped
 from .util._types import MaybeAwaitable
 
 
@@ -242,6 +243,8 @@ async def _evaluate_policy(
     policy: RetryPolicy,
     context: RetryPolicyContext,
 ) -> RetryDecision:
+    if _recovery_stopped():
+        return _with_hard_veto(RetryDecision(retry=False))
     value = policy(context)
     if isawaitable(value):
         value = await value
