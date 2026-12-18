@@ -3124,6 +3124,3 @@ async def test_compaction_format_echo_preserves_wire_keys(stream: bool, mode: st
     response = result.raw_responses[0]
     assert all(getattr(item, "id", None) != "cu" for item in response.output)
     assert response.to_input_items()[1] == echo
-    scripted = ScriptedModel([response, [get_text_message("Ready")]])
-    replayed = await Runner.run(Agent(name="Replay", model=scripted), "Check")
-    assert replayed.raw_responses[0].to_input_items()[1] == echo

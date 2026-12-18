@@ -75,7 +75,6 @@ from ..items import (
     TResponseStreamEvent,
 )
 from ..model_settings import ModelSettings
-from ..models._response_output import ModelOutputItem
 from ..models.interface import Model, ModelTracing
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest
 from ..tool import Tool
@@ -186,7 +185,7 @@ class ModelStep:
     For exact streams, use ``Model.with_turn_decision`` on the terminal event instead.
     """
 
-    output: Sequence[ModelOutputItem] = field(default_factory=tuple)
+    output: Sequence[TResponseOutputItem] = field(default_factory=tuple)
     usage: Usage = field(default_factory=Usage)
     response_id: str | None = "resp-789"
     request_id: str | None = None
@@ -218,7 +217,7 @@ class ModelStep:
         cls,
         events: Sequence[TResponseStreamEvent] | ModelStreamFactory,
         *,
-        output: Sequence[ModelOutputItem] = (),
+        output: Sequence[TResponseOutputItem] = (),
         usage: Usage | None = None,
         response_id: str | None = "resp-789",
     ) -> ModelStep:
@@ -233,10 +232,7 @@ class ModelStep:
 
 
 class ModelStepSpec(TypedDict, total=False):
-    """Dictionary form of ``ModelStep`` accepted by ``ScriptedModel``.
-
-    Use ``ModelStep`` to replay normalized items outside the client's output union.
-    """
+    """Dictionary form of ``ModelStep`` accepted by ``ScriptedModel``."""
 
     output: Sequence[TResponseOutputItem]
     usage: Usage
@@ -255,7 +251,7 @@ _MODEL_STEP_FIELDS = frozenset(ModelStepSpec.__annotations__)
 
 
 ModelStepResult: TypeAlias = (
-    ModelStep | ModelStepSpec | ModelResponse | Sequence[ModelOutputItem] | Exception
+    ModelStep | ModelStepSpec | ModelResponse | Sequence[TResponseOutputItem] | Exception
 )
 ModelResponder: TypeAlias = Callable[[ModelCall], ModelStepResult | Awaitable[ModelStepResult]]
 ModelStreamFactory: TypeAlias = Callable[[ModelCall], AsyncIterator[TResponseStreamEvent]]
@@ -531,7 +527,7 @@ class ScriptedModel(Model):
             normalized = step
         elif isinstance(step, ModelResponse):
             normalized = ModelStep(
-                output=step._ordered_output(),
+                output=step.output,
                 usage=step.usage,
                 response_id=step.response_id,
                 request_id=step.request_id,
@@ -571,7 +567,7 @@ class ScriptedModel(Model):
 
     @staticmethod
     def _model_response(step: ModelStep, model_settings: ModelSettings) -> ModelResponse:
-        return ModelResponse._from_provider_output(
+        return ModelResponse(
             output=_convert_output_items(step.output),
             usage=step.usage,
             checkpoint_reason=step.checkpoint_reason,
@@ -659,9 +655,9 @@ def function_call(
 
 
 def _convert_output_items(
-    output: Sequence[ModelOutputItem],
-) -> list[ModelOutputItem]:
-    converted: list[ModelOutputItem] = []
+    output: Sequence[TResponseOutputItem],
+) -> list[TResponseOutputItem]:
+    converted: list[TResponseOutputItem] = []
     for item in output:
         if isinstance(item, dict) and item.get("type") == "apply_patch_call":
             call_identity = tool_invocation_call_id(item)
