@@ -57,7 +57,10 @@ async def test_renewal_resumes_the_same_task_without_repeating_an_action() -> No
     assert result.max_turns == 3
     assert actions == ["read"]
     initial, before_expiry, resumed = model.calls
-    assert initial.model_settings.persistent_reasoning is True
+    assert initial.model_settings.reasoning is not None
+    assert initial.model_settings.reasoning.model_dump(exclude_none=True) == {
+        "experimental": {"persistent": {"deadline": "24h"}}
+    }
     assert initial.model_settings.context_management == [{"type": "compaction"}]
     assert initial.system_instructions == resumed.system_instructions == agent.instructions
     assert UPDATE not in before_expiry.input

@@ -15,6 +15,7 @@ import asyncio
 from typing import Any
 
 from openai.types.responses import ResponseReasoningDeadline
+from openai.types.shared import Reasoning
 
 from agents import (
     Agent,
@@ -36,7 +37,9 @@ def make_agent(model: Model | str, *, compact: bool = False) -> Agent[None]:
         instructions="Compare the figures in the report. Check the arithmetic and cite the totals.",
         model=model,
         model_settings=ModelSettings(
-            persistent_reasoning=True,
+            reasoning=Reasoning.model_validate(
+                {"experimental": {"persistent": {"deadline": "24h"}}}
+            ),
             context_management=[{"type": "compaction"}] if compact else None,
         ),
     )
