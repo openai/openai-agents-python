@@ -12,7 +12,9 @@ from pydantic import BaseModel
 
 def configuration_update(item: object) -> responses.ResponseConfigurationUpdateItem | None:
     """Decode a provider format echo that some clients omit from the output union."""
-    cls = getattr(responses, "ResponseConfigurationUpdateItem", None)
+    cls: type[responses.ResponseConfigurationUpdateItem] | None = getattr(
+        responses, "ResponseConfigurationUpdateItem", None
+    )
     if cls is None:
         return None
     if isinstance(item, cls):
