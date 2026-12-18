@@ -82,6 +82,7 @@ from .exceptions import (
     ModelBehaviorError,
     ToolTimeoutError,
     UserError,
+    _AgentToolCheckpointError,
     _detach_data_redacted_error_traceback,
     _HandoffGuardrailConfigError,
     _mark_error_data_redacted,
@@ -734,8 +735,8 @@ class _FailureHandlingFunctionToolInvoker:
         _raise_if_stopped()
         try:
             return await self._invoke_tool_impl(ctx, input)
-        except _HandoffGuardrailConfigError:
-            # Only the application can correct a nested resume's configuration.
+        except (_HandoffGuardrailConfigError, _AgentToolCheckpointError):
+            # Only the application can resolve a nested run that cannot continue.
             raise
         except Exception as e:
             assert self._function_tool is not None

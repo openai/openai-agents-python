@@ -64,6 +64,7 @@ from .tool_execution import (
     run_tool_start_hooks,
     serialize_shell_output,
     truncate_shell_outputs,
+    validate_tool_settings,
     with_tool_function_span,
 )
 
@@ -143,6 +144,7 @@ class ComputerAction:
             await run_tool_start_hooks(
                 hooks, agent_hooks, context_wrapper, agent, action.computer_tool
             )
+            validate_tool_settings(agent, config)
 
             try:
                 output = await cls._execute_action_and_capture(computer, action.tool_call)
@@ -428,6 +430,7 @@ class LocalShellAction:
             await run_tool_start_hooks(
                 hooks, agent_hooks, context_wrapper, agent, call.local_shell_tool
             )
+            validate_tool_settings(agent, config)
 
             _raise_if_stopped()
             request = LocalShellCommandRequest(
@@ -557,6 +560,7 @@ class ShellAction:
                 tool_name=shell_tool.name,
             ):
                 await run_tool_start_hooks(hooks, agent_hooks, context_wrapper, agent, shell_tool)
+                validate_tool_settings(agent, config)
                 if call._validate_binding is not None:
                     call._validate_binding()
                 _raise_if_stopped()
@@ -800,6 +804,7 @@ class CustomToolAction:
                 tool_name=custom_tool.name,
             ):
                 await run_tool_start_hooks(hooks, agent_hooks, tool_context, agent, custom_tool)
+                validate_tool_settings(agent, config)
 
                 try:
                     _raise_if_stopped()
@@ -1019,6 +1024,7 @@ class ApplyPatchAction:
                 await run_tool_start_hooks(
                     hooks, agent_hooks, context_wrapper, agent, apply_patch_tool
                 )
+                validate_tool_settings(agent, config)
 
                 if call._validate_binding is not None:
                     call._validate_binding()

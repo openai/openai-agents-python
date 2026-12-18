@@ -427,6 +427,10 @@ class UserError(AgentsException):
         super().__init__(message)
 
 
+class _AgentToolCheckpointError(UserError):
+    """A child run needs a checkpoint the parent tool cannot represent."""
+
+
 class _HandoffGuardrailConfigError(UserError):
     """The caller must correct the config before retrying the same checkpoint."""
 

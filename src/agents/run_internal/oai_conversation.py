@@ -233,7 +233,7 @@ class OpenAIServerConversationTracker:
         for response in model_responses:
             if response.response_id is not None:
                 latest_response_id = response.response_id
-            for output_item in response.output:
+            for output_item in response._ordered_output():
                 if output_item is None:
                     continue
                 _track_object_once(self.server_items, output_item)
@@ -360,7 +360,7 @@ class OpenAIServerConversationTracker:
             return
 
         server_item_fingerprints: set[str] = set()
-        for output_item in model_response.output:
+        for output_item in model_response._ordered_output():
             if output_item is None:
                 continue
             _track_object_once(self.server_items, output_item)
