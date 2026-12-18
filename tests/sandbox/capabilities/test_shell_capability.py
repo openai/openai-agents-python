@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import sys
 import uuid
@@ -8,6 +9,8 @@ from typing import Any, cast
 
 import pytest
 
+from agents import Agent, Runner
+from agents.run_internal.run_cancellation import _run_with_cancellation
 from agents.sandbox import Manifest, SandboxPathGrant, SandboxWorkspaceScope
 from agents.sandbox.capabilities import Shell, ShellToolSet
 from agents.sandbox.capabilities.tools import (
@@ -20,7 +23,7 @@ from agents.sandbox.capabilities.tools.shell_tool import _resolve_shell
 from agents.sandbox.errors import ExecTimeoutError, ExecTransportError, PtySessionNotFoundError
 from agents.sandbox.session.pty_types import PtyExecUpdate
 from agents.sandbox.types import ExecResult, User
-from agents.testing import scripted_sandbox_session
+from agents.testing import ScriptedModel, function_call, scripted_sandbox_session
 from agents.tool import FunctionTool
 from agents.tool_context import ToolContext
 
@@ -607,6 +610,38 @@ class TestShellCapability:
         assert "fallback ok" in output
         assert session.calls[0].args == ("cd /workspace/tasks/a || exit\npwd",)
         assert session.calls[1].args == ("cd /workspace/tasks/a || exit\npwd",)
+
+    @pytest.mark.asyncio
+    async def test_scoped_stop_before_exec_fallback(self) -> None:
+        starting, release = asyncio.Event(), asyncio.Event()
+
+        async def fail_start(call: Any) -> None:
+            starting.set()
+            await release.wait()
+            raise _transport_error({"stage": "open_pipe", "retry_safe": True})
+
+        session = _pty_session(
+            [
+                {"method": "pty_exec_start", "responder": fail_start},
+                {"method": "exec", "responder": _default_exec_result},
+            ]
+        )
+        tool = ExecCommandTool(session=session)
+        model = ScriptedModel([[function_call(tool.name, {"cmd": "pwd"}, call_id="shell")]])
+        agent = Agent(name="worker", model=model, tools=[tool])
+        task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(agent, "go")))
+        try:
+            await asyncio.wait_for(starting.wait(), 3)
+            # Select the stop before startup fails, ahead of cancellation reaching the tool.
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 3)
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert [call.method for call in session.calls] == ["pty_exec_start"]
 
     @pytest.mark.asyncio
     async def test_exec_command_tool_does_not_fall_back_for_tty_sessions(self) -> None:

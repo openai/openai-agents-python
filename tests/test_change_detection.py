@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import os
 import shlex
 import shutil
@@ -49,14 +50,42 @@ def _commit(repo: Path, *paths: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-@pytest.fixture
-def change_repo(tmp_path: Path) -> tuple[Path, str]:
-    repo = tmp_path / "source"
+@functools.lru_cache(maxsize=1)
+def _bash_executable() -> str:
+    if os.name == "nt":
+        # Resolve Git for Windows' Bash instead of the system WSL launcher.
+        git_exec_path = Path(
+            subprocess.run(
+                ["git", "--exec-path"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=_environment(),
+                timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            ).stdout.strip()
+        )
+        return str(git_exec_path.parents[2] / "bin/bash.exe")
+    bash = shutil.which("bash")
+    assert bash is not None
+    return bash
+
+
+@pytest.fixture(scope="module")
+def _change_repo_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    repo = tmp_path_factory.mktemp("change_repo_template") / "source"
     repo.mkdir()
     _git(repo, "init", "--initial-branch=main")
     _git(repo, "config", "user.name", "Change detection test")
     _git(repo, "config", "user.email", "change-test@example.invalid")
     return repo, _commit(repo)
+
+
+@pytest.fixture
+def change_repo(tmp_path: Path, _change_repo_template: tuple[Path, str]) -> tuple[Path, str]:
+    template_repo, base = _change_repo_template
+    repo = tmp_path / "source"
+    shutil.copytree(template_repo, repo)
+    return repo, base
 
 
 def _detect(
@@ -68,13 +97,7 @@ def _detect(
     extra_env: dict[str, str] | None = None,
     bash_args: list[str] | None = None,
 ) -> bool:
-    if os.name == "nt":
-        # Resolve Git for Windows' Bash instead of the system WSL launcher.
-        git_exec_path = Path(_git(repo, "--exec-path"))
-        bash = str(git_exec_path.parents[2] / "bin/bash.exe")
-    else:
-        bash = shutil.which("bash")
-        assert bash is not None
+    bash = _bash_executable()
     output = repo.parent / "github-output"
     output.write_text("", encoding="utf-8")
     env = _environment()

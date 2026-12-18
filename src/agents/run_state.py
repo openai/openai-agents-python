@@ -69,6 +69,7 @@ from ._tool_invocation import (
     tool_output_identity,
 )
 from .agent import Agent
+from .agent_tool_state import _approval_owner_state, _nested_decision_state
 from .exceptions import (
     ModelBehaviorError,
     UserError,
@@ -107,7 +108,6 @@ from .items import (
     ToolSearchCallItem,
     ToolSearchOutputItem,
     TResponseInputItem,
-    TResponseOutputItem,
     coerce_tool_search_call_raw_item,
     coerce_tool_search_output_raw_item,
 )
@@ -128,6 +128,7 @@ from .run_internal.items import (
     nested_history_run_item_occurrence_key,
     run_item_to_input_item,
 )
+from .run_internal.run_cancellation import _record_retained_history
 from .run_internal.tool_caller import (
     ensure_programmatic_tool_call_parent,
     ensure_tool_caller_allowed,
@@ -161,6 +162,7 @@ from .util._json import _to_dump_compatible
 if TYPE_CHECKING:
     from .guardrail import InputGuardrailResult, OutputGuardrailResult
     from .items import ModelResponse, RunItem
+    from .run_context import _ToolInvocationRecord
     from .run_internal.run_steps import (
         NextStepInterruption,
         NextStepRunAgain,
@@ -1080,7 +1082,8 @@ class RunState(Generic[TContext, TAgent]):
             return copied
         copied._context = self._context._copy_for_run_state()
         from .agent_tool_state import (
-            get_agent_tool_resume_state,
+            _checkpoint_for_parent,
+            _interruptions_for_checkpoint,
             get_agent_tool_state_scope,
             peek_agent_tool_run_result,
             record_agent_tool_resume_state,
@@ -1095,14 +1098,11 @@ class RunState(Generic[TContext, TAgent]):
                 function_run.tool_call,
                 scope_id=self._agent_tool_state_scope_id,
             )
-            interruptions = getattr(pending_result, "interruptions", None)
-            to_state = getattr(pending_result, "to_state", None)
-            if not isinstance(interruptions, list) or not interruptions or not callable(to_state):
+            interruptions = _interruptions_for_checkpoint(pending_result)
+            if interruptions is None or pending_result is None:
                 continue
-            pending_state = get_agent_tool_resume_state(pending_result)
-            copy_for_checkpoint = getattr(pending_state, "_copy_for_result_checkpoint", None)
-            nested_state = copy_for_checkpoint() if callable(copy_for_checkpoint) else to_state()
-            if not isinstance(nested_state, RunState) or nested_state is self:
+            nested_state = _checkpoint_for_parent(pending_result, detach=True)
+            if nested_state is None or nested_state is self:
                 continue
             record_agent_tool_resume_state(
                 function_run.tool_call,
@@ -1238,15 +1238,28 @@ class RunState(Generic[TContext, TAgent]):
             raise UserError("Cannot inspect tool: the item is not a current pending approval")
         owner = self._find_nested_approval_owner(current_item, read_only=True)
         state, item = (owner.state, owner.item) if owner is not None else (self, current_item)
+        found = state._inspect_approval(item, strict=True)
+        if found is None:
+            return None
+        call_id, record = found
+        if not record.executed or record.completed:
+            return None
+        return owner.enclosing_call_id if owner is not None else call_id
+
+    def _inspect_approval(
+        self, item: ToolApprovalItem, *, strict: bool = False
+    ) -> tuple[str, _ToolInvocationRecord] | None:
         identity = tool_invocation_identity_and_scope(
             item.raw_item,
             tool_lookup_key=item.tool_lookup_key,
             tool_name=item.tool_name,
         )
-        if identity is None or state._context is None:
+        if identity is None or self._context is None:
+            if not strict:
+                return None
             raise UserError("Cannot inspect tool: the pending approval has no invocation identity")
         invocation_type, call_id, approval_scope, fingerprint = identity
-        record = state._context._tool_invocations.get(call_id)
+        record = self._context._tool_invocations.get(call_id)
         if record is None:
             return None
         if (record.invocation_type, record.approval_scope, record.fingerprint) != (
@@ -1254,10 +1267,19 @@ class RunState(Generic[TContext, TAgent]):
             approval_scope,
             fingerprint,
         ):
+            if not strict:
+                return None
             raise UserError("Cannot inspect tool: the pending approval invocation is ambiguous")
-        if not record.executed or record.completed:
-            return None
-        return owner.enclosing_call_id if owner is not None else call_id
+        return call_id, record
+
+    def _approval_has_receipt(
+        self, item: ToolApprovalItem, *, owner: _NestedApprovalOwner | None
+    ) -> bool:
+        issuer, request = (self, item) if owner is None else (owner.state, owner.item)
+        if issuer._unsettled_response() is None or request.agent is not issuer._current_agent:
+            return False
+        found = issuer._inspect_approval(request)
+        return found is not None and found[1].completed
 
     @staticmethod
     def _approval_items_match(
@@ -1345,22 +1367,99 @@ class RunState(Generic[TContext, TAgent]):
                 "Pass the original configuration and retry."
             )
 
-    def _has_handoff_guardrail_requirement(self) -> bool:
-        """Include resumable children, even after their last approval has been consumed."""
-        from .agent_tool_state import get_agent_tool_resume_state, peek_agent_tool_run_result
+    def _retry_step_open(self) -> bool:
+        from .run_internal.run_steps import NextStepInterruption
 
-        if self._requires_handoff_input_guardrails:
+        return (
+            isinstance(self._current_step, NextStepInterruption)
+            and not self._terminal_unrecoverable
+            and not self._handoff_guardrails_pending
+        )
+
+    def _unsettled_response(self) -> ProcessedResponse | None:
+        """Return the failed plan that still governs the next retry, if any."""
+        response = self._last_processed_response
+        if (
+            response is not None
+            and response._pending_publication is not None
+            and self._retry_step_open()
+        ):
+            return response
+        return None
+
+    def _owes_response_work(self) -> bool:
+        """Does this caller still need to settle work from a failed scoped response?"""
+        if self._unsettled_response() is not None:
             return True
+        return self._retry_step_open() and any(
+            child._owes_response_work() for child in self._child_checkpoints(active_only=True)
+        )
+
+    def _requires_live_response(self) -> bool:
+        """A direct refusal can survive a save if there is no other work to preserve."""
+        from .run_internal.blocked_output import _current_response_boundary
+
+        response = self._unsettled_response()
+        if response is None:
+            return False
+        if (
+            self._context is None
+            or self._current_agent is None
+            or response._prepared_transfer is not None
+        ):
+            return True
+
+        # Resume checks the restored actions before dispatch. A call in history alone
+        # may have no serialized action, for example a missing tool's formatter.
+        records = self._context._tool_invocations
+        blocked = any(
+            (key := tool_invocation_call_id(raw_item)) is not None
+            and key[1] is not None
+            and (record := records.get(key[1])) is not None
+            and record.invocation_type == key[0]
+            and record.executed
+            and not record.completed
+            for raw_item in _checkpoint_invocations(response, self._current_agent)
+        )
+        # A child with a pending approval can still finish an executed call.
+        if not blocked or any(self._child_checkpoints(active_only=True)):
+            return True
+
+        # A sibling's verified answer can still be missing from the public history.
+        boundary = _current_response_boundary((), response, self)
+        start = boundary.session_output_start
+        if start is None or boundary.generated_output_start is None:
+            return True
+        return any(
+            isinstance(item, boundary.receipt_types)
+            for item in boundary.pending_items(self._generated_items, self._session_items[start:])
+        )
+
+    def _has_checkpoint_requirement(self, *, include_unsettled: bool) -> bool:
+        return (
+            self._requires_handoff_input_guardrails
+            or (include_unsettled and self._requires_live_response())
+            or any(
+                child._has_checkpoint_requirement(include_unsettled=include_unsettled)
+                for child in self._child_checkpoints(active_only=False)
+            )
+        )
+
+    def _child_checkpoints(self, *, active_only: bool) -> Iterator[RunState]:
+        """Inspect retries without detaching a result. Include retired records when saving."""
+        from .agent_tool_state import has_pending_agent_tool_run, peek_agent_tool_run_result
+
         for call in getattr(self._last_processed_response, "functions", ()):
             pending = peek_agent_tool_run_result(
                 call.tool_call, scope_id=self._agent_tool_state_scope_id
             )
-            child = get_agent_tool_resume_state(pending)
-            if child is None and pending is not None and pending.interruptions:
+            if pending is None or (active_only and not has_pending_agent_tool_run(pending)):
+                continue
+            child = _existing_child_state(pending)
+            if not active_only and child is None and pending.interruptions:
                 child = pending.to_state()
-            if isinstance(child, RunState) and child._has_handoff_guardrail_requirement():
-                return True
-        return False
+            if isinstance(child, RunState):
+                yield child
 
     def _find_nested_approval_state(
         self,
@@ -1382,7 +1481,7 @@ class RunState(Generic[TContext, TAgent]):
         if self._last_processed_response is None:
             return None
 
-        from .agent_tool_state import get_agent_tool_resume_state, peek_agent_tool_run_result
+        from .agent_tool_state import peek_agent_tool_run_result
         from .run_internal.run_steps import NextStepInterruption
 
         if _nested_candidates_cache is None:
@@ -1404,15 +1503,13 @@ class RunState(Generic[TContext, TAgent]):
                 if read_only:
                     if not interruptions:
                         continue
-                    nested_state = get_agent_tool_resume_state(pending_result)
-                    if isinstance(pending_result, _SerializedAgentToolRunResult):
-                        nested_state = pending_result._state
+                    nested_state = _existing_child_state(pending_result)
                     if not isinstance(nested_state, RunState):
                         raise UserError(
                             "Cannot inspect tool: the nested pending state is unavailable"
                         )
                 else:
-                    nested_state = to_state()
+                    nested_state = _nested_decision_state(pending_result)
                 if not isinstance(nested_state, RunState) or nested_state is self:
                     continue
                 for candidate in interruptions:
@@ -1739,7 +1836,7 @@ class RunState(Generic[TContext, TAgent]):
                     item.model_dump(exclude_unset=True, by_alias=True)
                     if is_replay_output(item)
                     else _serialize_raw_item_value(item)
-                    for item in resp.output
+                    for item in resp._ordered_output()
                 ],
                 "response_id": resp.response_id,
                 "request_id": resp.request_id,
@@ -2047,6 +2144,19 @@ class RunState(Generic[TContext, TAgent]):
             default=str,
         )
 
+    def _retain_history(
+        self,
+        generated_items: list[RunItem],
+        session_items: Sequence[RunItem] | None,
+        *,
+        pending_interruption: bool = False,
+    ) -> None:
+        """Retain the model and session histories, including any call still awaiting its plan."""
+        self._generated_items = generated_items
+        if session_items is not None:
+            self._session_items = list(session_items)
+        _record_retained_history(self, pending_interruption=pending_interruption)
+
     def _mark_generated_items_merged_with_last_processed(self) -> None:
         """Remember that _generated_items already include the current processed response."""
         self._generated_items_last_processed_marker = self._current_generated_items_merge_marker()
@@ -2065,6 +2175,15 @@ class RunState(Generic[TContext, TAgent]):
             # Until local processing succeeds, the accepted response owns its items.
             # Recovery publishes them once, ahead of any newly executed tool results.
             return generated_items
+
+        if self._last_processed_response._pending_publication is not None:
+            from .run_internal.blocked_output import _identity_sequence_start
+
+            if (
+                _identity_sequence_start(generated_items, self._last_processed_response.new_items)
+                is not None
+            ):
+                return generated_items
 
         current_merge_marker = self._current_generated_items_merge_marker()
         if (
@@ -2137,6 +2256,9 @@ class RunState(Generic[TContext, TAgent]):
         """Serializes the run state to a JSON-compatible dictionary.
 
         Local MCP approvals require 1.27. Provider items require 1.28. Other runs use 1.26.
+        These formats do not record who must finish a failed opt-in response or
+        what results that response still owes. If the state needs that information,
+        keep the in-memory RunState for retry or inspection.
 
         Args:
             context_serializer: Optional function to serialize non-mapping context values.
@@ -2147,10 +2269,18 @@ class RunState(Generic[TContext, TAgent]):
             A dictionary representation of the run state.
 
         Raises:
-            UserError: If required state (agent, context) is missing, or same-name agents
-                cannot be distinguished without hook instance attributes. Use unique agent
-                names before starting a persistable run in that case.
+            UserError: If required state (agent, context) is missing, same-name agents
+                cannot be distinguished without hook instance attributes, or saving
+                would lose information needed to finish an interrupted response. For
+                indistinguishable agents, use unique names before starting the run.
         """
+        if self._requires_live_response():
+            raise UserError(
+                "Saving this RunState would lose information needed to finish the interrupted "
+                "response. Keep the in-memory state for retry or inspection. Starting a new "
+                "run may repeat completed tool calls."
+            )
+
         if self._current_agent is None:
             raise UserError("Cannot serialize RunState: No current agent")
         if self._context is None:
@@ -3094,13 +3224,11 @@ def _serialize_tool_approval_interruption(
     return interruption_dict
 
 
-def _serialize_tool_action_groups(
+def _tool_action_specs(
     processed_response: ProcessedResponse,
-) -> dict[str, list[dict[str, Any]]]:
-    """Serialize tool-related action groups using a shared spec."""
-    action_specs: list[
-        tuple[str, list[Any], str, str, bool, bool]
-    ] = [  # Key, actions, tool_attr, wrapper_key, include_description, include_params_schema.
+) -> list[tuple[str, list[Any], str, str, bool, bool]]:
+    # Key, actions, tool attribute, wrapper key, description and parameters flags.
+    return [
         (
             "functions",
             processed_response.functions,
@@ -3151,6 +3279,47 @@ def _serialize_tool_action_groups(
         ),
     ]
 
+
+def _checkpoint_invocations(response: ProcessedResponse, agent: Agent[Any]) -> Iterator[Any]:
+    """Yield the calls whose actions the checkpoint can restore for preflight."""
+    from .sandbox.sandbox_agent import SandboxAgent
+
+    # Handoffs are restored from agent.handoffs independently of tool discovery.
+    for handoff in response.handoffs:
+        yield handoff.tool_call
+
+    # Only SDK discovery guarantees that the restored catalog includes fixed tools.
+    discover = type(agent).get_all_tools
+    if discover is not Agent.get_all_tools and discover is not SandboxAgent.get_all_tools:
+        return
+
+    # Restore resolves actions before a sandbox supplies its tools. Discovery and
+    # conditional enablement can also omit a tool on that one lookup.
+    tools = agent.tools
+    fixed_functions = {
+        get_function_tool_lookup_key_for_tool(tool)
+        for tool in tools
+        if isinstance(tool, FunctionTool) and tool.is_enabled is True
+    }
+    for _, actions, tool_attr, *_ in _tool_action_specs(response):
+        for action in actions:
+            tool = getattr(action, tool_attr)
+            if isinstance(tool, FunctionTool):
+                # Prefetched MCP tools can have a distinct approval wrapper.
+                if get_function_tool_lookup_key_for_tool(tool) not in fixed_functions:
+                    continue
+            elif not any(tool is configured for configured in tools):
+                continue
+            yield action.tool_call
+    for request in response.mcp_approval_requests:
+        if any(request.mcp_tool is configured for configured in tools):
+            yield request.request_item
+
+
+def _serialize_tool_action_groups(
+    processed_response: ProcessedResponse,
+) -> dict[str, list[dict[str, Any]]]:
+    """Serialize tool-related action groups using a shared spec."""
     serialized: dict[str, list[dict[str, Any]]] = {
         key: _serialize_tool_actions(
             actions,
@@ -3166,7 +3335,7 @@ def _serialize_tool_action_groups(
             wrapper_key,
             include_description,
             include_params_schema,
-        ) in action_specs
+        ) in _tool_action_specs(processed_response)
     }
     serialized["handoffs"] = _serialize_handoffs(processed_response.handoffs)
     serialized["mcp_approval_requests"] = _serialize_mcp_approval_requests(
@@ -3178,28 +3347,33 @@ def _serialize_tool_action_groups(
 def _validate_nested_checkpoint(functions: Sequence[ToolRunFunction], scope_id: str | None) -> None:
     """Check live resumes before copying any sibling or assigning new checkpoint scopes."""
     from .agent_tool_state import (
+        _approval_owner_state,
         agent_tool_resume_has_mcp_approval,
-        get_agent_tool_resume_state,
+        has_pending_agent_tool_run,
         peek_agent_tool_run_result,
     )
 
     for call in functions:
         pending = peek_agent_tool_run_result(call.tool_call, scope_id=scope_id)
-        live = get_agent_tool_resume_state(pending)
+        live = _approval_owner_state(pending, read_only=True)
         if not isinstance(live, RunState):
             continue
-        # Only an in-flight resume can outlive its last approval. The original is still
-        # retryable, but a detached checkpoint cannot represent it without an interruption.
-        if not live.get_interruptions() and live._has_handoff_guardrail_requirement():
-            raise UserError(
-                "Cannot save an interrupted nested resume with handoff input guardrails. "
-                "Retry the original in-memory state with the required configuration."
-            )
-        if not live.get_interruptions() and agent_tool_resume_has_mcp_approval(pending):
-            raise UserError(
-                "Cannot save an interrupted nested resume after local MCP approval. "
-                "Retry the original in-memory state."
-            )
+        # A detached checkpoint cannot represent these requirements without an interruption.
+        if not live.get_interruptions():
+            reason = None
+            if live._has_checkpoint_requirement(include_unsettled=False):
+                reason = "with handoff input guardrails"
+                recovery = "Retry the original in-memory state with the required configuration."
+            elif agent_tool_resume_has_mcp_approval(pending):
+                reason = "after local MCP approval"
+                recovery = "Retry the original in-memory state."
+            if reason is not None:
+                if not has_pending_agent_tool_run(pending):
+                    recovery = (
+                        "The child can no longer resume. The original parent state can continue "
+                        "only if it already contains the child's result."
+                    )
+                raise UserError(f"Cannot save an interrupted nested resume {reason}. {recovery}")
         if live._last_processed_response is not None:
             _validate_nested_checkpoint(
                 live._last_processed_response.functions, live._agent_tool_state_scope_id
@@ -3220,7 +3394,11 @@ def _serialize_pending_nested_agent_tool_runs(
     if not function_entries or not function_runs:
         return
 
-    from .agent_tool_state import peek_agent_tool_run_result
+    from .agent_tool_state import (
+        _checkpoint_for_parent,
+        _interruptions_for_checkpoint,
+        peek_agent_tool_run_result,
+    )
 
     _validate_nested_checkpoint(function_runs, scope_id)
     for entry, function_run in zip(function_entries, function_runs, strict=False):
@@ -3232,12 +3410,8 @@ def _serialize_pending_nested_agent_tool_runs(
         if pending_run_result is None:
             continue
 
-        interruptions = getattr(pending_run_result, "interruptions", None)
-        if not isinstance(interruptions, list) or not interruptions:
-            continue
-
-        to_state = getattr(pending_run_result, "to_state", None)
-        if not callable(to_state):
+        interruptions = _interruptions_for_checkpoint(pending_run_result)
+        if interruptions is None:
             continue
 
         protected = any(
@@ -3245,7 +3419,7 @@ def _serialize_pending_nested_agent_tool_runs(
             for item in interruptions
         )
         try:
-            nested_state = to_state()
+            nested_state = _checkpoint_for_parent(pending_run_result, detach=False)
         except Exception:
             if strict_context or protected:
                 raise
@@ -3271,7 +3445,7 @@ def _serialize_pending_nested_agent_tool_runs(
             if (
                 strict_context
                 or protected
-                or nested_state._has_handoff_guardrail_requirement()
+                or nested_state._has_checkpoint_requirement(include_unsettled=True)
                 or any(
                     _uses_local_mcp_approval(agent)
                     for agent in _iter_agent_graph(cast(Agent[Any], nested_state._starting_agent))
@@ -3282,6 +3456,12 @@ def _serialize_pending_nested_agent_tool_runs(
                 "Failed to serialize nested agent run state for tool call %s.",
                 tool_call.call_id,
             )
+
+
+def _existing_child_state(pending: object) -> RunState | None:
+    if isinstance(pending, _SerializedAgentToolRunResult):
+        return pending._state
+    return _approval_owner_state(pending, read_only=True)
 
 
 class _SerializedAgentToolRunResult:
@@ -5603,16 +5783,15 @@ def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[M
             isinstance(item, Mapping) and item.get("type") in {"program", "program_output"}
             for item in output
         )
-        model_response = ModelResponse(
+        model_response = ModelResponse._from_provider_output(
             usage=usage,
-            output=[] if has_program_output else output,
+            output=output,
+            restored_program_output=has_program_output,
             response_id=response_id,
             request_id=request_id,
             checkpoint_reason=resp_data.get("checkpoint_reason"),
             end_turn=resp_data.get("end_turn"),
         )
-        if has_program_output:
-            model_response.output = cast(list[TResponseOutputItem], output)
         result.append(model_response)
 
     return result

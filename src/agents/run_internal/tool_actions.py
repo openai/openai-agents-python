@@ -44,7 +44,9 @@ from ..util._approvals import evaluate_needs_approval_setting
 from ..util._asyncio_tasks import gather_with_cancel
 from ..util._custom_data import maybe_extract_custom_data
 from .items import apply_patch_rejection_item, shell_rejection_item
+from .run_cancellation import _raise_if_stopped, _require_tool_output
 from .tool_execution import (
+    _commit_tool_refusal,
     coerce_apply_patch_operations,
     coerce_shell_call,
     extract_apply_patch_call_id,
@@ -59,8 +61,10 @@ from .tool_execution import (
     resolve_approval_rejection_message,
     resolve_approval_status,
     run_native_tool_post_invoke,
+    run_tool_start_hooks,
     serialize_shell_output,
     truncate_shell_outputs,
+    validate_tool_settings,
     with_tool_function_span,
 )
 
@@ -127,22 +131,20 @@ class ComputerAction:
                     cls._get_trace_input_payload(action.tool_call)
                 )
 
+            _raise_if_stopped()
             computer = await resolve_computer(
                 tool=action.computer_tool, run_context=context_wrapper
             )
             agent_hooks = agent.hooks
+            _raise_if_stopped()
             context_wrapper._mark_tool_invocation_executed(
                 action.tool_call,
                 tool_name=action.computer_tool.name,
             )
-            await gather_with_cancel(
-                hooks.on_tool_start(context_wrapper, agent, action.computer_tool),
-                (
-                    agent_hooks.on_tool_start(context_wrapper, agent, action.computer_tool)
-                    if agent_hooks is not None
-                    else _coro.noop_coroutine()
-                ),
+            await run_tool_start_hooks(
+                hooks, agent_hooks, context_wrapper, agent, action.computer_tool
             )
+            validate_tool_settings(agent, config)
 
             try:
                 output = await cls._execute_action_and_capture(computer, action.tool_call)
@@ -209,7 +211,9 @@ class ComputerAction:
                     ),
                 )
 
-            await run_native_tool_post_invoke(finalize_output(), sibling_category_failure)
+            await run_native_tool_post_invoke(
+                finalize_output(), sibling_category_failure, span=span
+            )
 
             if span is not None and config.trace_include_sensitive_data:
                 span.span_data.output = image_url
@@ -229,6 +233,7 @@ class ComputerAction:
         """Execute computer actions (sync or async drivers) and return the final screenshot."""
 
         async def maybe_call(method_name: str, *args: Any, **kwargs: Any) -> Any:
+            _raise_if_stopped()
             method = getattr(computer, method_name, None)
             if method is None or not callable(method):
                 raise ModelBehaviorError(f"Computer driver missing method {method_name}")
@@ -238,7 +243,9 @@ class ComputerAction:
                 kwargs=kwargs,
             )
             result = method(*args, **filtered_kwargs)
-            return await result if inspect.isawaitable(result) else result
+            value = await result if inspect.isawaitable(result) else result
+            _require_tool_output()
+            return value
 
         last_action_was_screenshot = False
         last_screenshot_result: Any = None
@@ -415,25 +422,23 @@ class LocalShellAction:
     ) -> RunItem:
         """Run a local shell tool call and wrap the result as a ToolCallOutputItem."""
         agent_hooks = agent.hooks
-        context_wrapper._mark_tool_invocation_executed(
+        _raise_if_stopped()
+        with context_wrapper._mark_tool_invocation_executed(
             call.tool_call,
             tool_name=call.local_shell_tool.name,
-        )
-        await gather_with_cancel(
-            hooks.on_tool_start(context_wrapper, agent, call.local_shell_tool),
-            (
-                agent_hooks.on_tool_start(context_wrapper, agent, call.local_shell_tool)
-                if agent_hooks is not None
-                else _coro.noop_coroutine()
-            ),
-        )
+        ):
+            await run_tool_start_hooks(
+                hooks, agent_hooks, context_wrapper, agent, call.local_shell_tool
+            )
+            validate_tool_settings(agent, config)
 
-        request = LocalShellCommandRequest(
-            ctx_wrapper=context_wrapper,
-            data=call.tool_call,
-        )
-        output = call.local_shell_tool.executor(request)
-        result = await output if inspect.isawaitable(output) else output
+            _raise_if_stopped()
+            request = LocalShellCommandRequest(
+                ctx_wrapper=context_wrapper,
+                data=call.tool_call,
+            )
+            output = call.local_shell_tool.executor(request)
+            result = await output if inspect.isawaitable(output) else output
 
         raw_payload: dict[str, Any] = {
             "type": "local_shell_call_output",
@@ -459,7 +464,7 @@ class LocalShellAction:
                 ),
             )
 
-        await run_native_tool_post_invoke(finalize_output(), sibling_category_failure)
+        await run_native_tool_post_invoke(finalize_output(), sibling_category_failure, span=None)
 
         return output_item
 
@@ -501,6 +506,7 @@ class ShellAction:
                 current_invocation=current_item,
             )
             if approval_status is None:
+                _raise_if_stopped()
                 needs_approval_result = await evaluate_needs_approval_setting(
                     shell_tool.needs_approval,
                     context_wrapper,
@@ -538,109 +544,113 @@ class ShellAction:
                     call_id=shell_call.call_id,
                     existing_pending=current_item,
                 )
-                return shell_rejection_item(
+                refusal = shell_rejection_item(
                     agent,
                     shell_call.call_id,
                     tool_call=call.tool_call,
                     rejection_message=rejection_message,
                 )
+                return _commit_tool_refusal(refusal, tool_output_committer)
 
             if call._validate_binding is not None:
                 call._validate_binding()
-            context_wrapper._mark_tool_invocation_executed(
+            _raise_if_stopped()
+            with context_wrapper._mark_tool_invocation_executed(
                 call.tool_call,
                 tool_name=shell_tool.name,
-            )
-            await gather_with_cancel(
-                hooks.on_tool_start(context_wrapper, agent, shell_tool),
-                (
-                    agent_hooks.on_tool_start(context_wrapper, agent, shell_tool)
-                    if agent_hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
-            if call._validate_binding is not None:
-                call._validate_binding()
-            request = ShellCommandRequest(ctx_wrapper=context_wrapper, data=shell_call)
-            status: Literal["completed", "failed"] = "completed"
-            output_text = ""
-            shell_output_payload: list[dict[str, Any]] | None = None
-            provider_meta: dict[str, Any] | None = None
-            max_output_length: int | None = None
-            requested_max_output_length = normalize_max_output_length(
-                shell_call.action.max_output_length
-            )
-
-            try:
-                executor = call.shell_tool.executor
-                if executor is None:
-                    raise ModelBehaviorError("Shell tool has no local executor configured.")
-                executor_result = executor(request)
-                result = (
-                    await executor_result
-                    if inspect.isawaitable(executor_result)
-                    else executor_result
+            ):
+                await run_tool_start_hooks(hooks, agent_hooks, context_wrapper, agent, shell_tool)
+                validate_tool_settings(agent, config)
+                if call._validate_binding is not None:
+                    call._validate_binding()
+                _raise_if_stopped()
+                request = ShellCommandRequest(ctx_wrapper=context_wrapper, data=shell_call)
+                status: Literal["completed", "failed"] = "completed"
+                output_text = ""
+                shell_output_payload: list[dict[str, Any]] | None = None
+                provider_meta: dict[str, Any] | None = None
+                max_output_length: int | None = None
+                requested_max_output_length = normalize_max_output_length(
+                    shell_call.action.max_output_length
                 )
 
-                if isinstance(result, ShellResult):
-                    normalized = [normalize_shell_output(entry) for entry in result.output]
-                    result_max_output_length = normalize_max_output_length(result.max_output_length)
-                    if result_max_output_length is None:
-                        max_output_length = requested_max_output_length
-                    elif requested_max_output_length is None:
-                        max_output_length = result_max_output_length
-                    else:
-                        max_output_length = min(
-                            result_max_output_length, requested_max_output_length
+                try:
+                    executor = call.shell_tool.executor
+                    if executor is None:
+                        raise ModelBehaviorError("Shell tool has no local executor configured.")
+                    executor_result = executor(request)
+                    result = (
+                        await executor_result
+                        if inspect.isawaitable(executor_result)
+                        else executor_result
+                    )
+                    _require_tool_output()
+
+                    if isinstance(result, ShellResult):
+                        normalized = [normalize_shell_output(entry) for entry in result.output]
+                        result_max_output_length = normalize_max_output_length(
+                            result.max_output_length
                         )
-                    if max_output_length is not None:
-                        normalized = truncate_shell_outputs(normalized, max_output_length)
-                    output_text = render_shell_outputs(normalized)
-                    if max_output_length is not None:
-                        output_text = output_text[:max_output_length]
-                    shell_output_payload = [serialize_shell_output(entry) for entry in normalized]
-                    provider_meta = dict(result.provider_data or {})
-                else:
-                    output_text = str(result)
+                        if result_max_output_length is None:
+                            max_output_length = requested_max_output_length
+                        elif requested_max_output_length is None:
+                            max_output_length = result_max_output_length
+                        else:
+                            max_output_length = min(
+                                result_max_output_length, requested_max_output_length
+                            )
+                        if max_output_length is not None:
+                            normalized = truncate_shell_outputs(normalized, max_output_length)
+                        output_text = render_shell_outputs(normalized)
+                        if max_output_length is not None:
+                            output_text = output_text[:max_output_length]
+                        shell_output_payload = [
+                            serialize_shell_output(entry) for entry in normalized
+                        ]
+                        provider_meta = dict(result.provider_data or {})
+                    else:
+                        output_text = str(result)
+                        if requested_max_output_length is not None:
+                            max_output_length = requested_max_output_length
+                            output_text = output_text[:max_output_length]
+                except Exception as exc:
+                    status = "failed"
+                    output_text = format_shell_error(exc)
+                    trace_error = get_trace_tool_error(
+                        trace_include_sensitive_data=config.trace_include_sensitive_data,
+                        error_message=output_text,
+                    )
+                    if span is not None:
+                        span.set_error(
+                            SpanError(
+                                message="Error running tool",
+                                data={
+                                    "tool_name": shell_tool.name,
+                                    "error": trace_error,
+                                },
+                            )
+                        )
                     if requested_max_output_length is not None:
                         max_output_length = requested_max_output_length
                         output_text = output_text[:max_output_length]
-            except Exception as exc:
-                status = "failed"
-                output_text = format_shell_error(exc)
-                trace_error = get_trace_tool_error(
-                    trace_include_sensitive_data=config.trace_include_sensitive_data,
-                    error_message=output_text,
+                    log_tool_action_error("Shell executor failed", exc)
+
+                raw_entries: list[dict[str, Any]] | None = None
+                if shell_output_payload is not None:
+                    raw_entries = shell_output_payload
+                elif output_text:
+                    raw_entries = [
+                        {
+                            "stdout": output_text,
+                            "stderr": "",
+                            "status": status,
+                            "outcome": "success" if status == "completed" else "failure",
+                        }
+                    ]
+
+                structured_output = (
+                    normalize_shell_output_entries(raw_entries) if raw_entries else []
                 )
-                if span is not None:
-                    span.set_error(
-                        SpanError(
-                            message="Error running tool",
-                            data={
-                                "tool_name": shell_tool.name,
-                                "error": trace_error,
-                            },
-                        )
-                    )
-                if requested_max_output_length is not None:
-                    max_output_length = requested_max_output_length
-                    output_text = output_text[:max_output_length]
-                log_tool_action_error("Shell executor failed", exc)
-
-            raw_entries: list[dict[str, Any]] | None = None
-            if shell_output_payload is not None:
-                raw_entries = shell_output_payload
-            elif output_text:
-                raw_entries = [
-                    {
-                        "stdout": output_text,
-                        "stderr": "",
-                        "status": status,
-                        "outcome": "success" if status == "completed" else "failure",
-                    }
-                ]
-
-            structured_output = normalize_shell_output_entries(raw_entries) if raw_entries else []
 
             raw_item: dict[str, Any] = {
                 "type": "shell_call_output",
@@ -677,7 +687,9 @@ class ShellAction:
                     ),
                 )
 
-            await run_native_tool_post_invoke(finalize_output(), sibling_category_failure)
+            await run_native_tool_post_invoke(
+                finalize_output(), sibling_category_failure, span=span
+            )
 
             if span is not None and config.trace_include_sensitive_data:
                 span.span_data.output = output_text
@@ -739,6 +751,7 @@ class CustomToolAction:
                 current_invocation=current_item,
             )
             if approval_status is None:
+                _raise_if_stopped()
                 needs_approval_result = await evaluate_needs_approval_setting(
                     custom_tool.runtime_needs_approval(), context_wrapper, tool_input, call_id
                 )
@@ -773,7 +786,7 @@ class CustomToolAction:
                     call_id=call_id,
                     existing_pending=current_item,
                 )
-                return cls._tool_output_item(
+                refusal = cls._tool_output_item(
                     agent,
                     call_id,
                     rejection_message,
@@ -783,41 +796,39 @@ class CustomToolAction:
                         tool_call=call.tool_call,
                     ),
                 )
+                return _commit_tool_refusal(refusal, tool_output_committer)
 
-            context_wrapper._mark_tool_invocation_executed(
+            _raise_if_stopped()
+            with context_wrapper._mark_tool_invocation_executed(
                 call.tool_call,
                 tool_name=custom_tool.name,
-            )
-            await gather_with_cancel(
-                hooks.on_tool_start(tool_context, agent, custom_tool),
-                (
-                    agent_hooks.on_tool_start(tool_context, agent, custom_tool)
-                    if agent_hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
+            ):
+                await run_tool_start_hooks(hooks, agent_hooks, tool_context, agent, custom_tool)
+                validate_tool_settings(agent, config)
 
-            try:
-                result = custom_tool.on_invoke_tool(tool_context, tool_input)
-                result = await result if inspect.isawaitable(result) else result
-                output_text = cls._normalize_output(result)
-            except Exception as exc:
-                output_text = format_shell_error(exc)
-                trace_error = get_trace_tool_error(
-                    trace_include_sensitive_data=config.trace_include_sensitive_data,
-                    error_message=output_text,
-                )
-                if span is not None:
-                    span.set_error(
-                        SpanError(
-                            message="Error running tool",
-                            data={
-                                "tool_name": custom_tool.name,
-                                "error": trace_error,
-                            },
-                        )
+                try:
+                    _raise_if_stopped()
+                    result = custom_tool.on_invoke_tool(tool_context, tool_input)
+                    result = await result if inspect.isawaitable(result) else result
+                    _require_tool_output()
+                    output_text = cls._normalize_output(result)
+                except Exception as exc:
+                    output_text = format_shell_error(exc)
+                    trace_error = get_trace_tool_error(
+                        trace_include_sensitive_data=config.trace_include_sensitive_data,
+                        error_message=output_text,
                     )
-                log_tool_action_error("Custom tool failed", exc)
+                    if span is not None:
+                        span.set_error(
+                            SpanError(
+                                message="Error running tool",
+                                data={
+                                    "tool_name": custom_tool.name,
+                                    "error": trace_error,
+                                },
+                            )
+                        )
+                    log_tool_action_error("Custom tool failed", exc)
 
             raw_item = cls._raw_tool_output_item(
                 call_id,
@@ -857,7 +868,9 @@ class CustomToolAction:
                     ),
                 )
 
-            await run_native_tool_post_invoke(finalize_output(), sibling_category_failure)
+            await run_native_tool_post_invoke(
+                finalize_output(), sibling_category_failure, span=span
+            )
 
             if span is not None and config.trace_include_sensitive_data:
                 span.span_data.output = output_text
@@ -957,6 +970,7 @@ class ApplyPatchAction:
             needs_approval_result = False
             if approval_status is None:
                 for operation in operations:
+                    _raise_if_stopped()
                     needs_approval_result = await evaluate_needs_approval_setting(
                         apply_patch_tool.needs_approval, context_wrapper, operation, call_id
                     )
@@ -991,79 +1005,79 @@ class ApplyPatchAction:
                     call_id=call_id,
                     existing_pending=current_item,
                 )
-                return apply_patch_rejection_item(
+                refusal = apply_patch_rejection_item(
                     agent,
                     call_id,
                     tool_call=call.tool_call,
                     output_type="apply_patch_call_output",
                     rejection_message=rejection_message,
                 )
+                return _commit_tool_refusal(refusal, tool_output_committer)
 
             if call._validate_binding is not None:
                 call._validate_binding()
-            context_wrapper._mark_tool_invocation_executed(
+            _raise_if_stopped()
+            with context_wrapper._mark_tool_invocation_executed(
                 call.tool_call,
                 tool_name=apply_patch_tool.name,
-            )
-            await gather_with_cancel(
-                hooks.on_tool_start(context_wrapper, agent, apply_patch_tool),
-                (
-                    agent_hooks.on_tool_start(context_wrapper, agent, apply_patch_tool)
-                    if agent_hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
-
-            if call._validate_binding is not None:
-                call._validate_binding()
-            status: Literal["completed", "failed"] = "completed"
-            output_text = ""
-
-            try:
-                operation_outputs: list[str] = []
-                editor = apply_patch_tool.editor
-                for operation in operations:
-                    if call._validate_binding is not None:
-                        call._validate_binding()
-                    if operation.type == "create_file":
-                        result = editor.create_file(operation)
-                    elif operation.type == "update_file":
-                        result = editor.update_file(operation)
-                    elif operation.type == "delete_file":
-                        result = editor.delete_file(operation)
-                    else:  # pragma: no cover - validated in coerce_apply_patch_operations
-                        raise ModelBehaviorError(
-                            f"Unsupported apply_patch operation: {operation.type}"
-                        )
-
-                    awaited = await result if inspect.isawaitable(result) else result
-                    normalized = normalize_apply_patch_result(awaited)
-                    if normalized is not None:
-                        if normalized.status == "failed":
-                            status = "failed"
-                        elif normalized.status == "completed" and status != "failed":
-                            status = "completed"
-                        if normalized.output:
-                            operation_outputs.append(normalized.output)
-                output_text = "\n".join(operation_outputs)
-            except Exception as exc:
-                status = "failed"
-                output_text = "\n".join([*operation_outputs, format_shell_error(exc)])
-                trace_error = get_trace_tool_error(
-                    trace_include_sensitive_data=config.trace_include_sensitive_data,
-                    error_message=output_text,
+            ):
+                await run_tool_start_hooks(
+                    hooks, agent_hooks, context_wrapper, agent, apply_patch_tool
                 )
-                if span is not None:
-                    span.set_error(
-                        SpanError(
-                            message="Error running tool",
-                            data={
-                                "tool_name": apply_patch_tool.name,
-                                "error": trace_error,
-                            },
-                        )
+                validate_tool_settings(agent, config)
+
+                if call._validate_binding is not None:
+                    call._validate_binding()
+                status: Literal["completed", "failed"] = "completed"
+                output_text = ""
+
+                try:
+                    operation_outputs: list[str] = []
+                    editor = apply_patch_tool.editor
+                    for operation in operations:
+                        if call._validate_binding is not None:
+                            call._validate_binding()
+                        _raise_if_stopped()
+                        if operation.type == "create_file":
+                            result = editor.create_file(operation)
+                        elif operation.type == "update_file":
+                            result = editor.update_file(operation)
+                        elif operation.type == "delete_file":
+                            result = editor.delete_file(operation)
+                        else:  # pragma: no cover - validated in coerce_apply_patch_operations
+                            raise ModelBehaviorError(
+                                f"Unsupported apply_patch operation: {operation.type}"
+                            )
+
+                        awaited = await result if inspect.isawaitable(result) else result
+                        _require_tool_output()
+                        normalized = normalize_apply_patch_result(awaited)
+                        if normalized is not None:
+                            if normalized.status == "failed":
+                                status = "failed"
+                            elif normalized.status == "completed" and status != "failed":
+                                status = "completed"
+                            if normalized.output:
+                                operation_outputs.append(normalized.output)
+                    output_text = "\n".join(operation_outputs)
+                except Exception as exc:
+                    status = "failed"
+                    output_text = "\n".join([*operation_outputs, format_shell_error(exc)])
+                    trace_error = get_trace_tool_error(
+                        trace_include_sensitive_data=config.trace_include_sensitive_data,
+                        error_message=output_text,
                     )
-                log_tool_action_error("Apply patch editor failed", exc)
+                    if span is not None:
+                        span.set_error(
+                            SpanError(
+                                message="Error running tool",
+                                data={
+                                    "tool_name": apply_patch_tool.name,
+                                    "error": trace_error,
+                                },
+                            )
+                        )
+                    log_tool_action_error("Apply patch editor failed", exc)
 
             raw_item: dict[str, Any] = {
                 "type": "apply_patch_call_output",
@@ -1109,7 +1123,9 @@ class ApplyPatchAction:
                     ),
                 )
 
-            await run_native_tool_post_invoke(finalize_output(), sibling_category_failure)
+            await run_native_tool_post_invoke(
+                finalize_output(), sibling_category_failure, span=span
+            )
 
             if span is not None and config.trace_include_sensitive_data:
                 span.span_data.output = output_text

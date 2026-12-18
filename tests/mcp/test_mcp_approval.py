@@ -16,6 +16,7 @@ from agents import (
     ToolInputGuardrailData,
 )
 from agents.exceptions import AgentsException, UserError
+from agents.run_internal.run_cancellation import _run_with_cancellation
 from agents.run_state import RunState
 from agents.testing import ModelStep, ScriptedModel
 from agents.tool_guardrails import tool_input_guardrail
@@ -1854,3 +1855,62 @@ async def test_approved_mcp_transport_failure_retains_private_diagnostics(
         assert secret not in rendered
     session.call_tool.assert_awaited_once()
     assert "may already have completed" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["server_policy", "metadata", "queued_call"])
+async def test_stop_before_local_mcp_dispatch(stage: str) -> None:
+    ready, release = asyncio.Event(), asyncio.Event()
+    policies: list[str] = []
+
+    async def server_policy(*args: object) -> bool:
+        if stage == "server_policy":
+            ready.set()
+            await release.wait()
+        return False
+
+    def agent_policy(*args: object) -> bool:
+        policies.append("agent")
+        return False
+
+    async def resolve_meta(*args: object) -> dict[str, str]:
+        if stage == "metadata":
+            ready.set()
+            await release.wait()
+        elif stage == "queued_call" and not release.is_set():
+            # Queue the stop ahead of the server task without yielding to the waiter.
+            task.cancel()
+        return {"key": "value"}
+
+    server = FakeMCPServer(require_approval=server_policy, tool_meta_resolver=resolve_meta)
+    server.add_tool("add", {"type": "object", "properties": {}})
+
+    async def run() -> str:
+        model = ScriptedModel()
+        queue_function_call_and_text(
+            model, get_function_tool_call("add", "{}"), followup=[get_text_message("done")]
+        )
+        agent = Agent(
+            name="TestAgent",
+            model=model,
+            mcp_servers=[server],
+            mcp_config={"tool_needs_approval": agent_policy},
+        )
+        return (await Runner.run(agent, "call add")).final_output
+
+    task = asyncio.create_task(_run_with_cancellation(run))
+    if stage != "queued_call":
+        await asyncio.wait_for(ready.wait(), 5)
+        task.cancel()
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert policies == ([] if stage == "server_policy" else ["agent"])
+    assert server.tool_calls == []
+
+    release.set()
+    policies.clear()
+    assert await _run_with_cancellation(run) == "done"
+    assert policies == ["agent"]
+    assert server.tool_calls == ["add"]
+    assert server.tool_metas == [{"key": "value"}]
