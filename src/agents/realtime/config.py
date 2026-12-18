@@ -279,7 +279,25 @@ class RealtimeModelTracingConfig(TypedDict):
     """Additional metadata to include with the trace."""
 
 
-class RealtimeRunConfig(TypedDict):
+# With postponed annotations, NotRequired alone can add the new key to
+# __required_keys__. Keep existing runtime metadata intact for config readers.
+class _RealtimeAudioLimit(TypedDict, total=False):
+    max_buffered_audio_bytes: NotRequired[int | None]
+    """Limit how many bytes of unread output audio a `RealtimeSession` can queue.
+
+    Set a positive integer in the runner's `config`. Omit it or use `None` for no limit.
+    The session counts both the base64 text in raw server events and the decoded audio.
+    The raw model event and the playback event share the decoded bytes, so they count once.
+    This limit excludes other events, history, transport buffers and audio your app has read.
+
+    If the next chunk would exceed the limit, the session discards all pending events
+    and starts closing. Entering or reading the session raises `BufferError` unless an
+    earlier error takes precedence. Let pending sends finish before reusing the model.
+    Check the outcome of any tool calls before retrying them.
+    """
+
+
+class RealtimeRunConfig(_RealtimeAudioLimit):
     """Configuration for running a realtime agent session."""
 
     model_settings: NotRequired[RealtimeSessionModelSettings]
