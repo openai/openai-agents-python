@@ -30,6 +30,35 @@ Use `Agent.as_tool()` when the original agent should stay in control and receive
 
 See the [`agents_as_tools.py`](./agents_as_tools.py) file for an example of this. See the [`agents_as_tools_streaming.py`](./agents_as_tools_streaming.py) file for a streaming variant that taps into nested agent events via `on_stream`. See the [`agents_as_tools_structured.py`](./agents_as_tools_structured.py) file for a structured-input variant using `Agent.as_tool()` parameters.
 
+## Background subagents
+
+Use [background_agents.py](./background_agents.py) when the supervisor needs to keep answering while another agent works. Run `uv run python examples/agent_patterns/background_agents.py` without an API key. The demo uses scripted models and a simulated player. Billing finishes during an upgrade reply. The assistant finishes that reply, then explains the charge without another user message.
+
+```python
+from agents.extensions import background
+
+await background.run_chat(
+    supervisor,
+    subagents=[billing],
+    session=session,
+    incoming=incoming,
+    send_text=channel.send_text,
+    finish_reply=channel.finish_reply,
+    max_tasks=4,
+)
+```
+
+Open one chat per authenticated session. Keep `incoming` open between messages. On exit, the SDK closes that iterator if it supports `aclose()`. The SDK streams fragments marked as the final answer. For other replies or when guardrails apply, it sends the complete answer. It awaits `finish_reply()` before starting the next turn. For voice, the example's `SpokenReplies` assembles each reply. In its `speak` callback, wait for the listener's player to acknowledge the last audio. Raise on delivery failure. Cancel the chat on disconnect.
+
+Different specialists can work at the same time. Each can have one pending task, including a result waiting for playback to end. The supervisor starts or cancels work by agent name. Cancellation suppresses the pending reply and requests local cancellation. Remote work may continue. `max_tasks` limits total starts for this chat, including cancelled tasks.
+
+When a task finishes, the supervisor gets a turn with only `read_background_result`. The SDK waits for the result read and output checks to pass before sending that reply. The session can save a reply before delivery. Closing the chat cancels local work. Reopening the session restores saved history but cannot resume unfinished tasks or redeliver missed replies.
+
+- Use plain text agents and async, read-only function tools. Bind each tool to the signed-in account. Specialists share the app's context, run configuration and tracing policy. They receive their assignment without the supervisor's history.
+- Use clients that honor cancellation. Set deadlines on network clients and channel writes. Leave the tool's `timeout` and `ModelSettings.timeout` unset. A second deadline can interrupt cleanup. A blocking call in a thread can outlive the chat.
+- Leave hooks, handoffs, MCP servers, `RunConfig.sandbox` and `RunConfig.call_model_input_filter` unset. Use named model settings. Explicit `extra_body` and `extra_args` can replace the input, so the SDK rejects them. For a provider-prefixed model or a custom provider's default model, pass `model_settings=ModelSettings()` on the agent. Custom providers must honor the supplied settings, input and tools.
+- Exclude hosted MCP approvals from saved history. Replaying an approval can start remote work. The SDK blocks these approvals in model requests, but input guardrails can see history before that check.
+
 ## Forcing tool use
 
 In [`forcing_tool_use.py`](./forcing_tool_use.py), the agent must call `get_weather` on the first turn. By default, the SDK resets tool choice after the lookup so the model can answer without another call. Use `-t first_tool` to return the weather data directly or `-t custom` to format it in Python.
