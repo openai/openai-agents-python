@@ -409,8 +409,8 @@ def checkpoint_reason(
             if item.call_id not in clocks:
                 return None
             clocks.remove(item.call_id)
-        elif item.type == "compaction":
-            # Compaction can finish just before the deadline expires.
+        elif item.type in {"reasoning", "compaction"}:
+            # A saved checkpoint may resume without the provider response ID.
             if not getattr(item, "encrypted_content", None):
                 return None
         elif getattr(item, "type", None) == "configuration_update":

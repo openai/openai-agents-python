@@ -962,6 +962,8 @@ class LitellmConverter:
             [
                 LitellmConverter.convert_tool_call_to_openai(tool, model=model)
                 for tool in message.tool_calls
+                # Match the Chat Completions converter's default handling of custom calls.
+                if isinstance(tool, litellm.types.utils.ChatCompletionMessageToolCall)
             ]
             if message.tool_calls
             else None
@@ -989,8 +991,8 @@ class LitellmConverter:
                     block_dict: dict[str, Any] = {}
                     if hasattr(block, "__dict__"):
                         block_dict = dict(block.__dict__.items())
-                    elif hasattr(block, "model_dump"):
-                        block_dict = block.model_dump()
+                    elif callable(model_dump := getattr(block, "model_dump", None)):
+                        block_dict = cast(dict[str, Any], model_dump())
                     else:
                         # Last resort: convert to string representation
                         block_dict = {"thinking": str(block)}

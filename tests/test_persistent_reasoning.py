@@ -26,7 +26,6 @@ from agents import (
     CustomTool,
     GuardrailFunctionOutput,
     InputGuardrailTripwireTriggered,
-    ItemHelpers,
     MaxTurnsExceeded,
     Model,
     ModelBehaviorError,
@@ -1926,6 +1925,7 @@ async def test_native_settings_pause_for_manual_renewal(
         "missing_time",
         "missing_clock_output",
         "missing_reasoning_summary",
+        "missing_encrypted_reasoning",
         "missing_message_id",
         "missing_annotations",
         "missing_compaction_id",
@@ -1953,6 +1953,8 @@ async def test_unrelated_or_unsafe_incomplete_responses_still_raise(
         payload["output"][-1].pop("output")
     if case == "missing_reasoning_summary":
         payload["output"][2].pop("summary")
+    if case == "missing_encrypted_reasoning":
+        payload["output"][2].pop("encrypted_content")
     if case == "missing_message_id":
         payload["output"][3].pop("id")
     if case == "missing_annotations":
@@ -1986,7 +1988,11 @@ async def test_unrelated_or_unsafe_incomplete_responses_still_raise(
             await _run(
                 agent
                 if case == "ordinary"
-                else agent.clone(model_settings={"persistent_reasoning": True}),
+                else agent.clone(
+                    model_settings={"persistent_reasoning": True, "store": False}
+                    if case == "missing_encrypted_reasoning"
+                    else {"persistent_reasoning": True}
+                ),
                 "Check",
                 stream,
             )
@@ -3114,13 +3120,7 @@ async def test_compaction_format_echo_preserves_wire_keys(stream: bool, mode: st
     assert [item for item in requests[1]["input"] if item.get("id") == "cu"] == [echo]
     assert [item for item in result.to_input_list() if item.get("id") == "cu"] == [echo]
 
-    # The normalized output is valid input to the same typed helpers as a plain response.
+    # Keep the provider-specific echo out of the released output type while preserving replay.
     response = result.raw_responses[0]
-    step = ModelStep(output=response.output)
-    assert [
-        ItemHelpers.extract_text(item)
-        for item in response.output
-        if item.type == "configuration_update"
-    ] == [None]
-    replayed = await Runner.run(Agent(name="Replay", model=ScriptedModel([step])), "Check")
-    assert replayed.raw_responses[0].to_input_items()[1] == echo
+    assert all(getattr(item, "id", None) != "cu" for item in response.output)
+    assert response.to_input_items()[1] == echo

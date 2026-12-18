@@ -1923,13 +1923,8 @@ async def test_cloudflare_hydrate_rejects_unsafe_tar() -> None:
     assert not any(c["method"] == "POST" and "/hydrate" in c["url"] for c in fake_http.calls)
 
 
-def test_cloudflare_runtime_helpers_returns_resolve_helper() -> None:
-    """Verify that _runtime_helpers() includes the workspace path resolver."""
-    from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER
-
+def test_cloudflare_runtime_helper_cache_key_matches_sandbox_id() -> None:
     sess = _make_session()
-    helpers = sess._runtime_helpers()
-    assert RESOLVE_WORKSPACE_PATH_HELPER in helpers
     assert sess._current_runtime_helper_cache_key() == sess.state.sandbox_id
 
 

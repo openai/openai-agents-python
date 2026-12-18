@@ -560,6 +560,7 @@ def test_live_configuration_advertises_the_specialist_and_hosted_web_search() ->
     config = session_config()
     backend = config["delegation"]["responses"]
     assert config["delegation"]["type"] == "responses"
+    assert backend["model"] == "gpt-6-luna"
     assert backend["parallel_tool_calls"] is False
     assert backend["tools"][0]["name"] == "ask_order_agent"
     assert backend["tools"][0]["parameters"]["required"] == ["request"]

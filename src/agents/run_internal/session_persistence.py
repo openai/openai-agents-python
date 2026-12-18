@@ -768,7 +768,7 @@ def resumed_turn_items(
     """Order this attempt's pending outputs and preserve previously published history."""
     boundary = _current_response_boundary((), run_state._last_processed_response, run_state)
     call_positions: dict[str, int] = {}
-    for index, output in enumerate(turn_result.model_response.output):
+    for index, output in enumerate(turn_result.model_response._ordered_output()):
         if (call_id := extract_tool_call_id(output)) is not None:
             call_positions.setdefault(call_id, index)
     generated_items = list(turn_result.pre_step_items) + list(turn_result.new_step_items)

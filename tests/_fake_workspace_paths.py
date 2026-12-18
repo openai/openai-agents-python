@@ -5,6 +5,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_COMMAND
+
 
 @dataclass(frozen=True)
 class FakeResolveWorkspaceResult:
@@ -23,8 +25,8 @@ def resolve_fake_workspace_path(
     helper_index = next(
         (
             index
-            for index, token in enumerate(tokens)
-            if token.startswith("/tmp/openai-agents/bin/resolve-workspace-path-")
+            for index in range(3, len(tokens))
+            if tuple(tokens[index - 3 : index + 1]) == RESOLVE_WORKSPACE_PATH_COMMAND
         ),
         None,
     )

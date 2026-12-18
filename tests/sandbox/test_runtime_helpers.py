@@ -8,7 +8,7 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from agents.sandbox.session.runtime_helpers import (
-    RESOLVE_WORKSPACE_PATH_HELPER,
+    RESOLVE_WORKSPACE_PATH_COMMAND,
     WORKSPACE_FINGERPRINT_HELPER,
     RuntimeHelperScript,
 )
@@ -17,13 +17,6 @@ requires_posix_shell = pytest.mark.skipif(
     sys.platform == "win32",
     reason="runtime helper shell script tests require a POSIX shell",
 )
-
-
-def _install_resolve_helper(tmp_path: Path) -> Path:
-    helper_path = tmp_path / "resolve-workspace-path"
-    helper_path.write_text(RESOLVE_WORKSPACE_PATH_HELPER.content, encoding="utf-8")
-    helper_path.chmod(0o755)
-    return helper_path
 
 
 def _install_fingerprint_helper(tmp_path: Path) -> Path:
@@ -128,7 +121,6 @@ def test_workspace_fingerprint_detects_nested_paths_with_excluded_name(tmp_path:
 
 @requires_posix_shell
 def test_resolve_workspace_path_helper_allows_extra_root_symlink_target(tmp_path: Path) -> None:
-    helper_path = _install_resolve_helper(tmp_path)
     workspace = tmp_path / "workspace"
     extra_root = tmp_path / "tmp"
     workspace.mkdir()
@@ -139,7 +131,7 @@ def test_resolve_workspace_path_helper_allows_extra_root_symlink_target(tmp_path
 
     result = subprocess.run(
         [
-            str(helper_path),
+            *RESOLVE_WORKSPACE_PATH_COMMAND,
             str(workspace),
             str(workspace / "tmp-link" / "result.txt"),
             "0",
@@ -160,7 +152,6 @@ def test_resolve_workspace_path_helper_allows_extra_root_symlink_target(tmp_path
 def test_resolve_workspace_path_helper_rejects_extra_root_when_not_allowed(
     tmp_path: Path,
 ) -> None:
-    helper_path = _install_resolve_helper(tmp_path)
     workspace = tmp_path / "workspace"
     extra_root = tmp_path / "tmp"
     workspace.mkdir()
@@ -171,7 +162,7 @@ def test_resolve_workspace_path_helper_rejects_extra_root_when_not_allowed(
 
     result = subprocess.run(
         [
-            str(helper_path),
+            *RESOLVE_WORKSPACE_PATH_COMMAND,
             str(workspace),
             str(workspace / "tmp-link" / "result.txt"),
             "0",
@@ -190,7 +181,6 @@ def test_resolve_workspace_path_helper_rejects_extra_root_when_not_allowed(
 def test_resolve_workspace_path_helper_rejects_extra_root_symlink_to_root(
     tmp_path: Path,
 ) -> None:
-    helper_path = _install_resolve_helper(tmp_path)
     workspace = tmp_path / "workspace"
     root_alias = tmp_path / "root-alias"
     workspace.mkdir()
@@ -198,7 +188,7 @@ def test_resolve_workspace_path_helper_rejects_extra_root_symlink_to_root(
 
     result = subprocess.run(
         [
-            str(helper_path),
+            *RESOLVE_WORKSPACE_PATH_COMMAND,
             str(workspace),
             "/etc/passwd",
             "0",
@@ -221,7 +211,6 @@ def test_resolve_workspace_path_helper_rejects_extra_root_symlink_to_root(
 def test_resolve_workspace_path_helper_rejects_nested_read_only_extra_grant_on_write(
     tmp_path: Path,
 ) -> None:
-    helper_path = _install_resolve_helper(tmp_path)
     workspace = tmp_path / "workspace"
     extra_root = tmp_path / "tmp"
     protected_root = extra_root / "protected"
@@ -233,7 +222,7 @@ def test_resolve_workspace_path_helper_rejects_nested_read_only_extra_grant_on_w
 
     result = subprocess.run(
         [
-            str(helper_path),
+            *RESOLVE_WORKSPACE_PATH_COMMAND,
             str(workspace),
             str(workspace / "tmp-link" / "protected" / "result.txt"),
             "1",
@@ -259,7 +248,6 @@ def test_resolve_workspace_path_helper_rejects_nested_read_only_extra_grant_on_w
 def test_resolve_workspace_path_helper_allows_nested_read_only_extra_grant_on_read(
     tmp_path: Path,
 ) -> None:
-    helper_path = _install_resolve_helper(tmp_path)
     workspace = tmp_path / "workspace"
     extra_root = tmp_path / "tmp"
     protected_root = extra_root / "protected"
@@ -271,7 +259,7 @@ def test_resolve_workspace_path_helper_allows_nested_read_only_extra_grant_on_re
 
     result = subprocess.run(
         [
-            str(helper_path),
+            *RESOLVE_WORKSPACE_PATH_COMMAND,
             str(workspace),
             str(workspace / "tmp-link" / "protected" / "result.txt"),
             "0",
