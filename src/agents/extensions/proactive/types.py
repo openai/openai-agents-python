@@ -9,23 +9,33 @@ from typing import Annotated, Literal
 
 from pydantic import (
     AfterValidator,
+    AwareDatetime,
     BaseModel,
     ConfigDict,
+    Field,
     NonNegativeInt,
     PositiveInt,
     model_validator,
 )
 
 from ...exceptions import AgentsException, _mark_error_data_redacted
-from ...models._run_context import _CheckedModelError
 
 
-class TurnRejected(_CheckedModelError):
+class TurnRejected(AgentsException):
     """An incomplete, blocked or unapproved run cannot change assistant state."""
 
     def __init__(self, *args: object) -> None:
-        # Keep the rejection intact across agent tools, without retaining run data.
         super().__init__(*args)
+        _mark_error_data_redacted(self)
+
+
+class InferenceError(AgentsException):
+    """The run failed. retryable indicates a transient connection or HTTP error."""
+
+    def __init__(self, message: str, *, retryable: bool, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+        self.status_code = status_code
         _mark_error_data_redacted(self)
 
 
@@ -90,6 +100,12 @@ class Memory(_Record):
     source_id: Id
 
 
+class MemoryMatch(Memory):
+    """An approved preference, or a case note when key is None."""
+
+    key: Id | None
+
+
 class Profile(_Record):
     revision: NonNegativeInt
     notes: dict[Id, Memory]
@@ -133,6 +149,7 @@ class Check(_Record):
     condition: Detail
     supersede_on_reply: bool
     state: CheckState = "pending"
+    interval_seconds: Annotated[int, Field(strict=True, gt=0)] | None = None
 
     @property
     def occurrence_id(self) -> str:
@@ -142,6 +159,13 @@ class Check(_Record):
 class MemoryEdit(_Record):
     key: Id
     value: Detail | None
+
+
+class CaseNote(_Record):
+    """A note approved for this case by the authenticated app."""
+
+    text: Detail
+    independent: Annotated[bool, Field(strict=True)] = False
 
 
 class Changes(_Record):
@@ -161,6 +185,15 @@ class Receipt(_Record):
     memory_keys: tuple[Id, ...]
     check_ids: tuple[Id, ...]
     case_note_saved: bool = False
+
+
+class Observation(_Record):
+    """A quiet finding the app approves for later use on this case."""
+
+    source: Id
+    observed_at: AwareDatetime
+    text: Detail
+    independent: Annotated[bool, Field(strict=True)] = False
 
 
 class Decision(_Record):

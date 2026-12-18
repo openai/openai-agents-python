@@ -47,7 +47,6 @@ from ..exceptions import (
     _is_tool_local_cancellation,
     _mark_error_data_redacted,
     _mark_error_to_drain_stream_events,
-    _raise_preserving_context,
 )
 from ..guardrail import InputGuardrailResult, OutputGuardrailResult
 from ..handoffs import Handoff
@@ -59,8 +58,6 @@ from ..items import (
     ToolApprovalItem,
     TResponseInputItem,
     TResponseStreamEvent,
-    _chat_output_for_replay,
-    _CheckedStreamOutput,
 )
 from ..lifecycle import RunHooks
 from ..logger import (
@@ -76,12 +73,7 @@ from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
-from ..models._run_context import (
-    _CheckedModelError,
-    get_model_response_check,
-    model_run_context,
-    model_run_context_stream,
-)
+from ..models._run_context import model_run_context, model_run_context_stream
 from ..models.fake_id import normalize_response_id
 from ..result import RunResultStreaming
 from ..run_config import ReasoningItemIdPolicy, RunConfig
@@ -105,7 +97,6 @@ from ..tracing.config import include_task_and_turn_spans
 from ..tracing.model_tracing import get_model_tracing_impl
 from ..tracing.span_data import AgentSpanData, TaskSpanData
 from ..usage import (
-    _REQUEST_WITHOUT_USAGE_ATTR,
     Usage,
     _extract_raw_usage_snapshot,
     _requests_for_response_without_usage,
@@ -122,7 +113,7 @@ from .agent_runner_helpers import (
     start_span_usage,
     validate_output_guardrails_with_server_managed_conversation,
 )
-from .agent_tool_configuration import guard_agent_tool_configuration, remember_turn_functions
+from .agent_tool_configuration import guard_agent_tool_configuration
 from .approvals import approvals_from_step
 from .blocked_output import (
     OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT,
@@ -147,8 +138,6 @@ from .error_handlers import (
     validate_handler_final_output,
 )
 from .guardrails import (
-    bind_run_checks,
-    current_dispatch_check,
     input_guardrail_tripwire_triggered_for_stream,
     run_input_guardrails,
     run_input_guardrails_with_queue,
@@ -170,9 +159,7 @@ from .items import (
     run_items_to_input_items,
 )
 from .model_retry import (
-    _close_async_iterator_quietly,
     _StreamAttemptSkipped,
-    add_failed_attempt_usage,
     apply_retry_attempt_usage,
     get_response_with_retry,
     record_failed_attempt_usage_on_error,
@@ -242,8 +229,6 @@ from .tool_use_tracker import (
     serialize_tool_use_tracker,
 )
 from .turn_preparation import (
-    _CheckedModelInput,
-    _has_opaque_history,
     get_all_tools,
     get_handoffs,
     get_model,
@@ -540,7 +525,7 @@ async def _run_output_guardrails_for_stream(
     # already finished, mirroring the non-streamed path.
     completed_results: list[Any] = []
     streamed_result._output_guardrails_task = asyncio.create_task(
-        bind_run_checks(run_output_guardrails)(
+        run_output_guardrails(
             agent.output_guardrails + (run_config.output_guardrails or []),
             agent,
             output,
@@ -624,7 +609,7 @@ async def _finalize_streamed_final_output(
             *streamed_result.output_guardrail_results[:output_guardrail_result_start],
             *sanitized_results,
         ]
-        blocked_message, check_error = await _resolve_output_guardrail_blocked_message(
+        blocked_message = _resolve_output_guardrail_blocked_message(
             exc,
             agent=agent,
             run_config=run_config,
@@ -667,8 +652,6 @@ async def _finalize_streamed_final_output(
                     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
                     return
                 raise safe_error from None
-        if check_error is not None:
-            _raise_preserving_context(check_error, discard_active=True)
         raise
     except Exception as guardrail_error:
         guardrail_error_is_redacted = _is_error_data_redacted(guardrail_error)
@@ -1958,7 +1941,7 @@ async def start_streaming(
 
                 if parallel_guardrails:
                     streamed_result._input_guardrails_task = asyncio.create_task(
-                        bind_run_checks(run_input_guardrails_with_queue)(
+                        run_input_guardrails_with_queue(
                             starting_agent,
                             parallel_guardrails,
                             ItemHelpers.input_to_new_input_list(prepared_turn_input),
@@ -2459,44 +2442,9 @@ async def start_streaming(
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
 
 
-async def _pace_tool_stream(
-    stream: AsyncIterator[TResponseStreamEvent], result: RunResultStreaming, limit: int
-) -> AsyncIterator[TResponseStreamEvent]:
-    """Pause model reads while the nested tool checks queued events for delivery."""
-    try:
-        async for event in stream:
-            yield event
-            # Wait inside the next model pull so deadlines and usage accounting still apply.
-            if (
-                not isinstance(event, ResponseCompletedEvent)
-                and result._event_queue.qsize() >= limit
-            ):
-                await result._wait_for_turn_event_consumption()
-    finally:
-        await _close_async_iterator_quietly(stream)
-
-
-def _stream_usage(response: Response, settings: ModelSettings) -> Usage:
-    # Rebuilding a terminal event from its public fields drops the adapter's
-    # normalized counters and its private marker for a request without usage.
-    check = get_model_response_check(settings)
-    confirmed = check.usage if check is not None and check.response_completed else None
-    if response.usage:
-        usage = _response_usage_to_usage(response.usage)
-        if confirmed is not None and usage.requests == 1 and not usage.request_usage_entries:
-            # Retry accounting mutates its input. Keep explicit adapter breakdowns intact.
-            return copy.deepcopy(confirmed)
-        return usage
-
-    if check is not None and _REQUEST_WITHOUT_USAGE_ATTR not in vars(response):
-        # A same-named JSON extra is not an adapter's request count.
-        return copy.deepcopy(confirmed) if confirmed is not None else Usage()
-    return Usage(requests=_requests_for_response_without_usage(response))
-
-
 @asynccontextmanager
 async def _record_stream_usage_on_error(
-    run_usage: Usage, failed_attempts: list[int], reported_usage: dict[int, Usage], *, checked: bool
+    run_usage: Usage, failed_attempts: list[int], reported_usage: dict[int, Usage]
 ) -> AsyncIterator[None]:
     """Count reported attempts when a stream raises instead of returning a response."""
     try:
@@ -2504,21 +2452,11 @@ async def _record_stream_usage_on_error(
     except BaseException as error:
         retries = failed_attempts[0]
         terminal = reported_usage.get(retries + 1)
-        if (
-            retries
-            and terminal is None
-            and isinstance(error, _CheckedModelError)
-            and error._response_terminal_event
-        ):
-            # The check rejected a failed or incomplete event before the loop could
-            # count its attempts. Match the event path when the provider omitted usage.
-            terminal = Usage()
-        if terminal is not None and (
-            isinstance(error, ModelBehaviorError) or _is_error_data_redacted(error)
-        ):
+        if terminal is not None and isinstance(error, ModelBehaviorError):
             run_usage.add(apply_retry_attempt_usage(terminal, retries, reported_usage))
         else:
-            add_failed_attempt_usage(run_usage, reported_usage, checked=checked)
+            for usage in reported_usage.values():
+                run_usage.add(usage)
         raise
 
 
@@ -2548,7 +2486,22 @@ def _prepare_request_input(
         # A local filter can return one-shot content. Materialize it once for both consumers.
         prepared = ItemHelpers.input_to_new_input_list(prepared)
 
-    opaque = _has_opaque_history(prepared, settings)
+    # Request overrides can supply a different conversation or replace the checked input.
+    extra_args = settings.extra_args or {}
+    overrides = (extra_args, settings.extra_body, extra_args.get("extra_body"))
+    history_keys = {"conversation", "previous_response_id", "input", "messages"}
+    opaque = any(
+        isinstance(body, Mapping) and not history_keys.isdisjoint(body) for body in overrides
+    )
+    # An item reference can omit its type. Its ID names content held on the server.
+    opaque = opaque or any(
+        isinstance(item, Mapping)
+        and (
+            item.get("type") == "item_reference"
+            or (item.get("type") is None and "id" in item and "role" not in item)
+        )
+        for item in prepared
+    )
     if tracker is not None:
         # A later response can inherit an override or reference from any earlier source request.
         # Conflicting versions discarded here also cannot be reconstructed from the local run.
@@ -2595,54 +2548,6 @@ def handoff_input_check(
     return check
 
 
-async def _prepare_turn_tools(
-    bindings: AgentBindings[TContext],
-    hooks: RunHooks[TContext],
-    context_wrapper: RunContextWrapper[TContext],
-    original_input: str | list[TResponseInputItem],
-    should_run_agent_start_hooks: bool,
-) -> list[Tool]:
-    """Start the agent and resolve tools for streamed and non-streamed turns."""
-    public_agent = bindings.public_agent
-    before_dispatch = current_dispatch_check()
-    if before_dispatch is not None:
-        await before_dispatch()
-    try:
-        turn_input = ItemHelpers.input_to_new_input_list(original_input)
-    except Exception:
-        turn_input = []
-    context_wrapper.turn_input = list(turn_input)
-
-    with guard_agent_tool_configuration(public_agent):
-        if should_run_agent_start_hooks:
-            agent_hook_context = AgentHookContext(
-                context=context_wrapper.context,
-                usage=context_wrapper.usage,
-                turn_input=turn_input,
-                tool_input=context_wrapper.tool_input,
-            )
-            context_wrapper._share_tool_state_with(agent_hook_context)
-            await gather_with_cancel(
-                hooks.on_agent_start(agent_hook_context, public_agent),
-                (
-                    public_agent.hooks.on_start(agent_hook_context, public_agent)
-                    if public_agent.hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
-
-            if before_dispatch is not None:
-                await before_dispatch()
-        if before_dispatch is not None:
-            remember_turn_functions(public_agent)
-        all_tools = await get_all_tools(bindings.execution_agent, context_wrapper)
-
-    all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
-    if before_dispatch is not None:
-        await before_dispatch()
-    return all_tools
-
-
 async def run_single_turn_streamed(
     streamed_result: RunResultStreaming,
     bindings: AgentBindings[TContext],
@@ -2685,18 +2590,38 @@ async def run_single_turn_streamed(
         if tripwire_result is not None:
             raise streamed_result._input_guardrail_tripwire(tripwire_result)
 
-    all_tools = await _prepare_turn_tools(
-        bindings, hooks, context_wrapper, streamed_result.input, should_run_agent_start_hooks
-    )
+    try:
+        turn_input = ItemHelpers.input_to_new_input_list(streamed_result.input)
+    except Exception:
+        turn_input = []
+    context_wrapper.turn_input = list(turn_input)
+
+    with guard_agent_tool_configuration(public_agent):
+        if should_run_agent_start_hooks:
+            agent_hook_context = AgentHookContext(
+                context=context_wrapper.context,
+                usage=context_wrapper.usage,
+                turn_input=turn_input,
+                tool_input=context_wrapper.tool_input,
+            )
+            context_wrapper._share_tool_state_with(agent_hook_context)
+            await gather_with_cancel(
+                hooks.on_agent_start(agent_hook_context, public_agent),
+                (
+                    public_agent.hooks.on_start(agent_hook_context, public_agent)
+                    if public_agent.hooks is not None
+                    else _coro.noop_coroutine()
+                ),
+            )
+
+        all_tools = await get_all_tools(execution_agent, context_wrapper)
+    all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
 
     output_schema = get_output_schema(execution_agent)
 
     streamed_result.current_agent = public_agent
     streamed_result._current_agent_output_schema = get_output_schema(public_agent)
 
-    # Building a structured output schema can run application code.
-    if output_schema is not None and (before_dispatch := current_dispatch_check()) is not None:
-        await before_dispatch()
     system_prompt, prompt_config = await gather_with_cancel(
         execution_agent.get_system_prompt(context_wrapper),
         execution_agent.get_prompt(context_wrapper),
@@ -2730,7 +2655,6 @@ async def run_single_turn_streamed(
 
     final_response: ModelResponse | None = None
     streamed_response_output: list[ResponseOutputItem] = []
-    checked_output: _CheckedStreamOutput | None = None
     emitted_model_item_occurrence_keys: set[str] = set()
 
     if server_conversation_tracker is not None:
@@ -2763,8 +2687,6 @@ async def run_single_turn_streamed(
         input_items=input,
         system_instructions=system_prompt,
     )
-    if isinstance(filtered, _CheckedModelInput):
-        model_settings = filtered.prepare_settings(model, model_settings, all_tools)
     check_input = handoff_input_check(
         run_state=run_state,
         agent=public_agent,
@@ -2793,8 +2715,6 @@ async def run_single_turn_streamed(
         # explicitly rewind this state before replaying a failed request.
         server_conversation_tracker.mark_input_as_sent(filtered.input)
 
-    if (before_dispatch := current_dispatch_check()) is not None:
-        await before_dispatch()
     await gather_with_cancel(
         hooks.on_llm_start(context_wrapper, public_agent, filtered.instructions, filtered.input),
         (
@@ -2870,13 +2790,10 @@ async def run_single_turn_streamed(
     )
 
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
-        nonlocal checked_output
-        if isinstance(filtered, _CheckedModelInput):
-            checked_output = _CheckedStreamOutput()
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
-        stream = model.stream_response(
+        return model.stream_response(
             filtered.instructions,
             filtered.input,
             model_settings,
@@ -2890,14 +2807,8 @@ async def run_single_turn_streamed(
             conversation_id=conversation_id,
             prompt=prompt_config,
         )
-        if (limit := streamed_result._tool_stream_read_ahead) is not None:
-            return _pace_tool_stream(stream, streamed_result, limit)
-        return stream
 
     retry_stream = stream_response_with_retry(
-        before_attempt=partial(filtered.before_attempt, filtered.input, model_settings)
-        if isinstance(filtered, _CheckedModelInput)
-        else None,
         get_stream=get_model_stream,
         rewind=rewind_model_request,
         retry_settings=model_settings.retry,
@@ -2924,38 +2835,10 @@ async def run_single_turn_streamed(
     async with (
         aclosing(model_run_context_stream(retry_stream, tool_use_tracker)) as model_events,
         _record_stream_usage_on_error(
-            context_wrapper.usage,
-            stream_failed_retry_attempts,
-            reported_usage,
-            checked=isinstance(filtered, _CheckedModelInput),
+            context_wrapper.usage, stream_failed_retry_attempts, reported_usage
         ),
     ):
         async for event in model_events:
-            if final_response is not None and isinstance(filtered, _CheckedModelInput):
-                # A completed response is final. Keep its usage, including
-                # retries, even if the stream sends another event.
-                context_wrapper.usage.add(final_response.usage)
-                reported_usage.clear()
-                late_event_error = filtered.reject_incomplete(None)
-                streamed_result._record_run_loop_failure(late_event_error, "model")
-                raise late_event_error
-            if checked_output is not None:
-                # A custom model can supply events without using a native adapter.
-                check = get_model_response_check(model_settings)
-                assert check is not None
-                try:
-                    check.check_stream_id(event)
-                    if isinstance(event, ResponseCompletedEvent):
-                        check(event)
-                except _CheckedModelError as error:
-                    # A wrapper can change the ID or usage after the adapter confirmed the request.
-                    if check.usage is not None:
-                        reported_usage[stream_failed_retry_attempts[0] + 1] = copy.deepcopy(
-                            check.usage
-                        )
-                    streamed_result._record_run_loop_failure(error, "model")
-                    raise
-                event = checked_output.observe(event)
             stream_event_count += 1
             last_stream_event_type = getattr(event, "type", None)
             event_response = getattr(event, "response", None)
@@ -2972,13 +2855,9 @@ async def run_single_turn_streamed(
             elif getattr(event, "type", None) in {"response.incomplete", "response.failed"}:
                 event_type = cast(str, event.type)
                 maybe_response = getattr(event, "response", None)
-                terminal_error = (
-                    filtered.reject_incomplete(maybe_response)
-                    if isinstance(filtered, _CheckedModelInput)
-                    else response_terminal_failure_error(
-                        event_type,
-                        maybe_response if isinstance(maybe_response, Response) else None,
-                    )
+                terminal_error = response_terminal_failure_error(
+                    event_type,
+                    maybe_response if isinstance(maybe_response, Response) else None,
                 )
                 terminal_usage = terminal_error._terminal_usage
                 if terminal_usage is not None or stream_failed_retry_attempts[0]:
@@ -2993,20 +2872,12 @@ async def run_single_turn_streamed(
                 streamed_result._record_run_loop_failure(terminal_error, "model")
                 raise terminal_error
             elif getattr(event, "type", None) in {"error", "response.error"}:
-                terminal_error = (
-                    filtered.reject_incomplete(None)
-                    if isinstance(filtered, _CheckedModelInput)
-                    else response_error_event_failure_error(cast(str, event.type), event)
-                )
+                terminal_error = response_error_event_failure_error(cast(str, event.type), event)
                 streamed_result._record_run_loop_failure(terminal_error, "model")
                 raise terminal_error
 
             if terminal_response is not None:
-                if checked_output is not None:
-                    checked_output.finish(terminal_response)
-                elif (
-                    is_completed_event and not terminal_response.output and streamed_response_output
-                ):
+                if is_completed_event and not terminal_response.output and streamed_response_output:
                     # Some streaming backends emit output items during item.done events while
                     # leaving the terminal response output empty. Preserve those items so the
                     # runner can resolve the completed step correctly.
@@ -3016,16 +2887,18 @@ async def run_single_turn_streamed(
                 # apply_retry_attempt_usage here would drop failed-attempt accounting and diverge
                 # from the non-streaming get_response_with_retry path.
                 usage = apply_retry_attempt_usage(
-                    _stream_usage(terminal_response, model_settings),
+                    (
+                        _response_usage_to_usage(terminal_response.usage)
+                        if terminal_response.usage
+                        # Defaults to zero requests, so adapters that fold several provider
+                        # responses into one and report counts separately are not double-counted.
+                        else Usage(requests=_requests_for_response_without_usage(terminal_response))
+                    ),
                     stream_failed_retry_attempts[0],
                     reported_usage,
                 )
                 final_response = ModelResponse(
-                    output=_chat_output_for_replay(
-                        terminal_response.output,
-                        response_id=terminal_response.id,
-                        model=terminal_response.model,
-                    ),
+                    output=terminal_response.output,
                     usage=usage,
                     response_id=normalize_response_id(terminal_response.id),
                     request_id=getattr(terminal_response, "_request_id", None),
@@ -3034,26 +2907,18 @@ async def run_single_turn_streamed(
                         if model_settings.preserve_raw_usage is True
                         else None
                     ),
-                )._with_provider_status(
-                    terminal_response,
-                    incomplete=checked_output is not None and checked_output.incomplete,
                 )
 
-            if checked_output is None and isinstance(event, ResponseOutputItemDoneEvent):
+            if isinstance(event, ResponseOutputItemDoneEvent):
                 streamed_response_output.append(event.item)
 
         if final_response is None:
-            terminal_error = (
-                filtered.reject_incomplete(None)
-                if isinstance(filtered, _CheckedModelInput)
-                else ModelBehaviorError(
-                    "Model did not produce a final response! The stream ended before a "
-                    "response.completed event was received. "
-                    f"event_count={stream_event_count}, "
-                    f"last_event_type={last_stream_event_type!r}, "
-                    f"response_id={stream_response_id!r}, request_id={stream_request_id!r}. "
-                    "Share these IDs when reporting this issue; None means no value was observed."
-                )
+            terminal_error = ModelBehaviorError(
+                "Model did not produce a final response! The stream ended before a "
+                "response.completed event was received. "
+                f"event_count={stream_event_count}, last_event_type={last_stream_event_type!r}, "
+                f"response_id={stream_response_id!r}, request_id={stream_request_id!r}. "
+                "Share these IDs when reporting this issue; None means no value was observed."
             )
             streamed_result._record_run_loop_failure(terminal_error, "model")
             raise terminal_error
@@ -3062,9 +2927,6 @@ async def run_single_turn_streamed(
         session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy
     )
     context_wrapper.usage.add(final_response.usage)
-
-    if isinstance(filtered, _CheckedModelInput):
-        await filtered.check_response(final_response, all_tools)
 
     if server_conversation_tracker is not None:
         # Streaming uses the same rewind helper, so a successful retry must restore delivered
@@ -3171,9 +3033,32 @@ async def run_single_turn(
     await wait_for_parent_input_guardrails()
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
-    all_tools = await _prepare_turn_tools(
-        bindings, hooks, context_wrapper, original_input, should_run_agent_start_hooks
-    )
+    try:
+        turn_input = ItemHelpers.input_to_new_input_list(original_input)
+    except Exception:
+        turn_input = []
+    context_wrapper.turn_input = list(turn_input)
+
+    with guard_agent_tool_configuration(public_agent):
+        if should_run_agent_start_hooks:
+            agent_hook_context = AgentHookContext(
+                context=context_wrapper.context,
+                usage=context_wrapper.usage,
+                turn_input=turn_input,
+                tool_input=context_wrapper.tool_input,
+            )
+            context_wrapper._share_tool_state_with(agent_hook_context)
+            await gather_with_cancel(
+                hooks.on_agent_start(agent_hook_context, public_agent),
+                (
+                    public_agent.hooks.on_start(agent_hook_context, public_agent)
+                    if public_agent.hooks is not None
+                    else _coro.noop_coroutine()
+                ),
+            )
+
+        all_tools = await get_all_tools(execution_agent, context_wrapper)
+    all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
 
     system_prompt, prompt_config = await gather_with_cancel(
         execution_agent.get_system_prompt(context_wrapper),
@@ -3311,8 +3196,6 @@ async def get_new_response(
     )
     model_settings = maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
 
-    if isinstance(filtered, _CheckedModelInput):
-        model_settings = filtered.prepare_settings(model, model_settings, all_tools)
     filtered.input = _prepare_request_input(
         filtered.input,
         model_settings,
@@ -3324,9 +3207,6 @@ async def get_new_response(
         server_conversation_tracker.validate_pending_input_filter(filtered.input)
         server_conversation_tracker.mark_input_as_sent(filtered.input)
 
-    # Resolving the model and its settings can outlive the input snapshot.
-    if (before_dispatch := current_dispatch_check()) is not None:
-        await before_dispatch()
     await gather_with_cancel(
         hooks.on_llm_start(context_wrapper, public_agent, filtered.instructions, filtered.input),
         (
@@ -3389,14 +3269,9 @@ async def get_new_response(
     )
     with (
         model_run_context(tool_use_tracker),
-        record_failed_attempt_usage_on_error(
-            context_wrapper.usage, checked=isinstance(filtered, _CheckedModelInput)
-        ) as reported_usage,
+        record_failed_attempt_usage_on_error(context_wrapper.usage) as reported_usage,
     ):
         new_response = await get_response_with_retry(
-            before_attempt=partial(filtered.before_attempt, filtered.input, model_settings)
-            if isinstance(filtered, _CheckedModelInput)
-            else None,
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
                 input=filtered.input,
@@ -3439,9 +3314,6 @@ async def get_new_response(
         reasoning_item_id_policy,
     )
     context_wrapper.usage.add(new_response.usage)
-
-    if isinstance(filtered, _CheckedModelInput):
-        await filtered.check_response(new_response, all_tools)
 
     if not defer_llm_end_hooks:
         await gather_with_cancel(

@@ -10,7 +10,7 @@ import copy
 import dataclasses
 import inspect
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from openai.types.responses import ResponseComputerToolCall
@@ -39,11 +39,12 @@ from ..tool import (
 )
 from ..tool_context import ToolContext
 from ..tracing import SpanError
+from ..util import _coro
 from ..util._approvals import evaluate_needs_approval_setting
+from ..util._asyncio_tasks import gather_with_cancel
 from ..util._custom_data import maybe_extract_custom_data
 from .items import apply_patch_rejection_item, shell_rejection_item
 from .tool_execution import (
-    check_tool_callback,
     coerce_apply_patch_operations,
     coerce_shell_call,
     extract_apply_patch_call_id,
@@ -58,8 +59,6 @@ from .tool_execution import (
     resolve_approval_rejection_message,
     resolve_approval_status,
     run_native_tool_post_invoke,
-    run_tool_end_hooks,
-    run_tool_start_hooks,
     serialize_shell_output,
     truncate_shell_outputs,
     with_tool_function_span,
@@ -136,14 +135,17 @@ class ComputerAction:
                 action.tool_call,
                 tool_name=action.computer_tool.name,
             )
-            recheck = await run_tool_start_hooks(
-                config, hooks, agent_hooks, context_wrapper, agent, action.computer_tool
+            await gather_with_cancel(
+                hooks.on_tool_start(context_wrapper, agent, action.computer_tool),
+                (
+                    agent_hooks.on_tool_start(context_wrapper, agent, action.computer_tool)
+                    if agent_hooks is not None
+                    else _coro.noop_coroutine()
+                ),
             )
 
             try:
-                output = await cls._execute_action_and_capture(
-                    computer, action.tool_call, recheck=recheck
-                )
+                output = await cls._execute_action_and_capture(computer, action.tool_call)
             except Exception as exc:
                 error_text = format_shell_error(exc)
                 trace_error = get_trace_tool_error(
@@ -184,7 +186,6 @@ class ComputerAction:
                 tool_output_committer(output_item)
 
             async def finalize_output() -> None:
-                await check_tool_callback(config, action.computer_tool.custom_data_extractor)
                 custom_data = await maybe_extract_custom_data(
                     action.computer_tool.custom_data_extractor,
                     ComputerToolCustomDataContext(
@@ -197,11 +198,18 @@ class ComputerAction:
                 )
                 output_item.custom_data = custom_data
 
-                await run_tool_end_hooks(
-                    config, hooks, agent_hooks, context_wrapper, agent, action.computer_tool, output
+                await gather_with_cancel(
+                    hooks.on_tool_end(context_wrapper, agent, action.computer_tool, output),
+                    (
+                        agent_hooks.on_tool_end(
+                            context_wrapper, agent, action.computer_tool, output
+                        )
+                        if agent_hooks is not None
+                        else _coro.noop_coroutine()
+                    ),
                 )
 
-            await run_native_tool_post_invoke(finalize_output, sibling_category_failure)
+            await run_native_tool_post_invoke(finalize_output(), sibling_category_failure)
 
             if span is not None and config.trace_include_sensitive_data:
                 span.span_data.output = image_url
@@ -216,20 +224,11 @@ class ComputerAction:
 
     @classmethod
     async def _execute_action_and_capture(
-        cls,
-        computer: Any,
-        tool_call: ResponseComputerToolCall,
-        *,
-        recheck: Callable[[], Awaitable[None]] | None = None,
+        cls, computer: Any, tool_call: ResponseComputerToolCall
     ) -> str:
         """Execute computer actions (sync or async drivers) and return the final screenshot."""
-        first = True
 
         async def maybe_call(method_name: str, *args: Any, **kwargs: Any) -> Any:
-            nonlocal first
-            if not first and recheck is not None:
-                await recheck()
-            first = False
             method = getattr(computer, method_name, None)
             if method is None or not callable(method):
                 raise ModelBehaviorError(f"Computer driver missing method {method_name}")
@@ -420,8 +419,13 @@ class LocalShellAction:
             call.tool_call,
             tool_name=call.local_shell_tool.name,
         )
-        await run_tool_start_hooks(
-            config, hooks, agent_hooks, context_wrapper, agent, call.local_shell_tool
+        await gather_with_cancel(
+            hooks.on_tool_start(context_wrapper, agent, call.local_shell_tool),
+            (
+                agent_hooks.on_tool_start(context_wrapper, agent, call.local_shell_tool)
+                if agent_hooks is not None
+                else _coro.noop_coroutine()
+            ),
         )
 
         request = LocalShellCommandRequest(
@@ -446,11 +450,16 @@ class LocalShellAction:
             if tool_output_committer is not None:
                 tool_output_committer(output_item)
 
-            await run_tool_end_hooks(
-                config, hooks, agent_hooks, context_wrapper, agent, call.local_shell_tool, result
+            await gather_with_cancel(
+                hooks.on_tool_end(context_wrapper, agent, call.local_shell_tool, result),
+                (
+                    agent_hooks.on_tool_end(context_wrapper, agent, call.local_shell_tool, result)
+                    if agent_hooks is not None
+                    else _coro.noop_coroutine()
+                ),
             )
 
-        await run_native_tool_post_invoke(finalize_output, sibling_category_failure)
+        await run_native_tool_post_invoke(finalize_output(), sibling_category_failure)
 
         return output_item
 
@@ -492,7 +501,6 @@ class ShellAction:
                 current_invocation=current_item,
             )
             if approval_status is None:
-                await check_tool_callback(config, shell_tool.needs_approval)
                 needs_approval_result = await evaluate_needs_approval_setting(
                     shell_tool.needs_approval,
                     context_wrapper,
@@ -509,7 +517,6 @@ class ShellAction:
 
             if approval_status is None and needs_approval_result:
                 approval_status, approval_item = await resolve_approval_status(
-                    config=config,
                     tool_name=shell_tool.name,
                     call_id=shell_call.call_id,
                     raw_item=call.tool_call,
@@ -544,8 +551,13 @@ class ShellAction:
                 call.tool_call,
                 tool_name=shell_tool.name,
             )
-            await run_tool_start_hooks(
-                config, hooks, agent_hooks, context_wrapper, agent, shell_tool
+            await gather_with_cancel(
+                hooks.on_tool_start(context_wrapper, agent, shell_tool),
+                (
+                    agent_hooks.on_tool_start(context_wrapper, agent, shell_tool)
+                    if agent_hooks is not None
+                    else _coro.noop_coroutine()
+                ),
             )
             if call._validate_binding is not None:
                 call._validate_binding()
@@ -654,11 +666,18 @@ class ShellAction:
                 if tool_output_committer is not None:
                     tool_output_committer(output_item)
 
-                await run_tool_end_hooks(
-                    config, hooks, agent_hooks, context_wrapper, agent, call.shell_tool, output_text
+                await gather_with_cancel(
+                    hooks.on_tool_end(context_wrapper, agent, call.shell_tool, output_text),
+                    (
+                        agent_hooks.on_tool_end(
+                            context_wrapper, agent, call.shell_tool, output_text
+                        )
+                        if agent_hooks is not None
+                        else _coro.noop_coroutine()
+                    ),
                 )
 
-            await run_native_tool_post_invoke(finalize_output, sibling_category_failure)
+            await run_native_tool_post_invoke(finalize_output(), sibling_category_failure)
 
             if span is not None and config.trace_include_sensitive_data:
                 span.span_data.output = output_text
@@ -720,10 +739,8 @@ class CustomToolAction:
                 current_invocation=current_item,
             )
             if approval_status is None:
-                policy = custom_tool.runtime_needs_approval()
-                await check_tool_callback(config, policy)
                 needs_approval_result = await evaluate_needs_approval_setting(
-                    policy, context_wrapper, tool_input, call_id
+                    custom_tool.runtime_needs_approval(), context_wrapper, tool_input, call_id
                 )
                 approval_status = context_wrapper.get_approval_status(
                     custom_tool.name,
@@ -735,7 +752,6 @@ class CustomToolAction:
 
             if approval_status is None and needs_approval_result:
                 approval_status, approval_item = await resolve_approval_status(
-                    config=config,
                     tool_name=custom_tool.name,
                     call_id=call_id,
                     raw_item=call.tool_call,
@@ -772,7 +788,14 @@ class CustomToolAction:
                 call.tool_call,
                 tool_name=custom_tool.name,
             )
-            await run_tool_start_hooks(config, hooks, agent_hooks, tool_context, agent, custom_tool)
+            await gather_with_cancel(
+                hooks.on_tool_start(tool_context, agent, custom_tool),
+                (
+                    agent_hooks.on_tool_start(tool_context, agent, custom_tool)
+                    if agent_hooks is not None
+                    else _coro.noop_coroutine()
+                ),
+            )
 
             try:
                 result = custom_tool.on_invoke_tool(tool_context, tool_input)
@@ -813,7 +836,6 @@ class CustomToolAction:
                 tool_output_committer(output_item)
 
             async def finalize_output() -> None:
-                await check_tool_callback(config, custom_tool.custom_data_extractor)
                 custom_data = await maybe_extract_custom_data(
                     custom_tool.custom_data_extractor,
                     CustomToolCustomDataContext(
@@ -826,11 +848,16 @@ class CustomToolAction:
                 )
                 output_item.custom_data = custom_data
 
-                await run_tool_end_hooks(
-                    config, hooks, agent_hooks, tool_context, agent, custom_tool, output_text
+                await gather_with_cancel(
+                    hooks.on_tool_end(tool_context, agent, custom_tool, output_text),
+                    (
+                        agent_hooks.on_tool_end(tool_context, agent, custom_tool, output_text)
+                        if agent_hooks is not None
+                        else _coro.noop_coroutine()
+                    ),
                 )
 
-            await run_native_tool_post_invoke(finalize_output, sibling_category_failure)
+            await run_native_tool_post_invoke(finalize_output(), sibling_category_failure)
 
             if span is not None and config.trace_include_sensitive_data:
                 span.span_data.output = output_text
@@ -930,7 +957,6 @@ class ApplyPatchAction:
             needs_approval_result = False
             if approval_status is None:
                 for operation in operations:
-                    await check_tool_callback(config, apply_patch_tool.needs_approval)
                     needs_approval_result = await evaluate_needs_approval_setting(
                         apply_patch_tool.needs_approval, context_wrapper, operation, call_id
                     )
@@ -944,7 +970,6 @@ class ApplyPatchAction:
 
             if approval_status is None and needs_approval_result:
                 approval_status, approval_item = await resolve_approval_status(
-                    config=config,
                     tool_name=apply_patch_tool.name,
                     call_id=call_id,
                     raw_item=call.tool_call,
@@ -980,19 +1005,24 @@ class ApplyPatchAction:
                 call.tool_call,
                 tool_name=apply_patch_tool.name,
             )
-            recheck = await run_tool_start_hooks(
-                config, hooks, agent_hooks, context_wrapper, agent, apply_patch_tool
+            await gather_with_cancel(
+                hooks.on_tool_start(context_wrapper, agent, apply_patch_tool),
+                (
+                    agent_hooks.on_tool_start(context_wrapper, agent, apply_patch_tool)
+                    if agent_hooks is not None
+                    else _coro.noop_coroutine()
+                ),
             )
 
             if call._validate_binding is not None:
                 call._validate_binding()
             status: Literal["completed", "failed"] = "completed"
-            operation_outputs: list[str] = []
-            editor = apply_patch_tool.editor
-            for index, operation in enumerate(operations):
-                if index and recheck is not None:
-                    await recheck()
-                try:
+            output_text = ""
+
+            try:
+                operation_outputs: list[str] = []
+                editor = apply_patch_tool.editor
+                for operation in operations:
                     if call._validate_binding is not None:
                         call._validate_binding()
                     if operation.type == "create_file":
@@ -1015,26 +1045,25 @@ class ApplyPatchAction:
                             status = "completed"
                         if normalized.output:
                             operation_outputs.append(normalized.output)
-                except Exception as exc:
-                    status = "failed"
-                    operation_outputs.append(format_shell_error(exc))
-                    trace_error = get_trace_tool_error(
-                        trace_include_sensitive_data=config.trace_include_sensitive_data,
-                        error_message="\n".join(operation_outputs),
-                    )
-                    if span is not None:
-                        span.set_error(
-                            SpanError(
-                                message="Error running tool",
-                                data={
-                                    "tool_name": apply_patch_tool.name,
-                                    "error": trace_error,
-                                },
-                            )
+                output_text = "\n".join(operation_outputs)
+            except Exception as exc:
+                status = "failed"
+                output_text = "\n".join([*operation_outputs, format_shell_error(exc)])
+                trace_error = get_trace_tool_error(
+                    trace_include_sensitive_data=config.trace_include_sensitive_data,
+                    error_message=output_text,
+                )
+                if span is not None:
+                    span.set_error(
+                        SpanError(
+                            message="Error running tool",
+                            data={
+                                "tool_name": apply_patch_tool.name,
+                                "error": trace_error,
+                            },
                         )
-                    log_tool_action_error("Apply patch editor failed", exc)
-                    break
-            output_text = "\n".join(operation_outputs)
+                    )
+                log_tool_action_error("Apply patch editor failed", exc)
 
             raw_item: dict[str, Any] = {
                 "type": "apply_patch_call_output",
@@ -1056,7 +1085,6 @@ class ApplyPatchAction:
                 tool_output_committer(output_item)
 
             async def finalize_output() -> None:
-                await check_tool_callback(config, apply_patch_tool.custom_data_extractor)
                 custom_data = await maybe_extract_custom_data(
                     apply_patch_tool.custom_data_extractor,
                     ApplyPatchToolCustomDataContext(
@@ -1070,17 +1098,18 @@ class ApplyPatchAction:
                 )
                 output_item.custom_data = custom_data
 
-                await run_tool_end_hooks(
-                    config,
-                    hooks,
-                    agent_hooks,
-                    context_wrapper,
-                    agent,
-                    apply_patch_tool,
-                    output_text,
+                await gather_with_cancel(
+                    hooks.on_tool_end(context_wrapper, agent, apply_patch_tool, output_text),
+                    (
+                        agent_hooks.on_tool_end(
+                            context_wrapper, agent, apply_patch_tool, output_text
+                        )
+                        if agent_hooks is not None
+                        else _coro.noop_coroutine()
+                    ),
                 )
 
-            await run_native_tool_post_invoke(finalize_output, sibling_category_failure)
+            await run_native_tool_post_invoke(finalize_output(), sibling_category_failure)
 
             if span is not None and config.trace_include_sensitive_data:
                 span.span_data.output = output_text

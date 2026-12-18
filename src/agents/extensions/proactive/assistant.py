@@ -5,33 +5,25 @@ from __future__ import annotations
 import asyncio
 import math
 import sqlite3
-import sys
 from collections.abc import Awaitable, Callable, Collection, Coroutine
 from contextlib import suppress
 from datetime import datetime, timezone
 from functools import partial, wraps
 from pathlib import Path
-from typing import Any, ParamSpec, TypeVar, cast
+from typing import Any, Literal, ParamSpec, TypeVar, cast
 
 from pydantic import ValidationError
 
-from ...agent import Agent
-from ...exceptions import (
-    _await_data_redacted_error_boundary,
-    _detach_source_exception_traceback,
-    _protect_checked_error,
-    _raise_preserving_context,
-)
+from ...exceptions import _await_data_redacted_error_boundary
 from ...items import TResponseInputItem
-from ...lifecycle import RunHooks
 from ...logger import logger
 from ...memory.session import await_session_mutation
 from ...models.interface import Model
-from ...run_config import RunConfig
 from . import _sdk
 from ._edits import Proposals, instant
 from ._store import Store, Ticket, Turn, digest, key
 from .types import (
+    CaseNote,
     CaseSummary,
     Changes,
     Check,
@@ -41,6 +33,8 @@ from .types import (
     Delivery,
     DeliveryResult,
     MemoryEdit,
+    MemoryMatch,
+    Observation,
     Outcome,
     Profile,
     Receipt,
@@ -56,9 +50,11 @@ from .types import (
 P = ParamSpec("P")
 R = TypeVar("R")
 
+MemoryKeys = Literal["all"] | Collection[str]
+ReadFacts = Callable[[Scope], Awaitable[dict[str, Any]]]
 Approve = Callable[[Scope, Changes], Awaitable[bool]]
-Authorize = Callable[[Scope, Check, Decision | None], Awaitable[bool]]
-Evaluate = Callable[[CheckView], Awaitable[Decision]]
+Authorize = Callable[[Scope, Check, Decision | Observation | None], Awaitable[bool]]
+Evaluate = Callable[[CheckView], Awaitable[Decision | Observation]]
 Deliver = Callable[[Delivery], Awaitable[DeliveryResult]]
 
 _SUMMARY_CHARS = 8192
@@ -75,11 +71,11 @@ message to the owner is warranted, return notify with a concise message. If an a
 consent, return request_approval with a question for the owner. Never claim to have acted."""
 
 
-def _keys(keys: Collection[str] | None) -> frozenset[str] | None:
-    if keys is None:
+def _keys(keys: MemoryKeys) -> frozenset[str] | None:
+    if isinstance(keys, str) and keys == "all":
         return None
     if isinstance(keys, (str, bytes)) or not isinstance(keys, Collection):
-        raise invalid_input("memory_keys must be a collection of preference names")
+        raise invalid_input("Use a collection of preference names or 'all' for memory_keys.")
     return frozenset(identifier(key) for key in keys)
 
 
@@ -97,34 +93,14 @@ def _context(
     }
 
 
-def _detach_cancellations(error: asyncio.CancelledError) -> None:
-    # Python can wrap a worker cancellation. Keep the application cause
-    # and the caller's active exception untouched.
-    seen = {id(error), id(sys.exc_info()[1])}
-    while isinstance(context := error.__context__, asyncio.CancelledError):
-        if context is error.__cause__ or id(context) in seen:
-            break
-        seen.add(id(context))
-        _detach_source_exception_traceback(context)
-        error = context
-
-
 def _redact_errors(func: Callable[P, Awaitable[R]]) -> Callable[P, Coroutine[Any, Any, R]]:
-    """Detach turn data from errors and cancellations crossing the public API."""
+    """Use the SDK's redaction boundary for extension-owned failures."""
 
     @wraps(func)
     async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
         pending = _await_data_redacted_error_boundary(partial(func, *args, **kwargs))
         del args, kwargs
-        try:
-            return cast(R, await pending)
-        except BaseException as error:
-            failure = error
-        _protect_checked_error(failure, caller=sys.exc_info()[1])
-        if isinstance(failure, asyncio.CancelledError):
-            _detach_cancellations(failure)
-        # A bare raise restores the traceback on Python 3.10.
-        _raise_preserving_context(failure, discard_active=True)
+        return cast(R, await pending)
 
     return wrapped
 
@@ -134,10 +110,10 @@ async def decide(
     view: CheckView,
     *,
     facts: dict[str, Any],
-    model: str | Model,
-    memory_keys: Collection[str] | None = None,
+    model: Model,
+    memory_keys: MemoryKeys = (),
 ) -> Decision:
-    """Evaluate fresh facts without tools or chat. Pass an empty memory_keys to omit preferences."""
+    """Evaluate fresh facts without tools or chat. Only include preferences named in memory_keys."""
     preferences = _preferences(view.profile, _keys(memory_keys))
     return await _sdk.run_typed(
         model=model,
@@ -184,12 +160,9 @@ class Assistant:
         task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
         try:
             return await await_session_mutation(task)
-        except asyncio.CancelledError as cancelled:
+        except asyncio.CancelledError:
             if task.cancelled():
                 raise
-            # Caller cancellation can link a failed write, a rejected turn
-            # or a delivery callback while the worker is settling its result.
-            cancelled.__context__ = None
             if task.exception() is None:
                 result = task.result()
                 if isinstance(result, (Turn, Ticket)):
@@ -205,27 +178,42 @@ class Assistant:
     @_redact_errors
     async def run(
         self,
-        agent: Agent[Any],
         text: str,
         *,
+        model: Model,
         scope: Scope,
         channel: str,
         request_id: str,
-        memory_keys: Collection[str] | None = None,
-        case_note: str | None = None,
+        memory_keys: MemoryKeys = (),
+        case_note: CaseNote | str | None = None,
         allow_note_proposals: bool = False,
+        observation_id: str | None = None,
+        allow_memory_search: bool = False,
         approve: Approve | None = None,
-        context: Any = None,
-        hooks: RunHooks[Any] | None = None,
-        run_config: RunConfig | dict[str, Any] | None = None,
+        instructions: str | None = None,
+        read_facts: ReadFacts | None = None,
         max_turns: int = 10,
     ) -> Receipt:
         """Run a fresh text turn and atomically commit its approved changes.
 
-        Supply only case_note text the host allows other channels on this case to see.
+        Use openai_model with your client, or supply a Model that you trust to return
+        completed responses and protect its inputs and logs. The planning agent has
+        only local read and proposal tools. Use read_facts to give it selected facts
+        from an app or another agent. The callback receives the authenticated scope
+        after the receipt check. The app is responsible for its tools and side effects.
+
+        Supply only notes the host allows other channels on this case to see.
+        Use CaseNote(independent=True, text=...) only for facts verified independently
+        of the assistant's context. A string or a model proposal is a derived note.
         Alternatively, set allow_note_proposals=True and review the proposed note in approve.
-        Use memory_keys to limit direct preference reads and edits. By default all keys are
-        available. This selection does not filter independently stored notes or history.
+        The model has no access to preferences by default. List the memory_keys it may
+        read or propose to edit, or pass "all". Model history follows the same grant.
+        Authorize the case separately, including its notes and check conditions.
+        With allow_memory_search, offer a search tool instead of sending every selected
+        preference. This grants access to older approved notes on this case as well.
+        Supply observation_id only for a reading this turn is authorized to use.
+        Search, observation_id and read_facts keep this exchange out of future model
+        input. Your app can still see it in history().
         Edit tools are absent without approve. The caller authenticates the scope and
         authorizes access before every call, including retries.
         """
@@ -234,8 +222,11 @@ class Assistant:
         if not isinstance(text, str) or not text.strip():
             raise invalid_input("Supply a nonempty text turn")
         utf8(text)
-        if case_note is not None:
-            detail(case_note)
+        if isinstance(case_note, str):
+            case_note = CaseNote(text=detail(case_note))
+        elif case_note is not None and not isinstance(case_note, CaseNote):
+            raise invalid_input("Supply a CaseNote or a string for case_note.")
+        note_text = case_note.text if case_note is not None else None
         if type(allow_note_proposals) is not bool or (
             allow_note_proposals and (not callable(approve) or case_note is not None)
         ):
@@ -244,49 +235,82 @@ class Assistant:
         # Keep the original three-field fingerprint for default turns. Optional access
         # settings occupy separate fields so they cannot alias another channel's input.
         fingerprint = (
-            digest(channel, text, case_note)
+            digest(channel, text, note_text)
             if keys is None and not allow_note_proposals
             else digest(
                 channel,
                 text,
-                case_note,
+                note_text,
                 digest(*sorted(keys)) if keys is not None else None,
                 "share_case_note" if allow_note_proposals else None,
             )
         )
+        if case_note is not None and case_note.independent:
+            fingerprint = digest("independent-note", fingerprint)
+        if type(allow_memory_search) is not bool:
+            raise invalid_input("allow_memory_search must be a boolean")
+        if observation_id is not None:
+            identifier(observation_id)
+        lookup = observation_id is not None or allow_memory_search
+        if lookup:
+            fingerprint = digest(
+                "lookup", fingerprint, observation_id, "search" if allow_memory_search else None
+            )
+        if read_facts is not None:
+            fingerprint = digest("facts", fingerprint)
         store = self._store
-        turn = await self._write(store.begin, scope, channel, request_id, fingerprint, keys)
+        turn = await self._write(
+            store.begin, scope, channel, request_id, fingerprint, keys, observation_id
+        )
         if isinstance(turn, Receipt):
             return turn
-        caller = sys.exc_info()[1]
         try:
             checks = _sdk.SnapshotCheck(partial(store.require_turn, turn))
             snapshot = turn.snapshot
             preferences = _preferences(snapshot.profile, None)
-            proposals = Proposals(preferences, keys, turn.pending, store.clock)
-            view = _context(preferences, snapshot.summary, snapshot.recent_notes)
+
+            async def search(query: str) -> list[MemoryMatch]:
+                return await asyncio.to_thread(store.search_memory, scope, query, keys, 10, turn)
+
+            proposals = Proposals(
+                preferences,
+                keys,
+                turn.pending,
+                store.clock,
+                search if allow_memory_search else None,
+            )
+            view = _context(
+                {} if allow_memory_search else preferences, snapshot.summary, snapshot.recent_notes
+            )
+            if turn.observation is not None:
+                view["observation"] = turn.observation.model_dump(mode="json")
+            if read_facts is not None:
+                await checks.verify()
+                facts = await checks.run(read_facts, scope)
+                if not isinstance(facts, dict):
+                    raise invalid_input("read_facts must return a JSON object.")
+                view["facts"] = facts
             view["now_utc"] = store.clock().isoformat()
-            output, reusable = await _sdk.run_text(
-                agent,
+            output = await _sdk.run_text(
                 text,
+                model=model,
+                instructions=instructions,
                 history=turn.history,
-                session_id=digest(*key(scope), channel),
                 view=view,
-                tools=proposals.tools(
-                    writable=approve is not None, allow_note_proposals=allow_note_proposals
-                ),
                 proposals=proposals,
-                context=context,
-                hooks=hooks,
-                run_config=run_config,
-                max_turns=max_turns,
+                writable=approve is not None,
+                allow_note_proposals=allow_note_proposals,
                 checks=checks,
+                max_turns=max_turns,
             )
             changes = proposals.changes()
             if changes.case_note is not None and not allow_note_proposals:
                 raise TurnRejected("This turn does not allow case note proposals.")
+            note = case_note
+            if changes.case_note is not None:
+                note = CaseNote(text=changes.case_note)
             if changes.memories or changes.checks or changes.case_note is not None:
-                await checks.verify()
+                await asyncio.to_thread(store.review_changes, turn, changes, note)
                 if approve is None or await checks.run(approve, scope, changes) is not True:
                     raise TurnRejected("The host did not approve the proposed changes")
             checks.require_active()
@@ -298,15 +322,12 @@ class Assistant:
                 text,
                 request_id,
                 output,
-                case_note or changes.case_note,
+                note,
                 changes,
-                reusable,
+                not lookup and read_facts is None,
             )
-        except BaseException as error:
-            try:
-                _protect_checked_error(error, caller=caller)
-            finally:
-                await self._release_after_error(turn)
+        except BaseException:
+            await self._release_after_error(turn)
             raise
 
     @_redact_errors
@@ -343,11 +364,21 @@ class Assistant:
         )
 
     @_redact_errors
+    async def case_note(self, scope: Scope, source_id: str) -> CaseNote | None:
+        """Read a current handoff note by its originating request ID."""
+        return await asyncio.to_thread(self._store.case_note, scope, identifier(source_id))
+
+    @_redact_errors
+    async def retract_case_note(self, scope: Scope, source_id: str) -> bool:
+        """Withdraw a note and invalidate derived context on its case."""
+        return await self._write(self._store.retract_case_note, scope, identifier(source_id))
+
+    @_redact_errors
     async def summary(self, scope: Scope) -> Summary | None:
         return await asyncio.to_thread(self._store.summary, scope)
 
     @_redact_errors
-    async def summarize(self, scope: Scope, *, model: str | Model) -> Summary | None:
+    async def summarize(self, scope: Scope, *, model: Model) -> Summary | None:
         """Cover the currently accepted case notes. Retry on a stale snapshot or a model failure."""
         snapshot = await asyncio.to_thread(self._store.summary_batch, scope)
         while snapshot.events:
@@ -370,6 +401,47 @@ class Assistant:
         return snapshot.summary
 
     @_redact_errors
+    async def search_memory(
+        self,
+        scope: Scope,
+        query: str,
+        *,
+        memory_keys: MemoryKeys = "all",
+        limit: int = 10,
+    ) -> list[MemoryMatch]:
+        """Find literal, case-insensitive matches in selected preferences and this case's notes.
+
+        Return preferences in key order, then approved notes from newest to oldest.
+        Exclude transcripts, proposals, generated summaries and observations.
+        """
+        if type(limit) is not int or not 1 <= limit <= 32:
+            raise invalid_input("limit must be an integer between 1 and 32")
+        return await asyncio.to_thread(
+            self._store.search_memory, scope, identifier(query), _keys(memory_keys), limit
+        )
+
+    @_redact_errors
+    async def latest_observation_id(self, scope: Scope, check_id: str) -> str | None:
+        """Find the last retained quiet reading for this check, ordered by revision.
+
+        This need not be the last time the check ran. Keep the returned occurrence ID
+        if you need to retry a turn that uses this reading.
+        """
+        return await asyncio.to_thread(
+            self._store.latest_observation_id, scope, identifier(check_id)
+        )
+
+    @_redact_errors
+    async def observation(self, scope: Scope, occurrence_id: str) -> Observation | None:
+        """Read an approved quiet finding for one occurrence in this case."""
+        return await asyncio.to_thread(self._store.observation, scope, identifier(occurrence_id))
+
+    @_redact_errors
+    async def retract_observation(self, scope: Scope, occurrence_id: str) -> bool:
+        """Withdraw a quiet reading without reopening its check."""
+        return await self._write(self._store.retract_observation, scope, identifier(occurrence_id))
+
+    @_redact_errors
     async def checks(self, scope: Scope) -> list[Check]:
         """Read all checks on a case, including terminal states."""
         return await asyncio.to_thread(self._store.checks, scope)
@@ -384,8 +456,9 @@ class Assistant:
         timezone: str,
         condition: str,
         supersede_on_reply: bool = False,
+        interval_seconds: int | None = None,
     ) -> Check:
-        """Schedule an authorized one-time check. Replays return its latest revision."""
+        """Schedule a check once or at a fixed interval. Replays return its current revision."""
         try:
             check = Check(
                 id=digest(*key(scope), identifier(request_id)),
@@ -394,12 +467,38 @@ class Assistant:
                 timezone=timezone,
                 condition=condition,
                 supersede_on_reply=supersede_on_reply,
+                interval_seconds=interval_seconds,
             )
         except ValidationError as error:
             raise invalid_input(str(error)) from None
+        # Keep the original fingerprint for one-time checks in existing files.
         return await self._write(
-            self._store.schedule, scope, check, digest(check.model_dump_json())
+            self._store.schedule, scope, check, digest(check.model_dump_json(exclude_none=True))
         )
+
+    @_redact_errors
+    async def trigger(
+        self,
+        scope: Scope,
+        *,
+        source: str,
+        event_id: str,
+        condition: str,
+    ) -> Check:
+        """Queue an immediate check for an authenticated event. No payload is required.
+
+        Derive the scope, source and condition in the app. Retry the same event ID
+        after a restart or Busy. Only the first receipt sets the due time.
+        """
+        check = Check(
+            id=digest(*key(scope), "event", identifier(source), identifier(event_id)),
+            revision=1,
+            due_at=instant(self._store.clock(), "UTC", None),
+            timezone="UTC",
+            condition=detail(condition),
+            supersede_on_reply=False,
+        )
+        return await self._write(self._store.schedule, scope, check, digest(condition), True)
 
     @_redact_errors
     async def reschedule(
@@ -431,7 +530,11 @@ class Assistant:
         deliver: Deliver,
         limit: int = 20,
     ) -> list[Outcome]:
-        """Scan once. The application supplies current authority, observations and transport."""
+        """Scan once. Authorize before reading and again before committing any result.
+
+        The second authorization receives the actual decision or quiet reading.
+        The destination must also enforce its current delivery policy when sending.
+        """
         if type(limit) is not int or limit < 1:
             raise ValueError("limit must be a positive integer")
         outcomes: list[Outcome] = []
@@ -474,15 +577,14 @@ class Assistant:
                     return stale
                 decision = await evaluate(view)
                 checks.require_active()
-                if not isinstance(decision, Decision):
-                    raise TypeError("evaluate must return a Decision")
-                if decision.action != "silent":
-                    try:
-                        await asyncio.to_thread(store.require_check, ticket)
-                    except Conflict:
-                        return stale
-                    if await authorize(scope, check, decision) is not True:
-                        decision = None
+                if not isinstance(decision, (Decision, Observation)):
+                    raise TypeError("evaluate must return a Decision or Observation")
+                try:
+                    await asyncio.to_thread(store.require_check, ticket)
+                except Conflict:
+                    return stale
+                if await authorize(scope, check, decision) is not True:
+                    decision = None
         except Exception as error:
             error_type = type(error).__name__
         checks.require_active()
@@ -499,10 +601,11 @@ class Assistant:
                 if await self._write(store.finish, ticket, "denied")
                 else stale
             )
-        if decision.action == "silent":
+        if isinstance(decision, Observation) or decision.action == "silent":
+            observation = decision if isinstance(decision, Observation) else None
             return (
                 Outcome(occurrence, "silent")
-                if await self._write(store.finish, ticket, "silent")
+                if await self._write(store.finish, ticket, "silent", observation)
                 else stale
             )
         intent = Delivery(
@@ -516,6 +619,7 @@ class Assistant:
         try:
             if not await self._write(store.finish, ticket, "sending", intent):
                 return stale
+            ready = await asyncio.to_thread(store.can_deliver, ticket)
         except asyncio.CancelledError:
             # The SQLite write settled, but we have not called the destination.
             try:
@@ -524,6 +628,10 @@ class Assistant:
             except sqlite3.Error:
                 logger.warning("Could not release a cancelled reservation. Check unresolved sends.")
             raise
+        if not ready:
+            with suppress(Conflict):
+                await self._write(store.reconcile, intent, False, unstarted=True)
+            return stale
         # The external call can succeed even if the process dies before recording the result.
         try:
             result = await deliver(intent)

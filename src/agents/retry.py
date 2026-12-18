@@ -115,10 +115,6 @@ class ModelRetryAdviceRequest:
     """Whether the request offers a hosted MCP tool or forwards an MCP approval response."""
 
 
-class _StartedModelRequest(ModelRetryAdviceRequest):
-    """A checked adapter saw a response before a wrapper reported a failure."""
-
-
 @dataclass
 class RetryDecision:
     """Explicit retry decision returned by retry policies."""
@@ -246,11 +242,6 @@ async def _evaluate_policy(
     policy: RetryPolicy,
     context: RetryPolicyContext,
 ) -> RetryDecision:
-    from .run_internal.guardrails import current_dispatch_check
-
-    # Provider advice or a previous predicate may have invalidated the turn.
-    if (before_dispatch := current_dispatch_check()) is not None:
-        await before_dispatch()
     value = policy(context)
     if isawaitable(value):
         value = await value

@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from typing import Any, cast
 
@@ -10,7 +11,6 @@ import httpx2
 from openai import APIStatusError
 
 from .._httpx_compat import is_legacy_httpx_instance
-from ..util._asyncio_tasks import _RunVar
 
 
 def iter_error_chain(error: Exception, *, include_context: bool = True) -> Iterator[Exception]:
@@ -81,9 +81,9 @@ def parse_retry_after_value(value: str | None) -> float | None:
 
     try:
         retry_datetime = parsedate_to_datetime(value)
-        return max(retry_datetime.timestamp() - time.time(), 0.0)
-    except (TypeError, ValueError, IndexError, OverflowError, OSError):
+    except (TypeError, ValueError, IndexError):
         return None
+    return max(retry_datetime.timestamp() - time.time(), 0.0)
 
 
 def get_retry_after(error: Exception) -> float | None:
@@ -136,11 +136,11 @@ def get_error_code(error: Exception) -> str | None:
     return None
 
 
-_DISABLE_PROVIDER_MANAGED_RETRIES: _RunVar[bool] = _RunVar(
+_DISABLE_PROVIDER_MANAGED_RETRIES: ContextVar[bool] = ContextVar(
     "disable_provider_managed_retries",
     default=False,
 )
-_DISABLE_WEBSOCKET_PRE_EVENT_RETRIES: _RunVar[bool] = _RunVar(
+_DISABLE_WEBSOCKET_PRE_EVENT_RETRIES: ContextVar[bool] = ContextVar(
     "disable_websocket_pre_event_retries",
     default=False,
 )
@@ -170,8 +170,3 @@ def websocket_pre_event_retries_disabled(disabled: bool) -> Iterator[None]:
 
 def should_disable_websocket_pre_event_retries() -> bool:
     return _DISABLE_WEBSOCKET_PRE_EVENT_RETRIES.get()
-
-
-def mark_websocket_response_started(error: Exception) -> None:
-    setattr(error, "_openai_agents_ws_replay_safety", "unsafe")  # noqa: B010
-    setattr(error, "_openai_agents_ws_response_started", True)  # noqa: B010

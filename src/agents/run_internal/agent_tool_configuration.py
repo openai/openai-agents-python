@@ -2,19 +2,16 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
-from ..exceptions import ModelBehaviorError, UserError
-from ..mcp.util import _MCPPolicyInvoker
-from ..tool import FunctionTool, Tool
-from ..util._asyncio_tasks import _RunVar
+from ..exceptions import UserError
+from ..tool import Tool
 
 if TYPE_CHECKING:
     from ..agent import AgentBase
-    from ..run_context import RunContextWrapper
-    from .turn_preparation import _CheckedInputFilter
 
 
 @dataclass(eq=False)
@@ -23,7 +20,6 @@ class _ToolResolution:
     initial_tools: tuple[Tool, ...]
     tools_assigned: bool = False
     conflicted: bool = False
-    turn_functions: dict[int, FunctionTool] = field(default_factory=dict)
 
 
 @dataclass
@@ -32,7 +28,7 @@ class _ToolConfigurationRun:
     closed: bool = False
 
 
-_current_run: _RunVar[_ToolConfigurationRun | None] = _RunVar(
+_current_run: ContextVar[_ToolConfigurationRun | None] = ContextVar(
     "agent_tool_configuration_run", default=None
 )
 _resolutions: dict[int, list[_ToolResolution]] = {}
@@ -96,83 +92,6 @@ def register_agent_tool_configuration(agent: AgentBase[Any]) -> None:
         active.append(resolution)
         owner.resolutions[agent_id] = resolution
         _observe_tools(active, resolution.initial_tools)
-
-
-def remember_turn_functions(agent: AgentBase[Any]) -> None:
-    """Capture configured functions before discovery adds tools or binds an MCP policy."""
-    owner = _current_run.get()
-    if owner is not None:
-        owner.resolutions[id(agent)].turn_functions = {
-            id(tool): tool for tool in agent.tools if isinstance(tool, FunctionTool)
-        }
-
-
-class TurnFunction:
-    """Resolve the configured source once, while the event loop still owns the turn."""
-
-    def __init__(
-        self,
-        agent: AgentBase[Any] | None,
-        tool: FunctionTool,
-        context: RunContextWrapper[Any],
-        checked: _CheckedInputFilter,
-    ) -> None:
-        self.agent = agent
-        self.context = context
-        self.checked = checked
-        self.start_blocked = False
-        owner = _current_run.get()
-        source = None
-        if agent is not None and owner is not None:
-            sources = owner.resolutions[id(agent)].turn_functions
-            source = sources.get(id(tool))
-            if source is None and isinstance(tool.on_invoke_tool, _MCPPolicyInvoker):
-                source = sources.get(tool.on_invoke_tool.configured_tool_id)
-        # Live discovery can supply a function that was never in Agent.tools.
-        self.owners: tuple[AgentBase[Any], ...] = ()
-        if source is not None and agent is not None:
-            resolve = checked.original_tool_owner
-            original = resolve(agent, source) if resolve is not None else None
-            self.owners = (agent,) if original is None else (agent, original)
-        # A start hook can disable the policy-bound copy independently of its source.
-        self.selected = tool
-        self.tool = source if source is not None else tool
-        self.enabled = self.tool.is_enabled
-
-    def require_available(self) -> FunctionTool:
-        if (
-            self.enabled is False
-            or self.tool.is_enabled is not self.enabled
-            or self.selected.is_enabled is not self.enabled
-            or not all(
-                any(current is self.tool for current in owner.tools) for owner in self.owners
-            )
-        ):
-            self.start_blocked = True
-            raise ModelBehaviorError("The selected function tool is no longer available.")
-        return self.tool
-
-    async def check_start(self) -> None:
-        """Recheck this selection after queuing or preparing application input."""
-        await self.check_enabled()
-        await self.check_dispatch()
-
-    async def check_enabled(self) -> None:
-        from ..agent import _is_tool_enabled
-
-        # A pending or failed start check is not a handler failure. Keep that
-        # distinction even when the deadline cancels the check.
-        self.start_blocked = True
-        source = self.require_available()
-        if callable(self.enabled) and self.agent is not None:
-            if not await _is_tool_enabled(self.agent, self.context, source):
-                raise ModelBehaviorError("The selected function tool is disabled.")
-
-    async def check_dispatch(self) -> None:
-        self.start_blocked = True
-        await self.checked.before_dispatch()
-        self.require_available()
-        self.start_blocked = False
 
 
 def assign_agent_tools(agent: AgentBase[Any], tools: list[Tool]) -> None:

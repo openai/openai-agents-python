@@ -5,8 +5,7 @@ import inspect
 import json
 import sys
 import time
-from collections.abc import AsyncIterator, Mapping
-from contextlib import ExitStack
+from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from openai import AsyncOpenAI, AsyncStream, Omit, omit
@@ -26,7 +25,7 @@ from .. import _debug
 from ..agent_output import AgentOutputSchemaBase
 from ..exceptions import ModelBehaviorError, UserError
 from ..handoffs import Handoff
-from ..items import ModelResponse, TResponseInputItem, TResponseStreamEvent, _response_is_incomplete
+from ..items import ModelResponse, TResponseInputItem, TResponseStreamEvent
 from ..logger import log_model_action_debug, logger
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest
 from ..tool import Tool
@@ -37,18 +36,10 @@ from ..usage import (
     Usage,
     _raw_usage_snapshot,
 )
-from ..util._asyncio_tasks import _RequestContext
 from ..util._error_tracing import model_span_errors
 from ..util._json import _to_dump_compatible
 from ._openai_retry import get_openai_retry_advice
 from ._retry_runtime import should_disable_provider_managed_retries
-from ._run_context import (
-    _stream_close_follows_rejection,
-    check_model_send,
-    get_model_response_check,
-    model_response_checks,
-    model_stream_span,
-)
 from ._trace import model_config_for_trace, populate_generation_span, record_generation_tools
 from .chatcmpl_converter import Converter
 from .chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
@@ -101,17 +92,6 @@ class OpenAIChatCompletionsModel(Model):
 
     def _non_null_or_omit(self, value: Any) -> Any:
         return value if value is not None else omit
-
-    @staticmethod
-    def _forced_function_name(settings: ModelSettings) -> str | None:
-        # Overrides can change the selector or stop the output early.
-        for overrides in (settings.extra_args, settings.extra_body):
-            if isinstance(overrides, Mapping) and not {"tool_choice", "tools", "stop"}.isdisjoint(
-                overrides
-            ):
-                return None
-        choice = Converter.convert_tool_choice(settings.tool_choice)
-        return choice["function"]["name"] if isinstance(choice, dict) else None
 
     def _supports_default_prompt_cache_key(self) -> bool:
         return ChatCmplHelpers.is_openai(self._get_client())
@@ -303,10 +283,7 @@ class OpenAIChatCompletionsModel(Model):
                 message="Error getting response",
                 trace_include_sensitive_data=tracing.include_data(),
             ),
-            _RequestContext.resume(model_settings),
-            model_response_checks(model_settings, span_generation) as check,
         ):
-            forced_name = self._forced_function_name(model_settings) if check is not None else None
             response = await self._fetch_response(
                 system_instructions,
                 input,
@@ -320,8 +297,6 @@ class OpenAIChatCompletionsModel(Model):
                 prompt=None,
             )
 
-            if check is not None:
-                check(response)
             if not response.choices:
                 provider_error = getattr(response, "error", None)
                 error_details = f": {provider_error}" if provider_error is not None else ""
@@ -413,8 +388,6 @@ class OpenAIChatCompletionsModel(Model):
                 )
                 if response.usage is not None:
                     error._terminal_usage = usage
-                if check is not None:
-                    check(error)
                 raise error
 
             if tracing.include_data():
@@ -449,17 +422,6 @@ class OpenAIChatCompletionsModel(Model):
 
             if logprob_models:
                 self._attach_logprobs_to_output(items, logprob_models)
-
-            if check is not None:
-                # A wrapper can copy or serialize the result before Runner sees it.
-                if not ChatCmplHelpers._matches_finish_reason(
-                    getattr(first_choice, "finish_reason", None),
-                    items,
-                    filtered=content_filter_refusal is not None,
-                    forced_name=forced_name,
-                ):
-                    check(None)
-                check.response_completed = True
 
             return ModelResponse(
                 output=items,
@@ -532,24 +494,20 @@ class OpenAIChatCompletionsModel(Model):
         )
         self._handle_unsupported_prompt(prompt)
 
-        span = generation_span(
-            model=str(self.model),
-            model_config=model_config_for_trace(
-                model_settings, tracing, base_url=self._client.base_url
-            ),
-            disabled=tracing.is_disabled(),
-        )
         with (
-            ExitStack() as first_pull,
-            model_stream_span(first_pull, model_settings, span) as span_generation,
+            generation_span(
+                model=str(self.model),
+                model_config=model_config_for_trace(
+                    model_settings, tracing, base_url=self._client.base_url
+                ),
+                disabled=tracing.is_disabled(),
+            ) as span_generation,
             model_span_errors(
                 span_generation,
                 message="Error streaming response",
                 trace_include_sensitive_data=tracing.include_data(),
             ),
-            model_response_checks(model_settings, span_generation) as check,
         ):
-            forced_name = self._forced_function_name(model_settings) if check is not None else None
             response, stream = await self._fetch_response(
                 system_instructions,
                 input,
@@ -566,28 +524,11 @@ class OpenAIChatCompletionsModel(Model):
             self._attach_stream_request_id(response, stream)
 
             final_response: Response | None = None
-            stream_for_handler: AsyncIterator[ChatCompletionChunk] = stream
-            if check is not None:
-                # Validate each original delta before buffering or concatenating
-                # arguments. The outer finally still owns the provider stream.
-                async def checked_chunks() -> AsyncIterator[ChatCompletionChunk]:
-                    async for raw in stream:
-                        check(raw)
-                        # Reject before conversion. A transport callback can also
-                        # raise UserError and must keep its original exception.
-                        if (
-                            self._strict_feature_validation
-                            and ChatCmplStreamHandler._has_unsupported_choices(raw)
-                        ):
-                            check.response_completed = False
-                            check(None)
-                        yield raw
-
-                stream_for_handler = checked_chunks()
+            stream_for_handler: AsyncIterator[ChatCompletionChunk]
             if self._buffer_streamed_tool_calls:
-                stream_for_handler = ChatCmplStreamHandler.buffer_tool_call_stream(
-                    stream_for_handler
-                )
+                stream_for_handler = ChatCmplStreamHandler.buffer_tool_call_stream(stream)
+            else:
+                stream_for_handler = stream
 
             raw_usage_options: dict[str, Any] = (
                 {"preserve_raw_usage": True} if model_settings.preserve_raw_usage is True else {}
@@ -602,16 +543,11 @@ class OpenAIChatCompletionsModel(Model):
                     strict_feature_validation=self._strict_feature_validation,
                     raise_on_length_truncation=True,
                     recognize_extended_content_filter=self._recognize_extended_content_filter,
-                    require_finish_reason=check is not None
-                    or ChatCmplHelpers.is_openai(self._client),
-                    forced_name=forced_name,
+                    require_finish_reason=ChatCmplHelpers.is_openai(self._client),
                     **raw_usage_options,
                 ):
                     if chunk.type == "response.completed":
                         final_response = chunk.response
-                        if check is not None and _response_is_incomplete(final_response):
-                            check.response_completed = False
-                            check(None)
                         yielded_terminal_event = True
                         # Populate the span before yielding, because a caller that stops
                         # consuming at the terminal event closes this generator and never
@@ -620,15 +556,11 @@ class OpenAIChatCompletionsModel(Model):
                             span_generation, final_response, tracing
                         )
 
-                    if check is not None:
-                        first_pull.close()
                     yield chunk
-            except ModelBehaviorError as error:
-                if check is not None:
-                    # Conversion rejected the buffered choice despite a finish reason.
-                    check.response_completed = False
-                    # Use the original choices and counters for checked failure spans.
-                    check(error)
+            except ModelBehaviorError:
+                # The handler preserves the request and any reported token usage on the
+                # base response before raising (e.g. a token-budget-exhausted empty
+                # completion). Attach it to the span before the error surfaces.
                 self._populate_stream_generation_span(span_generation, response, tracing)
                 raise
             except asyncio.CancelledError:
@@ -640,9 +572,7 @@ class OpenAIChatCompletionsModel(Model):
                     try:
                         await self._close_stream_allowing_background_completion(stream)
                     except Exception as exc:
-                        if check is not None and _stream_close_follows_rejection(exc):
-                            logger.debug("Ignoring stream cleanup error after a rejected response")
-                        elif yielded_terminal_event:
+                        if yielded_terminal_event:
                             log_model_action_debug(
                                 logger,
                                 "Ignoring stream cleanup error after terminal event",
@@ -878,10 +808,7 @@ class OpenAIChatCompletionsModel(Model):
             create_kwargs["max_completion_tokens"] = model_settings.max_tokens
         create_kwargs.update(model_settings.extra_args or {})
 
-        with _RequestContext.resume(model_settings):
-            await check_model_send(model_settings)
-            client = self._get_client()
-        ret = await client.chat.completions.create(**create_kwargs)
+        ret = await self._get_client().chat.completions.create(**create_kwargs)
 
         if isinstance(ret, ChatCompletion):
             return ret
@@ -905,8 +832,6 @@ class OpenAIChatCompletionsModel(Model):
                     "Configure the provider to return a non-streaming completion or use "
                     "Runner.run_streamed()."
                 )
-            if (check := get_model_response_check(model_settings)) is not None:
-                check(error)
             raise error
 
         response = Response(

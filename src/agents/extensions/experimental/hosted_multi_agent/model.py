@@ -35,7 +35,7 @@ from ....models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
-from ....models._run_context import check_forwarded_model, get_model_run_owner
+from ....models._run_context import get_model_run_owner
 from ....models.openai_responses import OpenAIResponsesModel, _is_openai_omitted_value
 from ....tool import Tool
 from ....tool_context import ToolContext
@@ -386,10 +386,6 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         self._active_response: _ActiveWebSocketResponse | None = None
         self._request_lock: asyncio.Lock | None = None
         self._request_lock_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
-
-    def _validate_checked_request(self) -> None:
-        # Hosted agents share local tools and can continue via previous_response_id.
-        raise ValueError("Assistant turns do not support hosted multi-agent orchestration.")
 
     def _validate_beta_settings(
         self,
@@ -941,7 +937,6 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         stream: Literal[True] | Literal[False] = False,
         prompt: ResponsePromptParam | None = None,
     ) -> Response | AsyncIterator[ResponseStreamEvent]:
-        check_forwarded_model(self, model_settings)
         kwargs = self._build_response_create_kwargs(
             system_instructions=system_instructions,
             input=input,

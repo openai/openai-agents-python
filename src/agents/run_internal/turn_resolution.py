@@ -46,7 +46,6 @@ from .._tool_identity import (
     get_tool_call_trace_name,
     get_tool_trace_name_for_tool,
     has_mcp_approval_policy,
-    is_reserved_synthetic_tool_namespace,
     is_same_mcp_server,
     resolve_tool_name_collisions,
     restore_tool_call_routing_identity,
@@ -143,7 +142,6 @@ from .error_handlers import (
     resolve_run_error_handler_result,
     validate_handler_final_output,
 )
-from .guardrails import current_dispatch_check
 from .items import (
     REJECTION_MESSAGE,
     NestedHistoryOwnedItem,
@@ -177,7 +175,6 @@ from .session_persistence import extend_held_session_write
 from .tool_caller import ensure_programmatic_tool_call_parent, ensure_tool_caller_allowed
 from .tool_execution import (
     build_litellm_json_tool_call,
-    check_tool_callback,
     coerce_apply_patch_operations,
     coerce_shell_call,
     extract_apply_patch_call_id,
@@ -189,7 +186,6 @@ from .tool_execution import (
     is_apply_patch_name,
     normalize_apply_patch_fallback_call,
     process_hosted_mcp_approvals,
-    record_pending_approval,
     resolve_approval_rejection_message,
     should_keep_hosted_mcp_item,
 )
@@ -199,7 +195,6 @@ from .tool_planning import (
     _build_plan_for_resume_turn,
     _build_tool_output_index,
     _build_tool_result_items,
-    _checked_provider_items,
     _collect_runs_by_approval,
     _collect_tool_interruptions,
     _dedupe_processed_response_invocations,
@@ -210,7 +205,7 @@ from .tool_planning import (
     _select_function_tool_runs_for_resume,
     _validate_unresolved_function_calls,
 )
-from .turn_preparation import _CheckedInputFilter, get_handoffs, get_output_schema
+from .turn_preparation import get_handoffs, get_output_schema
 
 _DEFAULT_NEST_HANDOFF_HISTORY = nest_handoff_history
 
@@ -297,7 +292,6 @@ async def _resolve_tool_not_found_message(
     if formatter is None:
         return default_message
 
-    await check_tool_callback(run_config, formatter)
     context_wrapper._mark_tool_invocation_executed(tool_call)
     try:
         maybe_message = formatter(
@@ -372,8 +366,6 @@ async def run_final_output_hooks(
     )
     context_wrapper._share_tool_state_with(agent_hook_context)
 
-    if (before_dispatch := current_dispatch_check()) is not None:
-        await before_dispatch()
     await gather_with_cancel(
         hooks.on_agent_end(agent_hook_context, agent, final_output),
         agent.hooks.on_end(agent_hook_context, agent, final_output)
@@ -840,8 +832,6 @@ async def check_for_final_output_from_tools(
                 )
         return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
     elif callable(agent.tool_use_behavior):
-        if (before_dispatch := current_dispatch_check()) is not None:
-            await before_dispatch()
         result = agent.tool_use_behavior(context_wrapper, tool_results)
         if inspect.isawaitable(result):
             result = await result
@@ -1037,8 +1027,6 @@ async def execute_tools_and_side_effects(
         context_wrapper=context_wrapper,
         approval_items_by_call_id=approval_items_by_call_id,
     )
-    if plan.pending_interruptions:
-        record_pending_approval(run_config)
     new_step_items = _dedupe_tool_call_items(
         existing_items=pre_step_items,
         new_items=processed_response.new_items,
@@ -1234,9 +1222,6 @@ async def execute_tools_and_side_effects(
                 processed_response.tools_used or skipped_raw_item_ids
             )
             if not has_tool_activity_without_message:
-                checked = run_config.call_model_input_filter
-                if message_items and isinstance(checked, _CheckedInputFilter):
-                    checked.check_final_message(message_items[-1].raw_item)
                 if refusal:
                     refusal_error = ModelRefusalError(refusal)
                     run_error_data = build_run_error_data(
@@ -1273,9 +1258,6 @@ async def execute_tools_and_side_effects(
                         tool_input_guardrail_results=tool_input_guardrail_results,
                         tool_output_guardrail_results=tool_output_guardrail_results,
                     )
-                # LLM end hooks can invalidate the turn before application validators run.
-                if output_schema is not None and (check := current_dispatch_check()) is not None:
-                    await check()
                 if output_schema is not None and not output_schema.is_plain_text():
                     if potential_final_output_text:
                         validation_error: ModelBehaviorError | None = None
@@ -3339,56 +3321,6 @@ async def resolve_interrupted_turn(
     )
 
 
-def _check_local_executor(call: Any, name: str | None = None, *, parent: Any = None) -> None:
-    # Functions and custom tools resolve their own names and namespaces.
-    environment = get_mapping_or_attr(call, "environment")
-    caller = get_mapping_or_attr(call, "caller")
-    caller_type = get_mapping_or_attr(caller, "type")
-    caller_id = get_mapping_or_attr(caller, "caller_id")
-    if (
-        (name is not None and get_mapping_or_attr(call, "name") not in (None, name))
-        or (name is not None and get_mapping_or_attr(call, "namespace") is not None)
-        or get_mapping_or_attr(call, "execution") not in (None, "client")
-        or get_mapping_or_attr(call, "server_label") is not None
-        or get_mapping_or_attr(call, "container_id") is not None
-        or (environment is not None and get_mapping_or_attr(environment, "type") != "local")
-        or get_mapping_or_attr(environment, "container_id") is not None
-        or get_mapping_or_attr(call, "approval_request_id") is not None
-        or get_mapping_or_attr(call, "caller_id") is not None
-        or (caller_type != "program" and caller_id is not None)
-    ):
-        raise ModelBehaviorError("Invalid routing fields for a local tool call.")
-    if parent is None:
-        return
-    # An action cannot change the identity of the call the app authorizes.
-    owner = get_mapping_or_attr(parent, "caller")
-    if get_mapping_or_attr(call, "call_id") not in (
-        None,
-        get_mapping_or_attr(parent, "call_id"),
-    ) or (
-        caller is not None
-        and (caller_type, caller_id)
-        != (get_mapping_or_attr(owner, "type") or "direct", get_mapping_or_attr(owner, "caller_id"))
-    ):
-        raise ModelBehaviorError("An action does not belong to its tool call.")
-
-
-def _is_apply_patch_function_fallback(
-    call: ResponseFunctionToolCall,
-    editor: ApplyPatchTool | None,
-    functions: Mapping[FunctionToolLookupKey, FunctionTool],
-    *,
-    checked: bool,
-) -> bool:
-    # Editor aliases are bare names. Never strip a namespace to select an editor.
-    if checked and (editor is None or get_tool_call_namespace(call) is not None):
-        return False
-    return (
-        is_apply_patch_name(call.name, editor)
-        and get_function_tool_lookup_key_for_call(call) not in functions
-    )
-
-
 def process_model_response(
     *,
     agent: Agent[Any],
@@ -3403,9 +3335,6 @@ def process_model_response(
     allow_apply_patch_function_fallback: bool = True,
 ) -> ProcessedResponse:
     items: list[RunItem] = []
-    checked = run_config is not None and isinstance(
-        run_config.call_model_input_filter, _CheckedInputFilter
-    )
 
     run_handoffs = []
     functions = []
@@ -3447,33 +3376,6 @@ def process_model_response(
     )
     _, response_completed_program_call_ids = _collect_program_parent_state(response.output)
 
-    def _queue_editor_fallback(call: ResponseFunctionToolCall | ResponseCustomToolCall) -> None:
-        pseudo_call = normalize_apply_patch_fallback_call(call)
-        assert pseudo_call is not None
-        if apply_patch_tool is None:
-            tools_used.append("apply_patch")
-            _error_tracing.attach_error_to_current_span(
-                SpanError(message="Apply patch tool not found", data={})
-            )
-            raise ModelBehaviorError("Model produced apply_patch call without an apply_patch tool.")
-        ensure_tool_caller_allowed(
-            tool_call=pseudo_call,
-            allowed_callers=apply_patch_tool.allowed_callers,
-            tool_name=apply_patch_tool.name,
-            agent_name=agent.name,
-        )
-        items.append(
-            ToolCallItem(
-                raw_item=cast(Any, pseudo_call),
-                agent=agent,
-                _resolved_tool_name=apply_patch_tool.name,
-            )
-        )
-        tools_used.append(apply_patch_tool.name)
-        apply_patch_calls.append(
-            ToolRunApplyPatchCall(tool_call=pseudo_call, apply_patch_tool=apply_patch_tool)
-        )
-
     def _dump_output_item(raw_item: Any) -> dict[str, Any]:
         if isinstance(raw_item, dict):
             return dict(raw_item)
@@ -3489,9 +3391,6 @@ def process_model_response(
 
     for output in response.output:
         output_type = get_mapping_or_attr(output, "type")
-        if checked and isinstance(output, (ResponseFunctionToolCall, ResponseCustomToolCall)):
-            # Check the original call before an editor alias drops routing fields.
-            _check_local_executor(output)
         logger.debug(
             "Processing output item type=%s class=%s",
             output_type,
@@ -3771,8 +3670,6 @@ def process_model_response(
             tools_used.append("tool_search")
             continue
         if output_type == "tool_search_output":
-            if checked and get_mapping_or_attr(output, "execution") == "client":
-                raise ModelBehaviorError("The runner does not execute client tool searches.")
             ensure_tool_caller_allowed(
                 tool_call=output,
                 allowed_callers=None,
@@ -3852,9 +3749,6 @@ def process_model_response(
                 tool_name=server.name,
                 agent_name=agent.name,
             )
-            if checked:
-                # Preflight drops duplicates by object identity. Keep repeated references distinct.
-                output = output.model_copy()
             items.append(MCPApprovalRequestItem(raw_item=output, agent=agent))
             mcp_approval_requests.append(
                 ToolRunMCPApprovalRequest(
@@ -3981,17 +3875,6 @@ def process_model_response(
                 )
         elif isinstance(output, ResponseCustomToolCall):
             custom_tool = custom_tool_map.get(output.name)
-            namespace = get_tool_call_namespace(output)
-            if (
-                checked
-                and namespace is not None
-                and not (
-                    custom_tool is not None
-                    and custom_tool.defer_loading
-                    and is_reserved_synthetic_tool_namespace(output.name, namespace)
-                )
-            ):
-                raise ModelBehaviorError("The model returned an unknown custom tool namespace.")
             if custom_tool is not None:
                 ensure_tool_caller_allowed(
                     tool_call=output,
@@ -4003,7 +3886,40 @@ def process_model_response(
                 tools_used.append(custom_tool.name)
                 custom_tool_calls.append(ToolRunCustom(tool_call=output, custom_tool=custom_tool))
             elif is_apply_patch_name(output.name, apply_patch_tool):
-                _queue_editor_fallback(output)
+                pseudo_call = normalize_apply_patch_fallback_call(output)
+                assert pseudo_call is not None
+                if apply_patch_tool is not None:
+                    ensure_tool_caller_allowed(
+                        tool_call=pseudo_call,
+                        allowed_callers=apply_patch_tool.allowed_callers,
+                        tool_name=apply_patch_tool.name,
+                        agent_name=agent.name,
+                    )
+                    items.append(
+                        ToolCallItem(
+                            raw_item=cast(Any, pseudo_call),
+                            agent=agent,
+                            _resolved_tool_name=apply_patch_tool.name,
+                        )
+                    )
+                    tools_used.append(apply_patch_tool.name)
+                    apply_patch_calls.append(
+                        ToolRunApplyPatchCall(
+                            tool_call=pseudo_call,
+                            apply_patch_tool=apply_patch_tool,
+                        )
+                    )
+                else:
+                    tools_used.append("apply_patch")
+                    _error_tracing.attach_error_to_current_span(
+                        SpanError(
+                            message="Apply patch tool not found",
+                            data={},
+                        )
+                    )
+                    raise ModelBehaviorError(
+                        "Model produced apply_patch call without an apply_patch tool."
+                    )
             else:
                 items.append(ToolCallItem(raw_item=cast(Any, output), agent=agent))
                 _error_tracing.attach_error_to_current_span(
@@ -4016,11 +3932,40 @@ def process_model_response(
         elif (
             isinstance(output, ResponseFunctionToolCall)
             and allow_apply_patch_function_fallback
-            and _is_apply_patch_function_fallback(
-                output, apply_patch_tool, function_map, checked=checked
-            )
+            and is_apply_patch_name(output.name, apply_patch_tool)
+            and get_function_tool_lookup_key_for_call(output) not in function_map
         ):
-            _queue_editor_fallback(output)
+            pseudo_call = normalize_apply_patch_fallback_call(output)
+            assert pseudo_call is not None
+            if apply_patch_tool is not None:
+                ensure_tool_caller_allowed(
+                    tool_call=pseudo_call,
+                    allowed_callers=apply_patch_tool.allowed_callers,
+                    tool_name=apply_patch_tool.name,
+                    agent_name=agent.name,
+                )
+                items.append(
+                    ToolCallItem(
+                        raw_item=cast(Any, pseudo_call),
+                        agent=agent,
+                        _resolved_tool_name=apply_patch_tool.name,
+                    )
+                )
+                tools_used.append(apply_patch_tool.name)
+                apply_patch_calls.append(
+                    ToolRunApplyPatchCall(tool_call=pseudo_call, apply_patch_tool=apply_patch_tool)
+                )
+            else:
+                tools_used.append("apply_patch")
+                _error_tracing.attach_error_to_current_span(
+                    SpanError(
+                        message="Apply patch tool not found",
+                        data={},
+                    )
+                )
+                raise ModelBehaviorError(
+                    "Model produced apply_patch call without an apply_patch tool."
+                )
             continue
 
         elif not isinstance(output, ResponseFunctionToolCall):
@@ -4050,8 +3995,7 @@ def process_model_response(
             lookup_key = get_function_tool_lookup_key_for_call(output)
             func_tool = function_map.get(lookup_key) if lookup_key is not None else None
             if func_tool is None:
-                # Checked runs only dispatch declared tools. They do not use LiteLLM.
-                if not checked and output_schema is not None and output.name == "json_tool_call":
+                if output_schema is not None and output.name == "json_tool_call":
                     synthetic_tool = build_litellm_json_tool_call(output)
                     ensure_tool_caller_allowed(
                         tool_call=output,
@@ -4074,21 +4018,25 @@ def process_model_response(
                         )
                     )
                     continue
-                tool_name = qualified_output_name or output.name
                 _error_tracing.attach_error_to_current_span(
                     SpanError(
-                        message="Tool not found", data={} if checked else {"tool_name": tool_name}
+                        message="Tool not found",
+                        data={"tool_name": qualified_output_name or output.name},
                     )
                 )
                 if run_config is not None and (
                     run_config.tool_not_found_behavior == "return_error_to_model"
                 ):
+                    tool_name = qualified_output_name or output.name
                     items.append(ToolCallItem(raw_item=output, agent=agent))
                     function_tools_not_found.append(
                         ToolRunFunctionNotFound(tool_call=output, tool_name=tool_name)
                     )
                     continue
-                raise ModelBehaviorError(f"Tool {tool_name} not found in agent {agent.name}")
+                error = (
+                    f"Tool {qualified_output_name or output.name} not found in agent {agent.name}"
+                )
+                raise ModelBehaviorError(error)
 
             ensure_tool_caller_allowed(
                 tool_call=output,
@@ -4139,7 +4087,6 @@ def _preflight_response_invocations_after_processing_error(
     all_tools: Sequence[Tool],
     handoffs: Sequence[Handoff],
     context_wrapper: RunContextWrapper[Any],
-    checked: bool,
 ) -> None:
     """Reject call-ID reuse before reporting an unrelated response-processing error."""
     handoff_map = {handoff.tool_name: handoff for handoff in handoffs}
@@ -4164,8 +4111,9 @@ def _preflight_response_invocations_after_processing_error(
             tool_lookup_key = get_function_tool_lookup_key_for_call(output)
             if is_handoff_tool_call(output, handoff_map):
                 invocation_role = "handoff"
-            elif _is_apply_patch_function_fallback(
-                output, apply_patch_tool, function_map, checked=checked
+            elif (
+                is_apply_patch_name(output.name, apply_patch_tool)
+                and tool_lookup_key not in function_map
             ):
                 raw_item = normalize_apply_patch_fallback_call(output) or output
                 tool_name = apply_patch_tool.name if apply_patch_tool is not None else None
@@ -4231,25 +4179,6 @@ def _preflight_response_invocations_after_processing_error(
             )
 
 
-def _handle_invalid_invocation(run_config: RunConfig, *, duplicate: bool = False) -> None:
-    checked = isinstance(run_config.call_model_input_filter, _CheckedInputFilter)
-    if duplicate or checked:
-        try:
-            span = get_current_span()
-            if span is not None and (
-                checked or (isinstance(span.span_data, TurnSpanData) and span.error is None)
-            ):
-                span.set_error(SpanError(message="Invalid tool call", data={}))
-        except Exception:
-            # Tracing must not replace the invocation-validation error.
-            pass
-    if checked:
-        # The SDK's diagnostic can contain a tool name or ID supplied by the model.
-        error = ModelBehaviorError("The model returned an invalid tool invocation.")
-        _mark_error_data_redacted(error)
-        raise error from None
-
-
 async def get_single_step_result_from_response(
     *,
     bindings: AgentBindings[TContext],
@@ -4273,7 +4202,6 @@ async def get_single_step_result_from_response(
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     item_agent = bindings.public_agent
-    checked = isinstance(run_config.call_model_input_filter, _CheckedInputFilter)
     try:
         processed_response = process_model_response(
             agent=item_agent,
@@ -4291,18 +4219,12 @@ async def get_single_step_result_from_response(
             ),
         )
     except ModelBehaviorError:
-        try:
-            _preflight_response_invocations_after_processing_error(
-                response=new_response,
-                all_tools=all_tools,
-                handoffs=handoffs,
-                context_wrapper=context_wrapper,
-                checked=checked,
-            )
-        except ModelBehaviorError:
-            _handle_invalid_invocation(run_config)
-            raise
-        _handle_invalid_invocation(run_config)
+        _preflight_response_invocations_after_processing_error(
+            response=new_response,
+            all_tools=all_tools,
+            handoffs=handoffs,
+            context_wrapper=context_wrapper,
+        )
         if after_invocation_validation is not None:
             await after_invocation_validation(None)
         raise
@@ -4313,55 +4235,19 @@ async def get_single_step_result_from_response(
         validate_invocations=False,
     )
     try:
-        provider_items = None
-        if checked:
-            # Validate every operation before invoking the first callback or executor.
-            local_calls: list[ToolRunLocalShellCall | ToolRunShellCall] = [
-                *processed_response.local_shell_calls,
-                *processed_response.shell_calls,
-            ]
-            for shell in local_calls:
-                call = shell.tool_call
-                name = (
-                    shell.shell_tool.name
-                    if isinstance(shell, ToolRunShellCall)
-                    else shell.local_shell_tool.name
-                )
-                _check_local_executor(call, name)
-                if isinstance(shell, ToolRunShellCall):
-                    coerce_shell_call(shell.tool_call)
-            for patch in processed_response.apply_patch_calls:
-                call = patch.tool_call
-                name = patch.apply_patch_tool.name
-                _check_local_executor(call, name)
-                operations = get_mapping_or_attr(call, "operations")
-                if not isinstance(operations, list):
-                    operations = [get_mapping_or_attr(call, "operation")]
-                for operation in operations:
-                    _check_local_executor(operation, name, parent=call)
-                coerce_apply_patch_operations(call, context_wrapper=context_wrapper)
-            for computer in processed_response.computer_actions:
-                name = computer.computer_tool.name
-                call = computer.tool_call
-                _check_local_executor(call, name)
-                if call.action is not None:
-                    _check_local_executor(call.action, name, parent=call)
-                for action in call.actions or ():
-                    _check_local_executor(action, name, parent=call)
-            provider_items = _checked_provider_items(
-                new_response, pre_step_items, tool_use_tracker.provider_tool_ids
-            )
         skipped_raw_item_ids = _dedupe_processed_response_invocations(
             processed_response,
             context_wrapper=context_wrapper,
             existing_items=pre_step_items,
-            provider_items=provider_items,
         )
-        if provider_items:
-            # Reserve IDs only after validating the whole batch.
-            tool_use_tracker.provider_tool_ids.update(provider_items)
     except ModelBehaviorError:
-        _handle_invalid_invocation(run_config, duplicate=True)
+        try:
+            span = get_current_span()
+            if span is not None and isinstance(span.span_data, TurnSpanData) and span.error is None:
+                span.set_error(SpanError(message="Invalid tool call", data={}))
+        except Exception:
+            # Tracing must not replace the invocation-validation error.
+            pass
         raise
 
     if after_invocation_validation is not None:

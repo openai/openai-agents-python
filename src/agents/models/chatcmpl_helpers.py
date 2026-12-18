@@ -6,7 +6,6 @@ from typing import Any
 
 from openai import AsyncOpenAI
 from openai.types.chat.chat_completion_token_logprob import ChatCompletionTokenLogprob
-from openai.types.responses import ResponseOutputItem
 from openai.types.responses.response_output_text import (
     Annotation as ResponseOutputTextAnnotation,
     AnnotationURLCitation,
@@ -41,34 +40,6 @@ HEADERS_OVERRIDE: ContextVar[dict[str, str] | None] = ContextVar(
 
 
 class ChatCmplHelpers:
-    @staticmethod
-    def _matches_finish_reason(
-        reason: str | None,
-        output: list[ResponseOutputItem],
-        *,
-        filtered: bool,
-        forced_name: str | None = None,
-    ) -> bool:
-        """Match the finish signal to what the converter actually retained."""
-        if any(item.type == "function_call" for item in output):
-            # Chat can finish a request for one named function with "stop".
-            return reason == "tool_calls" or (
-                reason == "stop"
-                and forced_name is not None
-                and len(output) == 1
-                and output[0].type == "function_call"
-                and output[0].name == forced_name
-            )
-        if filtered:
-            # The converter can supply a refusal when the provider withheld all text.
-            messages = [item for item in output if item.type == "message"]
-            return (
-                len(messages) == 1
-                and len(messages[0].content) == 1
-                and messages[0].content[0].type == "refusal"
-            )
-        return reason == "stop"
-
     @classmethod
     def is_openai(cls, client: AsyncOpenAI) -> bool:
         return is_official_openai_client(client)

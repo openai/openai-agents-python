@@ -67,10 +67,6 @@ class Model(abc.ABC):
         """Adjust the inferred fields after the runner resolves explicit overrides."""
         return settings
 
-    def _validate_checked_request(self) -> None:
-        """Reject checked requests if this adapter cannot preserve the required signals."""
-        return None
-
     async def _cleanup_on_run_end(self, owner: object) -> None:
         """Release run-scoped resources after the runner finishes using this model."""
         return None

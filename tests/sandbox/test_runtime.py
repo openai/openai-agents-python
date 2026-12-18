@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, ClassVar, Literal, TypedDict, cast
+from unittest.mock import AsyncMock
 
 import pytest
 from openai.types.responses.response_output_item import LocalShellCall, LocalShellCallAction
@@ -22,7 +23,16 @@ from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 
 import agents._debug as _debug
 import agents.sandbox.runtime_agent_preparation as runtime_agent_preparation_module
-from agents import Agent, AgentHooks, LocalShellTool, RunHooks, Runner, function_tool
+from agents import (
+    Agent,
+    AgentHooks,
+    ComputerProvider,
+    ComputerTool,
+    LocalShellTool,
+    RunHooks,
+    Runner,
+    function_tool,
+)
 from agents._run_state_agent_identity import _build_agent_identity_map
 from agents.exceptions import InputGuardrailTripwireTriggered, UserError
 from agents.guardrail import GuardrailFunctionOutput, InputGuardrail, OutputGuardrail
@@ -98,7 +108,10 @@ from agents.sandbox.sandboxes.unix_local import (
 )
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.dependencies import Dependencies
-from agents.sandbox.session.runtime_helpers import RuntimeHelperScript
+from agents.sandbox.session.runtime_helpers import (
+    RESOLVE_WORKSPACE_PATH_COMMAND,
+    RuntimeHelperScript,
+)
 from agents.sandbox.session.sandbox_client import BaseSandboxClient
 from agents.sandbox.session.sandbox_session import SandboxSession
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
@@ -109,6 +122,7 @@ from agents.testing import ModelStep, ScriptedModel, scripted_sandbox_session
 from agents.tool import FunctionTool, Tool
 from agents.tool_context import ToolContext
 from agents.tracing import custom_span, get_current_span, get_current_trace, trace
+from tests.test_computer_tool_lifecycle import FakeComputer
 from tests.test_responses import (
     get_final_output_message,
     get_function_tool,
@@ -411,10 +425,6 @@ class _EmptyRemoteRealpathSession(_FakeSession):
     def __init__(self, manifest: Manifest) -> None:
         super().__init__(manifest)
         self.exec_commands: list[tuple[str, ...]] = []
-
-    async def _ensure_runtime_helper_installed(self, helper: RuntimeHelperScript) -> Path:
-        _ = helper
-        return Path("/tmp/resolve_workspace_path")
 
     async def _exec_internal(
         self,
@@ -828,6 +838,38 @@ async def test_remote_realpath_guard_fails_closed_on_symlink_cycle(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Remote path checks require a POSIX shell")
+async def test_remote_rm_ignores_cached_resolver(tmp_path: Path) -> None:
+    # Exercise real remote commands without sharing a helper directory with other tests.
+    class RemoteSession(_LocalShellExecSession):
+        async def _validate_path_access(self, path: Path | str, *, for_write: bool = False) -> Path:
+            return await self._validate_remote_path_access(path, for_write=for_write)
+
+        async def _ensure_runtime_helper_installed(self, helper: RuntimeHelperScript) -> Path:
+            pytest.fail("Remote path checks must not use a sandbox-writable executable")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "target"
+    target.touch()
+    (workspace / "parent").symlink_to(outside, target_is_directory=True)
+    inside = workspace / "inside"
+    inside.touch()
+    leaf = workspace / "leaf ' $name"
+    leaf.symlink_to(inside)
+    session = RemoteSession(Manifest(root=str(workspace)))
+
+    await session.rm(leaf.name)
+    assert not leaf.is_symlink()
+    assert inside.exists()
+    with pytest.raises(InvalidManifestPathError):
+        await session.rm("parent/target")
+    assert target.exists()
+
+
+@pytest.mark.asyncio
 async def test_remote_realpath_empty_success_output_is_transport_error() -> None:
     session = _EmptyRemoteRealpathSession(Manifest(root="/workspace"))
 
@@ -843,7 +885,7 @@ async def test_remote_realpath_empty_success_output_is_transport_error() -> None
         "stderr": "",
     }
     assert session.exec_commands == [
-        ("/tmp/resolve_workspace_path", "/workspace", "/workspace/file.txt", "0")
+        (*RESOLVE_WORKSPACE_PATH_COMMAND, "/workspace", "/workspace/file.txt", "0")
     ]
 
 
@@ -3120,6 +3162,69 @@ async def test_runner_omits_sandbox_resume_state_when_cleanup_fails() -> None:
     assert result._sandbox_resume_state is None
     assert result._sandbox_session is None
     assert state._sandbox is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["model", "memory", "pre_stop", "dispose"])
+async def test_runner_releases_resources_when_cancelled_during_teardown(stage: str) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pause() -> None:
+        entered.set()
+        await release.wait()
+
+    # Scripted responses alone cannot suspend the model's run-end hook.
+    class CleanupModel(ScriptedModel):
+        async def _cleanup_on_run_end(self, owner: object) -> None:
+            if stage == "model":
+                await pause()
+
+    # Pause real rollout storage at the session boundary before any generation work is queued.
+    class WritingSession(_FakeSession):
+        async def mkdir(
+            self, path: Path | str, *, parents: bool = False, user: str | User | None = None
+        ) -> None:
+            await pause()
+
+    session = WritingSession(Manifest()) if stage == "memory" else _FakeSession(Manifest())
+    client = _FakeClient(session)
+    if stage == "pre_stop":
+        client.session.register_pre_stop_hook(pause)
+
+    disposed_by: list[asyncio.Task[Any] | None] = []
+
+    async def dispose(**kwargs: Any) -> None:
+        disposed_by.append(asyncio.current_task())
+        if stage == "dispose":
+            await pause()
+
+    provider = ComputerProvider[FakeComputer](
+        create=AsyncMock(return_value=FakeComputer()), dispose=dispose
+    )
+    agent = SandboxAgent(
+        name="sandbox",
+        model=CleanupModel(steps=[[get_final_output_message(text)] for text in ("one", "two")]),
+        capabilities=[Memory(read=None)] if stage == "memory" else [],
+        tools=[ComputerTool(computer=provider)],
+    )
+    run = asyncio.create_task(Runner.run(agent, "first", run_config=_sandbox_run_config(client)))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+    finally:
+        run.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    assert session.shutdown_calls == client.delete_calls == 1
+    assert disposed_by == [run]
+    assert {"agent", "task"} <= {span.span_data.type for span in fetch_ordered_spans()}
+
+    # A new run on the same agent must be able to acquire the released concurrency guard.
+    agent.capabilities = []
+    other = _FakeClient(_FakeSession(Manifest()))
+    result = await Runner.run(agent, "second", run_config=_sandbox_run_config(other))
+    assert result.final_output == "two" and other.delete_calls == 1
 
 
 @pytest.mark.asyncio

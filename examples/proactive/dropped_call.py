@@ -9,7 +9,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, cast
 
-from agents import Agent
 from agents.extensions.proactive import (
     Assistant,
     Changes,
@@ -19,12 +18,11 @@ from agents.extensions.proactive import (
     Delivery,
     DeliveryResult,
     MemoryEdit,
+    Observation,
     Scope,
     decide,
 )
 from agents.testing import ModelCall, ModelStep, ScriptedModel, assistant_message, function_call
-from agents.tracing import set_trace_provider
-from agents.tracing.provider import DefaultTraceProvider
 
 
 def payload(call: ModelCall) -> dict[str, Any]:
@@ -61,12 +59,14 @@ async def scenario(path: Path, *, restored: bool) -> None:
         return (
             scope == owner
             and changes.memories == (MemoryEdit(key="contact", value="text"),)
+            and changes.case_note is None
             and len(changes.checks) == 1
             and changes.checks[0].state == "pending"
             and changes.checks[0].revision == 1
             and changes.checks[0].timezone == "UTC"
             and changes.checks[0].condition == condition
             and changes.checks[0].due_at == deadline
+            and changes.checks[0].interval_seconds is None
             and not changes.checks[0].supersede_on_reply
         )
 
@@ -81,6 +81,7 @@ async def scenario(path: Path, *, restored: bool) -> None:
                         "timezone": "UTC",
                         "condition": condition,
                         "supersede_on_reply": False,
+                        "interval_seconds": None,
                     },
                     call_id="check",
                 )
@@ -93,15 +94,17 @@ async def scenario(path: Path, *, restored: bool) -> None:
         ]
     )
     receipt = await assistant.run(
-        Agent(name="Support", model=phone),
         f"Voice ticket voice-only. I restarted. Remember I prefer texts. Check in ten minutes. {condition}",
+        model=phone,
         scope=owner,
         channel="voice",
         request_id="call-1",
+        memory_keys=["contact"],
         approve=approve,
         case_note="Restarted the phone. Next, test a call with Wi-Fi off.",
     )
     phone.assert_complete()
+    assert receipt.case_note_saved and receipt.memory_keys == ("contact",)
     assert len(receipt.check_ids) == 1
     print("Phone:", receipt.output)
 
@@ -132,22 +135,29 @@ async def scenario(path: Path, *, restored: bool) -> None:
     assistant = Assistant(path, clock=lambda: now)
     chat = ScriptedModel([ModelStep.respond(resume_chat)])
     answer = await assistant.run(
-        Agent(name="Support", model=chat),
         "What's next?",
+        model=chat,
         scope=owner,
         channel="chat",
         request_id="chat-1",
+        memory_keys=["contact"],
     )
     chat.assert_complete()
     print("Chat:", answer.output)
     before = await assistant.history(owner, "chat")
     local_log: dict[str, str] = {}
 
-    async def authorize(scope: Scope, check: Check, decision: Decision | None) -> bool:
+    async def authorize(
+        scope: Scope, check: Check, candidate: Decision | Observation | None
+    ) -> bool:
         return (
             scope == owner
             and check.id in receipt.check_ids
-            and (decision is None or decision.action == "notify")
+            and (
+                candidate is None
+                or isinstance(candidate, Decision)
+                and candidate.action in ("silent", "notify")
+            )
         )
 
     async def evaluate(view: CheckView) -> Decision:
@@ -173,9 +183,6 @@ async def scenario(path: Path, *, restored: bool) -> None:
 
 
 async def main() -> None:
-    provider = DefaultTraceProvider()
-    provider.set_disabled(True)
-    set_trace_provider(provider)
     with TemporaryDirectory() as directory:
         for restored in (True, False):
             await scenario(Path(directory) / f"service-{restored}.sqlite", restored=restored)

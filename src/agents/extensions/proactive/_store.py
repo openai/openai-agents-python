@@ -10,10 +10,10 @@ import sqlite3
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import TypeVar
+from typing import TypeVar, cast
 from uuid import uuid4
 
 from pydantic import BaseModel, ValidationError
@@ -21,9 +21,10 @@ from pydantic import BaseModel, ValidationError
 from ...exceptions import _mark_error_data_redacted
 from ...items import TResponseInputItem
 from ...memory import SQLiteSession
-from ._edits import editable
+from ._edits import editable, instant
 from .types import (
     Busy,
+    CaseNote,
     Changes,
     Check,
     CheckView,
@@ -32,10 +33,13 @@ from .types import (
     DeliveryResult,
     Memory,
     MemoryEdit,
+    MemoryMatch,
+    Observation,
     Profile,
     Receipt,
     Scope,
     Summary,
+    TurnRejected,
     detail,
     identifier,
     invalid_input,
@@ -43,9 +47,9 @@ from .types import (
 
 _PERSON = "tenant=? AND user=?"
 _CASE = _PERSON + " AND case_id=?"
-# A partial restore can bring back a note cleared by a correction or deletion.
-_CURRENT_NOTES = f"""turns JOIN people USING (tenant, user, generation)
-                     WHERE {_CASE} AND note IS NOT NULL"""
+# An independent note may outlive the turn that recorded it.
+_CURRENT_NOTES = f"""turns WHERE {_CASE} AND note IS NOT NULL
+                     AND coalesce(note_generation,generation)=?"""
 _HELD = "state IN ('sending','uncertain')"
 T = TypeVar("T", bound=BaseModel)
 NOTE_BATCH = 32
@@ -80,6 +84,16 @@ _SCHEMA = (
     """CREATE INDEX reservations ON checks (tenant, user) WHERE delivery IS NOT NULL""",
 )
 
+_SCHEMA_V2 = (
+    "ALTER TABLE checks ADD COLUMN interval_seconds INTEGER",
+    """CREATE TABLE observations (
+        tenant TEXT, user TEXT, case_id TEXT, occurrence_id TEXT, check_id TEXT NOT NULL,
+        revision INTEGER NOT NULL, generation INTEGER NOT NULL, observation TEXT NOT NULL,
+        PRIMARY KEY (tenant, user, case_id, occurrence_id))""",
+    "CREATE INDEX observation_generations ON observations (tenant, user, generation)",
+    "CREATE UNIQUE INDEX observed_checks ON observations (check_id, revision)",
+)
+
 
 def digest(*parts: str | None) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
@@ -109,6 +123,8 @@ class Turn:
     snapshot: Snapshot
     history: list[TResponseInputItem]
     pending: list[Check]
+    observation: Observation | None
+    memory_grant: str | None
 
 
 @dataclass(frozen=True)
@@ -118,6 +134,7 @@ class Ticket:
     token: str
     seq: int
     profile_revision: int
+    generation: int
     summary: str | None
 
 
@@ -145,13 +162,16 @@ def _stored_row(cursor: sqlite3.Cursor, values: tuple[object, ...]) -> sqlite3.R
                 detail(row[name])
         except ValueError:
             raise sqlite3.DatabaseError("Invalid stored turn text.") from None
-        if name in ("seq", "generation", "revision") and (not isinstance(value, int) or value < 0):
+        if (
+            name in ("seq", "generation", "context_generation", "revision")
+            or (name in ("summary_generation", "note_generation") and value is not None)
+        ) and (not isinstance(value, int) or value < 0):
             raise sqlite3.DatabaseError("Invalid stored revision.")
         if name in ("expires", "due", "retry_after", "hold_until") and (
             not isinstance(value, (float, int)) or not math.isfinite(value)
         ):
             raise sqlite3.DatabaseError("Invalid stored time.")
-        if name == "supersede" and value not in (0, 1):
+        if name in ("supersede", "independent") and value not in (0, 1):
             raise sqlite3.DatabaseError("Invalid stored flag.")
     return row
 
@@ -177,6 +197,7 @@ def _check(row: sqlite3.Row) -> Check:
             condition=row["condition"],
             supersede_on_reply=row["supersede"],
             state=row["state"],
+            interval_seconds=row["interval_seconds"],
         )
     except (TypeError, ValueError, OverflowError, OSError):
         raise sqlite3.DatabaseError("Invalid stored check.") from None
@@ -225,7 +246,9 @@ def _require_empty(db: sqlite3.Connection, scope: Scope, *, person: bool) -> Non
     # A missing owner in a partial restore must not reset the history generation
     # or case sequence. All three lookups use the existing scope indexes.
     where, args = (_PERSON, key(scope)[:2]) if person else (_CASE, key(scope))
-    tables = ("cases", "turns", "checks") if person else ("turns", "checks")
+    tables: tuple[str, ...] = ("turns", "checks", "observations")
+    if person:
+        tables += ("cases",)
     for table in tables:
         if db.execute(f"SELECT 1 FROM {table} WHERE {where} LIMIT 1", args).fetchone():
             raise sqlite3.DatabaseError("Missing profile or case for stored assistant data.")
@@ -252,8 +275,8 @@ def _read_profile(db: sqlite3.Connection, scope: Scope) -> tuple[Profile, int]:
         _require_empty(db, scope, person=True)
         return Profile(revision=0, notes={}), 0
     profile, generation = _decode(Profile, row["profile"]), row["generation"]
-    # The first edit adds a note. Only replacing or deleting a note advances generation.
-    if (generation and generation >= profile.revision) or (
+    # A correction requires at least one prior edit, even when the profile is now empty.
+    if (generation and profile.revision < 2) or (
         not generation and bool(profile.revision) != bool(profile.notes)
     ):
         raise sqlite3.DatabaseError("Inconsistent stored memory profile.")
@@ -265,10 +288,18 @@ def _profile(db: sqlite3.Connection, scope: Scope) -> tuple[Profile, int]:
     # Check when loading the snapshot. Dispatch checks only need the live revision.
     profile, generation = _read_profile(db, scope)
     if db.execute(
-        f"SELECT 1 FROM turns WHERE {_PERSON} AND generation>? LIMIT 1",
+        f"SELECT 1 FROM cases WHERE {_PERSON} AND profile_generation>? LIMIT 1",
         (*key(scope)[:2], generation),
     ).fetchone():
-        raise sqlite3.DatabaseError("Stored turn is newer than the memory generation.")
+        raise sqlite3.DatabaseError("Stored case is newer than the memory generation.")
+    for table, what in (("turns", "turn"), ("observations", "observation")):
+        if db.execute(
+            f"""SELECT 1 FROM {table} LEFT JOIN cases USING (tenant,user,case_id)
+                WHERE {_PERSON} AND generation>?
+                  AND generation>coalesce(context_generation,0) LIMIT 1""",
+            (*key(scope)[:2], generation),
+        ).fetchone():
+            raise sqlite3.DatabaseError(f"Stored {what} is newer than the memory generation.")
     # An active send can be the only record of an edit made outside a turn.
     for row in db.execute(
         f"SELECT delivery FROM checks WHERE {_PERSON} AND delivery IS NOT NULL", key(scope)[:2]
@@ -293,29 +324,67 @@ def _case(db: sqlite3.Connection, scope: Scope) -> sqlite3.Row:
     return row
 
 
-def _summary(db: sqlite3.Connection, scope: Scope, row: sqlite3.Row) -> Summary | None:
+def _generation(floor: int, row: sqlite3.Row) -> int:
+    return max(floor, cast(int, row["context_generation"]))
+
+
+def _summary(
+    db: sqlite3.Connection, scope: Scope, row: sqlite3.Row, generation: int
+) -> Summary | None:
     if row["summary"] is None:
+        return None
+    if row["summary_generation"] is None or row["summary_generation"] > generation:
+        raise sqlite3.DatabaseError("Invalid stored summary generation.")
+    if row["summary_generation"] < generation:
         return None
     summary = _decode(Summary, row["summary"])
     if summary.through > row["seq"]:
         raise sqlite3.DatabaseError("Stored summary exceeds the case sequence.")
     source = db.execute(
-        f"SELECT 1 FROM {_CURRENT_NOTES} AND seq=?", (*key(scope), summary.through)
+        f"SELECT 1 FROM {_CURRENT_NOTES} AND seq=?", (*key(scope), generation, summary.through)
     ).fetchone()
     if source is None:
         raise sqlite3.DatabaseError("Stored summary has no current source note.")
     return summary
 
 
-def _with_sources(db: sqlite3.Connection, scope: Scope, summary: Summary | None) -> Summary | None:
+def _with_sources(
+    db: sqlite3.Connection, scope: Scope, summary: Summary | None, generation: int
+) -> Summary | None:
     if summary is None:
         return None
     # The accepted notes already record provenance. Rebuild it only for public reads.
     rows = db.execute(
         f"SELECT request_id FROM {_CURRENT_NOTES} AND seq<=? ORDER BY seq",
-        (*key(scope), summary.through),
+        (*key(scope), generation, summary.through),
     )
     return summary.model_copy(update={"source_ids": tuple(row[0] for row in rows)})
+
+
+def _observation(
+    db: sqlite3.Connection, scope: Scope, occurrence_id: str, generation: int
+) -> Observation | None:
+    row = db.execute(
+        """SELECT o.*, c.revision AS current_revision, c.state, c.interval_seconds
+           FROM observations o LEFT JOIN checks c
+             ON c.tenant=o.tenant AND c.user=o.user AND c.case_id=o.case_id AND c.id=o.check_id
+           WHERE o.tenant=? AND o.user=? AND o.case_id=? AND occurrence_id=? AND generation=?""",
+        (*key(scope), occurrence_id, generation),
+    ).fetchone()
+    if row is None:
+        return None
+    # A recurring check can have advanced since the worker saved this reading.
+    current = row["current_revision"]
+    if (
+        f"{row['check_id']}:{row['revision']}" != occurrence_id
+        or not isinstance(current, int)
+        or current < row["revision"]
+        or (current == row["revision"] and row["state"] != "silent")
+        or (current > row["revision"] and row["interval_seconds"] is None)
+    ):
+        raise sqlite3.DatabaseError("Observation does not match a completed check.")
+    reading = _decode(Observation, row["observation"])
+    return reading.model_copy(update={"independent": bool(row["independent"])})
 
 
 def _snapshot(
@@ -325,27 +394,28 @@ def _snapshot(
     for_summary: bool = False,
     memory_keys: frozenset[str] | None = None,
 ) -> Snapshot:
-    profile, generation = _profile(db, scope)
+    profile, floor = _profile(db, scope)
     # Keep excluded values out of the turn, including callback and exception frames.
     allowed = frozenset() if for_summary else memory_keys
     if allowed is not None:
         notes = {k: v for k, v in profile.notes.items() if k in allowed}
         profile = Profile(revision=profile.revision, notes=notes)
-    row = db.execute(f"SELECT seq, summary FROM cases WHERE {_CASE}", key(scope)).fetchone()
+    row = db.execute(f"SELECT * FROM cases WHERE {_CASE}", key(scope)).fetchone()
     if row is None:
         _require_empty(db, scope, person=False)
-        return Snapshot(profile, generation, 0, None, ())
+        return Snapshot(profile, floor, 0, None, ())
+    generation = _generation(floor, row)
     _check_sequence(db, scope, row["seq"])
-    summary = _summary(db, scope, row)
+    summary = _summary(db, scope, row, generation)
     # Summaries advance from the oldest uncovered note. A turn needs the most recent notes.
     order = "ASC" if for_summary else "DESC"
     rows = db.execute(
         f"SELECT seq,note FROM {_CURRENT_NOTES} AND seq>? ORDER BY seq {order} LIMIT ?",
-        (*key(scope), summary.through if summary else 0, NOTE_BATCH),
+        (*key(scope), generation, summary.through if summary else 0, NOTE_BATCH),
     )
     events = tuple((r[0], r[1]) for r in rows)
     if for_summary and not events:
-        summary = _with_sources(db, scope, summary)
+        summary = _with_sources(db, scope, summary, generation)
     return Snapshot(
         profile, generation, row["seq"], summary, events if for_summary else events[::-1]
     )
@@ -356,10 +426,16 @@ def _history(
     scope: Scope,
     channel: str,
     generation: int | None = None,
+    memory_grant: str | None = None,
 ) -> list[TResponseInputItem]:
     sql = f"SELECT prompt, request_id, seq, receipt FROM turns WHERE {_CASE} AND channel=?"
     args: tuple[str | int, ...] = (*key(scope), channel)
     if generation is not None:
+        # A restricted turn cannot recover a preference from a more privileged reply.
+        # NULL covers unrestricted and older turns whose grant we cannot establish.
+        if memory_grant is not None:
+            sql += " AND memory_grant=?"
+            args += (memory_grant,)
         sql += " AND generation=? AND reusable=1 ORDER BY seq DESC LIMIT 20"
         args += (generation,)
     else:
@@ -378,11 +454,30 @@ def _checks(db: sqlite3.Connection, scope: Scope, pending: bool = False) -> list
     return [_check(row) for row in db.execute(sql + " ORDER BY due,id", key(scope))]
 
 
+def _check_pending_observations(db: sqlite3.Connection, where: str, args: tuple[str, ...]) -> None:
+    # Only a recurring check can run after a quiet reading, and only at a later revision.
+    if db.execute(
+        f"""SELECT 1 FROM checks WHERE {where} AND EXISTS (
+                SELECT 1 FROM observations WHERE check_id=checks.id
+                AND revision>=CASE WHEN checks.interval_seconds IS NULL THEN 0
+                                   ELSE checks.revision END
+            ) LIMIT 1""",
+        args,
+    ).fetchone():
+        raise sqlite3.DatabaseError("Stored check conflicts with a quiet observation.")
+
+
 def _put(db: sqlite3.Connection, scope: Scope, check: Check, original: str | None = None) -> None:
+    if check.revision > 1:
+        # Compare the reading with the stored revision before an edit advances it.
+        _check_pending_observations(db, "id=?", (check.id,))
+    if check.interval_seconds is not None and check.state == "pending":
+        if _next_slot(check, check.due_at) is None:
+            raise invalid_input("The next check falls outside the supported time range")
     db.execute(
         """INSERT INTO checks (id,tenant,user,case_id,revision,due,zone,condition,
-                               supersede,state,original)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                               supersede,state,original,interval_seconds)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, due=excluded.due,
              zone=excluded.zone, state=excluded.state, retry_after=0
            WHERE checks.tenant=excluded.tenant AND checks.user=excluded.user
@@ -398,10 +493,75 @@ def _put(db: sqlite3.Connection, scope: Scope, check: Check, original: str | Non
             check.supersede_on_reply,
             check.state,
             original,
+            check.interval_seconds,
         ),
     )
     if db.execute("SELECT changes()").fetchone()[0] != 1:
         raise Conflict("Check no longer editable")
+
+
+def _next_slot(check: Check, now: datetime) -> tuple[datetime, int] | None:
+    """Advance on the original UTC grid, skipping slots missed while the worker was away."""
+    if check.interval_seconds is None:
+        return None
+    try:
+        step = timedelta(seconds=check.interval_seconds)
+        slots = max(1, (now - check.due_at) // step + 1)
+        return instant(check.due_at + slots * step, "UTC", None), check.revision + slots
+    except (OverflowError, ValueError):
+        # A confirmed send must remain settled even at the last representable instant.
+        return None
+
+
+def _advance(db: sqlite3.Connection, check: Check, case_revision: int, now: datetime) -> None:
+    following = _next_slot(check, now)
+    if following is None:
+        return
+    due, revision = following
+    # A reply can supersede the series during delivery or while a receipt is missing.
+    # Keep that receipt and never disturb a foreground turn's lease.
+    db.execute(
+        """UPDATE checks SET state='pending', due=?, revision=?, retry_after=0
+           WHERE id=? AND revision=? AND (supersede=0 OR EXISTS (
+              SELECT 1 FROM cases WHERE tenant=checks.tenant AND user=checks.user
+              AND case_id=checks.case_id AND seq=?))""",
+        (due.timestamp(), revision, check.id, check.revision, case_revision),
+    )
+
+
+def _replaces_memory(profile: Profile, edits: tuple[MemoryEdit, ...]) -> bool:
+    return any(
+        edit.key in profile.notes and profile.notes[edit.key].value != edit.value for edit in edits
+    )
+
+
+def _invalidate_sources(
+    db: sqlite3.Connection, scope: Scope, generation: int, *, person: bool
+) -> None:
+    where, args = (_PERSON, key(scope)[:2]) if person else (_CASE, key(scope))
+    # Clearing readings must not reopen a completed occurrence.
+    _check_pending_observations(db, f"{where} AND (state='pending' OR {_HELD})", args)
+    # Drop stale and derived records before advancing the surviving independent sources.
+    old_generation = """(SELECT max(p.generation,c.context_generation) FROM cases c
+                          JOIN people p USING (tenant,user)
+                          WHERE c.tenant=source.tenant AND c.user=source.user
+                            AND c.case_id=source.case_id)"""
+    db.execute(
+        f"""UPDATE turns AS source SET note=NULL,note_generation=NULL
+            WHERE {where} AND note IS NOT NULL AND note_generation IS NOT {old_generation}""",
+        args,
+    )
+    db.execute(
+        f"UPDATE turns SET note_generation=? WHERE {where} AND note IS NOT NULL",
+        (generation, *args),
+    )
+    db.execute(
+        f"""DELETE FROM observations AS source WHERE {where}
+            AND (generation IS NOT {old_generation} OR independent=0)""",
+        args,
+    )
+    db.execute(f"UPDATE observations SET generation=? WHERE {where}", (generation, *args))
+    db.execute(f"UPDATE cases SET summary=NULL,summary_generation=NULL WHERE {where}", args)
 
 
 def _apply_memory(
@@ -412,11 +572,8 @@ def _apply_memory(
     profile: Profile,
 ) -> tuple[Profile, bool]:
     notes = profile.notes.copy()
-    reset = False
+    reset = _replaces_memory(profile, edits)
     for edit in edits:
-        previous = notes.get(edit.key)
-        if previous is not None and previous.value != edit.value:
-            reset = True
         if edit.value is None:
             notes.pop(edit.key, None)
         else:
@@ -425,14 +582,18 @@ def _apply_memory(
         return profile, False
     updated = Profile(revision=profile.revision + 1, notes=notes)
     person = key(scope)[:2]
-    db.execute(
-        f"UPDATE people SET profile=?, generation=generation+? WHERE {_PERSON}",
-        (updated.model_dump_json(), int(reset), *person),
-    )
     if reset:
-        # Free text has no reliable per-fact lineage. Invalidate all derived views for the person.
-        db.execute(f"UPDATE cases SET summary=NULL WHERE {_PERSON}", person)
-        db.execute(f"UPDATE turns SET note=NULL WHERE {_PERSON} AND note IS NOT NULL", person)
+        floor = _read_profile(db, scope)[1]
+        latest_case = db.execute(
+            f"SELECT max(context_generation) FROM cases WHERE {_PERSON}", person
+        ).fetchone()[0]
+        generation = max(floor, latest_case) + 1
+        _invalidate_sources(db, scope, generation, person=True)
+        # A case withdrawal can outrun the profile floor. Keep evidence of the
+        # correction separately so an older restored profile cannot pass that case's fence.
+        db.execute(f"UPDATE cases SET profile_generation=? WHERE {_PERSON}", (generation, *person))
+        db.execute(f"UPDATE people SET generation=? WHERE {_PERSON}", (generation, *person))
+    db.execute(f"UPDATE people SET profile=? WHERE {_PERSON}", (updated.model_dump_json(), *person))
     return updated, reset
 
 
@@ -461,11 +622,36 @@ class Store:
                 for ddl in _SCHEMA:
                     db.execute(ddl)
                 db.execute(f"PRAGMA application_id={_APP_ID}")
-                db.execute("PRAGMA user_version=1")
-            elif (app_id, version) != (_APP_ID, 1):
-                raise ValueError(
-                    "Use an empty file or a proactive assistant database with schema version 1"
+                version = 1
+            elif app_id != _APP_ID or version not in (1, 2, 3):
+                raise ValueError("Use an empty file or a supported proactive assistant database")
+            if version == 1:
+                for ddl in _SCHEMA_V2:
+                    db.execute(ddl)
+            if version < 3:
+                db.execute("ALTER TABLE turns ADD COLUMN memory_grant TEXT")
+                db.execute("ALTER TABLE turns ADD COLUMN note_generation INTEGER")
+                db.execute(
+                    "ALTER TABLE observations ADD COLUMN independent INTEGER NOT NULL DEFAULT 0"
                 )
+                db.execute(
+                    "ALTER TABLE cases ADD COLUMN context_generation INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execute("ALTER TABLE cases ADD COLUMN summary_generation INTEGER")
+                db.execute(
+                    "ALTER TABLE cases ADD COLUMN profile_generation INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execute(
+                    """UPDATE cases SET profile_generation=coalesce((
+                           SELECT generation FROM people
+                           WHERE tenant=cases.tenant AND user=cases.user
+                       ),0)"""
+                )
+                db.execute(
+                    """UPDATE cases SET summary_generation=profile_generation
+                       WHERE summary IS NOT NULL"""
+                )
+                db.execute("PRAGMA user_version=3")
         with closing(sqlite3.connect(self.path)) as db:
             SQLiteSession._configure_connection(db)
 
@@ -530,6 +716,7 @@ class Store:
         request_id: str,
         fingerprint: str,
         memory_keys: frozenset[str] | None,
+        observation_id: str | None,
     ) -> Turn | Receipt:
         with self._transaction(write=True) as db:
             row = _case(db, scope)
@@ -540,44 +727,60 @@ class Store:
             ).fetchone()
             if prior:
                 _check_sequence(db, scope, row["seq"])
-                if (
-                    prior["fingerprint"] != fingerprint
-                    or prior["generation"] != _profile(db, scope)[1]
-                ):
+                generation = _generation(_profile(db, scope)[1], row)
+                if prior["fingerprint"] != fingerprint or prior["generation"] != generation:
                     raise Conflict(
                         "Request ID reused with different data or an older memory generation"
                     )
-                return _receipt(prior).model_copy(update={"case_note_saved": bool(prior["saved"])})
+                receipt = _receipt(prior)
+                if "case_note_saved" not in receipt.model_fields_set and prior["saved"]:
+                    # Legacy receipts omitted the flag even when the turn saved a note.
+                    return receipt.model_copy(update={"case_note_saved": True})
+                return receipt
             self._allow_turn(row)
             # A reply has priority over read-only background evaluation.
             token = self._lease(db, scope, "turn")
             snapshot = _snapshot(db, scope, memory_keys=memory_keys)
+            observation = None
+            if observation_id is not None:
+                observation = _observation(db, scope, observation_id, snapshot.generation)
+                if observation is None:
+                    raise Conflict("No current observation for this occurrence")
+            grant = None if memory_keys is None else digest(*sorted(memory_keys))
             return Turn(
                 scope,
                 token,
                 snapshot,
-                _history(db, scope, channel, snapshot.generation),
+                _history(db, scope, channel, snapshot.generation, grant),
                 _checks(db, scope, pending=True),
+                observation,
+                grant,
             )
 
     def _require_turn(self, db: sqlite3.Connection, turn: Turn) -> Profile:
         summary = turn.snapshot.summary
+        # Only a confirmed recurring send can add a pending check during this lease.
         row = db.execute(
-            f"""SELECT 1 FROM cases WHERE {_CASE}
-                AND lease=? AND expires>? AND seq=? AND summary IS ?""",
+            f"""SELECT context_generation FROM cases WHERE {_CASE}
+                AND lease=? AND expires>? AND seq=?
+                AND (CASE WHEN summary_generation=? THEN summary END) IS ?
+                AND (SELECT count(*) FROM checks WHERE {_CASE} AND state='pending')=?""",
             (
                 *key(turn.scope),
                 turn.token,
                 self._now(),
                 turn.snapshot.seq,
+                turn.snapshot.generation,
                 summary.model_dump_json() if summary else None,
+                *key(turn.scope),
+                len(turn.pending),
             ),
         ).fetchone()
-        profile, generation = _read_profile(db, turn.scope)
+        profile, floor = _read_profile(db, turn.scope)
         if (
             row is None
             or profile.revision != turn.snapshot.profile.revision
-            or generation != turn.snapshot.generation
+            or _generation(floor, row) != turn.snapshot.generation
         ):
             raise Conflict("Turn lease expired or case context changed")
         return profile
@@ -585,6 +788,19 @@ class Store:
     def require_turn(self, turn: Turn) -> None:
         with self._transaction() as db:
             self._require_turn(db, turn)
+
+    def review_changes(self, turn: Turn, changes: Changes, note: CaseNote | None) -> None:
+        with self._transaction() as db:
+            profile = self._require_turn(db, turn)
+            if (
+                note is not None
+                and not note.independent
+                and _replaces_memory(profile, changes.memories)
+            ):
+                raise TurnRejected(
+                    "A correction clears derived case context. "
+                    "Confirm a fresh note in another turn."
+                )
 
     def accept(
         self,
@@ -594,7 +810,7 @@ class Store:
         text: str,
         request_id: str,
         output: str,
-        note: str | None,
+        note: CaseNote | None,
         changes: Changes,
         reusable: bool,
     ) -> Receipt:
@@ -604,8 +820,7 @@ class Store:
             reset = _apply_memory(
                 db, scope, changes.memories, request_id, self._require_turn(db, turn)
             )[1]
-            if reset:
-                note = None
+            generation = _read_profile(db, scope)[1] if reset else before.generation
             receipt = Receipt(
                 request_id=request_id,
                 sequence=before.seq + 1,
@@ -623,7 +838,8 @@ class Store:
                 _put(db, scope, check)
             db.execute(
                 """INSERT INTO turns (tenant,user,case_id,seq,channel,request_id,fingerprint,prompt,
-                   receipt,note,generation,reusable) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   receipt,note,generation,reusable,memory_grant,note_generation)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     *key(scope),
                     receipt.sequence,
@@ -632,9 +848,11 @@ class Store:
                     fingerprint,
                     text,
                     receipt.model_dump_json(),
-                    note,
-                    before.generation + int(reset),
+                    note.text if note is not None else None,
+                    generation,
                     reusable and not reset,
+                    turn.memory_grant,
+                    generation if note is not None and note.independent else None,
                 ),
             )
             db.execute(
@@ -652,14 +870,40 @@ class Store:
         with self._transaction() as db:
             return _profile(db, scope)[0]
 
-    def summary(self, scope: Scope) -> Summary | None:
+    def case_note(self, scope: Scope, source_id: str) -> CaseNote | None:
         with self._transaction() as db:
-            row = db.execute(f"SELECT seq, summary FROM cases WHERE {_CASE}", key(scope)).fetchone()
+            generation = _snapshot(db, scope, memory_keys=frozenset()).generation
+            row = db.execute(
+                f"SELECT note,note_generation FROM {_CURRENT_NOTES} AND request_id=?",
+                (*key(scope), generation, source_id),
+            ).fetchone()
             if row is None:
                 return None
-            _check_sequence(db, scope, row["seq"])
-            _profile(db, scope)
-            return _with_sources(db, scope, _summary(db, scope, row))
+            return CaseNote(text=row["note"], independent=row["note_generation"] is not None)
+
+    def retract_case_note(self, scope: Scope, source_id: str) -> bool:
+        with self._transaction(write=True) as db:
+            generation = _snapshot(db, scope, memory_keys=frozenset()).generation
+            removed = db.execute(
+                f"""UPDATE turns SET note=NULL,note_generation=NULL
+                    WHERE {_CASE} AND request_id=? AND note IS NOT NULL
+                      AND coalesce(note_generation,generation)=?""",
+                (*key(scope), source_id, generation),
+            )
+            if not removed.rowcount:
+                return False
+            self._withdraw(db, scope, generation)
+            return True
+
+    def _withdraw(self, db: sqlite3.Connection, scope: Scope, generation: int) -> None:
+        following = generation + 1
+        _invalidate_sources(db, scope, following, person=False)
+        db.execute(f"UPDATE cases SET context_generation=? WHERE {_CASE}", (following, *key(scope)))
+
+    def summary(self, scope: Scope) -> Summary | None:
+        with self._transaction() as db:
+            snapshot = _snapshot(db, scope, memory_keys=frozenset())
+            return _with_sources(db, scope, snapshot.summary, snapshot.generation)
 
     def summary_batch(self, scope: Scope) -> Snapshot:
         with self._transaction() as db:
@@ -668,11 +912,13 @@ class Store:
     def _require_summary(self, db: sqlite3.Connection, scope: Scope, before: Snapshot) -> None:
         row = db.execute(f"SELECT * FROM cases WHERE {_CASE}", key(scope)).fetchone()
         prior = before.summary.model_dump_json() if before.summary else None
+        profile, floor = _read_profile(db, scope)
         if (
             row is None
             or row["seq"] != before.seq
-            or row["summary"] != prior
-            or _read_profile(db, scope)[0].revision != before.profile.revision
+            or _generation(floor, row) != before.generation
+            or (row["summary"] if row["summary_generation"] == before.generation else None) != prior
+            or profile.revision != before.profile.revision
         ):
             raise Conflict("Case or profile changed during summarization")
         self._allow_turn(row)
@@ -685,8 +931,8 @@ class Store:
         with self._transaction(write=True) as db:
             self._require_summary(db, scope, before)
             db.execute(
-                f"UPDATE cases SET summary=? WHERE {_CASE}",
-                (summary.model_dump_json(), *key(scope)),
+                f"UPDATE cases SET summary=?,summary_generation=? WHERE {_CASE}",
+                (summary.model_dump_json(), before.generation, *key(scope)),
             )
             return _snapshot(db, scope, for_summary=True)
 
@@ -700,11 +946,85 @@ class Store:
                 raise Conflict("Personal memory changed")
             return _apply_memory(db, scope, (edit,), source_id, profile)[0]
 
+    def search_memory(
+        self,
+        scope: Scope,
+        query: str,
+        memory_keys: frozenset[str] | None,
+        limit: int,
+        turn: Turn | None = None,
+    ) -> list[MemoryMatch]:
+        needle = query.casefold()
+        hits: list[MemoryMatch] = []
+        with self._transaction() as db:
+            if turn is not None:
+                self._require_turn(db, turn)
+                snapshot = turn.snapshot
+            else:
+                snapshot = _snapshot(db, scope, memory_keys=memory_keys)
+            profile = snapshot.profile
+            for name in sorted(profile.notes):
+                memory = profile.notes[name]
+                if needle in name.casefold() or needle in memory.value.casefold():
+                    hits.append(MemoryMatch(key=name, **memory.model_dump()))
+                    if len(hits) == limit:
+                        return hits
+            # Include older notes already covered by a summary, never the transcript.
+            rows = db.execute(
+                f"SELECT note,request_id FROM {_CURRENT_NOTES} ORDER BY seq DESC",
+                (*key(scope), snapshot.generation),
+            )
+            for row in rows:
+                if needle in row["note"].casefold():
+                    hits.append(
+                        MemoryMatch(
+                            key=None,
+                            value=row["note"],
+                            source_case=scope.case,
+                            source_id=row["request_id"],
+                        )
+                    )
+                    if len(hits) == limit:
+                        break
+        return hits
+
+    def latest_observation_id(self, scope: Scope, check_id: str) -> str | None:
+        with self._transaction() as db:
+            generation = _snapshot(db, scope, memory_keys=frozenset()).generation
+            row = db.execute(
+                f"""SELECT revision FROM observations
+                    WHERE {_CASE} AND check_id=? AND generation=? ORDER BY revision DESC LIMIT 1""",
+                (*key(scope), check_id, generation),
+            ).fetchone()
+            if row is None:
+                return None
+            occurrence = f"{check_id}:{row['revision']}"
+            if _observation(db, scope, occurrence, generation) is None:
+                raise sqlite3.DatabaseError("Invalid stored observation identifier.")
+            return occurrence
+
+    def observation(self, scope: Scope, occurrence_id: str) -> Observation | None:
+        with self._transaction() as db:
+            snapshot = _snapshot(db, scope, memory_keys=frozenset())
+            return _observation(db, scope, occurrence_id, snapshot.generation)
+
+    def retract_observation(self, scope: Scope, occurrence_id: str) -> bool:
+        with self._transaction(write=True) as db:
+            generation = _snapshot(db, scope, memory_keys=frozenset()).generation
+            if _observation(db, scope, occurrence_id, generation) is None:
+                return False
+            db.execute(
+                f"DELETE FROM observations WHERE {_CASE} AND occurrence_id=?",
+                (*key(scope), occurrence_id),
+            )
+            self._withdraw(db, scope, generation)
+            return True
+
     def checks(self, scope: Scope) -> list[Check]:
         with self._transaction() as db:
             return _checks(db, scope)
 
-    def schedule(self, scope: Scope, check: Check, original: str) -> Check:
+    def schedule(self, scope: Scope, check: Check, original: str, triggered: bool = False) -> Check:
         with self._transaction(write=True) as db:
             row = _case(db, scope)
             prior = db.execute(
@@ -716,7 +1036,8 @@ class Store:
                 return _check(prior)
             self._allow_check_edit(db, scope, row)
             _put(db, scope, check, original)
-            self._check_deadlines((check,))
+            if not triggered:
+                self._check_deadlines((check,))
             return check
 
     def edit_check(
@@ -768,17 +1089,20 @@ class Store:
             ).fetchone()
             if row is None:
                 return None
+            _check_pending_observations(db, "id=?", (check_id,))
             scope = _scope(row)
             _check_sequence(db, scope, row["seq"])
             token = self._lease(db, scope, "check")
             # Keep the occurrence eligible, behind other overdue work if the claim goes stale.
             db.execute("UPDATE checks SET retry_after=? WHERE id=?", (now, check_id))
+            profile, floor = _profile(db, scope)
             return Ticket(
                 scope,
                 _check(row),
                 token,
                 row["seq"],
-                _profile(db, scope)[0].revision,
+                profile.revision,
+                _generation(floor, row),
                 row["summary"],
             )
 
@@ -786,19 +1110,22 @@ class Store:
         self, db: sqlite3.Connection, ticket: Ticket, now: float, *, require_context: bool = True
     ) -> bool:
         row = db.execute(
-            """SELECT seq,summary,due,retry_after FROM checks JOIN cases USING (tenant,user,case_id)
+            """SELECT seq,summary,context_generation,due,retry_after
+               FROM checks JOIN cases USING (tenant,user,case_id)
                WHERE id=? AND revision=? AND state='pending' AND lease=? AND expires>?
                  AND delivery IS NULL AND attempt IS NULL AND hold_until=0""",
             (ticket.check.id, ticket.check.revision, ticket.token, now),
         ).fetchone()
-        if row is None:
+        if row is None or row["due"] > now or row["retry_after"] > now:
             return False
-        return not require_context or (
-            row["due"] <= now
-            and row["retry_after"] <= now
+        if not require_context:
+            return True
+        profile, floor = _read_profile(db, ticket.scope)
+        return (
+            _generation(floor, row) == ticket.generation
             and row["seq"] == ticket.seq
             and row["summary"] == ticket.summary
-            and _read_profile(db, ticket.scope)[0].revision == ticket.profile_revision
+            and profile.revision == ticket.profile_revision
         )
 
     def require_check(self, ticket: Ticket) -> None:
@@ -815,16 +1142,23 @@ class Store:
                 ticket.scope,
                 ticket.check,
                 snapshot.profile,
-                _with_sources(db, ticket.scope, snapshot.summary),
+                _with_sources(db, ticket.scope, snapshot.summary, snapshot.generation),
                 snapshot.recent_notes,
                 snapshot.seq,
                 partial(self.require_check, ticket),
             )
 
-    def finish(self, ticket: Ticket, state: str, delivery: Delivery | None = None) -> bool:
+    def finish(
+        self,
+        ticket: Ticket,
+        state: str,
+        record: Delivery | Observation | None = None,
+    ) -> bool:
         """Fence decisions before reserving a send. Never retry a reserved send on a timer."""
+        delivery = record if isinstance(record, Delivery) else None
         with self._transaction(write=True) as db:
-            now = self._now()
+            finished = self.clock()
+            now = finished.timestamp()
             # A denial closes the owned revision even if revocation also changed the profile.
             if not self._current(db, ticket, now, require_context=state != "denied"):
                 return False
@@ -840,10 +1174,45 @@ class Store:
                     ticket.check.id,
                 ),
             )
+            if state == "silent":
+                if isinstance(record, Observation):
+                    db.execute(
+                        """INSERT INTO observations
+                            (tenant, user, case_id, occurrence_id, check_id, revision,
+                             generation, observation, independent) VALUES (?,?,?,?,?,?,?,?,?)""",
+                        (
+                            *key(ticket.scope),
+                            ticket.check.occurrence_id,
+                            ticket.check.id,
+                            ticket.check.revision,
+                            ticket.generation,
+                            record.model_dump_json(exclude={"independent"}),
+                            record.independent,
+                        ),
+                    )
+                _advance(db, ticket.check, ticket.seq, finished)
             db.execute(
                 f"UPDATE cases SET lease=NULL,owner=NULL,expires=0 WHERE {_CASE}", key(ticket.scope)
             )
             return True
+
+    def can_deliver(self, ticket: Ticket) -> bool:
+        with self._transaction() as db:
+            row = db.execute(
+                """SELECT seq,summary,context_generation FROM checks
+                   JOIN cases USING (tenant,user,case_id)
+                   WHERE id=? AND revision=? AND attempt=? AND state='sending' AND hold_until>?""",
+                (ticket.check.id, ticket.check.revision, ticket.token, self._now()),
+            ).fetchone()
+            if row is None:
+                return False
+            profile, floor = _read_profile(db, ticket.scope)
+            return (
+                profile.revision == ticket.profile_revision
+                and _generation(floor, row) == ticket.generation
+                and row["seq"] == ticket.seq
+                and row["summary"] == ticket.summary
+            )
 
     def settle(self, ticket: Ticket, result: DeliveryResult) -> None:
         with self._transaction(write=True) as db:
@@ -859,6 +1228,8 @@ class Store:
             if result != "uncertain":
                 # Roll back the settlement before it can erase evidence of a newer profile.
                 _check_delivery_profile(ticket, _read_profile(db, ticket.scope)[0].revision)
+            if result == "delivered" and ticket.check.interval_seconds is not None:
+                _advance(db, ticket.check, ticket.seq, self.clock())
 
     def unresolved_scopes(self) -> list[Scope]:
         with self._transaction() as db:
@@ -916,3 +1287,5 @@ class Store:
                    WHERE id=?""",
                 (state, self._now() if state == "pending" else 0, delivery.check.id),
             )
+            if delivered and stored.check.interval_seconds is not None:
+                _advance(db, stored.check, stored.case_revision, self.clock())

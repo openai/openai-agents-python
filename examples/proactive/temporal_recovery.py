@@ -19,14 +19,11 @@ from agents.extensions.proactive import (
     Decision,
     Delivery,
     DeliveryResult,
+    Observation,
     Outcome,
     Scope,
-    decide,
 )
 from agents.extensions.proactive.temporal import PollActivity, PollWorkflow, poll_workflow_runner
-from agents.testing import ScriptedModel, assistant_message
-from agents.tracing import set_trace_provider
-from agents.tracing.provider import DefaultTraceProvider
 
 
 async def wait_for_timer(handle: WorkflowHandle[PollWorkflow, None]) -> None:
@@ -50,14 +47,22 @@ async def recover(root: Path, cli: str) -> None:
     log: list[str] = []
     scans: list[list[Outcome]] = []
 
-    async def authorize(scope: Scope, check: Check, decision: Decision | None) -> bool:
-        return scope == owner and check == job and (decision is None or decision.action == "notify")
+    async def authorize(
+        scope: Scope, check: Check, candidate: Decision | Observation | None
+    ) -> bool:
+        return (
+            scope == owner
+            and check == job
+            and (
+                candidate is None
+                or isinstance(candidate, Decision)
+                and candidate.action in ("silent", "notify")
+            )
+        )
 
     async def evaluate(view: CheckView) -> Decision:
-        model = ScriptedModel(
-            [[assistant_message('{"action":"notify","message":"Still offline"}')]]
-        )
-        return await decide(view, facts={"online": False}, model=model)
+        # The simulated service is still offline when the timer fires.
+        return Decision(action="notify", message="Still offline")
 
     async def deliver(intent: Delivery) -> DeliveryResult:
         log.append(intent.occurrence_id)
@@ -125,9 +130,6 @@ async def main() -> None:
     cli = shutil.which("temporal")
     if not cli:
         raise RuntimeError("Install the Temporal CLI and put it on PATH")
-    provider = DefaultTraceProvider()
-    provider.set_disabled(True)
-    set_trace_provider(provider)
     with TemporaryDirectory() as root:
         await asyncio.wait_for(recover(Path(root), cli), timeout=90)
 

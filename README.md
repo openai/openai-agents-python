@@ -162,6 +162,8 @@ if __name__ == "__main__":
 
 Explore the [examples](https://github.com/openai/openai-agents-python/tree/main/examples) directory to see the SDK in action, and read our [documentation](https://openai.github.io/openai-agents-python/) for more details.
 
+For approved memory, voice-to-chat handoff, and scheduled checks, see the [personal assistant guide](examples/proactive/README.md).
+
 ## Contributing
 
 Please share bug reports and feature requests through [GitHub issues](https://github.com/openai/openai-agents-python/issues).

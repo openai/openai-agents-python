@@ -42,8 +42,8 @@ TRANSLATED = """# エージェント
 
 @pytest.fixture
 def translate_docs(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    # The script builds an OpenAI client at import time; nothing here sends a request.
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
     spec = importlib.util.spec_from_file_location("translate_docs", SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -217,3 +217,157 @@ def test_main_completes_directory_translations(
         assert (source / "ja" / f"page{index}.md").read_text(encoding="utf-8") == (
             translate_docs.SEARCH_EXCLUSION + f"訳 Page {index}"
         )
+
+
+def test_check_models_is_read_only_and_counts_exact_ids(
+    translate_docs: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--mode", "check-models"])
+    source = Path("docs/guide.md")
+    source.parent.mkdir()
+    source.write_text(
+        "`openai/gpt-6.2-sol` and `gpt-6.2-sol` with `computer-use-preview`", encoding="utf-8"
+    )
+    target = Path("docs/ko/guide.md")
+    target.parent.mkdir()
+    target.write_text("`gpt-6.2-sol` and `gpt-6.2-sol-2026-01-01`", encoding="utf-8")
+    ja = Path("docs/ja/guide.md")
+    ja.parent.mkdir()
+    ja.write_text(
+        "## Models {#gpt-5-models}\n`gpt-6.2-sol` `openai/gpt-6.2-sol` `computer-use-preview`",
+        encoding="utf-8",
+    )
+    before = {p: p.read_bytes() for p in Path("docs").rglob("*.md")}
+
+    translate_docs.main()
+
+    warnings = capsys.readouterr().out.splitlines()
+    assert len(warnings) == 1
+    assert str(target) in warnings[0]
+    assert "'computer-use-preview': 1" in warnings[0]
+    assert "'gpt-6.2-sol': 1" in warnings[0]
+    assert "'gpt-6.2-sol-2026-01-01': 1" in warnings[0]
+    assert {p: p.read_bytes() for p in Path("docs").rglob("*.md")} == before
+
+
+@pytest.mark.parametrize(
+    ("link", "oversized_source"),
+    [
+        ("docs/.guide.md", False),
+        ("docs/ja/.guide.md", False),
+        ("docs/ja", False),
+        ("docs", False),
+        ("docs/ja/.guide.md", True),
+    ],
+)
+def test_check_models_rejects_linked_pages(
+    translate_docs: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link: str,
+    oversized_source: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--mode", "check-models"])
+    external = tmp_path / "outside"
+    external.mkdir()
+    page = external / ".guide.md"
+    page.write_bytes(b"\xff")
+    path = Path(link)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if link.startswith("docs/ja"):
+        Path("docs/.guide.md").write_bytes(
+            b"x" * (1024 * 1024 + 1) if oversized_source else b"gpt-5"
+        )
+    directory = path.suffix != ".md"
+    try:
+        path.symlink_to(external if directory else page, target_is_directory=directory)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Creating symlinks requires elevated privileges on Windows.")
+        raise
+
+    with pytest.raises(SystemExit, match="Unsafe documentation path"):
+        translate_docs.main()
+
+
+def test_check_models_rejects_non_regular_pages(
+    translate_docs: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--mode", "check-models"])
+    Path("docs/guide.md").mkdir(parents=True)
+
+    with pytest.raises(SystemExit, match="Unsafe documentation path"):
+        translate_docs.main()
+
+
+@pytest.mark.parametrize("oversized", ["docs/guide.md", "docs/ja/guide.md"])
+def test_check_models_warns_without_comparing_partial_pages(
+    translate_docs: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    oversized: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--mode", "check-models"])
+    Path("docs/ja").mkdir(parents=True)
+    for page in ("docs/guide.md", "docs/ja/guide.md"):
+        Path(page).write_bytes(b"x" * (1024 * 1024) + b"\xff" if page == oversized else b"gpt-5")
+
+    translate_docs.main()
+
+    warnings = capsys.readouterr().out.splitlines()
+    assert len(warnings) == 1
+    assert warnings[0].startswith("::warning::Skipping model check")
+    assert str(Path(oversized)) in warnings[0]
+
+
+@pytest.mark.parametrize("older", [True, False])
+def test_only_changes_checks_each_locale(
+    translate_docs: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    older: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--file", "guide.md"])
+    monkeypatch.setattr(
+        translate_docs,
+        "git_last_commit_timestamp",
+        lambda path: 1 if older and "ko" in Path(path).parts else 2,
+    )
+    monkeypatch.setattr(translate_docs, "translate_chunk", lambda text, _: f"New {text}")
+    for lang in ("", "ja", "ko"):
+        page = Path("docs", lang, "guide.md")
+        page.parent.mkdir(exist_ok=True)
+        model = "gpt-5-nano" if lang == "ko" and not older else "gpt-6.2-sol"
+        page.write_text(f"`{model}`", encoding="utf-8")
+
+    translate_docs.main()
+
+    assert Path("docs/ja/guide.md").read_text(encoding="utf-8") == "`gpt-6.2-sol`"
+    for lang in ("ko", "zh"):
+        assert (
+            Path("docs", lang, "guide.md").read_text(encoding="utf-8").endswith("New `gpt-6.2-sol`")
+        )
+
+
+def test_default_translator_uses_sol_without_temperature(
+    translate_docs: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    client = Mock()
+    client.responses.create.return_value.output_text = "文書"
+    monkeypatch.setattr(translate_docs, "translation_client", lambda: client)
+    assert translate_docs.translate_chunk("Docs", "Translate") == "文書"
+    request = client.responses.create.call_args.kwargs
+    assert request["model"] == "gpt-6.2-sol"
+    assert request["reasoning"] == {"effort": "medium"}
+    assert "temperature" not in request

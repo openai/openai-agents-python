@@ -6,7 +6,7 @@ import copy
 import dataclasses
 import inspect
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias, cast
@@ -32,12 +32,7 @@ from .agent_tool_state import (
     record_agent_tool_run_result,
     set_agent_tool_state_scope,
 )
-from .exceptions import (
-    ModelBehaviorError,
-    UserError,
-    _mark_error_data_redacted,
-    _raise_data_redacted_error,
-)
+from .exceptions import ModelBehaviorError, UserError
 from .guardrail import InputGuardrail, OutputGuardrail
 from .handoffs import Handoff
 from .logger import log_model_and_tool_action_error, logger
@@ -66,11 +61,7 @@ from .tool import (
 )
 from .tool_context import ToolContext
 from .util import _transforms
-from .util._asyncio_tasks import (
-    _consume_future_exception,
-    gather_with_cancel,
-    run_producer_consumer,
-)
+from .util._asyncio_tasks import gather_with_cancel, run_producer_consumer
 from .util._types import MaybeAwaitable
 
 if TYPE_CHECKING:
@@ -116,42 +107,6 @@ _mcp_handoff_snapshot: contextvars.ContextVar[
 ] = contextvars.ContextVar("mcp_handoff_snapshot", default=None)
 
 
-async def _is_tool_enabled(
-    agent: AgentBase[Any],
-    run_context: RunContextWrapper[Any],
-    tool: Tool,
-    admission: asyncio.Lock | None = None,
-) -> bool:
-    from ._public_agent import get_public_agent
-    from .run_internal.guardrails import current_dispatch_check
-
-    if not isinstance(tool, FunctionTool):
-        return True
-    predicate = tool.is_enabled
-    if isinstance(predicate, bool):
-        return predicate
-    if (before_dispatch := current_dispatch_check()) is not None:
-        async with admission if admission is not None else nullcontext():
-            await before_dispatch()
-    result = predicate(run_context, get_public_agent(agent))
-    return bool(await result) if inspect.isawaitable(result) else bool(result)
-
-
-async def _check_tool_enablement(
-    agent: AgentBase[Any], run_context: RunContextWrapper[Any], tools: Sequence[Tool]
-) -> tuple[bool, ...]:
-    """Run the same predicates before inference and again before local tool execution."""
-    from .run_internal.guardrails import bind_run_checks, current_dispatch_check
-
-    # Order the permission reads so a predicate can revoke access before
-    # its sibling starts. Async predicates can still wait for each other.
-    admission = asyncio.Lock() if current_dispatch_check() is not None else None
-    check_enabled = bind_run_checks(_is_tool_enabled)
-    return await gather_with_cancel(
-        *(check_enabled(agent, run_context, tool, admission) for tool in tools)
-    )
-
-
 def _validate_codex_tool_name_collisions(tools: list[Tool]) -> None:
     codex_tool_names = {
         tool.name
@@ -189,26 +144,6 @@ class AgentToolStreamEvent(TypedDict):
 
     tool_call: ResponseFunctionToolCall | None
     """The originating tool call, if available."""
-
-
-def _snapshot_stream_payload(payload: AgentToolStreamEvent) -> AgentToolStreamEvent:
-    """Keep display edits out of checked tool calls and later model inputs."""
-    from .items import ToolCallOutputItem
-    from .stream_events import RawResponsesStreamEvent, RunItemStreamEvent
-
-    event = payload["event"]
-    if isinstance(event, RawResponsesStreamEvent):
-        event = copy.deepcopy(event)
-    elif isinstance(event, RunItemStreamEvent):
-        # Keep application objects. A hosted result can also be part of the
-        # raw model input, in which case both fields must refer to its copy.
-        item = copy.copy(event.item)
-        memo: dict[int, Any] = {}
-        item.raw_item = copy.deepcopy(item.raw_item, memo)
-        if isinstance(item, ToolCallOutputItem):
-            item.output = memo.get(id(item.output), item.output)
-        event = dataclasses.replace(event, item=item)
-    return {**payload, "event": event, "tool_call": copy.deepcopy(payload["tool_call"])}
 
 
 class StopAtTools(TypedDict):
@@ -377,7 +312,20 @@ class AgentBase(Generic[TContext]):
         register_agent_tool_configuration(get_public_agent(self))
         tools = snapshot_agent_tools(self)
         mcp_tools = await self.get_mcp_tools(run_context)
-        results = await _check_tool_enablement(self, run_context, tools)
+
+        async def _check_tool_enabled(tool: Tool) -> bool:
+            if not isinstance(tool, FunctionTool):
+                return True
+
+            attr = tool.is_enabled
+            if isinstance(attr, bool):
+                return attr
+            res = attr(run_context, get_public_agent(self))
+            if inspect.isawaitable(res):
+                return bool(await res)
+            return bool(res)
+
+        results = await gather_with_cancel(*(_check_tool_enabled(t) for t in tools))
         enabled: list[Tool] = [
             MCPUtil._apply_agent_approval_policy(t, get_public_agent(self))
             for t, ok in zip(tools, results, strict=False)
@@ -824,25 +772,25 @@ class Agent(AgentBase, Generic[TContext]):
             include_json_schema=include_schema,
         )
 
-        from .run_internal.guardrails import agent_tool_input_guardrails, bind_run_checks
+        def _normalize_tool_input(parsed: Any, tool_name: str) -> Any:
+            # Prefer JSON mode so structured params (datetime/UUID/Decimal, etc.) serialize cleanly.
+            try:
+                return params_adapter.dump_python(parsed, mode="json")
+            except Exception as exc:
+                raise ModelBehaviorError(
+                    f"Failed to serialize structured tool input for {tool_name}: {exc}"
+                ) from exc
+
+        from .run_internal.guardrails import agent_tool_input_guardrails
 
         @agent_tool_input_guardrails()
         async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
             from .result import RunResultBase
             from .run import DEFAULT_MAX_TURNS, Runner
-            from .run_internal.turn_preparation import _CheckedInputFilter
             from .tool_context import ToolContext
 
             tool_name = (
                 context.tool_name if isinstance(context, ToolContext) else tool_name_resolved
-            )
-            resolved_run_config = resolve_run_config(
-                context.run_config if isinstance(context, ToolContext) else None
-            )
-            input_filter = (
-                resolved_run_config.call_model_input_filter
-                if resolved_run_config is not None
-                else None
             )
             json_data = _parse_function_tool_json_input(
                 tool_name=tool_name,
@@ -860,30 +808,9 @@ class Agent(AgentBase, Generic[TContext]):
                 validation_failed = True
 
             if validation_failed:
-                error = ModelBehaviorError(base_message)
-                if isinstance(input_filter, _CheckedInputFilter):
-                    _mark_error_data_redacted(error)
-                raise error
+                raise ModelBehaviorError(base_message)
 
-            check_input = None
-            if isinstance(input_filter, _CheckedInputFilter):
-                check_input = input_filter.before_dispatch
-                if isinstance(context, ToolContext) and context._function_tool_start is not None:
-                    check_input = context._function_tool_start.check_start
-            if has_custom_parameters and check_input is not None:
-                await check_input()
-            try:
-                params_data = params_adapter.dump_python(parsed_params, mode="json")
-            except Exception as exc:
-                message = f"Failed to serialize structured tool input for {tool_name}"
-                if not isinstance(input_filter, _CheckedInputFilter):
-                    raise ModelBehaviorError(f"{message}: {exc}") from exc
-                # A serializer can retain the entire parsed input in its error or traceback.
-                error = ModelBehaviorError(message)
-                _mark_error_data_redacted(error)
-                _raise_data_redacted_error(error)
-            if input_builder is not None and check_input is not None:
-                await check_input()
+            params_data = _normalize_tool_input(parsed_params, tool_name)
             resolved_input = await resolve_agent_tool_input(
                 params=params_data,
                 schema_info=schema_info if should_capture_tool_input else None,
@@ -893,6 +820,9 @@ class Agent(AgentBase, Generic[TContext]):
                 raise ModelBehaviorError("Agent tool called with invalid input")
 
             resolved_max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
+            resolved_run_config = resolve_run_config(
+                context.run_config if isinstance(context, ToolContext) else None
+            )
             tool_state_scope_id = get_agent_tool_state_scope(context)
             if isinstance(context, ToolContext):
                 # Use a fresh ToolContext to avoid sharing approval state with parent runs.
@@ -1064,27 +994,24 @@ class Agent(AgentBase, Generic[TContext]):
                     resume_state._context.usage = context.usage
 
             if run_result is None:
-                if check_input is not None and (has_custom_parameters or input_builder is not None):
-                    await check_input()
-                run_child = Runner.run_streamed if on_stream is not None else Runner.run
-                child = run_child(
-                    starting_agent=cast(Agent[Any], self),
-                    input=resume_state if resume_state is not None else resolved_input,
-                    # On resume, pass the parent application context so
-                    # resolve_resumed_context can update the nested restored
-                    # wrapper's .context without dropping nested approvals.
-                    context=cast(Any, nested_context),
-                    run_config=resolved_run_config,
-                    max_turns=resolved_max_turns,
-                    hooks=hooks,
-                    previous_response_id=None if resume_state is not None else previous_response_id,
-                    conversation_id=None if resume_state is not None else conversation_id,
-                    session=session,
-                )
-                run_result = await child if inspect.isawaitable(child) else child
                 if on_stream is not None:
                     stream_handler = on_stream
-                    run_result_streaming = cast("RunResultStreaming", run_result)
+                    run_result_streaming = Runner.run_streamed(
+                        starting_agent=cast(Agent[Any], self),
+                        input=resume_state if resume_state is not None else resolved_input,
+                        # On resume, pass the parent application context so
+                        # resolve_resumed_context can update the nested restored
+                        # wrapper's .context without dropping nested approvals.
+                        context=cast(Any, nested_context),
+                        run_config=resolved_run_config,
+                        max_turns=resolved_max_turns,
+                        hooks=hooks,
+                        previous_response_id=None
+                        if resume_state is not None
+                        else previous_response_id,
+                        conversation_id=None if resume_state is not None else conversation_id,
+                        session=session,
+                    )
                     # Keep callbacks decoupled from event consumption within a bounded backlog.
                     # Reserve one extra slot for completion, including on failure/cancellation.
                     event_queue: asyncio.Queue[AgentToolStreamEvent | None] = asyncio.Queue(
@@ -1095,16 +1022,6 @@ class Agent(AgentBase, Generic[TContext]):
                     stream_events = cast(
                         AsyncGenerator["StreamEvent", None], run_result_streaming.stream_events()
                     )
-                    # Give the callback a chance to run after checking permission.
-                    handler_ready = (
-                        asyncio.Event()
-                        if isinstance(input_filter, _CheckedInputFilter)
-                        and on_stream_max_pending_events is not None
-                        else None
-                    )
-
-                    if handler_ready is not None:
-                        run_result_streaming._tool_stream_read_ahead = on_stream_max_pending_events
 
                     async def _run_handler(payload: AgentToolStreamEvent) -> None:
                         """Execute the user callback while capturing exceptions."""
@@ -1130,13 +1047,6 @@ class Agent(AgentBase, Generic[TContext]):
                             is_sentinel = payload is None  # None marks the end of the stream.
                             try:
                                 if payload is not None:
-                                    if isinstance(input_filter, _CheckedInputFilter):
-                                        if handler_ready is not None:
-                                            handler_ready.clear()
-                                        await input_filter.before_dispatch()
-                                        payload = _snapshot_stream_payload(payload)
-                                        if handler_ready is not None:
-                                            handler_ready.set()
                                     await _run_handler(payload)
                             finally:
                                 event_queue.task_done()
@@ -1163,8 +1073,6 @@ class Agent(AgentBase, Generic[TContext]):
                                     and event_queue.qsize() >= on_stream_max_pending_events
                                 ):
                                     # A burst of ready events must let a ready callback catch up.
-                                    if handler_ready is not None:
-                                        await handler_ready.wait()
                                     await asyncio.sleep(0)
                                     if event_queue.qsize() >= on_stream_max_pending_events:
                                         raise _AgentToolStreamOverflow(
@@ -1181,18 +1089,12 @@ class Agent(AgentBase, Generic[TContext]):
                     try:
                         await run_producer_consumer(
                             enqueue_stream_events(),
-                            bind_run_checks(dispatch_stream_events)(),
+                            dispatch_stream_events(),
                             fail_fast_exceptions=(_AgentToolStreamOverflow,),
                             # Stop upstream work before awaiting callback cancellation cleanup.
                             on_failure=lambda: run_result_streaming.cancel(),
                         )
-                    except BaseException as error:
-                        # Cancellation can stop the event consumer before the
-                        # child's background run reports its cleanup failure.
-                        if isinstance(input_filter, _CheckedInputFilter):
-                            task = run_result_streaming.run_loop_task
-                            if task is not None:
-                                task.add_done_callback(_consume_future_exception)
+                    except BaseException:
                         # Cancellation can interrupt the producer between iterator advances.
                         # Explicitly close the iterator after its owning task has stopped.
                         try:
@@ -1204,20 +1106,26 @@ class Agent(AgentBase, Generic[TContext]):
                                 "Error while closing an agent tool stream after failure",
                                 close_error,
                             )
-                        # A forwarding failure can race a completed approval request.
-                        # Preserve the interruption before tool failure handling runs.
-                        if (
-                            isinstance(input_filter, _CheckedInputFilter)
-                            and isinstance(error, (Exception, asyncio.CancelledError))
-                            and run_result_streaming.interruptions
-                        ):
-                            input_filter.check_agent_tool_result(run_result_streaming)
                         raise
+                    run_result = run_result_streaming
+                else:
+                    run_result = await Runner.run(
+                        starting_agent=cast(Agent[Any], self),
+                        input=resume_state if resume_state is not None else resolved_input,
+                        # On resume, pass the parent application context so
+                        # resolve_resumed_context can update the nested restored
+                        # wrapper's .context without dropping nested approvals.
+                        context=cast(Any, nested_context),
+                        run_config=resolved_run_config,
+                        max_turns=resolved_max_turns,
+                        hooks=hooks,
+                        previous_response_id=None
+                        if resume_state is not None
+                        else previous_response_id,
+                        conversation_id=None if resume_state is not None else conversation_id,
+                        session=session,
+                    )
             assert run_result is not None
-
-            if isinstance(input_filter, _CheckedInputFilter):
-                # A fresh-only caller must reject interruptions before caching any resume state.
-                input_filter.check_agent_tool_result(run_result)
 
             # Store the run result by tool call identity so nested interruptions can be read later.
             interruptions = getattr(run_result, "interruptions", None)
@@ -1231,8 +1139,6 @@ class Agent(AgentBase, Generic[TContext]):
                 return run_result.final_output
 
             if custom_output_extractor is not None:
-                if isinstance(input_filter, _CheckedInputFilter):
-                    await input_filter.before_dispatch()
                 if resume_state is not None and isinstance(run_result, RunResultBase):
                     run_result._restore_agent_tool_invocation(nested_context)
                 return await custom_output_extractor(run_result)
@@ -1284,9 +1190,6 @@ class Agent(AgentBase, Generic[TContext]):
             ),
         )
         run_agent_tool._is_agent_tool = True
-        run_agent_tool._agent_tool_has_history = (
-            session is not None or conversation_id is not None or previous_response_id is not None
-        )
         if not tool_name:
             run_agent_tool._agent_tool_default_identity = (self.name, tool_name_resolved)
         run_agent_tool._agent_instance = self

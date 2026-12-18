@@ -8,7 +8,6 @@ import functools
 import inspect
 import json
 import math
-import threading
 import typing
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
@@ -82,7 +81,6 @@ from .exceptions import (
     ModelBehaviorError,
     ToolTimeoutError,
     UserError,
-    _detach_data_redacted_error_traceback,
     _HandoffGuardrailConfigError,
     _mark_error_data_redacted,
 )
@@ -109,7 +107,6 @@ if TYPE_CHECKING:
     from .agent import Agent, AgentBase
     from .items import RunItem, ToolApprovalItem
     from .run_config import RunConfig
-    from .run_internal.turn_preparation import _CheckedInputFilter
 
 
 ToolParams = ParamSpec("ToolParams")
@@ -583,9 +580,6 @@ class FunctionTool:
     _is_agent_tool: bool = field(default=False, kw_only=True, repr=False)
     """Internal flag indicating if this tool is an agent-as-tool."""
 
-    _agent_tool_has_history: bool = field(default=False, kw_only=True, repr=False, compare=False)
-    """Whether the nested run has a session or server history outside its run config."""
-
     _agent_tool_default_identity: tuple[str, str] | None = field(
         default=None, kw_only=True, repr=False
     )
@@ -682,14 +676,6 @@ class FunctionTool:
         return copied_tool
 
 
-@dataclass(frozen=True)
-class _DeferredToolFailure:
-    """The owner handles a cleanup failure after the invocation's deadline."""
-
-    invoker: _FailureHandlingFunctionToolInvoker
-    error: Exception
-
-
 class _FailureHandlingFunctionToolInvoker:
     """Internal callable that rebinds wrapper error handling for copied FunctionTools."""
 
@@ -731,39 +717,23 @@ class _FailureHandlingFunctionToolInvoker:
         return prepare(input, tool_name) if prepare is not None else None
 
     async def __call__(self, ctx: ToolContext[Any], input: str) -> Any:
-        return await self.invoke(ctx, input, cancelled=None)
-
-    async def invoke(
-        self, ctx: ToolContext[Any], input: str, *, cancelled: asyncio.Event | None
-    ) -> Any:
         try:
             return await self._invoke_tool_impl(ctx, input)
         except _HandoffGuardrailConfigError:
             # Only the application can correct a nested resume's configuration.
             raise
         except Exception as e:
-            if isinstance(ctx, ToolContext) and (start := ctx._function_tool_start) is not None:
-                if start.start_blocked:
-                    # A policy failure is not a failure of the selected handler.
-                    raise
-            if cancelled is not None and cancelled.is_set():
-                # The cancelled invocation cannot start another callback.
-                return _DeferredToolFailure(self, e)
-            result = await self.format_failure(ctx, input, e)
+            assert self._function_tool is not None
+            result = await maybe_invoke_function_tool_failure_error_function(
+                function_tool=self._function_tool,
+                context=ctx,
+                error=e,
+            )
             if result is None:
                 raise
-            return result
 
-    async def format_failure(
-        self, ctx: ToolContext[Any], input: str, error: Exception
-    ) -> str | None:
-        assert self._function_tool is not None
-        result = await maybe_invoke_function_tool_failure_error_function(
-            function_tool=self._function_tool, context=ctx, error=error
-        )
-        if result is not None:
-            self._on_handled_error(self._function_tool, error, input, ctx)
-        return result
+            self._on_handled_error(self._function_tool, e, input, ctx)
+            return result
 
 
 def with_function_tool_failure_error_handler(
@@ -2156,37 +2126,6 @@ def _coerce_tool_error_for_failure_error_function(error: BaseException) -> Excep
     return Exception(str(error) or error.__class__.__name__)
 
 
-def _checked_tool_filter(context: RunContextWrapper[Any]) -> _CheckedInputFilter | None:
-    if not isinstance(context, ToolContext) or context.run_config is None:
-        return None
-    from .run_internal.turn_preparation import _CheckedInputFilter
-
-    checked = context.run_config.call_model_input_filter
-    return checked if isinstance(checked, _CheckedInputFilter) else None
-
-
-_Formatted = TypeVar("_Formatted")
-
-
-async def _format_checked_tool_error(
-    checked: _CheckedInputFilter, format_error: Callable[[], Awaitable[_Formatted]]
-) -> _Formatted:
-    try:
-        await checked.before_dispatch()
-        result = await format_error()
-        # A synchronous formatter can cancel its own task and still return.
-        # Deliver that cancellation here before the runner can format it again.
-        await asyncio.sleep(0)
-        return result
-    except asyncio.CancelledError as error:
-        from .run_internal.guardrails import raise_if_input_guardrail_rejected
-
-        # A cancelled formatter must not run again as a handler cancellation.
-        # Let teardown or the tool's deadline retain priority.
-        raise_if_input_guardrail_rejected()
-        raise UserError("Tool error formatter cancelled.") from error
-
-
 async def maybe_invoke_function_tool_failure_error_function(
     *,
     function_tool: FunctionTool,
@@ -2198,54 +2137,43 @@ async def maybe_invoke_function_tool_failure_error_function(
     if failure_error_function is None:
         return None
 
-    checked = _checked_tool_filter(context)
-    if checked is not None:
-        # A handled failure never reaches the outer runner's redaction boundary.
-        checked.check_tool_error(error)
-        _detach_data_redacted_error_traceback(error)
+    formatter_error = _coerce_tool_error_for_failure_error_function(error)
+    result = failure_error_function(context, formatter_error)
+    if inspect.isawaitable(result):
+        result = await result
+    if function_tool._use_default_failure_error_function and isinstance(context, ToolContext):
+        setattr(context, _DEFAULT_FAILURE_HANDLED_ATTR, True)
+        if (
+            isinstance(error, Exception)
+            and not isinstance(error, MCPToolCancellationError)
+            and context.run_config is not None
+            and context.run_config.tool_error_formatter is not None
+        ):
+            # Keep the default failure policy identity: approving model feedback must not
+            # opt the original exception into handled-error traces.
+            from .run_config import ToolErrorFormatterArgs
 
-    async def format_failure() -> str:
-        formatter_error = _coerce_tool_error_for_failure_error_function(error)
-        result = failure_error_function(context, formatter_error)
-        if inspect.isawaitable(result):
-            result = await result
-        if function_tool._use_default_failure_error_function and isinstance(context, ToolContext):
-            setattr(context, _DEFAULT_FAILURE_HANDLED_ATTR, True)
-            if (
-                isinstance(error, Exception)
-                and not isinstance(error, MCPToolCancellationError)
-                and context.run_config is not None
-                and context.run_config.tool_error_formatter is not None
-            ):
-                # Keep the default failure policy identity: approving model feedback must not
-                # opt the original exception into handled-error traces.
-                from .run_config import ToolErrorFormatterArgs
-
-                try:
-                    message = context.run_config.tool_error_formatter(
-                        ToolErrorFormatterArgs(
-                            kind="tool_exception",
-                            tool_type="function",
-                            tool_name=context.qualified_tool_name,
-                            call_id=context.tool_call_id,
-                            default_message=result,
-                            run_context=context,
-                            error=error,
-                        )
+            try:
+                message = context.run_config.tool_error_formatter(
+                    ToolErrorFormatterArgs(
+                        kind="tool_exception",
+                        tool_type="function",
+                        tool_name=context.qualified_tool_name,
+                        call_id=context.tool_call_id,
+                        default_message=result,
+                        run_context=context,
+                        error=error,
                     )
-                    message = await message if inspect.isawaitable(message) else message
-                except Exception as exc:
-                    log_tool_action_warning(logger, "Tool error formatter failed", exc)
-                else:
-                    if isinstance(message, str):
-                        return message
-                    if message is not None:
-                        logger.warning("Tool error formatter returned a non-string value")
-        return result
-
-    if checked is None:
-        return await format_failure()
-    return await _format_checked_tool_error(checked, format_failure)
+                )
+                message = await message if inspect.isawaitable(message) else message
+            except Exception as exc:
+                log_tool_action_warning(logger, "Tool error formatter failed", exc)
+            else:
+                if isinstance(message, str):
+                    return message
+                if message is not None:
+                    logger.warning("Tool error formatter returned a non-string value")
+    return result
 
 
 def _annotation_expr_name(expr: ast.expr) -> str | None:
@@ -2387,92 +2315,29 @@ async def _invoke_function_tool_with_metadata(
     function_tool: FunctionTool,
     context: ToolContext[Any],
     arguments: str,
-    run_context: RunContextWrapper[Any] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
     invoke_context = _get_function_tool_invoke_context(function_tool, context)
     timeout_seconds = function_tool.timeout_seconds
-    checked = _checked_tool_filter(context)
-    cancelled = None
-
-    async def invoke_checked() -> Any:
-        # Check in the task that starts the handler, including when a timeout queues it.
-        from .run_internal.agent_tool_configuration import TurnFunction
-
-        assert checked is not None
-        selection = TurnFunction(
-            context.agent,
-            function_tool,
-            run_context if run_context is not None else context,
-            checked,
-        )
-        context._function_tool_start = selection
-        await selection.check_start()
-        invoker = function_tool.on_invoke_tool
-        if cancelled is not None and isinstance(invoker, _FailureHandlingFunctionToolInvoker):
-            return await invoker.invoke(context, arguments, cancelled=cancelled)
-        return await invoker(cast(Any, invoke_context), arguments)
-
-    if checked is None:
-        invocation = function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
-    elif timeout_seconds is None:
-        invocation = invoke_checked()
-    else:
-        from .run_internal.guardrails import bind_run_checks
-
-        cancelled = asyncio.Event()
-        invocation = bind_run_checks(invoke_checked, tool_cancelled=cancelled)()
     if timeout_seconds is None:
-        output = await invocation
+        output = await function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
         return _FunctionToolInvocationResult(
             output,
             is_sdk_generated_error=_consume_function_tool_default_failure(context),
         )
 
-    tool_task: asyncio.Future[Any] = asyncio.ensure_future(invocation)
-    start_timed_out = False
+    tool_task: asyncio.Future[Any] = asyncio.ensure_future(
+        function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+    )
     try:
-        if cancelled is None:
-            output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
-        else:
-            done = None
-            try:
-                done, _ = await asyncio.wait((tool_task,), timeout=timeout_seconds)
-            finally:
-                if not done:
-                    # A cancelled input builder may return and trigger another
-                    # check. Capture which phase expired before cancelling it.
-                    start = context._function_tool_start
-                    start_timed_out = start is None or start.start_blocked
-                    # Mark the invocation before cancelling it. A builder can catch
-                    # cancellation and return input that would otherwise start a child.
-                    cancelled.set()
-                    tool_task.cancel()
-                    await asyncio.gather(tool_task, return_exceptions=True)
-            if not done and tool_task.cancelled():
-                raise asyncio.TimeoutError
-            if not done and (
-                start_timed_out or function_tool.timeout_behavior == "raise_exception"
-            ):
-                # A formatter can fail while unwinding cancellation. Preserve
-                # turn rejections and process signals before applying the deadline.
-                late_error = tool_task.exception()
-                if isinstance(late_error, Exception):
-                    assert checked is not None
-                    checked.check_tool_error(late_error)
-                elif late_error is not None:
-                    raise late_error
-                raise asyncio.TimeoutError
-            output = tool_task.result()
-            if not done and not isinstance(output, _DeferredToolFailure):
-                raise asyncio.TimeoutError
+        output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
+        return _FunctionToolInvocationResult(
+            output,
+            is_sdk_generated_error=_consume_function_tool_default_failure(context),
+        )
     except asyncio.TimeoutError as exc:
-        if checked is not None:
-            if not tool_task.cancelled() and tool_task.exception() is exc:
-                # The tool raised its own timeout. Preserve its application cause.
-                raise
-        elif tool_task.done() and not tool_task.cancelled():
+        if tool_task.done() and not tool_task.cancelled():
             tool_exception = tool_task.exception()
             if tool_exception is None:
                 return _FunctionToolInvocationResult(
@@ -2485,9 +2350,7 @@ async def _invoke_function_tool_with_metadata(
             tool_name=function_tool.name,
             timeout_seconds=timeout_seconds,
         )
-        if start_timed_out or function_tool.timeout_behavior == "raise_exception":
-            if checked is not None:
-                _mark_error_data_redacted(timeout_error)
+        if function_tool.timeout_behavior == "raise_exception":
             raise timeout_error from exc
 
         timeout_error_function = function_tool.timeout_error_function
@@ -2500,34 +2363,10 @@ async def _invoke_function_tool_with_metadata(
                 is_sdk_generated_error=True,
             )
 
-        async def format_timeout() -> _FunctionToolInvocationResult:
-            timeout_result = timeout_error_function(context, timeout_error)
-            if inspect.isawaitable(timeout_result):
-                timeout_result = await timeout_result
-            return _FunctionToolInvocationResult(timeout_result)
-
-        if checked is None:
-            return await format_timeout()
-    else:
-        if (
-            cancelled is not None
-            and cancelled.is_set()
-            and isinstance(output, _DeferredToolFailure)
-        ):
-            # A tool can raise its own timeout during cancellation. Keep that
-            # failure and any formatter exception outside the SDK timeout path.
-            failure = output.error
-            output = await output.invoker.format_failure(context, arguments, failure)
-            if output is None:
-                raise failure
-        return _FunctionToolInvocationResult(
-            output,
-            is_sdk_generated_error=_consume_function_tool_default_failure(context),
-        )
-
-    # Leave the timeout handler before a checked callback can inherit
-    # the cancelled task's arguments through its own exception context.
-    return await _format_checked_tool_error(checked, format_timeout)
+        timeout_result = timeout_error_function(context, timeout_error)
+        if inspect.isawaitable(timeout_result):
+            timeout_result = await timeout_result
+        return _FunctionToolInvocationResult(timeout_result)
 
 
 def _json_schema_is_object(schema: dict[str, Any]) -> bool:
@@ -3025,51 +2864,17 @@ def function_tool(
             if not _debug.DONT_LOG_TOOL_DATA:
                 logger.debug("Tool call args: %s, kwargs: %s", args, kwargs_dict)
 
-            checked = _checked_tool_filter(ctx)
-            selection = ctx._function_tool_start
-            if (
-                selection is not None
-                and callable(selection.enabled)
-                and not can_prepare_without_user_code(schema.params_pydantic_model)
-            ):
-                await selection.check_start()
-            elif checked is not None and not is_sync_function_tool:
-                if selection is not None:
-                    await selection.check_dispatch()
-                else:
-                    await checked.before_dispatch()
             if not is_sync_function_tool:
                 if schema.takes_context:
                     result = await the_func(ctx, *args, **kwargs_dict)
                 else:
                     result = await the_func(*args, **kwargs_dict)
             else:
-                sync_args = (ctx, *args) if schema.takes_context else tuple(args)
-                if checked is not None:
-                    from .run_internal.guardrails import bind_worker_check
-
-                    before_worker = bind_worker_check(checked.before_worker)
-                    cancelled = threading.Event()
-
-                    def invoke_sync() -> Any:
-                        before_worker()
-                        if selection is not None:
-                            selection.require_available()
-                        if cancelled.is_set():
-                            raise asyncio.CancelledError
-                        return the_func(*sync_args, **kwargs_dict)
-
-                    try:
-                        result = await asyncio.to_thread(invoke_sync)
-                    except asyncio.CancelledError:
-                        # Cancelling the await cannot interrupt a worker already checking the turn.
-                        cancelled.set()
-                        raise
+                if schema.takes_context:
+                    result = await asyncio.to_thread(the_func, ctx, *args, **kwargs_dict)
                 else:
-                    result = await asyncio.to_thread(the_func, *sync_args, **kwargs_dict)
+                    result = await asyncio.to_thread(the_func, *args, **kwargs_dict)
 
-            if checked is not None and output_type_adapter is not None:
-                await checked.before_dispatch()
             try:
                 result = _validate_function_tool_output(
                     tool_name=tool_name,

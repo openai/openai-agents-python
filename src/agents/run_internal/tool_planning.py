@@ -4,17 +4,12 @@ import asyncio
 import dataclasses as _dc
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from functools import partial
 from typing import Any, TypeVar, cast
 
 from openai.types.responses import ResponseFunctionToolCall
 from openai.types.responses.response_input_param import McpApprovalResponse
-from openai.types.responses.response_output_item import (
-    LocalShellCallOutput,
-    McpApprovalRequest,
-    McpCall,
-)
 
 from .._function_tool_arguments import FunctionToolApproval
 from .._tool_identity import (
@@ -37,15 +32,12 @@ from ..items import (
     ItemHelpers,
     MCPApprovalRequestItem,
     MCPApprovalResponseItem,
-    ModelResponse,
     ReasoningItem,
     RunItem,
     RunItemBase,
     ToolApprovalItem,
     ToolCallItem,
     ToolCallOutputItem,
-    _same_stream_arguments,
-    _stream_status,
 )
 from ..run_context import RunContextWrapper
 from ..tool import FunctionTool, MCPToolApprovalRequest, get_function_tool_origin
@@ -53,8 +45,6 @@ from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResul
 from ..util._asyncio_tasks import gather_with_cancel
 from . import tool_execution
 from .agent_bindings import AgentBindings
-from .guardrails import bind_run_checks, current_dispatch_check, tool_cancellation_event
-from .items import _TOOL_CALL_TO_OUTPUT_TYPE
 from .run_steps import (
     ProcessedResponse,
     ToolRunApplyPatchCall,
@@ -82,7 +72,6 @@ T = TypeVar("T")
 __all__ = [
     "execute_mcp_approval_requests",
     "_build_tool_output_index",
-    "_checked_provider_items",
     "_dedupe_tool_call_items",
     "_dedupe_processed_response_invocations",
     "_register_tool_call_items",
@@ -141,9 +130,7 @@ async def execute_mcp_approval_requests(
     """Run hosted MCP approval callbacks and return approval response items."""
 
     approval_requests, _ = _preflight_mcp_approval_requests(approval_requests)
-    before_dispatch = current_dispatch_check()
 
-    @bind_run_checks
     async def run_single_approval(approval_request: ToolRunMCPApprovalRequest) -> RunItem:
         request_item = approval_request.request_item
         request_id = (
@@ -178,8 +165,6 @@ async def execute_mcp_approval_requests(
                     "A Hosted MCP approval callback already ran, but its response was not "
                     "committed. Start a new request instead of retrying the invocation."
                 )
-            if before_dispatch is not None:
-                await before_dispatch()
             context_wrapper._mark_tool_invocation_executed(request_item)
             callback = approval_request.mcp_tool.on_approval_request
             assert callback is not None, "Callback is required for MCP approval requests"
@@ -218,11 +203,9 @@ async def execute_mcp_approval_requests(
 
 def _preflight_mcp_approval_requests(
     approval_requests: Sequence[ToolRunMCPApprovalRequest],
-    *,
-    checked: bool = False,
 ) -> tuple[list[ToolRunMCPApprovalRequest], set[int]]:
     """Reject changed same-ID MCP siblings and coalesce exact duplicates."""
-    seen_by_call: dict[tuple[str, str], tuple[str, ToolRunMCPApprovalRequest]] = {}
+    seen_by_call: dict[tuple[str, str], tuple[str, str, str]] = {}
     deduped: list[ToolRunMCPApprovalRequest] = []
     skipped_raw_item_ids: set[int] = set()
     for approval_request in approval_requests:
@@ -231,20 +214,13 @@ def _preflight_mcp_approval_requests(
         if identity is None:
             deduped.append(approval_request)
             continue
-        call_key, fingerprint = identity[:2], identity[2]
-        previous = seen_by_call.get(call_key)
-        if previous is None:
-            seen_by_call[call_key] = fingerprint, approval_request
+        call_key = identity[:2]
+        existing_identity = seen_by_call.get(call_key)
+        if existing_identity is None:
+            seen_by_call[call_key] = identity
             deduped.append(approval_request)
             continue
-        # The persisted fingerprint normalizes object members and rounds JSON numbers.
-        previous_fingerprint, previous_request = previous
-        if previous_fingerprint != fingerprint or (
-            checked
-            and not _same_stream_arguments(
-                previous_request.request_item.arguments, raw_item.arguments, allow_repair=False
-            )
-        ):
+        if existing_identity != identity:
             raise ModelBehaviorError(
                 "Model reused an approval-gated tool call ID for a different invocation. "
                 "Use a unique call ID for each approval-gated invocation."
@@ -369,116 +345,6 @@ def _validate_unresolved_function_calls(
         context_wrapper._tool_invocation_status(get_mapping_or_attr(run, "tool_call"))
 
 
-# The runner doesn't replay these hosted calls. Their wire IDs still belong to the call.
-_UNREPLAYED_CALLS = ("clock_call", "video_metadata_call", "video_read_call")
-_WIRE_OUTPUT_TYPES = {
-    **_TOOL_CALL_TO_OUTPUT_TYPE,
-    **{kind: f"{kind}_output" for kind in _UNREPLAYED_CALLS},
-    "mcp_approval_request": "mcp_approval_response",
-}
-
-
-def _wire_tool_ids(items: Iterable[Any]) -> Iterator[tuple[str, str]]:
-    """Reserve every named call. Only program outputs can repeat as a program resumes."""
-    for item in items:
-        kind = get_mapping_or_attr(item, "type")
-        if kind in ("mcp_approval_request", "mcp_approval_response"):
-            # The decision belongs to the request, not to the response's own item ID.
-            identity = (
-                tool_invocation_call_id(item)
-                if kind == "mcp_approval_request"
-                else tool_output_identity(item)
-            )
-            if identity is None or not identity[1] or not identity[1].strip():
-                raise ModelBehaviorError("An MCP approval requires a non-empty request ID.")
-            yield identity[1], kind
-            continue
-        if kind == "program_output" or (
-            kind not in _WIRE_OUTPUT_TYPES and kind not in _WIRE_OUTPUT_TYPES.values()
-        ):
-            continue
-        call_id = get_mapping_or_attr(item, "call_id")
-        if isinstance(call_id, str) and call_id:
-            yield call_id, kind
-        if isinstance(item, LocalShellCallOutput) and item.id != call_id:
-            yield item.id, kind
-
-
-def _check_mcp_call_references(response: ModelResponse, existing_items: Sequence[RunItem]) -> None:
-    """Check the provider's report against the approval it names, not the call's own ID."""
-    linked = [
-        (item.approval_request_id, item)
-        for item in response.output
-        if isinstance(item, McpCall) and item.approval_request_id is not None
-    ]
-    incoming = {item.id: item for item in response.output if isinstance(item, McpApprovalRequest)}
-    if not linked and not incoming:
-        return
-
-    requests: dict[str, McpApprovalRequest] = {}
-    approved: set[str] = set()
-    reported: set[str] = set()
-    for item in existing_items:
-        if isinstance(item, MCPApprovalRequestItem):
-            requests[item.raw_item.id] = item.raw_item
-        elif isinstance(item, MCPApprovalResponseItem) and item.raw_item["approve"]:
-            approved.add(item.raw_item["approval_request_id"])
-        elif isinstance(item, ToolCallItem) and isinstance(item.raw_item, McpCall):
-            if item.raw_item.approval_request_id is not None:
-                reported.add(item.raw_item.approval_request_id)
-    if reported.intersection(incoming):
-        raise ModelBehaviorError("The provider already reported a call for this approval ID.")
-    requests.update(incoming)
-    for request_id, call in linked:
-        request = requests.get(request_id)
-        if request is None:
-            # A provider can reference an approval outside this run.
-            continue
-        if (
-            request_id in reported
-            or call.server_label != request.server_label
-            or call.name != request.name
-            or not _same_stream_arguments(request.arguments, call.arguments, allow_repair=False)
-            or (request_id not in approved and _stream_status(call) != "failed")
-        ):
-            raise ModelBehaviorError("The hosted MCP call conflicts with its approval.")
-        reported.add(request_id)
-
-
-def _checked_provider_items(
-    response: ModelResponse, existing_items: Sequence[RunItem], prior_items: Mapping[str, str]
-) -> dict[str, str]:
-    """A named call owns its ID even while waiting for a hosted result."""
-    _check_mcp_call_references(response, existing_items)
-    calls: dict[str, str] = {}
-    results: dict[str, str] = {}
-    for call_id, kind in _wire_tool_ids(response.output):
-        if kind == "mcp_approval_request" and calls.get(call_id) == kind:
-            # Approval preflight coalesces exact siblings and rejects changed requests.
-            continue
-        target = results if kind in _WIRE_OUTPUT_TYPES.values() else calls
-        prior = prior_items.get(call_id)
-        if call_id in target or (prior is not None and _WIRE_OUTPUT_TYPES.get(prior) != kind):
-            raise ModelBehaviorError("A tool call ID can have only one call and one result.")
-        target[call_id] = kind
-
-    if calls or results:
-        for call_id, kind in _wire_tool_ids(item.raw_item for item in existing_items):
-            if call_id in results and kind in _WIRE_OUTPUT_TYPES.values():
-                raise ModelBehaviorError("The provider returned a second tool result.")
-            if call_id in calls:
-                raise ModelBehaviorError("Use a new tool call ID in each model response.")
-            if call_id in results:
-                calls[call_id] = kind
-
-    for call_id, kind in calls.items():
-        if call_id in results and results[call_id] != _WIRE_OUTPUT_TYPES.get(kind):
-            raise ModelBehaviorError("The result does not match the type of the tool call.")
-    # Allow one matching result after a call omitted from history, never a second call.
-    pending = {key: kind for key, kind in calls.items() if kind in _UNREPLAYED_CALLS}
-    return pending | results
-
-
 def _dedupe_processed_response_invocations(
     processed_response: ProcessedResponse,
     *,
@@ -486,7 +352,6 @@ def _dedupe_processed_response_invocations(
     existing_items: Sequence[RunItem],
     deferred_binding_validation_raw_item_ids: set[int] | None = None,
     filter_completed: bool = True,
-    provider_items: Mapping[str, str] | None = None,
 ) -> set[int]:
     """Validate and coalesce one response's tool invocations before user callbacks run."""
     deferred_binding_validation_raw_item_ids = deferred_binding_validation_raw_item_ids or set()
@@ -570,9 +435,7 @@ def _dedupe_processed_response_invocations(
     (
         processed_response.mcp_approval_requests,
         skipped_raw_item_ids,
-    ) = _preflight_mcp_approval_requests(
-        processed_response.mcp_approval_requests, checked=provider_items is not None
-    )
+    ) = _preflight_mcp_approval_requests(processed_response.mcp_approval_requests)
     uncanonical_response_call_ids: set[str] = set()
 
     def should_keep(
@@ -587,12 +450,6 @@ def _dedupe_processed_response_invocations(
             raise ModelBehaviorError(
                 "Tool invocations require a non-empty string call ID before execution."
             )
-        if provider_items is not None and call_identity is not None:
-            if call_identity[1] in historical_entries:
-                raise ModelBehaviorError("Use a new tool call ID in each model response.")
-            # Use the wire ID because editor aliases change type during tool routing.
-            if call_identity[1] in provider_items:
-                raise ModelBehaviorError("The provider already returned a result for a local tool.")
         identity = tool_invocation_identity(
             raw_item,
             tool_lookup_key=tool_lookup_key,
@@ -1167,21 +1024,19 @@ async def _execute_tool_plan(
 ]:
     """Execute tool runs captured in a ToolExecutionPlan."""
     public_agent = bindings.public_agent
-    has_native_calls = bool(
-        plan.computer_actions
-        or plan.custom_tool_calls
-        or plan.shell_calls
-        or plan.apply_patch_calls
-        or plan.local_shell_calls
+    isolate_function_tool_failures = len(plan.function_runs) > 1 or (
+        parallel
+        and (
+            bool(plan.computer_actions)
+            or bool(plan.custom_tool_calls)
+            or bool(plan.shell_calls)
+            or bool(plan.apply_patch_calls)
+            or bool(plan.local_shell_calls)
+        )
     )
-    isolate_function_tool_failures = len(plan.function_runs) > 1 or (parallel and has_native_calls)
     if parallel:
         sibling_category_failure = asyncio.Event()
         native_category_failure = asyncio.Event()
-        parent_cancelled = tool_cancellation_event()
-        # Keep admission inside the existing cancellation group. No native
-        # action may start while the checked function batch is unresolved.
-        admitted = asyncio.Event() if parent_cancelled is not None and has_native_calls else None
         native_tasks: set[asyncio.Task[Any]] = set()
         cancelled_native_tasks: set[asyncio.Task[Any]] = set()
         function_error_selected = False
@@ -1197,11 +1052,9 @@ async def _execute_tool_plan(
             if on_tool_error_selected is not None:
                 on_tool_error_selected()
 
-        async def execute_native_category(
+        async def run_native_category(
             execute: Callable[[], Awaitable[list[RunItem]]],
         ) -> list[RunItem]:
-            if admitted is not None:
-                await admitted.wait()
             # A function failure may be selected before this category is scheduled.
             if function_error_selected:
                 return []
@@ -1228,13 +1081,6 @@ async def _execute_tool_plan(
             finally:
                 native_tasks.discard(task)
 
-        run_native_category = bind_run_checks(
-            execute_native_category,
-            tool_cancelled=(parent_cancelled, native_category_failure)
-            if parent_cancelled is not None
-            else None,
-        )
-
         def on_category_failure(error: BaseException) -> None:
             sibling_category_failure.set()
             native_category_failure.set()
@@ -1251,7 +1097,7 @@ async def _execute_tool_plan(
             apply_patch_results,
             local_shell_results,
         ) = await gather_with_cancel(
-            bind_run_checks(execute_function_tool_calls, tool_cancelled=parent_cancelled)(
+            execute_function_tool_calls(
                 bindings=bindings,
                 tool_runs=plan.function_runs,
                 hooks=hooks,
@@ -1260,7 +1106,6 @@ async def _execute_tool_plan(
                 isolate_parallel_failures=isolate_function_tool_failures,
                 on_tool_error_selected=on_function_error_selected,
                 sibling_category_failure=sibling_category_failure,
-                admitted=admitted,
                 tool_output_committer=tool_output_committer,
                 tool_input_guardrail_results=tool_input_guardrail_results,
                 tool_output_guardrail_results=tool_output_guardrail_results,
@@ -1326,7 +1171,6 @@ async def _execute_tool_plan(
                 )
             ),
             on_child_failure=on_category_failure,
-            parent_cancelled=parent_cancelled,
             cancelled_children=cancelled_native_tasks,
             # Preserve both the finalization wait and its cancellation-cleanup window.
             cancelled_children_timeout=2 * tool_execution._FUNCTION_TOOL_POST_INVOKE_WAIT_SECONDS,

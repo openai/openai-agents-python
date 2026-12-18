@@ -81,8 +81,6 @@ def test_parse_retry_after_numeric_and_http_date() -> None:
     assert parsed is not None and parsed > 0
 
     assert _parse_retry_after("definitely not a date") is None
-    assert _parse_retry_after("Sun, 06 Nov 999999999999999999999 08:49:37 GMT") is None
-    assert _parse_retry_after("Sun, 06 Nov 1994 08:49:37 +999999999999999999999") is None
 
 
 def test_get_retry_after_preserves_outer_exception_precedence() -> None:

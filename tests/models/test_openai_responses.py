@@ -45,7 +45,7 @@ from agents import (
     tool_namespace,
     trace,
 )
-from agents.exceptions import ModelBehaviorError, ModelTimeoutError, UserError
+from agents.exceptions import ModelBehaviorError, UserError
 from agents.models._retry_runtime import (
     provider_managed_retries_disabled,
     websocket_pre_event_retries_disabled,
@@ -4610,56 +4610,6 @@ async def test_websocket_model_get_response_applies_timeout_to_recv(monkeypatch)
         )
 
     assert ws.close_calls == 1
-
-
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-@pytest.mark.parametrize(("started", "approve"), [(False, False), (True, False), (True, True)])
-async def test_runner_websocket_deadline_preserves_replay_advice(
-    monkeypatch: pytest.MonkeyPatch, started: bool, approve: bool
-) -> None:
-    # Let the runner's deadline cancel the read, not the transport's receive timeout.
-    class StalledSocket(DummyWSConnection):
-        async def recv(self) -> str:
-            if not self._frames:
-                await asyncio.Event().wait()
-            return await super().recv()
-
-    first = StalledSocket(
-        [_response_event_frame("response.created", "resp-partial", 1)] if started else []
-    )
-    second = DummyWSConnection([_response_completed_frame("resp-retry", 1)])
-    model = OpenAIResponsesWSModel("test", openai_client=cast(Any, DummyWSClient()))
-    monkeypatch.setattr(model, "_open_websocket_connection", AsyncMock(side_effect=[first, second]))
-    contexts: list[RetryPolicyContext] = []
-
-    def policy(context: RetryPolicyContext) -> RetryDecision:
-        contexts.append(context)
-        return RetryDecision(retry=True, approve_unsafe_replay=approve, delay=0)
-
-    agent = Agent(
-        name="Travel",
-        model=model,
-        model_settings=ModelSettings(
-            timeout=1, retry=ModelRetrySettings(max_retries=1, policy=policy)
-        ),
-    )
-    try:
-        if started and not approve:
-            with pytest.raises(ModelTimeoutError):
-                await Runner.run(agent, "hi")
-            assert not second.sent_messages
-        else:
-            result = await Runner.run(agent, "hi")
-            assert result.last_response_id == "resp-retry"
-            assert len(second.sent_messages) == 1
-        assert len(first.sent_messages) == 1
-        (context,) = contexts
-        assert context.normalized.is_timeout
-        assert context.response_started is started
-        assert context.replay_safety == ("unsafe" if started else "unknown")
-    finally:
-        await model.close()
 
 
 @pytest.mark.allow_call_model_methods

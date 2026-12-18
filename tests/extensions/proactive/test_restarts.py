@@ -14,7 +14,6 @@ from typing import NoReturn
 
 import pytest
 
-from agents import Agent
 from agents.extensions.proactive import (
     Assistant,
     Busy,
@@ -24,19 +23,19 @@ from agents.extensions.proactive import (
     Decision,
     Delivery,
     DeliveryResult,
+    Observation,
     Outcome,
+    Receipt,
     Scope,
 )
 from agents.testing import ScriptedModel, assistant_message, function_call
-from agents.tracing import set_trace_provider
-from agents.tracing.provider import DefaultTraceProvider
 
 OWNER = Scope(tenant="demo", user="pat", case="crash")
 START = datetime(2027, 1, 1, tzinfo=timezone.utc)
 DUE = START + timedelta(minutes=1)
 
 
-async def authorize(scope: Scope, job: Check, decision: Decision | None) -> bool:
+async def authorize(scope: Scope, job: Check, decision: Decision | Observation | None) -> bool:
     return scope == OWNER
 
 
@@ -45,9 +44,6 @@ async def evaluate(view: CheckView) -> Decision:
 
 
 async def child(root: Path, stage: str) -> None:
-    provider = DefaultTraceProvider()
-    provider.set_disabled(True)
-    set_trace_provider(provider)
     assistant = Assistant(root / "state", clock=lambda: DUE, lease_seconds=30)
 
     async def stop_before_commit(scope: Scope, changes: Changes) -> NoReturn:
@@ -69,11 +65,12 @@ async def child(root: Path, stage: str) -> None:
             ]
         )
         await assistant.run(
-            Agent(name="Support", model=model),
             "prefer email",
+            model=model,
             scope=OWNER,
             channel="chat",
             request_id="update",
+            memory_keys=["contact"],
             approve=stop_before_commit,
         )
     else:
@@ -89,6 +86,7 @@ async def crash(root: Path, stage: str, code: int) -> None:
     result = await asyncio.to_thread(
         subprocess.run,
         [sys.executable, "-B", __file__, str(root), stage],
+        env={**os.environ, "OPENAI_AGENTS_DISABLE_TRACING": "1"},
         capture_output=True,
         text=True,
         timeout=45,
@@ -103,14 +101,27 @@ async def test_exit_during_approval_does_not_commit_a_partial_turn(tmp_path: Pat
     assistant = Assistant(tmp_path / "state", clock=lambda: now)
     assert not await assistant.history(OWNER, "chat")
     assert not (await assistant.profile(OWNER)).notes
-    agent = Agent(name="Support", model=ScriptedModel([[assistant_message("Retry succeeded")]]))
+    model = ScriptedModel([[assistant_message("Retry succeeded")]])
+
+    async def retry() -> Receipt:
+        return await assistant.run(
+            "prefer email",
+            model=model,
+            scope=OWNER,
+            channel="chat",
+            request_id="update",
+            memory_keys=["contact"],
+        )
+
     with pytest.raises(Busy):
-        await assistant.run(agent, "prefer email", scope=OWNER, channel="chat", request_id="update")
+        await retry()
+    assert not model.calls
     now += timedelta(seconds=31)
-    receipt = await assistant.run(
-        agent, "prefer email", scope=OWNER, channel="chat", request_id="update"
-    )
-    assert receipt.sequence == 1 and receipt.output == "Retry succeeded"
+    assert (await retry()).sequence == 1
+    assert await assistant.history(OWNER, "chat") == [
+        {"role": "user", "content": "prefer email"},
+        {"role": "assistant", "content": "Retry succeeded"},
+    ]
 
 
 @pytest.mark.parametrize("stage,code", [("evaluation", 72), ("delivery", 73)])
@@ -138,8 +149,8 @@ async def test_process_exit_before_or_after_external_effect(
     async def drain() -> list[Outcome]:
         return await worker.drain_due(authorize=authorize, evaluate=evaluate, deliver=deliver)
 
-    early = await drain()
-    assert not early and not await worker.unresolved(OWNER)
+    assert not await drain()
+    assert not await worker.unresolved(OWNER)
     assert not await worker.unresolved_scopes()
     now += timedelta(seconds=31)
     recovery = await drain()
@@ -151,11 +162,11 @@ async def test_process_exit_before_or_after_external_effect(
         (owner,) = await worker.unresolved_scopes()
         assert owner == OWNER
         (held,) = await worker.unresolved(owner)
-        assert held.occurrence_id == (tmp_path / "destination").read_text()
+        assert held.occurrence_id == check.occurrence_id == (tmp_path / "destination").read_text()
         await worker.reconcile(OWNER, held, delivered=True)
         assert not sent
-    repeat = await drain()
-    assert not repeat and not await worker.unresolved(OWNER)
+    assert not await drain()
+    assert not await worker.unresolved(OWNER)
     assert not await worker.unresolved_scopes()
     assert (await original.checks(OWNER))[0].state == "delivered"
 
@@ -169,11 +180,12 @@ async def test_interrupted_send_detects_a_profile_rollback_across_cases(tmp_path
 
     async def ask(request_id: str) -> None:
         await app.run(
-            Agent(name="Support", model=model),
             "How should I contact you?",
+            model=model,
             scope=chat,
             channel="chat",
             request_id=request_id,
+            memory_keys=["contact"],
         )
 
     await app.set_memory(chat, "contact", "email", source_id="save", expected_revision=0)

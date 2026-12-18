@@ -78,18 +78,6 @@ _OMITTED_TOOL_OUTPUT_PLACEHOLDER = "[tool output omitted]"
 _ChatToolChoice = Literal["auto", "required", "none"] | ChatCompletionNamedToolChoiceParam | Omit
 
 
-def _chat_turn(item: object) -> tuple[str, str] | None:
-    """A synthetic output ID alone cannot identify a turn in a flat history."""
-    if not isinstance(item, dict) or item.get("id") != FAKE_RESPONSES_ID:
-        return None
-    data = item.get("provider_data")
-    if isinstance(data, dict):
-        model, response_id = data.get("model"), data.get("response_id")
-        if isinstance(model, str) and model and isinstance(response_id, str) and response_id:
-            return model, response_id
-    return None
-
-
 class Converter:
     @classmethod
     def convert_tool_choice(
@@ -643,13 +631,11 @@ class Converter:
         pending_thinking_blocks_are_native = False
         pending_reasoning_content: str | None = None  # For DeepSeek reasoning_content
         pending_reasoning: str | None = None
-        trailing_origin: tuple[str, str] | None = None
         normalized_base_url = base_url.rstrip("/") if base_url is not None else None
 
         def clear_pending_reasoning_state() -> None:
-            nonlocal pending_reasoning, pending_reasoning_content, trailing_origin
+            nonlocal pending_reasoning, pending_reasoning_content
             nonlocal pending_thinking_blocks, pending_thinking_blocks_are_native
-            trailing_origin = None
             pending_reasoning = None
             pending_reasoning_content = None
             pending_thinking_blocks = None
@@ -658,8 +644,6 @@ class Converter:
         def flush_assistant_message(*, clear_pending_reasoning: bool = True) -> None:
             nonlocal current_assistant_msg, pending_reasoning, pending_reasoning_content
             if current_assistant_msg is not None:
-                if clear_pending_reasoning and trailing_origin is not None:
-                    apply_pending_reasoning(current_assistant_msg)
                 # The API doesn't support empty arrays for tool_calls
                 if not current_assistant_msg.get("tool_calls"):
                     del current_assistant_msg["tool_calls"]
@@ -704,10 +688,10 @@ class Converter:
             pending_thinking_blocks = None
             pending_thinking_blocks_are_native = False
 
-        def apply_pending_reasoning(assistant_msg: ChatCompletionAssistantMessageParam) -> None:
-            nonlocal pending_reasoning, pending_reasoning_content, trailing_origin
-            trailing_origin = None
-            apply_pending_thinking_blocks(assistant_msg)
+        def apply_pending_reasoning_content(
+            assistant_msg: ChatCompletionAssistantMessageParam,
+        ) -> None:
+            nonlocal pending_reasoning, pending_reasoning_content
             if pending_reasoning_content:
                 assistant_msg["reasoning_content"] = pending_reasoning_content  # type: ignore[typeddict-unknown-key]
                 pending_reasoning_content = None
@@ -722,21 +706,12 @@ class Converter:
                 current_assistant_msg["content"] = None
                 current_assistant_msg["tool_calls"] = []
 
-            apply_pending_reasoning(current_assistant_msg)
+            apply_pending_thinking_blocks(current_assistant_msg)
+            apply_pending_reasoning_content(current_assistant_msg)
 
             return current_assistant_msg
 
-        previous: TResponseInputItem | None = None
         for item in items:
-            # A raw Chat stream can finish with reasoning after text or calls.
-            # Keep it there unless the next item can belong to the same completion.
-            if (
-                trailing_origin is not None
-                and current_assistant_msg is not None
-                and _chat_turn(item) != trailing_origin
-            ):
-                apply_pending_reasoning(current_assistant_msg)
-
             # 1) Check easy input message
             if easy_msg := cls.maybe_easy_input_message(item):
                 role = easy_msg["role"]
@@ -851,7 +826,8 @@ class Converter:
                             merged_asst["content"] = combined
                     if refusal is not None:
                         merged_asst["refusal"] = refusal
-                    apply_pending_reasoning(merged_asst)
+                    apply_pending_thinking_blocks(merged_asst)
+                    apply_pending_reasoning_content(merged_asst)
                 else:
                     # A reasoning item can be followed by an assistant message and then
                     # tool calls in the same turn, so preserve pending reasoning state
@@ -865,8 +841,9 @@ class Converter:
                         combined = "\n".join(text_segments)
                         new_asst["content"] = combined
 
+                    apply_pending_thinking_blocks(new_asst)
                     new_asst["tool_calls"] = []
-                    apply_pending_reasoning(new_asst)
+                    apply_pending_reasoning_content(new_asst)
                     current_assistant_msg = new_asst
 
             # 4) function/file-search calls => attach to assistant
@@ -982,12 +959,6 @@ class Converter:
 
                 item_provider_data: dict[str, Any] = reasoning_item.get("provider_data", {})  # type: ignore[assignment]
                 item_model = item_provider_data.get("model", "")
-                if (
-                    isinstance(previous, dict)
-                    and previous.get("type") in ("function_call", "message")
-                    and (origin := _chat_turn(previous)) == _chat_turn(item)
-                ):
-                    trailing_origin = origin
                 reasoning_field = item_provider_data.get(_CHAT_COMPLETIONS_REASONING_FIELD_KEY)
                 origin_provider_data = {
                     key: value
@@ -1082,7 +1053,6 @@ class Converter:
             # 9) If we haven't recognized it => fail or ignore
             else:
                 raise UserError(f"Unhandled item type or structure: {item}")
-            previous = item
 
         flush_assistant_message()
         if not file_search_ids_by_message:

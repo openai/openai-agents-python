@@ -26,7 +26,6 @@ from .exceptions import (
     _is_tool_local_cancellation,
     _prepare_data_redacted_error,
     _raise_data_redacted_error,
-    _raise_preserving_context,
 )
 from .guardrail import (
     InputGuardrailResult,
@@ -107,13 +106,7 @@ from .run_internal.error_handlers import (
     build_run_error_data,
     resolve_run_error_handler_result,
 )
-from .run_internal.guardrails import (
-    _agent_tool_parent,
-    bind_run_checks,
-    input_guardrail_tool_gate_scope,
-    tool_cancellation_event,
-    track_input_guardrail_task,
-)
+from .run_internal.guardrails import input_guardrail_tool_gate_scope, track_input_guardrail_task
 from .run_internal.items import (
     copy_input_items,
     ensure_nested_history_run_item_occurrence_key,
@@ -622,11 +615,10 @@ class AgentRunner:
                         else starting_agent
                     )
                     with (
-                        input_guardrail_tool_gate_scope(
-                            should_cancel_parallel_model_task_on_input_guardrail_trip,
-                            input_filter=run_config.call_model_input_filter,
-                        ),
                         agent_tool_configuration_run(configuration_agent),
+                        input_guardrail_tool_gate_scope(
+                            should_cancel_parallel_model_task_on_input_guardrail_trip
+                        ),
                     ):
                         return await self._run_impl(starting_agent, input, **kwargs)
                 except BaseException as error:
@@ -1413,10 +1405,7 @@ class AgentRunner:
                                         (),
                                         blocked_output_owner_starts,
                                     )
-                                    (
-                                        blocked_message,
-                                        check_error,
-                                    ) = await _resolve_output_guardrail_blocked_message(
+                                    blocked_message = _resolve_output_guardrail_blocked_message(
                                         exc,
                                         agent=current_agent,
                                         run_config=run_config,
@@ -1464,8 +1453,6 @@ class AgentRunner:
                                         raise _safe_redacted_persistence_error(
                                             persistence_error
                                         ) from None
-                                    if check_error is not None:
-                                        _raise_preserving_context(check_error, discard_active=True)
                                     raise
                                 except (Exception, asyncio.CancelledError) as guardrail_error:
                                     if retry_terminal_output:
@@ -1838,7 +1825,7 @@ class AgentRunner:
 
                             model_task = asyncio.create_task(
                                 preserve_tool_task_cancellation(
-                                    bind_run_checks(run_single_turn)(
+                                    run_single_turn(
                                         bindings=current_bindings,
                                         original_input=original_input,
                                         generated_items=items_for_model,
@@ -1870,7 +1857,7 @@ class AgentRunner:
 
                             if parallel_guardrails:
                                 guardrail_task = asyncio.create_task(
-                                    bind_run_checks(run_input_guardrails)(
+                                    run_input_guardrails(
                                         starting_agent,
                                         parallel_guardrails,
                                         copy_input_items(original_input),
@@ -2197,10 +2184,7 @@ class AgentRunner:
                                     (),
                                     blocked_output_owner_starts,
                                 )
-                                (
-                                    blocked_message,
-                                    check_error,
-                                ) = await _resolve_output_guardrail_blocked_message(
+                                blocked_message = _resolve_output_guardrail_blocked_message(
                                     exc,
                                     agent=current_agent,
                                     run_config=run_config,
@@ -2241,8 +2225,6 @@ class AgentRunner:
                                     raise _safe_redacted_persistence_error(
                                         persistence_error
                                     ) from None
-                                if check_error is not None:
-                                    _raise_preserving_context(check_error, discard_active=True)
                                 raise
                             except (Exception, asyncio.CancelledError) as guardrail_error:
                                 if not isinstance(
@@ -2525,8 +2507,8 @@ class AgentRunner:
                         )
                 raise
             finally:
-                await cleanup_models_after_run(tool_use_tracker)
                 try:
+                    await cleanup_models_after_run(tool_use_tracker)
                     try:
                         memory_input = _sandbox_memory_input(
                             memory_input_items_for_persistence=memory_input_items_for_persistence,
@@ -2551,29 +2533,35 @@ class AgentRunner:
                         log_model_and_tool_action_warning(
                             logger, "Failed to enqueue sandbox memory after run", error
                         )
-                    sandbox_resume_state = await sandbox_runtime.cleanup()
-                except Exception as error:
-                    log_tool_action_warning(
-                        logger, "Failed to clean up sandbox resources after run", error
-                    )
-                else:
-                    if completed_result is not None:
-                        completed_result._sandbox_resume_state = sandbox_resume_state
                 finally:
-                    if completed_result is not None:
-                        completed_result._sandbox_session = None
-                try:
-                    await dispose_resolved_computers(run_context=context_wrapper)
-                except Exception as error:
-                    log_tool_action_warning(logger, "Failed to dispose computers after run", error)
-                if current_span is not None:
-                    current_span.finish(reset_current=True)
-                if current_task_span is not None:
-                    attach_usage_to_span(
-                        current_task_span,
-                        task_usage_delta(context_wrapper.usage),
-                    )
-                    current_task_span.finish(reset_current=True)
+                    # Release the sandbox and agent guard even if earlier cleanup is cancelled.
+                    try:
+                        sandbox_resume_state = await sandbox_runtime.cleanup()
+                    except Exception as error:
+                        log_tool_action_warning(
+                            logger, "Failed to clean up sandbox resources after run", error
+                        )
+                    else:
+                        if completed_result is not None:
+                            completed_result._sandbox_resume_state = sandbox_resume_state
+                    finally:
+                        if completed_result is not None:
+                            completed_result._sandbox_session = None
+                        try:
+                            await dispose_resolved_computers(run_context=context_wrapper)
+                        except Exception as error:
+                            log_tool_action_warning(
+                                logger, "Failed to dispose computers after run", error
+                            )
+                        finally:
+                            if current_span is not None:
+                                current_span.finish(reset_current=True)
+                            if current_task_span is not None:
+                                attach_usage_to_span(
+                                    current_task_span,
+                                    task_usage_delta(context_wrapper.usage),
+                                )
+                                current_task_span.finish(reset_current=True)
 
     def run_sync(
         self,
@@ -2984,8 +2972,8 @@ class AgentRunner:
                 custom_span(name="Agent run", disabled=True)
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
-                input_guardrail_tool_gate_scope(input_filter=run_config.call_model_input_filter),
                 agent_tool_configuration_run(configuration_agent),
+                input_guardrail_tool_gate_scope(),
                 track_span_usage(),
             ):
                 await start_streaming(
@@ -3017,12 +3005,8 @@ class AgentRunner:
                 streamed_result._finalize_run_loop_failure(None)
 
         # Keep the outer task frame inside the boundary so it cannot retain run payloads.
-        streamed_result._dispatch_cancelled = tool_cancellation_event()
-        checked_loop = bind_run_checks(
-            run_loop, _agent_tool_parent, tool_cancelled=streamed_result._dispatch_cancelled
-        )
         streamed_result.run_loop_task = asyncio.create_task(
-            _await_data_redacted_error_boundary(checked_loop)
+            _await_data_redacted_error_boundary(run_loop)
         )
         if owns_model_provider:
             model_provider = run_config.model_provider

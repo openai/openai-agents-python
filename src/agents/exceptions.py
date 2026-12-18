@@ -5,8 +5,8 @@ import builtins
 import sys
 import traceback
 import types
-from collections.abc import Awaitable, Callable, Iterator
-from dataclasses import dataclass, field, replace
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 if sys.version_info < (3, 11):
@@ -309,99 +309,6 @@ def _detach_source_exception_traceback(error: BaseException) -> None:
     Clearing frames can close suspended caller coroutines on Python before 3.13.
     """
     cast(Any, BaseException.__traceback__).__set__(error, None)
-
-
-_ERROR_LINKS = (cast(Any, BaseException.__cause__), cast(Any, BaseException.__context__))
-
-
-def _walk_checked_errors(
-    error: BaseException,
-    *,
-    caller: BaseException | None = None,
-    include_context: bool = True,
-) -> Iterator[tuple[BaseException, tuple[BaseException, ...], bool]]:
-    """Visit group children before their group. Follow mutable links only once."""
-    links = _ERROR_LINKS if include_context else _ERROR_LINKS[:1]
-    seen: set[int] = set()
-    pending = [error]
-    while pending:
-        root = pending.pop()
-        if root is caller and root is not error:
-            continue
-        stack: list[tuple[BaseException, tuple[BaseException, ...]]] = [(root, ())]
-        while stack:
-            source, children = stack.pop()
-            if children:
-                yield source, children, root is not error
-                continue
-            if id(source) in seen:
-                continue
-            seen.add(id(source))
-            for link in links:
-                if (other := link.__get__(source, type(source))) is not None:
-                    pending.append(other)
-            if members := _base_exception_group_exceptions(source):
-                stack.append((source, members))
-                stack.extend((child, ()) for child in members)
-            else:
-                yield source, (), root is not error
-
-
-def _protect_checked_error(error: BaseException, *, caller: BaseException | None = None) -> None:
-    """Remove SDK-owned data from each task failure, preserving application causes."""
-    for member, _, linked in _walk_checked_errors(error, caller=caller):
-        if linked:
-            _trim_linked_traceback(member)
-        else:
-            _detach_source_exception_traceback(member)
-        if isinstance(member, AgentsException) and getattr(member, "run_data", None) is not None:
-            object.__setattr__(member, "run_data", None)
-        if (
-            isinstance(member, OutputGuardrailTripwireTriggered)
-            and member.guardrail_result.agent_output is not None
-        ):
-            object.__setattr__(
-                member, "guardrail_result", replace(member.guardrail_result, agent_output=None)
-            )
-
-
-def _trim_linked_traceback(error: BaseException) -> None:
-    """Keep application sites only when their callers cannot retain a private request."""
-    original = cast(Any, BaseException.__traceback__).__get__(error, type(error))
-    current = remaining = original
-    while current is not None:
-        # A callback's traceback can start inside the application. Its live
-        # caller chain can still lead back to SDK or transport arguments.
-        frame: types.FrameType | None = current.tb_frame
-        current = current.tb_next
-        while frame is not None:
-            namespace = frame.f_globals
-            name = namespace.get("__name__")
-            if (
-                type(name) is str
-                and name.startswith(("agents.", "openai.", "httpx2.", "httpx."))
-                and (module := sys.modules.get(name)) is not None
-                and vars(module) is namespace
-            ):
-                remaining = current
-                break
-            frame = frame.f_back
-    if remaining is not original:
-        BaseException.with_traceback(error, remaining)
-
-
-def _raise_preserving_context(error: BaseException, *, discard_active: bool = False) -> NoReturn:
-    """Re-raise a callback error without linking an unrelated exception being handled."""
-    # Python sets __context__ even with "from None". Use the descriptor
-    # directly because application errors can be frozen.
-    descriptor = cast(Any, BaseException.__context__)
-    context = descriptor.__get__(error, type(error))
-    if discard_active and context is sys.exc_info()[1]:
-        context = None
-    try:
-        raise error
-    finally:
-        descriptor.__set__(error, context)
 
 
 def _raise_data_redacted_error(error: BaseException) -> NoReturn:

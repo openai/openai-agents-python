@@ -59,8 +59,7 @@ COMMON_PATH_HINTS = (
 )
 
 DISCOVERY_EXCLUDE = {
-    # The console requires arguments and recovery starts a local Temporal server.
-    "examples/proactive/support.py",
+    # This example explicitly starts a local Temporal CLI server.
     "examples/proactive/temporal_recovery.py",
     "examples/run_examples.py",
     "examples/sandbox/tutorials/data/dataroom/setup.py",
@@ -89,6 +88,8 @@ DEFAULT_AUTO_SKIP = {
     "examples/model_providers/litellm_auto.py",
     "examples/model_providers/litellm_provider.py",
     "examples/reasoning_content/gpt_oss_stream.py",
+    # The support console needs explicit inputs.
+    "examples/proactive/support.py",
     "examples/realtime/app/server.py",
     "examples/realtime/cli/demo.py",
     "examples/realtime/twilio/server.py",
@@ -152,6 +153,8 @@ class ExampleScript:
             command = ["uv", "run", "--isolated", "--with", "mcp==2.3.0"]
         else:
             command = build_uv_run_command()
+        if self.relpath.startswith("examples/a2a/"):
+            command.extend(["--extra", "a2a"])
         if self.relpath.startswith("examples/decisions/"):
             # These recipes need the native Decisions resource without changing the lockfile.
             command.extend(["--with", "openai>=3.26.0,<4"])
@@ -518,7 +521,9 @@ def detect_tags(path: Path, source: str) -> set[str]:
     if any(keyword in lower_source for keyword in ("sounddevice", "microphone", "audioinput")):
         tags.add("audio")
 
-    if any(keyword in lower_source for keyword in ("redis", "dapr", "twilio", "playwright")):
+    if lower_parts[:3] == ["examples", "a2a", "client"] or any(
+        keyword in lower_source for keyword in ("redis", "dapr", "twilio", "playwright")
+    ):
         tags.add("external")
 
     return tags

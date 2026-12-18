@@ -52,7 +52,7 @@ runner = RealtimeRunner(
             "audio": {
                 "input": {
                     "format": "pcm16",
-                    "transcription": {"model": "gpt-4o-mini-transcribe"},
+                    "transcription": {"model": "gpt-live-transcribe"},
                     "turn_detection": {
                         "type": "semantic_vad",
                         "interrupt_response": True,
