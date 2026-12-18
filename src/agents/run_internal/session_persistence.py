@@ -54,6 +54,7 @@ from ..memory.session import (
     _get_session_wrapper,
     _HistoryWindow,
 )
+from ..model_settings import ModelSettings
 from ..models.fake_id import FAKE_RESPONSES_ID
 from ..run_config import RunConfig
 from ..run_context import RunContextWrapper
@@ -77,6 +78,7 @@ from .items import (
     ensure_input_item_format,
     ensure_nested_history_run_item_occurrence_key,
     fingerprint_input_item,
+    has_opaque_model_history,
     nested_history_run_item_occurrence_key,
     normalize_input_items_for_api,
     order_current_turn_tool_outputs,
@@ -133,12 +135,19 @@ def prepare_compaction_model_input(
     session: Session | None,
     wrapper: RunContextWrapper[Any],
     input_items: list[TResponseInputItem],
+    model_settings: ModelSettings,
 ) -> tuple[str, ...] | None:
     """Snapshot the model input without retaining mutable or plaintext history."""
     if session is None or not is_openai_responses_compaction_aware_session(session):
         return None
     # A failed request must not reuse evidence from an earlier model exchange.
     wrapper._session_compaction_model_exchange = ((), None)  # type: ignore[attr-defined]
+    # Standalone compaction rejects configuration changes, including changes in a stored
+    # response's ancestry. Require a locally inspectable exchange before authorizing it.
+    if has_opaque_model_history(model_settings, input_items) or any(
+        item.get("type") == "configuration_update" for item in input_items
+    ):
+        return None
     ignore_ids = _ignore_ids_for_matching(session)
     return tuple(
         digest
@@ -160,6 +169,8 @@ def record_compaction_model_response(
     response_items = apply_reasoning_item_id_policy(
         response.to_input_items(), reasoning_item_id_policy
     )
+    if any(item.get("type") == "configuration_update" for item in response_items):
+        return
     ignore_ids = _ignore_ids_for_matching(session)
     response_digests = tuple(
         digest

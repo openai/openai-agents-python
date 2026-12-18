@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import httpx2
 import pytest
-from openai import AsyncOpenAI, InternalServerError
+from openai import AsyncOpenAI, BadRequestError, InternalServerError
 from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseCustomToolCall,
@@ -33,6 +33,7 @@ from agents import (
     ModelResponse,
     ModelSettings,
     OpenAIConversationsSession,
+    OpenAIResponsesCompactionSession,
     OpenAIResponsesModel,
     OpenAIResponsesWSModel,
     OutputGuardrailTripwireTriggered,
@@ -46,6 +47,7 @@ from agents import (
     RunResultStreaming,
     RunState,
     ShellTool,
+    SQLiteSession,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailData,
     ToolOutputGuardrailData,
@@ -1811,6 +1813,119 @@ def _expired() -> dict[str, Any]:
         ],
     )
     return payload
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stored", [False, True], ids=["input", "previous-response"])
+async def test_session_does_not_compact_history_after_deadline_renewal(
+    stream: bool, stored: bool
+) -> None:
+    requests: list[dict[str, Any]] = []
+    complete = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    complete["status"] = "completed"
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/responses", "Automatic compaction must skip this history"
+        requests.append(json.loads(request.content))
+        return _reply(request, _expired() if len(requests) == 1 else complete)
+
+    storage = SQLiteSession("renewal-compaction")
+    try:
+        async with AsyncOpenAI(
+            api_key="offline",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        ) as client:
+            session = OpenAIResponsesCompactionSession(
+                "renewal-compaction",
+                storage,
+                client=client,
+                should_trigger_compaction=lambda context: any(
+                    item.get("type") == "configuration_update" for item in context["session_items"]
+                ),
+            )
+            agent = Agent(
+                name="Worker",
+                model=OpenAIResponsesModel("offline", client),
+                model_settings=ModelSettings(
+                    store=stored, reasoning=Reasoning.model_validate(_NATIVE)
+                ),
+            )
+            paused = await _run(agent, "Check", stream, session=session)
+            assert paused.checkpoint_reason == _EXPIRY
+            state = paused.to_state()
+            state.add_input([_update()])
+            done = await _run(agent, state, stream, session=session)
+            assert done.final_output == "Done"
+        assert len(requests) == 2
+        assert requests[1]["input"][-1] == _update()
+        assert _update() in await storage.get_items()
+    finally:
+        storage.close()
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["extra_args", "extra_body", "item_reference"])
+async def test_session_does_not_automatically_compact_an_opaque_exchange(source: str) -> None:
+    history_reference = {"previous_response_id": "resp_external"}
+    task: str | list[TResponseInputItem] = "Check"
+    if source == "extra_body":
+        settings = ModelSettings(extra_body=history_reference)
+    elif source == "extra_args":
+        settings = ModelSettings(extra_args=history_reference)
+    else:
+        settings = ModelSettings()
+        task = [{"id": "msg_external"}]
+
+    requests: list[dict[str, Any]] = []
+    manual = False
+    complete = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    complete["status"] = "completed"
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if request.url.path == "/v1/responses":
+            return _reply(request, complete)
+        assert manual, "Automatic compaction must skip this history"
+        assert request.url.path == "/v1/responses/compact"
+        return httpx2.Response(400, json={"error": {"message": "opaque history"}})
+
+    storage = SQLiteSession("opaque-compaction")
+    try:
+        async with AsyncOpenAI(
+            api_key="offline",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        ) as client:
+            session = OpenAIResponsesCompactionSession(
+                "opaque-compaction",
+                storage,
+                client=client,
+                compaction_mode="previous_response_id",
+                should_trigger_compaction=lambda _: True,
+            )
+            agent = Agent(
+                name="Worker",
+                model=OpenAIResponsesModel("offline", client),
+                model_settings=settings,
+            )
+            done = await Runner.run(agent, task, session=session)
+            assert done.final_output == "Done"
+            (request,) = requests
+            if source == "item_reference":
+                assert request["input"] == task
+            else:
+                assert request["previous_response_id"] == "resp_external"
+            assert len(await storage.get_items()) == 2
+
+            # A caller can still explicitly compact the most recent response.
+            manual = True
+            with pytest.raises(BadRequestError, match="opaque history"):
+                await session.run_compaction({"force": True})
+            assert requests[1]["previous_response_id"] == "resp_done"
+    finally:
+        storage.close()
 
 
 @pytest.mark.allow_call_model_methods

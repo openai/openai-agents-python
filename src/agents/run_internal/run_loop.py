@@ -156,6 +156,7 @@ from .items import (
     deduplicate_input_items_preferring_latest,
     ensure_input_item_format,
     ensure_nested_history_run_item_occurrence_key,
+    has_opaque_model_history,
     normalize_resumed_input,
     prepare_model_input_items,
     reconcile_nested_history_owned_input_after_rewrite,
@@ -2554,22 +2555,7 @@ def _prepare_request_input(
         # A local filter can return one-shot content. Materialize it once for both consumers.
         prepared = ItemHelpers.input_to_new_input_list(prepared)
 
-    # Request overrides can supply a different conversation or replace the checked input.
-    extra_args = settings.extra_args or {}
-    overrides = (extra_args, settings.extra_body, extra_args.get("extra_body"))
-    history_keys = {"conversation", "previous_response_id", "input", "messages"}
-    opaque = any(
-        isinstance(body, Mapping) and not history_keys.isdisjoint(body) for body in overrides
-    )
-    # An item reference can omit its type. Its ID names content held on the server.
-    opaque = opaque or any(
-        isinstance(item, Mapping)
-        and (
-            item.get("type") == "item_reference"
-            or (item.get("type") is None and "id" in item and "role" not in item)
-        )
-        for item in prepared
-    )
+    opaque = has_opaque_model_history(settings, prepared)
     if tracker is not None:
         # A later response can inherit an override or reference from any earlier source request.
         # Conflicting versions discarded here also cannot be reconstructed from the local run.
@@ -2869,7 +2855,7 @@ async def run_single_turn_streamed(
     reported_usage: dict[int, Usage] = {}
 
     compaction_input_digests = prepare_compaction_model_input(
-        session, context_wrapper, filtered.input
+        session, context_wrapper, filtered.input, model_settings
     )
 
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
@@ -3388,7 +3374,7 @@ async def get_new_response(
             server_conversation_tracker.rewind_input(filtered.input)
 
     compaction_input_digests = prepare_compaction_model_input(
-        session, context_wrapper, filtered.input
+        session, context_wrapper, filtered.input, model_settings
     )
     with (
         model_run_context(tool_use_tracker),
