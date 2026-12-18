@@ -53,6 +53,12 @@ if result.interruptions:
     result = await Runner.run(agent, state, session=session)
 ```
 
+!!! warning "等待批准期间收到新消息"
+
+    请等中断的运行结束后，再使用同一会话启动另一次运行。否则，第二次运行可能会在工具调用及其结果之间插入消息。Chat Completions 可能会在后续轮次中拒绝这样的历史记录。
+
+    如果暂停的运行还会再次调用模型，请在恢复运行前使用 [`RunState.add_input()`](../results.md#add-input-before-resuming) 将新消息加入队列，供下次模型调用使用。如果需要立即回答另一个独立的问题，请使用不同的会话 ID。
+
 ## 核心会话行为 {#core-session-behavior}
 
 启用会话记忆后：
@@ -85,7 +91,7 @@ if result.interruptions:
 
 回调接收这两个列表的副本，因此可以安全地修改它们。SDK使用返回的列表准备模型输入，并单独识别应追加到会话中的项目。重新排序或筛选历史记录不会再次保存旧项目。
 
-接下来的两个回调假设每个已保存的轮次恰好包含两个项目：一条用户消息，后跟一条助手回复。对于包含推理或工具调用的轮次，请参阅[限制检索的历史记录](#限制检索的历史记录)。
+接下来的两个回调假设每个已保存的轮次恰好包含两个项目：一条用户消息，后跟一条助手回复。对于包含推理或工具调用的轮次，请参阅[限制检索的历史记录](#limiting-retrieved-history)。
 
 ```python
 from agents import Agent, RunConfig, Runner, SQLiteSession
