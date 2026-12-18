@@ -108,8 +108,6 @@ from ._persistent_reasoning import (
     configure_request,
     has_persistent_reasoning,
     is_completion,
-    persistent_reasoning_config,
-    request_settings,
     response_end_turn,
 )
 from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
@@ -544,7 +542,10 @@ class OpenAIResponsesModel(Model):
         input with the configured input guardrails before the next request. If you
         add only this update, the guardrails receive no user message.
         """
-        return {"type": "configuration_update", "reasoning": persistent_reasoning_config()}
+        return {
+            "type": "configuration_update",
+            "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}},
+        }
 
     def __init__(
         self,
@@ -1041,7 +1042,6 @@ class OpenAIResponsesModel(Model):
         stream: bool = False,
         prompt: ResponsePromptParam | None = None,
     ) -> dict[str, Any]:
-        model_settings = request_settings(model_settings)
         list_input = ItemHelpers.input_to_new_input_list(input)
         list_input = _to_dump_compatible(list_input)
         list_input = self._remove_openai_responses_api_incompatible_fields(list_input)

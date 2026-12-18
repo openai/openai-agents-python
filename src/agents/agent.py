@@ -695,8 +695,8 @@ class Agent(AgentBase, Generic[TContext]):
            called as a tool, and the conversation is continued by the original agent.
 
         An agent tool cannot return a reasoning checkpoint to its caller. Run agents that
-        use persistent reasoning at the top level. To disable an inherited setting, pass
-        ``run_config=RunConfig(model_settings=ModelSettings(persistent_reasoning=False))``.
+        use persistent reasoning at the top level. To replace a child's native reasoning deadline,
+        pass ``run_config=RunConfig(model_settings=ModelSettings(reasoning={}))``.
 
         Args:
             tool_name: The name of the tool. If not provided, the agent's name will be used.
