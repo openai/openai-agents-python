@@ -20,6 +20,14 @@ from .._mcp_tool_metadata import resolve_mcp_tool_description_for_model, resolve
 from ..exceptions import AgentsException, MCPToolCancellationError, ModelBehaviorError, UserError
 from ..logger import log_tool_action_error, logger
 from ..run_context import RunContextWrapper
+from ..run_internal.run_cancellation import (
+    _await_tool_worker,
+    _cancel_and_await_task,
+    _create_callback_task,
+    _raise_if_stopped,
+    _require_tool_output,
+    _start_if_active,
+)
 from ..strict_schema import _copy_json_schema, ensure_strict_json_schema
 from ..tool import (
     FunctionTool,
@@ -148,6 +156,7 @@ def _compose_tool_approval_policy(
             return True
         if isinstance(policy, bool):
             return policy
+        _raise_if_stopped()
         decision = policy(context, server, tool.model_copy(deep=True))
         if inspect.isawaitable(decision):
             decision = await decision
@@ -456,6 +465,7 @@ class MCPUtil:
         agent: AgentBase,
     ) -> list[MCPTool]:
         with mcp_tools_span(server=get_mcp_server_log_name(server.name)) as span:
+            _raise_if_stopped()
             tools = await server.list_tools(run_context, agent)
             span.span_data.result = [tool.name for tool in tools]
             return tools
@@ -849,6 +859,7 @@ class MCPUtil:
             tool_name=tool_name,
             arguments=arguments_copy,
         )
+        _raise_if_stopped()
         result = meta_resolver(resolver_context)
         if inspect.isawaitable(result):
             result = await result
@@ -913,30 +924,40 @@ class MCPUtil:
         try:
             resolved_meta = await cls._resolve_meta(server, context, tool.name, json_data)
             merged_meta = cls._merge_mcp_meta(resolved_meta, meta)
+
             token = _mcp_invocation_tool.set(invocation)
             try:
-                call_task = asyncio.create_task(
-                    server.call_tool(tool.name, json_data)
+                call_task = _create_callback_task(
+                    _start_if_active(server.call_tool, tool.name, json_data)
                     if merged_meta is None
-                    else server.call_tool(tool.name, json_data, meta=merged_meta)
+                    else _start_if_active(server.call_tool, tool.name, json_data, meta=merged_meta)
                 )
             finally:
                 _mcp_invocation_tool.reset(token)
             try:
-                done, _ = await asyncio.wait({call_task}, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await _await_tool_worker(
+                    asyncio.wait({call_task}, return_when=asyncio.FIRST_COMPLETED),
+                    failed=lambda: (
+                        call_task.done()
+                        and not call_task.cancelled()
+                        and call_task.exception() is not None
+                    ),
+                )
                 finished_task = done.pop()
                 if finished_task.cancelled():
+                    _raise_if_stopped()
+                    # The public MCP error below hides the operation's cancellation from its caller.
+                    _require_tool_output()
                     raise MCPToolCancellationError(
                         f"Failed to call tool '{tool.name}' on MCP server "
                         f"'{get_mcp_server_log_name(server.name)}': "
                         "tool execution was cancelled."
                     )
                 result = finished_task.result()
+                _require_tool_output()
             except asyncio.CancelledError:
-                if not call_task.done():
-                    call_task.cancel()
                 try:
-                    await call_task
+                    await _cancel_and_await_task(call_task)
                 except (asyncio.CancelledError, Exception):
                     pass
                 raise

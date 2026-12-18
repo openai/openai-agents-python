@@ -7,9 +7,9 @@ from typing import TYPE_CHECKING, Any, Generic, overload
 
 from typing_extensions import TypeVar
 
-from .exceptions import UserError
 from .items import TResponseInputItem
 from .run_context import RunContextWrapper, TContext
+from .tool_guardrails import _check_guardrail_dispatch
 from .util._callable import get_callable_name
 from .util._types import MaybeAwaitable
 
@@ -115,9 +115,7 @@ class InputGuardrail(Generic[TContext]):
         input: str | list[TResponseInputItem],
         context: RunContextWrapper[TContext],
     ) -> InputGuardrailResult:
-        if not callable(self.guardrail_function):
-            raise UserError(f"Guardrail function must be callable, got {self.guardrail_function}")
-
+        _check_guardrail_dispatch(self.guardrail_function)
         output = self.guardrail_function(context, agent, input)
         if inspect.isawaitable(output):
             return InputGuardrailResult(
@@ -166,9 +164,7 @@ class OutputGuardrail(Generic[TContext]):
     async def run(
         self, context: RunContextWrapper[TContext], agent: Agent[Any], agent_output: Any
     ) -> OutputGuardrailResult:
-        if not callable(self.guardrail_function):
-            raise UserError(f"Guardrail function must be callable, got {self.guardrail_function}")
-
+        _check_guardrail_dispatch(self.guardrail_function)
         output = self.guardrail_function(context, agent, agent_output)
         if inspect.isawaitable(output):
             return OutputGuardrailResult(

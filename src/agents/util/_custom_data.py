@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, TypeVar, cast
 
 from ..exceptions import UserError
+from ..run_internal.run_cancellation import _raise_if_stopped, _result_discarded
 
 TContext = TypeVar("TContext")
 
@@ -41,9 +42,13 @@ async def maybe_extract_custom_data(
     if extractor is None:
         return None
 
+    _raise_if_stopped(settling_tool=True)
     result = extractor(context)
     if inspect.isawaitable(result):
         result = await result
+    if _result_discarded():
+        # The tool may still need its end hook to release resources.
+        return None
     return normalize_custom_data(result)
 
 

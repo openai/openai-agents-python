@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from openai.types import responses
@@ -15,9 +14,6 @@ from ..items import InputItem, ProviderItem, RunItem, TResponseInputItem
 
 if TYPE_CHECKING:
     from openai.types.responses import Response, ResponseIncludable, ResponseOutputItem, ToolParam
-    from openai.types.responses.response_configuration_update_item_param_param import (
-        Reasoning as PersistentReasoningConfig,
-    )
 
     from ..memory.session import Session
     from ..model_settings import ModelSettings
@@ -81,25 +77,8 @@ def restore_output(raw: Mapping[str, Any]) -> dict[str, Any]:
     return dict(raw)
 
 
-def persistent_reasoning_config() -> PersistentReasoningConfig:
-    """Build a fresh deadline for both the initial request and explicit renewal."""
-    return {"experimental": {"persistent": {"deadline": "24h"}}}
-
-
-def request_settings(settings: ModelSettings) -> ModelSettings:
-    """Convert the SDK opt-in to native request settings without changing the agent."""
-    if not settings.persistent_reasoning:
-        return settings
-    reasoning = settings.reasoning.model_dump(exclude_none=True) if settings.reasoning else {}
-    reasoning.pop("effort", None)
-    reasoning.update(persistent_reasoning_config())
-    return replace(
-        settings, reasoning=Reasoning.model_validate(reasoning), persistent_reasoning=None
-    )
-
-
 def has_persistent_reasoning(settings: ModelSettings) -> bool:
-    return bool(settings.persistent_reasoning) or _is_persistent_reasoning(settings.reasoning)
+    return _is_persistent_reasoning(settings.reasoning)
 
 
 def _requests_deadline(settings: ModelSettings | None) -> bool:

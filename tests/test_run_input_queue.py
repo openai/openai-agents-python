@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from typing import Any, Literal
 from unittest.mock import Mock
 
@@ -1760,6 +1760,59 @@ async def test_steer_before_the_stream_task_starts_reaches_the_first_request() -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cancelled_model_callback_does_not_wait_for_steering_start(
+    monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    from agents.run_internal import model_retry
+
+    create_callback_task = model_retry._create_callback_task
+
+    def cancel_before_start(work: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        task = create_callback_task(work)
+        task.cancel()
+        return task
+
+    async def unexpected_response() -> ModelResponse:
+        pytest.fail("A stopped callback must not dispatch a response")
+
+    def unexpected_stream() -> AsyncIterator[Any]:
+        pytest.fail("A stopped callback must not open a stream")
+
+    async def unexpected_rewind() -> None:
+        pytest.fail("A stopped callback must not retry")
+
+    monkeypatch.setattr(model_retry, "_create_callback_task", cancel_before_start)
+    signal = asyncio.get_running_loop().create_future()
+
+    async def attempt() -> None:
+        if stream:
+            async for _ in model_retry.stream_response_with_retry(
+                get_stream=unexpected_stream,
+                rewind=unexpected_rewind,
+                retry_settings=None,
+                get_retry_advice=lambda _: None,
+                previous_response_id=None,
+                conversation_id=None,
+                get_steer=lambda: signal,
+            ):
+                pass
+        else:
+            await model_retry.get_response_with_retry(
+                get_response=unexpected_response,
+                rewind=unexpected_rewind,
+                retry_settings=None,
+                get_retry_advice=lambda _: None,
+                previous_response_id=None,
+                conversation_id=None,
+                get_steer=lambda: signal,
+            )
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(attempt(), timeout=2)
+
+
+@pytest.mark.asyncio
 async def test_immediate_stream_cancellation_releases_the_claimed_queue() -> None:
     updates = RunInputQueue()
     updates.add_input("Keep this")
@@ -2027,7 +2080,12 @@ async def test_cancel_after_streamed_answer_leaves_update_in_queue() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("during", "mode"),
-    [("guardrail", "after_turn"), ("guardrail", "immediate"), ("session_write", "after_turn")],
+    [
+        ("prepare", "after_turn"),
+        ("guardrail", "after_turn"),
+        ("guardrail", "immediate"),
+        ("session_write", "after_turn"),
+    ],
 )
 async def test_cancel_during_live_input_preserves_one_message_for_resume(
     during: str, mode: Literal["after_turn", "immediate"]
@@ -2035,6 +2093,7 @@ async def test_cancel_during_live_input_preserves_one_message_for_resume(
     updates = RunInputQueue()
     blocked = asyncio.Event()
     resume = asyncio.Event()
+    checked_followup = False
     message: TResponseInputItem = {"role": "user", "content": "Later"}
 
     class Session(SimpleListSession):
@@ -2050,9 +2109,12 @@ async def test_cancel_during_live_input_preserves_one_message_for_resume(
     async def check(
         context: RunContextWrapper[Any], agent: Agent[Any], data: str | list[TResponseInputItem]
     ) -> GuardrailFunctionOutput:
-        if during == "guardrail" and data == [message]:
-            blocked.set()
-            await resume.wait()
+        nonlocal checked_followup
+        if data == [message]:
+            checked_followup = True
+            if during == "guardrail":
+                blocked.set()
+                await resume.wait()
         return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
 
     def first(call: ModelCall) -> ModelStep:
@@ -2060,7 +2122,14 @@ async def test_cancel_during_live_input_preserves_one_message_for_resume(
         return ModelStep(output=[get_text_message("First")])
 
     model = ScriptedModel([ModelStep.respond(first), [get_text_message("Second")]])
-    agent = Agent(name="Worker", model=model, input_guardrails=[check])
+
+    async def instructions(context: RunContextWrapper[Any], agent: Agent[Any]) -> str:
+        if during == "prepare" and model.calls:
+            blocked.set()
+            await resume.wait()
+        return "Help the user."
+
+    agent = Agent(name="Worker", model=model, input_guardrails=[check], instructions=instructions)
     result = Runner.run_streamed(
         agent, "Start", run_config=RunConfig(input_queue=updates), session=session
     )
@@ -2078,12 +2147,13 @@ async def test_cancel_during_live_input_preserves_one_message_for_resume(
         await asyncio.wait_for(consumer, timeout=2)
 
     assert len(model.calls) == result.current_turn == 1
+    assert checked_followup == (during != "prepare")
     # After a successful local write, the history owns the update. Before
     # guardrail admission it must remain only in the application queue.
-    assert updates.pending_input == (["Later"] if during == "guardrail" else [])
+    assert updates.pending_input == ([] if during == "session_write" else ["Later"])
     assert (await session.get_items()).count(message) == int(during == "session_write")
     state = await RunState.from_string(agent, result.to_state().to_string())
-    if during == "guardrail":
+    if during != "session_write":
         assert result.final_output == ("First" if mode == "after_turn" else None)
         with pytest.raises(UserError, match="terminal RunState"):
             state.add_input("Must use the queue")

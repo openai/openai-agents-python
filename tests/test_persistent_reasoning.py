@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import httpx2
 import pytest
-from openai import AsyncOpenAI, InternalServerError
+from openai import AsyncOpenAI, BadRequestError, InternalServerError
 from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseCustomToolCall,
@@ -33,6 +33,7 @@ from agents import (
     ModelResponse,
     ModelSettings,
     OpenAIConversationsSession,
+    OpenAIResponsesCompactionSession,
     OpenAIResponsesModel,
     OpenAIResponsesWSModel,
     OutputGuardrailTripwireTriggered,
@@ -46,6 +47,7 @@ from agents import (
     RunResultStreaming,
     RunState,
     ShellTool,
+    SQLiteSession,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailData,
     ToolOutputGuardrailData,
@@ -361,7 +363,7 @@ async def test_recover_accepted_provider_decision(
         name="Worker",
         model=model,
         tools=[lookup],
-        model_settings=ModelSettings(persistent_reasoning=True),
+        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
     )
     state = (await Runner.run(agent, "Start", auto_previous_response_id=True)).to_state()
     state.add_input("Continue")
@@ -426,7 +428,9 @@ async def test_renewed_run_can_continue_past_the_first_response(stream: bool, st
         ]
     )
     agent = Agent(
-        name="Worker", model=model, model_settings=ModelSettings(persistent_reasoning=True)
+        name="Worker",
+        model=model,
+        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
     )
     paused = await _run(agent, "Start", not stream, auto_previous_response_id=stored)
     state = await RunState.from_string(agent, paused.to_state().to_string())
@@ -699,7 +703,7 @@ async def test_recovered_clock_still_resets_tool_choice_after_a_failed_request(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
             model_settings=ModelSettings(
-                persistent_reasoning=True, tool_choice="required", store=True
+                reasoning=Reasoning.model_validate(_NATIVE), tool_choice="required", store=True
             ),
         )
         state = (await Runner.run(agent, "Start", auto_previous_response_id=True)).to_state()
@@ -746,7 +750,9 @@ async def test_hosted_clock_resets_tool_choice_after_recovering_a_session_append
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True, tool_choice="required"),
+            model_settings=ModelSettings(
+                reasoning=Reasoning.model_validate(_NATIVE), tool_choice="required"
+            ),
         )
         state = (await Runner.run(agent, "Start", session=session)).to_state()
         state.add_input([_update()])
@@ -940,7 +946,7 @@ async def test_conversations_rejects_timing_history_before_the_first_batch() -> 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    "mode", ["shorthand", "native", "hook", "disabled", "hook_off", "llm_hook", "llm_update"]
+    "mode", ["native", "hook", "disabled", "hook_off", "llm_hook", "llm_update"]
 )
 async def test_conversations_checks_settings_before_calling_the_model(
     stream: bool, mode: str
@@ -953,7 +959,9 @@ async def test_conversations_checks_settings_before_calling_the_model(
 
     class ChangeMode(AgentHooks[Any]):
         async def on_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
-            agent.model_settings = ModelSettings(persistent_reasoning=mode == "hook")
+            agent.model_settings = ModelSettings(
+                reasoning=Reasoning.model_validate(_NATIVE) if mode == "hook" else None
+            )
 
         async def on_llm_start(
             self,
@@ -963,15 +971,15 @@ async def test_conversations_checks_settings_before_calling_the_model(
             input_items: list[TResponseInputItem],
         ) -> None:
             if mode == "llm_hook":
-                agent.model_settings.persistent_reasoning = True
+                agent.model_settings.reasoning = Reasoning.model_validate(_NATIVE)
             elif mode == "llm_update":
                 input_items.append(_update())
 
     model = ScriptedModel([[get_text_message("Done")]])
-    settings = (
-        ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
-        if mode == "native"
-        else ModelSettings(persistent_reasoning=mode != "hook")
+    settings = ModelSettings(
+        reasoning=Reasoning.model_validate(_NATIVE)
+        if mode in {"native", "disabled", "hook_off"}
+        else None
     )
     agent = Agent(
         name="Worker",
@@ -985,7 +993,7 @@ async def test_conversations_checks_settings_before_calling_the_model(
         session = OpenAIConversationsSession(conversation_id="conv_1", openai_client=client)
         if mode in {"disabled", "hook_off"}:
             config = (
-                RunConfig(model_settings=ModelSettings(persistent_reasoning=False))
+                RunConfig(model_settings=ModelSettings(reasoning=Reasoning(effort="low")))
                 if mode == "disabled"
                 else None
             )
@@ -995,7 +1003,7 @@ async def test_conversations_checks_settings_before_calling_the_model(
             with pytest.raises(UserError, match="Conversations"):
                 await _run(agent, "Check", stream, session=session)
             assert not model.calls
-            if mode in {"shorthand", "native"}:
+            if mode == "native":
                 assert not requests
 
 
@@ -1204,9 +1212,7 @@ async def test_exhausted_turns_do_not_publish_a_held_checkpoint(stream: bool, ou
 @pytest.mark.parametrize(
     "mode",
     [
-        "shorthand",
         "native",
-        "implicit",
         "implicit_native",
         "hook_on",
         "hook_off",
@@ -1227,7 +1233,7 @@ async def test_conversations_validates_current_settings_without_reordering_appro
     def enabled(*_: Any) -> bool:
         actions.append("enabled")
         if resuming and mode == "discovery":
-            config.model_settings = ModelSettings(persistent_reasoning=True)
+            config.model_settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
         return True
 
     @function_tool(needs_approval=True, is_enabled=enabled)
@@ -1239,7 +1245,7 @@ async def test_conversations_validates_current_settings_without_reordering_appro
         def get_default_model_settings(self) -> ModelSettings:
             if mode == "implicit_native":
                 return native
-            return ModelSettings(persistent_reasoning=mode == "implicit")
+            return ModelSettings()
 
     model = Adapter([[get_function_tool_call("check", "{}", "call_1")], [get_text_message("Done")]])
 
@@ -1253,13 +1259,13 @@ async def test_conversations_validates_current_settings_without_reordering_appro
         async def on_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
             starts.append(agent.name)
             actions.append("start")
-            agent.model_settings = ModelSettings(persistent_reasoning=mode == "hook_on")
+            agent.model_settings = native if mode == "hook_on" else ModelSettings()
 
         async def on_tool_start(
             self, context: RunContextWrapper[Any], agent: Agent[Any], tool: Any
         ) -> None:
             if mode == "tool_start":
-                config.model_settings = ModelSettings(persistent_reasoning=True)
+                config.model_settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
         actions.append(request.method)
@@ -1272,14 +1278,12 @@ async def test_conversations_validates_current_settings_without_reordering_appro
     config = RunConfig(model_provider=Provider())
     resuming = True
     hooks: RunHooks[Any] | None = None
-    if mode in {"shorthand", "native"}:
-        config.model_settings = (
-            native if mode == "native" else ModelSettings(persistent_reasoning=True)
-        )
+    if mode == "native":
+        config.model_settings = native
         hooks = RunHooks()
     elif mode.startswith("hook") or mode == "tool_start":
         agent.hooks = ChangeMode()
-        agent.model_settings = ModelSettings(persistent_reasoning=mode == "hook_off")
+        agent.model_settings = native if mode == "hook_off" else ModelSettings()
     else:
         agent.model = "provider/worker"
 
@@ -1302,7 +1306,7 @@ async def test_conversations_validates_current_settings_without_reordering_appro
         else:
             with pytest.raises(UserError, match="Conversations"):
                 await _run(agent, state, stream, session=session, run_config=config, hooks=hooks)
-            if mode in {"implicit", "implicit_native", "hook_on"}:
+            if mode in {"implicit_native", "hook_on"}:
                 # The next request's hook and provider cannot run before the approved call.
                 event = "start" if mode == "hook_on" else "select"
                 assert actions.count("tool") == 1 and actions.index("tool") < actions.index(event)
@@ -1385,13 +1389,13 @@ async def test_conversations_rejects_saved_timing_before_approved_tool(stream: b
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
             tools=[check],
-            model_settings=ModelSettings(persistent_reasoning=True),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
         )
         paused = await _run(agent, "Check", not stream)
         state = await RunState.from_string(agent, paused.to_state().to_string())
         state.approve(state.get_interruptions()[0])
         session = OpenAIConversationsSession(conversation_id="conv_1", openai_client=client)
-        config = RunConfig(model_settings=ModelSettings(persistent_reasoning=False))
+        config = RunConfig(model_settings=ModelSettings(reasoning=Reasoning(effort="low")))
         with pytest.raises(UserError, match="Conversations"):
             await _run(agent, state, stream, session=session, run_config=config)
         assert actions == ["/v1/responses"]
@@ -1474,7 +1478,7 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
         async def on_start(self, context: AgentHookContext[Any], agent: Agent[Any]) -> None:
             actions.append("start")
             if source == "hook":
-                agent.model_settings = ModelSettings(persistent_reasoning=True)
+                agent.model_settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
 
         async def on_llm_start(
             self,
@@ -1484,14 +1488,16 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
             input_items: list[TResponseInputItem],
         ) -> None:
             if source == "llm_hook":
-                agent.model_settings.persistent_reasoning = True
+                agent.model_settings.reasoning = Reasoning.model_validate(_NATIVE)
             elif source == "update":
                 input_items.append(_update())
 
     child_model = ScriptedModel(
         [[get_function_tool_call("record", "{}", "work")], ModelStep(checkpoint_reason=_EXPIRY)]
     )
-    settings = ModelSettings(persistent_reasoning=source == "agent")
+    settings = ModelSettings(
+        reasoning=Reasoning.model_validate(_NATIVE) if source == "agent" else None
+    )
     if source == "args":
         settings.extra_args = {"reasoning": _NATIVE}
     elif source == "body":
@@ -1505,7 +1511,7 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
         hooks=Hooks(),
         tools=[record],
     )
-    config = RunConfig(model_settings=ModelSettings(persistent_reasoning=True))
+    config = RunConfig(model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)))
     tool = child.as_tool(
         "child",
         "Check",
@@ -1563,7 +1569,7 @@ async def test_agent_tool_rechecks_before_approved_work(
             if (enable_at == "discovery" and checks == 1) or (
                 enable_at == "invocation" and checks == 2
             ):
-                config.model_settings = ModelSettings(persistent_reasoning=True)
+                config.model_settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
         return True
 
     class Hooks(AgentHooks[Any]):
@@ -1571,7 +1577,7 @@ async def test_agent_tool_rechecks_before_approved_work(
             self, context: RunContextWrapper[Any], agent: Agent[Any], tool: Any
         ) -> None:
             if resuming and enable_at == "tool_start":
-                config.model_settings = ModelSettings(persistent_reasoning=True)
+                config.model_settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
 
     def record_action(*_: Any) -> str:
         actions.append("record")
@@ -1646,7 +1652,7 @@ async def test_direct_agent_tool_rejects_deadline_after_input_builder(
     independent = Agent(
         name="Independent",
         model=ScriptedModel([ModelStep(checkpoint_reason=_EXPIRY)]),
-        model_settings=ModelSettings(persistent_reasoning=True),
+        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
     )
     pauses: list[str | None] = []
 
@@ -1694,13 +1700,14 @@ async def test_persistent_parent_can_run_an_ordinary_child(stream: bool) -> None
         name="Child",
         model=child_model,
         model_settings=ModelSettings(
-            persistent_reasoning=True, extra_body={"reasoning": {"summary": "auto"}}
+            reasoning=Reasoning.model_validate(_NATIVE),
+            extra_body={"reasoning": {"summary": "auto"}},
         ),
     )
     tool = child.as_tool(
         "child",
         "Check",
-        run_config=RunConfig(model_settings=ModelSettings(persistent_reasoning=False)),
+        run_config=RunConfig(model_settings=ModelSettings(reasoning={})),
         on_stream=(lambda event: None) if stream else None,
     )
     parent_model = ScriptedModel(
@@ -1711,75 +1718,29 @@ async def test_persistent_parent_can_run_an_ordinary_child(stream: bool) -> None
         parent,
         "Check",
         stream,
-        run_config=RunConfig(model_settings=ModelSettings(persistent_reasoning=True)),
+        run_config=RunConfig(
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
+        ),
     )
     assert result.final_output == "Done"
-    assert (
-        len(child_model.calls) == 1
-        and child_model.calls[0].model_settings.persistent_reasoning is False
+    assert len(child_model.calls) == 1
+    assert child_model.calls[0].model_settings.reasoning == Reasoning()
+    assert all(
+        call.model_settings.reasoning == Reasoning.model_validate(_NATIVE)
+        for call in parent_model.calls
     )
-    assert all(call.model_settings.persistent_reasoning for call in parent_model.calls)
-
-
-def test_reasoning_overrides_replace_the_inherited_mode_but_summary_keeps_it() -> None:
-    settings = ModelSettings(persistent_reasoning=True)
-    fixed = settings.resolve(ModelSettings(reasoning=Reasoning(effort="high")))
-    manual = settings.resolve(ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)))
-    summary = settings.resolve(ModelSettings(reasoning=Reasoning(summary="detailed")))
-    assert fixed.persistent_reasoning is False and fixed.reasoning == Reasoning(effort="high")
-    assert manual.persistent_reasoning is False and manual.reasoning == Reasoning.model_validate(
-        _NATIVE
-    )
-    assert summary.persistent_reasoning is True
-    assert settings.persistent_reasoning is True and settings.reasoning is None
-
-
-@pytest.mark.allow_call_model_methods
-@pytest.mark.asyncio
-@pytest.mark.parametrize("inherited", [False, True])
-async def test_persistent_reasoning_replaces_effort_but_preserves_summary(inherited: bool) -> None:
-    requests: list[dict[str, Any]] = []
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(json.loads(request.content))
-        final = get_response_obj([get_text_message("Done")], "resp_1").model_dump()
-        return _reply(request, dict(final, status="completed"))
-
-    settings = ModelSettings(
-        reasoning=Reasoning(effort="high", summary="detailed"),
-        persistent_reasoning=None if inherited else True,
-    )
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
-        agent = Agent(
-            name="Worker", model=OpenAIResponsesModel("offline", client), model_settings=settings
-        )
-        config = (
-            RunConfig(model_settings=ModelSettings(persistent_reasoning=True))
-            if inherited
-            else None
-        )
-        await Runner.run(agent, "Check", run_config=config)
-    assert len(requests) == 1 and requests[0]["reasoning"] == {**_NATIVE, "summary": "detailed"}
-    assert settings.reasoning is not None and settings.reasoning.effort == "high"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("disable", [False, True])
-async def test_native_setting_does_not_raise_turn_limit(stream: bool, disable: bool) -> None:
+async def test_native_setting_does_not_raise_turn_limit(stream: bool) -> None:
     model = ScriptedModel([ModelStep(end_turn=False)] * 11 + [[get_text_message("Done")]])
-    agent = Agent(name="Worker", model=model, model_settings={"persistent_reasoning": True})
-    config = (
-        RunConfig(model_settings=ModelSettings(persistent_reasoning=False)) if disable else None
-    )
+    settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
+    agent = Agent(name="Worker", model=model, model_settings=settings)
     with pytest.raises(MaxTurnsExceeded):
-        await _run(agent, "Check", stream, run_config=config)
+        await _run(agent, "Check", stream)
     assert len(model.calls) == 10
     assert all(not call.tools for call in model.calls)
-    assert all(call.model_settings.persistent_reasoning is (not disable) for call in model.calls)
-    assert agent.model_settings.persistent_reasoning is True
 
 
 def _reply(request: httpx2.Request, payload: dict[str, Any]) -> httpx2.Response:
@@ -1816,11 +1777,121 @@ def _expired() -> dict[str, Any]:
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("stored", [False, True], ids=["replay", "stored"])
-@pytest.mark.parametrize("shorthand", [True, False])
-async def test_native_settings_pause_for_manual_renewal(
-    stream: bool, stored: bool, shorthand: bool
+@pytest.mark.parametrize("stored", [False, True], ids=["input", "previous-response"])
+async def test_session_does_not_compact_history_after_deadline_renewal(
+    stream: bool, stored: bool
 ) -> None:
+    requests: list[dict[str, Any]] = []
+    complete = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    complete["status"] = "completed"
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/responses", "Automatic compaction must skip this history"
+        requests.append(json.loads(request.content))
+        return _reply(request, _expired() if len(requests) == 1 else complete)
+
+    storage = SQLiteSession("renewal-compaction")
+    try:
+        async with AsyncOpenAI(
+            api_key="offline",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        ) as client:
+            session = OpenAIResponsesCompactionSession(
+                "renewal-compaction",
+                storage,
+                client=client,
+                should_trigger_compaction=lambda context: any(
+                    item.get("type") == "configuration_update" for item in context["session_items"]
+                ),
+            )
+            agent = Agent(
+                name="Worker",
+                model=OpenAIResponsesModel("offline", client),
+                model_settings=ModelSettings(
+                    store=stored, reasoning=Reasoning.model_validate(_NATIVE)
+                ),
+            )
+            paused = await _run(agent, "Check", stream, session=session)
+            assert paused.checkpoint_reason == _EXPIRY
+            state = paused.to_state()
+            state.add_input([_update()])
+            done = await _run(agent, state, stream, session=session)
+            assert done.final_output == "Done"
+        assert len(requests) == 2
+        assert requests[1]["input"][-1] == _update()
+        assert _update() in await storage.get_items()
+    finally:
+        storage.close()
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["extra_args", "extra_body", "item_reference"])
+async def test_session_does_not_automatically_compact_an_opaque_exchange(source: str) -> None:
+    history_reference = {"previous_response_id": "resp_external"}
+    task: str | list[TResponseInputItem] = "Check"
+    if source == "extra_body":
+        settings = ModelSettings(extra_body=history_reference)
+    elif source == "extra_args":
+        settings = ModelSettings(extra_args=history_reference)
+    else:
+        settings = ModelSettings()
+        task = [{"id": "msg_external"}]
+
+    requests: list[dict[str, Any]] = []
+    manual = False
+    complete = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    complete["status"] = "completed"
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if request.url.path == "/v1/responses":
+            return _reply(request, complete)
+        assert manual, "Automatic compaction must skip this history"
+        assert request.url.path == "/v1/responses/compact"
+        return httpx2.Response(400, json={"error": {"message": "opaque history"}})
+
+    storage = SQLiteSession("opaque-compaction")
+    try:
+        async with AsyncOpenAI(
+            api_key="offline",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        ) as client:
+            session = OpenAIResponsesCompactionSession(
+                "opaque-compaction",
+                storage,
+                client=client,
+                compaction_mode="previous_response_id",
+                should_trigger_compaction=lambda _: True,
+            )
+            agent = Agent(
+                name="Worker",
+                model=OpenAIResponsesModel("offline", client),
+                model_settings=settings,
+            )
+            done = await Runner.run(agent, task, session=session)
+            assert done.final_output == "Done"
+            (request,) = requests
+            if source == "item_reference":
+                assert request["input"] == task
+            else:
+                assert request["previous_response_id"] == "resp_external"
+            assert len(await storage.get_items()) == 2
+
+            # A caller can still explicitly compact the most recent response.
+            manual = True
+            with pytest.raises(BadRequestError, match="opaque history"):
+                await session.run_compaction({"force": True})
+            assert requests[1]["previous_response_id"] == "resp_done"
+    finally:
+        storage.close()
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stored", [False, True], ids=["replay", "stored"])
+async def test_native_settings_pause_for_manual_renewal(stream: bool, stored: bool) -> None:
     # Use an HTTP transport to exercise the actual OpenAI parser and request serializer.
     requests: list[dict[str, Any]] = []
     actions: list[str] = []
@@ -1852,11 +1923,7 @@ async def test_native_settings_pause_for_manual_renewal(
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("test_model", client),
-            model_settings=(
-                ModelSettings(store=stored, persistent_reasoning=True)
-                if shorthand
-                else ModelSettings(store=stored, reasoning=Reasoning.model_validate(_NATIVE))
-            ),
+            model_settings=ModelSettings(store=stored, reasoning=Reasoning.model_validate(_NATIVE)),
             instructions="Inspect the task.",
             tools=[lookup],
         )
@@ -1989,9 +2056,10 @@ async def test_unrelated_or_unsafe_incomplete_responses_still_raise(
                 agent
                 if case == "ordinary"
                 else agent.clone(
-                    model_settings={"persistent_reasoning": True, "store": False}
-                    if case == "missing_encrypted_reasoning"
-                    else {"persistent_reasoning": True}
+                    model_settings=ModelSettings(
+                        reasoning=Reasoning.model_validate(_NATIVE),
+                        store=False if case == "missing_encrypted_reasoning" else None,
+                    )
                 ),
                 "Check",
                 stream,
@@ -2099,7 +2167,9 @@ async def test_deadline_with_output_only_in_done_events(
             model = OpenAIResponsesWSModel("offline", client)
             monkeypatch.setattr(model, "_open_websocket_connection", connect)
         agent = Agent(
-            name="Worker", model=model, model_settings=ModelSettings(persistent_reasoning=True)
+            name="Worker",
+            model=model,
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
         )
         try:
             if pending_call:
@@ -2147,7 +2217,9 @@ async def test_hosted_clock_replay_respects_explicit_continuation(
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True, tool_choice="required"),
+            model_settings=ModelSettings(
+                reasoning=Reasoning.model_validate(_NATIVE), tool_choice="required"
+            ),
             reset_tool_choice=reset,
         )
         done = await _run(agent, "Check", stream)
@@ -2198,7 +2270,9 @@ async def test_unsupported_adapters_reject_persistent_runs(
         model, _ = _model()
 
     agent = Agent(
-        name="Worker", model=model, model_settings=ModelSettings(persistent_reasoning=True)
+        name="Worker",
+        model=model,
+        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
     )
     with pytest.raises(UserError, match="Persistent reasoning"):
         await _run(agent, "Check", stream)
@@ -2221,7 +2295,7 @@ async def test_direct_responses_request_uses_native_reasoning_without_runner_too
         await OpenAIResponsesModel("test_model", client).get_response(
             system_instructions=None,
             input="Check",
-            model_settings=ModelSettings(persistent_reasoning=True),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
             tools=[],
             output_schema=None,
             handoffs=[],
@@ -2235,22 +2309,20 @@ async def test_direct_responses_request_uses_native_reasoning_without_runner_too
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode",
-    ["default", "off", "custom", "extra_args", "extra_body", "raw", "ordinary", "saved_prompt"],
+    ["default", "off", "custom", "extra_args", "extra_body", "ordinary", "saved_prompt"],
 )
 async def test_persistent_defaults_preserve_caller_settings(mode: str) -> None:
     requests: list[dict[str, Any]] = []
     custom = [{"type": "compaction", "compact_threshold": 200000}]
-    options: dict[str, Any] = {"persistent_reasoning": True}
+    options: dict[str, Any] = {"reasoning": Reasoning.model_validate(_NATIVE)}
     if mode == "off":
         options["context_management"] = []
     elif mode == "custom":
         options["context_management"] = custom
     elif mode in ("extra_args", "extra_body"):
         options[mode] = {"context_management": custom, "instructions": "Caller override"}
-    elif mode == "raw":
-        options = {"reasoning": Reasoning.model_validate(_NATIVE)}
     elif mode == "ordinary":
-        options = {"persistent_reasoning": False}
+        options = {}
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(json.loads(request.content))
@@ -2270,7 +2342,7 @@ async def test_persistent_defaults_preserve_caller_settings(mode: str) -> None:
         )
         assert (await Runner.run(agent, "Start")).final_output == "Done"
     (request,) = requests
-    if mode in ("raw", "ordinary", "saved_prompt", "default"):
+    if mode in ("ordinary", "saved_prompt", "default"):
         assert "instructions" not in request and "context_management" not in request
     else:
         assert request["context_management"] == ([] if mode == "off" else custom)
@@ -2287,10 +2359,7 @@ async def test_persistent_defaults_preserve_caller_settings(mode: str) -> None:
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("shorthand", [False, True])
-async def test_deadline_after_compaction_retains_the_summary_on_resume(
-    stream: bool, shorthand: bool
-) -> None:
+async def test_deadline_after_compaction_retains_the_summary_on_resume(stream: bool) -> None:
     requests: list[dict[str, Any]] = []
     compacted = {"type": "compaction", "id": "cmp", "encrypted_content": "opaque summary"}
     expired = _expired()
@@ -2305,11 +2374,7 @@ async def test_deadline_after_compaction_retains_the_summary_on_resume(
     async with AsyncOpenAI(
         api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
     ) as client:
-        settings = (
-            ModelSettings(persistent_reasoning=True, store=False)
-            if shorthand
-            else ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False)
-        )
+        settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False)
         agent = Agent(
             name="Worker", model=OpenAIResponsesModel("offline", client), model_settings=settings
         )
@@ -2367,7 +2432,7 @@ async def test_ws_continuation_uses_done_items_when_completion_omits_output(
             name="Worker",
             model=model,
             model_settings=ModelSettings(
-                persistent_reasoning=True, store=False, tool_choice="required"
+                reasoning=Reasoning.model_validate(_NATIVE), store=False, tool_choice="required"
             ),
         )
         try:
@@ -2438,7 +2503,7 @@ async def test_deadline_with_partial_terminal_output(
         agent = Agent(
             name="Worker",
             model=model,
-            model_settings=ModelSettings(persistent_reasoning=True, store=False),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False),
         )
         try:
             if case in {"encrypted", "subset"}:
@@ -2492,7 +2557,7 @@ async def test_failed_stream_keeps_later_server_acceptance(decision: str) -> Non
         name="Worker",
         model=model,
         tools=[lookup],
-        model_settings=ModelSettings(persistent_reasoning=True),
+        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
     )
     state = (await Runner.run(agent, "Start", auto_previous_response_id=True)).to_state()
     state.add_input("Continue")
@@ -2657,7 +2722,7 @@ async def test_persistent_tool_turn_replays_completed_items(
             name="Worker",
             model=model,
             tools=[lookup],
-            model_settings=ModelSettings(persistent_reasoning=True, store=False),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False),
         )
         try:
             if case in {
@@ -2738,7 +2803,7 @@ async def test_persistent_http_response_must_confirm_success(fields: dict[str, A
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
         )
         with pytest.raises(ModelBehaviorError, match="status="):
             await Runner.run(agent, "Check")
@@ -2780,7 +2845,7 @@ async def test_tool_hook_failure_keeps_completed_clock_exchange(stream: bool) ->
             name="Worker",
             tools=[record],
             model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(persistent_reasoning=True, store=False),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False),
         )
         state = (await Runner.run(agent, "Start")).to_state()
         state.add_input([_update()])
@@ -2856,8 +2921,11 @@ async def test_server_response_survives_a_later_hook_failure(stream: bool, decis
             if tool.name == "record":
                 raise RuntimeError("after recording")
 
+    commentary = get_text_message("Latest commentary").model_copy(
+        update={"id": "msg_latest", "phase": "commentary"}
+    )
     latest = (
-        ModelStep(response_id="latest", checkpoint_reason=_EXPIRY)
+        ModelStep(response_id="latest", output=[commentary], checkpoint_reason=_EXPIRY)
         if decision == "checkpoint"
         else ModelStep(
             response_id="latest", output=[get_function_tool_call("record", "{}", "write")]
@@ -2878,7 +2946,7 @@ async def test_server_response_survives_a_later_hook_failure(stream: bool, decis
         name="Worker",
         model=model,
         tools=[inspect_data, record],
-        model_settings=ModelSettings(persistent_reasoning=True, store=True),
+        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=True),
     )
     state = (
         await Runner.run(agent, "Start", max_turns=5, auto_previous_response_id=True)
@@ -2895,7 +2963,16 @@ async def test_server_response_survives_a_later_hook_failure(stream: bool, decis
     assert actions == (["inspect"] if decision == "checkpoint" else ["inspect", "record"])
     if decision == "checkpoint":
         assert result.checkpoint_reason == _EXPIRY and len(model.calls) == 4
-        assert result.to_state().has_remaining_turns
+        recovered_state = result.to_state()
+        assert recovered_state.has_remaining_turns
+        saved = recovered_state.to_json()
+        for history in (
+            result.to_input_list(),
+            [item["raw_item"] for item in saved["generated_items"]],
+            [item["raw_item"] for item in saved["session_items"]],
+        ):
+            [recovered] = [item for item in history if item.get("id") == "msg_latest"]
+            assert recovered["phase"] == "commentary"
         return
     assert result.final_output == "Done" and len(model.calls) == 5
     assert model.calls[-1].previous_response_id == "latest"
@@ -2944,7 +3021,7 @@ async def test_retry_after_approval_keeps_later_progress(stream: bool, stored: b
         name="Worker",
         model=model,
         tools=[inspect_data],
-        model_settings=ModelSettings(persistent_reasoning=True, store=stored),
+        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=stored),
     )
     session = None if stored else SimpleListSession()
     paused = await Runner.run(
@@ -3016,7 +3093,7 @@ async def test_retry_after_continued_tool_turn_keeps_its_output(
         model=model,
         tools=[lookup],
         handoffs=[Agent(name="Delegate", model=model)] if delegate else [],
-        model_settings=ModelSettings(persistent_reasoning=True, store=stored),
+        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=stored),
     )
     paused = await Runner.run(agent, "Start", max_turns=4, auto_previous_response_id=stored)
     state = paused.to_state()
@@ -3100,7 +3177,7 @@ async def test_compaction_format_echo_preserves_wire_keys(stream: bool, mode: st
             output_type=None if plain else Answer,
             model_settings=ModelSettings(
                 store=False,
-                persistent_reasoning=True,
+                reasoning=Reasoning.model_validate(_NATIVE),
                 context_management=[{"type": "compaction", "compact_threshold": 200000}],
             ),
         )

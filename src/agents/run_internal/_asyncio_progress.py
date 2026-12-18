@@ -11,8 +11,26 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Mapping
+from collections.abc import Awaitable, Collection, Mapping
 from typing import Any
+
+
+async def follow_tool_progress(
+    tasks: Collection[asyncio.Future[Any]], completion: Awaitable[object]
+) -> None:
+    """Keep the tasks driving completion visible to the tool batch's drain."""
+    try:
+        # The progress detector reads tasks from this frame while it's suspended.
+        await completion
+    finally:
+        del tasks, completion
+
+
+def wait_for_owned_tasks(
+    tasks: Collection[asyncio.Future[Any]], *, timeout: float | None = None
+) -> Awaitable[None]:
+    """Wait without forwarding cancellation or hiding the workers' progress."""
+    return follow_tool_progress(tasks, asyncio.wait(tasks, timeout=timeout))
 
 
 def _get_awaitable_to_wait_on(awaitable: Any) -> Any | None:
@@ -104,6 +122,18 @@ def _iter_future_child_tasks(future: asyncio.Future[Any]) -> tuple[asyncio.Task[
     return _iter_shielded_future_child_tasks(future)
 
 
+def _next_progress_deadline(
+    tasks: Collection[asyncio.Future[Any]], loop: asyncio.AbstractEventLoop, seen: set[int]
+) -> float | None:
+    pending = [task for task in tasks if not task.done()]
+    if not pending:
+        return loop.time()
+    deadlines = (
+        _get_self_progress_deadline_for_future(task, loop=loop, seen=seen) for task in pending
+    )
+    return min((deadline for deadline in deadlines if deadline is not None), default=None)
+
+
 def _get_self_progress_deadline_for_future(
     future: asyncio.Future[Any],
     *,
@@ -135,15 +165,7 @@ def _get_self_progress_deadline_for_future(
 
     child_tasks = _iter_future_child_tasks(future)
     if child_tasks:
-        pending_child_tasks = [child for child in child_tasks if not child.done()]
-        if not pending_child_tasks:
-            return loop.time()
-        child_deadlines = [
-            _get_self_progress_deadline_for_future(child, loop=loop, seen=seen)
-            for child in pending_child_tasks
-        ]
-        ready_deadlines = [deadline for deadline in child_deadlines if deadline is not None]
-        return min(ready_deadlines) if ready_deadlines else None
+        return _next_progress_deadline(child_tasks, loop, seen)
 
     return _get_scheduled_future_deadline(loop, future)
 
@@ -162,6 +184,11 @@ def _get_self_progress_deadline_for_awaitable(
     if awaitable_id in seen:
         return None
     seen.add(awaitable_id)
+
+    if inspect.iscoroutine(awaitable) and awaitable.cr_code is follow_tool_progress.__code__:
+        frame = awaitable.cr_frame
+        if frame is not None:
+            return _next_progress_deadline(frame.f_locals["tasks"], loop, seen)
 
     sleep_deadline = _get_sleep_deadline_from_awaitable(awaitable, loop=loop)
     if sleep_deadline is not None:

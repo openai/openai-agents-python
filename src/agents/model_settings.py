@@ -220,19 +220,6 @@ class ModelSettings:
     phase timeout configuration or bound the full run, tool calls, or retry backoff.
     """
 
-    persistent_reasoning: Annotated[bool, Field(strict=True)] | None = None
-    """Request a 24-hour reasoning deadline and a hosted clock from the Responses API.
-
-    Set ``False`` to disable the shorthand or ``None`` to inherit it.
-    When enabled, this setting replaces a fixed reasoning effort but keeps the summary.
-    A fixed effort on a higher-priority override turns off the inherited shorthand.
-    This does not change instructions, turn limits or context management.
-
-    On a safe expiry, the runner returns a checkpoint. You decide whether to renew and resume.
-    Use this setting on a top-level agent. An agent called through ``Agent.as_tool()`` cannot
-    pass a checkpoint to the parent.
-    """
-
     if TYPE_CHECKING:
 
         def __init__(
@@ -262,7 +249,6 @@ class ModelSettings:
             prompt_cache_options: PromptCacheOptions | None = None,
             preserve_raw_usage: bool | None = None,
             timeout: Annotated[FiniteFloat, Field(gt=0)] | None = None,
-            persistent_reasoning: bool | None = None,
         ) -> None: ...
 
     def __setattr__(self, name: str, value: Any) -> None:
@@ -290,17 +276,6 @@ class ModelSettings:
             if (override_fields is None or field.name in override_fields)
             and getattr(override, field.name, None) is not None
         }
-
-        if (
-            self.persistent_reasoning
-            and override.persistent_reasoning is None
-            and override.reasoning
-        ):
-            # An explicit reasoning mode overrides the shorthand. A summary alone does not.
-            from .models._persistent_reasoning import has_persistent_reasoning
-
-            if override.reasoning.effort is not None or has_persistent_reasoning(override):
-                changes["persistent_reasoning"] = False
 
         # Handle extra_args merging specially - merge dictionaries instead of replacing.
         if (override_fields is None or "extra_args" in override_fields) and (

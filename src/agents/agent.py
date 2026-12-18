@@ -25,6 +25,7 @@ from .agent_tool_input import (
     resolve_agent_tool_input,
 )
 from .agent_tool_state import (
+    _nested_decision_state,
     get_agent_tool_resume_state,
     get_agent_tool_state_scope,
     peek_agent_tool_run_result,
@@ -44,6 +45,7 @@ from .models.default_models import (
 from .models.interface import Model
 from .prompts import DynamicPromptFunction, Prompt, PromptUtil
 from .run_context import RunContextWrapper, TContext
+from .run_internal.run_cancellation import _agent_tool_run, _raise_if_stopped, _require_tool_output
 from .strict_schema import ensure_strict_json_schema
 from .tool import (
     FunctionTool,
@@ -72,6 +74,7 @@ if TYPE_CHECKING:
     from .memory.session import Session
     from .result import RunResult, RunResultStreaming
     from .run import RunConfig
+    from .run_config import RunOptions
     from .run_state import RunState
     from .stream_events import StreamEvent
 
@@ -252,6 +255,7 @@ class AgentBase(Generic[TContext]):
             attr = handoff_obj.is_enabled
             if isinstance(attr, bool):
                 return attr
+            _raise_if_stopped()
             res = attr(run_context, self)
             if inspect.isawaitable(res):
                 return bool(await res)
@@ -309,6 +313,7 @@ class AgentBase(Generic[TContext]):
             snapshot_agent_tools,
         )
 
+        _raise_if_stopped()
         register_agent_tool_configuration(get_public_agent(self))
         tools = snapshot_agent_tools(self)
         mcp_tools = await self.get_mcp_tools(run_context)
@@ -320,6 +325,7 @@ class AgentBase(Generic[TContext]):
             attr = tool.is_enabled
             if isinstance(attr, bool):
                 return attr
+            _raise_if_stopped()
             res = attr(run_context, get_public_agent(self))
             if inspect.isawaitable(res):
                 return bool(await res)
@@ -695,8 +701,8 @@ class Agent(AgentBase, Generic[TContext]):
            called as a tool, and the conversation is continued by the original agent.
 
         An agent tool cannot return a reasoning checkpoint to its caller. Run agents that
-        use persistent reasoning at the top level. To disable an inherited setting, pass
-        ``run_config=RunConfig(model_settings=ModelSettings(persistent_reasoning=False))``.
+        use persistent reasoning at the top level. To replace a child's native reasoning deadline,
+        pass ``run_config=RunConfig(model_settings=ModelSettings(reasoning={}))``.
 
         Args:
             tool_name: The name of the tool. If not provided, the agent's name will be used.
@@ -876,7 +882,7 @@ class Agent(AgentBase, Generic[TContext]):
                 pending_run_result: RunResult | RunResultStreaming,
             ) -> Literal["approved", "pending", "rejected"]:
                 interruptions = pending_run_result.interruptions
-                nested_state = pending_run_result.to_state()
+                nested_state = _nested_decision_state(pending_run_result)
                 has_pending = False
                 has_decision = False
                 for interruption in interruptions:
@@ -992,7 +998,7 @@ class Agent(AgentBase, Generic[TContext]):
                         run_result = resolved_pending_result
                         should_record_run_result = False
                     elif status in ("approved", "rejected"):
-                        resume_state = resolved_pending_result.to_state()
+                        resume_state = _nested_decision_state(resolved_pending_result)
                         record_agent_tool_resume_state(
                             context.tool_call,
                             resume_state,
@@ -1011,24 +1017,25 @@ class Agent(AgentBase, Generic[TContext]):
                 if input_builder is not None and resume_state is None:
                     # A fresh run can save the builder's input before its first model call.
                     validate_agent_tool(child_settings(), resolved_input)
+                child = cast(Agent[Any], self)
+                child_input = resume_state if resume_state is not None else resolved_input
+                # Resolve the application context on resume without losing nested approvals.
+                options: RunOptions[Any] = {
+                    "context": nested_context,
+                    "run_config": resolved_run_config,
+                    "max_turns": resolved_max_turns,
+                    "hooks": hooks,
+                    "previous_response_id": None
+                    if resume_state is not None
+                    else previous_response_id,
+                    "conversation_id": None if resume_state is not None else conversation_id,
+                    "session": session,
+                }
                 if on_stream is not None:
                     stream_handler = on_stream
-                    with agent_tool_run_scope(validate_agent_tool):
+                    with _agent_tool_run(context), agent_tool_run_scope(validate_agent_tool):
                         run_result_streaming = Runner.run_streamed(
-                            starting_agent=cast(Agent[Any], self),
-                            input=resume_state if resume_state is not None else resolved_input,
-                            # On resume, pass the parent application context so
-                            # resolve_resumed_context can update the nested restored
-                            # wrapper's .context without dropping nested approvals.
-                            context=cast(Any, nested_context),
-                            run_config=resolved_run_config,
-                            max_turns=resolved_max_turns,
-                            hooks=hooks,
-                            previous_response_id=None
-                            if resume_state is not None
-                            else previous_response_id,
-                            conversation_id=None if resume_state is not None else conversation_id,
-                            session=session,
+                            starting_agent=child, input=child_input, **options
                         )
                     # Keep callbacks decoupled from event consumption within a bounded backlog.
                     # Reserve one extra slot for completion, including on failure/cancellation.
@@ -1065,6 +1072,7 @@ class Agent(AgentBase, Generic[TContext]):
                             is_sentinel = payload is None  # None marks the end of the stream.
                             try:
                                 if payload is not None:
+                                    _raise_if_stopped()
                                     await _run_handler(payload)
                             finally:
                                 event_queue.task_done()
@@ -1127,24 +1135,12 @@ class Agent(AgentBase, Generic[TContext]):
                         raise
                     run_result = run_result_streaming
                 else:
-                    with agent_tool_run_scope(validate_agent_tool):
+                    with _agent_tool_run(context), agent_tool_run_scope(validate_agent_tool):
                         run_result = await Runner.run(
-                            starting_agent=cast(Agent[Any], self),
-                            input=resume_state if resume_state is not None else resolved_input,
-                            # On resume, pass the parent application context so
-                            # resolve_resumed_context can update the nested restored
-                            # wrapper's .context without dropping nested approvals.
-                            context=cast(Any, nested_context),
-                            run_config=resolved_run_config,
-                            max_turns=resolved_max_turns,
-                            hooks=hooks,
-                            previous_response_id=None
-                            if resume_state is not None
-                            else previous_response_id,
-                            conversation_id=None if resume_state is not None else conversation_id,
-                            session=session,
+                            starting_agent=child, input=child_input, **options
                         )
             assert run_result is not None
+            _require_tool_output()
             if getattr(run_result, "checkpoint_reason", None) is not None:
                 raise _AgentToolCheckpointError(
                     "An agent tool paused at a model checkpoint. Run it as a top-level agent "
@@ -1163,6 +1159,7 @@ class Agent(AgentBase, Generic[TContext]):
                 return run_result.final_output
 
             if custom_output_extractor is not None:
+                _raise_if_stopped()
                 if resume_state is not None and isinstance(run_result, RunResultBase):
                     run_result._restore_agent_tool_invocation(nested_context)
                 return await custom_output_extractor(run_result)
@@ -1225,7 +1222,7 @@ class Agent(AgentBase, Generic[TContext]):
         if isinstance(self.instructions, str):
             return self.instructions
         elif callable(self.instructions):
-            # Inspect the signature of the instructions function
+            _raise_if_stopped()
             sig = inspect.signature(self.instructions)
             params = list(sig.parameters.values())
 

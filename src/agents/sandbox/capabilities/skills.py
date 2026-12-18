@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
+from ...run_internal.run_cancellation import _raise_if_stopped
 from ...tool import FunctionTool, Tool
 from ..entries import BaseEntry, Dir, File, LocalDir, LocalFile
 from ..errors import LocalDirReadError, SkillsConfigError, WorkspaceReadNotFoundError
@@ -220,6 +221,7 @@ class LocalDirLazySkillSource(LazySkillSource):
         skills_path: str,
         user: str | User | None = None,
     ) -> dict[str, str]:
+        _raise_if_stopped()
         source_grants = session.state.manifest.extra_path_grants
         src_root = self._src_root(source_grants=source_grants)
         if src_root is None:
@@ -277,6 +279,7 @@ class LocalDirLazySkillSource(LazySkillSource):
             update={"src": src_root / metadata.path.name},
             deep=True,
         )
+        _raise_if_stopped()
         await skill_source.apply(
             session,
             skill_dest,
@@ -819,6 +822,7 @@ class Skills(Capability):
             ) from exc
 
     async def load_skill(self, skill_name: str) -> dict[str, str]:
+        _raise_if_stopped()
         if self.lazy_from is None:
             raise SkillsConfigError(
                 message="load_skill is only available when lazy_from is configured",
@@ -873,6 +877,7 @@ class Skills(Capability):
             skill_md_path = skill_dir / "SKILL.md"
 
             try:
+                _raise_if_stopped()
                 handle = await self.session.read(skill_md_path, user=self.run_as)
             except Exception:
                 continue
@@ -893,6 +898,7 @@ class Skills(Capability):
         return metadata
 
     async def _skill_metadata(self, manifest: Manifest) -> list[SkillMetadata]:
+        _raise_if_stopped()
         cache_key = self._metadata_cache_key(manifest)
         # Unbound eager previews depend on which directory the supplied manifest owns.
         unbound_dir = isinstance(self.from_, Dir) and self.session is None
@@ -957,6 +963,7 @@ class Skills(Capability):
                             / skill_path
                             / "SKILL.md"
                         )
+                        _raise_if_stopped()
                         with await _read_with_expected_span_errors(
                             self.session,
                             skill_file,

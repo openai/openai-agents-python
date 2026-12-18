@@ -1,5 +1,4 @@
-from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 import pytest
 from openai.types.responses import ResponseFunctionToolCall
@@ -24,6 +23,7 @@ from agents.run_internal.run_steps import (
     NextStepInterruption,
     SingleStepResult,
 )
+from agents.run_internal.turn_resolution import process_model_response
 from agents.run_state import RunState
 from agents.testing import ScriptedModel
 from agents.tool import Tool
@@ -473,9 +473,8 @@ async def test_runner_resume_preserves_guardrail_results_on_reinterruption(
     )
 
     model_response = ModelResponse(output=[], usage=Usage(), response_id="resp-interrupted")
-    processed_response = cast(
-        Any,
-        SimpleNamespace(tools_used=[], new_items=[], tool_output_guardrail_result_start=None),
+    processed_response = process_model_response(
+        agent=agent, response=model_response, all_tools=[], output_schema=None, handoffs=[]
     )
 
     run_state = RunState(

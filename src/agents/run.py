@@ -21,6 +21,7 @@ from .exceptions import (
     UserError,
     _await_data_redacted_error_boundary,
     _clear_data_redacted_error_traceback,
+    _data_redacted_cancellation_source,
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
     _is_tool_local_cancellation,
@@ -63,6 +64,7 @@ from .run_config import (
 )
 from .run_context import RunContextWrapper, TContext
 from .run_error_handlers import RunErrorHandlers
+from .run_internal._asyncio_progress import wait_for_owned_tasks
 from .run_internal.agent_bindings import bind_public_agent
 from .run_internal.agent_runner_helpers import (
     append_model_response_if_new,
@@ -129,6 +131,26 @@ from .run_internal.model_provider_lifecycle import (
 from .run_internal.model_retry import _ModelSteered
 from .run_internal.oai_conversation import OpenAIServerConversationTracker
 from .run_internal.prompt_cache_key import PromptCacheKeyResolver
+from .run_internal.resume_progress import (
+    _begin_ordinary_turn,
+    _join_owned_work,
+    _ResumeProgress,
+    _run_with_response_owner,
+    _stream_loop,
+)
+from .run_internal.run_cancellation import (
+    _cancel_and_drain_turn_tasks,
+    _create_callback_task,
+    _current_owner,
+    _in_run_scope,
+    _IndependentRunnerScope,
+    _owner_cancelled,
+    _preserve_run_failure,
+    _raise_if_stopped,
+    _reraise_redacted_task_cancellation,
+    _run_cleanup,
+    _run_scoped,
+)
 from .run_internal.run_grouping import resolve_run_grouping_id
 from .run_internal.run_loop import (
     _PreparedTurn,
@@ -238,23 +260,6 @@ def set_default_agent_runner(runner: AgentRunner | None) -> None:
     """
     global DEFAULT_AGENT_RUNNER
     DEFAULT_AGENT_RUNNER = runner if runner is not None else AgentRunner()
-
-
-def _data_redacted_sync_cancellation_source(error: BaseException) -> BaseException | None:
-    """Return the marked task cancellation wrapped by Python 3.10, if any."""
-    if not issubclass(type(error), asyncio.CancelledError):
-        return None
-    try:
-        context = cast(Any, BaseException.__context__).__get__(error, type(error))
-    except BaseException:
-        return None
-    if (
-        context is not None
-        and issubclass(type(context), asyncio.CancelledError)
-        and _is_error_data_redacted(context)
-    ):
-        return cast(BaseException, context)
-    return None
 
 
 def get_default_agent_runner() -> AgentRunner:
@@ -403,7 +408,8 @@ class Runner:
         runner = DEFAULT_AGENT_RUNNER
         redacted_error: BaseException | None = None
         try:
-            return await runner.run(
+            return await _run_scoped(
+                runner.run,
                 starting_agent,
                 input,
                 context=context,
@@ -654,6 +660,7 @@ class AgentRunner:
         redacted_error: BaseException | None = None
         # Mask caller tracing before any run-owned preparation or cleanup can execute.
         with contextlib.ExitStack() as trace_stack:
+            failed = False
             try:
                 try:
                     if isinstance(input, RunState):
@@ -696,15 +703,24 @@ class AgentRunner:
                             settings_check=settings_check,
                         ),
                     ):
-                        return await self._run_impl(starting_agent, input, **kwargs)
+                        return await _run_with_response_owner(
+                            input if isinstance(input, RunState) else None,
+                            lambda: self._run_impl(starting_agent, input, **kwargs),
+                        )
                 except BaseException as error:
+                    failed = True
                     if not _is_error_data_redacted(error):
                         raise
                     _detach_data_redacted_error_traceback(error)
                     redacted_error = error
             finally:
                 if owns_model_provider:
-                    await _close_runner_owned_model_provider(run_config.model_provider)
+                    with _preserve_run_failure(failed):
+                        await _run_cleanup(
+                            "protected",
+                            _close_runner_owned_model_provider,
+                            run_config.model_provider,
+                        )
 
         self = cast(Any, None)
         starting_agent = cast(Any, None)
@@ -959,6 +975,9 @@ class AgentRunner:
             task_usage_delta = start_span_usage(context_wrapper.usage)
             # A fresh run without a session cannot return a checkpoint on failure.
             unconfirmed_local_input: list[TResponseInputItem] = []
+            resume = None
+            if is_resumed_state and (owner := _current_owner()) is not None:
+                resume = owner.resume = _ResumeProgress(run_state)
 
             try:
                 sandbox_runtime = SandboxRuntime(
@@ -1136,13 +1155,12 @@ class AgentRunner:
                         original_user_input
                     )
 
-                if (
-                    session_persistence_enabled
-                    and session_input_items_for_persistence
-                    and not sandbox_runtime.enabled
-                ):
-                    # Capture the exact input saved so it can be rewound on conversation
-                    # lock retries.
+                async def save_initial_input() -> None:
+                    nonlocal last_saved_input_snapshot_for_rewind
+                    nonlocal session_input_items_for_persistence
+                    if not session_persistence_enabled or not session_input_items_for_persistence:
+                        return
+                    _raise_if_stopped()
                     last_saved_input_snapshot_for_rewind = list(session_input_items_for_persistence)
                     await save_result_to_session(
                         session,
@@ -1153,6 +1171,9 @@ class AgentRunner:
                         wrapper=context_wrapper,
                     )
                     session_input_items_for_persistence = []
+
+                if not sandbox_runtime.enabled:
+                    await save_initial_input()
             except BaseException:
                 if current_task_span is not None:
                     attach_usage_to_span(
@@ -1187,6 +1208,8 @@ class AgentRunner:
             initial_request = not is_resumed_state
             try:
                 while True:
+                    if await _begin_ordinary_turn(run_state):
+                        resume = None
                     if (
                         not initial_request
                         and input_queue is not None
@@ -1283,19 +1306,7 @@ class AgentRunner:
                     store_setting = current_agent.model_settings.resolve(
                         run_config.model_settings
                     ).store
-                    if session_persistence_enabled and session_input_items_for_persistence:
-                        last_saved_input_snapshot_for_rewind = list(
-                            session_input_items_for_persistence
-                        )
-                        await save_result_to_session(
-                            session,
-                            list(last_saved_input_snapshot_for_rewind),
-                            [],
-                            run_state,
-                            store=store_setting,
-                            wrapper=context_wrapper,
-                        )
-                        session_input_items_for_persistence = []
+                    await save_initial_input()
                     # Resumed tool work belongs to the agent even when it finishes or fails
                     # before another model turn starts. Keep turn accounting below.
                     if current_span is None:
@@ -1386,7 +1397,7 @@ class AgentRunner:
                             pause_step = turn_result.pause_step
                             retry_terminal_output = (
                                 isinstance(turn_result.next_step, NextStepFinalOutput)
-                                and turn_result.has_recovered_tool_outputs
+                                and turn_result.has_recovered_items
                             )
                             if run_state is not None:
                                 if turn_result.nested_history_owned_items is not None:
@@ -1910,6 +1921,8 @@ class AgentRunner:
                             current_turn=current_turn - 1,
                         )
 
+                    if resume is not None:
+                        resume.start_turn()
                     blocked_output_owner_starts = _BlockedOutputOwnerStarts(
                         nonstreamed_session_items=len(session_items),
                         run_state_generated_items=(
@@ -1981,7 +1994,7 @@ class AgentRunner:
                                 )
                                 raise
 
-                            model_task = asyncio.create_task(
+                            model_task = _create_callback_task(
                                 preserve_tool_task_cancellation(
                                     run_single_turn(
                                         bindings=current_bindings,
@@ -2018,7 +2031,7 @@ class AgentRunner:
                             )
 
                             if parallel_guardrails:
-                                guardrail_task = asyncio.create_task(
+                                guardrail_task = _create_callback_task(
                                     run_input_guardrails(
                                         starting_agent,
                                         parallel_guardrails,
@@ -2045,13 +2058,12 @@ class AgentRunner:
                                     if not guardrail_task.done() and not input_guardrails_triggered(
                                         _attempt_input_guardrail_results()
                                     ):
-                                        guardrail_task.cancel()
-                                        await asyncio.gather(guardrail_task, return_exceptions=True)
+                                        await _cancel_and_drain_turn_tasks(guardrail_task)
                                         raise
 
-                                    # Tool scheduling can now observe rejection before the
-                                    # guardrail task has finished draining its siblings.
-                                    await asyncio.gather(guardrail_task, return_exceptions=True)
+                                    # A stop can skip teardown if gathering a done task yields.
+                                    if not guardrail_task.done() or not _in_run_scope():
+                                        await asyncio.gather(guardrail_task, return_exceptions=True)
                                     if tool_error_selected:
                                         # Finish the selected tool failure's bounded cleanup.
                                         # A late verdict still rejects admission, but cannot
@@ -2059,13 +2071,9 @@ class AgentRunner:
                                         try:
                                             await model_task
                                         finally:
-                                            if not model_task.done():
-                                                model_task.cancel()
-                                            await asyncio.gather(model_task, return_exceptions=True)
+                                            await _cancel_and_drain_turn_tasks(model_task)
                                     if should_cancel_parallel_model_task_on_input_guardrail_trip():
-                                        if not model_task.done():
-                                            model_task.cancel()
-                                        await asyncio.gather(model_task, return_exceptions=True)
+                                        await _cancel_and_drain_turn_tasks(model_task)
                                     session_input_items_for_persistence = (
                                         await persist_session_items_for_guardrail_trip(
                                             session,
@@ -2097,14 +2105,18 @@ class AgentRunner:
                                             await asyncio.wait((guardrail_task,))
                                     finally:
                                         # Parent cancellation still cancels and drains both tasks.
-                                        for pending_task in (guardrail_task, model_task):
-                                            if not pending_task.done():
-                                                pending_task.cancel()
-                                        await asyncio.gather(
-                                            guardrail_task, model_task, return_exceptions=True
+                                        await _cancel_and_drain_turn_tasks(
+                                            guardrail_task, model_task
                                         )
                                     raise
                             else:
+                                if _in_run_scope():
+                                    # Route the stop through the callback's release policy.
+                                    try:
+                                        await wait_for_owned_tasks((model_task,))
+                                    except asyncio.CancelledError:
+                                        await _cancel_and_drain_turn_tasks(model_task)
+                                        raise
                                 turn_result = await model_task
                         else:
                             turn_result = await run_single_turn(
@@ -2143,15 +2155,14 @@ class AgentRunner:
                         ) and not _is_tool_local_cancellation(error):
                             record_cancelled_steer(run_state, steer, current_turn, dispatched_turn)
                             raise
-                        if not partial_tool_results:
-                            if isinstance(error, _ToolTaskCancellation):
-                                raise error.error from None
-                            raise
-                        input_accepted = len(_attempt_input_guardrail_results()) >= len(
-                            all_input_guardrails
-                        ) and not input_guardrails_triggered(_attempt_input_guardrail_results())
-                        if partial_tool_results and input_accepted:
+                        if (
+                            partial_tool_results
+                            and len(_attempt_input_guardrail_results()) >= len(all_input_guardrails)
+                            and not input_guardrails_triggered(_attempt_input_guardrail_results())
+                        ):
                             partial_result = partial_tool_results[0]
+                            if resume is not None:
+                                resume.record_partial_history(partial_result.new_step_items)
                             generated_items.extend(partial_result.new_step_items)
                             session_items.extend(partial_result.new_step_items)
                             model_responses.append(partial_result.model_response)
@@ -2190,6 +2201,9 @@ class AgentRunner:
                             except Exception:
                                 logger.warning("Failed to save completed tools after a tool error")
                         if isinstance(error, _ToolTaskCancellation):
+                            # Raising the cancellation here replaces its original exception context.
+                            if _in_run_scope():
+                                _reraise_redacted_task_cancellation(error.error)
                             raise error.error from None
                         raise
                     finally:
@@ -2236,17 +2250,40 @@ class AgentRunner:
                         # The provider accepted another turn. Its output cannot inherit
                         # the previous pause, even if saving a new approval fails.
                         run_state._current_step = NextStepRunAgain()
-                    continuation = turn_result.continuation_step(resuming=resuming_continuation)
+                    # A cooperative agent tool still owns its approval and any unsettled outputs.
+                    owner = _current_owner()
+                    continuation = turn_result.continuation_step(
+                        resuming=resuming_continuation
+                        and (owner is None or owner.delegation is None)
+                    )
                     tool_input_guardrail_results.extend(turn_result.tool_input_guardrail_results)
                     tool_output_guardrail_results.extend(turn_result.tool_output_guardrail_results)
-                    publish_history = continuation is None and (
-                        bool(pending_input_admission_items) or input_queue is not None
+                    publish_history = (
+                        continuation is None
+                        and (owner is None or owner.delegation is None)
+                        and (input_queue is not None)
                     )
                     # Publish final answers only after output guardrails and persistence succeed.
                     if publish_history and not isinstance(
                         turn_result.next_step, NextStepFinalOutput
                     ):
                         _record_turn(turn_result)
+                    elif not publish_history and (
+                        pending_input_admission_items
+                        and run_state is not None
+                        and continuation is None
+                    ):
+                        run_state._model_responses = list(model_responses)
+                        run_state._last_processed_response = turn_result.processed_response
+                        run_state._current_turn = current_turn
+                        run_state._retain_history(
+                            list(generated_items),
+                            session_items,
+                            pending_interruption=isinstance(
+                                turn_result.next_step, NextStepInterruption
+                            ),
+                        )
+                        run_state._mark_generated_items_merged_with_last_processed()
                     pending_input_admission_items = []
                     if run_state is not None and turn_result.nested_history_owned_items is not None:
                         run_state._nested_history_owned_session_item_refs = (
@@ -2733,61 +2770,75 @@ class AgentRunner:
                         )
                 raise
             finally:
-                try:
-                    await cleanup_models_after_run(tool_use_tracker)
+                with _preserve_run_failure(run_exception is not None):
                     try:
-                        memory_input = _sandbox_memory_input(
-                            memory_input_items_for_persistence=memory_input_items_for_persistence,
-                            original_user_input=original_user_input,
-                            original_input=original_input,
-                        )
-                        if completed_result is not None:
-                            await sandbox_runtime.enqueue_memory_result(
-                                completed_result,
-                                input_override=memory_input,
+                        await _join_owned_work(completed_result, state=run_state)
+                        await _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
+
+                        async def enqueue_memory() -> None:
+                            if _owner_cancelled():
+                                return
+                            memory_input = _sandbox_memory_input(
+                                memory_input_items_for_persistence=memory_input_items_for_persistence,
+                                original_user_input=original_user_input,
+                                original_input=original_input,
                             )
-                        elif run_exception is not None:
-                            current_step = getattr(run_state, "_current_step", None)
-                            await sandbox_runtime.enqueue_memory_payload(
-                                input=memory_input,
-                                new_items=session_items,
-                                final_output=None,
-                                interruptions=approvals_from_step(current_step),
-                                terminal_metadata=terminal_metadata_for_exception(run_exception),
-                            )
-                    except Exception as error:
-                        log_model_and_tool_action_warning(
-                            logger, "Failed to enqueue sandbox memory after run", error
-                        )
-                finally:
-                    # Release the sandbox and agent guard even if earlier cleanup is cancelled.
-                    try:
-                        sandbox_resume_state = await sandbox_runtime.cleanup()
-                    except Exception as error:
-                        log_tool_action_warning(
-                            logger, "Failed to clean up sandbox resources after run", error
-                        )
-                    else:
-                        if completed_result is not None:
-                            completed_result._sandbox_resume_state = sandbox_resume_state
-                    finally:
-                        if completed_result is not None:
-                            completed_result._sandbox_session = None
+                            if completed_result is not None:
+                                await sandbox_runtime.enqueue_memory_result(
+                                    completed_result,
+                                    input_override=memory_input,
+                                )
+                            elif run_exception is not None:
+                                current_step = getattr(run_state, "_current_step", None)
+                                await sandbox_runtime.enqueue_memory_payload(
+                                    input=memory_input,
+                                    new_items=session_items,
+                                    final_output=None,
+                                    interruptions=approvals_from_step(current_step),
+                                    terminal_metadata=terminal_metadata_for_exception(
+                                        run_exception
+                                    ),
+                                )
+
                         try:
-                            await dispose_resolved_computers(run_context=context_wrapper)
+                            await _run_cleanup("persisting", enqueue_memory)
+                        except Exception as error:
+                            log_model_and_tool_action_warning(
+                                logger, "Failed to enqueue sandbox memory after run", error
+                            )
+                    finally:
+                        # Release the sandbox and agent guard even if earlier cleanup is cancelled.
+                        try:
+                            sandbox_resume_state = await sandbox_runtime.cleanup()
                         except Exception as error:
                             log_tool_action_warning(
-                                logger, "Failed to dispose computers after run", error
+                                logger, "Failed to clean up sandbox resources after run", error
                             )
+                        else:
+                            if completed_result is not None:
+                                completed_result._sandbox_resume_state = sandbox_resume_state
                         finally:
-                            if current_span is not None:
-                                current_span.finish(reset_current=True)
-                            if current_task_span is not None:
-                                attach_usage_to_span(
-                                    current_task_span,
-                                    task_usage_delta(context_wrapper.usage),
+                            if completed_result is not None:
+                                completed_result._sandbox_session = None
+                            try:
+                                await _run_cleanup(
+                                    "protected",
+                                    dispose_resolved_computers,
+                                    run_context=context_wrapper,
                                 )
-                                current_task_span.finish(reset_current=True)
+                            except Exception as error:
+                                log_tool_action_warning(
+                                    logger, "Failed to dispose computers after run", error
+                                )
+                            finally:
+                                if current_span is not None:
+                                    current_span.finish(reset_current=True)
+                                if current_task_span is not None:
+                                    attach_usage_to_span(
+                                        current_task_span,
+                                        task_usage_delta(context_wrapper.usage),
+                                    )
+                                    current_task_span.finish(reset_current=True)
 
     def run_sync(
         self,
@@ -2798,12 +2849,13 @@ class AgentRunner:
         redacted_error: BaseException | None = None
         redacted_source: BaseException | None
         try:
-            return self._run_sync_impl(starting_agent, input, **kwargs)
+            with _IndependentRunnerScope():
+                return self._run_sync_impl(starting_agent, input, **kwargs)
         except BaseException as error:
             if _is_error_data_redacted(error):
                 redacted_source = error
             else:
-                redacted_source = _data_redacted_sync_cancellation_source(error)
+                redacted_source = _data_redacted_cancellation_source(error)
             if redacted_source is None:
                 raise
             if isinstance(redacted_source, asyncio.CancelledError):
@@ -2961,6 +3013,7 @@ class AgentRunner:
         # Synchronous setup can invoke application providers before the task starts.
         # Restore caller context before creating the independently masked background task.
         with (
+            _IndependentRunnerScope(),
             TraceCtxManager(
                 workflow_name=run_config.workflow_name,
                 trace_id=run_config.trace_id,
@@ -2970,7 +3023,7 @@ class AgentRunner:
                 disabled=True,
             )
             if run_config.tracing_disabled
-            else contextlib.nullcontext()
+            else contextlib.nullcontext(),
         ):
             # Handle RunState input
             is_resumed_state = isinstance(input, RunState)
@@ -3258,7 +3311,7 @@ class AgentRunner:
 
         async def run_loop() -> None:
             try:
-                await run_loop_impl()
+                await run_body()
             except BaseException as error:
                 streamed_result._finalize_run_loop_failure(error)
                 raise
@@ -3266,12 +3319,16 @@ class AgentRunner:
                 streamed_result._finalize_run_loop_failure(None)
 
         # Keep the outer task frame inside the boundary so it cannot retain run payloads.
-        coroutine = _await_data_redacted_error_boundary(run_loop)
-        try:
-            streamed_result.run_loop_task = asyncio.create_task(coroutine)
-        except BaseException:
-            coroutine.close()
-            raise
+        run_body = _stream_loop(
+            run_state if is_resumed_state else None, streamed_result, run_loop_impl
+        )
+        with _IndependentRunnerScope():
+            coroutine = _await_data_redacted_error_boundary(run_loop)
+            try:
+                streamed_result.run_loop_task = asyncio.create_task(coroutine)
+            except BaseException:
+                coroutine.close()
+                raise
         return streamed_result
 
 
