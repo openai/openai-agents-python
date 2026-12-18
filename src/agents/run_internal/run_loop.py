@@ -3014,7 +3014,7 @@ async def run_single_turn_streamed(
                     stream_failed_retry_attempts[0],
                     reported_usage,
                 )
-                final_response = ModelResponse(
+                final_response = ModelResponse._from_provider_output(
                     output=terminal_response.output,
                     checkpoint_reason=control.checkpoint_reason if control else None,
                     end_turn=control.end_turn if control else None,

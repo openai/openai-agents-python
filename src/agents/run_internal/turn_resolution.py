@@ -1532,7 +1532,7 @@ async def resolve_interrupted_turn(
                 (call_id := extract_tool_call_id(output)) is None
                 or ("custom_tool_call_output", call_id) not in output_index
             )
-            for output in new_response.output
+            for output in new_response._ordered_output()
         )
         and not processed_response.has_tools_or_approvals_to_run()
     ):
@@ -2063,14 +2063,14 @@ async def resolve_interrupted_turn(
     ]
     response_function_calls = [
         output.model_copy(deep=True)
-        for output in new_response.output
+        for output in new_response._ordered_output()
         if isinstance(output, ResponseFunctionToolCall)
     ]
     authoritative_response_function_calls = [
         call for call in response_function_calls if call.call_id not in non_function_owned_call_ids
     ]
     response_call_positions: dict[str, int] = {}
-    for index, output in enumerate(new_response.output):
+    for index, output in enumerate(new_response._ordered_output()):
         output_call_id = extract_tool_call_id(output)
         if output_call_id is not None:
             response_call_positions.setdefault(output_call_id, index)
@@ -2260,7 +2260,7 @@ async def resolve_interrupted_turn(
 
     classifier_context_items = [
         deepcopy(output)
-        for output in new_response.output
+        for output in new_response._ordered_output()
         if get_mapping_or_attr(output, "type") in ("program", "program_output")
     ]
     classifier_existing_items = cast(
@@ -2352,7 +2352,7 @@ async def resolve_interrupted_turn(
                 return
         custom_calls_to_reconcile.append(call)
 
-    for output in new_response.output:
+    for output in new_response._ordered_output():
         _append_custom_reconciliation_call(output)
     for custom_run in processed_response.custom_tool_calls:
         _append_custom_reconciliation_call(custom_run.tool_call)
@@ -2972,7 +2972,7 @@ async def resolve_interrupted_turn(
         _drop_stable_nested_result(stale_call)
 
     call_positions = dict(response_call_positions)
-    next_call_position = len(new_response.output)
+    next_call_position = len(new_response._ordered_output())
     for call in calls_to_reconcile:
         if call.call_id not in call_positions:
             call_positions[call.call_id] = next_call_position
@@ -3450,7 +3450,7 @@ def process_model_response(
     )
     _, response_completed_program_call_ids = _collect_program_parent_state(response.output)
 
-    for output in response.output:
+    for output in response._ordered_output():
         output_type = get_mapping_or_attr(output, "type")
         logger.debug(
             "Processing output item type=%s class=%s",

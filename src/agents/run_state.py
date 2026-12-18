@@ -107,7 +107,6 @@ from .items import (
     ToolSearchCallItem,
     ToolSearchOutputItem,
     TResponseInputItem,
-    TResponseOutputItem,
     coerce_tool_search_call_raw_item,
     coerce_tool_search_output_raw_item,
 )
@@ -1739,7 +1738,7 @@ class RunState(Generic[TContext, TAgent]):
                     item.model_dump(exclude_unset=True, by_alias=True)
                     if is_replay_output(item)
                     else _serialize_raw_item_value(item)
-                    for item in resp.output
+                    for item in resp._ordered_output()
                 ],
                 "response_id": resp.response_id,
                 "request_id": resp.request_id,
@@ -5603,16 +5602,15 @@ def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[M
             isinstance(item, Mapping) and item.get("type") in {"program", "program_output"}
             for item in output
         )
-        model_response = ModelResponse(
+        model_response = ModelResponse._from_provider_output(
             usage=usage,
-            output=[] if has_program_output else output,
+            output=output,
+            restored_program_output=has_program_output,
             response_id=response_id,
             request_id=request_id,
             checkpoint_reason=resp_data.get("checkpoint_reason"),
             end_turn=resp_data.get("end_turn"),
         )
-        if has_program_output:
-            model_response.output = cast(list[TResponseOutputItem], output)
         result.append(model_response)
 
     return result

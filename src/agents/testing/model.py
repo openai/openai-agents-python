@@ -531,7 +531,7 @@ class ScriptedModel(Model):
             normalized = step
         elif isinstance(step, ModelResponse):
             normalized = ModelStep(
-                output=step.output,
+                output=step._ordered_output(),
                 usage=step.usage,
                 response_id=step.response_id,
                 request_id=step.request_id,
@@ -571,7 +571,7 @@ class ScriptedModel(Model):
 
     @staticmethod
     def _model_response(step: ModelStep, model_settings: ModelSettings) -> ModelResponse:
-        return ModelResponse(
+        return ModelResponse._from_provider_output(
             output=_convert_output_items(step.output),
             usage=step.usage,
             checkpoint_reason=step.checkpoint_reason,

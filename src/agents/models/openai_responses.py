@@ -727,7 +727,7 @@ class OpenAIResponsesModel(Model):
                     log_model_and_tool_action_error(logger, message, e)
                 raise
 
-        return ModelResponse(
+        return ModelResponse._from_provider_output(
             output=response.output,
             checkpoint_reason=checkpoint_reason(response)
             if has_persistent_reasoning(model_settings)
