@@ -547,3 +547,10 @@ with patch.object(RedisSession, 'from_url', side_effect=fail_construction):
         assert "synthetic-pass" not in output
         assert "query-secret" not in output
         assert "Traceback" not in output
+
+
+def test_proactive_recovery_example_requires_direct_invocation() -> None:
+    examples = run_examples.discover_examples(["proactive"])
+    paths = {example.relpath for example in examples}
+    assert "examples/proactive/temporal_recovery.py" not in paths
+    assert "examples/proactive/train.py" in paths

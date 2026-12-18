@@ -59,6 +59,8 @@ COMMON_PATH_HINTS = (
 )
 
 DISCOVERY_EXCLUDE = {
+    # This example explicitly starts a local Temporal CLI server.
+    "examples/proactive/temporal_recovery.py",
     "examples/run_examples.py",
     "examples/sandbox/tutorials/data/dataroom/setup.py",
 }
@@ -86,6 +88,8 @@ DEFAULT_AUTO_SKIP = {
     "examples/model_providers/litellm_auto.py",
     "examples/model_providers/litellm_provider.py",
     "examples/reasoning_content/gpt_oss_stream.py",
+    # The support console needs explicit inputs.
+    "examples/proactive/support.py",
     "examples/realtime/app/server.py",
     "examples/realtime/cli/demo.py",
     "examples/realtime/twilio/server.py",
