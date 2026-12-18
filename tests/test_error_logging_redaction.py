@@ -16,6 +16,7 @@ import sys
 import threading
 import traceback
 import warnings
+from functools import partial
 from logging.handlers import QueueHandler
 from pathlib import Path
 from queue import SimpleQueue
@@ -69,13 +70,14 @@ from agents.logger import (
 )
 from agents.realtime import RealtimeAgent, realtime_handoff
 from agents.run import AgentRunner
+from agents.run_internal.run_cancellation import _run_with_cancellation
 from agents.run_internal.run_loop import _safe_redacted_persistence_error
 from agents.run_internal.tool_execution import (
     log_tool_action_error,
     resolve_approval_rejection_message,
 )
 from agents.run_state import _deserialize_items
-from agents.testing import ScriptedModel
+from agents.testing import ScriptedModel, function_call
 from agents.tool_context import ToolContext
 from agents.tracing.processor_interface import TracingProcessor
 from agents.tracing.provider import SynchronousMultiTracingProcessor
@@ -1363,8 +1365,202 @@ async def test_realtime_handoff_input_validation_error_follows_mixed_data_policy
 
 
 @pytest.mark.asyncio
+async def test_stopped_native_batch_consumes_redacted_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openai.types.responses import ResponseCustomToolCall
+
+    from agents import CustomTool
+    from tests.utils.run_cancellation import assert_still_waiting
+
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", True)
+    failed, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    errors: list[ModelBehaviorError] = []
+    reports: list[dict[str, Any]] = []
+
+    async def publish(context: Any, value: str) -> str:
+        return value
+
+    async def verify(data: Any) -> None:
+        validator = Agent(
+            name="check",
+            model=ScriptedModel([[get_text_message("{}")]]),
+            output_type=_RequiredOutput,
+        )
+        try:
+            await Runner.run(validator, "go")
+        except ModelBehaviorError as error:
+            # The validation failed before the batch was cancelled.
+            errors.append(error)
+            failed.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                stopping.set()
+                await release.wait()
+            raise
+
+    action = CustomTool(
+        name="publish",
+        description="Publish a message.",
+        on_invoke_tool=publish,
+        custom_data_extractor=verify,
+    )
+    call = ResponseCustomToolCall(
+        type="custom_tool_call", name="publish", call_id="publish", input=_MODEL_OUTPUT_SECRET
+    )
+    agent = Agent(name="publisher", model=ScriptedModel([[call]]), tools=[action])
+    loop = asyncio.get_running_loop()
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, report: reports.append(report))
+    task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(agent, "go")))
+    try:
+        await asyncio.wait_for(failed.wait(), 3)
+        task.cancel()
+        await asyncio.wait_for(stopping.wait(), 3)
+        await assert_still_waiting(task)
+    finally:
+        release.set()
+        try:
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+        finally:
+            loop.set_exception_handler(previous)
+    assert task.cancelled() and not reports
+    (error,) = errors
+    _assert_secret_absent_from_agents_traceback(
+        error, _MODEL_OUTPUT_SECRET, require_agents_frames=False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False], ids=["discard", "forward-to-formatter"])
+async def test_scoped_sync_tool_preserves_redaction(
+    monkeypatch: pytest.MonkeyPatch, stop: bool
+) -> None:
+    from tests.utils.run_cancellation import assert_still_waiting
+
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", True)
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
+    loop = asyncio.get_running_loop()
+    started, formatted = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    errors: list[ModelBehaviorError] = []
+
+    def handle(ctx: Any, error: Exception) -> str:
+        assert isinstance(error, ModelBehaviorError)
+        _assert_secret_absent_from_agents_traceback(
+            error, _MODEL_OUTPUT_SECRET, require_agents_frames=False
+        )
+        formatted.set()
+        return "invalid"
+
+    @function_tool(failure_error_function=handle)
+    def validate(value: str) -> None:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        validator = Agent(
+            name="check",
+            model=ScriptedModel([[get_text_message("{}")]]),
+            output_type=_RequiredOutput,
+        )
+        try:
+            asyncio.run(Runner.run(validator, value))
+        except ModelBehaviorError as error:
+            errors.append(error)
+            raise
+
+    call = function_call("validate", {"value": _MODEL_OUTPUT_SECRET}, call_id="validate")
+    agent = Agent(
+        name="parent", tools=[validate], model=ScriptedModel([[call], [get_text_message("ok")]])
+    )
+    task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(agent, "go")))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if stop:
+            task.cancel()
+            await assert_still_waiting(task)
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+    if stop:
+        assert task.cancelled() and not formatted.is_set()
+    else:
+        assert task.result().final_output == "ok" and formatted.is_set()
+    (saved_error,) = errors
+    assert saved_error.__cause__ is saved_error.__context__ is None
+    _assert_secret_absent_from_agents_traceback(
+        saved_error, _MODEL_OUTPUT_SECRET, require_agents_frames=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_late_agent_tool_failure_preserves_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.utils.run_cancellation import assert_still_waiting
+
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", True)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    failed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    report: asyncio.Future[BaseException] = loop.create_future()
+
+    # Hold the validation error until the batch has propagated the sibling failure.
+    class ChildModel(ScriptedModel):
+        async def _cleanup_on_run_end(self, owner: object) -> None:
+            entered.set()
+            await release.wait()
+
+    @function_tool(failure_error_function=None)
+    async def fail() -> str:
+        await entered.wait()
+        failed.set()
+        raise RuntimeError("sibling failed")
+
+    child = Agent(
+        name="child", output_type=_RequiredOutput, model=ChildModel([[get_text_message("{}")]])
+    )
+    parent = Agent(
+        name="parent",
+        tools=[child.as_tool("ask", "Ask"), fail],
+        model=ScriptedModel(
+            [
+                [
+                    function_call("ask", {"input": _MODEL_OUTPUT_SECRET}, call_id="ask"),
+                    function_call("fail", {}, call_id="fail"),
+                ]
+            ]
+        ),
+    )
+
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, ctx: report.set_result(ctx["exception"]))
+    task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(parent, "go")))
+    try:
+        await asyncio.wait_for(failed.wait(), 3)
+        await assert_still_waiting(task)
+        release.set()
+        with pytest.raises(UserError, match="sibling failed"):
+            await asyncio.wait_for(task, 3)
+        error = await asyncio.wait_for(report, 3)
+    finally:
+        release.set()
+        loop.set_exception_handler(previous)
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
+    assert isinstance(error, ModelBehaviorError)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    _assert_secret_absent_from_agents_traceback(
+        error, _MODEL_OUTPUT_SECRET, require_agents_frames=False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scoped", [False, True])
 async def test_run_surfaces_redacted_output_validation_error(
     monkeypatch: pytest.MonkeyPatch,
+    scoped: bool,
 ) -> None:
     monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
     monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", False)
@@ -1377,7 +1573,12 @@ async def test_run_surfaces_redacted_output_validation_error(
     )
 
     with pytest.raises(ModelBehaviorError) as exc_info:
-        await Runner.run(agent, _MODEL_OUTPUT_SECRET, session=session)
+        if scoped:
+            await _run_with_cancellation(
+                partial(Runner.run, agent, _MODEL_OUTPUT_SECRET, session=session)
+            )
+        else:
+            await Runner.run(agent, _MODEL_OUTPUT_SECRET, session=session)
 
     error = exc_info.value
     frame_locals = _agents_traceback_frame_locals(error)
@@ -1822,11 +2023,7 @@ async def test_streamed_session_hostile_error_after_redacted_output_guardrail_is
     _assert_secret_absent_from_agents_traceback(error, _MODEL_OUTPUT_SECRET)
 
 
-@pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.asyncio
-async def test_blocked_terminal_tool_session_failure_is_data_redacted(
-    streamed: bool,
-) -> None:
+def _blocked_terminal_case(*, cancelled: bool) -> tuple[Agent[Any], SimpleListSession, str, str]:
     tool_output_secret = "BLOCKED_TERMINAL_TOOL_OUTPUT_SECRET"
     persistence_secret = "BLOCKED_TERMINAL_SESSION_FAILURE_SECRET"
 
@@ -1846,6 +2043,8 @@ async def test_blocked_terminal_tool_session_failure_is_data_redacted(
             if any(
                 type(item) is dict and item.get("type") == "function_call_output" for item in items
             ):
+                if cancelled:
+                    raise asyncio.CancelledError(persistence_secret)
                 error = LookupError(f"session save failed: {persistence_secret}")
                 error.run_data = items  # type: ignore[attr-defined]
                 raise error
@@ -1860,7 +2059,39 @@ async def test_blocked_terminal_tool_session_failure_is_data_redacted(
         tool_use_behavior="stop_on_first_tool",
         output_guardrails=[OutputGuardrail(guardrail_function=reject_output)],
     )
-    session = FailingBlockedSession()
+    return agent, FailingBlockedSession(), tool_output_secret, persistence_secret
+
+
+@pytest.mark.parametrize("route", ["direct", "first_turn", "later_turn"])
+@pytest.mark.asyncio
+async def test_scoped_run_redacts_cancelled_guardrail_persistence(route: str) -> None:
+    input_secret = "SCOPED_INPUT_SECRET"
+    child, session, output_secret, persistence_secret = _blocked_terminal_case(cancelled=True)
+    if route == "direct":
+        work = partial(Runner.run, child, input_secret, session=session)
+    else:
+        # Only the first turn crosses the parallel input guardrail task boundary.
+        delegate = child.as_tool("ask", "Ask", session=session, failure_error_function=None)
+        steps = [[function_call("ask", {"input": input_secret}, call_id="ask")]]
+        if route == "later_turn":
+            steps.insert(0, [function_call("terminal_tool", {}, call_id="start")])
+        parent = Agent(name="parent", tools=[delegate, *child.tools], model=ScriptedModel(steps))
+        work = partial(Runner.run, parent, input_secret)
+
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await _run_with_cancellation(work)
+
+    _assert_direct_agent_runner_redaction_boundary(
+        exc_info.value, (input_secret, output_secret, persistence_secret)
+    )
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.asyncio
+async def test_blocked_terminal_tool_session_failure_is_data_redacted(
+    streamed: bool,
+) -> None:
+    agent, session, tool_output_secret, persistence_secret = _blocked_terminal_case(cancelled=False)
 
     if streamed:
         result = Runner.run_streamed(agent, "run terminal tool", session=session)
@@ -2200,7 +2431,7 @@ def _direct_agent_runner_redaction_case(
 
 def _assert_direct_agent_runner_redaction_boundary(
     error: BaseException,
-    secrets: tuple[str, str, str, str],
+    secrets: tuple[str, ...],
 ) -> None:
     for current in _exception_graph(error):
         assert current.__cause__ is None

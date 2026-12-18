@@ -8,12 +8,19 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, overload
 from typing_extensions import TypedDict, TypeVar
 
 from .exceptions import UserError
+from .run_internal.run_cancellation import _raise_if_stopped
 from .tool_context import ToolContext
 from .util._callable import get_callable_name
 from .util._types import MaybeAwaitable
 
 if TYPE_CHECKING:
     from .agent import Agent
+
+
+def _check_guardrail_dispatch(callback: object) -> None:
+    _raise_if_stopped()
+    if not callable(callback):
+        raise UserError(f"Guardrail function must be callable, got {callback}")
 
 
 @dataclass
@@ -169,9 +176,7 @@ class ToolInputGuardrail(Generic[TContext_co]):
         return self.name or get_callable_name(self.guardrail_function)
 
     async def run(self, data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:
-        if not callable(self.guardrail_function):
-            raise UserError(f"Guardrail function must be callable, got {self.guardrail_function}")
-
+        _check_guardrail_dispatch(self.guardrail_function)
         result = self.guardrail_function(data)
         if inspect.isawaitable(result):
             return await result
@@ -198,9 +203,7 @@ class ToolOutputGuardrail(Generic[TContext_co]):
         return self.name or get_callable_name(self.guardrail_function)
 
     async def run(self, data: ToolOutputGuardrailData) -> ToolGuardrailFunctionOutput:
-        if not callable(self.guardrail_function):
-            raise UserError(f"Guardrail function must be callable, got {self.guardrail_function}")
-
+        _check_guardrail_dispatch(self.guardrail_function)
         result = self.guardrail_function(data)
         if inspect.isawaitable(result):
             return await result

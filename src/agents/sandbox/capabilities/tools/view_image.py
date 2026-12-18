@@ -9,6 +9,7 @@ from typing import Any, ClassVar
 from pydantic import BaseModel, Field, ValidationError
 
 from ....run_context import RunContextWrapper
+from ....run_internal.run_cancellation import _raise_if_stopped
 from ....tool import FunctionTool, ToolOutputImage
 from ...errors import InvalidManifestPathError, WorkspaceReadNotFoundError
 from ...session.base_sandbox_session import BaseSandboxSession
@@ -140,6 +141,7 @@ class ViewImageTool(FunctionTool):
         return resolved_path, display_path
 
     async def _run(self, resolved_path: Path, display_path: str) -> ToolOutputImage | str:
+        _raise_if_stopped()
         try:
             file_obj = await self.session.read(resolved_path, user=self.user)
         except (FileNotFoundError, WorkspaceReadNotFoundError):

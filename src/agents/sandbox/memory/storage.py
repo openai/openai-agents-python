@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ...run_internal.run_cancellation import _raise_if_stopped, _start_if_active
+from ...util._asyncio_tasks import gather_workspace_io
 from ..config import MemoryLayoutConfig
 from ..errors import WorkspaceReadNotFoundError
 from ..session.base_sandbox_session import BaseSandboxSession
@@ -101,24 +103,30 @@ class SandboxMemoryStorage:
 
     async def ensure_layout(self) -> None:
         async with self._layout_lock:
-            await asyncio.gather(
-                self._session.mkdir(self.sessions_dir, parents=True),
-                self._session.mkdir(self.memories_dir, parents=True),
-                self._session.mkdir(self.memories_dir / "raw_memories", parents=True),
-                self._session.mkdir(self.memories_dir / "rollout_summaries", parents=True),
-                self._session.mkdir(self.memories_dir / "skills", parents=True),
+            directories = (
+                self.sessions_dir,
+                self.memories_dir,
+                self.memories_dir / "raw_memories",
+                self.memories_dir / "rollout_summaries",
+                self.memories_dir / "skills",
+            )
+            await gather_workspace_io(
+                *(_start_if_active(self._session.mkdir, path, parents=True) for path in directories)
             )
             await self.ensure_text_file(self.memories_dir / "MEMORY.md")
             await self.ensure_text_file(self.memories_dir / "memory_summary.md")
 
     async def ensure_text_file(self, path: Path) -> None:
+        _raise_if_stopped()
         absolute = self._session.normalize_path(path)
         exists = await self._session.exec("test", "-f", sandbox_path_str(absolute), shell=False)
         if exists.ok():
             return
+        _raise_if_stopped()
         await self._session.write(path, io.BytesIO(b""))
 
     async def read_text(self, path: Path) -> str:
+        _raise_if_stopped()
         handle = await self._session.read(path)
         try:
             return decode_payload(handle.read())
@@ -160,6 +168,7 @@ class SandboxMemoryStorage:
                 continue
         if not chunks:
             return False
+        _raise_if_stopped()
         await self.write_text(
             self.memories_dir / "raw_memories.md",
             "\n\n".join(chunks),
@@ -206,6 +215,7 @@ class SandboxMemoryStorage:
         await self.write_text(self.phase_two_selection_path, json.dumps(payload, indent=2) + "\n")
 
     async def _list_current_selection_items(self) -> list[PhaseTwoSelectionItem]:
+        _raise_if_stopped()
         try:
             entries = await self._session.ls(self.raw_memories_dir)
         except Exception:

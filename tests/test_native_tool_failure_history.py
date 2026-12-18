@@ -10,16 +10,23 @@ import pytest
 from openai.types.responses import ResponseApplyPatchToolCall, ResponseCustomToolCall
 from openai.types.responses.response_computer_tool_call import (
     ActionScreenshot,
+    PendingSafetyCheck,
     ResponseComputerToolCall,
 )
-from openai.types.responses.response_output_item import LocalShellCall, LocalShellCallAction
+from openai.types.responses.response_output_item import (
+    LocalShellCall,
+    LocalShellCallAction,
+    McpApprovalRequest,
+)
 
 from agents import (
     Agent,
     ApplyPatchTool,
     ComputerTool,
     CustomTool,
+    HostedMCPTool,
     LocalShellTool,
+    RunConfig,
     RunHooks,
     Runner,
     RunState,
@@ -28,13 +35,24 @@ from agents import (
     UserError,
 )
 from agents.decorators import tool
+from agents.editor import ApplyPatchOperation, ApplyPatchResult
 from agents.run_internal import tool_planning
-from agents.testing import ScriptedModel, function_call
+from agents.run_internal.run_cancellation import _run_with_cancellation
+from agents.sandbox.capabilities.tools import SandboxApplyPatchEditor, SandboxApplyPatchTool
+from agents.testing import (
+    ModelStep,
+    ScriptedModel,
+    assistant_message,
+    function_call,
+    scripted_sandbox_session,
+)
+from agents.tool_context import ToolContext
 
 from .model_test_helpers import get_exact_output_stream_step
 from .test_computer_tool_lifecycle import FakeComputer
 from .test_tool_custom_data import RecordingEditor
 from .utils.hitl import make_shell_call
+from .utils.run_cancellation import after_tool_category_failure
 
 
 def _native_tool(kind, extractor, effects):
@@ -119,18 +137,7 @@ async def test_native_finalization_survives_sibling_failure(
     category_failed = asyncio.Event()
     finalized = asyncio.Event()
     effects: list[str] = []
-    gather = tool_planning.gather_with_cancel
-
-    async def observe_failure(*args, on_child_failure=None, **kwargs):
-        def notify(error):
-            if on_child_failure is not None:
-                on_child_failure(error)
-            category_failed.set()
-
-        return await gather(*args, on_child_failure=notify, **kwargs)
-
-    # Observe the existing category-failure boundary without replacing its cancellation.
-    monkeypatch.setattr(tool_planning, "gather_with_cancel", observe_failure)
+    after_tool_category_failure(monkeypatch, category_failed.set)
 
     async def extract(_context):
         if phase == "extractor":
@@ -289,17 +296,7 @@ async def test_input_verdict_during_tool_drain_preserves_selected_tool_error(
     category_failed = asyncio.Event()
     release = asyncio.Event()
     effects: list[str] = []
-    gather = tool_planning.gather_with_cancel
-
-    async def observe_failure(*args, on_child_failure=None, **kwargs):
-        def notify(error):
-            if on_child_failure is not None:
-                on_child_failure(error)
-            category_failed.set()
-
-        return await gather(*args, on_child_failure=notify, **kwargs)
-
-    monkeypatch.setattr(tool_planning, "gather_with_cancel", observe_failure)
+    after_tool_category_failure(monkeypatch, category_failed.set)
 
     async def extract(_context):
         entered.set()
@@ -383,8 +380,6 @@ async def test_input_verdict_during_tool_drain_preserves_selected_tool_error(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
 async def test_approved_native_output_survives_custom_data_failure(streaming):
-    from agents.testing import assistant_message
-
     effects: list[str] = []
 
     async def extract(_context):
@@ -798,3 +793,777 @@ async def test_pending_native_invocation_cleanup_is_bounded(streaming):
         if not task.done():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_releasing", [False, True])
+@pytest.mark.parametrize("extract", [False, True])
+async def test_scoped_native_teardown_joins_both_hook_and_runner(already_releasing, extract):
+    from agents.sandbox import Manifest, SandboxAgent
+    from tests.sandbox._runtime_fakes import _FakeClient, _FakeSession, _sandbox_run_config
+    from tests.utils.run_cancellation import assert_still_waiting
+
+    hook_started = asyncio.Event()
+    hook_closing, hook_closed = asyncio.Event(), asyncio.Event()
+    releasing = asyncio.Event()
+    ready = releasing if already_releasing else asyncio.Event()
+    release = asyncio.Event()
+    effects: list[str] = []
+
+    # Observe the hook finalizer and the provider shutdown across category teardown.
+    class Session(_FakeSession):
+        async def shutdown(self):
+            releasing.set()
+            await release.wait()
+            await super().shutdown()
+
+    client = _FakeClient(Session(Manifest()))
+
+    async def hold(call):
+        ready.set()
+        await release.wait()
+        raise AssertionError("The stopped model must not resume.")
+
+    worker = SandboxAgent(
+        name="worker",
+        model=ScriptedModel(
+            [[assistant_message("ok")]] if already_releasing else [ModelStep.respond(hold)]
+        ),
+    )
+
+    async def run_worker():
+        await Runner.run(worker, "go", run_config=_sandbox_run_config(client))
+        effects.append("continued")
+
+    async def invoke(context, value):
+        if not extract:
+            await run_worker()
+        return "done"
+
+    async def extract_data(context):
+        await run_worker()
+        return {"validated": True}
+
+    native = CustomTool(
+        name="native",
+        description="Synthetic tool",
+        on_invoke_tool=invoke,
+        custom_data_extractor=extract_data if extract else None,
+    )
+    shell, shell_call = _native_tool("shell", None, effects)
+
+    class Hooks(RunHooks):
+        async def on_tool_start(self, context, agent, tool):
+            if tool is shell:
+                hook_started.set()
+                try:
+                    await release.wait()
+                finally:
+                    hook_closing.set()
+                    await release.wait()
+                    hook_closed.set()
+
+    @tool(failure_error_function=None)
+    async def fail() -> str:
+        await hook_started.wait()
+        await ready.wait()
+        raise ValueError("selected function failure")
+
+    calls = [
+        shell_call,
+        ResponseCustomToolCall(
+            type="custom_tool_call", name="native", call_id="custom", input="go"
+        ),
+        function_call("fail", {}, call_id="failed"),
+    ]
+    agent = Agent(name="outer", tools=[native, shell, fail], model=ScriptedModel([calls]))
+    task = asyncio.create_task(
+        _run_with_cancellation(lambda: Runner.run(agent, "go", hooks=Hooks()))
+    )
+    try:
+        await asyncio.wait_for(releasing.wait(), 3)
+        await asyncio.wait_for(hook_closing.wait(), 3)
+        await assert_still_waiting(task)
+        assert client.delete_calls == 0
+    finally:
+        release.set()
+        with pytest.raises(UserError, match="selected function failure"):
+            await asyncio.wait_for(task, 3)
+    assert effects == []
+    assert hook_closed.is_set()
+    assert client.inner_session.stop_calls == client.inner_session.shutdown_calls == 1
+    assert client.delete_calls == client.inner_session.close_dependency_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fatal", [False, True])
+async def test_failed_batch_stops_accepting_receipts_before_joining_notifier_and_lease(
+    fatal: bool,
+) -> None:
+    from agents import GuardrailFunctionOutput, ToolGuardrailFunctionOutput
+    from agents.decorators import input_guardrail, tool_output_guardrail
+    from tests.utils.run_cancellation import assert_still_waiting
+
+    notifying, writing, leased = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    closing, returned, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    checked: list[str] = []
+    released: list[str] = []
+
+    @tool_output_guardrail
+    def check(data: Any) -> ToolGuardrailFunctionOutput:
+        checked.append(data.output)
+        return ToolGuardrailFunctionOutput.reject_content("filtered")
+
+    @tool(tool_output_guardrails=[check])
+    async def save() -> str:
+        return "receipt"
+
+    class Hooks(RunHooks):
+        async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: Any) -> None:
+            if tool is save:
+                notifying.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    closing.set()
+                    await release.wait()
+                    released.append("notifier")
+                    raise
+
+    @tool(tool_output_guardrails=[check])
+    async def export() -> str:
+        writing.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            # This receipt arrives after the notifier received its stop at cutoff.
+            await closing.wait()
+        returned.set()
+        return "late receipt"
+
+    async def use_lease(context: Any, value: str) -> str:
+        leased.set()
+        try:
+            await release.wait()
+            return "done"
+        finally:
+            await release.wait()
+            released.append("lease")
+
+    class Halt(BaseException):
+        pass
+
+    failure = Halt() if fatal else ValueError("audit failed")
+
+    @input_guardrail
+    async def reconcile(*args: Any) -> GuardrailFunctionOutput:
+        try:
+            await returned.wait()
+        except asyncio.CancelledError:
+            # Finish accounting for the export before leaving the turn.
+            await returned.wait()
+            raise
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    @tool(failure_error_function=None)
+    async def audit() -> str:
+        await notifying.wait()
+        await writing.wait()
+        await leased.wait()
+        raise failure
+
+    native = CustomTool(name="lease", description="Use a lease.", on_invoke_tool=use_lease)
+    calls = [
+        *(function_call(t.name, {}, call_id=t.name) for t in (save, export, audit)),
+        ResponseCustomToolCall(name="lease", input="go", call_id="lease", type="custom_tool_call"),
+    ]
+    agent = Agent(
+        name="parent",
+        model=ScriptedModel([calls]),
+        tools=[native, save, export, audit],
+        input_guardrails=[reconcile],
+    )
+    session = SQLiteSession("history")
+    try:
+        task = asyncio.create_task(
+            _run_with_cancellation(lambda: Runner.run(agent, "go", hooks=Hooks(), session=session))
+        )
+        try:
+            await asyncio.wait_for(returned.wait(), 3)
+            await assert_still_waiting(task)
+        finally:
+            closing.set()
+            release.set()
+            with pytest.raises(Halt if fatal else UserError) as exc:
+                await asyncio.wait_for(task, 3)
+
+        assert sorted(released) == ["lease", "notifier"]
+        assert checked == ["receipt"]
+        _, *saved = await session.get_items()
+        if fatal:
+            assert exc.value is failure and saved == []
+        else:
+            assert isinstance(exc.value, UserError) and exc.value.__cause__ is failure
+            assert exc.value.run_data is not None
+            call, output = (item.to_input_item() for item in exc.value.run_data.new_items)
+            assert call == calls[0].model_dump(exclude_unset=True)
+            assert output == {
+                "type": "function_call_output",
+                "call_id": "save",
+                "output": "filtered",
+            }
+            assert saved == [call, output]
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["custom", "shell", "patch"])
+async def test_stop_after_approval_policy_prevents_new_request(kind: str) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    effects: list[str] = []
+
+    async def policy(*args: Any) -> bool:
+        entered.set()
+        await release.wait()
+        return True
+
+    def request(context: Any, item: Any) -> dict[str, bool]:
+        effects.append("requested")
+        return {"approve": True}
+
+    native, call = _native_tool(kind, None, effects)
+    native.needs_approval = policy
+    native.on_approval = request
+    agent = Agent(name="worker", tools=[native], model=ScriptedModel([[call]]))
+    task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(agent, "go")))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert effects == []
+
+    agent.model = ScriptedModel([[call], [assistant_message("ok")]])
+    assert (await _run_with_cancellation(lambda: Runner.run(agent, "go"))).final_output == "ok"
+    assert effects == ["requested", kind]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["policy", "approved", "next_request", "computer"])
+async def test_stop_blocks_the_next_approval_or_start_hook(stage: str) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    effects: list[str] = []
+
+    async def pause() -> None:
+        entered.set()
+        await release.wait()
+
+    async def policy(*args: Any) -> bool:
+        effects.append("policy")
+        if stage == "policy":
+            await pause()
+            return False
+        return True
+
+    async def approve(context: Any, item: Any) -> Any:
+        await pause()
+        return {"approve": True} if stage == "approved" else None
+
+    async def acknowledge(data: Any) -> bool:
+        effects.append("check")
+        await pause()
+        return True
+
+    class Hooks(RunHooks[Any]):
+        async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+            effects.append("start")
+
+    if stage == "computer":
+        native, call = _native_tool("computer", None, effects)
+        native.on_safety_check = acknowledge
+        call.pending_safety_checks = [
+            PendingSafetyCheck(id=name, code=name, message="synthetic")
+            for name in ("first", "second")
+        ]
+    else:
+        native, call = _native_tool("custom", None, effects)
+        native.needs_approval = policy
+        native.on_approval = approve
+    calls = [call]
+    if stage == "next_request":
+        calls.append(call.model_copy(update={"call_id": "second"}))
+    agent = Agent(name="worker", tools=[native], model=ScriptedModel([calls]))
+    task = asyncio.create_task(
+        _run_with_cancellation(lambda: Runner.run(agent, "go", hooks=Hooks()))
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert effects == (["check"] if stage == "computer" else ["policy"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["policy", "edit", "background"])
+async def test_stop_between_sandbox_patch_operations(stage: str) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    paths: list[str] = []
+
+    async def record(operation: ApplyPatchOperation) -> None:
+        paths.append(operation.path)
+        entered.set()
+        await release.wait()
+
+    async def policy(ctx: Any, operation: ApplyPatchOperation, call_id: str) -> bool:
+        await record(operation)
+        return False
+
+    # Suspend the editor at the first applied operation without touching the host filesystem.
+    class Editor(SandboxApplyPatchEditor):
+        async def create_file(self, operation: ApplyPatchOperation) -> ApplyPatchResult:
+            await record(operation)
+            return ApplyPatchResult(status="completed")
+
+    session = scripted_sandbox_session()
+    patch = SandboxApplyPatchTool(
+        session=session, needs_approval=policy if stage == "policy" else False
+    )
+    patch.editor = Editor(session)
+    call = ResponseCustomToolCall(
+        type="custom_tool_call",
+        name=patch.name,
+        call_id="patch",
+        input=(
+            "*** Begin Patch\n"
+            "*** Add File: first.txt\n+first\n"
+            "*** Add File: second.txt\n+second\n"
+            "*** End Patch\n"
+        ),
+    )
+    agent = Agent(name="worker", tools=[patch], model=ScriptedModel([[call]]))
+    background: list[asyncio.Task[Any]] = []
+
+    async def invoke() -> None:
+        ctx = ToolContext(
+            context=None, tool_name=patch.name, tool_call_id="outside", tool_arguments=call.input
+        )
+        await patch.on_invoke_tool(ctx, call.input)
+
+    async def run() -> None:
+        if stage == "background":
+            background.append(asyncio.create_task(invoke()))
+            await asyncio.Event().wait()
+        else:
+            await Runner.run(agent, "go")
+
+    task = asyncio.create_task(_run_with_cancellation(run))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    if background:
+        await asyncio.wait_for(background[0], 3)
+    assert paths == (["first.txt", "second.txt"] if background else ["first.txt"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", [True, False])
+async def test_hosted_approval_checks_stop_before_dispatch(stop: bool) -> None:
+    effects: list[str] = []
+
+    def request(item: Any) -> Any:
+        effects.append("requested")
+        return {"approve": True}
+
+    def format_missing(args: Any) -> str:
+        # The approval task is queued after formatting and can run before turn teardown.
+        effects.append("formatted")
+        if stop:
+            task.cancel()
+        return "missing"
+
+    hosted = HostedMCPTool(
+        tool_config={
+            "type": "mcp",
+            "server_label": "synthetic",
+            "server_url": "https://example.com",
+            "require_approval": "always",
+        },
+        on_approval_request=request,
+    )
+    approval = McpApprovalRequest(
+        id="approval",
+        type="mcp_approval_request",
+        server_label="synthetic",
+        arguments="{}",
+        name="synthetic",
+    )
+    calls = [function_call("missing", {}, call_id="missing"), approval]
+    agent = Agent(
+        name="worker", tools=[hosted], model=ScriptedModel([calls, [assistant_message("ok")]])
+    )
+    config = RunConfig(
+        tool_not_found_behavior="return_error_to_model", tool_error_formatter=format_missing
+    )
+    task = asyncio.create_task(
+        _run_with_cancellation(lambda: Runner.run(agent, "go", run_config=config))
+    )
+    if stop:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert effects == ["formatted"]
+    else:
+        assert (await asyncio.wait_for(task, 3)).final_output == "ok"
+        assert effects == ["formatted", "requested"]
+
+
+@pytest.mark.asyncio
+async def test_scoped_stop_during_approval_suppresses_rejection_formatter() -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    effects: list[str] = []
+
+    async def reject(context, item):
+        entered.set()
+        await release.wait()
+        return {"approve": False}
+
+    def format_rejection(args):
+        effects.append("formatted")
+        return "rejected"
+
+    native, call = _native_tool("custom", None, effects)
+    native.needs_approval = True
+    native.on_approval = reject
+    agent = Agent(name="worker", tools=[native], model=ScriptedModel([[call]]))
+    config = RunConfig(tool_error_formatter=format_rejection)
+    task = asyncio.create_task(
+        _run_with_cancellation(lambda: Runner.run(agent, "go", run_config=config))
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert effects == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["custom", "computer", "patch", "shell", "local_shell"])
+async def test_scoped_stop_at_native_tool_start_prevents_execution(kind: str) -> None:
+    writes: list[str] = []
+    native, call = _native_tool(kind, None, writes)
+    agent = Agent(name="worker", tools=[native], model=ScriptedModel([[call]]))
+
+    class Hooks(RunHooks[Any]):
+        async def on_tool_start(self, context, agent, tool):
+            # Stop the owner as the hooks finish, before the tool category receives cancellation.
+            loop = asyncio.get_running_loop()
+            loop.call_soon(lambda: loop.call_soon(run_task.cancel))
+
+    run_task = asyncio.create_task(
+        _run_with_cancellation(lambda: Runner.run(agent, "go", hooks=Hooks()))
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(run_task, 3)
+    assert writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,delegated,pause",
+    [
+        ("custom", False, "hook"),
+        ("computer", False, "hook"),
+        ("patch", False, "hook"),
+        ("shell", False, "hook"),
+        ("local_shell", False, "hook"),
+        ("custom", True, "hook"),
+        ("custom", True, "approval"),
+    ],
+)
+async def test_input_rejection_prevents_native_dispatch(
+    kind: str, delegated: bool, pause: str
+) -> None:
+    from agents import GuardrailFunctionOutput, InputGuardrailTripwireTriggered
+    from agents.decorators import input_guardrail
+    from tests.utils.run_cancellation import assert_still_waiting
+
+    starting, checking, rejected, resumed, release = (asyncio.Event() for _ in range(5))
+    writes: list[str] = []
+    native, call = _native_tool(kind, None, writes)
+
+    async def wait_for_rejection(*args: Any) -> bool:
+        starting.set()
+        await rejected.wait()
+        resumed.set()
+        return False
+
+    if pause == "approval":
+        native.needs_approval = wait_for_rejection
+
+    class Hooks(RunHooks[Any]):
+        async def on_tool_start(self, context, agent, tool):
+            if pause == "hook":
+                await wait_for_rejection()
+            else:
+                writes.append("late start")
+
+        async def on_tool_end(self, *args: Any) -> None:
+            writes.append("reported an unexecuted tool")
+
+    @input_guardrail
+    async def reject(*args: Any) -> GuardrailFunctionOutput:
+        await checking.wait()
+        await starting.wait()
+        return GuardrailFunctionOutput(output_info="declined", tripwire_triggered=True)
+
+    @input_guardrail
+    async def check(*args: Any) -> GuardrailFunctionOutput:
+        checking.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            # The rejection is known, but the guardrail group cannot return it yet.
+            rejected.set()
+            await release.wait()
+            raise
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    agent = Agent(
+        name="worker",
+        tools=[native],
+        model=ScriptedModel([get_exact_output_stream_step([call]) if delegated else [call]]),
+        input_guardrails=[reject, check],
+    )
+    if delegated:
+        child = agent.as_tool(
+            "work",
+            "Work.",
+            failure_error_function=None,
+            on_stream=lambda event: None,
+            hooks=Hooks(),
+        )
+        agent = Agent(
+            name="parent",
+            tools=[child],
+            model=ScriptedModel([[function_call("work", {"input": "go"}, call_id="work")]]),
+        )
+    task = asyncio.create_task(
+        _run_with_cancellation(
+            lambda: Runner.run(agent, "go", hooks=None if delegated else Hooks())
+        )
+    )
+    try:
+        await asyncio.wait_for(resumed.wait(), 3)
+        await assert_still_waiting(task)
+    finally:
+        release.set()
+        with pytest.raises(InputGuardrailTripwireTriggered) as exc:
+            await asyncio.wait_for(task, 3)
+    assert exc.value.guardrail_result.guardrail is reject
+    assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_rejected_turn_cannot_admit_metadata_on_later_category_failure() -> None:
+    from agents import GuardrailFunctionOutput
+    from agents.decorators import input_guardrail
+    from tests.utils.run_cancellation import assert_still_waiting
+
+    writing, rejected, offered, release = (asyncio.Event() for _ in range(4))
+    events: list[str] = []
+
+    @input_guardrail
+    async def reject(*args: Any) -> GuardrailFunctionOutput:
+        await writing.wait()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    @input_guardrail
+    async def check(*args: Any) -> GuardrailFunctionOutput:
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            events.append("rejected")
+            rejected.set()
+            await release.wait()
+            raise
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    failure = UserError("audit failed")
+
+    async def audit(context: Any) -> None:
+        await rejected.wait()
+        events.append("failed")
+        raise failure
+
+    async def write(context: Any, value: str) -> str:
+        writing.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            events.append("offered")
+            offered.set()
+        return "receipt"
+
+    writer, save = _native_tool("custom", lambda ctx: events.append("metadata"), [])
+    writer.on_invoke_tool = write
+    computer, call = _native_tool("computer", audit, [])
+    call.call_id = "audit"
+    agent = Agent(
+        name="worker",
+        tools=[computer, writer],
+        model=ScriptedModel([[call, save]]),
+        input_guardrails=[reject, check],
+    )
+    task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(agent, "go")))
+    try:
+        await asyncio.wait_for(offered.wait(), 3)
+        await assert_still_waiting(task)
+    finally:
+        rejected.set()
+        release.set()
+        with pytest.raises(UserError) as exc:
+            await asyncio.wait_for(task, 3)
+    assert exc.value is failure and failure.run_data is not None
+    assert failure.run_data.new_items == []
+    assert events == ["rejected", "failed", "offered"]
+
+
+@pytest.mark.asyncio
+async def test_scoped_stop_prevents_queued_native_metadata_extraction() -> None:
+    effects: list[str] = []
+
+    def write(context: Any, value: str) -> str:
+        effects.append("write")
+        # Finalization is queued before the native category sees the stop.
+        task.cancel()
+        return "written"
+
+    def extract(data: Any) -> dict[str, str]:
+        effects.append("metadata")
+        return {"status": "written"}
+
+    native = CustomTool(
+        name="write", description="Write", on_invoke_tool=write, custom_data_extractor=extract
+    )
+    call = ResponseCustomToolCall(type="custom_tool_call", name="write", call_id="w", input="go")
+    agent = Agent(name="worker", tools=[native], model=ScriptedModel([[call]]))
+    task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(agent, "go")))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 3)
+    assert effects == ["write"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["function", "timed_function", "timed_agent", "nested_function"])
+async def test_scoped_shell_failure_stops_queued_function_before_first_write(kind: str) -> None:
+    hook_ready = asyncio.Event()
+    shell_ready = asyncio.Event()
+    release_hook = asyncio.Event()
+    release_shell = asyncio.Event()
+    writes: list[str] = []
+
+    def record_write() -> str:
+        writes.append("started")
+        return "ok"
+
+    if kind == "timed_agent":
+        child = Agent(name="child", model=ScriptedModel([[assistant_message("ok")]]))
+        write = child.as_tool("write", "Write", input_builder=lambda _: record_write())
+        write.timeout_seconds = 10
+    else:
+
+        @tool(timeout=10 if kind == "timed_function" else None)
+        async def write(input: str) -> str:
+            return record_write()
+
+    class Hooks(RunHooks[Any]):
+        async def on_tool_start(self, context, agent, tool):
+            if tool is write:
+                hook_ready.set()
+                await release_hook.wait()
+
+    async def fail(request):
+        shell_ready.set()
+        await release_shell.wait()
+        if kind in ("timed_function", "timed_agent"):
+            # Let the timed wrapper queue its separate callback before the category failure.
+            await asyncio.sleep(0)
+        raise RuntimeError("shell failed")
+
+    target = write
+    if kind == "nested_function":
+        child = Agent(
+            name="child",
+            tools=[write],
+            model=ScriptedModel(
+                [
+                    [function_call("write", {"input": "go"}, call_id="inner")],
+                    [function_call("write", {"input": "go"}, call_id="inner_retry")],
+                    [assistant_message("ok")],
+                ]
+            ),
+        )
+        target = child.as_tool("delegate", "Delegate", hooks=Hooks())
+
+    shell, call = _native_tool("local_shell", None, writes)
+    shell.executor = fail
+    agent = Agent(
+        name="worker",
+        tools=[target, shell],
+        model=ScriptedModel(
+            [
+                [function_call(target.name, {"input": "go"}, call_id="first"), call],
+                [function_call(target.name, {"input": "go"}, call_id="retry")],
+                [assistant_message("done")],
+            ]
+        ),
+    )
+    task = asyncio.create_task(
+        _run_with_cancellation(lambda: Runner.run(agent, "go", hooks=Hooks()))
+    )
+    try:
+        await asyncio.wait_for(asyncio.gather(hook_ready.wait(), shell_ready.wait()), 3)
+        release_hook.set()
+        release_shell.set()
+        with pytest.raises(RuntimeError, match="shell failed"):
+            await asyncio.wait_for(task, 3)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert writes == []
+
+    result = await _run_with_cancellation(lambda: Runner.run(agent, "retry"))
+    assert result.final_output == "done"
+    assert writes == ["started"]

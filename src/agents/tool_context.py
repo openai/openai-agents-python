@@ -8,6 +8,7 @@ from openai.types.responses import ResponseFunctionToolCall
 from ._tool_identity import get_tool_call_namespace, tool_trace_name
 from ._tool_invocation import tool_invocation_identity_and_scope
 from .agent_tool_state import (
+    _nested_decision_state,
     get_agent_tool_state_scope,
     peek_agent_tool_run_result,
     record_agent_tool_resume_state,
@@ -159,7 +160,7 @@ class ToolContext(RunContextWrapper[TContext]):
             if self.tool_call is not None
             else None
         )
-        state = pending.to_state() if pending is not None else None
+        state = _nested_decision_state(pending) if pending is not None else None
         target = state._find_current_approval_item(approval_item) if state is not None else None
         if target is None or state is None:
             self._apply_approval_decision(

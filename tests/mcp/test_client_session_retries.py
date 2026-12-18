@@ -14,6 +14,7 @@ from mcp.types import (
     Prompt,
 )
 
+from agents import Agent, Runner
 from agents.exceptions import UserError
 from agents.mcp._compat import MCP_V2, mcp_request_timeout_code
 from agents.mcp.server import (
@@ -22,6 +23,8 @@ from agents.mcp.server import (
     MCPServerStreamableHttp,
     _MCPServerWithClientSession,
 )
+from agents.run_internal.run_cancellation import _run_with_cancellation
+from agents.testing import ScriptedModel, assistant_message, function_call
 
 from .model_compat import ListPromptsResult, ListToolsResult, Tool as MCPTool, create_mcp_error
 
@@ -871,3 +874,94 @@ async def test_streamable_http_backoff_respects_configured_maximum(monkeypatch):
     await server.call_tool("tool", None)
 
     assert delays == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 64.0, 64.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(MCP_V2, reason="MCP v1 requires shared HTTP requests to be serialized")
+async def test_scoped_stop_before_serialized_mcp_request() -> None:
+    # Observe the real HTTP request queue without starting a transport.
+    queued = asyncio.Event()
+
+    class RequestLock(asyncio.Lock):
+        async def acquire(self) -> bool:
+            if self.locked():
+                queued.set()
+            return await super().acquire()
+
+    shared, isolated = DummySession(), DummySession()
+    server = DummyStreamableHttpServer(shared, isolated)
+    server.max_retry_attempts = 1
+    server._request_lock = RequestLock()
+
+    async def run() -> str:
+        model = ScriptedModel(
+            [[function_call("tool", {}, call_id="first")], [assistant_message("done")]]
+        )
+        agent = Agent(name="agent", model=model, mcp_servers=[server])
+        return (await Runner.run(agent, "call tool")).final_output
+
+    async with server._request_lock:
+        task = asyncio.create_task(_run_with_cancellation(run))
+        await asyncio.wait_for(queued.wait(), 5)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    assert shared.call_tool_attempts == isolated.call_tool_attempts == 0
+    assert await _run_with_cancellation(run) == "done"
+    assert shared.call_tool_attempts == 1
+    assert isolated.call_tool_attempts == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["page", "filter"])
+async def test_stop_during_mcp_discovery(stage: str) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    pages: list[str | None] = []
+    filtered: list[str] = []
+
+    # Suspend a page response without bypassing SDK pagination, caching or filtering.
+    class Session(DummySession):
+        async def list_tools(self, *, params: PaginatedRequestParams | None = None):
+            cursor = params.cursor if params is not None else None
+            pages.append(cursor)
+            if cursor is None:
+                if stage == "page":
+                    entered.set()
+                    await release.wait()
+                return ListToolsResult(
+                    tools=[MCPTool(name="first", inputSchema={})], nextCursor="next"
+                )
+            return ListToolsResult(tools=[MCPTool(name="second", inputSchema={})])
+
+    async def keep_tool(context: Any, tool: Any) -> bool:
+        filtered.append(tool.name)
+        if stage == "filter" and tool.name == "first":
+            entered.set()
+            await release.wait()
+        return True
+
+    server = DummyServer(Session(), retries=1)
+    server.cache_tools_list = True
+    server.tool_filter = keep_tool
+    model = ScriptedModel([[assistant_message("done")]])
+    agent = Agent(name="agent", model=model, mcp_servers=[server])
+    task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(agent, "go")))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert pages == ([None] if stage == "page" else [None, "next"])
+    assert filtered == ([] if stage == "page" else ["first"])
+    assert not model.calls
+
+    pages.clear()
+    result = await _run_with_cancellation(lambda: Runner.run(agent, "retry"))
+    assert result.final_output == "done"
+    assert [tool.name for tool in model.calls[0].tools] == ["first", "second"]
+    assert pages == ([None, "next"] if stage == "page" else [])

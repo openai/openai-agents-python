@@ -1,5 +1,7 @@
 import json
 from collections import defaultdict
+from collections.abc import Coroutine
+from contextvars import ContextVar
 from typing import Any, cast
 
 import pytest
@@ -10,7 +12,7 @@ from agents.lifecycle import AgentHooks, RunHooks
 from agents.run import Runner
 from agents.run_context import AgentHookContext, RunContextWrapper, TContext
 from agents.run_internal.run_loop import validate_run_hooks
-from agents.testing import ModelStep, ScriptedModel
+from agents.testing import ModelStep, ScriptedModel, assistant_message
 from agents.tool import Tool, function_tool
 from agents.tool_context import ToolContext
 from tests.test_agent_llm_hooks import AgentHooksForTests
@@ -21,6 +23,23 @@ from .test_responses import (
     get_handoff_tool_call,
     get_text_message,
 )
+
+
+@pytest.mark.asyncio
+async def test_start_hook_context_reaches_dynamic_instructions() -> None:
+    locale = ContextVar("locale", default="en")
+
+    class Hooks(RunHooks[Any]):
+        def on_agent_start(
+            self, context: AgentHookContext[Any], agent: Agent[Any]
+        ) -> Coroutine[Any, Any, None]:
+            locale.set("ja")
+            return super().on_agent_start(context, agent)
+
+    model = ScriptedModel([[assistant_message("ok")]])
+    agent = Agent(name="localized", model=model, instructions=lambda ctx, agent: locale.get())
+    await Runner.run(agent, "hello", hooks=Hooks())
+    assert [call.system_instructions for call in model.calls] == ["ja"]
 
 
 class RunHooksForTests(RunHooks):

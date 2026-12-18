@@ -36,6 +36,7 @@ from ..tracing import Span, SpanError
 from ..util import _error_tracing
 from ..util._error_tracing import REDACTED_TRACE_ERROR_MESSAGE
 from .items import ReasoningItemIdPolicy, run_item_to_input_item
+from .run_cancellation import _recovery_stopped
 from .turn_preparation import get_output_schema
 
 RunErrorHandlerKind = Literal["max_turns", "model_refusal", "invalid_final_output"]
@@ -234,7 +235,7 @@ async def resolve_run_error_handler_result(
     if not error_handlers:
         return None
     handler = error_handlers.get(error_kind)
-    if handler is None:
+    if handler is None or _recovery_stopped():
         return None
     handler_input = RunErrorHandlerInput(
         error=error,
@@ -244,7 +245,7 @@ async def resolve_run_error_handler_result(
     result = handler(handler_input)
     if inspect.isawaitable(result):
         result = await result
-    if result is None:
+    if _recovery_stopped() or result is None:
         return None
     if isinstance(result, RunErrorHandlerResult):
         return result

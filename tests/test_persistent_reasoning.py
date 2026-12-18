@@ -2921,8 +2921,11 @@ async def test_server_response_survives_a_later_hook_failure(stream: bool, decis
             if tool.name == "record":
                 raise RuntimeError("after recording")
 
+    commentary = get_text_message("Latest commentary").model_copy(
+        update={"id": "msg_latest", "phase": "commentary"}
+    )
     latest = (
-        ModelStep(response_id="latest", checkpoint_reason=_EXPIRY)
+        ModelStep(response_id="latest", output=[commentary], checkpoint_reason=_EXPIRY)
         if decision == "checkpoint"
         else ModelStep(
             response_id="latest", output=[get_function_tool_call("record", "{}", "write")]
@@ -2960,7 +2963,16 @@ async def test_server_response_survives_a_later_hook_failure(stream: bool, decis
     assert actions == (["inspect"] if decision == "checkpoint" else ["inspect", "record"])
     if decision == "checkpoint":
         assert result.checkpoint_reason == _EXPIRY and len(model.calls) == 4
-        assert result.to_state().has_remaining_turns
+        recovered_state = result.to_state()
+        assert recovered_state.has_remaining_turns
+        saved = recovered_state.to_json()
+        for history in (
+            result.to_input_list(),
+            [item["raw_item"] for item in saved["generated_items"]],
+            [item["raw_item"] for item in saved["session_items"]],
+        ):
+            [recovered] = [item for item in history if item.get("id") == "msg_latest"]
+            assert recovered["phase"] == "commentary"
         return
     assert result.final_output == "Done" and len(model.calls) == 5
     assert model.calls[-1].previous_response_id == "latest"
