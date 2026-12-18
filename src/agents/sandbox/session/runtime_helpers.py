@@ -342,9 +342,12 @@ trap - EXIT INT TERM
         return ("test", "-x", str(self.install_path))
 
 
-RESOLVE_WORKSPACE_PATH_HELPER: Final[RuntimeHelperScript] = RuntimeHelperScript.from_content(
-    name="resolve-workspace-path",
-    content=_RESOLVE_WORKSPACE_PATH_SCRIPT,
+# Run the packaged policy directly so sandbox-writable files cannot replace the resolver.
+RESOLVE_WORKSPACE_PATH_COMMAND: Final = (
+    "/bin/sh",
+    "-c",
+    _RESOLVE_WORKSPACE_PATH_SCRIPT,
+    "resolve_workspace_path",
 )
 
 WORKSPACE_FINGERPRINT_HELPER: Final[RuntimeHelperScript] = RuntimeHelperScript.from_content(

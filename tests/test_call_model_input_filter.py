@@ -4,9 +4,18 @@ from typing import Any, cast
 
 import pytest
 
-from agents import Agent, RunConfig, Runner, TResponseInputItem, UserError
+from agents import (
+    Agent,
+    RunConfig,
+    Runner,
+    ToolCallOutputItem,
+    ToolOutputText,
+    TResponseInputItem,
+    UserError,
+)
+from agents.decorators import tool
 from agents.run import CallModelData, ModelInputData
-from agents.testing import ScriptedModel
+from agents.testing import ScriptedModel, assistant_message, function_call
 
 from .test_responses import get_text_input_item, get_text_message
 from .testing_processor import fetch_span_errors
@@ -64,6 +73,52 @@ async def test_call_model_input_filter_async_streamed() -> None:
     assert isinstance(model.calls[-1].input, list)
     assert len(model.calls[-1].input) == 2
     assert model.calls[-1].input[-1]["content"] == "added-async"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
+async def test_call_model_input_filter_preserves_structured_tool_output(streamed: bool) -> None:
+    full_report = "Checked invoice totals and found two rounding differences."
+    short_report = "Two rounding differences."
+
+    @tool
+    def inspect_invoice() -> list[ToolOutputText]:
+        """Return the invoice findings."""
+        return [ToolOutputText(text=full_report)]
+
+    def shorten_report(data: CallModelData[Any]) -> ModelInputData:
+        for item in data.model_data.input:
+            if item.get("type") == "function_call_output":
+                blocks = cast(list[dict[str, str]], item["output"])
+                blocks[0]["text"] = short_report
+        return data.model_data
+
+    def report_text(items: list[TResponseInputItem]) -> str:
+        (output,) = [item["output"] for item in items if item.get("type") == "function_call_output"]
+        return cast(list[dict[str, str]], output)[0]["text"]
+
+    model = ScriptedModel(
+        [[function_call("inspect_invoice", {}, call_id="invoice")], [assistant_message("Done.")]]
+    )
+    agent = Agent(name="Bookkeeper", model=model, tools=[inspect_invoice])
+    config = RunConfig(call_model_input_filter=shorten_report)
+    if streamed:
+        result = Runner.run_streamed(agent, "Inspect the invoice.", run_config=config)
+        async for _ in result.stream_events():
+            pass
+    else:
+        result = await Runner.run(agent, "Inspect the invoice.", run_config=config)
+
+    assert result.final_output == "Done."
+    assert report_text(cast(list[TResponseInputItem], model.calls[-1].input)) == short_report
+    (recorded,) = [item for item in result.new_items if isinstance(item, ToolCallOutputItem)]
+    assert report_text([cast(TResponseInputItem, recorded.raw_item)]) == full_report
+
+    model.enqueue([assistant_message("Follow-up.")])
+    replay = result.to_input_list(mode="normalized")
+    assert report_text(result.to_input_list()) == full_report
+    await Runner.run(agent, [*replay, get_text_input_item("What did you check?")])
+    assert report_text(cast(list[TResponseInputItem], model.calls[-1].input)) == full_report
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import abc
 import json
 import weakref
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeAlias, TypeVar, cast
 from uuid import uuid4
@@ -472,6 +473,9 @@ class ToolCallOutputItem(RunItemBase[Any]):
         if isinstance(self.raw_item, dict):
             payload = dict(self.raw_item)
             payload_type = payload.get("type")
+            if payload_type == "function_call_output" and isinstance(payload.get("output"), list):
+                # Request filters can edit structured output without rewriting the run item.
+                payload["output"] = deepcopy(payload["output"])
             if payload_type == "shell_call_output":
                 payload = dict(payload)
                 payload.pop("status", None)

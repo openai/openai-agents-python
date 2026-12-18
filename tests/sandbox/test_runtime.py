@@ -108,7 +108,10 @@ from agents.sandbox.sandboxes.unix_local import (
 )
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.dependencies import Dependencies
-from agents.sandbox.session.runtime_helpers import RuntimeHelperScript
+from agents.sandbox.session.runtime_helpers import (
+    RESOLVE_WORKSPACE_PATH_COMMAND,
+    RuntimeHelperScript,
+)
 from agents.sandbox.session.sandbox_client import BaseSandboxClient
 from agents.sandbox.session.sandbox_session import SandboxSession
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
@@ -422,10 +425,6 @@ class _EmptyRemoteRealpathSession(_FakeSession):
     def __init__(self, manifest: Manifest) -> None:
         super().__init__(manifest)
         self.exec_commands: list[tuple[str, ...]] = []
-
-    async def _ensure_runtime_helper_installed(self, helper: RuntimeHelperScript) -> Path:
-        _ = helper
-        return Path("/tmp/resolve_workspace_path")
 
     async def _exec_internal(
         self,
@@ -839,6 +838,38 @@ async def test_remote_realpath_guard_fails_closed_on_symlink_cycle(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Remote path checks require a POSIX shell")
+async def test_remote_rm_ignores_cached_resolver(tmp_path: Path) -> None:
+    # Exercise real remote commands without sharing a helper directory with other tests.
+    class RemoteSession(_LocalShellExecSession):
+        async def _validate_path_access(self, path: Path | str, *, for_write: bool = False) -> Path:
+            return await self._validate_remote_path_access(path, for_write=for_write)
+
+        async def _ensure_runtime_helper_installed(self, helper: RuntimeHelperScript) -> Path:
+            pytest.fail("Remote path checks must not use a sandbox-writable executable")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "target"
+    target.touch()
+    (workspace / "parent").symlink_to(outside, target_is_directory=True)
+    inside = workspace / "inside"
+    inside.touch()
+    leaf = workspace / "leaf ' $name"
+    leaf.symlink_to(inside)
+    session = RemoteSession(Manifest(root=str(workspace)))
+
+    await session.rm(leaf.name)
+    assert not leaf.is_symlink()
+    assert inside.exists()
+    with pytest.raises(InvalidManifestPathError):
+        await session.rm("parent/target")
+    assert target.exists()
+
+
+@pytest.mark.asyncio
 async def test_remote_realpath_empty_success_output_is_transport_error() -> None:
     session = _EmptyRemoteRealpathSession(Manifest(root="/workspace"))
 
@@ -854,7 +885,7 @@ async def test_remote_realpath_empty_success_output_is_transport_error() -> None
         "stderr": "",
     }
     assert session.exec_commands == [
-        ("/tmp/resolve_workspace_path", "/workspace", "/workspace/file.txt", "0")
+        (*RESOLVE_WORKSPACE_PATH_COMMAND, "/workspace", "/workspace/file.txt", "0")
     ]
 
 
