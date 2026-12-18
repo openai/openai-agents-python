@@ -6,7 +6,9 @@ This example needs an OpenAI client that includes ResponseReasoningDeadline (tes
 
 The service sets the deadline. This application waits for expiry and requests at most one extension by default. Set max_renewals to zero to handle every pause yourself. The turn limit covers the whole run, including extensions.
 
-Start each task once. If the result is still paused, keep its RunState, renewal count and previous deadline on the server for review. Do not restart from the prompt or retry an uncertain request automatically.
+Start each task once. Before sending a renewal, save the checkpoint and record the attempt with its renewal count and previous deadline. If the request times out, use that record to check the outcome before trying again.
+
+The Responses API returns HTTP 400 if you send a tool result alone after the deadline. To continue that turn, put the result followed by a configuration_update in the same input array. This example starts from a checkpoint returned by the runner.
 """
 
 import asyncio
