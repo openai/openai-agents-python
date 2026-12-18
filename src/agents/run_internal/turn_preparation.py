@@ -28,6 +28,7 @@ __all__ = [
     "get_handoffs",
     "get_all_tools",
     "get_model",
+    "get_model_selection",
     "get_model_settings",
 ]
 
@@ -133,22 +134,23 @@ def get_output_schema(agent: Agent[Any]) -> AgentOutputSchemaBase | None:
     return AgentOutputSchema(agent.output_type)
 
 
+def get_model_selection(agent: Agent[Any], run_config: RunConfig) -> Model | str | None:
+    """Return the configured model instance or provider lookup name."""
+    return run_config.model if run_config.model is not None else agent.model
+
+
 def get_model(agent: Agent[Any], run_config: RunConfig) -> Model:
     """Resolve the model instance for this run."""
-    if isinstance(run_config.model, Model):
-        return run_config.model
-    elif isinstance(run_config.model, str):
-        return run_config.model_provider.get_model(run_config.model)
-    elif isinstance(agent.model, Model):
-        return agent.model
-
-    return run_config.model_provider.get_model(agent.model)
+    selection = get_model_selection(agent, run_config)
+    if isinstance(selection, Model):
+        return selection
+    return run_config.model_provider.get_model(selection)
 
 
 def _model_settings_for_resolved_name(
     agent: Agent[Any], run_config: RunConfig, model: Model
 ) -> ModelSettings:
-    selection = run_config.model if run_config.model is not None else agent.model
+    selection = get_model_selection(agent, run_config)
     if isinstance(selection, Model):
         return ModelSettings()
     if isinstance(selection, str) and "/" not in selection:

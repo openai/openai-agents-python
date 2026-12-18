@@ -1435,6 +1435,130 @@ async def test_live_input_respects_terminal_policies(stream: bool, stop: str) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+async def test_deferred_live_input_leaves_the_final_answer_and_pending_message(
+    stream: bool,
+) -> None:
+    updates = RunInputQueue()
+
+    class DeferredModel(ScriptedModel):
+        def get_live_input_mode(self) -> Literal["defer"]:
+            return "defer"
+
+    def answer(_call: ModelCall) -> ModelStep:
+        updates.add_input("Correction")
+        return ModelStep(output=[get_text_message("Original answer")])
+
+    model = DeferredModel([ModelStep.respond(answer), [get_text_message("Unsolicited answer")]])
+    result = await _run(Agent(name="Worker", model=model), updates, stream, max_turns=2)
+
+    assert result.final_output == "Original answer"
+    assert len(model.calls) == 1
+    assert updates.take_pending_input() == ["Correction"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("defer", [False, True])
+async def test_live_followup_uses_the_model_selected_by_the_end_hook(
+    stream: bool, defer: bool
+) -> None:
+    updates = RunInputQueue()
+
+    class DeferredModel(ScriptedModel):
+        def get_live_input_mode(self) -> Literal["defer"]:
+            return "defer"
+
+    starting_model_type = ScriptedModel if defer else DeferredModel
+    next_model_type = DeferredModel if defer else ScriptedModel
+    starting_model = starting_model_type([[get_text_message("Original answer")]])
+    correction = {"role": "user", "content": "Correction"}
+
+    def reply(call: ModelCall) -> ModelStep:
+        assert correction in call.input
+        return ModelStep(output=[get_text_message("Corrected answer")])
+
+    next_model = next_model_type([ModelStep.respond(reply)])
+
+    class Hooks(RunHooks[None]):
+        async def on_agent_end(
+            self, context: AgentHookContext[None], agent: Agent[None], output: object
+        ) -> None:
+            if output == "Original answer":
+                agent.model = next_model
+                updates.add_input("Correction")
+
+    result = await _run(
+        Agent(name="Worker", model=starting_model), updates, stream, hooks=Hooks(), max_turns=2
+    )
+
+    assert result.final_output == ("Original answer" if defer else "Corrected answer")
+    assert len(starting_model.calls) == 1
+    assert len(next_model.calls) == (0 if defer else 1)
+    assert updates.take_pending_input() == (["Correction"] if defer else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_deferred_live_followup_skips_turn_setup(stream: bool) -> None:
+    updates = RunInputQueue()
+
+    class DeferredModel(ScriptedModel):
+        def get_live_input_mode(self) -> Literal["defer"]:
+            return "defer"
+
+    def unexpected_setup(context: RunContextWrapper[None], agent: Agent[None]) -> str:
+        raise AssertionError("A deferred follow-up should not run turn setup")
+
+    class Hooks(RunHooks[None]):
+        async def on_agent_end(
+            self, context: AgentHookContext[None], agent: Agent[None], output: object
+        ) -> None:
+            agent.instructions = unexpected_setup
+            updates.add_input("Correction")
+
+    model = DeferredModel([[get_text_message("Original answer")]])
+    result = await _run(Agent(name="Worker", model=model), updates, stream, hooks=Hooks())
+
+    assert result.final_output == "Original answer"
+    assert len(model.calls) == 1
+    assert updates.take_pending_input() == ["Correction"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_live_followup_uses_the_model_selected_during_turn_setup(stream: bool) -> None:
+    updates = RunInputQueue()
+
+    class DeferredModel(ScriptedModel):
+        def get_live_input_mode(self) -> Literal["defer"]:
+            return "defer"
+
+    deferred_model = DeferredModel([])
+
+    def select_model(context: RunContextWrapper[None], agent: Agent[None]) -> str:
+        agent.model = deferred_model
+        return "Instructions for the next turn"
+
+    class Hooks(RunHooks[None]):
+        async def on_agent_end(
+            self, context: AgentHookContext[None], agent: Agent[None], output: object
+        ) -> None:
+            agent.instructions = select_model
+            updates.add_input("Correction")
+
+    model = ScriptedModel(
+        [[get_text_message("Original answer")], [get_text_message("Unsolicited answer")]]
+    )
+    result = await _run(Agent(name="Worker", model=model), updates, stream, hooks=Hooks())
+
+    assert result.final_output == "Original answer"
+    assert len(model.calls) == 1
+    assert not deferred_model.calls
+    assert updates.take_pending_input() == ["Correction"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("named", [False, True])
 async def test_handoff_uses_receiving_model_to_admit_live_input(stream: bool, named: bool) -> None:
     updates = RunInputQueue()
@@ -1901,8 +2025,13 @@ async def test_cancel_after_streamed_answer_leaves_update_in_queue() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("during", ["guardrail", "session_write"])
-async def test_cancel_during_live_input_preserves_one_message_for_resume(during: str) -> None:
+@pytest.mark.parametrize(
+    ("during", "mode"),
+    [("guardrail", "after_turn"), ("guardrail", "immediate"), ("session_write", "after_turn")],
+)
+async def test_cancel_during_live_input_preserves_one_message_for_resume(
+    during: str, mode: Literal["after_turn", "immediate"]
+) -> None:
     updates = RunInputQueue()
     blocked = asyncio.Event()
     resume = asyncio.Event()
@@ -1943,7 +2072,7 @@ async def test_cancel_during_live_input_preserves_one_message_for_resume(during:
     consumer = asyncio.create_task(drain())
     try:
         await asyncio.wait_for(blocked.wait(), timeout=2)
-        result.cancel(mode="after_turn")
+        result.cancel(mode=mode)
     finally:
         resume.set()
         await asyncio.wait_for(consumer, timeout=2)
@@ -1954,6 +2083,10 @@ async def test_cancel_during_live_input_preserves_one_message_for_resume(during:
     assert updates.pending_input == (["Later"] if during == "guardrail" else [])
     assert (await session.get_items()).count(message) == int(during == "session_write")
     state = await RunState.from_string(agent, result.to_state().to_string())
+    if during == "guardrail":
+        assert result.final_output == ("First" if mode == "after_turn" else None)
+        with pytest.raises(UserError, match="terminal RunState"):
+            state.add_input("Must use the queue")
     finished = await _run(agent, updates, False, state, session=session)
     assert finished.final_output == "Second" and not updates.pending_input
     assert model.calls[-1].input[-1] == message and model.calls[-1].input.count(message) == 1

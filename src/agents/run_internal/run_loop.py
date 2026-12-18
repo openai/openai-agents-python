@@ -245,6 +245,7 @@ from .turn_preparation import (
     get_all_tools,
     get_handoffs,
     get_model,
+    get_model_selection,
     get_model_settings,
     get_output_schema,
     maybe_filter_model_input,
@@ -309,7 +310,7 @@ __all__ = [
     "validate_run_hooks",
     "check_pending_input",
     "cleanup_models_after_run",
-    "continue_with_live_input",
+    "prepare_live_followup",
     "finalize_max_turns_handler_output",
     "maybe_filter_model_input",
     "run_input_guardrails_with_queue",
@@ -675,14 +676,27 @@ async def check_pending_input(
     original_input: str | list[TResponseInputItem],
     hooks: RunHooks[TContext],
     should_run_agent_start_hooks: bool,
+    require_live_input: bool = False,
 ) -> _PreparedTurn | None:
     """Check the live batch with the model that will receive it, then run input guardrails."""
     agent = bindings.public_agent
     messages = queue.pending_input if queue is not None else []
+    model = None
+    probed_selection = None
+    probed_provider = None
+    if require_live_input:
+        if not messages:
+            return None
+        # A finished answer needs no turn setup unless its receiver can take live text.
+        probed_selection = get_model_selection(bindings.execution_agent, run_config)
+        probed_provider = run_config.model_provider
+        model = get_model(bindings.execution_agent, run_config)
+        tool_use_tracker.record_model(model)
+        if model.get_live_input_mode() == "defer":
+            return None
     turn = None
     if messages:
-        # A handoff or start hook may change the model. Ask the receiver before
-        # persisting any live text, then reuse this preparation for dispatch.
+        # Required turns still run handoff and start setup before selecting a model.
         turn = await _prepare_turn(
             bindings,
             original_input,
@@ -693,13 +707,23 @@ async def check_pending_input(
             current_span,
             guardrail_sink if isinstance(guardrail_sink, RunResultStreaming) else None,
         )
-        turn.model = get_model(bindings.execution_agent, run_config)
-        tool_use_tracker.record_model(turn.model)
-        if turn.model.get_live_input_mode() == "defer":
+        selection = get_model_selection(bindings.execution_agent, run_config)
+        same_selection = selection is probed_selection or (
+            isinstance(selection, str)
+            and isinstance(probed_selection, str)
+            and selection == probed_selection
+        )
+        if model is None or not same_selection or run_config.model_provider is not probed_provider:
+            model = get_model(bindings.execution_agent, run_config)
+            tool_use_tracker.record_model(model)
+        turn.model = model
+        if model.get_live_input_mode() == "defer":
             messages = []
+    if require_live_input and not messages:
+        return None
     if not messages and not run_state._pending_input:
         return turn
-    if run_state._current_step is None:
+    if not require_live_input and run_state._current_step is None:
         run_state._current_step = NextStepRunAgain()
     pending = run_state.pending_input
     for text in messages:
@@ -716,7 +740,12 @@ async def check_pending_input(
             if tripwire is not None:
                 raise guardrail_sink._input_guardrail_tripwire(tripwire)
             if guardrail_sink._cancel_mode != "none":
-                return turn
+                return None if require_live_input else turn
+    except Exception:
+        if require_live_input:
+            # A rejected batch can be corrected and retried. Cancellation leaves the answer final.
+            run_state._current_step = NextStepRunAgain()
+        raise
     finally:
         run_state._input_guardrail_results = list(
             guardrail_sink
@@ -724,6 +753,8 @@ async def check_pending_input(
             else guardrail_sink.input_guardrail_results
         )
     if queue is not None and messages:
+        if require_live_input:
+            run_state._current_step = NextStepRunAgain()
         for text in messages:
             run_state.add_input(text)
         # Producers may have appended more messages during the checks.
@@ -731,23 +762,49 @@ async def check_pending_input(
     return turn
 
 
-def continue_with_live_input(
-    run_state: RunState[Any] | None,
+async def prepare_live_followup(
+    run_state: RunState[TContext] | None,
     current_turn: int,
     queue: RunInputQueue | None,
     output_guardrail_results: list[OutputGuardrailResult],
-) -> bool:
-    """Decide after end hooks, output guardrails and persistence have all succeeded."""
+    *,
+    bindings: AgentBindings[TContext],
+    run_config: RunConfig,
+    context_wrapper: RunContextWrapper[TContext],
+    guardrail_sink: list[InputGuardrailResult] | RunResultStreaming,
+    tool_use_tracker: AgentToolUseTracker,
+    current_span: Span[AgentSpanData] | None,
+    original_input: str | list[TResponseInputItem],
+    hooks: RunHooks[TContext],
+    should_run_agent_start_hooks: bool,
+) -> _PreparedTurn | None:
+    """Reopen a completed answer only for text the receiving model can accept."""
     if (
         queue is None
         or not queue._messages
         or run_state is None
         or (run_state._max_turns is not None and current_turn >= run_state._max_turns)
     ):
-        return False
+        return None
+    if isinstance(guardrail_sink, RunResultStreaming):
+        await _wait_for_streamed_input_checks(guardrail_sink)
+        if guardrail_sink._cancel_mode != "none":
+            return None
     run_state._output_guardrail_results = list(output_guardrail_results)
-    run_state._current_step = NextStepRunAgain()
-    return True
+    return await check_pending_input(
+        bindings,
+        run_config,
+        run_state,
+        context_wrapper,
+        guardrail_sink,
+        queue,
+        tool_use_tracker,
+        current_span,
+        original_input=original_input,
+        hooks=hooks,
+        should_run_agent_start_hooks=should_run_agent_start_hooks,
+        require_live_input=True,
+    )
 
 
 async def _wait_for_streamed_input_checks(streamed_result: RunResultStreaming) -> None:
@@ -804,15 +861,15 @@ async def _finalize_streamed_final_output(
     on_persisted_after_guardrails: Callable[[bool], None] | None = None,
     stream_items_after_guardrails: bool = False,
     retry_on_guardrail_error: bool = False,
-    followup_queue: RunInputQueue | None = None,
+    prepare_followup: Callable[[], Awaitable[_PreparedTurn | None]] | None = None,
     publish_history: bool = False,
-) -> bool:
-    """Finish this answer and return whether a live message requires another turn."""
+) -> _PreparedTurn | None:
+    """Finish this answer or return a prepared turn for admitted live input."""
     output_guardrail_result_start = len(streamed_result.output_guardrail_results)
     # A limit-handler answer must not release a previously withheld response.
     response_state = streamed_result._state if model_response is not None else None
-    streamed_result._live_output_unverified = followup_queue is not None and _has_output_guardrails(
-        agent, run_config
+    streamed_result._live_output_unverified = (
+        prepare_followup is not None and _has_output_guardrails(agent, run_config)
     )
     redacted_persistence_error: BaseException | None = None
     try:
@@ -886,7 +943,7 @@ async def _finalize_streamed_final_output(
                     streamed_result._stored_failure_stage = None
                     streamed_result.is_complete = True
                     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
-                    return False
+                    return None
                 raise safe_error from None
         raise
     except Exception as guardrail_error:
@@ -918,9 +975,9 @@ async def _finalize_streamed_final_output(
                     streamed_result._stored_failure_stage = None
                     streamed_result.is_complete = True
                     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
-                    return False
+                    return None
                 if isinstance(safe_persistence_error, asyncio.CancelledError):
-                    return False
+                    return None
                 redacted_persistence_error = safe_persistence_error
             if (
                 isinstance(persistence_error, asyncio.CancelledError)
@@ -968,7 +1025,7 @@ async def _finalize_streamed_final_output(
             streamed_result._stored_failure_stage = None
             streamed_result.is_complete = True
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
-            return False
+            return None
     # The append and any post-append maintenance both succeeded, so the turn is durable and the
     # state is open again.
     if streamed_result._state is not None:
@@ -978,27 +1035,23 @@ async def _finalize_streamed_final_output(
         _record_streamed_turn(streamed_result, processed_response)
     if stream_items_after_guardrails:
         stream_step_items_to_queue(items, streamed_result._event_queue)
-    if followup_queue is not None:
+    if prepare_followup is not None:
         # A consumer can cancel while handling this answer. Close the committed turn
         # first, then reopen it only if a queued update actually starts another turn.
         if streamed_result._state is not None:
             streamed_result._state._current_step = None
         await streamed_result._wait_for_turn_event_consumption()
-        if streamed_result._cancel_mode == "none" and continue_with_live_input(
-            streamed_result._state,
-            streamed_result.current_turn,
-            followup_queue,
-            streamed_result.output_guardrail_results,
-        ):
-            await _wait_for_streamed_input_checks(streamed_result)
-            return True
+        if streamed_result._cancel_mode == "none":
+            followup = await prepare_followup()
+            if followup is not None:
+                return followup
     streamed_result.final_output = output
     if on_persisted_after_guardrails is not None:
         on_persisted_after_guardrails(True)
     streamed_result.is_complete = True
 
     streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
-    return False
+    return None
 
 
 def _safe_redacted_persistence_leaf_error(error: BaseException) -> BaseException:
@@ -1618,10 +1671,32 @@ async def start_streaming(
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
         raise
 
+    async def _prepare_followup() -> _PreparedTurn | None:
+        nonlocal steer
+        # A steer during admission can still supersede this prepared turn.
+        if input_queue is not None:
+            steer = input_queue._steering
+        return await prepare_live_followup(
+            run_state,
+            current_turn,
+            input_queue,
+            streamed_result.output_guardrail_results,
+            bindings=current_bindings,
+            run_config=run_config,
+            context_wrapper=context_wrapper,
+            guardrail_sink=streamed_result,
+            tool_use_tracker=tool_use_tracker,
+            current_span=current_span,
+            original_input=streamed_result.input,
+            hooks=hooks,
+            should_run_agent_start_hooks=should_run_agent_start_hooks,
+        )
+
+    prepared_followup: _PreparedTurn | None = None
     initial_request = not is_resumed_state
     try:
         while True:
-            if not initial_request and input_queue is not None:
+            if not initial_request and input_queue is not None and prepared_followup is None:
                 steer = input_queue._steering
             validate_output_guardrails_with_server_managed_conversation(
                 current_agent,
@@ -1925,13 +2000,13 @@ async def start_streaming(
                             if turn_result.processed_response is not None
                             else run_state._last_processed_response
                         )
-                        followup = await _finalize_streamed_final_output(
+                        prepared_followup = await _finalize_streamed_final_output(
                             streamed_result=streamed_result,
                             agent=current_agent,
                             run_config=run_config,
                             output=turn_result.next_step.output,
-                            followup_queue=input_queue
-                            if turn_result.next_step.accepts_followup
+                            prepare_followup=_prepare_followup
+                            if input_queue is not None and turn_result.next_step.accepts_followup
                             else None,
                             context_wrapper=context_wrapper,
                             save_items=_save_resumed_items,
@@ -1961,7 +2036,7 @@ async def start_streaming(
                         streamed_result.tool_output_guardrail_results.extend(
                             turn_result.tool_output_guardrail_results
                         )
-                        if followup:
+                        if prepared_followup is not None:
                             continue
                         if session is None:
                             # A detached final output has no Session to settle against
@@ -1990,9 +2065,10 @@ async def start_streaming(
             if _stop_before_next_turn(streamed_result):
                 break
 
-            prepared_turn = None
+            prepared_turn = prepared_followup
+            prepared_followup = None
             admit_input = input_queue is None or max_turns is None or current_turn < max_turns
-            if run_state is not None and admit_input:
+            if run_state is not None and admit_input and prepared_turn is None:
                 prepared_turn = await check_pending_input(
                     current_bindings,
                     run_config,
@@ -2525,14 +2601,14 @@ async def start_streaming(
                     if await _wait_for_streamed_turn_events_and_stop_if_cancelled(streamed_result):
                         break
                 elif isinstance(turn_result.next_step, NextStepFinalOutput):
-                    followup = await _finalize_streamed_final_output(
+                    prepared_followup = await _finalize_streamed_final_output(
                         streamed_result=streamed_result,
                         agent=current_agent,
                         run_config=run_config,
                         output=turn_result.next_step.output,
                         publish_history=publish_history,
-                        followup_queue=input_queue
-                        if turn_result.next_step.accepts_followup
+                        prepare_followup=_prepare_followup
+                        if input_queue is not None and turn_result.next_step.accepts_followup
                         else None,
                         context_wrapper=context_wrapper,
                         save_items=_save_stream_items_with_count,
@@ -2545,7 +2621,7 @@ async def start_streaming(
                     )
                     if streamed_result._stored_exception is not None:
                         break
-                    if followup:
+                    if prepared_followup is not None:
                         continue
                     if session is None:
                         # A detached completion has no Session to settle against and

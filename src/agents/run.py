@@ -131,14 +131,15 @@ from .run_internal.oai_conversation import OpenAIServerConversationTracker
 from .run_internal.prompt_cache_key import PromptCacheKeyResolver
 from .run_internal.run_grouping import resolve_run_grouping_id
 from .run_internal.run_loop import (
+    _PreparedTurn,
     _safe_redacted_persistence_error,
     _ToolTaskCancellation,
     check_pending_input,
     cleanup_models_after_run,
-    continue_with_live_input,
     finalize_max_turns_handler_output,
     get_output_schema,
     handoff_input_check,
+    prepare_live_followup,
     preserve_tool_task_cancellation,
     resolve_interrupted_turn,
     run_input_guardrails,
@@ -1161,10 +1162,36 @@ class AgentRunner:
                     current_task_span.finish(reset_current=True)
                 raise
 
+            async def _prepare_followup() -> _PreparedTurn | None:
+                nonlocal steer
+                # A steer during admission can still supersede this prepared turn.
+                if input_queue is not None:
+                    steer = input_queue._steering
+                return await prepare_live_followup(
+                    run_state,
+                    current_turn,
+                    input_queue,
+                    output_guardrail_results,
+                    bindings=current_bindings,
+                    run_config=run_config,
+                    context_wrapper=context_wrapper,
+                    guardrail_sink=input_guardrail_results,
+                    tool_use_tracker=tool_use_tracker,
+                    current_span=current_span,
+                    original_input=original_input,
+                    hooks=hooks,
+                    should_run_agent_start_hooks=should_run_agent_start_hooks,
+                )
+
+            prepared_followup: _PreparedTurn | None = None
             initial_request = not is_resumed_state
             try:
                 while True:
-                    if not initial_request and input_queue is not None:
+                    if (
+                        not initial_request
+                        and input_queue is not None
+                        and prepared_followup is None
+                    ):
                         steer = input_queue._steering
                     validate_output_guardrails_with_server_managed_conversation(
                         current_agent,
@@ -1642,13 +1669,10 @@ class AgentRunner:
                                 # so the turn is durable and the state is open again.
                                 if run_state is not None:
                                     run_state._terminal_unrecoverable = False
-                                if continue_with_live_input(
-                                    run_state,
-                                    current_turn,
-                                    input_queue if turn_result.next_step.accepts_followup else None,
-                                    output_guardrail_results,
-                                ):
-                                    continue
+                                if turn_result.next_step.accepts_followup:
+                                    prepared_followup = await _prepare_followup()
+                                    if prepared_followup is not None:
+                                        continue
                                 if session is None:
                                     take_held_session_write(run_state)
                                 current_step = getattr(run_state, "_current_step", None)
@@ -1696,26 +1720,28 @@ class AgentRunner:
 
                             continue
 
-                    prepared_turn = None
+                    prepared_turn = prepared_followup
+                    prepared_followup = None
                     admit_input = (
                         input_queue is None or max_turns is None or current_turn < max_turns
                     )
                     if run_state is not None and admit_input:
                         if run_state._current_step is None:
                             run_state._current_step = NextStepRunAgain()
-                        prepared_turn = await check_pending_input(
-                            current_bindings,
-                            run_config,
-                            run_state,
-                            context_wrapper,
-                            input_guardrail_results,
-                            None if initial_request else input_queue,
-                            tool_use_tracker,
-                            current_span,
-                            original_input=original_input,
-                            hooks=hooks,
-                            should_run_agent_start_hooks=should_run_agent_start_hooks,
-                        )
+                        if prepared_turn is None:
+                            prepared_turn = await check_pending_input(
+                                current_bindings,
+                                run_config,
+                                run_state,
+                                context_wrapper,
+                                input_guardrail_results,
+                                None if initial_request else input_queue,
+                                tool_use_tracker,
+                                current_span,
+                                original_input=original_input,
+                                hooks=hooks,
+                                should_run_agent_start_hooks=should_run_agent_start_hooks,
+                            )
                         if run_state.checkpoint_reason and (
                             max_turns is None or current_turn < max_turns
                         ):
@@ -2461,13 +2487,10 @@ class AgentRunner:
 
                             if publish_history:
                                 _record_turn(turn_result)
-                            if continue_with_live_input(
-                                run_state,
-                                current_turn,
-                                input_queue if turn_result.next_step.accepts_followup else None,
-                                output_guardrail_results,
-                            ):
-                                continue
+                            if turn_result.next_step.accepts_followup:
+                                prepared_followup = await _prepare_followup()
+                                if prepared_followup is not None:
+                                    continue
 
                             if session is None and run_state is not None:
                                 # A detached completion has no Session to settle against
