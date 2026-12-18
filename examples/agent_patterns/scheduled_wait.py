@@ -8,7 +8,7 @@ Your application owns the clock and scheduler. Store each ScheduledWait on the s
 
 When a timer fires or a user sends a message, check the owner and claim the wait in one transaction. An early timer leaves the record in place and sets a new timer for the original deadline.
 
-Only the worker that claims the wait should call prepare_resume. Run the returned state with the original guardrails, hooks and session.
+Only the worker that claims the wait should call prepare_resume. Run the returned state with the original guardrails, hooks and session. In production, keep the wait recoverable until you save the resumed result. If a guardrail rejects an early message, release the claim and re-arm the original timer.
 """
 
 import asyncio
@@ -91,7 +91,7 @@ def claim_wait(
 ) -> ScheduledWait | None:
     """Claim a wait by authenticated owner and unique wait ID only when due or interrupted.
 
-    These dictionaries simulate one transaction on a single event loop. Use shared, durable storage and an atomic conditional claim across workers.
+    This in-memory demo removes the record when it claims the wait. Across workers, use an atomic claim in shared, durable storage and keep the record until you save the resumed result.
     """
     saved = records.get(key)
     if saved is None:
