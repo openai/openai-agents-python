@@ -292,7 +292,7 @@ async def test_steer_preserves_a_ready_adapter_checkpoint(reply: str, order: str
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply", ["ordinary", "incomplete", "mismatched"])
 async def test_steer_preserves_the_native_deadline_decision(reply: str) -> None:
-    from tests.test_persistent_reasoning import _expired, _reply
+    from tests.test_persistent_reasoning import _NATIVE, _expired, _reply
 
     updates = RunInputQueue()
     requests = 0
@@ -319,7 +319,7 @@ async def test_steer_preserves_the_native_deadline_decision(reply: str) -> None:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(store=False, persistent_reasoning=True),
+            model_settings=ModelSettings(store=False, reasoning=_NATIVE),
         )
         if reply == "mismatched":
             with pytest.raises(ModelBehaviorError, match="response.completed"):
