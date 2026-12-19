@@ -315,12 +315,10 @@ class _ResumePlan:
             )
             answered = invocation is not None and invocation.completed
             pending = peek_agent_tool_run_result(call, scope_id=scope)
-            if pending is None and not answered and result is None and child.parked is not None:
-                pending = child.parked
+            parked = child.parked if not answered and result is None else None
+            if pending is None and parked is not None:
+                pending = parked
                 record_agent_tool_run_result(call, pending, scope_id=scope)
-                # The parent is still waiting even if its stream callback was cancelled.
-                if self.executions is not None:
-                    self.executions.record(call, "awaiting_approval")
             if isinstance(pending, _AgentToolResumeCheckpoint) and pending.continuation != "spent":
                 step = pending.state._current_step
                 current = step.interruptions if isinstance(step, NextStepInterruption) else []
@@ -331,6 +329,10 @@ class _ResumePlan:
             else:
                 current = []
                 missing |= not answered
+            # A cancelled reporter can leave a new question on either a first result
+            # or a resumed checkpoint. Only this dispatch can supply a parked result.
+            if current and parked is not None and self.executions is not None:
+                self.executions.record(call, "awaiting_approval")
             previous = self._from_child.pop(call.call_id, set())
             if current and (outer := self.local_requests.get(call.call_id)) is not None:
                 # The first child question supersedes the authorization to start this delegate.

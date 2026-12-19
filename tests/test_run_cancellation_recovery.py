@@ -1261,7 +1261,10 @@ async def test_a_timeout_after_payment_reports_what_the_customer_should_do(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True])
-async def test_first_child_approval_survives_a_cancelled_stream_reporter(streamed: bool) -> None:
+@pytest.mark.parametrize("resumed", [False, True], ids=["first-question", "next-question"])
+async def test_child_approval_survives_a_cancelled_stream_reporter(
+    streamed: bool, resumed: bool
+) -> None:
     released = asyncio.Event()
     actions: list[str] = []
 
@@ -1271,16 +1274,20 @@ async def test_first_child_approval_survives_a_cancelled_stream_reporter(streame
             released.set()
 
     async def report(event: Any) -> None:
-        if not actions:
+        if cancel_report:
             await released.wait()
             actions.append("offline")
             raise asyncio.CancelledError
 
+    cancel_report = False
     desk = _department("billing", actions)
     model = DeskModel([[function_call("submit", {}, call_id="payment")]])
+    if resumed:
+        model.enqueue([function_call("submit", {}, call_id="second")])
+        desk.tool_use_behavior = "run_llm_again"
     desk.model = model
     ask = desk.as_tool(
-        "ask", "Ask.", needs_approval=True, on_stream=report, failure_error_function=None
+        "ask", "Ask.", needs_approval=not resumed, on_stream=report, failure_error_function=None
     )
     parent = Agent(
         name="parent",
@@ -1289,6 +1296,10 @@ async def test_first_child_approval_survives_a_cancelled_stream_reporter(streame
         model=ScriptedModel([[function_call("ask", {"input": "go"}, call_id="a")]]),
     )
     pending = await Runner.run(parent, "go")
+    if resumed:
+        assert pending.interruptions[0].call_id == "payment"
+        released.clear()
+    cancel_report = True
     state = pending.to_state()
     state.approve(pending.interruptions[0])
     if streamed:
@@ -1313,14 +1324,20 @@ async def test_first_child_approval_survives_a_cancelled_stream_reporter(streame
         async for _ in stream.stream_events():
             pass
     assert get_tool_executions(stream) == (ToolExecutionRecord("a", "ask", "awaiting_approval"),)
-    assert actions == ["offline"]
+    cancel_report = False
+    before = ["billing", "offline"] if resumed else ["offline"]
+    assert actions == before
     (question,) = state.get_interruptions()
     assert question.agent is desk and question.tool_name == "submit"
+    assert question.call_id == ("second" if resumed else "payment")
     assert state.get_blocked_tool_approval_call_id(question) is None
+    desk.tool_use_behavior = "stop_on_first_tool"
     state.approve(question)
-    assert (await Runner.run(parent, state)).final_output == "submitted"
-    assert actions == ["offline", "billing"]
-    assert len(model.calls) == 1
+    done = await Runner.run(parent, state)
+    assert done.final_output == "submitted"
+    assert get_tool_executions(done) == (ToolExecutionRecord("a", "ask", "succeeded"),)
+    assert actions == [*before, "billing"]
+    assert len(model.calls) == (2 if resumed else 1)
 
 
 @pytest.mark.asyncio
