@@ -28,8 +28,8 @@ def control_deadline(monkeypatch: pytest.MonkeyPatch) -> Callable[[], None]:
 
     def schedule(delay: float, callback: Any, *args: Any, **kwargs: Any) -> asyncio.TimerHandle:
         handle = call_later(delay, callback, *args, **kwargs)
-        # An absolute deadline deducts setup time before scheduling the timer.
-        if 122 < delay <= 123:
+        # Elapsed setup time and clock rounding can shift the 123-second timer.
+        if 122 < delay < 124:
 
             def fire() -> None:
                 if not handle.cancelled():
