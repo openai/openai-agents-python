@@ -5,7 +5,7 @@ Use `minimal/` to check earlier schema versions and `features/` to check the beh
 Regenerate the feature corpus from the recorded historical source trees with:
 
 ```bash
-UV_DEFAULT_INDEX=https://pypi.org/simple uv run python tests/fixtures/run_state/generate_corpus.py
+uv run python tests/fixtures/run_state/generate_corpus.py
 ```
 
 The generator extracts each recorded commit with `git archive` and runs that commit's writer in a fresh locked environment. It does not import the current checkout.

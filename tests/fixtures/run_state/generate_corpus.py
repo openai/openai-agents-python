@@ -783,7 +783,6 @@ def _generate(scenario: Scenario) -> dict[str, object]:
         tree = Path(temp)
         _extract(scenario.commit, tree)
         env = dict(os.environ)
-        env["UV_DEFAULT_INDEX"] = "https://pypi.org/simple"
         for variable in (
             "ALL_PROXY",
             "HTTP_PROXY",
