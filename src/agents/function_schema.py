@@ -10,7 +10,7 @@ from typing import Annotated, Any, Literal, cast, get_args, get_origin, get_type
 
 # griffelib exposes the `griffe` package at runtime but currently does not ship typing markers.
 from griffe import Docstring, DocstringSectionKind  # type: ignore[import-untyped]
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, create_model
 from pydantic.fields import FieldInfo
 
 from .exceptions import ModelBehaviorError, UserError
@@ -552,6 +552,19 @@ def _build_function_schema(
                     ann,
                     Field(default=default, description=field_description),
                 )
+
+            field = fields[name][1]
+            alias = field.validation_alias
+            if strict_json_schema and isinstance(alias, AliasPath):
+                # The schema advertises the parameter name for a single path. Prefer
+                # that key over sibling values, but keep a nested form under the
+                # same key usable. Leave explicit AliasChoices in their declared order.
+                choices = (
+                    AliasChoices(alias, name)
+                    if alias.path[0] == name
+                    else AliasChoices(name, alias)
+                )
+                fields[name] = (ann, FieldInfo.merge_field_infos(field, validation_alias=choices))
 
     # 3. Dynamically build a Pydantic model
     dynamic_model = create_model(
