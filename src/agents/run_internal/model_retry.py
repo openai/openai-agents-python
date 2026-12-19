@@ -49,7 +49,7 @@ from .run_cancellation import (
     _invoke_if_active,
     _raise_if_stopped,
     _recovery_stopped,
-    _stop_requested,
+    _stop_source,
     _stop_task,
 )
 
@@ -272,28 +272,6 @@ async def _sleep_for_retry(
     await asyncio.sleep(max(0.0, deadline - loop.time()))
 
 
-async def _drain_model_attempt_task(
-    task: asyncio.Future[Any], steer_deadline: float | None, *, timed_out: bool
-) -> None:
-    """Wait for a cancelled model task without letting its outcome replace cancellation."""
-    if timed_out:
-        # Keep the grace turn inside the shielded drain. Even if the caller cancels now,
-        # interrupt cleanup that remains blocked after the attempt deadline.
-        await asyncio.sleep(0)
-        if not task.done() and not _stop_requested():
-            _stop_task(task, interrupt="deadline")
-    try:
-        # Steering must not disable the attempt limit or give cleanup a fresh timeout.
-        if steer_deadline is not None:
-            await _wait_for_model_result(task, None, _remaining_time(steer_deadline))
-            if not task.done() and not _stop_requested():
-                _stop_task(task, interrupt="deadline")
-        await task
-    except BaseException:
-        # The owner can still inspect the settled task for reported usage.
-        pass
-
-
 async def _await_cleanup_ignoring_cancellation(
     cleanup_task: asyncio.Task[None],
 ) -> None:
@@ -315,9 +293,29 @@ async def _cancel_and_drain_model_attempt_task(
     if timeout_error is not None:
         mark_model_timeout_task(task, timeout_error)
     _stop_task(task)
-    cleanup_task = asyncio.create_task(
-        _drain_model_attempt_task(task, steer_deadline, timed_out=timeout_error is not None)
-    )
+    # The shielded drain runs in a separate task. Observe the caller's live
+    # stop source so an enclosing cancellation can protect provider cleanup.
+    source = _stop_source()
+
+    async def drain() -> None:
+        if timeout_error is not None:
+            # Give the attempt one turn to enter cleanup before enforcing its deadline.
+            await asyncio.sleep(0)
+        elif steer_deadline is not None:
+            await _wait_for_model_result(task, None, _remaining_time(steer_deadline))
+        if (
+            (timeout_error is not None or steer_deadline is not None)
+            and not task.done()
+            and (source is None or not source.cancelled)
+        ):
+            _stop_task(task, interrupt="deadline")
+        try:
+            await task
+        except BaseException:
+            # The owner can still inspect the settled task for reported usage.
+            pass
+
+    cleanup_task = asyncio.create_task(drain())
     try:
         return await asyncio.shield(cleanup_task)
     except asyncio.CancelledError:
