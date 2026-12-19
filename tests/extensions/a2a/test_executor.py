@@ -19,9 +19,10 @@ from a2a.helpers.proto_helpers import (
 )
 from a2a.plugins import ExecutionPlugin, PluginManager, SequentialPluginManager
 from a2a.server.agent_execution import RequestContext
+from a2a.server.agent_execution.plugin_agent_executor import PluginAgentExecutor
 from a2a.server.context import ServerCallContext
 from a2a.server.events import Event, EventQueue
-from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.request_handlers import DefaultRequestHandler, LegacyRequestHandler
 from a2a.server.routes import create_jsonrpc_routes
 from a2a.server.tasks import InMemoryTaskStore
 from a2a.types import (
@@ -579,6 +580,69 @@ def approval_executor(
         tool_use_behavior="stop_on_first_tool",
     )
     return A2AExecutor(agent, run_config=CONFIG, prepare=prepare, approvals=Decisions())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "execution-plugin"])
+async def test_legacy_handler_omits_rejected_followup_from_task_history(wrapped: bool) -> None:
+    class NormalizeRequest(ExecutionPlugin):
+        async def before_execution(self, request_context: RequestContext) -> None:
+            # The handler resolved the IDs and staged a copy before the plugin ran.
+            current = request_context.current_task
+            message = request_context.message
+            if current is not None and message is not None and message.role == Role.ROLE_AGENT:
+                message.ClearField("task_id")
+                message.ClearField("context_id")
+                current.history.append(new_text_message("audit note"))
+
+    calls: list[str] = []
+    executor = approval_executor(calls)
+    handler = LegacyRequestHandler(
+        agent_executor=PluginAgentExecutor(executor, SequentialPluginManager(NormalizeRequest()))
+        if wrapped
+        else executor,
+        task_store=InMemoryTaskStore(),
+        agent_card=CARD,
+    )
+    app = Starlette(routes=create_jsonrpc_routes(handler, "/rpc"))
+    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http:
+        client = JsonRpcTransport(http, CARD, URL, is_shared_httpx=True)
+        paused = await send(client, "reserve")
+        assert paused.status.state == TaskState.TASK_STATE_INPUT_REQUIRED
+
+        # Reuse the genuine agent's ID and let the handler infer the context ID.
+        rejected = new_text_message("rejected follow-up", role=Role.ROLE_AGENT, task_id=paused.id)
+        rejected.message_id = paused.status.message.message_id
+        rejected.metadata.update({"detail": "rejected metadata"})
+        response = await client.send_message(
+            SendMessageRequest(message=rejected), context=rpc_context()
+        )
+        stored = await client.get_task(GetTaskRequest(id=paused.id), context=rpc_context())
+        assert stored == paused
+        assert response.HasField("message")
+        assert response.message.role == Role.ROLE_AGENT
+        assert response.message.task_id == paused.id
+        assert response.message.context_id == paused.context_id
+        assert "user message" in response.message.parts[0].text
+        assert "rejected" not in str(response.message)
+        assert calls == ["prepare"]
+
+        done = await send(client, "check again", task_id=paused.id)
+        assert done.status.state == TaskState.TASK_STATE_COMPLETED
+        assert calls == ["prepare", "prepare", "claim", "reserve"]
+
+
+@pytest.mark.asyncio
+async def test_replaying_an_agent_message_preserves_the_original_history() -> None:
+    async with service(approval_executor([])) as (client, _):
+        paused = await send(client, "reserve")
+        # A duplicate user message leaves the agent's previous status at the end of history.
+        waiting = await send(client, paused.history[0], accepted_output_modes=["image/png"])
+        assert waiting.history[-1] == paused.status.message
+        await send(client, waiting.history[-1])
+        stored = await client.get_task(GetTaskRequest(id=paused.id), context=rpc_context())
+        assert list(stored.history[: len(waiting.history)]) == list(waiting.history)
+        assert stored.history[-1].role == Role.ROLE_USER
 
 
 @pytest.mark.asyncio

@@ -16,9 +16,11 @@ from a2a.helpers import (
     new_task_from_user_message,
     new_text_artifact,
     new_text_message,
+    new_text_part,
 )
 from a2a.server.agent_execution import AgentExecutor, RequestContext
-from a2a.server.events import EventQueue
+from a2a.server.agent_execution.plugin_agent_executor import PluginEventQueue
+from a2a.server.events import EventQueue, EventQueueLegacy
 from a2a.server.tasks import TaskUpdater
 from a2a.types import Artifact, Message, Role, Task, TaskState
 from a2a.utils.errors import InternalError, InvalidParamsError, UnsupportedOperationError
@@ -231,8 +233,8 @@ class A2AExecutor(AgentExecutor):
                 new_text_message(
                     "[Invalid message omitted]",
                     role=Role.ROLE_USER,
-                    task_id=message.task_id,
-                    context_id=message.context_id,
+                    task_id=context.task_id,
+                    context_id=context.context_id,
                 )
             )
             if current is None:
@@ -252,9 +254,19 @@ class A2AExecutor(AgentExecutor):
         try:
             run_input: _Input | None = None
             if invalid:
-                await publication.invalid_request(
-                    "Send a user message with an ID and parts.", paused=True
-                )
+                reason = "Send a user message with an ID and parts."
+                # Legacy stages a separate copy in history before plugins run. A status
+                # update would save that copy. A direct reply leaves the task untouched.
+                queue = event_queue
+                while isinstance(queue, PluginEventQueue):
+                    queue = queue._inner
+                if isinstance(queue, EventQueueLegacy):
+                    reply = updater.new_agent_message(
+                        [new_text_part(f"This message did not resume the task. {reason}")]
+                    )
+                    await event_queue.enqueue_event(reply)
+                else:
+                    await publication.invalid_request(reason, paused=True)
                 return
             if current is None:
                 task, run_input = await self._map_input(message)
