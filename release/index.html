@@ -1629,6 +1629,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#0280" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0.28.0
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#0220" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5239,6 +5250,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#0280" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0.28.0
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#0220" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5567,6 +5589,12 @@
 <li>Updates to beta features</li>
 </ul>
 <h2 id="breaking-change-changelog">Breaking change changelog</h2>
+<h3 id="0280">0.28.0</h3>
+<ul>
+<li>The SDK now requires version <code>3.48.0</code> or later of the <code>openai</code> Python package, below <code>4.0.0</code>.</li>
+<li><a href="../voice/pipeline/#configure-openai-speech-models">Voice pipelines</a> now use <code>gpt-realtime-2.1-mini</code> by default for speech synthesis. Check your voice and speed settings when upgrading.</li>
+<li><a href="../realtime/guide/#input-transcription-settings">Realtime sessions</a> now default to <code>gpt-live-transcribe</code> for input transcription.</li>
+</ul>
 <h3 id="0220">0.22.0</h3>
 <p>Version 0.22.0 tightens failure handling and data isolation for several existing APIs. Applications that construct <code>OpenAIProvider</code> with an explicit client and also pass <code>organization</code> or <code>project</code> to the provider must remove those duplicate arguments.</p>
 <p>Highlights:</p>
