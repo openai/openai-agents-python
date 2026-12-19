@@ -83,6 +83,12 @@ def test_parse_retry_after_numeric_and_http_date() -> None:
     assert _parse_retry_after("definitely not a date") is None
 
 
+def test_parse_retry_after_rejects_non_finite_values() -> None:
+    for value in ("inf", "-inf", "Infinity", "1e999", "nan"):
+        assert _parse_retry_after(value) is None, value
+        assert _parse_retry_after_ms(value) is None, value
+
+
 def test_get_retry_after_preserves_outer_exception_precedence() -> None:
     outer = _HeaderError("wrapped", headers={"retry-after": "2"})
     outer.__cause__ = _HeaderError("provider", headers={"retry-after-ms": "1500"})

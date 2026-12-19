@@ -1386,6 +1386,67 @@ async def test_get_response_with_retry_honors_explicit_false_provider_normalized
 
 
 @pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize(
+    "headers,policy,expected_delays",
+    [
+        ({"retry-after": "1e999"}, retry_policies.retry_after(), []),
+        ({"retry-after-ms": "Infinity"}, retry_policies.http_status([429]), [0.25]),
+        ({"retry-after-ms": "inf", "retry-after": "600"}, retry_policies.retry_after(), [600]),
+        (
+            {"retry-after-ms": "inf", "retry-after": "Thu, 01 Jan 999999999999 00:00:00 GMT"},
+            retry_policies.http_status([429]),
+            [0.25],
+        ),
+        (
+            {"retry-after-ms": "inf", "retry-after": "Mon, 01 Jan bad 00:00:00 -1999"},
+            retry_policies.http_status([429]),
+            [0.25],
+        ),
+    ],
+    ids=[
+        "no-hint",
+        "configured-backoff",
+        "fallback-to-seconds",
+        "invalid-fallback-date",
+        "invalid-timestamp",
+    ],
+)
+async def test_runner_ignores_non_finite_retry_headers(
+    monkeypatch, headers, policy, expected_delays
+) -> None:
+    sends = 0
+    delays: list[float] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        nonlocal sends
+        sends += 1
+        return httpx2.Response(429, headers=headers, json={"error": {"message": "rate limited"}})
+
+    async def record_delay(delay: float) -> None:
+        delays.append(delay)
+
+    # Keep the actual HTTP error and retry decision without waiting on the server's delay.
+    monkeypatch.setattr("agents.run_internal.model_retry._sleep_for_retry", record_delay)
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
+        client = AsyncOpenAI(api_key="test", max_retries=0, http_client=http_client)
+        agent = Agent(
+            name="test",
+            model=OpenAIResponsesModel("test-model", openai_client=client),
+            model_settings=ModelSettings(
+                retry=ModelRetrySettings(
+                    max_retries=1, policy=policy, backoff={"initial_delay": 0.25, "jitter": False}
+                )
+            ),
+        )
+        with pytest.raises(APIStatusError) as caught:
+            await Runner.run(agent, "start")
+    assert caught.value.status_code == 429
+    assert sends == 1 + len(expected_delays)
+    assert delays == expected_delays
+
+
+@pytest.mark.asyncio
 async def test_get_response_with_retry_honors_explicit_none_retry_after_override() -> None:
     calls = 0
 

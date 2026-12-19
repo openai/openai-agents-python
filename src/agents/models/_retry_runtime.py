@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -65,7 +66,7 @@ def parse_retry_after_ms(value: str | None) -> float | None:
         parsed = float(value) / 1000.0
     except ValueError:
         return None
-    return parsed if parsed >= 0 else None
+    return parsed if parsed >= 0 and math.isfinite(parsed) else None
 
 
 def parse_retry_after_value(value: str | None) -> float | None:
@@ -77,13 +78,13 @@ def parse_retry_after_value(value: str | None) -> float | None:
     except ValueError:
         parsed = None
     if parsed is not None:
-        return parsed if parsed >= 0 else None
+        return parsed if parsed >= 0 and math.isfinite(parsed) else None
 
     try:
-        retry_datetime = parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
+        retry_timestamp = parsedate_to_datetime(value).timestamp()
+    except (TypeError, ValueError, IndexError, OverflowError, OSError):
         return None
-    return max(retry_datetime.timestamp() - time.time(), 0.0)
+    return max(retry_timestamp - time.time(), 0.0)
 
 
 def get_retry_after(error: Exception) -> float | None:
