@@ -39,6 +39,7 @@ from .tool_planning import _dedupe_tool_call_items
 
 if TYPE_CHECKING:
     from ..tool import ComputerTool
+    from .tool_use_tracker import _ToolExecutions
 
 _T = TypeVar("_T")
 
@@ -252,6 +253,7 @@ class _ResumePlan:
         self.local_requests: dict[str, ToolApprovalItem] = {}
         self._from_child: dict[str, set[ToolApprovalItem]] = {}
         self.delegations: list[_Delegation] = []
+        self.executions: _ToolExecutions | None = None
 
     def retain_server_items(self, skipped: set[int]) -> None:
         # Keep the same validated prefix that the tool batch will return.
@@ -316,6 +318,9 @@ class _ResumePlan:
             if pending is None and not answered and result is None and child.parked is not None:
                 pending = child.parked
                 record_agent_tool_run_result(call, pending, scope_id=scope)
+                # The parent is still waiting even if its stream callback was cancelled.
+                if self.executions is not None:
+                    self.executions.record(call, "awaiting_approval")
             if isinstance(pending, _AgentToolResumeCheckpoint) and pending.continuation != "spent":
                 step = pending.state._current_step
                 current = step.interruptions if isinstance(step, NextStepInterruption) else []

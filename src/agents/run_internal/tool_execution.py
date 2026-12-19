@@ -2373,6 +2373,7 @@ class _FunctionToolBatchExecutor:
             and (plan := _resume_plan_for(self.context_wrapper)) is not None
         ):
             plan.retain_checks()
+            plan.executions = self.executions
 
         def begin_settlement() -> None:
             if not task_state.in_post_invoke_phase:

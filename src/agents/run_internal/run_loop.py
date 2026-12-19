@@ -2437,9 +2437,11 @@ async def start_streaming(
         if streamed_result._stored_exception is None:
             delivered = streamed_result
     finally:
-        if is_resumed_state and run_state is not None:
-            run_state._tool_executions = copy.copy(streamed_result._tool_executions)
-        await _join_owned_work(delivered, state=run_state)
+        try:
+            await _join_owned_work(delivered, state=run_state)
+        finally:
+            if is_resumed_state and run_state is not None:
+                run_state._tool_executions = copy.copy(streamed_result._tool_executions)
         await streamed_result._await_stream_release(
             _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
         )

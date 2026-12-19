@@ -2532,12 +2532,16 @@ class AgentRunner:
                         )
                 raise
             finally:
-                if is_resumed_state and run_state is not None:
-                    # A failed callback may leave an accepted output on this live checkpoint.
-                    run_state._tool_executions = _ToolExecutions(tool_use_tracker.executions)
                 with _preserve_run_failure(run_exception is not None):
                     try:
-                        await _join_owned_work(completed_result, state=run_state)
+                        try:
+                            await _join_owned_work(completed_result, state=run_state)
+                        finally:
+                            # Joining can recover an approval after a child callback fails.
+                            if is_resumed_state and run_state is not None:
+                                run_state._tool_executions = _ToolExecutions(
+                                    tool_use_tracker.executions
+                                )
                         await _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
 
                         async def enqueue_memory() -> None:

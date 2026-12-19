@@ -2735,6 +2735,9 @@ async def resolve_interrupted_turn(
             if call_id not in current_functions and call_id not in current_missing:
                 continue
             approval = function_approval_items_by_call_id.get(call_id)
+            if approval is None and retained_plan is not None:
+                # A sibling policy may have stopped planning after a new request was issued.
+                approval = retained_plan.local_requests.get(call_id)
             if approval is not None:
                 decision = _observed_approval_decision(context_wrapper, approval)
                 if decision is None:
