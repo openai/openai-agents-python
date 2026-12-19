@@ -25,7 +25,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
@@ -33,6 +33,7 @@ from typing import Any, Literal, TypeVar, cast
 import modal
 from modal.config import config as modal_config
 from modal.container_process import ContainerProcess
+from modal.stream_type import StreamType
 
 from ....logger import log_tool_action_warning
 from ....sandbox._mount_security import (
@@ -57,6 +58,7 @@ from ....sandbox.errors import (
 from ....sandbox.manifest import Manifest
 from ....sandbox.session import SandboxSession, SandboxSessionState
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
+from ....sandbox.session.bounded_read import collect_bounded
 from ....sandbox.session.dependencies import Dependencies
 from ....sandbox.session.manager import Instrumentation
 from ....sandbox.session.mount_lifecycle import (
@@ -1247,6 +1249,54 @@ class ModalSandboxSession(BaseSandboxSession):
                 ),
                 return_exceptions=True,
             )
+
+    async def _read_for_image(
+        self, path: Path, *, max_bytes: int, user: str | User | None = None
+    ) -> io.IOBase:
+        if (
+            self.read != ModalSandboxSession.read.__get__(self)
+            or self.exec != ModalSandboxSession.exec.__get__(self)
+            or self._exec_internal != ModalSandboxSession._exec_internal.__get__(self)
+        ):
+            return await super()._read_for_image(path, max_bytes=max_bytes, user=user)
+        if user is not None:
+            await self._check_read_with_exec(path, user=user)
+        workspace_path = await self._validate_path_access(path)
+        # Bound the producer where head -c is available. Minimal images can
+        # still use the ordinary cat command. Always bound the client stream.
+        cmd = self._prepare_exec_command(
+            "sh",
+            "-lc",
+            'if [ "$(printf ab | command -p head -c 1 2>/dev/null)" = a ]; then '
+            'command -p head -c "$2" "$1"; else exec cat -- "$1"; fi',
+            "sh",
+            sandbox_path_str(workspace_path),
+            str(max_bytes),
+            shell=False,
+            user=None,
+        )
+        await self._ensure_sandbox()
+        assert self._sandbox is not None
+        try:
+            # Keep the ordinary read's lack of an exec deadline. Modal reports
+            # a timed-out stdout iterator as EOF, even after a partial read.
+            proc = await self._sandbox.exec.aio(*cmd, text=False, stderr=StreamType.DEVNULL)
+            async with aclosing(proc.stdout) as stream:
+                payload = await collect_bounded(stream, max_bytes)
+            if len(payload) == max_bytes:
+                return io.BytesIO(payload)
+            code = await proc.wait.aio()
+        except Exception as error:
+            retryable, _ = _modal_provider_retryability(error)
+            raise WorkspaceArchiveReadError(path=workspace_path, retryable=retryable) from None
+        if code != 0:
+            await self._raise_read_error_from_exec(
+                path=posix_path_as_path(coerce_posix_path(path)),
+                workspace_path=workspace_path,
+                command=cmd,
+                result=ExecResult(stdout=b"", stderr=b"", exit_code=code),
+            )
+        return io.BytesIO(payload)
 
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         try:

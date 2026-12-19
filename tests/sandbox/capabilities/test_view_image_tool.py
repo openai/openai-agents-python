@@ -275,3 +275,33 @@ class TestViewImageTool:
         for output in outputs:
             assert isinstance(output, str)
             assert str(provider_root) not in output
+
+
+@pytest.mark.asyncio
+async def test_view_image_accepts_exactly_10mb_without_truncation() -> None:
+    payload = _PNG_BYTES + b"0" * (_MAX_IMAGE_BYTES - len(_PNG_BYTES))
+    stream = io.BytesIO(payload)
+    session = scripted_sandbox_session([{"method": "read", "responder": lambda _: stream}])
+    output = await ViewImageTool(session=session).run(ViewImageArgs(path="image.png"))
+    assert isinstance(output, ToolOutputImage)
+    assert output.image_url is not None
+    assert base64.b64decode(output.image_url.split(",", 1)[1]) == payload
+    assert stream.closed
+    session.assert_complete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [FileNotFoundError(), ValueError("synthetic-provider-error")])
+async def test_view_image_preserves_custom_read_errors(error: Exception) -> None:
+    session = scripted_sandbox_session([{"method": "read", "error": error}])
+    output = await ViewImageTool(session=session, user="reader").run(
+        ViewImageArgs(path="image.png")
+    )
+    expected = (
+        "image path `image.png` was not found"
+        if isinstance(error, FileNotFoundError)
+        else "unable to read image at `image.png`: ValueError"
+    )
+    assert output == expected
+    assert session.calls[0].kwargs["user"] == "reader"
+    session.assert_complete()

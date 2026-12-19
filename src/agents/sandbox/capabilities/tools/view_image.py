@@ -143,7 +143,9 @@ class ViewImageTool(FunctionTool):
     async def _run(self, resolved_path: Path, display_path: str) -> ToolOutputImage | str:
         _raise_if_stopped()
         try:
-            file_obj = await self.session.read(resolved_path, user=self.user)
+            file_obj = await self.session._read_for_image(
+                resolved_path, max_bytes=_MAX_IMAGE_BYTES + 1, user=self.user
+            )
         except (FileNotFoundError, WorkspaceReadNotFoundError):
             return f"image path `{display_path}` was not found"
         except Exception as exc:
