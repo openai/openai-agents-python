@@ -3688,6 +3688,11 @@ def test_repository_release_policy_declares_v020_contract_surfaces() -> None:
             "names": ["failure_stage", "checkpoint_reason"],
         },
         {
+            "class_name": "RunInputQueue",
+            "module": "agents.run_config",
+            "names": ["pending_input"],
+        },
+        {
             "class_name": "RunState",
             "module": "agents.run_state",
             "names": ["pending_input", "checkpoint_reason", "has_remaining_turns"],

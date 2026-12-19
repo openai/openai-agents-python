@@ -199,6 +199,16 @@ class OpenAIServerConversationTracker:
         """
         if self.sent_initial_input:
             return
+        # A previous response ID identifies the parent, not acceptance of the
+        # new task. An abandoned first request still needs its original input.
+        # A mutable conversation can already own it without a response ID.
+        if (
+            self.conversation_id is None
+            and not model_responses
+            and not generated_items
+            and not session_items
+        ):
+            return
         unsent_tool_call_ids = unsent_tool_call_ids or set()
 
         normalized_input = original_input

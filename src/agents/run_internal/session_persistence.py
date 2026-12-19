@@ -41,6 +41,7 @@ from ..memory import (
     Session,
     SessionInputCallback,
     SessionSettings,
+    await_session_mutation,
     is_openai_responses_compaction_aware_session,
 )
 from ..memory.openai_conversations_session import (
@@ -192,7 +193,10 @@ async def admit_pending_input(
     server_conversation_tracker: OpenAIServerConversationTracker | None,
     store: bool | None,
     wrapper: RunContextWrapper[Any],
-) -> list[RunItem]:
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+    settle_live_write: bool,
+) -> list[InputItem]:
     """Admit staged RunState input into the active conversation ownership boundary.
 
     The caller must run pending-input guardrails first. Client-managed sessions accept the input
@@ -204,21 +208,26 @@ async def admit_pending_input(
         return []
 
     _raise_if_stopped()
-    admission_items: list[RunItem] = [
-        InputItem(agent=agent, raw_item=item) for item in pending_input
-    ]
+    admission_items = [InputItem(agent=agent, raw_item=item) for item in pending_input]
+    local_session = session if server_conversation_tracker is None else None
 
-    if session is not None and server_conversation_tracker is None:
-        await save_result_to_session(
-            session,
-            [],
-            admission_items,
-            None,
-            store=store,
-            wrapper=wrapper,
-        )
-    if server_conversation_tracker is None:
-        run_state.clear_pending_input()
+    async def admit() -> None:
+        if local_session is not None:
+            await save_result_to_session(
+                local_session, [], list(admission_items), None, store=store, wrapper=wrapper
+            )
+        generated_items.extend(admission_items)
+        session_items.extend(admission_items)
+        if server_conversation_tracker is None:
+            run_state.clear_pending_input()
+            run_state._retain_history(list(generated_items), session_items)
+
+    if local_session is not None and settle_live_write:
+        # A Session can commit before propagating cancellation. Publish the same
+        # admission before the caller can recover these messages as pending.
+        await await_session_mutation(admit())
+    else:
+        await admit()
 
     return admission_items
 

@@ -596,6 +596,13 @@
       ]
     },
     {
+      "class_name": "RunInputQueue",
+      "module": "agents.run_config",
+      "names": [
+        "pending_input"
+      ]
+    },
+    {
       "class_name": "RunState",
       "module": "agents.run_state",
       "names": [

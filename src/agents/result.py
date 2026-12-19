@@ -49,7 +49,7 @@ from .run_internal.run_steps import (
     QueueCompleteSentinel,
 )
 from .run_state import RunState, _PendingSessionWrite, _validate_nested_checkpoint
-from .stream_events import StreamEvent
+from .stream_events import RawResponsesStreamEvent, StreamEvent
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import Trace
 from .tracing.traces import TraceState
@@ -59,7 +59,7 @@ from .util._pretty_print import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
 
     from .agent_tool_state import _IssuedApproval
     from .run_internal.resume_progress import _StreamResponse
@@ -68,6 +68,13 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 _FailureStage = Literal["model", "input_guardrail", "output_guardrail"]
+
+
+@dataclass(kw_only=True)
+class _BufferedModelEvent(RawResponsesStreamEvent):
+    """Raw output that the consumer may still need to skip after a steer."""
+
+    superseded: Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -761,6 +768,7 @@ class RunResultStreaming(RunResultBase):
     _initial_input_guardrails_pending: bool = field(default=False, init=False, repr=False)
     _triggered_input_guardrail_result: InputGuardrailResult | None = field(default=None, repr=False)
     _output_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    _live_output_unverified: bool = field(default=False, init=False, repr=False)
     _stored_exception: BaseException | None = field(default=None, repr=False)
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
@@ -1022,6 +1030,10 @@ class RunResultStreaming(RunResultBase):
         ):
             self._stored_exception = error
             self._stored_failure_stage = None
+        if isinstance(error, Exception) and not self.is_complete:
+            # Input queue acquisition can fail before the loop wakes the consumer.
+            self.is_complete = True
+            self._event_queue.put_nowait(QueueCompleteSentinel())
         failure = self._run_loop_failure
         self._run_loop_failure_stage = (
             failure[1] if failure is not None and failure[0] is error else None
@@ -1248,6 +1260,10 @@ class RunResultStreaming(RunResultBase):
 
                 item_acknowledgement_pending = True
                 try:
+                    if isinstance(item, _BufferedModelEvent):
+                        if item.superseded():
+                            continue
+                        item = RawResponsesStreamEvent(data=item.data)
                     yield item
                 finally:
                     acknowledge_item()
@@ -1498,6 +1514,15 @@ class RunResultStreaming(RunResultBase):
         if self._initial_input_guardrails_pending:
             # Resume skips the original input checks. Only close this detached snapshot.
             state._terminal_unrecoverable = True
+        if self._live_output_unverified and self._state is not None:
+            # The stream can expose a candidate before its guardrails finish. A detached
+            # snapshot resumes from the admitted input, not the unverified answer.
+            state._generated_items = list(self._state._generated_items)
+            state._session_items = list(self._state._session_items)
+            state._model_responses = list(self._state._model_responses)
+            state._output_guardrail_results = list(self._state._output_guardrail_results)
+            state._last_processed_response = self._state._last_processed_response
+            state._mark_generated_items_merged_with_last_processed()
         if (
             isinstance(self._state, RunState)
             and self._last_processed_response is not None
