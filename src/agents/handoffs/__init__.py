@@ -20,6 +20,7 @@ from ..exceptions import (
 )
 from ..items import RunItem, TResponseInputItem
 from ..run_context import RunContextWrapper, TContext
+from ..run_internal.run_cancellation import _raise_if_stopped
 from ..strict_schema import ensure_strict_json_schema
 from ..tracing.spans import SpanError
 from ..util import _error_tracing, _json, _transforms
@@ -349,6 +350,7 @@ def handoff(
     async def _invoke_handoff_impl(
         ctx: RunContextWrapper[Any], input_json: str | None = None
     ) -> Agent[TContext]:
+        _raise_if_stopped()
         if input_type is not None and type_adapter is not None:
             if input_json is None:
                 _error_tracing.attach_error_to_current_span(
@@ -390,6 +392,7 @@ def handoff(
 
         assert callable(is_enabled), "is_enabled must be callable here"
         assert isinstance(agent_base, Agent), "Can't handoff to a non-Agent"
+        _raise_if_stopped()
         result = is_enabled(ctx, agent_base)
         if inspect.isawaitable(result):
             return await result

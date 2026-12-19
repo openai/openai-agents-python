@@ -4,6 +4,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar, cast
 
+from ..run_internal.run_cancellation import (
+    _create_callback_task,
+    _drain_cancelled_tasks,
+    _raise_if_stopped,
+    _stop_task,
+    _task_result,
+)
+
 
 @dataclass(frozen=True)
 class MaterializedFile:
@@ -39,11 +47,12 @@ async def gather_in_order(
     async def _worker() -> None:
         nonlocal next_index
         while next_index < len(task_factories):
+            _raise_if_stopped()
             index = next_index
             next_index += 1
             results[index] = await task_factories[index]()
 
-    tasks = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+    tasks = [_create_callback_task(_worker()) for _ in range(worker_count)]
     try:
         done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
 
@@ -59,20 +68,16 @@ async def gather_in_order(
 
         if first_error is not None:
             for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+                _stop_task(task)
+            await _drain_cancelled_tasks(*pending, preserve_error=True)
             raise first_error
-
-        if pending:
-            await asyncio.gather(*pending)
     except BaseException:
         for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            _stop_task(task)
+        await _drain_cancelled_tasks(*tasks, preserve_error=True)
         raise
 
+    # FIRST_EXCEPTION waited for every worker if none failed. Surface local cancellation last.
     for task in tasks:
-        task.result()
-
+        _task_result(task)
     return [cast(_TaskResultT, result) for result in results]

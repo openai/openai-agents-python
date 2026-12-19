@@ -663,10 +663,11 @@ Stateful follow-up requests using `previous_response_id` or `conversation_id` fa
 
 ##### Runner and agent merge behavior
 
-`retry` is deep-merged between runner-level and agent-level `ModelSettings`:
+`retry` and `retry.backoff` merge field by field. Each non-`None` field in `RunConfig.model_settings` takes precedence over the same field in `Agent.model_settings`. Agent fields remain in effect when the corresponding run-level fields are unset.
 
-- An agent can override only `retry.max_retries` and still inherit the runner's `policy`.
-- An agent can override only part of `retry.backoff` and keep sibling backoff fields from the runner.
+- To share a retry policy while keeping per-agent retry limits, set `policy` in `RunConfig.model_settings.retry` and leave its `max_retries` unset. Set `max_retries` on each agent.
+- An explicit run-level `max_retries=0` disables runner-managed retries, even if an agent sets a positive retry limit.
+- If an agent sets `backoff.initial_delay=0` and `RunConfig` sets only `backoff.max_delay=0.2`, the merged backoff uses both values.
 - `policy` is runtime-only, so serialized `ModelSettings` keep `max_retries` and `backoff` but omit the callback itself.
 
 For fuller examples, see [`examples/basic/retry.py`](https://github.com/openai/openai-agents-python/tree/main/examples/basic/retry.py) and the [adapter-backed retry example](https://github.com/openai/openai-agents-python/tree/main/examples/basic/retry_litellm.py).
@@ -770,6 +771,8 @@ Reach for a third-party adapter only when the SDK's built-in provider integratio
 Any-LLM support is included on a best-effort, beta basis for cases where you need Any-LLM-managed provider coverage or routing.
 
 Depending on the upstream provider path, Any-LLM may use the Responses API, Chat Completions-compatible APIs, or provider-specific compatibility layers.
+
+The Any-LLM adapter requires Python 3.11 or later. On Python 3.10, pip installs the base SDK but skips the dependencies for the `any-llm` extra.
 
 If you need Any-LLM, install `openai-agents[any-llm]`, then start from [`examples/model_providers/any_llm_auto.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/any_llm_auto.py) or [`examples/model_providers/any_llm_provider.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/any_llm_provider.py). You can use `any-llm/...` model names with [`MultiProvider`][agents.MultiProvider], instantiate `AnyLLMModel` directly, or use `AnyLLMProvider` at run scope. If you need to pin the model surface explicitly, pass `api="responses"` or `api="chat_completions"` when constructing `AnyLLMModel`.
 

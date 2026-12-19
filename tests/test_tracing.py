@@ -142,7 +142,8 @@ def test_ctxmanager_spans() -> None:
 
 async def run_subtask(span_id: str | None = None) -> None:
     with generation_span(span_id=span_id):
-        await asyncio.sleep(0.0001)
+        # Yield so gathered tasks interleave without waiting for an OS timer tick.
+        await asyncio.sleep(0)
 
 
 async def simple_async_tracing():

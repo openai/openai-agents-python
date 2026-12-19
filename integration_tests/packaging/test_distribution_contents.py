@@ -27,6 +27,8 @@ def test_wheel_excludes_integration_tests_and_contains_runtime_modules() -> None
     assert "agents/voice/pipeline.py" in members
     assert "agents/extensions/a2a/__init__.py" in members
     assert "agents/extensions/a2a/client.py" in members
+    assert "agents/extensions/a2a/executor.py" in members
+    assert "agents/extensions/a2a/_publication.py" in members
     assert "agents/extensions/models/any_llm_model.py" in members
     assert "agents/extensions/models/litellm_model.py" in members
     assert "agents/extensions/experimental/hosted_multi_agent/model.py" in members

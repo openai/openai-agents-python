@@ -66,7 +66,6 @@ from ..session.pty_types import (
     process_id_to_prune_from_meta,
     resolve_pty_write_yield_time_ms,
 )
-from ..session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER, RuntimeHelperScript
 from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
 from ..session.workspace_payloads import coerce_write_payload
 from ..snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
@@ -427,9 +426,6 @@ class DockerSandboxSession(BaseSandboxSession):
     def _archive_stage_path(self, *, name_hint: str) -> Path:
         # Unique name avoids clashes across concurrent reads/writes.
         return self._ARCHIVE_STAGING_DIR / f"{uuid.uuid4().hex}_{name_hint}"
-
-    def _runtime_helpers(self) -> tuple[RuntimeHelperScript, ...]:
-        return (RESOLVE_WORKSPACE_PATH_HELPER,)
 
     def _current_runtime_helper_cache_key(self) -> object | None:
         return self.state.container_id

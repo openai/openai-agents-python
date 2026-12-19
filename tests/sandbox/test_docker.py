@@ -66,7 +66,7 @@ from agents.sandbox.sandboxes.docker import (
 )
 from agents.sandbox.session import SandboxSession
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
-from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER
+from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_COMMAND
 from agents.sandbox.snapshot import NoopSnapshot
 from agents.sandbox.types import ExecResult, Permissions
 
@@ -424,11 +424,6 @@ class _HostBackedDockerSession(DockerSandboxSession):
     ) -> ExecResult:
         _ = timeout
         cmd = [str(part) for part in command]
-        helper_path = str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)
-        if cmd[:2] == ["sh", "-c"] and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in cmd[2]:
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if cmd == ["test", "-x", helper_path]:
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
         if cmd[:2] == ["sh", "-c"] and "READ_PATH_PROBE_V3" in cmd[2]:
             if self._read_probe_exit_code is not None:
                 return ExecResult(
@@ -438,7 +433,8 @@ class _HostBackedDockerSession(DockerSandboxSession):
                 )
             exists = self._host_path(cmd[4]).exists()
             return ExecResult(stdout=b"", stderr=b"", exit_code=0 if exists else 1)
-        if cmd and cmd[0] == helper_path:
+        if tuple(cmd[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
+            cmd = cmd[3:]
             for_write = cmd[3]
             candidate = self._host_path(cmd[2]).resolve(strict=False)
             workspace_root = self._host_path(cmd[1]).resolve(strict=False)

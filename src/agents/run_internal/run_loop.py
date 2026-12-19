@@ -75,8 +75,9 @@ from ..models._response_terminal import (
 )
 from ..models._run_context import model_run_context, model_run_context_stream
 from ..models.fake_id import normalize_response_id
+from ..models.interface import Model
 from ..result import RunResultStreaming
-from ..run_config import ReasoningItemIdPolicy, RunConfig
+from ..run_config import ModelInputData, ReasoningItemIdPolicy, RunConfig
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
 from ..run_state import RunState
@@ -167,6 +168,19 @@ from .model_retry import (
 )
 from .oai_conversation import OpenAIServerConversationTracker
 from .prompt_cache_key import PromptCacheKeyResolver, model_settings_with_prompt_cache_key
+from .resume_progress import _begin_ordinary_turn, _join_owned_work, _ResumeProgress
+from .run_cancellation import (
+    _await_callback,
+    _create_callback_task,
+    _current_owner,
+    _in_run_scope,
+    _raise_if_stopped,
+    _release_all,
+    _resume_for,
+    _resume_plan_for,
+    _run_cleanup,
+    _start_if_active,
+)
 from .run_steps import (
     NextStepFinalOutput,
     NextStepHandoff,
@@ -331,11 +345,14 @@ def _ensure_stream_event_item_occurrence_key(item: RunItem) -> str:
 
 async def cleanup_models_after_run(tool_use_tracker: AgentToolUseTracker) -> None:
     """Notify every model resolved during the run that its owning run has ended."""
-    for model in tool_use_tracker.models:
+
+    async def release(model: Model) -> None:
         try:
             await model._cleanup_on_run_end(tool_use_tracker)
         except Exception as error:
             log_model_action_warning(logger, "Failed to clean up model resources after run", error)
+
+    await _release_all(tool_use_tracker.models, release)
 
 
 def _agent_diagnostic_extra(agent: Agent[Any]) -> dict[str, object]:
@@ -524,17 +541,18 @@ async def _run_output_guardrails_for_stream(
     # Recorded as each guardrail completes so a tripwire still publishes the results that
     # already finished, mirroring the non-streamed path.
     completed_results: list[Any] = []
-    streamed_result._output_guardrails_task = asyncio.create_task(
-        run_output_guardrails(
-            agent.output_guardrails + (run_config.output_guardrails or []),
-            agent,
-            output,
-            context_wrapper,
-            completed_results,
-        )
-    )
 
+    work = run_output_guardrails(
+        agent.output_guardrails + (run_config.output_guardrails or []),
+        agent,
+        output,
+        context_wrapper,
+        completed_results,
+    )
     try:
+        if _in_run_scope():
+            return await work
+        streamed_result._output_guardrails_task = asyncio.create_task(work)
         return cast(list[Any], await streamed_result._output_guardrails_task)
     except asyncio.CancelledError:
         raise
@@ -923,6 +941,7 @@ async def _persist_stream_input_if_needed(
         )
     ]
     if input_items_to_save:
+        _raise_if_stopped()
         await save_result_to_session(
             session,
             input_items_to_save,
@@ -1362,8 +1381,13 @@ async def start_streaming(
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
         raise
 
+    if is_resumed_state and run_state is not None and (owner := _current_owner()) is not None:
+        owner.resume = _ResumeProgress(run_state)
+    delivered = None
     try:
         while True:
+            await _begin_ordinary_turn(run_state)
+            _raise_if_stopped()
             validate_output_guardrails_with_server_managed_conversation(
                 current_agent,
                 run_config,
@@ -1521,6 +1545,9 @@ async def start_streaming(
                                 server_manages_conversation=server_conversation_tracker is not None,
                                 run_state=run_state,
                                 error_handlers=error_handlers,
+                                on_tool_error_selected=streamed_result._select_tool_error
+                                if streamed_result._settling is not None
+                                else None,
                             )
                     except (Exception, asyncio.CancelledError) as exc:
                         # Private resumable state follows the source checkpoint even when
@@ -1566,7 +1593,7 @@ async def start_streaming(
                     )
                     retry_terminal_output = (
                         isinstance(turn_result.next_step, NextStepFinalOutput)
-                        and turn_result.has_recovered_tool_outputs
+                        and turn_result.has_recovered_items
                     )
                     if retry_terminal_output:
                         # Keep approval anchors in the pending checkpoint. The
@@ -1943,7 +1970,7 @@ async def start_streaming(
                             raise streamed_result._input_guardrail_tripwire(result)
 
                 if parallel_guardrails:
-                    streamed_result._input_guardrails_task = asyncio.create_task(
+                    streamed_result._input_guardrails_task = _create_callback_task(
                         run_input_guardrails_with_queue(
                             starting_agent,
                             parallel_guardrails,
@@ -1967,6 +1994,8 @@ async def start_streaming(
                         current_turn=current_turn,
                     )
 
+                if (resume := _resume_for(run_state)) is not None:
+                    resume.start_turn()
                 blocked_output_owner_starts = _BlockedOutputOwnerStarts(
                     run_state_generated_items=(
                         len(run_state._generated_items) if run_state is not None else None
@@ -2044,7 +2073,7 @@ async def start_streaming(
                     if partial_tool_results and input_task is not None and not input_task.done():
                         # The finalizer already waits for this verdict. Settle it before
                         # publishing, without letting a late verdict replace the tool error.
-                        streamed_result._tool_error_selected = True
+                        streamed_result._select_tool_error()
                         try:
                             await input_guardrail_tripwire_triggered_for_stream(
                                 streamed_result, ignore_cancelled=True
@@ -2065,6 +2094,8 @@ async def start_streaming(
                         )
                     ):
                         partial_result = partial_tool_results[0]
+                        if resume is not None:
+                            resume.record_partial_history(partial_result.new_step_items)
                         streamed_result._model_input_items.extend(partial_result.new_step_items)
                         streamed_result.new_items.extend(partial_result.new_step_items)
                         streamed_result.raw_responses.append(partial_result.model_response)
@@ -2209,7 +2240,7 @@ async def start_streaming(
                     # call/output records coherent instead of partially rolling back history.
                     try:
                         if streamed_result._input_guardrails_task is not None:
-                            await streamed_result._input_guardrails_task
+                            await _await_callback(streamed_result._input_guardrails_task)
                         for guardrail_result in streamed_result.input_guardrail_results:
                             if guardrail_result.output.tripwire_triggered:
                                 raise streamed_result._input_guardrail_tripwire(guardrail_result)
@@ -2352,6 +2383,10 @@ async def start_streaming(
                     trace_include_sensitive_data=run_config.trace_include_sensitive_data,
                 )
                 raise
+        # A successful stream still owes its input verdict before joining leftover callbacks.
+        pending_checks = streamed_result._input_guardrails_task
+        if _in_run_scope() and pending_checks is not None and not pending_checks.done():
+            await asyncio.wait((pending_checks,))
     except AgentsException as exc:
         streamed_result.is_complete = True
         streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
@@ -2399,10 +2434,15 @@ async def start_streaming(
         raise
     else:
         streamed_result.is_complete = True
+        if streamed_result._stored_exception is None:
+            delivered = streamed_result
     finally:
         if is_resumed_state and run_state is not None:
             run_state._tool_executions = copy.copy(streamed_result._tool_executions)
-        await cleanup_models_after_run(tool_use_tracker)
+        await _join_owned_work(delivered, state=run_state)
+        await streamed_result._await_stream_release(
+            _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
+        )
         _sync_conversation_tracking_from_tracker()
         if streamed_result._input_guardrails_task:
             try:
@@ -2428,7 +2468,9 @@ async def start_streaming(
                     diagnostic_extra=partial(_agent_diagnostic_extra, current_agent),
                 )
         try:
-            await dispose_resolved_computers(run_context=context_wrapper)
+            await streamed_result._await_stream_release(
+                _run_cleanup("protected", dispose_resolved_computers, run_context=context_wrapper)
+            )
         except Exception as error:
             log_tool_action_warning(logger, "Failed to dispose computers after streamed run", error)
         if current_span is not None:
@@ -2553,6 +2595,68 @@ def handoff_input_check(
     return check
 
 
+async def _prepare_turn_tools(
+    bindings: AgentBindings[TContext],
+    hooks: RunHooks[TContext],
+    context_wrapper: RunContextWrapper[TContext],
+    original_input: str | list[TResponseInputItem],
+    *,
+    should_run_agent_start_hooks: bool,
+) -> list[Tool]:
+    public_agent = bindings.public_agent
+    execution_agent = bindings.execution_agent
+    try:
+        turn_input = ItemHelpers.input_to_new_input_list(original_input)
+    except Exception:
+        turn_input = []
+    context_wrapper.turn_input = list(turn_input)
+
+    with guard_agent_tool_configuration(public_agent):
+        if should_run_agent_start_hooks:
+            agent_hook_context = AgentHookContext(
+                context=context_wrapper.context,
+                usage=context_wrapper.usage,
+                turn_input=turn_input,
+                tool_input=context_wrapper.tool_input,
+            )
+            context_wrapper._share_tool_state_with(agent_hook_context)
+            await gather_with_cancel(
+                _start_if_active(hooks.on_agent_start, agent_hook_context, public_agent),
+                (
+                    _start_if_active(public_agent.hooks.on_start, agent_hook_context, public_agent)
+                    if public_agent.hooks is not None
+                    else _coro.noop_coroutine()
+                ),
+            )
+
+        all_tools = await get_all_tools(execution_agent, context_wrapper)
+    return await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
+
+
+async def _run_llm_start_hooks(
+    hooks: RunHooks[TContext],
+    public_agent: Agent[TContext],
+    context_wrapper: RunContextWrapper[TContext],
+    filtered: ModelInputData,
+) -> None:
+    await gather_with_cancel(
+        _start_if_active(
+            hooks.on_llm_start, context_wrapper, public_agent, filtered.instructions, filtered.input
+        ),
+        (
+            _start_if_active(
+                public_agent.hooks.on_llm_start,
+                context_wrapper,
+                public_agent,
+                filtered.instructions,
+                filtered.input,
+            )
+            if public_agent.hooks is not None
+            else _coro.noop_coroutine()
+        ),
+    )
+
+
 async def run_single_turn_streamed(
     streamed_result: RunResultStreaming,
     bindings: AgentBindings[TContext],
@@ -2595,32 +2699,13 @@ async def run_single_turn_streamed(
         if tripwire_result is not None:
             raise streamed_result._input_guardrail_tripwire(tripwire_result)
 
-    try:
-        turn_input = ItemHelpers.input_to_new_input_list(streamed_result.input)
-    except Exception:
-        turn_input = []
-    context_wrapper.turn_input = list(turn_input)
-
-    with guard_agent_tool_configuration(public_agent):
-        if should_run_agent_start_hooks:
-            agent_hook_context = AgentHookContext(
-                context=context_wrapper.context,
-                usage=context_wrapper.usage,
-                turn_input=turn_input,
-                tool_input=context_wrapper.tool_input,
-            )
-            context_wrapper._share_tool_state_with(agent_hook_context)
-            await gather_with_cancel(
-                hooks.on_agent_start(agent_hook_context, public_agent),
-                (
-                    public_agent.hooks.on_start(agent_hook_context, public_agent)
-                    if public_agent.hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
-
-        all_tools = await get_all_tools(execution_agent, context_wrapper)
-    all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
+    all_tools = await _prepare_turn_tools(
+        bindings,
+        hooks,
+        context_wrapper,
+        streamed_result.input,
+        should_run_agent_start_hooks=should_run_agent_start_hooks,
+    )
 
     output_schema = get_output_schema(execution_agent)
 
@@ -2628,8 +2713,8 @@ async def run_single_turn_streamed(
     streamed_result._current_agent_output_schema = get_output_schema(public_agent)
 
     system_prompt, prompt_config = await gather_with_cancel(
-        execution_agent.get_system_prompt(context_wrapper),
-        execution_agent.get_prompt(context_wrapper),
+        _start_if_active(execution_agent.get_system_prompt, context_wrapper),
+        _start_if_active(execution_agent.get_prompt, context_wrapper),
     )
 
     handoffs = await get_handoffs(execution_agent, context_wrapper)
@@ -2692,6 +2777,7 @@ async def run_single_turn_streamed(
         input_items=input,
         system_instructions=system_prompt,
     )
+    _raise_if_stopped()
     check_input = handoff_input_check(
         run_state=run_state,
         agent=public_agent,
@@ -2720,19 +2806,7 @@ async def run_single_turn_streamed(
         # explicitly rewind this state before replaying a failed request.
         server_conversation_tracker.mark_input_as_sent(filtered.input)
 
-    await gather_with_cancel(
-        hooks.on_llm_start(context_wrapper, public_agent, filtered.instructions, filtered.input),
-        (
-            public_agent.hooks.on_llm_start(
-                context_wrapper,
-                public_agent,
-                filtered.instructions,
-                filtered.input,
-            )
-            if public_agent.hooks is not None
-            else _coro.noop_coroutine()
-        ),
-    )
+    await _run_llm_start_hooks(hooks, public_agent, context_wrapper, filtered)
 
     await _persist_stream_input_if_needed(
         streamed_result=streamed_result,
@@ -2948,6 +3022,7 @@ async def run_single_turn_streamed(
 
     async def after_invocation_validation(
         processed_response: ProcessedResponse | None,
+        _skipped_raw_item_ids: set[int],
     ) -> bool:
         if response_accepted and on_response_accepted is not None:
             on_response_accepted(final_response, processed_response)
@@ -2972,10 +3047,6 @@ async def run_single_turn_streamed(
     async def check_input_guardrails_before_side_effects() -> None:
         await raise_if_input_guardrail_tripwire_known()
 
-    def on_tool_error_selected() -> None:
-        # The category has selected its failure, before draining native finalization.
-        streamed_result._tool_error_selected = True
-
     single_step_result = await get_single_step_result_from_response(
         bindings=bindings,
         original_input=streamed_result.input,
@@ -2994,7 +3065,7 @@ async def run_single_turn_streamed(
         before_side_effects=check_input_guardrails_before_side_effects,
         run_state=run_state,
         on_tool_execution_error=on_tool_execution_error,
-        on_tool_error_selected=on_tool_error_selected,
+        on_tool_error_selected=streamed_result._select_tool_error,
     )
 
     items_to_filter = session_items_for_turn(single_step_result)
@@ -3038,36 +3109,17 @@ async def run_single_turn(
     await wait_for_parent_input_guardrails()
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
-    try:
-        turn_input = ItemHelpers.input_to_new_input_list(original_input)
-    except Exception:
-        turn_input = []
-    context_wrapper.turn_input = list(turn_input)
-
-    with guard_agent_tool_configuration(public_agent):
-        if should_run_agent_start_hooks:
-            agent_hook_context = AgentHookContext(
-                context=context_wrapper.context,
-                usage=context_wrapper.usage,
-                turn_input=turn_input,
-                tool_input=context_wrapper.tool_input,
-            )
-            context_wrapper._share_tool_state_with(agent_hook_context)
-            await gather_with_cancel(
-                hooks.on_agent_start(agent_hook_context, public_agent),
-                (
-                    public_agent.hooks.on_start(agent_hook_context, public_agent)
-                    if public_agent.hooks is not None
-                    else _coro.noop_coroutine()
-                ),
-            )
-
-        all_tools = await get_all_tools(execution_agent, context_wrapper)
-    all_tools = await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
+    all_tools = await _prepare_turn_tools(
+        bindings,
+        hooks,
+        context_wrapper,
+        original_input,
+        should_run_agent_start_hooks=should_run_agent_start_hooks,
+    )
 
     system_prompt, prompt_config = await gather_with_cancel(
-        execution_agent.get_system_prompt(context_wrapper),
-        execution_agent.get_prompt(context_wrapper),
+        _start_if_active(execution_agent.get_system_prompt, context_wrapper),
+        _start_if_active(execution_agent.get_prompt, context_wrapper),
     )
 
     handoffs = await get_handoffs(execution_agent, context_wrapper)
@@ -3123,9 +3175,15 @@ async def run_single_turn(
 
     async def after_invocation_validation(
         _processed_response: ProcessedResponse | None,
+        skipped_raw_item_ids: set[int],
     ) -> bool:
         if response_accepted and on_response_accepted is not None:
             on_response_accepted(new_response, _processed_response)
+            if (
+                _processed_response is not None
+                and (plan := _resume_plan_for(run_state)) is not None
+            ):
+                plan.retain_server_items(skipped_raw_item_ids)
         if response_accepted and on_response_hooks_started is not None:
             on_response_hooks_started()
         await gather_with_cancel(
@@ -3212,19 +3270,7 @@ async def get_new_response(
         server_conversation_tracker.validate_pending_input_filter(filtered.input)
         server_conversation_tracker.mark_input_as_sent(filtered.input)
 
-    await gather_with_cancel(
-        hooks.on_llm_start(context_wrapper, public_agent, filtered.instructions, filtered.input),
-        (
-            public_agent.hooks.on_llm_start(
-                context_wrapper,
-                public_agent,
-                filtered.instructions,
-                filtered.input,
-            )
-            if public_agent.hooks is not None
-            else _coro.noop_coroutine()
-        ),
-    )
+    await _run_llm_start_hooks(hooks, public_agent, context_wrapper, filtered)
 
     if check_input is not None:
         await check_input(filtered.input)

@@ -3,9 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
+from unittest.mock import patch
 
-from mcp import Tool as MCPToolType
+import anyio
+from mcp import StdioServerParameters, Tool as MCPToolType
 from mcp.types import (
     CallToolResult,
     ContentBlock,
@@ -18,6 +21,7 @@ from mcp.types import (
 )
 
 from agents.mcp import MCPServer
+from agents.mcp._compat import MCP_V2, MCPError
 from agents.mcp.server import _UNSET, _MCPServerWithClientSession, _UnsetType
 from agents.mcp.util import MCPToolCustomDataExtractor, MCPToolMetaResolver, ToolFilter
 from agents.tool import ToolErrorFunction
@@ -28,21 +32,22 @@ from .model_compat import ListResourceTemplatesResult, Tool as MCPTool
 tee = sys.executable
 
 
-# Added dummy stream classes for patching stdio_client to avoid real I/O during tests
-class DummyStream:
-    async def send(self, msg):
-        pass
-
-    async def receive(self):
-        raise Exception("Dummy receive not implemented")
-
-
-class DummyStreamsContextManager:
-    async def __aenter__(self):
-        return (DummyStream(), DummyStream())
-
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
-        pass
+@asynccontextmanager
+async def dummy_streams(_params: StdioServerParameters):
+    """Keep mocked MCP connections in memory, including the v2 discovery fallback."""
+    async with AsyncExitStack() as stack:
+        writer, reader = anyio.create_memory_object_stream(1)
+        await stack.enter_async_context(writer)
+        await stack.enter_async_context(reader)
+        if MCP_V2:
+            # These tests mock initialize(); make the preceding discovery probe fall back.
+            stack.enter_context(
+                patch(
+                    "mcp.client.session.ClientSession.send_discover",
+                    side_effect=MCPError(-32601, "Method not found"),
+                )
+            )
+        yield reader, writer
 
 
 class _TestFilterServer(_MCPServerWithClientSession):

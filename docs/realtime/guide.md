@@ -84,14 +84,18 @@ Useful run-level settings on `RealtimeRunner(config=...)` include:
 -   `async_tool_calls`
 -   `output_guardrails`
 -   `guardrails_settings.debounce_text_length`
--   `tool_error_formatter`
+-   `tool_error_formatter` for tool approval rejections
 -   `tracing_disabled`
 
 See [`RealtimeRunConfig`][agents.realtime.config.RealtimeRunConfig] and [`RealtimeSessionModelSettings`][agents.realtime.config.RealtimeSessionModelSettings] for the full typed surface.
 
+In Realtime, `tool_error_formatter` receives `kind="approval_rejected"` when a function tool call is rejected without an explicit rejection message. An explicit `rejection_message` takes precedence. Returning `None` or raising an exception in the formatter keeps the SDK's default rejection message.
+
+`RealtimeRunConfig.tool_error_formatter` does not format function-tool exceptions or unknown-tool errors. The ordinary `Runner` supports broader error formatting through `RunConfig.tool_error_formatter`. To customize a function tool's error message in Realtime, set `failure_error_function` on `@tool` as shown in [function tool error handling](../tools.md#handling-errors-in-function-tools). Return only details your application approves for the model to see. For an expected business outcome, such as an order that does not exist, you can return a result directly from the tool.
+
 ### Input transcription settings
 
-Configure input transcription under `audio.input.transcription`. Use `gpt-live-transcribe` for low-latency incremental transcripts, or use `gpt-transcribe` over WebSocket when transcription should begin after an audio turn is committed or when your application needs detected-language output. The Agents SDK forwards the model-specific GA transcription settings in the nested session configuration:
+Starting with Agents SDK `0.28.0`, OpenAI Realtime sessions default to `gpt-live-transcribe` for low-latency incremental transcripts. Configure input transcription under `audio.input.transcription`. Use `gpt-transcribe` over WebSocket when transcription should begin after an audio turn is committed or when your application needs detected-language output. The Agents SDK forwards the model-specific GA transcription settings in the nested session configuration:
 
 ```python
 runner = RealtimeRunner(

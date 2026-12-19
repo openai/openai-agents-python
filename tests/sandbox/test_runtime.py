@@ -14,7 +14,7 @@ import tempfile
 import uuid
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, ClassVar, Literal, TypedDict, cast
+from typing import Any, ClassVar, Literal, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -108,7 +108,10 @@ from agents.sandbox.sandboxes.unix_local import (
 )
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.dependencies import Dependencies
-from agents.sandbox.session.runtime_helpers import RuntimeHelperScript
+from agents.sandbox.session.runtime_helpers import (
+    RESOLVE_WORKSPACE_PATH_COMMAND,
+    RuntimeHelperScript,
+)
 from agents.sandbox.session.sandbox_client import BaseSandboxClient
 from agents.sandbox.session.sandbox_session import SandboxSession
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
@@ -129,6 +132,8 @@ from tests.test_responses import (
 from tests.testing_processor import fetch_events, fetch_normalized_spans, fetch_ordered_spans
 from tests.utils.factories import TestSessionState
 from tests.utils.simple_session import SimpleListSession
+
+from ._runtime_fakes import _FakeClient, _FakeSession, _sandbox_run_config
 
 
 def test_process_manifest_rejects_custom_pattern_before_deepcopy() -> None:
@@ -153,79 +158,6 @@ def test_process_manifest_rejects_custom_pattern_before_deepcopy() -> None:
         SandboxRuntimeSessionManager._process_manifest([], manifest)
 
     assert CustomRclonePattern.deepcopy_called is False
-
-
-class _FakeSession(BaseSandboxSession):
-    def __init__(
-        self,
-        manifest: Manifest,
-        *,
-        start_gate: asyncio.Event | None = None,
-    ) -> None:
-        self.state = TestSessionState(
-            manifest=manifest,
-            snapshot=NoopSnapshot(id=str(uuid.uuid4())),
-        )
-        self._start_gate = start_gate
-        self._running = False
-        self.running_calls = 0
-        self.start_calls = 0
-        self.stop_calls = 0
-        self.shutdown_calls = 0
-        self.close_dependency_calls = 0
-        self.archive_limit_values: list[SandboxArchiveLimits | None] = []
-        self.concurrency_limit_values: list[SandboxConcurrencyLimits] = []
-
-    def _set_concurrency_limits(self, limits: SandboxConcurrencyLimits) -> None:
-        super()._set_concurrency_limits(limits)
-        self.concurrency_limit_values.append(limits)
-
-    def _set_archive_limits(self, limits: SandboxArchiveLimits | None) -> None:
-        super()._set_archive_limits(limits)
-        self.archive_limit_values.append(limits)
-
-    async def start(self) -> None:
-        self.start_calls += 1
-        if self._start_gate is not None:
-            await self._start_gate.wait()
-        self._running = True
-
-    async def stop(self) -> None:
-        self.stop_calls += 1
-        self._running = False
-
-    async def shutdown(self) -> None:
-        self.shutdown_calls += 1
-
-    async def running(self) -> bool:
-        self.running_calls += 1
-        return self._running
-
-    async def read(self, path: Path, *, user: object = None) -> io.BytesIO:
-        _ = (path, user)
-        raise AssertionError("read() should not be called in these tests")
-
-    async def write(self, path: Path, data: io.IOBase, *, user: object = None) -> None:
-        _ = (path, data, user)
-        raise AssertionError("write() should not be called in these tests")
-
-    async def _exec_internal(
-        self,
-        *command: str | Path,
-        timeout: float | None = None,
-    ) -> ExecResult:
-        _ = (command, timeout)
-        raise AssertionError("exec() should not be called in these tests")
-
-    async def persist_workspace(self) -> io.IOBase:
-        return io.BytesIO()
-
-    async def hydrate_workspace(self, data: io.IOBase) -> None:
-        _ = data
-
-    async def _aclose_dependencies(self) -> None:
-        self.close_dependency_calls += 1
-        await super()._aclose_dependencies()
 
 
 class _CwdProbeSession(_FakeSession):
@@ -422,10 +354,6 @@ class _EmptyRemoteRealpathSession(_FakeSession):
     def __init__(self, manifest: Manifest) -> None:
         super().__init__(manifest)
         self.exec_commands: list[tuple[str, ...]] = []
-
-    async def _ensure_runtime_helper_installed(self, helper: RuntimeHelperScript) -> Path:
-        _ = helper
-        return Path("/tmp/resolve_workspace_path")
 
     async def _exec_internal(
         self,
@@ -839,6 +767,38 @@ async def test_remote_realpath_guard_fails_closed_on_symlink_cycle(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Remote path checks require a POSIX shell")
+async def test_remote_rm_ignores_cached_resolver(tmp_path: Path) -> None:
+    # Exercise real remote commands without sharing a helper directory with other tests.
+    class RemoteSession(_LocalShellExecSession):
+        async def _validate_path_access(self, path: Path | str, *, for_write: bool = False) -> Path:
+            return await self._validate_remote_path_access(path, for_write=for_write)
+
+        async def _ensure_runtime_helper_installed(self, helper: RuntimeHelperScript) -> Path:
+            pytest.fail("Remote path checks must not use a sandbox-writable executable")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "target"
+    target.touch()
+    (workspace / "parent").symlink_to(outside, target_is_directory=True)
+    inside = workspace / "inside"
+    inside.touch()
+    leaf = workspace / "leaf ' $name"
+    leaf.symlink_to(inside)
+    session = RemoteSession(Manifest(root=str(workspace)))
+
+    await session.rm(leaf.name)
+    assert not leaf.is_symlink()
+    assert inside.exists()
+    with pytest.raises(InvalidManifestPathError):
+        await session.rm("parent/target")
+    assert target.exists()
+
+
+@pytest.mark.asyncio
 async def test_remote_realpath_empty_success_output_is_transport_error() -> None:
     session = _EmptyRemoteRealpathSession(Manifest(root="/workspace"))
 
@@ -854,7 +814,7 @@ async def test_remote_realpath_empty_success_output_is_transport_error() -> None
         "stderr": "",
     }
     assert session.exec_commands == [
-        ("/tmp/resolve_workspace_path", "/workspace", "/workspace/file.txt", "0")
+        (*RESOLVE_WORKSPACE_PATH_COMMAND, "/workspace", "/workspace/file.txt", "0")
     ]
 
 
@@ -932,55 +892,6 @@ def _get_reasoning_item() -> ResponseReasoningItem:
         type="reasoning",
         summary=[Summary(text="thinking", type="summary_text")],
     )
-
-
-class _CreateKwargs(TypedDict):
-    snapshot: object | None
-    manifest: Manifest | None
-    options: dict[str, str]
-
-
-class _FakeClient(BaseSandboxClient[dict[str, str]]):
-    backend_id = "fake"
-
-    def __init__(self, session: _FakeSession) -> None:
-        self.inner_session = session
-        self.session = self._wrap_session(session)
-        self.create_kwargs: _CreateKwargs | None = None
-        self.resume_state: SandboxSessionState | None = None
-        self.delete_calls = 0
-
-    async def create(
-        self,
-        *,
-        snapshot: object | None = None,
-        manifest: Manifest | None = None,
-        options: dict[str, str],
-    ) -> SandboxSession:
-        base_manifest = manifest if manifest is not None else self.inner_session.state.manifest
-        self.create_kwargs = {
-            "snapshot": snapshot,
-            "manifest": base_manifest,
-            "options": options,
-        }
-        if self.create_kwargs["manifest"] is not None:
-            self.inner_session.state.manifest = self.create_kwargs["manifest"]
-        return self.session
-
-    async def delete(self, session: SandboxSession) -> SandboxSession:
-        self.delete_calls += 1
-        return session
-
-    async def resume(
-        self,
-        state: SandboxSessionState,
-    ) -> SandboxSession:
-        self.resume_state = state
-        self.inner_session.state = self.resume_state
-        return self.session
-
-    def deserialize_session_state(self, payload: dict[str, object]) -> SandboxSessionState:
-        return SandboxSessionState.model_validate(payload)
 
 
 class _ManifestSessionClient(BaseSandboxClient[None]):
@@ -1524,15 +1435,6 @@ class _RecordingAgentHooks(AgentHooks[None]):
     ) -> None:
         _ = (context, output)
         self.ended_agents.append(agent)
-
-
-def _sandbox_run_config(client: _FakeClient | None = None) -> RunConfig:
-    return RunConfig(
-        sandbox=SandboxRunConfig(
-            client=client,
-            options={"image": "sandbox"} if client is not None else None,
-        )
-    )
 
 
 def test_sandbox_package_exports_permission_types() -> None:

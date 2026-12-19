@@ -254,6 +254,80 @@ def test_check_models_is_read_only_and_counts_exact_ids(
     assert {p: p.read_bytes() for p in Path("docs").rglob("*.md")} == before
 
 
+@pytest.mark.parametrize(
+    ("link", "oversized_source"),
+    [
+        ("docs/.guide.md", False),
+        ("docs/ja/.guide.md", False),
+        ("docs/ja", False),
+        ("docs", False),
+        ("docs/ja/.guide.md", True),
+    ],
+)
+def test_check_models_rejects_linked_pages(
+    translate_docs: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    link: str,
+    oversized_source: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--mode", "check-models"])
+    external = tmp_path / "outside"
+    external.mkdir()
+    page = external / ".guide.md"
+    page.write_bytes(b"\xff")
+    path = Path(link)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if link.startswith("docs/ja"):
+        Path("docs/.guide.md").write_bytes(
+            b"x" * (1024 * 1024 + 1) if oversized_source else b"gpt-5"
+        )
+    directory = path.suffix != ".md"
+    try:
+        path.symlink_to(external if directory else page, target_is_directory=directory)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Creating symlinks requires elevated privileges on Windows.")
+        raise
+
+    with pytest.raises(SystemExit, match="Unsafe documentation path"):
+        translate_docs.main()
+
+
+def test_check_models_rejects_non_regular_pages(
+    translate_docs: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--mode", "check-models"])
+    Path("docs/guide.md").mkdir(parents=True)
+
+    with pytest.raises(SystemExit, match="Unsafe documentation path"):
+        translate_docs.main()
+
+
+@pytest.mark.parametrize("oversized", ["docs/guide.md", "docs/ja/guide.md"])
+def test_check_models_warns_without_comparing_partial_pages(
+    translate_docs: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    oversized: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT_PATH), "--mode", "check-models"])
+    Path("docs/ja").mkdir(parents=True)
+    for page in ("docs/guide.md", "docs/ja/guide.md"):
+        Path(page).write_bytes(b"x" * (1024 * 1024) + b"\xff" if page == oversized else b"gpt-5")
+
+    translate_docs.main()
+
+    warnings = capsys.readouterr().out.splitlines()
+    assert len(warnings) == 1
+    assert warnings[0].startswith("::warning::Skipping model check")
+    assert str(Path(oversized)) in warnings[0]
+
+
 @pytest.mark.parametrize("older", [True, False])
 def test_only_changes_checks_each_locale(
     translate_docs: ModuleType,

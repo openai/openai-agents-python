@@ -29,6 +29,7 @@ class RealtimeAgent(AgentBase, Generic[TContext]):
     """A specialized agent instance that is meant to be used within a `RealtimeSession` to build
     voice agents. Due to the nature of this agent, some configuration options are not supported
     that are supported by regular `Agent` instances. For example:
+
     - `model` choice is not supported, as all RealtimeAgents will be handled by the same model
       within a `RealtimeSession`.
     - `modelSettings` is not supported, as all RealtimeAgents will be handled by the same model
@@ -36,8 +37,9 @@ class RealtimeAgent(AgentBase, Generic[TContext]):
     - `outputType` is not supported, as RealtimeAgents do not support structured outputs.
     - `toolUseBehavior` is not supported, as all RealtimeAgents will be handled by the same model
       within a `RealtimeSession`.
-    - `voice` can be configured on an `Agent` level; however, it cannot be changed after the first
-      agent within a `RealtimeSession` has spoken.
+    - All agents in a `RealtimeSession` share one voice. Set `audio.output.voice` under
+      `model_settings` in `RealtimeRunner(config=...)`. You can't change the voice after
+      the model first responds with audio.
 
     See `AgentBase` for base parameters that are shared with `Agent`s.
     """
