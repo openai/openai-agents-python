@@ -18,7 +18,9 @@ from agents import (
     Runner,
     ShellTool,
     ToolExecutionConfig,
+    ToolExecutionRecord,
     function_tool,
+    get_tool_executions,
     handoff,
     output_guardrail,
 )
@@ -265,6 +267,12 @@ async def test_callback_retry_preserves_tool_output_in_result_history(
 
     assert effects == ["charged"]
     assert callback_calls == [failure]
+    assert get_tool_executions(paused) == (
+        ToolExecutionRecord("charge-1", "charge", "awaiting_approval"),
+    )
+    assert get_tool_executions(result) == (
+        () if round_trip else (ToolExecutionRecord("charge-1", "charge", "failed"),)
+    )
     assert [result.output.output_info for result in result.tool_input_guardrail_results] == [
         "input checked"
     ]

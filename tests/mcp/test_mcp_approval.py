@@ -12,8 +12,10 @@ from agents import (
     RunContextWrapper,
     Runner,
     ToolExecutionConfig,
+    ToolExecutionRecord,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailData,
+    get_tool_executions,
 )
 from agents.exceptions import AgentsException, UserError
 from agents.run_internal.run_cancellation import _run_with_cancellation
@@ -1651,6 +1653,46 @@ async def test_prefetched_policy_does_not_export_discovery_metadata(export):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("is_error", [False, True, None])
+async def test_mcp_result_flag_determines_outcome_without_changing_output(streamed, is_error):
+    from types import SimpleNamespace
+
+    from mcp.types import TextContent
+
+    from .model_compat import CallToolResult
+
+    class Server(FakeMCPServer):
+        async def call_tool(self, tool_name, arguments, meta=None):
+            content = [TextContent(type="text", text="same")]
+            if is_error is None:
+                # Custom servers returning text did not need an error flag.
+                return SimpleNamespace(
+                    content=content, structuredContent=None, structured_content=None
+                )
+            return CallToolResult(content=content, isError=is_error)
+
+    server = Server()
+    server.add_tool("lookup", {})
+    model = ScriptedModel(
+        [[get_function_tool_call("lookup", "{}", "a")], [get_text_message("done")]]
+    )
+    agent = Agent(name="a", model=model, mcp_servers=[server])
+    if streamed:
+        result = Runner.run_streamed(agent, "go")
+        async for _ in result.stream_events():
+            pass
+    else:
+        result = await Runner.run(agent, "go")
+    assert [item.output for item in result.new_items if item.type == "tool_call_output_item"] == [
+        {"type": "text", "text": "same"}
+    ]
+    assert get_tool_executions(result) == (
+        ToolExecutionRecord("a", "lookup", "failed" if is_error else "succeeded"),
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("copy_tool", [copy.copy, dataclasses.replace], ids=["copy", "replace"])
 async def test_prefetched_policy_preserves_rebound_failure_handler(copy_tool, monkeypatch):
     from unittest.mock import AsyncMock
@@ -1686,6 +1728,7 @@ async def test_prefetched_policy_preserves_rebound_failure_handler(copy_tool, mo
     assert [item.output for item in result.new_items if isinstance(item, ToolCallOutputItem)] == [
         "copied handler"
     ]
+    assert get_tool_executions(result) == (ToolExecutionRecord("2", "hold", "failed"),)
     call.assert_awaited_once()
 
 

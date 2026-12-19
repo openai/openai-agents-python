@@ -12,6 +12,7 @@ import typing
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from types import FunctionType, UnionType
@@ -732,6 +733,7 @@ class _FailureHandlingFunctionToolInvoker:
 
     async def __call__(self, ctx: ToolContext[Any], input: str) -> Any:
         _raise_if_stopped()
+        observation = _claim_tool_invocation(self, self._invoke_tool_impl)
         try:
             return await self._invoke_tool_impl(ctx, input)
         except _HandoffGuardrailConfigError:
@@ -748,6 +750,10 @@ class _FailureHandlingFunctionToolInvoker:
                 raise
 
             self._on_handled_error(self._function_tool, e, input, ctx)
+            if observation is not None:
+                observation.status = (
+                    "cancelled" if issubclass(type(e), MCPToolCancellationError) else "failed"
+                )
             return result
 
 
@@ -2329,12 +2335,40 @@ async def invoke_function_tool(
     return invocation_result.output
 
 
+_InvocationStatus = Literal["succeeded", "failed", "cancelled"]
+
+
+@dataclass(slots=True)
+class _ToolInvocation:
+    target: object | None
+    status: _InvocationStatus = "succeeded"
+
+
+_tool_invocation: ContextVar[_ToolInvocation | None] = ContextVar("_tool_invocation", default=None)
+
+
+def _claim_tool_invocation(
+    target: object, delegate: object | None = None
+) -> _ToolInvocation | None:
+    """Only observe the configured callable and the SDK wrappers it delegates to.
+
+    A tool may invoke other helpers with the same ToolContext. Those helpers
+    must not report a handled failure on behalf of the outer call.
+    """
+    observation = _tool_invocation.get()
+    if observation is None or observation.target is not target:
+        return None
+    observation.target = delegate
+    return observation
+
+
 @dataclass(frozen=True)
 class _FunctionToolInvocationResult:
-    """A function tool result with metadata for SDK-generated error outputs."""
+    """A formatter can handle a failure without generating an SDK error output."""
 
     output: Any
     is_sdk_generated_error: bool = False
+    status: _InvocationStatus = "succeeded"
 
 
 async def _invoke_function_tool_with_metadata(
@@ -2345,13 +2379,16 @@ async def _invoke_function_tool_with_metadata(
     producer: AbstractContextManager[None] | None = None,
     on_timed_return: Callable[[], None] | None = None,
 ) -> _FunctionToolInvocationResult:
-    """Invoke a function tool and identify default SDK-generated timeout outputs."""
+    """Keep the observed outcome separate from output schema handling."""
     _consume_function_tool_default_failure(context)
     invoke_context = _get_function_tool_invoke_context(function_tool, context)
     timeout_seconds = function_tool.timeout_seconds
+    observation = _ToolInvocation(None)
 
     def invoke() -> Awaitable[Any]:
-        return function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+        handler = function_tool.on_invoke_tool
+        observation.target = handler
+        return handler(cast(Any, invoke_context), arguments)
 
     async def invoke_scoped() -> Any:
         with producer if producer is not None else nullcontext():
@@ -2365,60 +2402,61 @@ async def _invoke_function_tool_with_metadata(
             on_timed_return()
         return result
 
+    def completed(result: Any) -> _FunctionToolInvocationResult:
+        return _FunctionToolInvocationResult(
+            result,
+            is_sdk_generated_error=_consume_function_tool_default_failure(context),
+            status=observation.status,
+        )
+
     scoped = _in_run_scope()
-    if timeout_seconds is None:
-        output = await (invoke_scoped() if scoped else invoke())
-        return _FunctionToolInvocationResult(
-            output,
-            is_sdk_generated_error=_consume_function_tool_default_failure(context),
-        )
-
-    tool_task = (
-        _create_callback_task(invoke_scoped()) if scoped else asyncio.ensure_future(invoke())
-    )
+    token = _tool_invocation.set(observation)
     try:
-        if scoped:
-            output = await _await_timed_tool(tool_task, timeout_seconds)
-        else:
-            output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
-        return _FunctionToolInvocationResult(
-            output,
-            is_sdk_generated_error=_consume_function_tool_default_failure(context),
+        if timeout_seconds is None:
+            return completed(await (invoke_scoped() if scoped else invoke()))
+
+        tool_task = (
+            _create_callback_task(invoke_scoped()) if scoped else asyncio.ensure_future(invoke())
         )
-    except asyncio.TimeoutError as exc:
-        if tool_task.done() and not tool_task.cancelled():
-            tool_exception = tool_task.exception()
-            if tool_exception is None:
-                return _FunctionToolInvocationResult(
-                    tool_task.result(),
-                    is_sdk_generated_error=_consume_function_tool_default_failure(context),
-                )
-            raise tool_exception from None
+        try:
+            if scoped:
+                return completed(await _await_timed_tool(tool_task, timeout_seconds))
+            return completed(await asyncio.wait_for(tool_task, timeout=timeout_seconds))
+        except asyncio.TimeoutError as exc:
+            if tool_task.done() and not tool_task.cancelled():
+                tool_exception = tool_task.exception()
+                if tool_exception is None:
+                    return completed(tool_task.result())
+                raise tool_exception from None
 
-        # The parent can stop while the expired tool finishes releasing its resources.
-        _raise_if_stopped()
+            # The parent can stop while the expired tool finishes releasing its resources.
+            _raise_if_stopped()
 
-        timeout_error = ToolTimeoutError(
-            tool_name=function_tool.name,
-            timeout_seconds=timeout_seconds,
-        )
-        if function_tool.timeout_behavior == "raise_exception":
-            raise timeout_error from exc
-
-        timeout_error_function = function_tool.timeout_error_function
-        if timeout_error_function is None:
-            return _FunctionToolInvocationResult(
-                default_tool_timeout_error_message(
-                    tool_name=function_tool.name,
-                    timeout_seconds=timeout_seconds,
-                ),
-                is_sdk_generated_error=True,
+            timeout_error = ToolTimeoutError(
+                tool_name=function_tool.name,
+                timeout_seconds=timeout_seconds,
             )
+            if function_tool.timeout_behavior == "raise_exception":
+                raise timeout_error from exc
 
-        timeout_result = timeout_error_function(context, timeout_error)
-        if inspect.isawaitable(timeout_result):
-            timeout_result = await timeout_result
-        return _FunctionToolInvocationResult(timeout_result)
+            timeout_error_function = function_tool.timeout_error_function
+            if timeout_error_function is None:
+                return _FunctionToolInvocationResult(
+                    default_tool_timeout_error_message(
+                        tool_name=function_tool.name,
+                        timeout_seconds=timeout_seconds,
+                    ),
+                    is_sdk_generated_error=True,
+                    status="failed",
+                )
+
+            timeout_result = timeout_error_function(context, timeout_error)
+            if inspect.isawaitable(timeout_result):
+                timeout_result = await timeout_result
+            return _FunctionToolInvocationResult(timeout_result, status="failed")
+    finally:
+        observation.target = None
+        _tool_invocation.reset(token)
 
 
 def _json_schema_is_object(schema: dict[str, Any]) -> bool:

@@ -48,8 +48,10 @@ from .run_internal.run_steps import (
     ProcessedResponse,
     QueueCompleteSentinel,
 )
+from .run_internal.tool_use_tracker import _ToolExecutions
 from .run_state import RunState, _PendingSessionWrite, _validate_nested_checkpoint
 from .stream_events import StreamEvent
+from .tool_execution_record import ToolExecutionRecord
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import Trace
 from .tracing.traces import TraceState
@@ -86,6 +88,21 @@ class AgentToolInvocation:
     @classmethod
     def _from_tool_context(cls, context: ToolContext[Any]) -> AgentToolInvocation:
         return cls(context.tool_name, context.tool_call_id, context.tool_arguments)
+
+
+def get_tool_executions(result: RunResult | RunResultStreaming) -> tuple[ToolExecutionRecord, ...]:
+    """Return the latest outcome for each function call in this run.
+
+    The snapshot includes pending approvals. For calls made by a nested agent,
+    pass that agent's result. In-memory resumes keep earlier outcomes. JSON
+    checkpoints omit them, so save the tuple separately if you need it later.
+
+    For a streamed run, keep the result and call this function after the stream
+    ends or raises. If `Runner.run()` raises, there is no result. Exceptions
+    do not include these records.
+    """
+    executions = getattr(result, "_tool_executions", None)
+    return executions.snapshot() if executions is not None else ()
 
 
 def _reconciled_result_owned_item_refs(
@@ -151,6 +168,7 @@ def _populate_state_from_result(
     state._current_turn = current_turn
     state._current_turn_persisted_item_count = current_turn_persisted_item_count
     state.set_tool_use_tracker_snapshot(tool_use_tracker_snapshot)
+    state._tool_executions = copy.copy(getattr(result, "_tool_executions", None))
     state._conversation_id = conversation_id
     state._previous_response_id = previous_response_id
     state._auto_previous_response_id = auto_previous_response_id
@@ -462,6 +480,10 @@ class RunResultBase(abc.ABC):
         # RunResult objects are runtime values; schema generation should treat them as instances
         # instead of recursively traversing internal dataclass annotations.
         return core_schema.is_instance_schema(cls)
+
+    def _set_tool_executions(self, executions: _ToolExecutions) -> None:
+        # Keep transient observations out of the public dataclass fields.
+        self._tool_executions = executions
 
     @property
     @abc.abstractmethod
