@@ -8,7 +8,14 @@ from typing import Any, Literal, cast
 
 import httpx2
 import pytest
-from openai import APIConnectionError, APIStatusError, APITimeoutError, AsyncOpenAI, BadRequestError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    BadRequestError,
+    RateLimitError,
+)
 from openai.types.responses import ResponseFunctionCallArgumentsDeltaEvent, ResponseTextDeltaEvent
 from openai.types.responses.response_output_item import McpApprovalRequest
 from pydantic import ValidationError
@@ -1391,6 +1398,16 @@ async def test_get_response_with_retry_honors_explicit_false_provider_normalized
     "headers,policy,expected_delays",
     [
         ({"retry-after": "1e999"}, retry_policies.retry_after(), []),
+        (
+            {"x-should-retry": "false", "retry-after": "1e999"},
+            retry_policies.any(
+                retry_policies.provider_suggested(),
+                retry_policies.retry_after(),
+                retry_policies.network_error(),
+                retry_policies.http_status([408, 409, 429, 500, 502, 503, 504]),
+            ),
+            [],
+        ),
         ({"retry-after-ms": "Infinity"}, retry_policies.http_status([429]), [0.25]),
         ({"retry-after-ms": "inf", "retry-after": "600"}, retry_policies.retry_after(), [600]),
         (
@@ -1406,6 +1423,7 @@ async def test_get_response_with_retry_honors_explicit_false_provider_normalized
     ],
     ids=[
         "no-hint",
+        "provider-stop-with-documented-policy",
         "configured-backoff",
         "fallback-to-seconds",
         "invalid-fallback-date",
@@ -1439,8 +1457,9 @@ async def test_runner_ignores_non_finite_retry_headers(
                 )
             ),
         )
-        with pytest.raises(APIStatusError) as caught:
+        with pytest.raises(RateLimitError) as caught:
             await Runner.run(agent, "start")
+    assert caught.value.response.json()["error"]["message"] == "rate limited"
     assert caught.value.status_code == 429
     assert sends == 1 + len(expected_delays)
     assert delays == expected_delays
