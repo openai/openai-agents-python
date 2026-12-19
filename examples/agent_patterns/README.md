@@ -63,3 +63,15 @@ You can pause runs for manual approval before executing sensitive tools. This is
 See [`human_in_the_loop.py`](./human_in_the_loop.py) for the base approval flow and [`human_in_the_loop_custom_rejection.py`](./human_in_the_loop_custom_rejection.py) for run-level tool error formatting when approvals are rejected.
 
 See [`human_in_the_loop_server.py`](./human_in_the_loop_server.py) for a server-owned snapshot with owner-checked, single-use approval submissions. Its CLI simulates an authenticated client; HTTP authentication and shared production storage are application responsibilities. Never deserialize an unverified client-supplied `RunState` to collect approvals.
+
+## Alerts after reconnect
+
+Use [restock_alert.py](./restock_alert.py) when a customer opts in to a one-time update. Run `uv run python examples/agent_patterns/restock_alert.py` without an API key. The example closes the chat, publishes the same stock event twice, and reconnects two devices.
+
+The application creates a watch with a fresh ID for each opt-in. A trusted worker matches the event to the watch and calls `await inbox.publish(watch_id, text)`. Include the observation time if the facts can change. If the worker loses the response, retry with the same ID and text. Different text for the same ID raises `ValueError`.
+
+On each signed-in device, recover the watch ID from the account and call `await inbox.receive(watch_id)`. Before publication it returns `None`. After publication, show or update one inbox card by `alert.id` on every read. Only the first reader gets `alert.is_new=True`. Use that flag for an optional sound or banner when the channel is idle.
+
+If the first reader disconnects before display, a retry recovers the card with `is_new=False`. The sound or banner can be missed. The inbox never appends to chat history, calls a model or resumes a task.
+
+`agents.extensions.alerts.AlertInbox` defines the two operations for any store. The optional `SQLiteAlertInbox` shares a database file among processes on one host. Bind the account and allowed operation in trusted code. The adapter checks access and consent in the same transaction as each write or receipt. Denial raises `PermissionError`, even for saved alerts. Your app owns the watches, event source and retention policy. Keep each row while its event can replay and never reuse a revoked ID.
