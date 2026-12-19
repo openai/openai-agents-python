@@ -21,6 +21,7 @@ from agents import (
     ModelBehaviorError,
     RunConfig,
     Runner,
+    RunResult,
     RunState,
     Tool,
     ToolExecutionRecord,
@@ -1257,6 +1258,65 @@ async def test_a_timeout_after_payment_reports_what_the_customer_should_do(
     assert "A123" not in str(result.to_input_list())
     assert result.to_state().to_json()["$schemaVersion"] == "1.26"
     assert actions == ["paid", "timed out", "announced"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approve", [False, True])
+async def test_child_keeps_earlier_outcome_when_parent_stops_during_cleanup(approve: bool) -> None:
+    ready, release = asyncio.Event(), asyncio.Event()
+    actions: list[str] = []
+    child_records: list[ToolExecutionRecord] = []
+
+    # Hold delivery after the child has advanced its live checkpoint to the second question.
+    class DeskModel(ScriptedModel):
+        async def _cleanup_on_run_end(self, owner: object) -> None:
+            if len(self.calls) == 2:
+                ready.set()
+                await release.wait()
+
+    async def collect(result: RunResultBase) -> str:
+        assert isinstance(result, RunResult)
+        child_records.extend(get_tool_executions(result))
+        return result.final_output_as(str)
+
+    desk = _department("billing", actions)
+    desk.tool_use_behavior = "run_llm_again"
+    desk.model = DeskModel(
+        [
+            [function_call("submit", {}, call_id="first")],
+            [function_call("submit", {}, call_id="second")],
+            [assistant_message("done")],
+        ]
+    )
+    ask = desk.as_tool("ask", "Ask.", custom_output_extractor=collect, failure_error_function=None)
+    parent = Agent(
+        name="parent",
+        tools=[ask],
+        tool_use_behavior="stop_on_first_tool",
+        model=ScriptedModel([[function_call("ask", {"input": "go"}, call_id="a")]]),
+    )
+    state = (await Runner.run(parent, "go")).to_state()
+    (first,) = state.get_interruptions()
+    if approve:
+        state.approve(first)
+    else:
+        state.reject(first)
+    task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(parent, state)))
+    await cancel_and_release(task, ready, release)
+
+    (second,) = state.get_interruptions()
+    assert second.call_id == "second"
+    state.approve(second)
+    done = await Runner.run(parent, state)
+    assert done.final_output == "done"
+    assert actions == (["billing", "billing"] if approve else ["billing"])
+    assert get_tool_executions(done) == (ToolExecutionRecord("a", "ask", "succeeded"),)
+    assert child_records == [
+        ToolExecutionRecord("first", "submit", "succeeded")
+        if approve
+        else ToolExecutionRecord("first", "submit", "rejected", "approval"),
+        ToolExecutionRecord("second", "submit", "succeeded"),
+    ]
 
 
 @pytest.mark.asyncio

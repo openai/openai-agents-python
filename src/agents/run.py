@@ -2537,9 +2537,10 @@ class AgentRunner:
                         try:
                             await _join_owned_work(completed_result, state=run_state)
                         finally:
-                            # Joining can recover an approval after a child callback fails.
-                            if is_resumed_state and run_state is not None:
-                                run_state._tool_executions = _ToolExecutions(
+                            # Joining can recover a new question after the resumed turn ends.
+                            # The caller's live checkpoint still owns the earlier outcomes.
+                            if isinstance(input, RunState):
+                                input._tool_executions = _ToolExecutions(
                                     tool_use_tracker.executions
                                 )
                         await _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
