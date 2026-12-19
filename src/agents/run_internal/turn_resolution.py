@@ -226,7 +226,7 @@ from .tool_planning import (
     _select_function_tool_runs_for_resume,
     _validate_unresolved_function_calls,
 )
-from .tool_use_tracker import _ToolExecutions
+from .tool_use_tracker import _child_still_waiting, _observed_approval_decision, _ToolExecutions
 from .turn_preparation import get_all_tools, get_handoffs, get_output_schema
 
 _DEFAULT_NEST_HANDOFF_HISTORY = nest_handoff_history
@@ -1582,28 +1582,6 @@ def _collect_program_parent_state(
     return program_call_ids, completed_program_call_ids
 
 
-def _observed_approval_decision(
-    context: RunContextWrapper[Any], item: ToolApprovalItem
-) -> bool | None:
-    """Read a decision without binding an invocation or reevaluating a policy."""
-    call_id = get_tool_approval_item_call_id(item)
-    if call_id is None:
-        return None
-    record, request_id, exact = context._resolve_hosted_mcp_approval_record(
-        item, allow_legacy_exact=True
-    )
-    if request_id is not None:
-        if exact:
-            return context._get_per_call_approval_status_for_record(record, request_id)
-        return context._get_approval_status_for_record(record, request_id)
-    key = context._resolve_approval_key(item)
-    for entry in context._approval_records_for_key(key, item, call_id=call_id):
-        decision = context._get_approval_status_for_record(entry, call_id)
-        if decision is not None:
-            return decision
-    return None
-
-
 class _ResponseHistory:
     """The facts from preceding items needed to classify one response."""
 
@@ -2699,29 +2677,6 @@ async def resolve_interrupted_turn(
     current_handoffs = {run.tool_call.call_id: run for run in classified.handoffs}
     current_missing = {run.tool_call.call_id: run for run in classified.function_tools_not_found}
 
-    def _child_still_waiting(
-        result: Any,
-        owners: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]],
-    ) -> bool:
-        # Cached interruptions can outlive their decisions. A child denial resolves
-        # the wait but never counts as a denial of the enclosing agent tool.
-        try:
-            for item in getattr(result, "interruptions", ()):
-                if run_state is None:
-                    return True
-                owner = run_state._find_nested_approval_owner(
-                    item, read_only=True, _nested_candidates_cache=owners
-                )
-                if owner is None or owner.child_result is not result:
-                    return True
-                context = owner.state._context
-                if context is None or _observed_approval_decision(context, owner.item) is None:
-                    return True
-        except Exception:
-            # Preserve the last observation and the original error on ambiguous ownership.
-            return True
-        return False
-
     def _record_abandoned_functions(error_type: type[BaseException] | None, *_: object) -> None:
         # Planning can fail or be cancelled before dispatch. Inspect each decision
         # on its owning run without changing the checkpoint.
@@ -2749,7 +2704,7 @@ async def resolve_interrupted_turn(
             if call_id in current_missing:
                 executions.record(call, "rejected", "unknown_tool")
             elif (stale := stale_functions.get(call_id)) is not None and _child_still_waiting(
-                stable_function_nested_results.get(id(stale.tool_call)), owners
+                run_state, stable_function_nested_results.get(id(stale.tool_call)), owners
             ):
                 executions.record(call, "awaiting_approval")
             else:

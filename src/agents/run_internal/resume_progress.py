@@ -36,10 +36,10 @@ from .run_cancellation import (
 )
 from .run_steps import NextStepInterruption, ProcessedResponse
 from .tool_planning import _dedupe_tool_call_items
+from .tool_use_tracker import _child_still_waiting, _ToolExecutions
 
 if TYPE_CHECKING:
     from ..tool import ComputerTool
-    from .tool_use_tracker import _ToolExecutions
 
 _T = TypeVar("_T")
 
@@ -315,9 +315,8 @@ class _ResumePlan:
             )
             answered = invocation is not None and invocation.completed
             pending = peek_agent_tool_run_result(call, scope_id=scope)
-            parked = child.parked if not answered and result is None else None
-            if pending is None and parked is not None:
-                pending = parked
+            if pending is None and not answered and result is None and child.parked is not None:
+                pending = child.parked
                 record_agent_tool_run_result(call, pending, scope_id=scope)
             if isinstance(pending, _AgentToolResumeCheckpoint) and pending.continuation != "spent":
                 step = pending.state._current_step
@@ -329,9 +328,15 @@ class _ResumePlan:
             else:
                 current = []
                 missing |= not answered
-            # A cancelled reporter can leave a new question on either a first result
-            # or a resumed checkpoint. Only this dispatch can supply a parked result.
-            if current and parked is not None and self.executions is not None:
+            # An interrupted delegate can pass on a question without returning a result.
+            # Check the decision on the agent that issued it, as in resume planning.
+            if (
+                current
+                and not answered
+                and result is None
+                and self.executions is not None
+                and _child_still_waiting(self._state, pending)
+            ):
                 self.executions.record(call, "awaiting_approval")
             previous = self._from_child.pop(call.call_id, set())
             if current and (outer := self.local_requests.get(call.call_id)) is not None:

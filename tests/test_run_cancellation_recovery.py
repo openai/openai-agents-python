@@ -1322,8 +1322,9 @@ async def test_child_keeps_earlier_outcome_when_parent_stops_during_cleanup(appr
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize("resumed", [False, True], ids=["first-question", "next-question"])
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
 async def test_child_approval_survives_a_cancelled_stream_reporter(
-    streamed: bool, resumed: bool
+    streamed: bool, resumed: bool, nested: bool
 ) -> None:
     released = asyncio.Event()
     actions: list[str] = []
@@ -1349,12 +1350,19 @@ async def test_child_approval_survives_a_cancelled_stream_reporter(
     ask = desk.as_tool(
         "ask", "Ask.", needs_approval=not resumed, on_stream=report, failure_error_function=None
     )
-    parent = Agent(
-        name="parent",
-        tools=[ask],
-        tool_use_behavior="stop_on_first_tool",
-        model=ScriptedModel([[function_call("ask", {"input": "go"}, call_id="a")]]),
-    )
+
+    def delegate(name: str, request: FunctionTool) -> Agent[None]:
+        call = function_call(request.name, {"input": "go"}, call_id="a")
+        return Agent(
+            name=name,
+            tools=[request],
+            tool_use_behavior="stop_on_first_tool",
+            model=ScriptedModel([[call]]),
+        )
+
+    if nested:
+        ask = delegate("office", ask).as_tool("forward", "Forward.", failure_error_function=None)
+    parent = delegate("parent", ask)
     pending = await Runner.run(parent, "go")
     if resumed:
         assert pending.interruptions[0].call_id == "payment"
@@ -1383,7 +1391,7 @@ async def test_child_approval_survives_a_cancelled_stream_reporter(
         stream.cancel()
         async for _ in stream.stream_events():
             pass
-    assert get_tool_executions(stream) == (ToolExecutionRecord("a", "ask", "awaiting_approval"),)
+    assert get_tool_executions(stream) == (ToolExecutionRecord("a", ask.name, "awaiting_approval"),)
     cancel_report = False
     before = ["billing", "offline"] if resumed else ["offline"]
     assert actions == before
@@ -1395,7 +1403,7 @@ async def test_child_approval_survives_a_cancelled_stream_reporter(
     state.approve(question)
     done = await Runner.run(parent, state)
     assert done.final_output == "submitted"
-    assert get_tool_executions(done) == (ToolExecutionRecord("a", "ask", "succeeded"),)
+    assert get_tool_executions(done) == (ToolExecutionRecord("a", ask.name, "succeeded"),)
     assert actions == [*before, "billing"]
     assert len(model.calls) == (2 if resumed else 1)
 

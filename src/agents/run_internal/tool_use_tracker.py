@@ -12,7 +12,11 @@ from .._run_state_agent_identity import (
     _build_agent_identity_map,
     _build_agent_map,
 )
-from .._tool_identity import get_function_tool_trace_name, get_tool_call_trace_name
+from .._tool_identity import (
+    get_function_tool_trace_name,
+    get_tool_approval_item_call_id,
+    get_tool_call_trace_name,
+)
 from ..agent import Agent
 from ..items import (
     HandoffCallItem,
@@ -28,7 +32,10 @@ from .run_steps import ProcessedResponse, ToolRunFunction
 if TYPE_CHECKING:
     from openai.types.responses import ResponseFunctionToolCall
 
+    from ..items import ToolApprovalItem
     from ..models.interface import Model
+    from ..run_context import RunContextWrapper
+    from ..run_state import RunState, _NestedApprovalOwner
 
 __all__ = [
     "AgentToolUseTracker",
@@ -51,6 +58,53 @@ _PROCESSED_RESPONSE_TOOL_ITEM_TYPES = (
     ToolSearchCallItem,
     ToolSearchOutputItem,
 )
+
+
+def _observed_approval_decision(
+    context: RunContextWrapper[Any], item: ToolApprovalItem
+) -> bool | None:
+    """Read a decision without binding an invocation or reevaluating a policy."""
+    call_id = get_tool_approval_item_call_id(item)
+    if call_id is None:
+        return None
+    record, request_id, exact = context._resolve_hosted_mcp_approval_record(
+        item, allow_legacy_exact=True
+    )
+    if request_id is not None:
+        if exact:
+            return context._get_per_call_approval_status_for_record(record, request_id)
+        return context._get_approval_status_for_record(record, request_id)
+    key = context._resolve_approval_key(item)
+    for entry in context._approval_records_for_key(key, item, call_id=call_id):
+        decision = context._get_approval_status_for_record(entry, call_id)
+        if decision is not None:
+            return decision
+    return None
+
+
+def _child_still_waiting(
+    run_state: RunState | None,
+    result: Any,
+    owners: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]] | None = None,
+) -> bool:
+    # Cached interruptions can outlive their decisions. A child denial resolves
+    # the wait but never counts as a denial of the enclosing agent tool.
+    try:
+        for item in getattr(result, "interruptions", ()):
+            if run_state is None:
+                return True
+            owner = run_state._find_nested_approval_owner(
+                item, read_only=True, _nested_candidates_cache=owners
+            )
+            if owner is None or owner.child_result is not result:
+                return True
+            context = owner.state._context
+            if context is None or _observed_approval_decision(context, owner.item) is None:
+                return True
+    except Exception:
+        # Preserve the last observation and the original error on ambiguous ownership.
+        return True
+    return False
 
 
 class _ToolExecutions:
