@@ -45,6 +45,42 @@ def provider() -> Iterator[DefaultTraceProvider]:
         provider.shutdown()
 
 
+def test_timed_shutdown_respects_positional_only_timeout(provider: DefaultTraceProvider) -> None:
+    calls: list[tuple[str, float | None]] = []
+
+    class Positional(Recorder):
+        def shutdown(self, timeout: float | None = None, /) -> None:
+            calls.append((self.name, timeout))
+
+    class Mixed(Recorder):
+        def shutdown(self, timeout: float | None = None, /, **kwargs: Any) -> None:
+            if kwargs:
+                raise TypeError("Unexpected keyword")
+            calls.append((self.name, timeout))
+
+    class Keyword(Recorder):
+        def shutdown(self, *, timeout: float | None = None) -> None:
+            calls.append((self.name, timeout))
+
+    class Generic(Recorder):
+        def shutdown(self, **kwargs: Any) -> None:
+            calls.append((self.name, kwargs.get("timeout")))
+
+    provider.set_processors(
+        [
+            Positional("positional", []),
+            Mixed("mixed", []),
+            Keyword("keyword", []),
+            Generic("generic", []),
+        ]
+    )
+    provider.shutdown(timeout=5.0)
+
+    assert calls[:2] == [("positional", None), ("mixed", None)]
+    assert [name for name, _ in calls[2:]] == ["keyword", "generic"]
+    assert all(timeout is not None and 0 < timeout <= 5.0 for _, timeout in calls[2:])
+
+
 def test_snapshot_and_remove_preserve_other_processors(provider: DefaultTraceProvider) -> None:
     events: list[tuple[str, str]] = []
     first, owned, last = [Recorder(name, events) for name in ("first", "owned", "last")]
