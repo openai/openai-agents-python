@@ -23,6 +23,7 @@ from .._tool_identity import (
     get_function_tool_namespace,
     has_mcp_approval_policy,
     is_same_mcp_server,
+    normalize_mcp_arguments,
 )
 from .._tool_invocation import tool_invocation_identity
 from ..agent import Agent
@@ -1258,7 +1259,10 @@ class RealtimeSession(RealtimeModelListener):
             "type": "function_call",
             "name": event.name,
             "call_id": event.call_id,
-            "arguments": event.arguments,
+            # Redelivery must match the arguments bound when the route was first resolved.
+            "arguments": normalize_mcp_arguments(recorded_route.mcp_server_ref, event.arguments)
+            if recorded_route is not None
+            else event.arguments,
         }
         current_lookup_key = (
             recorded_route.lookup_key
@@ -1327,6 +1331,9 @@ class RealtimeSession(RealtimeModelListener):
 
             if event.name in function_map:
                 func_tool = function_map[event.name]
+                arguments = normalize_mcp_arguments(func_tool._mcp_server_ref, event.arguments)
+                if arguments != event.arguments:
+                    event = dataclasses.replace(event, arguments=arguments)
                 approval_item = self._build_tool_approval_item(func_tool, event, agent)
                 self._bind_resolved_tool_invocation(
                     event.call_id,
@@ -1588,6 +1595,13 @@ class RealtimeSession(RealtimeModelListener):
         )
         if resolved_identity is None:
             raise ModelBehaviorError("Realtime tool calls require a canonical invocation identity.")
+        # A retry already has a resolved identity, even if a filter failed after approval.
+        if (
+            previous is not None
+            and (previous.mcp_binding is not None or route.mcp_binding is not None)
+            and resolved_identity != preliminary_identity
+        ):
+            raise UserError("Cannot retry a local MCP tool call with different arguments.")
 
         active_identity = self._active_tool_invocations.get(call_id)
         if active_identity not in {None, preliminary_identity, resolved_identity}:

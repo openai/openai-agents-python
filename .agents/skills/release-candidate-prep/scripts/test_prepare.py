@@ -8,6 +8,7 @@ import json
 import os
 import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -108,8 +109,6 @@ root = Path(__file__).parent
 action = sys.argv[1]
 if {'GH_TOKEN', 'GITHUB_TOKEN', 'OPENAI_API_KEY'} & os.environ.keys():
     raise SystemExit('credentials must not reach release subprocesses')
-if os.environ.get('UV_DEFAULT_INDEX') != 'https://pypi.org/simple':
-    raise SystemExit('UV_DEFAULT_INDEX must use the public package index')
 version = re.search(
     r'^version = \"([^\"]+)\"$',
     (root / 'pyproject.toml').read_text(),
@@ -188,6 +187,20 @@ class VersionTests(unittest.TestCase):
 
 
 class PreparationTests(unittest.TestCase):
+    def test_release_commands_preserve_the_callers_index(self) -> None:
+        for index in (None, "https://packages.example.org/simple"):
+            with self.subTest(index=index), mock.patch.dict(os.environ):
+                os.environ.pop("UV_DEFAULT_INDEX", None)
+                if index is not None:
+                    os.environ["UV_DEFAULT_INDEX"] = index
+                env = prepare._release_environment()
+                result = prepare.run_command(
+                    Path.cwd(),
+                    [sys.executable, "-c", "import os; print(os.getenv('UV_DEFAULT_INDEX'))"],
+                    env=env,
+                )
+                self.assertEqual(result.stdout.strip(), str(index))
+
     def test_preflight_leaves_clean_main_without_creating_branch(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             fixture = ReleaseRepository(Path(directory))

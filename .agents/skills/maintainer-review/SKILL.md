@@ -81,6 +81,8 @@ When a report establishes only a harmless or speculative logic-level improvement
 4. Compare the proposed solution against the strongest existing approach and at least one better-design candidate: no code change, clearer documentation or validation, a narrower fix, reuse of an existing abstraction, or enforcement at a more coherent shared boundary.
 5. For each viable approach, compare whether it satisfies the concrete scenario, what new public or internal contract it creates, cross-path consistency, compatibility, and permanent maintenance cost.
 
+Apply the [design principles](../../../AGENTS.md#design-principles) separately to the user need and the proposed API. For example, a proposal that bundles customer lookup and authorization with skill loading may expose a need for built-in skill loading. Check existing skill support and the cost of using it correctly. Keep business decisions with the application. If the narrower capability is useful but separable, describe it as follow-up and judge the submitted patch on its own merits.
+
 Do not treat a test proving that new code can work as evidence that the feature is needed. A `FakeModel` response, manually constructed provider item, mock, or new regression test can establish code-path reachability and implementation correctness; it does not by itself establish realistic provider behavior, user reach, frequency, practical consequence, demand, or a material preventive outcome.
 
 API symmetry, naming consistency, and parity with an adjacent tool, provider, or output type are design arguments, not evidence of need. Parity may justify work when it removes existing complexity or enforces a broad demonstrated invariant, but adding branches, tests, documentation, or public behavior requires independent practical justification.
@@ -141,7 +143,7 @@ Produce the result from static evidence:
 
 Before a positive assessment, complete the pass in step 2 and be able to state all of the following from concrete evidence:
 
-1. The user outcome that current supported behavior cannot achieve.
+1. The user outcome and the concrete gap in current support, including any demonstrated cost or risk of composing it correctly.
 2. The closest existing API or composition path and the exact reason it is insufficient.
 3. Why the proposed behavior belongs at the chosen abstraction layer instead of a caller, adapter, validation, documentation, or existing extension point.
 4. Why the proposed permanent contract is better than no code change and the strongest narrower alternative.

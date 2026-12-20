@@ -3037,7 +3037,10 @@ async def test_runner_omits_sandbox_resume_state_when_cleanup_fails() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["model", "memory", "pre_stop", "dispose"])
-async def test_runner_releases_resources_when_cancelled_during_teardown(stage: str) -> None:
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_runner_releases_resources_when_cancelled_during_teardown(
+    stage: str, streamed: bool
+) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
 
@@ -3079,16 +3082,35 @@ async def test_runner_releases_resources_when_cancelled_during_teardown(stage: s
         capabilities=[Memory(read=None)] if stage == "memory" else [],
         tools=[ComputerTool(computer=provider)],
     )
-    run = asyncio.create_task(Runner.run(agent, "first", run_config=_sandbox_run_config(client)))
-    try:
-        await asyncio.wait_for(entered.wait(), 3)
-    finally:
-        run.cancel()
-        release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await run
+    config = _sandbox_run_config(client)
+    if streamed:
+        stream = Runner.run_streamed(agent, "first", run_config=config)
+
+        async def drain() -> None:
+            async for _ in stream.stream_events():
+                pass
+
+        consumer = asyncio.create_task(drain())
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+        finally:
+            stream.cancel()
+            release.set()
+            await asyncio.wait((consumer,))
+            if not consumer.cancelled():
+                consumer.result()
+        assert len(disposed_by) == 1
+    else:
+        run = asyncio.create_task(Runner.run(agent, "first", run_config=config))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+        finally:
+            run.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await run
+        assert disposed_by == [run]
     assert session.shutdown_calls == client.delete_calls == 1
-    assert disposed_by == [run]
     assert {"agent", "task"} <= {span.span_data.type for span in fetch_ordered_spans()}
 
     # A new run on the same agent must be able to acquire the released concurrency guard.
