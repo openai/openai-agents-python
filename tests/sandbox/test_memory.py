@@ -76,7 +76,7 @@ from agents.sandbox.memory.storage import (
 )
 from agents.sandbox.runtime import _stream_memory_input_override
 from agents.sandbox.workspace_paths import SandboxWorkspaceScope
-from agents.testing import ScriptedModel, scripted_sandbox_session
+from agents.testing import ModelStep, ScriptedModel, scripted_sandbox_session
 from tests.sandbox._filesystem_test_session import FilesystemTestSandboxClient
 from tests.test_responses import get_final_output_message, get_text_message
 from tests.utils.hitl import make_shell_call
@@ -1750,17 +1750,24 @@ def test_memory_generate_config_preserves_positional_arguments_and_default_turn_
     assert config.phase_two_max_turns == 500
 
 
-@pytest.mark.parametrize("turn_limit", [1, 2, None], ids=["exhausted", "completed", "default"])
+@pytest.mark.parametrize(
+    ("turn_limit", "checkpoint"),
+    [(1, False), (2, False), (None, False), (2, True)],
+    ids=["exhausted", "completed", "default", "checkpoint"],
+)
 @pytest.mark.asyncio
 async def test_sandbox_memory_consolidation_turn_budget_on_session_close(
     turn_limit: int | None,
+    checkpoint: bool,
 ) -> None:
     client = FilesystemTestSandboxClient()
     session = await client.create(manifest=Manifest())
     phase_two_model = ScriptedModel(
         steps=[
             [_patch_update_call("memory-md", "memories/MEMORY.md", "consolidated entry")],
-            [get_final_output_message("done")],
+            ModelStep(checkpoint_reason="reasoning_deadline_exceeded")
+            if checkpoint
+            else [get_final_output_message("done")],
         ]
     )
     memory = _memory_config(phase_two_model=phase_two_model)
@@ -1787,7 +1794,7 @@ async def test_sandbox_memory_consolidation_turn_budget_on_session_close(
 
         assert len(phase_two_model.calls) == (1 if turn_limit == 1 else 2)
         assert (root / "memories" / "MEMORY.md").read_text() == "consolidated entry\n"
-        if turn_limit == 1:
+        if turn_limit == 1 or checkpoint:
             assert selection_path.read_text() == previous_selection
             assert len(manager._pending_phase_two_rollout_ids) == 1
         else:
