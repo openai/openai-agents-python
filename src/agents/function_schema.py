@@ -359,6 +359,57 @@ def function_schema(
     )
 
 
+def _alias_paths_overlap(left: list[str | int], right: list[str | int]) -> bool:
+    """Return whether one path can select the other path's value or a parent of it."""
+    for a, b in zip(left, right, strict=False):
+        if a == b:
+            continue
+        # The first and last positions, for example, coincide in a one-item list.
+        if isinstance(a, int) and isinstance(b, int) and (a < 0) != (b < 0):
+            continue
+        return False
+    return True
+
+
+def _add_independent_alias_names(fields: dict[str, Any]) -> None:
+    """Accept the advertised name for a single path without splitting shared inputs."""
+    proposals = {}
+    for name, (_, field) in fields.items():
+        alias = field.validation_alias
+        if isinstance(alias, AliasPath):
+            # Pydantic advertises the first one-key choice. Keep longer paths
+            # first so an existing match still wins over the new name.
+            proposals[name] = (
+                AliasChoices(name, alias) if len(alias.path) == 1 else AliasChoices(alias, name)
+            )
+    if not proposals:
+        return
+
+    # Compare both sides before applying any change, including proposed names.
+    paths = {}
+    for name, (_, field) in fields.items():
+        alias = proposals.get(name, field.validation_alias)
+        paths[name] = (
+            alias.convert_to_aliases()
+            if isinstance(alias, AliasChoices)
+            else [[name if alias is None else alias]]
+        )
+
+    for name, choices in proposals.items():
+        # A sibling can validate a whole container or select an item within it.
+        # Keep the declared binding even when an item is missing.
+        if any(
+            _alias_paths_overlap(path, other)
+            for path in paths[name]
+            for sibling, selectors in paths.items()
+            if sibling != name
+            for other in selectors
+        ):
+            continue
+        ann, field = fields[name]
+        fields[name] = (ann, FieldInfo.merge_field_infos(field, validation_alias=choices))
+
+
 def _build_function_schema(
     func: Callable[..., Any],
     docstring_style: DocstringStyle | None,
@@ -553,18 +604,8 @@ def _build_function_schema(
                     Field(default=default, description=field_description),
                 )
 
-            field = fields[name][1]
-            alias = field.validation_alias
-            if strict_json_schema and isinstance(alias, AliasPath):
-                # The schema advertises the parameter name for a single path. Prefer
-                # that key over sibling values, but keep a nested form under the
-                # same key usable. Leave explicit AliasChoices in their declared order.
-                choices = (
-                    AliasChoices(alias, name)
-                    if alias.path[0] == name
-                    else AliasChoices(name, alias)
-                )
-                fields[name] = (ann, FieldInfo.merge_field_infos(field, validation_alias=choices))
+    if strict_json_schema:
+        _add_independent_alias_names(fields)
 
     # 3. Dynamically build a Pydantic model
     dynamic_model = create_model(
