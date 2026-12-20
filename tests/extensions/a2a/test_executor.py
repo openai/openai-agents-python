@@ -416,6 +416,35 @@ async def test_custom_mappers_and_preparation() -> None:
 
 
 @pytest.mark.asyncio
+async def test_model_checkpoint_fails_without_publishing_final_output() -> None:
+    from agents.testing import ModelStep
+
+    outputs = []
+
+    def output(result: RunResult, request: RequestContext) -> list[Artifact]:
+        outputs.append(result.final_output)
+        return [new_text_artifact("Result", "finished")]
+
+    model = ScriptedModel([ModelStep(checkpoint_reason="reasoning_deadline_exceeded")])
+    agent = Agent(name="worker", model=model)
+    executor = A2AExecutor(agent, run_config=CONFIG, output_mapper=output)
+    request = SendMessageRequest(
+        message=new_text_message("go", role=Role.ROLE_USER),
+        configuration=SendMessageConfiguration(accepted_output_modes=["text/plain"]),
+    )
+    async with service(executor) as (_, handler):
+        events = [
+            event async for event in handler.on_message_send_stream(request, ServerCallContext())
+        ]
+    statuses = [event.status for event in events if isinstance(event, TaskStatusUpdateEvent)]
+    assert not outputs
+    assert not any(isinstance(event, TaskArtifactUpdateEvent) for event in events)
+    assert all(status.state != TaskState.TASK_STATE_COMPLETED for status in statuses)
+    assert statuses[-1].state == TaskState.TASK_STATE_FAILED
+    assert "cannot resume" in statuses[-1].message.parts[0].text
+
+
+@pytest.mark.asyncio
 async def test_failed_run_does_not_publish_exception() -> None:
     agent = Agent(name="worker", model=ScriptedModel([RuntimeError("private details")]))
     async with service(A2AExecutor(agent, run_config=CONFIG)) as (client, _):
