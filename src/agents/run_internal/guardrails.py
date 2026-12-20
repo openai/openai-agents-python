@@ -348,6 +348,8 @@ async def run_output_guardrails(
     agent_output: Any,
     context: RunContextWrapper[TContext],
     results_sink: list[OutputGuardrailResult] | None = None,
+    *,
+    unreported_results: list[OutputGuardrailResult] | None = None,
 ) -> list[OutputGuardrailResult]:
     """Run output guardrails in parallel and raise on tripwires.
 
@@ -389,9 +391,15 @@ async def run_output_guardrails(
                 raise OutputGuardrailTripwireTriggered(result)
             record(result)
     except BaseException:
-        # On any error (including a guardrail raising or the caller being cancelled),
-        # cancel and await siblings so they don't leak past this function's return.
-        await _cancel_and_drain_turn_tasks(*guardrail_tasks)
+        try:
+            await _cancel_and_drain_turn_tasks(*guardrail_tasks)
+        finally:
+            # A guardrail can return a blocking verdict while handling cancellation.
+            # Keep unreported verdicts private even if the drain re-raises cancellation.
+            if unreported_results is not None:
+                unreported_results.extend(
+                    _unreported_guardrail_results(guardrail_tasks, guardrail_results)
+                )
         raise
 
     return guardrail_results
