@@ -21,7 +21,7 @@ class Element extends Target {
   replaceChildren(...children) { this.children = children; }
 }
 const elements = Object.fromEntries([
-  "call-control", "mute", "audio", "play-audio", "audio-status", "status", "inference-panel", "inference",
+  "call-control", "mute", "camera", "camera-status", "preview", "audio", "play-audio", "audio-status", "status", "inference-panel", "inference",
   "conversation-log", "timeline", "debug-toggle", "debug-panel", "debug-events",
 ].map(id => [id, new Element()]));
 const callControl = elements["call-control"];
@@ -50,7 +50,21 @@ elements.audio.play = () => new Promise((resolve, reject) => {
 class Peer extends Target {
   constructor() { super(); this.iceGatheringState = "complete"; Peer.last = this; }
   addTrack() {}
-  createDataChannel() { this.events = new Target(); this.events.close = () => {}; return this.events; }
+  addTransceiver(kind, options) {
+    assert.equal(kind, "video");
+    assert.equal(options.direction, "sendonly");
+    assert.equal(this.localDescription, undefined);
+    this.sender = { track: null, async replaceTrack(next) { this.track = next; } };
+    return { currentDirection: "sendonly", sender: this.sender };
+  }
+  createDataChannel() {
+    this.sent = [];
+    this.events = new Target();
+    this.events.readyState = "open";
+    this.events.send = data => this.sent.push(JSON.parse(data));
+    this.events.close = () => {};
+    return this.events;
+  }
   async createOffer() { return { sdp: "offer" }; }
   async setLocalDescription(offer) { this.localDescription = offer; }
   close() {}
@@ -62,11 +76,19 @@ class Socket extends Target {
 }
 Socket.OPEN = 1;
 const track = { stops: 0, stop() { this.stops++; }, enabled: true };
+const mediaDevices = {
+  async getUserMedia(options) {
+    if (options.video) return this.openCamera();
+    assert.equal(options.audio, true);
+    track.enabled = true;
+    return { getTracks: () => [track], getAudioTracks: () => [track] };
+  },
+};
 let clockMs = 0;
 const context = vm.createContext({
   performance: { now: () => clockMs },
   document: { querySelector: selector => elements[selector.slice(1)], createElement: () => new Element() },
-  navigator: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }) } },
+  navigator: { mediaDevices }, crypto: require("node:crypto"),
   RTCPeerConnection: Peer, WebSocket: Socket, MediaStream: class {}, URL,
   location: { protocol: "http:", host: "localhost:8000" },
   window: new Target(), setTimeout: () => 1, clearTimeout() {},
@@ -229,10 +251,10 @@ test("standby shows inference state and preserves the call through speech and si
   const expectedTimeline = [
     ["user", "You", "Find order A0042."],
     ["assistant", "Assistant", "One moment."],
-    ["specialist", "Specialist", "Looking up the order\nResult submitted: A0042 has shipped.\nGPT-Live continuation requested"],
+    ["specialist", "Specialist", "Checking orders and stock\nResult submitted: A0042 has shipped.\nGPT-Live continuation requested"],
     ["assistant", "Assistant", "It has shipped."],
     ["user", "You", " Actually, A0043."],
-    ["specialist", "Specialist", "Looking up the order"],
+    ["specialist", "Specialist", "Checking orders and stock"],
     ["assistant", "Assistant", "It is processing."],
   ];
   assert.deepEqual(timelineRows(), expectedTimeline);
@@ -283,7 +305,7 @@ test("standby shows inference state and preserves the call through speech and si
   }) });
 });
 
-test("conversation follows growth near the bottom and preserves scrollback", async () => {
+test("scrolls the conversation box to the latest fragment and new entry", async () => {
   await callControl.listeners.click();
   const socket = Socket.last;
   const receive = event => socket.listeners.message({ data: JSON.stringify(event) });
@@ -293,13 +315,12 @@ test("conversation follows growth near the bottom and preserves scrollback", asy
   await receive({ type: "session.input_transcript.delta", delta: "Find order " });
   assert.equal(conversationLog.scrollTop, bottom());
 
-  conversationLog.scrollTop = 10;
+  conversationLog.scrollTop = 0;
   await receive({ type: "session.input_transcript.delta", delta: "A0042." });
-  assert.equal(conversationLog.scrollTop, 10);
+  assert.equal(conversationLog.scrollTop, bottom());
+  conversationLog.scrollTop = 0;
   await receive({ type: "session.output_transcript.delta", delta: "One " });
-  assert.equal(conversationLog.scrollTop, 10);
-
-  conversationLog.scrollTop = bottom() - 20;
+  assert.equal(conversationLog.scrollTop, bottom());
   await receive({ type: "session.output_transcript.delta", delta: "moment." });
   assert.equal(conversationLog.scrollTop, bottom());
   await receive({ type: "backend", status: "working" });
@@ -420,4 +441,123 @@ test("debug toggle reveals buffered diagnostics and preserves them after call cl
   await Socket.last.listeners.message({ data: JSON.stringify({
     type: "closed", reason: "close_requested", usage: { seconds: 0 },
   }) });
+});
+
+function cameraStream() {
+  const video = new Target();
+  video.readyState = "live";
+  video.stop = () => { video.readyState = "ended"; };
+  return { video, getVideoTracks: () => [video] };
+}
+
+async function connect() {
+  await callControl.listeners.click();
+  Peer.last.events.listeners.message({ data: JSON.stringify({ type: "session.started" }) });
+}
+
+function receive(type) {
+  return Socket.last.listeners.message({ data: JSON.stringify({ type }) });
+}
+
+test("video is opt-in and follows the same voice call through Standby", async () => {
+  const { camera, preview } = elements;
+  const stream = cameraStream();
+  let requests = 0;
+  mediaDevices.openCamera = () => { requests++; return stream; };
+  await connect();
+  const peer = Peer.last;
+  assert.equal(requests, 0);
+  assert.equal(peer.sender.track, null);
+  await camera.listeners.click();
+  assert.equal(requests, 1);
+  assert.equal(peer.sender.track, stream.video);
+  assert.equal(preview.srcObject, stream);
+  assert.equal(preview.hidden, false);
+  assert.equal(inferencePanel.dataset.state, "waiting");
+  assert.equal(peer.sent.length, 0);
+  await receive("session.resumed");
+  assert.equal(peer.sent[0].type, "session.instructions.append");
+  assert.equal(peer.sent[0].delegation_id, null);
+  assert.match(peer.sent[0].content, /camera is on/);
+  await receive("session.paused");
+  await camera.listeners.click();
+  assert.equal(stream.video.readyState, "ended");
+  assert.equal(peer.sender.track, null);
+  assert.equal(preview.srcObject, null);
+  assert.equal(peer.sent.length, 1);
+  assert.equal(track.enabled, true);
+  assert.equal(inferencePanel.dataset.state, "standby");
+  await receive("session.resumed");
+  assert.match(peer.sent[1].content, /camera is off/);
+  assert.notEqual(peer.sent[1].event_id, peer.sent[0].event_id);
+  const next = cameraStream();
+  mediaDevices.openCamera = () => next;
+  await camera.listeners.click();
+  assert.equal(peer.sender.track, next.video);
+  await next.video.listeners.ended();
+  assert.equal(peer.sender.track, null);
+  assert.equal(preview.hidden, true);
+  assert.equal(camera.disabled, false);
+  assert.equal(callControl.dataset.state, "connected");
+  await receive("closed");
+});
+
+test("camera denial or attachment failure leaves the microphone available", async () => {
+  await connect();
+  const { camera } = elements;
+  mediaDevices.openCamera = () => { throw new Error("denied"); };
+  await camera.listeners.click();
+  assert.match(elements["camera-status"].textContent, /Keep talking/);
+  assert.equal(camera.disabled, false);
+  const stream = cameraStream();
+  mediaDevices.openCamera = () => stream;
+  Peer.last.sender.replaceTrack = async () => { throw new Error("failed"); };
+  await camera.listeners.click();
+  assert.equal(stream.video.readyState, "ended");
+  assert.equal(camera.disabled, false);
+  assert.equal(track.enabled, true);
+  assert.equal(callControl.dataset.state, "connected");
+  await receive("closed");
+});
+
+for (const stage of ["permission", "attachment"]) {
+  test("disconnect during camera " + stage + " preserves the next call", async () => {
+    const { camera, preview } = elements;
+    await connect();
+    const stream = cameraStream();
+    let resolve, started;
+    const pending = new Promise(done => { resolve = done; });
+    const attaching = new Promise(done => { started = done; });
+    mediaDevices.openCamera = () => stage === "permission" ? pending : stream;
+    Peer.last.sender.replaceTrack = () => { started(); return pending; };
+    const sharing = camera.listeners.click();
+    if (stage === "attachment") await attaching;
+    await callControl.listeners.click();
+    if (stage === "attachment") assert.equal(stream.video.readyState, "ended");
+    await receive("closed");
+    await connect();
+    const next = cameraStream();
+    mediaDevices.openCamera = () => next;
+    await camera.listeners.click();
+    resolve(stream);
+    await sharing;
+    assert.equal(stream.video.readyState, "ended");
+    assert.equal(preview.srcObject, next);
+    assert.equal(Peer.last.sender.track, next.video);
+    context.window.listeners.pagehide();
+    assert.equal(next.video.readyState, "ended");
+    assert.equal(preview.srcObject, null);
+  });
+}
+
+test("a browser without H.264 can connect by voice", async () => {
+  context.RTCRtpSender = { getCapabilities: () => ({ codecs: [{ mimeType: "video/VP8" }] }) };
+  await connect();
+  assert.equal(Peer.last.sender, undefined);
+  assert.equal(elements.camera.disabled, true);
+  await receive("session.resumed");
+  assert.equal(inferencePanel.dataset.state, "active");
+  assert.equal(track.enabled, true);
+  await receive("closed");
+  delete context.RTCRtpSender;
 });

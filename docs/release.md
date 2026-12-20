@@ -19,6 +19,12 @@ We will increment `Z` for non-breaking changes:
 
 ## Breaking change changelog
 
+### 0.28.0
+
+-   The SDK now requires version `3.48.0` or later of the `openai` Python package, below `4.0.0`.
+-   [Voice pipelines](voice/pipeline.md#configure-openai-speech-models) now use `gpt-realtime-2.1-mini` by default for speech synthesis. Check your voice and speed settings when upgrading.
+-   [Realtime sessions](realtime/guide.md#input-transcription-settings) now default to `gpt-live-transcribe` for input transcription.
+
 ### 0.22.0
 
 Version 0.22.0 tightens failure handling and data isolation for several existing APIs. Applications that construct `OpenAIProvider` with an explicit client and also pass `organization` or `project` to the provider must remove those duplicate arguments.

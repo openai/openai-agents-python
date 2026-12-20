@@ -63,6 +63,7 @@ from agents.models.interface import ModelTracing
 from agents.sandbox.memory.rollouts import terminal_metadata_for_result
 from agents.testing import ModelStep, ScriptedModel
 from agents.tool_context import ToolContext
+from tests.mcp.helpers import FakeMCPServer
 from tests.model_test_helpers import get_response_obj
 from tests.models.test_openai_responses import DummyWSConnection
 from tests.test_responses import get_function_tool_call, get_text_message
@@ -262,9 +263,9 @@ async def test_checkpoint_is_a_normal_result_and_resumes_once(mode: str) -> None
     assert not paused.interruptions
     assert terminal_metadata_for_result(paused).terminal_state == "interrupted"
     saved = paused.to_state().to_string()
-    # The previous reader understands 1.27 but would silently drop the pause.
+    # Readers that predate provider items must reject the pause.
     payload = json.loads(saved)
-    assert payload["$schemaVersion"] == "1.28"
+    assert payload["$schemaVersion"] == "1.29"
     with pytest.raises(UserError, match="provider items require"):
         await RunState.from_json(agent, {**payload, "$schemaVersion": "1.27"})
     state = await RunState.from_string(agent, saved)
@@ -380,7 +381,7 @@ async def test_recover_accepted_provider_decision(
         with pytest.raises(RuntimeError, match="after response"):
             await Runner.run(agent, state, hooks=_FailAfterAcceptance())
     saved = state.to_json()
-    assert saved["$schemaVersion"] == "1.28"
+    assert saved["$schemaVersion"] == "1.29"
     restored = await RunState.from_json(agent, saved) if serialize else state
     result = await _run(agent, restored, not stream)
     if decision == "pause":
@@ -1413,7 +1414,7 @@ async def test_timing_input_requires_a_capable_reader(pending: bool) -> None:
         state.add_input([_update()])
     saved = state.to_string()
     decoded = json.loads(saved)
-    assert decoded["$schemaVersion"] == "1.28"
+    assert decoded["$schemaVersion"] == "1.29"
     decoded["$schemaVersion"] = "1.26"
     decoded.pop("mcp_approval_agents")
     with pytest.raises(UserError, match="provider items require"):
@@ -1772,6 +1773,45 @@ def _expired() -> dict[str, Any]:
         ],
     )
     return payload
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_checkpoint_keeps_strict_mcp_omissions_after_a_configuration_update() -> None:
+    server = FakeMCPServer()
+    server.add_tool("read", {"type": "object", "properties": {"limit": {"type": "integer"}}})
+    call = get_response_obj([get_function_tool_call("read", '{"limit":null}')]).model_dump()
+    # The wire response includes a configuration update that ModelResponse.output omits.
+    call["output"][:0] = [
+        {"type": "compaction", "id": "cmp", "encrypted_content": "summary"},
+        {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}},
+    ]
+    final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    replies = iter([dict(call, status="completed"), _expired(), dict(final, status="completed")])
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return _reply(request, next(replies))
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+            mcp_servers=[server],
+            mcp_config={"convert_schemas_to_strict": True},
+        )
+        paused = await Runner.run(agent, "Read")
+        assert paused.checkpoint_reason == _EXPIRY
+        saved = paused.to_state().to_json()
+        assert saved["$schemaVersion"] == "1.29"
+        with pytest.raises(UserError, match="provider items require"):
+            await RunState.from_json(agent, {**saved, "$schemaVersion": "1.28"})
+        state = await RunState.from_json(agent, saved)
+        state.add_input([_update()])
+        assert (await Runner.run(agent, state)).final_output == "Done"
+        assert server.tool_results == ["result_read_{}"]
 
 
 @pytest.mark.allow_call_model_methods

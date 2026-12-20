@@ -161,8 +161,10 @@ class SandboxRuntime(Generic[TContext]):
                             finally:
                                 await result._await_stream_release(release())
                         else:
-                            await save_memory()
-                            await release()
+                            try:
+                                await save_memory()
+                            finally:
+                                await release()
                     finally:
                         result._sandbox_session = None
 

@@ -95,7 +95,7 @@ In Realtime, `tool_error_formatter` receives `kind="approval_rejected"` when a f
 
 ### Input transcription settings
 
-Configure input transcription under `audio.input.transcription`. Use `gpt-live-transcribe` for low-latency incremental transcripts, or use `gpt-transcribe` over WebSocket when transcription should begin after an audio turn is committed or when your application needs detected-language output. The Agents SDK forwards the model-specific GA transcription settings in the nested session configuration:
+Starting with Agents SDK `0.28.0`, OpenAI Realtime sessions default to `gpt-live-transcribe` for low-latency incremental transcripts. Configure input transcription under `audio.input.transcription`. Use `gpt-transcribe` over WebSocket when transcription should begin after an audio turn is committed or when your application needs detected-language output. The Agents SDK forwards the model-specific GA transcription settings in the nested session configuration:
 
 ```python
 runner = RealtimeRunner(
