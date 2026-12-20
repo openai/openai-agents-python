@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi.testclient import TestClient
 
 from agents.testing import ScriptedModel
 from examples.live.app.agent import (
@@ -17,7 +18,7 @@ from examples.live.app.agent import (
     session_config,
 )
 from examples.live.app.delegation import DelegationHandler
-from examples.live.app.server import relay, session
+from examples.live.app.server import app, relay, session
 
 from .test_responses import get_function_tool_call, get_text_message
 
@@ -686,6 +687,18 @@ async def test_failed_attachment_attempts_to_finalize_created_session(
     assert connection.sent == [{"type": "session.close"}]
     assert not any(message["type"] == "answer" for message in browser.messages)
     assert "finalization could not be confirmed" not in caplog.text
+
+
+@pytest.mark.parametrize("path", ["/", "/static/index.html"])
+def test_live_page_disallows_framing(path: str) -> None:
+    with TestClient(app) as client:
+        response = client.get(path)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert 'id="camera"' in response.text
+    assert response.headers["content-security-policy"] == "frame-ancestors 'none'"
+    assert response.headers["x-frame-options"] == "DENY"
 
 
 @pytest.mark.asyncio
