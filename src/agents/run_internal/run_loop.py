@@ -139,6 +139,7 @@ from .error_handlers import (
     validate_handler_final_output,
 )
 from .guardrails import (
+    cancel_tools_on_input_guardrail_rejection,
     input_guardrail_tripwire_triggered_for_stream,
     run_input_guardrails,
     run_input_guardrails_with_queue,
@@ -180,6 +181,7 @@ from .run_cancellation import (
     _resume_plan_for,
     _run_cleanup,
     _start_if_active,
+    _stop_task,
 )
 from .run_steps import (
     NextStepFinalOutput,
@@ -537,26 +539,46 @@ async def _run_output_guardrails_for_stream(
     output: Any,
     context_wrapper: RunContextWrapper[TContext],
     streamed_result: RunResultStreaming,
-) -> list[Any]:
-    # Recorded as each guardrail completes so a tripwire still publishes the results that
-    # already finished, mirroring the non-streamed path.
-    completed_results: list[Any] = []
+    completed_results: list[OutputGuardrailResult],
+) -> list[OutputGuardrailResult] | None:
+    """Return None when input rejection prevents output validation from completing."""
+    unreported_results: list[OutputGuardrailResult] = []
 
-    work = run_output_guardrails(
-        agent.output_guardrails + (run_config.output_guardrails or []),
-        agent,
-        output,
-        context_wrapper,
-        completed_results,
-    )
+    guardrails = agent.output_guardrails + (run_config.output_guardrails or [])
+    if not guardrails:
+        return []
+    if streamed_result._triggered_input_guardrail_result is not None:
+        return None
+
+    async def run_checks() -> list[OutputGuardrailResult]:
+        return await run_output_guardrails(
+            guardrails,
+            agent,
+            output,
+            context_wrapper,
+            completed_results,
+            unreported_results=unreported_results,
+        )
+
     try:
+        input_task = streamed_result._input_guardrails_task
+        if input_task is not None and not input_task.done():
+            # Stop speculative checks as soon as the verdict is recorded, even while
+            # the input task is still draining its other guardrails.
+            with cancel_tools_on_input_guardrail_rejection(lambda: _stop_task(checks)):
+                checks = _create_callback_task(run_checks())
+                return await _await_callback(checks)
         if _in_run_scope():
-            return await work
-        streamed_result._output_guardrails_task = asyncio.create_task(work)
-        return cast(list[Any], await streamed_result._output_guardrails_task)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
+            return await run_checks()
+        streamed_result._output_guardrails_task = asyncio.create_task(run_checks())
+        return cast(list[OutputGuardrailResult], await streamed_result._output_guardrails_task)
+    except (Exception, asyncio.CancelledError) as exc:
+        # Redact blocked tool output even when cancellation beat the collector.
+        if streamed_result._triggered_input_guardrail_result is not None:
+            completed_results.extend(unreported_results)
+            return None
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         streamed_result._record_run_loop_failure(exc, "output_guardrail")
         # Publish at a single boundary so no failure path can omit results that already
         # finished. A guardrail raising a non-tripwire error reports the same completed
@@ -600,6 +622,22 @@ async def _finalize_streamed_final_output(
 ) -> None:
     output_guardrail_result_start = len(streamed_result.output_guardrail_results)
     redacted_persistence_error: BaseException | None = None
+    completed_results: list[OutputGuardrailResult] = []
+
+    def redact_terminal_output(blocked_message: str) -> list[RunItem]:
+        retained = _retained_items_for_blocked_response(
+            items,
+            model_response,
+            streamed_result._state,
+            processed_response,
+            streamed_result=streamed_result,
+            owner_starts=owner_starts,
+            blocked_message=blocked_message,
+        )
+        # Keep accepted earlier history while discarding the blocked response.
+        discard_held_current_response(streamed_result._state)
+        return retained
+
     try:
         output_guardrail_results = await _run_output_guardrails_for_stream(
             agent=agent,
@@ -607,6 +645,7 @@ async def _finalize_streamed_final_output(
             output=output,
             context_wrapper=context_wrapper,
             streamed_result=streamed_result,
+            completed_results=completed_results,
         )
     except OutputGuardrailTripwireTriggered as exc:
         if not _is_terminal_tool_output_response(
@@ -643,18 +682,7 @@ async def _finalize_streamed_final_output(
                 *streamed_result.output_guardrail_results[:output_guardrail_result_start],
                 *sanitized_results,
             ]
-        retained_items = _retained_items_for_blocked_response(
-            items,
-            model_response,
-            streamed_result._state,
-            processed_response,
-            streamed_result=streamed_result,
-            owner_starts=owner_starts,
-            blocked_message=blocked_message,
-        )
-        # Only this response is blocked. Preserve accepted earlier held history
-        # for the same recoverable append as the sanitized current response.
-        discard_held_current_response(streamed_result._state)
+        retained_items = redact_terminal_output(blocked_message)
         if retained_items:
             try:
                 await save_items(retained_items, response_id, store_setting)
@@ -721,6 +749,28 @@ async def _finalize_streamed_final_output(
     if redacted_persistence_error is not None:
         raise redacted_persistence_error from None
 
+    if rejection := streamed_result._triggered_input_guardrail_result:
+        input_error = streamed_result._input_guardrail_tripwire(rejection)
+        if output_guardrail_results is None and _is_terminal_tool_output_response(
+            items, processed_response, streamed_result._state
+        ):
+            # Interrupted validation cannot authorize replay. Only a real tripwire
+            # supplies the guardrail name required by a custom formatter.
+            blocked_message = OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT
+            for check in completed_results:
+                if check.output.tripwire_triggered:
+                    blocked_message = _resolve_output_guardrail_blocked_message(
+                        OutputGuardrailTripwireTriggered(check),
+                        agent=agent,
+                        run_config=run_config,
+                        context_wrapper=context_wrapper,
+                    )
+                    break
+            redact_terminal_output(blocked_message)
+            input_error.run_data = streamed_result._create_error_details()
+            _mark_error_data_redacted(input_error)
+        raise input_error
+    assert output_guardrail_results is not None
     streamed_result.output_guardrail_results.extend(output_guardrail_results)
     final_turn_items = _final_turn_items_for_persistence(
         items,
@@ -755,6 +805,10 @@ async def _finalize_streamed_final_output(
     if streamed_result._state is not None:
         streamed_result._state._terminal_unrecoverable = False
 
+    # A Session save can suspend while the input verdict is pending.
+    if rejection := streamed_result._triggered_input_guardrail_result:
+        del streamed_result.output_guardrail_results[output_guardrail_result_start:]
+        raise streamed_result._input_guardrail_tripwire(rejection)
     if stream_items_after_guardrails:
         stream_step_items_to_queue(items, streamed_result._event_queue)
     streamed_result.final_output = output
