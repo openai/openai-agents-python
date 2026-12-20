@@ -4,7 +4,6 @@ import asyncio
 import random
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import replace
 from inspect import isawaitable
 from typing import Any
 
@@ -493,13 +492,20 @@ def record_failed_attempt_usage_on_error(
     try:
         yield
     except BaseException:
-        if reported_usage:
-            # A report for attempt N confirms every earlier call. Do not infer any
-            # later calls or mutate usage still attached to an adapter's exception.
-            last = max(reported_usage)
-            run_usage.add(
-                apply_retry_attempt_usage(replace(reported_usage[last]), last - 1, reported_usage)
-            )
+        # Usage.add can fail after updating some counters. Check each report
+        # separately to preserve the original error and the run's totals.
+        valid: dict[int, Usage] = {}
+        for attempt, report in reported_usage.items():
+            snapshot = Usage()
+            try:
+                snapshot.add(report)
+            except (AttributeError, TypeError, ValueError):
+                continue
+            valid[attempt] = snapshot
+        if valid:
+            # A report for attempt N confirms every earlier call.
+            last = max(valid)
+            run_usage.add(apply_retry_attempt_usage(valid[last], last - 1, valid))
         raise
 
 

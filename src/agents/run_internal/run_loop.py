@@ -3491,21 +3491,15 @@ async def run_single_turn_streamed(
                     # A completion or a checkpoint may carry output only in item.done events.
                     # Preserve it for history and pending tool validation.
                     terminal_response.output = [done.item for done in done_events]
-                # Always fold retry attempts into usage, even when the terminal response omits
-                # provider usage (common for some Chat Completions / LiteLLM streams). Skipping
-                # apply_retry_attempt_usage here would drop failed-attempt accounting and diverge
-                # from the non-streaming get_response_with_retry path.
-                usage = apply_retry_attempt_usage(
-                    (
-                        _response_usage_to_usage(terminal_response.usage)
-                        if terminal_response.usage
-                        # Defaults to zero requests, so adapters that fold several provider
-                        # responses into one and report counts separately are not double-counted.
-                        else Usage(requests=_requests_for_response_without_usage(terminal_response))
-                    ),
-                    stream_failed_retry_attempts[0],
-                    reported_usage,
+                usage = (
+                    _response_usage_to_usage(terminal_response.usage)
+                    if terminal_response.usage
+                    else Usage(requests=_requests_for_response_without_usage(terminal_response))
                 )
+                # Keep known request counts even if the provider omits token usage.
+                # Only a clean stream exit permits acting on output, including tool calls.
+                if terminal_response.usage is not None or usage.requests:
+                    reported_usage[stream_failed_retry_attempts[0] + 1] = usage
                 final_response = ModelResponse._from_provider_output(
                     output=terminal_response.output,
                     checkpoint_reason=control.checkpoint_reason if control else None,
@@ -3534,6 +3528,10 @@ async def run_single_turn_streamed(
             streamed_result._record_run_loop_failure(terminal_error, "model")
             raise terminal_error
 
+    # Fold in earlier attempts once, after the stream has finished successfully.
+    final_response.usage = apply_retry_attempt_usage(
+        final_response.usage, stream_failed_retry_attempts[0], reported_usage
+    )
     record_compaction_model_response(
         session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy
     )
