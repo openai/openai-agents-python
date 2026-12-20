@@ -703,6 +703,8 @@ class Agent(AgentBase, Generic[TContext]):
         An agent tool cannot return a reasoning checkpoint to its caller. Run agents that
         use persistent reasoning at the top level. To replace a child's native reasoning deadline,
         pass ``run_config=RunConfig(model_settings=ModelSettings(reasoning={}))``.
+        If a handoff callback chooses the destination, the runner can check that agent only
+        after the callback returns. Make the callback safe to retry.
 
         Args:
             tool_name: The name of the tool. If not provided, the agent's name will be used.

@@ -25,6 +25,7 @@ from agents import (
     ApplyPatchTool,
     CustomTool,
     GuardrailFunctionOutput,
+    Handoff,
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
     Model,
@@ -54,6 +55,7 @@ from agents import (
     TResponseInputItem,
     UserError,
     function_tool,
+    handoff,
     input_guardrail,
     output_guardrail,
     tool_input_guardrail,
@@ -1540,6 +1542,74 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
     else:
         assert actions and set(actions) == {"start"}
     assert not child_model.calls and len(parent_model.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("dynamic", [False, True], ids=["known", "dynamic"])
+async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, dynamic: bool) -> None:
+    callbacks: list[str] = []
+    transfers: list[str] = []
+
+    async def on_handoff(context: RunContextWrapper[Any]) -> None:
+        callbacks.append("called")
+
+    async def resolve(context: RunContextWrapper[Any], arguments: str) -> Agent[Any]:
+        callbacks.append("resolved")
+        return target
+
+    class Hooks(AgentHooks[Any]):
+        async def on_handoff(
+            self, context: RunContextWrapper[Any], agent: Agent[Any], source: Agent[Any]
+        ) -> None:
+            transfers.append(agent.name)
+
+    target_model = ScriptedModel([[get_text_message("checked")]])
+    target = Agent(
+        name="Target",
+        model=target_model,
+        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+    )
+    transfer = (
+        Handoff("transfer", "Choose a destination", {}, resolve, "Target")
+        if dynamic
+        else handoff(target, on_handoff=on_handoff)
+    )
+    transfer.failure_error_function = lambda ctx, err: "retry"
+    child = Agent(
+        name="Child",
+        model=ScriptedModel([[get_function_tool_call(transfer.tool_name, "{}")]] * 3),
+        hooks=Hooks(),
+        handoffs=[transfer],
+    )
+    config = RunConfig()
+    tool = child.as_tool(
+        "child",
+        "Check",
+        needs_approval=True,
+        run_config=config,
+        on_stream=(lambda event: None) if stream else None,
+    )
+    parent_model = ScriptedModel(
+        [[get_function_tool_call("child", '{"input":"Check"}')], [get_text_message("Done")]]
+    )
+    parent = Agent(name="Parent", model=parent_model, tools=[tool])
+    first = await _run(parent, "Check", stream)
+    saved = first.to_state()
+    saved.approve(first.interruptions[0])
+    snapshot = saved.to_string()
+    for _ in range(2):
+        state = await RunState.from_string(parent, snapshot)
+        with pytest.raises(UserError, match="top-level agent"):
+            await _run(parent, state, stream)
+    assert callbacks == (["resolved"] * 2 if dynamic else [])
+    assert not transfers and not target_model.calls
+
+    config.model_settings = ModelSettings(reasoning={})
+    state = await RunState.from_string(parent, snapshot)
+    assert (await _run(parent, state, stream)).final_output == "Done"
+    assert callbacks == (["resolved"] * 3 if dynamic else ["called"])
+    assert transfers == ["Target"] and len(target_model.calls) == 1
 
 
 @pytest.mark.asyncio
