@@ -136,13 +136,20 @@ async def test_explicit_terminal_retains_existing_behavior(terminal: str) -> Non
 
 @pytest.mark.filterwarnings("ignore:Pydantic serializer warnings:UserWarning")
 @pytest.mark.parametrize(
-    "tool_call, retry_first, malformed_usage",
-    [(False, False, False), (True, False, False), (True, True, False), (False, False, True)],
+    "tool_call, retry_first, report",
+    [
+        (False, False, "valid"),
+        (True, False, "valid"),
+        (True, True, "valid"),
+        (False, False, "malformed"),
+        (True, False, "absent"),
+        (True, True, "absent"),
+    ],
 )
 async def test_disconnect_after_completion_retains_usage_without_running_tools(
     tool_call: bool,
     retry_first: bool,
-    malformed_usage: bool,
+    report: str,
 ) -> None:
     calls: list[str] = []
     requests: list[httpx2.Request] = []
@@ -155,8 +162,10 @@ async def test_disconnect_after_completion_retains_usage_without_running_tools(
     events = _events("completed")
     response = events[-1]["response"]
     response["usage"].update(input_tokens=5, output_tokens=2, total_tokens=7)
-    if malformed_usage:
+    if report == "malformed":
         response["usage"]["output_tokens_details"]["reasoning_tokens"] = "invalid"
+    elif report == "absent":
+        response["usage"] = None
     if tool_call:
         del events[1]
         events[-1]["sequence_number"] = 1
@@ -204,15 +213,18 @@ async def test_disconnect_after_completion_retains_usage_without_running_tools(
     assert len(requests) == 1 + int(retry_first)
     assert result.final_output is None
     usage = result.context_wrapper.usage
-    if malformed_usage:
+    if report == "malformed":
         assert usage.requests == usage.total_tokens == 0
         return
+    assert usage.requests == len(requests)
+    if report == "absent":
+        assert usage.input_tokens == usage.output_tokens == usage.total_tokens == 0
+        # Only the retry path creates per-attempt entries without token data.
+        assert [entry.total_tokens for entry in usage.request_usage_entries] == (
+            [0, 0] if retry_first else []
+        )
+        return
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (5, 2, 7)
     assert [entry.total_tokens for entry in usage.request_usage_entries] == (
         [0, 7] if retry_first else [7]
-    )
-    assert (usage.requests, usage.input_tokens, usage.output_tokens, usage.total_tokens) == (
-        len(requests),
-        5,
-        2,
-        7,
     )

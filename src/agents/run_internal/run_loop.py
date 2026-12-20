@@ -3030,9 +3030,9 @@ async def run_single_turn_streamed(
                     if terminal_response.usage
                     else Usage(requests=_requests_for_response_without_usage(terminal_response))
                 )
-                # Keep the provider's report if the next read fails. Only a clean stream
-                # exit permits the runner to act on the output, including tool calls.
-                if terminal_response.usage is not None:
+                # Keep known request counts even if the provider omits token usage.
+                # Only a clean stream exit permits acting on output, including tool calls.
+                if terminal_response.usage is not None or usage.requests:
                     reported_usage[stream_failed_retry_attempts[0] + 1] = usage
                 final_response = ModelResponse(
                     output=terminal_response.output,
