@@ -7,7 +7,10 @@ from .config import TracingConfig
 from .create import custom_span, get_current_trace, trace
 from .setup import get_trace_provider
 from .traces import (
+    NoOpTrace,
+    ReattachedTrace,
     Trace,
+    TraceImpl,
     TraceState,
     _hash_tracing_api_key,
     _trace_id_was_started,
@@ -136,8 +139,12 @@ class TraceCtxManager:
         )
         with ExitStack() as stack:
             if self.trace is not None:
-                self.trace.start(mark_as_current=True)
-                stack.callback(self.trace.finish, reset_current=True)
+                if type(self.trace) in (TraceImpl, NoOpTrace, ReattachedTrace):
+                    stack.enter_context(self.trace)
+                else:
+                    # Custom traces may need reset_current=True to release their own context tokens.
+                    self.trace.start(mark_as_current=True)
+                    stack.callback(self.trace.finish, reset_current=True)
             if self.disabled:
                 # Also hide the caller's span from code that consults it directly.
                 stack.enter_context(custom_span(name="Agent run", disabled=True))

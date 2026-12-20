@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import AsyncGenerator
 from uuid import uuid4
 
+import pytest
 from openai.types.responses import Response
 
 import agents.tracing.traces as trace_module
-from agents.tracing import TracingConfig, set_tracing_disabled, trace
+from agents.tracing import (
+    TracingConfig,
+    custom_span,
+    get_current_span,
+    get_current_trace,
+    set_tracing_disabled,
+    trace,
+)
 from agents.tracing.context import TraceCtxManager, create_trace_for_run
 from agents.tracing.scope import Scope
 from agents.tracing.span_data import ResponseSpanData
@@ -18,6 +28,7 @@ from agents.tracing.traces import (
     _started_trace_ids,
     _started_trace_ids_lock,
 )
+from tests.testing_processor import fetch_events
 
 
 def _new_trace_id() -> str:
@@ -246,6 +257,36 @@ def test_create_trace_for_run_uses_existing_current_trace() -> None:
         )
 
         assert created is None
+
+
+@pytest.mark.parametrize("disabled", [False, True], ids=["enabled", "disabled"])
+async def test_trace_context_manager_generator_close_from_another_task(disabled: bool) -> None:
+    async def stream() -> AsyncGenerator[None, None]:
+        with TraceCtxManager(
+            workflow_name="workflow",
+            trace_id=None,
+            group_id=None,
+            metadata=None,
+            tracing=None,
+            disabled=disabled,
+        ) as manager:
+            assert manager.trace is not None
+            assert get_current_trace() is manager.trace
+            yield
+
+    generator = stream()
+    await asyncio.create_task(generator.asend(None))
+
+    # The task closing the generator owns an independent trace and span.
+    with (
+        trace("closer", disabled=True) as caller_trace,
+        custom_span("caller", disabled=True) as caller_span,
+    ):
+        await generator.aclose()
+        assert get_current_trace() is caller_trace
+        assert get_current_span() is caller_span
+
+    assert fetch_events() == ([] if disabled else ["trace_start", "trace_end"])
 
 
 def test_trace_context_manager_starts_and_finishes_falsy_trace(monkeypatch) -> None:
