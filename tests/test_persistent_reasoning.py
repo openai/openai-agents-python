@@ -54,6 +54,7 @@ from agents import (
     TResponseInputItem,
     UserError,
     function_tool,
+    handoff,
     input_guardrail,
     output_guardrail,
     tool_input_guardrail,
@@ -1540,6 +1541,55 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
     else:
         assert actions and set(actions) == {"start"}
     assert not child_model.calls and len(parent_model.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_agent_tool_checks_handoff_target_before_callback_on_retry(stream: bool) -> None:
+    transfers: list[str] = []
+
+    async def on_handoff(context: RunContextWrapper[Any]) -> None:
+        transfers.append("transferred")
+
+    target_model = ScriptedModel([[get_text_message("checked")]])
+    target = Agent(
+        name="Target",
+        model=target_model,
+        model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+    )
+    child = Agent(
+        name="Child",
+        model=ScriptedModel([[get_function_tool_call("transfer_to_target", "{}")]] * 3),
+        handoffs=[
+            handoff(target, on_handoff=on_handoff, failure_error_function=lambda ctx, err: "retry")
+        ],
+    )
+    config = RunConfig()
+    tool = child.as_tool(
+        "child",
+        "Check",
+        needs_approval=True,
+        run_config=config,
+        on_stream=(lambda event: None) if stream else None,
+    )
+    parent_model = ScriptedModel(
+        [[get_function_tool_call("child", '{"input":"Check"}')], [get_text_message("Done")]]
+    )
+    parent = Agent(name="Parent", model=parent_model, tools=[tool])
+    first = await _run(parent, "Check", stream)
+    saved = first.to_state()
+    saved.approve(first.interruptions[0])
+    snapshot = saved.to_string()
+    for _ in range(2):
+        state = await RunState.from_string(parent, snapshot)
+        with pytest.raises(UserError, match="top-level agent"):
+            await _run(parent, state, stream)
+    assert not transfers and not target_model.calls
+
+    config.model_settings = ModelSettings(reasoning={})
+    state = await RunState.from_string(parent, snapshot)
+    assert (await _run(parent, state, stream)).final_output == "Done"
+    assert transfers == ["transferred"] and len(target_model.calls) == 1
 
 
 @pytest.mark.asyncio

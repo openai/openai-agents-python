@@ -632,6 +632,8 @@ async def execute_handoffs(
         if handoff._agent_ref is not None:
             target_agent = handoff._agent_ref()
             if target_agent is not None:
+                if isinstance(target_agent, Agent):
+                    validate_tool_settings(target_agent, run_config)
                 register_agent_tool_configuration(target_agent)
         with context_wrapper._mark_tool_invocation_executed(
             actual_handoff.tool_call,
