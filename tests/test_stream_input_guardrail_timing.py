@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import traceback
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from openai.types.responses import ResponseCompletedEvent
@@ -14,8 +15,12 @@ from agents import (
     InputGuardrail,
     MaxTurnsExceeded,
     ModelSettings,
+    OutputGuardrail,
+    RunConfig,
     RunContextWrapper,
     Runner,
+    SQLiteSession,
+    ToolCallOutputItem,
 )
 from agents.decorators import tool
 from agents.exceptions import InputGuardrailTripwireTriggered
@@ -516,3 +521,222 @@ async def test_parent_span_and_trace_finish_after_slow_model():
 
     events = fetch_events()
     assert events[-1] == "trace_end"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trip", [True, False])
+async def test_streamed_input_verdict_during_output_guardrail(trip: bool):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def check_input(ctx: Any, agent: Any, value: Any) -> GuardrailFunctionOutput:
+        await started.wait()
+        if not trip:
+            release.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=trip)
+
+    async def check_output(ctx: Any, agent: Any, value: Any) -> GuardrailFunctionOutput:
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    agent = Agent(
+        name="Guarded",
+        model=ScriptedModel([[get_text_message("answer")]]),
+        input_guardrails=[InputGuardrail(guardrail_function=check_input)],
+        output_guardrails=[OutputGuardrail(guardrail_function=check_output)],
+    )
+    session = SQLiteSession("test")
+    result = Runner.run_streamed(agent, "hello", session=session)
+
+    async def consume() -> None:
+        async for _ in result.stream_events():
+            pass
+
+    try:
+        if trip:
+            with pytest.raises(InputGuardrailTripwireTriggered):
+                await asyncio.wait_for(consume(), timeout=3)
+            assert cancelled.is_set()
+            assert result.failure_stage == "input_guardrail"
+            assert result.final_output is None
+            assert result.output_guardrail_results == []
+            assert await session.get_items() == [{"role": "user", "content": "hello"}]
+        else:
+            await asyncio.wait_for(consume(), timeout=3)
+            assert not cancelled.is_set()
+            assert result.final_output == "answer"
+            assert len(result.output_guardrail_results) == 1
+            assert len(await session.get_items()) == 2
+    finally:
+        release.set()
+        session.close()
+
+
+def _assert_blocked_tool_error_redacted(error: InputGuardrailTripwireTriggered) -> None:
+    assert error.__context__ is None
+    for frame, _ in traceback.walk_tb(error.__traceback__):
+        if frame.f_globals.get("__name__", "").startswith("agents."):
+            assert "private-result" not in repr(frame.f_locals)
+
+
+@pytest.mark.asyncio
+async def test_input_veto_during_blocked_tool_output_cleanup():
+    sibling_started = asyncio.Event()
+    draining = asyncio.Event()
+    release = asyncio.Event()
+
+    @tool
+    async def lookup() -> str:
+        return "private-result"
+
+    async def block_input(ctx: Any, agent: Any, value: Any) -> GuardrailFunctionOutput:
+        await draining.wait()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    async def block_output(ctx: Any, agent: Any, value: Any) -> GuardrailFunctionOutput:
+        await sibling_started.wait()
+        return GuardrailFunctionOutput(output_info=value, tripwire_triggered=True)
+
+    async def sibling(ctx: Any, agent: Any, value: Any) -> GuardrailFunctionOutput:
+        sibling_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # Hold cleanup until the input check has rejected the speculative turn.
+            draining.set()
+            await release.wait()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    agent = Agent(
+        name="Guarded",
+        model=ScriptedModel([[get_function_tool_call("lookup", "{}")]]),
+        tools=[lookup],
+        tool_use_behavior="stop_on_first_tool",
+        input_guardrails=[InputGuardrail(guardrail_function=block_input)],
+        output_guardrails=[
+            OutputGuardrail(guardrail_function=block_output),
+            OutputGuardrail(guardrail_function=sibling),
+        ],
+    )
+    session = SQLiteSession("test")
+    result = Runner.run_streamed(agent, "hello", session=session)
+
+    async def consume() -> None:
+        async for _ in result.stream_events():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(draining.wait(), timeout=3)
+        # Stream events do not expose completion of the parallel input task.
+        assert result._input_guardrails_task is not None
+        await asyncio.wait_for(result._input_guardrails_task, timeout=3)
+        release.set()
+        with pytest.raises(InputGuardrailTripwireTriggered) as caught:
+            await asyncio.wait_for(consumer, timeout=3)
+        assert result.failure_stage == "input_guardrail"
+        assert result.final_output is None
+        assert result.output_guardrail_results == []
+        assert (
+            cast(dict[str, Any], result.to_input_list()[-1])["output"]
+            == run_loop._OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT
+        )
+        _assert_blocked_tool_error_redacted(caught.value)
+        assert caught.value.run_data is not None
+        assert "private-result" not in repr(caught.value.run_data.new_items)
+        assert await session.get_items() == [{"role": "user", "content": "hello"}]
+    finally:
+        release.set()
+        result.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict", ["before-collection", "during-cleanup", "cancelled"])
+async def test_input_veto_during_terminal_tool_validation(verdict: str):
+    output_started = asyncio.Event()
+    passed = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    @tool
+    async def lookup() -> str:
+        return "private-result"
+
+    async def block_input(ctx: Any, agent: Any, value: Any) -> GuardrailFunctionOutput:
+        await output_started.wait()
+        if verdict == "cancelled":
+            await passed.wait()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    async def allow_output(ctx: Any, agent: Any, value: Any) -> GuardrailFunctionOutput:
+        passed.set()
+        return GuardrailFunctionOutput(output_info=value, tripwire_triggered=False)
+
+    async def block_output(ctx: Any, agent: Any, value: Any) -> GuardrailFunctionOutput:
+        output_started.set()
+        if verdict == "cancelled":
+            try:
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=3)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        elif verdict == "during-cleanup":
+            # Fail closed when cancellation interrupts validation.
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=3)
+        else:
+            # Queue input completion first, then finish before either collector resumes.
+            await asyncio.sleep(0)
+        return GuardrailFunctionOutput(output_info=value, tripwire_triggered=True)
+
+    agent = Agent(
+        name="Guarded",
+        model=ScriptedModel([[get_function_tool_call("lookup", "{}")]]),
+        tools=[lookup],
+        tool_use_behavior="stop_on_first_tool",
+        input_guardrails=[InputGuardrail(guardrail_function=block_input)],
+        output_guardrails=[OutputGuardrail(guardrail_function=block_output)],
+    )
+    config = RunConfig(
+        output_guardrail_blocked_message=lambda args: f"Blocked by {args.guardrail_name}"
+    )
+    session = None
+    if verdict == "cancelled":
+        agent.output_guardrails.insert(0, OutputGuardrail(guardrail_function=allow_output))
+        session = SQLiteSession("partial")
+    try:
+        result = Runner.run_streamed(agent, "hello", run_config=config, session=session)
+        with pytest.raises(InputGuardrailTripwireTriggered) as caught:
+            async for _ in result.stream_events():
+                pass
+        if session is not None:
+            assert await session.get_items() == [{"role": "user", "content": "hello"}]
+    finally:
+        if session is not None:
+            session.close()
+
+    assert cancelled.is_set() == (verdict == "cancelled")
+    assert result.failure_stage == "input_guardrail"
+    assert result.final_output is None
+    assert result.output_guardrail_results == []
+    assert caught.value.run_data is not None
+    assert caught.value.run_data.output_guardrail_results == []
+    _assert_blocked_tool_error_redacted(caught.value)
+    expected = (
+        run_loop._OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT
+        if verdict == "cancelled"
+        else "Blocked by block_output"
+    )
+    assert cast(dict[str, Any], result.to_input_list()[-1])["output"] == expected
+    for history in (result.new_items, caught.value.run_data.new_items):
+        assert "private-result" not in repr(history)
+        item = history[-1]
+        assert isinstance(item, ToolCallOutputItem)
+        assert item.output == expected

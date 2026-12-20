@@ -73,7 +73,45 @@ async def test_specialist_executes_the_lookup_tool() -> None:
         await ask_order_agent(agent, OrderRequest(request="Check A0042."))
         == "Order A0042 has shipped."
     )
-    assert "September 15" in json.dumps(model.calls[1].input)
+    assert "Navy hoodie, size M. Shipped. Expected delivery: September 15." in json.dumps(
+        model.calls[1].input
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("style", "color", "size", "expected"),
+    [
+        ("hoodie", "navy", "M", {"M": 36}),
+        ("hoodie", "red", "XL", {"XL": 0}),
+        (
+            "crew-neck T-shirt",
+            "white",
+            None,
+            {"XS": 12, "S": 24, "M": 36, "L": 30, "XL": 18, "XXL": 10},
+        ),
+        ("hoodie", "gold", "M", {}),
+    ],
+)
+async def test_specialist_checks_clothing_stock(
+    style: str, color: str, size: str | None, expected: dict[str, int]
+) -> None:
+    details = {"style": style, "color": color, "size": size}
+    model = ScriptedModel()
+    model.extend(
+        [
+            [get_function_tool_call("check_stock", json.dumps(details))],
+            [get_text_message("Stock checked.")],
+        ]
+    )
+    request = f"Check the {color} {style} in {size or 'all sizes'}."
+    await ask_order_agent(create_order_agent().clone(model=model), OrderRequest(request=request))
+    expected_result = {"style": style, "color": color, "stock_by_size": expected}
+    assert isinstance(model.calls[1].input, list)
+    assert any(
+        item.get("type") == "function_call_output" and json.loads(item["output"]) == expected_result
+        for item in model.calls[1].input
+    )
 
 
 @pytest.mark.asyncio
@@ -598,7 +636,7 @@ async def test_session_setup_and_browser_close_use_one_owned_connection(
     await session(browser)  # type: ignore[arg-type]
     assert create.call_args.kwargs["transport"] == {"type": "webrtc", "sdp": "browser-offer"}
     config = create.call_args.kwargs["session"]
-    assert config["model"] == "gpt-live-1.1"
+    assert config["model"] == "gpt-live-1.2"
     assert config["wake_policy"] == {"type": "speech"}
     assert config["idle_timeout_s"] == 20
     assert browser.messages[0] == {

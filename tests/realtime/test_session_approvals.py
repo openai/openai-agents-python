@@ -1090,3 +1090,28 @@ class TestToolCallExecution:
             assert guardrail_calls == ["call-reject-first", "call-pending-guardrail"]
             assert tool_calls == []
             assert outputs == ["sticky rejection"]
+
+
+@pytest.mark.asyncio
+async def test_strict_mcp_realtime_approval_uses_server_arguments(mock_model):
+    from agents.mcp import MCPUtil
+
+    from ..mcp.helpers import FakeMCPServer
+
+    server = FakeMCPServer(require_approval="always")
+    server.add_tool("read", {"type": "object", "properties": {"limit": {"type": "integer"}}})
+    tool = MCPUtil.to_function_tool(server.tools[0], server, convert_schemas_to_strict=True)
+    session = RealtimeSession(
+        mock_model,
+        RealtimeAgent(name="test", tools=[tool]),
+        None,
+        run_config={"async_tool_calls": False},
+    )
+    event = RealtimeModelToolCallEvent(name="read", call_id="read1", arguments='{"limit":null}')
+    await session._handle_tool_call(event)
+    request = session._event_queue.get_nowait()
+    assert isinstance(request, RealtimeToolApprovalRequired)
+    assert request.arguments == "{}"
+    await session.approve_tool_call(event.call_id)
+    await session._handle_tool_call(event)
+    assert server.tool_results == ["result_read_{}"]

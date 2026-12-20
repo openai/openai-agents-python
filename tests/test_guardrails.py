@@ -1977,7 +1977,7 @@ async def test_output_guardrail_raise_cancels_siblings():
 def _ordered_input_guardrails(
     *, second_triggers: bool, second_raises: bool = False, run_in_parallel: bool = False
 ) -> list[InputGuardrail[Any]]:
-    """Build two guardrails whose completion order is fixed by an explicit barrier."""
+    """Complete the first guardrail before the second and optionally a sibling after the error."""
     first_done = asyncio.Event()
 
     async def first_fn(
@@ -1994,7 +1994,7 @@ def _ordered_input_guardrails(
             raise RuntimeError("guardrail exploded")
         return GuardrailFunctionOutput(output_info="second", tripwire_triggered=second_triggers)
 
-    return [
+    guardrails = [
         InputGuardrail(guardrail_function=first_fn, name="passes", run_in_parallel=run_in_parallel),
         InputGuardrail(
             guardrail_function=second_fn,
@@ -2002,6 +2002,14 @@ def _ordered_input_guardrails(
             run_in_parallel=run_in_parallel,
         ),
     ]
+    if second_raises:
+        # This sibling finishes in the same event-loop turn, before the runner observes the error.
+        guardrails.append(
+            InputGuardrail(
+                guardrail_function=first_fn, name="sibling", run_in_parallel=run_in_parallel
+            )
+        )
+    return guardrails
 
 
 def _tripwire_agent(model: ScriptedModel, *, run_in_parallel: bool) -> Agent[Any]:
@@ -2145,7 +2153,7 @@ async def test_input_guardrail_results_reported_on_success():
 
 @pytest.mark.asyncio
 async def test_input_guardrail_exception_reports_completed_results():
-    """A guardrail raising a non-tripwire error still preserves earlier results."""
+    """The sink retains all results completed before the error is observed."""
 
     collected: list[Any] = []
     with pytest.raises(RuntimeError, match="guardrail exploded"):
@@ -2157,7 +2165,7 @@ async def test_input_guardrail_exception_reports_completed_results():
             collected,
         )
 
-    assert _result_names(collected) == ["passes"]
+    assert _result_names(collected) == ["passes", "sibling"]
 
 
 @pytest.mark.asyncio
@@ -2165,7 +2173,7 @@ async def test_input_guardrail_exception_reports_completed_results():
 async def test_input_guardrail_exception_reports_completed_results_streamed(
     run_in_parallel: bool,
 ):
-    """A streamed guardrail raising a non-tripwire error still reports earlier results."""
+    """Streaming reports all results completed before the error is observed."""
     model = ScriptedModel()
     model.enqueue([get_text_message("hello")])
     agent = Agent(
@@ -2183,7 +2191,7 @@ async def test_input_guardrail_exception_reports_completed_results_streamed(
         async for _ in result.stream_events():
             pass
 
-    assert _result_names(result.input_guardrail_results) == ["passes"]
+    assert _result_names(result.input_guardrail_results) == ["passes", "sibling"]
 
 
 def _ordered_output_guardrails(
