@@ -220,9 +220,23 @@ async def run_input_guardrails_with_queue(
     queue = streamed_result._input_guardrail_queue
 
     guardrail_tasks = _input_guardrail_tasks(agent, guardrails, input, context)
+
+    def record_completed_siblings() -> None:
+        streamed_result.input_guardrail_results = (
+            streamed_result.input_guardrail_results
+            + _unreported_guardrail_results(
+                guardrail_tasks, streamed_result.input_guardrail_results
+            )
+        )
+
     try:
         for done in asyncio.as_completed(guardrail_tasks):
-            result = await done
+            try:
+                result = await done
+            except Exception:
+                # Report completed siblings without queuing a tripwire that could mask the error.
+                record_completed_siblings()
+                raise
             # Publish into the runner-owned accumulator as each guardrail completes, so no exit
             # path can omit results that already finished. This mirrors how the non-streamed
             # `run_input_guardrails` records into its caller-owned sink.
@@ -230,12 +244,7 @@ async def run_input_guardrails_with_queue(
                 result
             ]
             if result.output.tripwire_triggered:
-                streamed_result.input_guardrail_results = (
-                    streamed_result.input_guardrail_results
-                    + _unreported_guardrail_results(
-                        guardrail_tasks, streamed_result.input_guardrail_results
-                    )
-                )
+                record_completed_siblings()
                 streamed_result._triggered_input_guardrail_result = result
                 _reject_input_guardrail_tools(result)
                 queue.put_nowait(result)
@@ -304,7 +313,12 @@ async def run_input_guardrails(
 
     try:
         for done in asyncio.as_completed(guardrail_tasks):
-            result = await done
+            try:
+                result = await done
+            except Exception:
+                for sibling in _unreported_guardrail_results(guardrail_tasks, guardrail_results):
+                    record(sibling)
+                raise
             if result.output.tripwire_triggered:
                 record(result)
                 _reject_input_guardrail_tools(result)
