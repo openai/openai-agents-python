@@ -421,6 +421,53 @@ async def test_cancelled_while_formatting_standing_denial():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["formatter", "sibling"])
+async def test_resume_keeps_standing_denial_if_planning_stops(stop: str):
+    class Offline(RunHooks):
+        async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+            raise UserError("offline")
+
+    @function_tool(needs_approval=True)
+    async def send() -> str:
+        pytest.fail("The user denied the call.")
+
+    def unavailable(*args: Any) -> bool:
+        raise UserError("policy offline")
+
+    @function_tool(needs_approval=unavailable)
+    async def confirm() -> str:
+        pytest.fail("The policy failed before dispatch.")
+
+    model = ScriptedModel(
+        steps=[
+            [get_function_tool_call("send", "{}", "first")],
+            [
+                get_function_tool_call("send", "{}", "again"),
+                get_function_tool_call("confirm", "{}", "sibling"),
+            ],
+        ]
+    )
+    agent = Agent(name="a", tools=[send, confirm], model=model)
+    first = await Runner.run(agent, "go", auto_previous_response_id=True)
+    state = first.to_state()
+    state.reject(first.interruptions[0], always_reject=True)
+    state.add_input("again")
+    # Keep the second response for planning on resume.
+    with pytest.raises(UserError, match="offline"):
+        await Runner.run(agent, state, hooks=Offline())
+
+    if stop == "formatter":
+        stream = await _cancel_while_formatting_rejection(agent, state)
+    else:
+        stream = await _failed_stream(agent, UserError, "policy offline", input=state)
+    assert set(get_tool_executions(stream)) == {
+        ToolExecutionRecord("first", "send", "rejected", "approval"),
+        ToolExecutionRecord("again", "send", "rejected", "approval"),
+        ToolExecutionRecord("sibling", "confirm", "cancelled"),
+    }
+
+
+@pytest.mark.asyncio
 async def test_resume_cancelled_while_formatting_rejection():
     @function_tool(needs_approval=True)
     def send() -> str:
@@ -711,6 +758,51 @@ async def test_stream_cancel_records_interrupted_and_queued_calls():
     finally:
         release.set()
         await consumer
+
+
+@pytest.mark.asyncio
+async def test_cancelling_stream_reader_can_precede_tool_outcome():
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    @function_tool
+    async def slow() -> str:
+        started.set()
+        await release.wait()
+        return "late"
+
+    model = _model(get_function_tool_call("slow", "{}", call_id="a"))
+    stream = Runner.run_streamed(Agent(name="a", model=model, tools=[slow]), "go")
+    on_cancel = None
+
+    async def consume() -> None:
+        nonlocal on_cancel
+        try:
+            async for _ in stream.stream_events():
+                pass
+        except asyncio.CancelledError:
+            on_cancel = get_tool_executions(stream)
+            raise
+
+    reader = asyncio.create_task(consume())
+    assert stream.run_loop_task is not None
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        reader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(reader, timeout=5)
+
+        # The reader need not wait for the batch to publish its outcome.
+        expected = (ToolExecutionRecord("a", "slow", "cancelled"),)
+        assert on_cancel in ((), expected)
+        await asyncio.wait_for(
+            asyncio.gather(stream.run_loop_task, return_exceptions=True), timeout=5
+        )
+        assert get_tool_executions(stream) == expected
+    finally:
+        release.set()
+        stream.cancel()
+        await asyncio.gather(reader, stream.run_loop_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

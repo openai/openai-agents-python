@@ -97,9 +97,13 @@ def get_tool_executions(result: RunResult | RunResultStreaming) -> tuple[ToolExe
     pass that agent's result. In-memory resumes keep earlier outcomes. JSON
     checkpoints omit them, so save the tuple separately if you need it later.
 
-    For a streamed run, keep the result and call this function after the stream
-    ends or raises. If `Runner.run()` raises, there is no result. Exceptions
-    do not include these records.
+    For a streamed run, read the snapshot after `stream_events()` finishes or
+    raises a run error. To stop early, call `result.cancel()` and keep consuming
+    the stream until it ends. If you cancel the task reading the stream, the
+    snapshot can still be missing calls that have already started.
+
+    If `Runner.run()` raises, there is no result. Exceptions do not include
+    these records.
     """
     executions = getattr(result, "_tool_executions", None)
     return executions.snapshot() if executions is not None else ()

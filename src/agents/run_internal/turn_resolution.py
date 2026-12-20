@@ -1730,8 +1730,10 @@ async def resolve_interrupted_turn(
         tool_call: ResponseFunctionToolCall,
         function_tool: FunctionTool,
     ) -> None:
-        if isinstance(call_id, str) and call_id in rejected_function_call_ids:
-            return
+        if isinstance(call_id, str):
+            if call_id in rejected_function_call_ids:
+                return
+            rejected_function_call_ids.add(call_id)
         executions.record(tool_call, "rejected", "approval")
         approval_record = (
             function_approval_items_by_call_id.get(call_id)
@@ -1776,8 +1778,6 @@ async def resolve_interrupted_turn(
                 )
             )
         )
-        if isinstance(call_id, str):
-            rejected_function_call_ids.add(call_id)
 
     async def _function_requires_approval(run: ToolRunFunction) -> FunctionToolApproval:
         call_id = run.tool_call.call_id
@@ -2689,6 +2689,9 @@ async def resolve_interrupted_turn(
             call_id = call.call_id
             if call_id not in current_functions and call_id not in current_missing:
                 continue
+            # A standing denial can precede formatting without a pending approval item.
+            if call_id in rejected_function_call_ids:
+                continue
             approval = function_approval_items_by_call_id.get(call_id)
             if approval is None and retained_plan is not None:
                 # A sibling policy may have stopped planning after a new request was issued.
@@ -2984,6 +2987,7 @@ async def resolve_interrupted_turn(
                     ResponseFunctionToolCall,
                     approval_record.raw_item,
                 )
+                rejected_function_call_ids.add(call_id)
                 executions.record(rejection_call, "rejected", "approval")
                 rejection_message = await resolve_approval_rejection_message(
                     context_wrapper=context_wrapper,
@@ -3008,7 +3012,6 @@ async def resolve_interrupted_turn(
                         )
                     )
                 )
-                rejected_function_call_ids.add(call_id)
 
     collector_owned_call_ids = {
         *(_shell_call_id_from_run(run) for run in processed_response.shell_calls),
