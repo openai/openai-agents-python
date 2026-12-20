@@ -2552,11 +2552,19 @@ async def _record_stream_usage_on_error(
     """Count reported attempts when a stream raises instead of returning a response."""
     try:
         yield
-    except BaseException as error:
+    except BaseException:
         retries = failed_attempts[0]
-        terminal = reported_usage.get(retries + 1)
-        if terminal is not None and isinstance(error, ModelBehaviorError):
-            run_usage.add(apply_retry_attempt_usage(terminal, retries, reported_usage))
+        terminal = reported_usage.pop(retries + 1, None)
+        if terminal is not None:
+            # Usage.add can fail partway through a malformed report. Keep the original
+            # stream error and avoid partially updating the run's totals.
+            snapshot = Usage()
+            try:
+                snapshot.add(terminal)
+            except (AttributeError, TypeError, ValueError):
+                terminal = None
+        if terminal is not None:
+            run_usage.add(apply_retry_attempt_usage(snapshot, retries, reported_usage))
         else:
             for usage in reported_usage.values():
                 run_usage.add(usage)
@@ -3017,21 +3025,15 @@ async def run_single_turn_streamed(
                     # leaving the terminal response output empty. Preserve those items so the
                     # runner can resolve the completed step correctly.
                     terminal_response.output = list(streamed_response_output)
-                # Always fold retry attempts into usage, even when the terminal response omits
-                # provider usage (common for some Chat Completions / LiteLLM streams). Skipping
-                # apply_retry_attempt_usage here would drop failed-attempt accounting and diverge
-                # from the non-streaming get_response_with_retry path.
-                usage = apply_retry_attempt_usage(
-                    (
-                        _response_usage_to_usage(terminal_response.usage)
-                        if terminal_response.usage
-                        # Defaults to zero requests, so adapters that fold several provider
-                        # responses into one and report counts separately are not double-counted.
-                        else Usage(requests=_requests_for_response_without_usage(terminal_response))
-                    ),
-                    stream_failed_retry_attempts[0],
-                    reported_usage,
+                usage = (
+                    _response_usage_to_usage(terminal_response.usage)
+                    if terminal_response.usage
+                    else Usage(requests=_requests_for_response_without_usage(terminal_response))
                 )
+                # Keep the provider's report if the next read fails. Only a clean stream
+                # exit permits the runner to act on the output, including tool calls.
+                if terminal_response.usage is not None:
+                    reported_usage[stream_failed_retry_attempts[0] + 1] = usage
                 final_response = ModelResponse(
                     output=terminal_response.output,
                     usage=usage,
@@ -3058,6 +3060,10 @@ async def run_single_turn_streamed(
             streamed_result._record_run_loop_failure(terminal_error, "model")
             raise terminal_error
 
+    # Fold in earlier attempts once, after the stream has finished successfully.
+    final_response.usage = apply_retry_attempt_usage(
+        final_response.usage, stream_failed_retry_attempts[0], reported_usage
+    )
     record_compaction_model_response(
         session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy
     )
