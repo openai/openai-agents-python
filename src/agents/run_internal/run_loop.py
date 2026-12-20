@@ -2434,54 +2434,61 @@ async def start_streaming(
         if streamed_result._stored_exception is None:
             delivered = streamed_result
     finally:
-        await _join_owned_work(delivered, state=run_state)
-        await streamed_result._await_stream_release(
-            _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
-        )
-        _sync_conversation_tracking_from_tracker()
-        if streamed_result._input_guardrails_task:
-            try:
-                triggered = await input_guardrail_tripwire_triggered_for_stream(
-                    streamed_result, ignore_cancelled=True
-                )
-                if triggered:
-                    first_trigger = next(
-                        (
-                            result
-                            for result in streamed_result.input_guardrail_results
-                            if result.output.tripwire_triggered
-                        ),
-                        None,
-                    )
-                    if first_trigger is not None:
-                        raise InputGuardrailTripwireTriggered(first_trigger)
-            except Exception as e:
-                log_model_and_tool_action_debug(
-                    logger,
-                    "Error finalizing streamed result",
-                    e,
-                    diagnostic_extra=partial(_agent_diagnostic_extra, current_agent),
-                )
         try:
+            await _join_owned_work(delivered, state=run_state)
             await streamed_result._await_stream_release(
-                _run_cleanup("protected", dispose_resolved_computers, run_context=context_wrapper)
+                _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
             )
-        except Exception as error:
-            log_tool_action_warning(logger, "Failed to dispose computers after streamed run", error)
-        if current_span is not None:
-            current_span.finish(reset_current=True)
-        if current_task_span is not None:
-            attach_usage_to_span(
-                current_task_span,
-                task_usage_delta(context_wrapper.usage),
-            )
-            current_task_span.finish(reset_current=True)
-        if streamed_result.trace is not None:
-            streamed_result.trace.finish(reset_current=True)
+            _sync_conversation_tracking_from_tracker()
+            if streamed_result._input_guardrails_task:
+                try:
+                    triggered = await input_guardrail_tripwire_triggered_for_stream(
+                        streamed_result, ignore_cancelled=True
+                    )
+                    if triggered:
+                        first_trigger = next(
+                            (
+                                result
+                                for result in streamed_result.input_guardrail_results
+                                if result.output.tripwire_triggered
+                            ),
+                            None,
+                        )
+                        if first_trigger is not None:
+                            raise InputGuardrailTripwireTriggered(first_trigger)
+                except Exception as e:
+                    log_model_and_tool_action_debug(
+                        logger,
+                        "Error finalizing streamed result",
+                        e,
+                        diagnostic_extra=partial(_agent_diagnostic_extra, current_agent),
+                    )
+        finally:
+            try:
+                await streamed_result._await_stream_release(
+                    _run_cleanup(
+                        "protected", dispose_resolved_computers, run_context=context_wrapper
+                    )
+                )
+            except Exception as error:
+                log_tool_action_warning(
+                    logger, "Failed to dispose computers after streamed run", error
+                )
+            finally:
+                if current_span is not None:
+                    current_span.finish(reset_current=True)
+                if current_task_span is not None:
+                    attach_usage_to_span(
+                        current_task_span,
+                        task_usage_delta(context_wrapper.usage),
+                    )
+                    current_task_span.finish(reset_current=True)
+                if streamed_result.trace is not None:
+                    streamed_result.trace.finish(reset_current=True)
 
-        if not streamed_result.is_complete:
-            streamed_result.is_complete = True
-            streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
+                if not streamed_result.is_complete:
+                    streamed_result.is_complete = True
+                    streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
 
 
 @asynccontextmanager
