@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ...exceptions import UserError
 from ...run_config import RunConfig
 from ..config import MemoryGenerateConfig
 from ..sandbox_agent import SandboxAgent
@@ -34,4 +35,8 @@ async def run_phase_two(
         selection=selection,
         extra_prompt=config.extra_prompt,
     )
-    await Runner.run(agent, prompt, run_config=run_config, max_turns=config.phase_two_max_turns)
+    result = await Runner.run(
+        agent, prompt, run_config=run_config, max_turns=config.phase_two_max_turns
+    )
+    if result.checkpoint_reason is not None:
+        raise UserError("Sandbox memory consolidation cannot resume a model checkpoint.")
