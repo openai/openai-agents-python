@@ -669,6 +669,8 @@ async def execute_handoffs(
                     tool_input_guardrail_results=list(tool_input_guardrail_results or []),
                     tool_output_guardrail_results=list(tool_output_guardrail_results or []),
                 )
+        # The callback can select a destination or change its settings.
+        validate_tool_settings(new_agent, run_config)
         register_agent_tool_configuration(new_agent)
         span_handoff.span_data.to_agent = new_agent.name
         if multiple_handoffs:

@@ -25,6 +25,7 @@ from agents import (
     ApplyPatchTool,
     CustomTool,
     GuardrailFunctionOutput,
+    Handoff,
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
     Model,
@@ -1545,11 +1546,23 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_agent_tool_checks_handoff_target_before_callback_on_retry(stream: bool) -> None:
+@pytest.mark.parametrize("dynamic", [False, True], ids=["known", "dynamic"])
+async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, dynamic: bool) -> None:
+    callbacks: list[str] = []
     transfers: list[str] = []
 
     async def on_handoff(context: RunContextWrapper[Any]) -> None:
-        transfers.append("transferred")
+        callbacks.append("called")
+
+    async def resolve(context: RunContextWrapper[Any], arguments: str) -> Agent[Any]:
+        callbacks.append("resolved")
+        return target
+
+    class Hooks(AgentHooks[Any]):
+        async def on_handoff(
+            self, context: RunContextWrapper[Any], agent: Agent[Any], source: Agent[Any]
+        ) -> None:
+            transfers.append(agent.name)
 
     target_model = ScriptedModel([[get_text_message("checked")]])
     target = Agent(
@@ -1557,12 +1570,17 @@ async def test_agent_tool_checks_handoff_target_before_callback_on_retry(stream:
         model=target_model,
         model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
     )
+    transfer = (
+        Handoff("transfer", "Choose a destination", {}, resolve, "Target")
+        if dynamic
+        else handoff(target, on_handoff=on_handoff)
+    )
+    transfer.failure_error_function = lambda ctx, err: "retry"
     child = Agent(
         name="Child",
-        model=ScriptedModel([[get_function_tool_call("transfer_to_target", "{}")]] * 3),
-        handoffs=[
-            handoff(target, on_handoff=on_handoff, failure_error_function=lambda ctx, err: "retry")
-        ],
+        model=ScriptedModel([[get_function_tool_call(transfer.tool_name, "{}")]] * 3),
+        hooks=Hooks(),
+        handoffs=[transfer],
     )
     config = RunConfig()
     tool = child.as_tool(
@@ -1584,12 +1602,14 @@ async def test_agent_tool_checks_handoff_target_before_callback_on_retry(stream:
         state = await RunState.from_string(parent, snapshot)
         with pytest.raises(UserError, match="top-level agent"):
             await _run(parent, state, stream)
+    assert callbacks == (["resolved"] * 2 if dynamic else [])
     assert not transfers and not target_model.calls
 
     config.model_settings = ModelSettings(reasoning={})
     state = await RunState.from_string(parent, snapshot)
     assert (await _run(parent, state, stream)).final_output == "Done"
-    assert transfers == ["transferred"] and len(target_model.calls) == 1
+    assert callbacks == (["resolved"] * 3 if dynamic else ["called"])
+    assert transfers == ["Target"] and len(target_model.calls) == 1
 
 
 @pytest.mark.asyncio
