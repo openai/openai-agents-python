@@ -12,11 +12,12 @@ from time import monotonic_ns
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from openai import APIStatusError, AsyncOpenAI
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.base import RequestResponseEndpoint
 
 from agents import Agent
 
@@ -36,6 +37,15 @@ class Offer(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sdp: str = Field(min_length=1, max_length=65536)
+
+
+@app.middleware("http")
+async def prevent_framing(request: Request, call_next: RequestResponseEndpoint) -> Response:
+    # The call controls are available at both / and /static/index.html.
+    response = await call_next(request)
+    response.headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+    response.headers["X-Frame-Options"] = "DENY"
+    return response
 
 
 @app.get("/")
