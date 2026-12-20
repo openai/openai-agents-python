@@ -178,6 +178,7 @@ class A2AExecutor(AgentExecutor):
     releasing resources. A terminal status cannot undo prior tool effects.
     The application owns authorization, prepared resources and durable checkpoints.
     Serialize follow-ups for the same task and check liveness when claiming.
+    This executor can resume approval interruptions. A model checkpoint fails the task.
 
     Input mapping runs only for new tasks. Preparation runs before claiming a
     decision on every valid attempt. Output mapping runs only on final success.
@@ -355,7 +356,11 @@ class A2AExecutor(AgentExecutor):
         # unhandled failure in execute() after the scope exits.
         result = await _run_with_cancellation(invoke)
         await publication.close()
-        if result.interruptions:
+        if result.checkpoint_reason is not None:
+            await publication.invalid_request(
+                "This executor cannot resume a model checkpoint.", paused=False
+            )
+        elif result.interruptions:
             if self._approvals is None:
                 raise ValueError("An interrupted run requires an approval handler")
             await self._approvals.save(context, result.to_state())
