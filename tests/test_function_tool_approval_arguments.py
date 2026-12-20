@@ -6,7 +6,7 @@ import dataclasses
 import json
 import re
 from datetime import date
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 import pytest
@@ -130,18 +130,119 @@ async def test_path_alias_accepts_the_advertised_parameter_and_original_path(ali
     assert seen == ["Paris", "Rome", "London"]
 
 
-async def test_advertised_argument_is_not_replaced_by_a_sibling_path():
+@pytest.mark.parametrize("approval", [False, True])
+async def test_alias_path_uses_checked_sibling_even_after_approval(approval):
+    seen = []
+
+    @tool(needs_approval=approval, failure_error_function=None)
+    def weather(
+        cities: list[Literal["Rome"]],
+        city: Annotated[str, Field(validation_alias=AliasPath("cities", 0))],
+    ) -> str:
+        seen.append(city)
+        return city
+
+    agent = scripted_agent(weather, '{"cities":["Rome"],"city":"Paris"}')
+    result = await run_agent(agent, "go")
+    if approval:
+        assert seen == []
+        state = result.to_state()
+        state.approve(result.interruptions[0])
+        await run_agent(agent, await RunState.from_string(agent, state.to_string()))
+    assert seen == ["Rome"]
+
+
+async def test_missing_sibling_item_cannot_be_supplied_by_name():
     seen = []
 
     @tool(failure_error_function=None)
     def weather(
-        cities: list[str], city: Annotated[str, Field(validation_alias=AliasPath("cities", 0))]
+        city: Annotated[str, Field(validation_alias=AliasPath("cities", 0))],
+        options: Annotated[list[str], Field(alias="cities")],
     ) -> str:
-        seen.append((cities, city))
+        seen.append(city)
         return city
 
-    await run_agent(scripted_agent(weather, '{"cities":["Rome"],"city":"Paris"}'), "go")
-    assert seen == [(["Rome"], "Paris")]
+    with pytest.raises(ModelBehaviorError):
+        await run_agent(scripted_agent(weather, '{"cities":[],"city":"Paris"}'), "go")
+    assert seen == []
+
+
+async def test_overlapping_alias_paths_keep_both_bindings():
+    seen = []
+
+    @tool(failure_error_function=None)
+    def weather(
+        cities: Annotated[
+            list[Literal["Rome"]], Field(validation_alias=AliasPath("data", "cities"))
+        ],
+        city: Annotated[str, Field(validation_alias=AliasPath("data", "cities", 0))],
+    ) -> str:
+        seen.append(city)
+        return city
+
+    arguments = '{"data":{"cities":["Paris"]},"cities":["Rome"],"city":"Rome"}'
+    with pytest.raises(ModelBehaviorError):
+        await run_agent(scripted_agent(weather, arguments), "go")
+    assert seen == []
+
+
+async def test_new_flat_name_cannot_supply_a_sibling_path():
+    seen = []
+
+    @tool(failure_error_function=None)
+    def weather(
+        cities: Annotated[list[str], Field(validation_alias=AliasPath("options"))],
+        city: Annotated[str, Field(validation_alias=AliasPath("cities", 0))],
+    ) -> str:
+        seen.append(city)
+        return city
+
+    with pytest.raises(ModelBehaviorError):
+        await run_agent(scripted_agent(weather, '{"cities":[],"city":"Paris"}'), "go")
+    assert seen == []
+
+
+async def test_overlapping_list_indices_keep_the_default_after_approval():
+    seen = []
+
+    @tool(needs_approval=True, failure_error_function=None)
+    def weather(
+        cities: Annotated[list[str], Field(validation_alias=AliasPath("groups", 0))],
+        city: Annotated[str, Field(validation_alias=AliasPath("groups", -1, 0))] = "Rome",
+    ) -> str:
+        seen.append(city)
+        return city
+
+    agent = scripted_agent(weather, '{"groups":[[]],"city":"Paris"}')
+    result = await run_agent(agent, "go")
+    assert seen == []
+    state = result.to_state()
+    state.approve(result.interruptions[0])
+    await run_agent(agent, await RunState.from_string(agent, state.to_string()))
+    assert seen == ["Rome"]
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (AliasPath("location", "city"), AliasPath("location", "country")),
+        (AliasPath("location", 0), AliasPath("location", 1)),
+    ],
+)
+async def test_independent_paths_accept_advertised_names(first, second):
+    seen = []
+
+    @tool(failure_error_function=None)
+    def weather(
+        city: Annotated[str, Field(validation_alias=first)],
+        country: Annotated[str, Field(validation_alias=second)],
+    ) -> str:
+        seen.append((city, country))
+        return city
+
+    await run_agent(scripted_agent(weather, '{"city":"Rome","country":"Italy"}'), "go")
+    assert seen == [("Rome", "Italy")]
 
 
 async def test_path_alias_keeps_validation_and_unrelated_aliases():
