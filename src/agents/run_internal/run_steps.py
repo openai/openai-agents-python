@@ -15,7 +15,7 @@ from openai.types.responses import ResponseComputerToolCall, ResponseFunctionToo
 from openai.types.responses.response_output_item import LocalShellCall, McpApprovalRequest
 
 from .._function_tool_arguments import FunctionToolApproval
-from .._tool_identity import MCPToolBinding
+from .._tool_identity import MCPOmissions, MCPToolBinding, normalize_mcp_arguments
 from ..agent import Agent, ToolsToFinalOutputResult
 from ..guardrail import OutputGuardrailResult
 from ..handoffs import Handoff
@@ -74,6 +74,18 @@ class ToolRunFunction:
     tool_call: ResponseFunctionToolCall
     function_tool: FunctionTool
     _approval_evaluation: FunctionToolApproval | None = dataclasses.field(default=None, repr=False)
+
+    omitted_mcp_arguments: MCPOmissions = dataclasses.field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        # Plan approvals, guardrails and dispatch from the same call without editing model history.
+        arguments = normalize_mcp_arguments(
+            self.function_tool._mcp_server_ref, self.tool_call.arguments, self.omitted_mcp_arguments
+        )
+        if arguments != self.tool_call.arguments:
+            self.tool_call = self.tool_call.model_copy(update={"arguments": arguments})
 
 
 @dataclass

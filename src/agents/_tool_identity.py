@@ -33,6 +33,22 @@ def has_mcp_approval_policy(binding: MCPToolBinding | None) -> bool:
     return isinstance(binding, tuple) and len(binding) == 4
 
 
+# Each key is an object field or an array index. Null leaves mark omitted object fields.
+MCPOmissions = dict[str, Any]
+
+
+def normalize_mcp_arguments(
+    source: ReferenceType[object] | None,
+    arguments: str,
+    omitted: MCPOmissions | None = None,
+) -> str:
+    """Use the discovered tool's omission rules without importing the optional MCP package."""
+    if not isinstance(source, ReferenceType):
+        return arguments
+    normalize = getattr(source, "normalize_arguments", None)
+    return cast(str, normalize(arguments, omitted)) if normalize is not None else arguments
+
+
 def is_same_mcp_server(
     original: ReferenceType[object] | None, current: ReferenceType[object] | None
 ) -> bool:
