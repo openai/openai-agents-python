@@ -5,12 +5,14 @@ import copy
 import pickle
 from dataclasses import asdict, field, fields, make_dataclass, replace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 import agents
 from agents import (
     Agent,
+    ApplyPatchTool,
     GuardrailFunctionOutput,
     InputGuardrailTripwireTriggered,
     ModelBehaviorError,
@@ -22,6 +24,7 @@ from agents import (
     RunResult,
     RunResultStreaming,
     RunState,
+    ShellTool,
     ToolExecutionConfig,
     ToolExecutionRecord,
     ToolGuardrailFunctionOutput,
@@ -38,7 +41,9 @@ from agents import (
 from agents.testing import ScriptedModel
 from agents.tool_context import ToolContext
 
+from .test_apply_patch_tool import RecordingEditor
 from .test_responses import get_function_tool_call, get_text_message
+from .utils.hitl import make_apply_patch_dict, make_shell_call
 
 
 def _model(*calls: Any) -> ScriptedModel:
@@ -375,6 +380,58 @@ async def test_missing_tool_during_child_approval(
             ToolExecutionRecord("sibling", "other", "rejected", "unknown_tool"),
         }
     assert all(record.status == "awaiting_approval" for record in get_tool_executions(first))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", [None, True, False])
+async def test_rebound_child_approval_survives_native_binding_error(decision: bool | None):
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        pytest.fail("Planning failed before the child could resume.")
+
+    child = Agent(
+        name="child", tools=[confirm], model=_model(get_function_tool_call("confirm", "{}", "ask"))
+    )
+    delegate = child.as_tool(tool_name="delegate", tool_description="Ask the child")
+    original = Mock(return_value="ok")
+    replacement = Mock(return_value="ok")
+    shell = ShellTool(executor=original, needs_approval=True)
+    editor = RecordingEditor()
+    patch = ApplyPatchTool(editor=editor, needs_approval=True)
+    parent = Agent(
+        name="parent",
+        tools=[delegate, shell, patch],
+        model=_model(
+            get_function_tool_call("delegate", '{"input":"go"}', "child"),
+            make_shell_call("shell"),
+            make_apply_patch_dict("patch"),
+        ),
+    )
+
+    async def formatter(args: Any) -> str:
+        shell.executor = replacement
+        return str(args.default_message)
+
+    config = RunConfig(tool_error_formatter=formatter)
+    first = await Runner.run(parent, "go", run_config=config)
+    state = first.to_state()
+    approvals = {item.call_id: item for item in state.get_interruptions()}
+    assert set(approvals) == {"ask", "shell", "patch"}
+    state.approve(approvals["shell"])
+    state.reject(approvals["patch"])
+    if decision is not None:
+        (state.approve if decision else state.reject)(approvals["ask"])
+    failed = await _failed_stream(
+        parent, UserError, "Restore the original tool configuration", input=state, run_config=config
+    )
+    original.assert_not_called()
+    replacement.assert_not_called()
+    assert editor.operations == []
+    assert get_tool_executions(failed) == (
+        ToolExecutionRecord(
+            "child", "delegate", "awaiting_approval" if decision is None else "cancelled"
+        ),
+    )
 
 
 async def _cancel_while_formatting_rejection(

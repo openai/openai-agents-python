@@ -2707,13 +2707,16 @@ async def resolve_interrupted_turn(
             if call_id in current_missing:
                 executions.record(call, "rejected", "unknown_tool")
             elif (stale := stale_functions.get(call_id)) is not None and _child_still_waiting(
-                run_state, stable_function_nested_results.get(id(stale.tool_call)), owners
+                run_state, planned_children.get(id(stale.tool_call)), owners
             ):
                 executions.record(call, "awaiting_approval")
             else:
                 executions.record(call, "cancelled")
 
     if interrupted_plan is not None:
+        # Rebinding moves child results before the last planning check. Keep the
+        # original references so cleanup can still check each child's live decision.
+        planned_children = stable_function_nested_results.copy()
         interrupted_plan.push(_record_abandoned_functions)
 
     call_positions = dict(response_call_positions)
