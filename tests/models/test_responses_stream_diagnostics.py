@@ -1,18 +1,20 @@
 """Exercise missing-completion diagnostics through the real SSE parser and runner."""
 
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2
 import pytest
-from openai import AsyncOpenAI
+from openai import APIConnectionError, AsyncOpenAI
 
 from agents import Agent, ModelSettings, RunConfig, Runner
+from agents.decorators import tool
 from agents.exceptions import ModelBehaviorError
 from agents.models.openai_responses import OpenAIResponsesModel
 from agents.retry import ModelRetrySettings
 from tests.model_test_helpers import get_response_obj
-from tests.test_responses import get_text_message
+from tests.test_responses import get_function_tool_call, get_text_message
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.allow_call_model_methods]
 
@@ -130,3 +132,99 @@ async def test_explicit_terminal_retains_existing_behavior(terminal: str) -> Non
                     pass
             assert result.final_output is None
     assert http_response.is_closed
+
+
+@pytest.mark.filterwarnings("ignore:Pydantic serializer warnings:UserWarning")
+@pytest.mark.parametrize(
+    "tool_call, retry_first, report",
+    [
+        (False, False, "valid"),
+        (True, False, "valid"),
+        (True, True, "valid"),
+        (False, False, "malformed"),
+        (True, False, "absent"),
+        (True, True, "absent"),
+    ],
+)
+async def test_disconnect_after_completion_retains_usage_without_running_tools(
+    tool_call: bool,
+    retry_first: bool,
+    report: str,
+) -> None:
+    calls: list[str] = []
+    requests: list[httpx2.Request] = []
+
+    @tool
+    def write_data() -> str:
+        calls.append("write")
+        return "done"
+
+    events = _events("completed")
+    response = events[-1]["response"]
+    response["usage"].update(input_tokens=5, output_tokens=2, total_tokens=7)
+    if report == "malformed":
+        response["usage"]["output_tokens_details"]["reasoning_tokens"] = "invalid"
+    elif report == "absent":
+        response["usage"] = None
+    if tool_call:
+        del events[1]
+        events[-1]["sequence_number"] = 1
+        response["output"] = [get_function_tool_call("write_data", "{}").model_dump()]
+
+    # A scripted model cannot exercise a read failure in the HTTP event parser.
+    class BrokenStream(httpx2.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield _body(events)
+            raise httpx2.ReadError("connection lost after completion")
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if retry_first and len(requests) == 1:
+            raise httpx2.ConnectError("first connection failed")
+        assert len(requests) == 1 + int(retry_first)
+        return httpx2.Response(
+            200, stream=BrokenStream(), headers={"content-type": "text/event-stream"}
+        )
+
+    async with AsyncOpenAI(
+        api_key="synthetic",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle), trust_env=False),
+    ) as client:
+        result = Runner.run_streamed(
+            Agent(
+                name="Synthetic",
+                model=OpenAIResponsesModel("synthetic-model", client),
+                tools=[write_data],
+                model_settings=ModelSettings(
+                    retry=ModelRetrySettings(
+                        max_retries=1, policy=lambda _: True, backoff={"initial_delay": 0}
+                    )
+                ),
+            ),
+            "Answer",
+            run_config=RunConfig(tracing_disabled=True),
+        )
+        with pytest.raises(APIConnectionError):
+            async for _ in result.stream_events():
+                pass
+
+    assert calls == []
+    assert len(requests) == 1 + int(retry_first)
+    assert result.final_output is None
+    usage = result.context_wrapper.usage
+    if report == "malformed":
+        assert usage.requests == usage.total_tokens == 0
+        return
+    assert usage.requests == len(requests)
+    if report == "absent":
+        assert usage.input_tokens == usage.output_tokens == usage.total_tokens == 0
+        # Only the retry path creates per-attempt entries without token data.
+        assert [entry.total_tokens for entry in usage.request_usage_entries] == (
+            [0, 0] if retry_first else []
+        )
+        return
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (5, 2, 7)
+    assert [entry.total_tokens for entry in usage.request_usage_entries] == (
+        [0, 7] if retry_first else [7]
+    )
