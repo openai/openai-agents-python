@@ -67,7 +67,6 @@ def _release_environment() -> dict[str, str]:
     env = os.environ.copy()
     for name in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY"):
         env.pop(name, None)
-    env["UV_DEFAULT_INDEX"] = "https://pypi.org/simple"
     return env
 
 
@@ -90,7 +89,6 @@ def run_command(
     effective_env = _release_environment() if env is None else env.copy()
     for name in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY"):
         effective_env.pop(name, None)
-    effective_env["UV_DEFAULT_INDEX"] = "https://pypi.org/simple"
     result = subprocess.run(
         [str(arg) for arg in args],
         cwd=repo,

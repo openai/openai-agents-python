@@ -3665,7 +3665,7 @@ def _classify_model_response(
             "id": get_mapping_or_attr(raw_item, "id"),
         }
 
-    for output in response.output:
+    for output_index, output in enumerate(response.output):
         output_type = get_mapping_or_attr(output, "type")
         logger.debug(
             "Processing output item type=%s class=%s",
@@ -4320,21 +4320,20 @@ def _classify_model_response(
                 tool_name=qualified_output_name or func_tool.name,
                 agent_name=agent.name,
             )
+            # History and execution must share the same invocation for replay detection.
+            function_run = ToolRunFunction(tool_call=output, function_tool=func_tool)
+            if function_run.omitted_mcp_arguments:
+                response._omitted_mcp_arguments[output_index] = function_run.omitted_mcp_arguments
             items.append(
                 ToolCallItem(
-                    raw_item=output,
+                    raw_item=function_run.tool_call,
                     agent=agent,
                     description=func_tool.description,
                     title=func_tool._mcp_title,
                     tool_origin=get_function_tool_origin(func_tool),
                 )
             )
-            functions.append(
-                ToolRunFunction(
-                    tool_call=output,
-                    function_tool=func_tool,
-                )
-            )
+            functions.append(function_run)
 
     return ProcessedResponse(
         new_items=items,

@@ -32,7 +32,7 @@ Read `$final-release-review` completely before starting. Its final-candidate rep
 From the repository root, run:
 
 ```bash
-env -u OPENAI_API_KEY -u GITHUB_TOKEN -u GH_TOKEN UV_DEFAULT_INDEX=https://pypi.org/simple uv run --frozen python .agents/skills/release-candidate-prep/scripts/prepare.py preflight --version <version> --worktree-root <codex-worktree-root>
+env -u OPENAI_API_KEY -u GITHUB_TOKEN -u GH_TOKEN uv run --frozen python .agents/skills/release-candidate-prep/scripts/prepare.py preflight --version <version> --worktree-root <codex-worktree-root>
 ```
 
 The helper must complete all of these operations or fail with an actionable error while leaving the source checkout on its original `main` commit:
@@ -52,7 +52,7 @@ Record the base commit as `<preflight-base>`, the source-checkout commit as `<so
 Bootstrap the dedicated worktree before starting either readiness gate:
 
 ```bash
-env -u OPENAI_API_KEY -u GITHUB_TOKEN -u GH_TOKEN UV_DEFAULT_INDEX=https://pypi.org/simple make sync
+env -u OPENAI_API_KEY -u GITHUB_TOKEN -u GH_TOKEN make sync
 ```
 
 This dependency installation is mandatory environment preparation, not candidate materialization. It matches the prospective-contract CI job, which installs all optional dependencies before generating the contract. After synchronization, require `<release-worktree>` to remain clean except for ignored environment or `.tmp` output. If synchronization changes a tracked or untracked repository path, stop with that evidence instead of treating the changed checkout as the reviewed source.
@@ -62,7 +62,7 @@ Run both gates against exact `<preflight-base>` before materializing any candida
 1. Start the prospective packaged-contract gate from `<release-worktree>`:
 
    ```bash
-   env -u OPENAI_API_KEY -u GITHUB_TOKEN -u GH_TOKEN UV_DEFAULT_INDEX=https://pypi.org/simple make check-prospective-released-api-contract
+   env -u OPENAI_API_KEY -u GITHUB_TOKEN -u GH_TOKEN make check-prospective-released-api-contract
    ```
 
 2. Invoke `$final-release-review` from `<release-worktree>` in **pre-release planning** mode with `TARGET=<preflight-base>` and the requested version as the release intent. Require its release-checker result to be **GREEN LIGHT TO SHIP**. Keep the target pinned to the commit rather than allowing a later `origin/main` refresh to change the reviewed source, and require all local source, contract, and package inspection to use the dedicated worktree.
@@ -84,7 +84,7 @@ After both gates pass, require all of the following before materialization:
 Run:
 
 ```bash
-env -u OPENAI_API_KEY -u GITHUB_TOKEN -u GH_TOKEN UV_DEFAULT_INDEX=https://pypi.org/simple uv run --frozen python .agents/skills/release-candidate-prep/scripts/prepare.py materialize --version <version> --expected-base <preflight-base> --expected-source-head <source-head> --worktree <release-worktree>
+env -u OPENAI_API_KEY -u GITHUB_TOKEN -u GH_TOKEN uv run --frozen python .agents/skills/release-candidate-prep/scripts/prepare.py materialize --version <version> --expected-base <preflight-base> --expected-source-head <source-head> --worktree <release-worktree>
 ```
 
 The helper must complete all of these operations or fail with an actionable error:
@@ -93,7 +93,7 @@ The helper must complete all of these operations or fail with an actionable erro
 2. Refresh `origin/main` again without moving the source checkout.
 3. Require refreshed `origin/main` and `<release-worktree>` HEAD to equal `<preflight-base>`. If `origin/main` advanced, retain the old detached worktree and rerun preflight plus both readiness gates in a new exact-base worktree.
 4. Keep the worktree detached while updating the single project version declaration in `pyproject.toml`, the root version in `.release-please-manifest.json`, and the literal `__version__` fallback in `src/agents/version.py`.
-5. Run `make sync` with `UV_DEFAULT_INDEX=https://pypi.org/simple`.
+5. Run `make sync`.
 6. Run `make update-released-api-contract VERSION=<version>` and then `make check-released-api-contract VERSION=<version>`.
 7. Require exactly the five release-owned paths to be modified in `<release-worktree>`, leave them unstaged and uncommitted, and confirm that the source checkout remains unchanged.
 8. Only after those candidate checks pass, create or reset the local `release/v<version>` inside `<release-worktree>` to exact `<preflight-base>` while preserving the validated unstaged manifest. Do not retain commits or content from an older local or remote candidate. This delayed replacement must leave an existing local branch unchanged when candidate generation fails.

@@ -139,6 +139,7 @@ from .error_handlers import (
     validate_handler_final_output,
 )
 from .guardrails import (
+    cancel_tools_on_input_guardrail_rejection,
     input_guardrail_tripwire_triggered_for_stream,
     run_input_guardrails,
     run_input_guardrails_with_queue,
@@ -180,6 +181,7 @@ from .run_cancellation import (
     _resume_plan_for,
     _run_cleanup,
     _start_if_active,
+    _stop_task,
 )
 from .run_steps import (
     NextStepFinalOutput,
@@ -537,26 +539,46 @@ async def _run_output_guardrails_for_stream(
     output: Any,
     context_wrapper: RunContextWrapper[TContext],
     streamed_result: RunResultStreaming,
-) -> list[Any]:
-    # Recorded as each guardrail completes so a tripwire still publishes the results that
-    # already finished, mirroring the non-streamed path.
-    completed_results: list[Any] = []
+    completed_results: list[OutputGuardrailResult],
+) -> list[OutputGuardrailResult] | None:
+    """Return None when input rejection prevents output validation from completing."""
+    unreported_results: list[OutputGuardrailResult] = []
 
-    work = run_output_guardrails(
-        agent.output_guardrails + (run_config.output_guardrails or []),
-        agent,
-        output,
-        context_wrapper,
-        completed_results,
-    )
+    guardrails = agent.output_guardrails + (run_config.output_guardrails or [])
+    if not guardrails:
+        return []
+    if streamed_result._triggered_input_guardrail_result is not None:
+        return None
+
+    async def run_checks() -> list[OutputGuardrailResult]:
+        return await run_output_guardrails(
+            guardrails,
+            agent,
+            output,
+            context_wrapper,
+            completed_results,
+            unreported_results=unreported_results,
+        )
+
     try:
+        input_task = streamed_result._input_guardrails_task
+        if input_task is not None and not input_task.done():
+            # Stop speculative checks as soon as the verdict is recorded, even while
+            # the input task is still draining its other guardrails.
+            with cancel_tools_on_input_guardrail_rejection(lambda: _stop_task(checks)):
+                checks = _create_callback_task(run_checks())
+                return await _await_callback(checks)
         if _in_run_scope():
-            return await work
-        streamed_result._output_guardrails_task = asyncio.create_task(work)
-        return cast(list[Any], await streamed_result._output_guardrails_task)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
+            return await run_checks()
+        streamed_result._output_guardrails_task = asyncio.create_task(run_checks())
+        return cast(list[OutputGuardrailResult], await streamed_result._output_guardrails_task)
+    except (Exception, asyncio.CancelledError) as exc:
+        # Redact blocked tool output even when cancellation beat the collector.
+        if streamed_result._triggered_input_guardrail_result is not None:
+            completed_results.extend(unreported_results)
+            return None
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         streamed_result._record_run_loop_failure(exc, "output_guardrail")
         # Publish at a single boundary so no failure path can omit results that already
         # finished. A guardrail raising a non-tripwire error reports the same completed
@@ -600,6 +622,22 @@ async def _finalize_streamed_final_output(
 ) -> None:
     output_guardrail_result_start = len(streamed_result.output_guardrail_results)
     redacted_persistence_error: BaseException | None = None
+    completed_results: list[OutputGuardrailResult] = []
+
+    def redact_terminal_output(blocked_message: str) -> list[RunItem]:
+        retained = _retained_items_for_blocked_response(
+            items,
+            model_response,
+            streamed_result._state,
+            processed_response,
+            streamed_result=streamed_result,
+            owner_starts=owner_starts,
+            blocked_message=blocked_message,
+        )
+        # Keep accepted earlier history while discarding the blocked response.
+        discard_held_current_response(streamed_result._state)
+        return retained
+
     try:
         output_guardrail_results = await _run_output_guardrails_for_stream(
             agent=agent,
@@ -607,6 +645,7 @@ async def _finalize_streamed_final_output(
             output=output,
             context_wrapper=context_wrapper,
             streamed_result=streamed_result,
+            completed_results=completed_results,
         )
     except OutputGuardrailTripwireTriggered as exc:
         if not _is_terminal_tool_output_response(
@@ -643,18 +682,7 @@ async def _finalize_streamed_final_output(
                 *streamed_result.output_guardrail_results[:output_guardrail_result_start],
                 *sanitized_results,
             ]
-        retained_items = _retained_items_for_blocked_response(
-            items,
-            model_response,
-            streamed_result._state,
-            processed_response,
-            streamed_result=streamed_result,
-            owner_starts=owner_starts,
-            blocked_message=blocked_message,
-        )
-        # Only this response is blocked. Preserve accepted earlier held history
-        # for the same recoverable append as the sanitized current response.
-        discard_held_current_response(streamed_result._state)
+        retained_items = redact_terminal_output(blocked_message)
         if retained_items:
             try:
                 await save_items(retained_items, response_id, store_setting)
@@ -721,6 +749,28 @@ async def _finalize_streamed_final_output(
     if redacted_persistence_error is not None:
         raise redacted_persistence_error from None
 
+    if rejection := streamed_result._triggered_input_guardrail_result:
+        input_error = streamed_result._input_guardrail_tripwire(rejection)
+        if output_guardrail_results is None and _is_terminal_tool_output_response(
+            items, processed_response, streamed_result._state
+        ):
+            # Interrupted validation cannot authorize replay. Only a real tripwire
+            # supplies the guardrail name required by a custom formatter.
+            blocked_message = OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT
+            for check in completed_results:
+                if check.output.tripwire_triggered:
+                    blocked_message = _resolve_output_guardrail_blocked_message(
+                        OutputGuardrailTripwireTriggered(check),
+                        agent=agent,
+                        run_config=run_config,
+                        context_wrapper=context_wrapper,
+                    )
+                    break
+            redact_terminal_output(blocked_message)
+            input_error.run_data = streamed_result._create_error_details()
+            _mark_error_data_redacted(input_error)
+        raise input_error
+    assert output_guardrail_results is not None
     streamed_result.output_guardrail_results.extend(output_guardrail_results)
     final_turn_items = _final_turn_items_for_persistence(
         items,
@@ -755,6 +805,10 @@ async def _finalize_streamed_final_output(
     if streamed_result._state is not None:
         streamed_result._state._terminal_unrecoverable = False
 
+    # A Session save can suspend while the input verdict is pending.
+    if rejection := streamed_result._triggered_input_guardrail_result:
+        del streamed_result.output_guardrail_results[output_guardrail_result_start:]
+        raise streamed_result._input_guardrail_tripwire(rejection)
     if stream_items_after_guardrails:
         stream_step_items_to_queue(items, streamed_result._event_queue)
     streamed_result.final_output = output
@@ -2438,57 +2492,64 @@ async def start_streaming(
             delivered = streamed_result
     finally:
         try:
-            await _join_owned_work(delivered, state=run_state)
-        finally:
-            if is_resumed_state and run_state is not None:
-                run_state._tool_executions = copy.copy(streamed_result._tool_executions)
-        await streamed_result._await_stream_release(
-            _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
-        )
-        _sync_conversation_tracking_from_tracker()
-        if streamed_result._input_guardrails_task:
             try:
-                triggered = await input_guardrail_tripwire_triggered_for_stream(
-                    streamed_result, ignore_cancelled=True
-                )
-                if triggered:
-                    first_trigger = next(
-                        (
-                            result
-                            for result in streamed_result.input_guardrail_results
-                            if result.output.tripwire_triggered
-                        ),
-                        None,
-                    )
-                    if first_trigger is not None:
-                        raise InputGuardrailTripwireTriggered(first_trigger)
-            except Exception as e:
-                log_model_and_tool_action_debug(
-                    logger,
-                    "Error finalizing streamed result",
-                    e,
-                    diagnostic_extra=partial(_agent_diagnostic_extra, current_agent),
-                )
-        try:
+                await _join_owned_work(delivered, state=run_state)
+            finally:
+                if is_resumed_state and run_state is not None:
+                    run_state._tool_executions = copy.copy(streamed_result._tool_executions)
             await streamed_result._await_stream_release(
-                _run_cleanup("protected", dispose_resolved_computers, run_context=context_wrapper)
+                _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
             )
-        except Exception as error:
-            log_tool_action_warning(logger, "Failed to dispose computers after streamed run", error)
-        if current_span is not None:
-            current_span.finish(reset_current=True)
-        if current_task_span is not None:
-            attach_usage_to_span(
-                current_task_span,
-                task_usage_delta(context_wrapper.usage),
-            )
-            current_task_span.finish(reset_current=True)
-        if streamed_result.trace is not None:
-            streamed_result.trace.finish(reset_current=True)
+            _sync_conversation_tracking_from_tracker()
+            if streamed_result._input_guardrails_task:
+                try:
+                    triggered = await input_guardrail_tripwire_triggered_for_stream(
+                        streamed_result, ignore_cancelled=True
+                    )
+                    if triggered:
+                        first_trigger = next(
+                            (
+                                result
+                                for result in streamed_result.input_guardrail_results
+                                if result.output.tripwire_triggered
+                            ),
+                            None,
+                        )
+                        if first_trigger is not None:
+                            raise InputGuardrailTripwireTriggered(first_trigger)
+                except Exception as e:
+                    log_model_and_tool_action_debug(
+                        logger,
+                        "Error finalizing streamed result",
+                        e,
+                        diagnostic_extra=partial(_agent_diagnostic_extra, current_agent),
+                    )
+        finally:
+            try:
+                await streamed_result._await_stream_release(
+                    _run_cleanup(
+                        "protected", dispose_resolved_computers, run_context=context_wrapper
+                    )
+                )
+            except Exception as error:
+                log_tool_action_warning(
+                    logger, "Failed to dispose computers after streamed run", error
+                )
+            finally:
+                if current_span is not None:
+                    current_span.finish(reset_current=True)
+                if current_task_span is not None:
+                    attach_usage_to_span(
+                        current_task_span,
+                        task_usage_delta(context_wrapper.usage),
+                    )
+                    current_task_span.finish(reset_current=True)
+                if streamed_result.trace is not None:
+                    streamed_result.trace.finish(reset_current=True)
 
-        if not streamed_result.is_complete:
-            streamed_result.is_complete = True
-            streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
+                if not streamed_result.is_complete:
+                    streamed_result.is_complete = True
+                    streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
 
 
 @asynccontextmanager
@@ -2498,11 +2559,19 @@ async def _record_stream_usage_on_error(
     """Count reported attempts when a stream raises instead of returning a response."""
     try:
         yield
-    except BaseException as error:
+    except BaseException:
         retries = failed_attempts[0]
-        terminal = reported_usage.get(retries + 1)
-        if terminal is not None and isinstance(error, ModelBehaviorError):
-            run_usage.add(apply_retry_attempt_usage(terminal, retries, reported_usage))
+        terminal = reported_usage.pop(retries + 1, None)
+        if terminal is not None:
+            # Usage.add can fail partway through a malformed report. Keep the original
+            # stream error and avoid partially updating the run's totals.
+            snapshot = Usage()
+            try:
+                snapshot.add(terminal)
+            except (AttributeError, TypeError, ValueError):
+                terminal = None
+        if terminal is not None:
+            run_usage.add(apply_retry_attempt_usage(snapshot, retries, reported_usage))
         else:
             for usage in reported_usage.values():
                 run_usage.add(usage)
@@ -2963,21 +3032,15 @@ async def run_single_turn_streamed(
                     # leaving the terminal response output empty. Preserve those items so the
                     # runner can resolve the completed step correctly.
                     terminal_response.output = list(streamed_response_output)
-                # Always fold retry attempts into usage, even when the terminal response omits
-                # provider usage (common for some Chat Completions / LiteLLM streams). Skipping
-                # apply_retry_attempt_usage here would drop failed-attempt accounting and diverge
-                # from the non-streaming get_response_with_retry path.
-                usage = apply_retry_attempt_usage(
-                    (
-                        _response_usage_to_usage(terminal_response.usage)
-                        if terminal_response.usage
-                        # Defaults to zero requests, so adapters that fold several provider
-                        # responses into one and report counts separately are not double-counted.
-                        else Usage(requests=_requests_for_response_without_usage(terminal_response))
-                    ),
-                    stream_failed_retry_attempts[0],
-                    reported_usage,
+                usage = (
+                    _response_usage_to_usage(terminal_response.usage)
+                    if terminal_response.usage
+                    else Usage(requests=_requests_for_response_without_usage(terminal_response))
                 )
+                # Keep known request counts even if the provider omits token usage.
+                # Only a clean stream exit permits acting on output, including tool calls.
+                if terminal_response.usage is not None or usage.requests:
+                    reported_usage[stream_failed_retry_attempts[0] + 1] = usage
                 final_response = ModelResponse(
                     output=terminal_response.output,
                     usage=usage,
@@ -3004,6 +3067,10 @@ async def run_single_turn_streamed(
             streamed_result._record_run_loop_failure(terminal_error, "model")
             raise terminal_error
 
+    # Fold in earlier attempts once, after the stream has finished successfully.
+    final_response.usage = apply_retry_attempt_usage(
+        final_response.usage, stream_failed_retry_attempts[0], reported_usage
+    )
     record_compaction_model_response(
         session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy
     )

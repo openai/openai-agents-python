@@ -1384,7 +1384,7 @@ async def test_pending_mcp_inspection_does_not_borrow_another_agents_denial():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["none", "definition", "server"])
+@pytest.mark.parametrize("change", ["none", "definition", "server", "strictness"])
 async def test_realtime_mcp_redelivery_preserves_the_approved_recipient(change):
     from agents.decorators import tool
     from agents.realtime import RealtimeAgent, RealtimeSession
@@ -1403,18 +1403,19 @@ async def test_realtime_mcp_redelivery_preserves_the_approved_recipient(change):
         return "ok"
 
     server = FakeMCPServer()
-    server.add_tool("hold", {})
+    schema = {"type": "object", "properties": {"limit": {"type": "integer"}}}
+    server.add_tool("hold", schema)
     agent = RealtimeAgent(
         name="booking",
         tools=[other],
         mcp_servers=[server],
-        mcp_config={"tool_needs_approval": True},
+        mcp_config={"tool_needs_approval": True, "convert_schemas_to_strict": True},
     )
     model = ScriptedRealtimeModel(strict=False)
     async with RealtimeSession(
         model, agent, None, run_config={"async_tool_calls": False}
     ) as session:
-        event = RealtimeModelToolCallEvent(name="hold", call_id="first", arguments="{}")
+        event = RealtimeModelToolCallEvent(name="hold", call_id="first", arguments='{"limit":null}')
         await model.emit(event)
         fail = True
         with pytest.raises(RuntimeError, match="filter failed"):
@@ -1422,15 +1423,23 @@ async def test_realtime_mcp_redelivery_preserves_the_approved_recipient(change):
         assert server.tool_calls == []
         fail = False
         replacement = FakeMCPServer()
-        replacement.add_tool("hold", {})
+        replacement.add_tool("hold", schema)
         if change == "definition":
             server.tools[0].description = "new operation"
         elif change == "server":
             agent.mcp_servers[0] = replacement
+        elif change == "strictness":
+            agent.mcp_config["convert_schemas_to_strict"] = False
         await session.update_agent(agent)
         if change == "none":
             await model.emit(event)
             assert server.tool_calls == ["hold"]
+            return
+
+        if change == "strictness":
+            with pytest.raises(UserError, match="different arguments"):
+                await model.emit(event)
+            assert server.tool_calls == []
             return
 
         with pytest.raises(UserError, match="different recipient"):
@@ -1945,3 +1954,166 @@ async def test_stop_before_local_mcp_dispatch(stage: str) -> None:
     assert policies == ["agent"]
     assert server.tool_calls == ["add"]
     assert server.tool_metas == [{"key": "value"}]
+
+
+@pytest.mark.asyncio
+async def test_strict_mcp_guardrail_rejects_omitted_recursive_default():
+    @tool_input_guardrail
+    def deny_recursive(data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:
+        if json.loads(data.context.tool_arguments).get("recursive", True):
+            return ToolGuardrailFunctionOutput.reject_content("recursive operation blocked")
+        return ToolGuardrailFunctionOutput.allow()
+
+    server = FakeMCPServer(tool_input_guardrails=[deny_recursive])
+    server.add_tool(
+        "list_files", {"type": "object", "properties": {"recursive": {"type": "boolean"}}}
+    )
+    model = ScriptedModel(
+        [[get_function_tool_call("list_files", '{"recursive":null}')], [get_text_message("done")]]
+    )
+    agent = Agent(
+        name="test",
+        model=model,
+        mcp_servers=[server],
+        mcp_config={"convert_schemas_to_strict": True},
+    )
+    result = await Runner.run(agent, "list files")
+    assert result.final_output == "done"
+    assert server.tool_calls == []
+
+
+@pytest.mark.asyncio
+async def test_strict_mcp_approval_and_resume_use_server_arguments():
+    server = FakeMCPServer(
+        require_approval="always", tool_filter=lambda ctx, tool: not server.tool_calls
+    )
+    server.add_tool("read", {"type": "object", "properties": {"limit": {"type": "integer"}}})
+    model = ScriptedModel(
+        [[get_function_tool_call("read", '{"limit":null}')], [get_text_message("done")]]
+    )
+    agent = Agent(
+        name="test",
+        model=model,
+        mcp_servers=[server],
+        mcp_config={"convert_schemas_to_strict": True},
+    )
+    first = await Runner.run(agent, "read")
+    assert first.interruptions[0].arguments == "{}"
+    assert server.tool_calls == []
+    state = first.to_state()
+    state.approve(first.interruptions[0])
+    restored = await RunState.from_string(agent, state.to_string())
+    resumed = await Runner.run(agent, restored)
+    assert resumed.final_output == "done"
+    assert server.tool_results == ["result_read_{}"]
+
+    completed = resumed.to_state().to_string()
+    round_trip = await RunState.from_string(agent, completed)
+    saved = round_trip.to_json()
+    assert saved["$schemaVersion"] == "1.28"
+    assert saved["model_responses"][0]["omitted_mcp_arguments"]["0"] == {"limit": None}
+    with pytest.raises(UserError, match="omission schema version"):
+        await RunState.from_json(agent, {**saved, "$schemaVersion": "1.27"})
+    call = saved["model_responses"][0]["output"][0]
+    assert json.loads(call["arguments"]) == {"limit": None}
+    call["arguments"] = '{"limit":null,"extra":null}'
+    with pytest.raises(UserError, match="completed tool invocation"):
+        await RunState.from_json(agent, saved)
+    call["arguments"] = '{"limit":5}'
+    with pytest.raises(UserError, match="completed tool invocation"):
+        await RunState.from_json(agent, saved)
+    assert server.tool_results == ["result_read_{}"]
+
+
+@pytest.mark.asyncio
+async def test_strict_mcp_repeated_call_uses_one_invocation():
+    server = FakeMCPServer()
+    server.add_tool("read", {"type": "object", "properties": {"limit": {"type": "integer"}}})
+    call = get_function_tool_call("read", '{"limit":null}', call_id="read1")
+    model = ScriptedModel(
+        [
+            [call.model_copy(update={"arguments": "{}"}), call.model_copy()],
+            [call.model_copy()],
+            [get_text_message("done")],
+        ]
+    )
+    agent = Agent(
+        name="test",
+        model=model,
+        mcp_servers=[server],
+        mcp_config={"convert_schemas_to_strict": True},
+    )
+    result = Runner.run_streamed(agent, "read")
+    events = [event async for event in result.stream_events()]
+    assert result.final_output == "done"
+    assert server.tool_results == ["result_read_{}"]
+    assert sum(getattr(event, "name", None) == "tool_called" for event in events) == 1
+    assert call.arguments == '{"limit":null}'
+    restored = await RunState.from_string(agent, result.to_state().to_string())
+    assert restored.to_json()["model_responses"][1]["output"][0]["arguments"] == call.arguments
+
+
+@pytest.mark.asyncio
+async def test_completed_strict_mcp_call_restores_after_nested_handoff():
+    server = FakeMCPServer()
+    row = {"type": "object", "properties": {"limit": {"type": "integer"}}}
+    server.add_tool(
+        "read", {"type": "object", "properties": {"rows": {"type": "array", "items": row}}}
+    )
+    arguments = '{"rows":[{"limit":null},{"limit":3},{"limit":null}]}'
+    model = ScriptedModel(
+        [
+            [get_function_tool_call("read", arguments, "read1")],
+            [get_function_tool_call("transfer_to_delegate", "{}", "transfer")],
+            [get_text_message("done")],
+        ]
+    )
+    agent = Agent(
+        name="test",
+        model=model,
+        mcp_servers=[server],
+        mcp_config={"convert_schemas_to_strict": True},
+        handoffs=[Agent(name="delegate", model=model)],
+    )
+    result = await Runner.run(agent, "read", run_config=RunConfig(nest_handoff_history=True))
+    restored = await RunState.from_string(agent, result.to_state().to_string())
+    assert restored.to_json()["model_responses"][0]["output"][0]["arguments"] == arguments
+    assert restored.to_json()["$schemaVersion"] == "1.28"
+    response = restored.to_json()["model_responses"][0]
+    assert response["omitted_mcp_arguments"]["0"] == {
+        "rows": {"0": {"limit": None}, "2": {"limit": None}}
+    }
+    assert server.tool_results == ['result_read_{"rows": [{}, {"limit": 3}, {}]}']
+
+
+@pytest.mark.asyncio
+async def test_strict_mcp_checkpoint_shares_long_omission_prefix():
+    server = FakeMCPServer()
+    key = "a" * 4096
+    row = {"type": "object", "properties": {"x": {"type": "integer"}}}
+    server.add_tool(
+        "read",
+        {"type": "object", "properties": {key: {"type": "array", "items": row}}},
+    )
+    rows = [{"x": None}] * 256
+    arguments = json.dumps({key: rows})
+    agent = Agent(
+        name="test",
+        model=ScriptedModel(
+            [[get_function_tool_call("read", arguments)], [get_text_message("done")]]
+        ),
+        mcp_servers=[server],
+        mcp_config={"convert_schemas_to_strict": True},
+    )
+    result = await Runner.run(agent, "read")
+    checkpoint = result.to_state().to_string()
+    metadata = json.dumps(json.loads(checkpoint)["model_responses"][0]["omitted_mcp_arguments"])
+    assert metadata.count(key) == 1
+    assert len(metadata) < 2 * len(arguments)
+
+    restored = await RunState.from_string(agent, checkpoint)
+    assert restored.to_json()["model_responses"][0]["output"][0]["arguments"] == arguments
+    assert server.tool_calls == ["read"]
+    assert json.loads(server.tool_results[0].removeprefix("result_read_")) == {
+        key: [{}] * len(rows)
+    }

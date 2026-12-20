@@ -250,6 +250,25 @@ button:hover:enabled {
 
 .call-button[data-state="connected"]:hover:enabled { background: #462a3a; }
 
+#camera-status {
+  margin-top: 0.5rem;
+}
+
+#camera[data-sharing="true"] {
+  border-color: var(--active);
+  color: var(--active);
+}
+
+#preview {
+  margin-top: 0.75rem;
+  width: 100%;
+  max-height: 16rem;
+  object-fit: contain;
+  transform: scaleX(-1);
+  border-radius: 0.75rem;
+  background: #101015;
+}
+
 .example-prompt {
   margin-top: .75rem;
   padding-inline-start: .75rem;

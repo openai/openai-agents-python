@@ -3218,3 +3218,227 @@ def test_to_function_tool_description_falls_back_to_mcp_title():
 
     assert function_tool.description == "Search Docs"
     assert function_tool._mcp_title == "Search Docs"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [True, False])
+async def test_optional_mcp_arguments(strict):
+    server = FakeMCPServer()
+    schema = {
+        "type": "object",
+        "required": ["path", "options"],
+        "properties": {
+            "path": {"type": "string"},
+            "head": {"type": "integer", "minimum": 0, "description": "First lines"},
+            "tail": {"type": "integer"},
+            "options": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer"},
+                        "nullable": {"type": ["integer", "null"]},
+                        "choice": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    },
+                },
+            },
+        },
+    }
+    tool = MCPTool(name="read_text_file", inputSchema=copy.deepcopy(schema))
+    function = MCPUtil.to_function_tool(tool, server, convert_schemas_to_strict=strict)
+    assert function.strict_json_schema is strict
+    assert tool_input_schema(tool) == schema
+    if strict:
+        properties = function.params_json_schema["properties"]
+        assert properties["path"] == {"type": "string"}
+        assert properties["head"] == {
+            "description": "First lines",
+            "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
+        }
+        assert properties["tail"] == {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+        assert properties["options"]["items"]["properties"]["limit"] == properties["tail"]
+    else:
+        assert function.params_json_schema == schema
+
+    options = [{"limit": None, "nullable": None, "choice": None}, {"limit": 0}]
+    arguments = {"path": "file", "head": None, "tail": None, "options": options}
+    raw = json.dumps(arguments)
+    context = ToolContext(
+        context=None, tool_name=function.name, tool_call_id="read", tool_arguments=raw
+    )
+    await function.on_invoke_tool(context, raw)
+    expected = (
+        {"path": "file", "options": [{"nullable": None, "choice": None}, {"limit": 0}]}
+        if strict
+        else arguments
+    )
+    assert json.loads(server.tool_results[-1].removeprefix("result_read_text_file_")) == expected
+
+
+def test_strict_mcp_required_names_ignore_numbers_before_hashing():
+    class Number(int):
+        def __hash__(self) -> int:
+            pytest.fail("Only property names should enter the required set")
+
+    tool = MCPTool(
+        name="read",
+        inputSchema={
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "1": {"type": "integer"}},
+            "required": [Number(1), "path"],
+        },
+    )
+    function = MCPUtil.to_function_tool(tool, FakeMCPServer(), convert_schemas_to_strict=True)
+
+    assert function.strict_json_schema
+    properties = function.params_json_schema["properties"]
+    assert properties["path"] == {"type": "string"}
+    assert properties["1"] == {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+
+
+@pytest.mark.parametrize("entry", [[], {}], ids=["array", "object"])
+def test_strict_mcp_required_container_preserves_fallback(entry):
+    schema = {"type": "object", "properties": {"limit": {"type": "integer"}}, "required": [entry]}
+    tool = MCPTool(name="read", inputSchema=copy.deepcopy(schema))
+    function = MCPUtil.to_function_tool(tool, FakeMCPServer(), convert_schemas_to_strict=True)
+
+    assert not function.strict_json_schema
+    assert function.params_json_schema == schema
+
+
+def test_strict_mcp_optional_null_does_not_propagate_to_reference():
+    tool = MCPTool(
+        name="read",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "options": {
+                    "type": "array",
+                    "items": {"type": "object", "properties": {"limit": {"type": "integer"}}},
+                },
+                "alias": {"$ref": "#/properties/options", "description": "Other options"},
+            },
+            "required": ["options", "alias"],
+        },
+    )
+    function = MCPUtil.to_function_tool(tool, FakeMCPServer(), convert_schemas_to_strict=True)
+    assert function.strict_json_schema
+    properties = function.params_json_schema["properties"]
+    assert properties["options"]["items"]["properties"]["limit"] == {
+        "anyOf": [{"type": "integer"}, {"type": "null"}]
+    }
+    assert properties["alias"]["items"]["properties"]["limit"] == {"type": "integer"}
+
+
+@pytest.mark.asyncio
+async def test_strict_mcp_optional_null_expansion_preserves_fallback():
+    server = FakeMCPServer()
+    schema = {"type": "object", "properties": {"head": {"type": "integer"}}}
+    tool = MCPTool(name="read", inputSchema=schema)
+    # Keep the fixture small while exercising the real strict schema budget on both passes.
+    with patch("agents.strict_schema._MAX_SCHEMA_NODES", 3):
+        function = MCPUtil.to_function_tool(tool, server, convert_schemas_to_strict=True)
+    assert not function.strict_json_schema
+    assert function.params_json_schema == schema
+    raw = '{"head": null}'
+    context = ToolContext(context=None, tool_name="read", tool_call_id="read", tool_arguments=raw)
+    await function.on_invoke_tool(context, raw)
+    assert server.tool_results == [f"result_read_{raw}"]
+
+
+@pytest.mark.asyncio
+async def test_strict_mcp_preserves_requirement_from_all_of():
+    server = FakeMCPServer()
+    tool = MCPTool(
+        name="read",
+        inputSchema={
+            "type": "object",
+            "properties": {"head": {"type": "integer"}},
+            "allOf": [{"required": ["head"]}],
+        },
+    )
+    function = MCPUtil.to_function_tool(tool, server, convert_schemas_to_strict=True)
+    assert function.strict_json_schema
+    assert function.params_json_schema["properties"]["head"] == {"type": "integer"}
+    raw = '{"head": null}'
+    context = ToolContext(context=None, tool_name="read", tool_call_id="read", tool_arguments=raw)
+    await function.on_invoke_tool(context, raw)
+    assert server.tool_results == [f"result_read_{raw}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        {"dependentRequired": {"mode": ["limit"]}},
+        {"minProperties": 2},
+    ],
+)
+async def test_strict_mcp_preserves_property_presence_constraints(constraint):
+    server = FakeMCPServer()
+    tool = MCPTool(
+        name="read",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "options": {
+                    "type": "object",
+                    "properties": {"mode": {"type": "string"}, "limit": {"type": "integer"}},
+                    "required": ["mode"],
+                    **constraint,
+                },
+                "offset": {"type": "integer"},
+            },
+            "required": ["options"],
+        },
+    )
+    function = MCPUtil.to_function_tool(tool, server, convert_schemas_to_strict=True)
+    assert function.strict_json_schema
+    properties = function.params_json_schema["properties"]
+    assert properties["options"]["properties"]["limit"] == {"type": "integer"}
+    assert properties["offset"] == {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+    options = {"mode": "read", "limit": None}
+    raw = json.dumps({"options": options, "offset": None})
+    context = ToolContext(context=None, tool_name="read", tool_call_id="read", tool_arguments=raw)
+    await function.on_invoke_tool(context, raw)
+    assert json.loads(server.tool_results[-1].removeprefix("result_read_")) == {"options": options}
+
+
+@pytest.mark.asyncio
+async def test_strict_mcp_sparse_rows_only_probe_supplied_fields():
+    server = FakeMCPServer()
+    properties: dict[str, Any] = {f"field{i}": {"type": "integer"} for i in range(100)}
+    for i in range(10):
+        properties[f"child{i}"] = {"type": "object", "properties": {"x": {"type": "integer"}}}
+    row = {"type": "object", "properties": properties}
+    schema = {
+        "type": "object",
+        "properties": {
+            "tag": {"type": "string"},
+            "rows": {"type": "array", "items": row},
+        },
+    }
+    tool = MCPTool(name="read", inputSchema=schema)
+    function = MCPUtil.to_function_tool(tool, server, convert_schemas_to_strict=True)
+    assert function.strict_json_schema
+    raw = '{"tag":"null","rows":[{},{},{"field1":null,"field2":2}]}'
+    context = ToolContext(context=None, tool_name="read", tool_call_id="read", tool_arguments=raw)
+
+    # Count probes on decoded objects because elapsed time cannot reliably detect schema-wide scans.
+    probes = 0
+
+    class CountingDict(dict[str, Any]):
+        def __contains__(self, key: object) -> bool:
+            nonlocal probes
+            probes += 1
+            return super().__contains__(key)
+
+    with patch("agents.mcp.util.json", wraps=json) as decoder:
+        decoder.loads.side_effect = lambda data: json.loads(data, object_hook=CountingDict)
+        await function.on_invoke_tool(context, raw)
+
+    assert probes <= 4
+    assert json.loads(server.tool_results[-1].removeprefix("result_read_")) == {
+        "tag": "null",
+        "rows": [{}, {}, {"field2": 2}],
+    }
