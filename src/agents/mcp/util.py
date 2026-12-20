@@ -105,7 +105,15 @@ def _prepare_optional_arguments(
     properties = strict.get("properties", {}).copy()
     if properties:
         strict["properties"] = properties
-    required = set(source.get("required", []))
+    # Only string entries can name properties. Filter before hashing untrusted values.
+    required: set[str] = set()
+    for name in source.get("required", []):
+        if isinstance(name, str):
+            required.add(name)
+        elif isinstance(name, (list, dict)):
+            # These entries already caused conversion to fall back to the original schema.
+            raise TypeError("MCP required entries cannot be arrays or objects")
+
     omit: set[str] = set()
     children: dict[str, _ArgumentCleaner] = {}
     for name, prop in source.get("properties", {}).items():

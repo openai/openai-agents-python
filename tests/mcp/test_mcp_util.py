@@ -3275,6 +3275,37 @@ async def test_optional_mcp_arguments(strict):
     assert json.loads(server.tool_results[-1].removeprefix("result_read_text_file_")) == expected
 
 
+def test_strict_mcp_required_names_ignore_numbers_before_hashing():
+    class Number(int):
+        def __hash__(self) -> int:
+            pytest.fail("Only property names should enter the required set")
+
+    tool = MCPTool(
+        name="read",
+        inputSchema={
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "1": {"type": "integer"}},
+            "required": [Number(1), "path"],
+        },
+    )
+    function = MCPUtil.to_function_tool(tool, FakeMCPServer(), convert_schemas_to_strict=True)
+
+    assert function.strict_json_schema
+    properties = function.params_json_schema["properties"]
+    assert properties["path"] == {"type": "string"}
+    assert properties["1"] == {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+
+
+@pytest.mark.parametrize("entry", [[], {}], ids=["array", "object"])
+def test_strict_mcp_required_container_preserves_fallback(entry):
+    schema = {"type": "object", "properties": {"limit": {"type": "integer"}}, "required": [entry]}
+    tool = MCPTool(name="read", inputSchema=copy.deepcopy(schema))
+    function = MCPUtil.to_function_tool(tool, FakeMCPServer(), convert_schemas_to_strict=True)
+
+    assert not function.strict_json_schema
+    assert function.params_json_schema == schema
+
+
 def test_strict_mcp_optional_null_does_not_propagate_to_reference():
     tool = MCPTool(
         name="read",
