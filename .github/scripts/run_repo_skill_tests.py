@@ -24,7 +24,6 @@ def test_environment() -> dict[str, str]:
         GIT_CONFIG_NOSYSTEM="1",
         GIT_ALLOW_PROTOCOL="file",
         GIT_TERMINAL_PROMPT="0",
-        UV_DEFAULT_INDEX="https://pypi.org/simple",
     )
     return env
 

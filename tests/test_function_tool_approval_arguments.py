@@ -12,6 +12,8 @@ from uuid import UUID
 import pytest
 from pydantic import (
     AfterValidator,
+    AliasChoices,
+    AliasPath,
     BaseModel,
     BeforeValidator,
     Field,
@@ -104,10 +106,62 @@ async def test_plugin_can_prepare_raw_strict_tool_input(monkeypatch):
     assert seen == ["2026-11-26", date(2026, 11, 26)]
 
 
+@pytest.mark.parametrize(
+    "alias,nested",
+    [
+        (AliasPath("location", "city"), {"location": {"city": "Rome"}}),
+        (AliasPath("town"), {"town": "Rome"}),
+        (AliasPath("city", "name"), {"city": {"name": "Rome"}}),
+        (AliasChoices("city", AliasPath("place", 0)), {"place": ["Rome"]}),
+    ],
+)
+async def test_path_alias_accepts_the_advertised_parameter_and_original_path(alias, nested):
+    seen = []
+
+    @tool(failure_error_function=None)
+    def weather(city: Annotated[str, Field(validation_alias=alias)] = "London") -> str:
+        seen.append(city)
+        return city
+
+    assert list(weather.params_json_schema["properties"]) == ["city"]
+    assert weather.params_json_schema["required"] == ["city"]
+    for arguments in ({"city": "Paris"}, nested, {}):
+        await run_agent(scripted_agent(weather, json.dumps(arguments)), "go")
+    assert seen == ["Paris", "Rome", "London"]
+
+
+async def test_advertised_argument_is_not_replaced_by_a_sibling_path():
+    seen = []
+
+    @tool(failure_error_function=None)
+    def weather(
+        cities: list[str], city: Annotated[str, Field(validation_alias=AliasPath("cities", 0))]
+    ) -> str:
+        seen.append((cities, city))
+        return city
+
+    await run_agent(scripted_agent(weather, '{"cities":["Rome"],"city":"Paris"}'), "go")
+    assert seen == [(["Rome"], "Paris")]
+
+
+async def test_path_alias_keeps_validation_and_unrelated_aliases():
+    seen = []
+
+    day_field = Field(validation_alias=AliasPath("dates", 0), strict=True)
+    city_field = Field("London", alias="town")
+
+    @tool(failure_error_function=None)
+    def weather(day: date = day_field, city: str = city_field) -> str:
+        seen.append((day, city))
+        return city
+
+    assert list(weather.params_json_schema["properties"]) == ["day", "town"]
+    await run_agent(scripted_agent(weather, '{"day":"2026-11-26","city":"Paris"}'), "go")
+    assert seen == [(date(2026, 11, 26), "London")]
+
+
 @pytest.mark.parametrize("key", ["day", "when"])
 async def test_strict_wire_arguments_use_the_selected_alias(key):
-    from pydantic import AliasChoices
-
     class Record(BaseModel, strict=True):
         day: date = Field(validation_alias=AliasChoices("day", "when"))
 
@@ -125,8 +179,6 @@ async def test_strict_wire_arguments_use_the_selected_alias(key):
 
 @pytest.mark.parametrize("dates,expected", [([None], None), ([], date(2026, 11, 26))])
 async def test_alias_path_precedence_preserves_sibling_input(dates, expected):
-    from pydantic import AliasChoices, AliasPath
-
     class Record(BaseModel, strict=True, validate_by_name=True):
         dates: list[str | None]
         day: date | None = Field(validation_alias=AliasChoices(AliasPath("dates", 0), "when"))
@@ -706,8 +758,6 @@ async def test_resume_selection_reuses_preparation_or_requires_approval(invalid)
 
 @pytest.mark.parametrize("complex_alias", [False, True])
 async def test_nested_input_aliases_keep_original_policy_keys(complex_alias):
-    from pydantic import AliasChoices
-
     seen = []
     effects = []
 

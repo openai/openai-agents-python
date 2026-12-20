@@ -7,6 +7,10 @@ description: Choose supported scope and compatibility boundaries for SDK behavio
 
 ## Workflow
 
+Apply the [design principles](../../../AGENTS.md#design-principles) when choosing where the behavior belongs. Compare the cost of composing existing APIs correctly with the contract a new capability would add.
+
+For example, if a generated link loses its fragment, check the source and what regeneration produces. Correct a bad source link or refresh stale output if that resolves the issue. If the transformation drops the fragment on valid input, fix it and verify that regeneration preserves the target. Avoid a downstream workaround that the next generation would overwrite.
+
 1. Identify the surface you are changing or reviewing: released public API, unreleased branch-local API, internal helper, persisted schema, wire protocol, CLI/config/env surface, or docs/examples only.
 2. When released compatibility is relevant, determine the latest release tag from `origin` first, falling back to local tags only when remote tags are unavailable. Reuse an already verified baseline within the task unless new release evidence or changed scope makes it stale:
    ```bash
@@ -48,7 +52,9 @@ Review checkpoint:
 
 Classify each finding as a required-behavior defect, supported compatibility requirement, another combination of the same implementation dimensions, or unrelated issue. Widening the behavior space requires new contract evidence.
 
-If a second related finding would add another condition, protocol hop, compatibility case, or test permutation to the same abstraction, stop patching and run the complexity reset. Continue only when concrete evidence puts the exact case in the required or supported contract.
+Before editing, compare validated findings across rounds, external feedback and handoffs. Group by the rule, who decides it and where its effect becomes observable. Different labels can describe the same failure. Duplicate reports and unrelated fixes under one label do not establish recurrence.
+
+Run the complexity reset before extending the same decision with another condition, protocol hop, compatibility case or test permutation for a second distinct finding. Also reset if a local fix starts tracking another component's lifecycle. Require evidence that the case belongs to the supported contract before adding machinery.
 
 After a reset spec is frozen, classify each later finding as a violation of that spec, an evidence-backed reason to revise it, an intentionally unsupported case, or an unrelated issue. Do not resume incremental patching merely because the new finding is locally fixable.
 
@@ -85,11 +91,15 @@ When a trigger fires:
 1. Stop editing and freeze the current revision for analysis instead of addressing comments one by one.
 2. Group findings by root cause and re-read the original requirement, scope contract, and supported release or durable boundaries.
 3. Write a candidate finding-derived reset spec using those inputs. Do not treat accumulated review explanations, branch-local machinery, or same-branch tests as requirements.
-4. Audit the candidate spec against every affected entry point and the nearest existing supported paths. Revise it as needed, then freeze it before resuming edits.
+4. Audit the candidate spec against every affected entry point and the nearest supported alternatives. Compare fixing the owner with extending the current patch. Predict one neighboring case the design should already handle and check it alongside a healthy control. If the prediction fails, revisit the design before adding another exception. Freeze the revised spec before resuming edits.
 5. Compare the complete diff with the intended merge base or latest release tag, and map each abstraction, branch, and test to the frozen spec as `retain`, `replace`, or `delete`.
 6. Delete machinery with no mapping, narrow the contract, and reject unsupported cases before side effects.
 7. Rebuild tests around required behavior, supported compatibility, cross-entry-point consistency, and representative unsupported categories.
 8. Evaluate later findings against the frozen spec. Stop and record new contract evidence before changing the spec or widening the behavior space.
+
+For a reset triggered by recurrence after a focused fix, use an independent pass within the existing review budget to challenge the design before editing. Reuse existing review evidence when it covers the question. Trace the rule forward from its owner and backward from each distinct kind of observable effect. If work changes hands or waits, follow one supported path through those transitions together. Verify which decision actually governs the effect when it starts. A local check can succeed against a different owner's state. If ownership can change again, test whether the same rule survives that crossing. Keep one representative failure and a healthy control per distinct mechanism.
+
+For work spanning reviews or handoffs, keep the owner, prediction, exclusions and relevant check with the reset spec in the existing plan or notes. On resumption, compare that decision with current instructions, code and evidence. A missed application of a settled rule can use a focused correction within the spec. Revisit a disproved rule or ownership choice. Existing closure and escalation rules still apply. Resuming alone does not trigger a reset or another review.
 
 Use this compact reset spec in the plan or working notes:
 

@@ -112,7 +112,9 @@ pipeline = VoicePipeline(workflow=HoursWorkflow())
 
 ### Configure OpenAI speech models
 
-OpenAI will shut down `gpt-4o-mini-tts`, the default text-to-speech model for `VoicePipeline`, on **January 6, 2027**. The [recommended replacement](https://developers.openai.com/api/docs/guides/text-to-speech), `gpt-realtime-2.1-mini`, requires the Realtime API. If you pass a model name as `tts_model`, the default OpenAI provider still uses the Speech API. To keep your workflow, implement [`TTSModel`][agents.voice.model.TTSModel] and pass an instance as `tts_model`.
+Starting with version `0.28.0` of `openai-agents`, the default OpenAI provider for `VoicePipeline` uses `gpt-realtime-2.1-mini` for text-to-speech. Omit `tts_model` or set it to `"gpt-realtime-2.1-mini"` to use the Realtime API. The provider opens a Realtime connection for each text segment. The spoken words can differ from the input text. If your application requires exact wording, pass a custom [`TTSModel`][agents.voice.model.TTSModel] that meets that requirement.
+
+If you use an earlier version or explicitly set `tts_model="gpt-4o-mini-tts"`, upgrade to `0.28.0` or later and remove the old model override before [the January 6, 2027 shutdown](https://developers.openai.com/api/docs/deprecations). The built-in provider uses the Speech API for all model names except `gpt-realtime-2.1-mini`.
 
 Pass [`STTModelSettings`][agents.voice.model.STTModelSettings] and [`TTSModelSettings`][agents.voice.model.TTSModelSettings] through `VoicePipelineConfig` to configure the default OpenAI speech models:
 
@@ -147,7 +149,7 @@ config = VoicePipelineConfig(
 
 `TTSModelSettings.dtype` accepts NumPy dtype spellings that resolve to native `int16` or `float32`, including `np.int16`, `np.float32`, `"int16"`, `"float32"`, and aliases such as `"f4"`. Other dtypes and non-native byte orders raise [`UserError`][agents.exceptions.UserError] when the pipeline transforms streamed TTS audio.
 
-The supported built-in `TTSModelSettings.voice` values are `alloy`, `ash`, `ballad`, `coral`, `echo`, `fable`, `onyx`, `nova`, `sage`, `shimmer`, `verse`, `marin`, and `cedar`. Voice availability depends on the selected text-to-speech model; see the OpenAI [voice options](https://developers.openai.com/api/docs/guides/text-to-speech#voice-options) for current model-specific availability. Organizations with access to OpenAI custom voices can instead pass a custom voice ID:
+For the default Realtime model, use a voice such as `ash` (the default), `marin`, or `cedar`. If you set `TTSModelSettings.speed`, choose a value from `0.25` through `1.5`. The provider rejects `fable`, `onyx`, and `nova` with this model. See the [voice options](https://developers.openai.com/api/docs/guides/text-to-speech#voice-options) for model-specific availability. Organizations with access to OpenAI custom voices can instead pass a custom voice ID:
 
 ```python
 config = VoicePipelineConfig(

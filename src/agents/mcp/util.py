@@ -17,6 +17,7 @@ from typing_extensions import NotRequired, Self, TypedDict
 
 from .. import _debug
 from .._mcp_tool_metadata import resolve_mcp_tool_description_for_model, resolve_mcp_tool_title
+from .._tool_identity import MCPOmissions
 from ..exceptions import AgentsException, MCPToolCancellationError, ModelBehaviorError, UserError
 from ..logger import log_tool_action_error, logger
 from ..run_context import RunContextWrapper
@@ -62,6 +63,107 @@ if TYPE_CHECKING:
     from .server import MCPServer
 
 
+_ArgumentCleaner = Callable[[Any, MCPOmissions | None], None]
+
+
+# Only descend through containers where removing a locally optional key preserves constraints.
+# Other keywords can impose requirements on this object or its descendants.
+_OMISSION_SAFE_CONTAINER_KEYS = frozenset(
+    {
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "maxProperties",
+        "items",
+        "minItems",
+        "maxItems",
+        "$schema",
+        "$id",
+        "$defs",
+        "definitions",
+        "$comment",
+        "title",
+        "description",
+        "default",
+        "examples",
+        "deprecated",
+        "readOnly",
+        "writeOnly",
+    }
+)
+
+
+def _prepare_optional_arguments(
+    source: dict[str, Any], strict: dict[str, Any]
+) -> _ArgumentCleaner | None:
+    """Pair each synthetic null in the strict schema with its removal on invocation."""
+    if not _OMISSION_SAFE_CONTAINER_KEYS.issuperset(source):
+        return None
+
+    # Resolved references can share nested schemas. Isolate the paths we visit from their aliases.
+    properties = strict.get("properties", {}).copy()
+    if properties:
+        strict["properties"] = properties
+    required = set(source.get("required", []))
+    omit: set[str] = set()
+    children: dict[str, _ArgumentCleaner] = {}
+    for name, prop in source.get("properties", {}).items():
+        if not isinstance(prop, dict):
+            continue
+        normalized = properties[name].copy()
+        properties[name] = normalized
+        child = _prepare_optional_arguments(prop, normalized)
+        if child is not None:
+            children[name] = child
+
+        # Only an explicit type lets us rule out a meaningful null without resolving unions or refs.
+        kind = prop.get("type")
+        if (
+            name in required
+            or kind is None
+            or kind == "null"
+            or (isinstance(kind, list) and "null" in kind)
+        ):
+            continue
+        omit.add(name)
+        wrapper: dict[str, Any] = {"anyOf": [normalized, {"type": "null"}]}
+        if "description" in normalized:
+            wrapper["description"] = normalized.pop("description")
+        properties[name] = wrapper
+
+    items = source.get("items")
+    clean_item = None
+    if isinstance(items, dict):
+        strict["items"] = strict["items"].copy()
+        clean_item = _prepare_optional_arguments(items, strict["items"])
+    if not omit and not children and clean_item is None:
+        return None
+
+    def clean(value: Any, omitted: MCPOmissions | None) -> None:
+        # Share each ancestor once, even for many omissions deep inside the same array.
+        if isinstance(value, dict):
+            # Sparse rows may supply only a few of the fields declared by the tool.
+            for name in list(value):
+                if name in omit and value[name] is None:
+                    del value[name]
+                    if omitted is not None:
+                        omitted[name] = None
+                elif (clean_child := children.get(name)) is not None:
+                    branch: MCPOmissions | None = {} if omitted is not None else None
+                    clean_child(value[name], branch)
+                    if omitted is not None and branch:
+                        omitted[name] = branch
+        elif isinstance(value, list) and clean_item is not None:
+            for index, item in enumerate(value):
+                branch = {} if omitted is not None else None
+                clean_item(item, branch)
+                if omitted is not None and branch:
+                    omitted[str(index)] = branch
+
+    return clean
+
+
 # The current filter cannot tell us which policy accepted a previously discovered tool.
 @dataclass(frozen=True, repr=False)
 class _MCPInvocationTool:
@@ -78,8 +180,20 @@ _mcp_invocation_tool: ContextVar[_MCPInvocationTool | None] = ContextVar(
 class _MCPToolSource(weakref.ReferenceType[object]):
     """Refer to the server and its captured definition without exporting either as tool data."""
 
-    __slots__ = ("definition",)
+    __slots__ = ("definition", "clean_arguments")
+    clean_arguments: _ArgumentCleaner | None
     definition: weakref.ReferenceType[MCPTool]
+
+    def normalize_arguments(self, raw: str, omitted: MCPOmissions | None = None) -> str:
+        if self.clean_arguments is None or "null" not in raw:
+            return raw
+        try:
+            arguments = json.loads(raw)
+        except (ValueError, RecursionError):
+            # Leave malformed input to the usual MCP error handler.
+            return raw
+        self.clean_arguments(arguments, omitted)
+        return json.dumps(arguments)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Self:
         # Function copies still invoke the same closure with the same discovery snapshot.
@@ -691,7 +805,13 @@ class MCPUtil:
         static_meta = cls._extract_static_meta(tool)
         defaults = _DiscoveredToolMeta(static_meta) if static_meta is not None else None
 
+        source = _MCPToolSource(server)
+        source.definition = weakref.ref(tool)
+        source.clean_arguments = None
+
         async def invoke_func_impl(context: ToolContext[Any], input_json: str) -> ToolOutput:
+            # Direct FunctionTool calls also support strict MCP omission.
+            input_json = source.normalize_arguments(input_json)
             token = (
                 _mcp_invocation_tool.set(_MCPInvocationTool(server, tool, definition_digest))
                 if definition_digest is not None
@@ -727,10 +847,17 @@ class MCPUtil:
             # non-strict. Convert a separate copy so the non-strict fallback keeps
             # the original schema intact.
             try:
-                schema = ensure_strict_json_schema(
+                candidate = ensure_strict_json_schema(
                     _copy_json_schema(schema),
                     _reject_open_objects=not input_schema_is_empty,
                 )
+                # Resolve references before wrapping so aliases do not inherit synthetic nulls.
+                clean = _prepare_optional_arguments(schema, candidate)
+                if clean is not None:
+                    # Check strict limits after expansion so oversized schemas can fall back.
+                    candidate = ensure_strict_json_schema(candidate)
+                schema = candidate
+                source.clean_arguments = clean
                 is_strict = True
             except Exception as e:
                 if _debug.DONT_LOG_TOOL_DATA:
@@ -772,8 +899,6 @@ class MCPUtil:
                 mcp_server_name=get_mcp_server_log_name(server.name),
             ),
         )
-        source = _MCPToolSource(server)
-        source.definition = weakref.ref(tool)
         function_tool._mcp_server_ref = source
         function_tool._mcp_annotations = copy.deepcopy(tool.annotations)
         server_name = get_mcp_server_log_name(server.name)
