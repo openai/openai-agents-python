@@ -999,8 +999,8 @@ async def _finalize_streamed_final_output(
     if redacted_persistence_error is not None:
         raise redacted_persistence_error from None
 
-    streamed_result._live_output_unverified = False
     streamed_result.output_guardrail_results.extend(output_guardrail_results)
+    streamed_result._live_output_unverified = False
     final_turn_items = _final_turn_items_for_persistence(
         items,
         processed_response,
@@ -1034,10 +1034,10 @@ async def _finalize_streamed_final_output(
     if streamed_result._state is not None:
         streamed_result._state._terminal_unrecoverable = False
 
-    if publish_history:
-        _record_streamed_turn(streamed_result, processed_response)
     if stream_items_after_guardrails:
         stream_step_items_to_queue(items, streamed_result._event_queue)
+    if publish_history:
+        _record_streamed_turn(streamed_result, processed_response)
     if prepare_followup is not None:
         # A consumer can cancel while handling this answer. Close the committed turn
         # first, then reopen it only if a queued update actually starts another turn.
