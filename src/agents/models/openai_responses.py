@@ -116,6 +116,7 @@ from ._retry_runtime import (
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
 )
+from ._run_context import take_model_dispatch
 from .default_models import _omit_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
@@ -1042,6 +1043,7 @@ class OpenAIResponsesModel(Model):
         stream: bool = False,
         prompt: ResponsePromptParam | None = None,
     ) -> dict[str, Any]:
+        on_dispatch = take_model_dispatch(self)
         list_input = ItemHelpers.input_to_new_input_list(input)
         list_input = _to_dump_compatible(list_input)
         list_input = self._remove_openai_responses_api_incompatible_fields(list_input)
@@ -1175,6 +1177,8 @@ class OpenAIResponsesModel(Model):
             keys = ", ".join(repr(key) for key in duplicate_extra_arg_keys)
             raise TypeError(f"responses.create() got multiple values for keyword arguments {keys}")
         create_kwargs.update(extra_args)
+        if on_dispatch is not None:
+            on_dispatch()
         return create_kwargs
 
     def _remove_openai_responses_api_incompatible_fields(self, list_input: list[Any]) -> list[Any]:

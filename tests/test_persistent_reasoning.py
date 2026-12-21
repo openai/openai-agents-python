@@ -33,6 +33,7 @@ from agents import (
     ModelBehaviorError,
     ModelProvider,
     ModelResponse,
+    ModelRetrySettings,
     ModelSettings,
     OpenAIConversationsSession,
     OpenAIResponsesCompactionSession,
@@ -40,6 +41,7 @@ from agents import (
     OpenAIResponsesWSModel,
     OutputGuardrailTripwireTriggered,
     RawResponsesStreamEvent,
+    RetryPolicyContext,
     RunConfig,
     RunContextWrapper,
     RunErrorHandlers,
@@ -1845,6 +1847,125 @@ def _expired() -> dict[str, Any]:
         ],
     )
     return payload
+
+
+@output_guardrail
+def _allow_output(
+    context: RunContextWrapper[Any], agent: Agent[Any], output: Any
+) -> GuardrailFunctionOutput:
+    return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream, snapshot", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "guarded, conflict", [(False, "truncation"), (True, "truncation"), (True, "clock")]
+)
+async def test_locally_rejected_responses_renewal_keeps_the_last_turn(
+    stream: bool, snapshot: bool, guarded: bool, conflict: str
+) -> None:
+    requests: list[dict[str, Any]] = []
+
+    @function_tool
+    def clock() -> str:
+        pytest.fail("The hosted clock cannot run as a local tool.")
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return _reply(request, _expired())
+        if guarded:
+            assert not retry.has_remaining_turns
+        final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+        return _reply(request, dict(final, status="completed"))
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+            output_guardrails=[_allow_output] if guarded else [],
+        )
+        pause = await Runner.run(agent, "Continue", max_turns=2)
+        assert pause.checkpoint_reason == _EXPIRY
+        state = await RunState.from_string(agent, pause.to_state().to_string())
+        state.add_input([_update()])
+        config = RunConfig()
+        if conflict == "truncation":
+            config.model_settings = ModelSettings(truncation="auto")
+        else:
+            agent.tools = [clock]
+        retry = state
+        if stream:
+            failed = Runner.run_streamed(agent, state, run_config=config)
+            with pytest.raises(UserError, match=conflict):
+                async for _ in failed.stream_events():
+                    pass
+            if snapshot:
+                retry = await RunState.from_string(agent, failed.to_state().to_string())
+        else:
+            with pytest.raises(UserError, match=conflict):
+                await Runner.run(agent, state, run_config=config)
+
+        assert len(requests) == 1
+        assert retry.has_remaining_turns
+        agent.tools = []
+        done = await _run(agent, retry, stream)
+        assert done.final_output == "Done"
+        assert len(requests) == 2
+        assert requests[-1]["input"].count(_update()) == 1
+        assert done.to_input_list().count(_update()) == 1
+        assert not done.to_state().has_remaining_turns
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_timed_retry_policy_cannot_spend_a_rejected_renewals_turn() -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return _reply(request, _expired())
+        final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+        return _reply(request, dict(final, status="completed"))
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        model = OpenAIResponsesModel("offline", client)
+        agent = Agent(
+            name="Worker",
+            model=model,
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+            output_guardrails=[_allow_output],
+        )
+
+        async def decline_retry(context: RetryPolicyContext) -> bool:
+            await model.get_response(
+                None, "Separate request", ModelSettings(), [], None, [], ModelTracing.DISABLED
+            )
+            return False
+
+        state = (await Runner.run(agent, "Continue", max_turns=2)).to_state()
+        state.add_input([_update()])
+        config = RunConfig(
+            model_settings=ModelSettings(
+                truncation="auto",
+                timeout=10,
+                retry=ModelRetrySettings(max_retries=1, policy=decline_retry),
+            )
+        )
+        with pytest.raises(UserError, match="truncation"):
+            await Runner.run(agent, state, run_config=config)
+        assert len(requests) == 2 and _update() not in requests[-1]["input"]
+        restored = await RunState.from_string(agent, state.to_string())
+        assert restored.has_remaining_turns
+        assert (await Runner.run(agent, restored)).final_output == "Done"
+        assert len(requests) == 3 and requests[-1]["input"].count(_update()) == 1
 
 
 @pytest.mark.allow_call_model_methods

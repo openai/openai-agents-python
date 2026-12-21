@@ -70,11 +70,13 @@ from ..logger import (
 )
 from ..memory import Session
 from ..model_settings import ModelSettings
+from ..models import openai_responses
+from ..models._persistent_reasoning import has_persistent_reasoning
 from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
-from ..models._run_context import model_run_context, model_run_context_stream
+from ..models._run_context import defer_model_dispatch, model_run_context, model_run_context_stream
 from ..models.fake_id import normalize_response_id
 from ..models.interface import Model
 from ..result import RunResultStreaming
@@ -2691,6 +2693,7 @@ def _prepare_request_input(
 
 
 def _model_attempt_input(
+    model: Model,
     items: list[TResponseInputItem],
     settings: ModelSettings,
     on_model_dispatch: Callable[[], None] | None,
@@ -2699,7 +2702,16 @@ def _model_attempt_input(
     items = items if isinstance(items, list) else list(items)
     validate_run_settings(settings, items)
     if on_model_dispatch is not None:
-        on_model_dispatch()
+        # Only the native adapters validate the fully converted persistent request
+        # before dispatch. A rejected renewal must leave the last turn available.
+        native = type(model) in (
+            openai_responses.OpenAIResponsesModel,
+            openai_responses.OpenAIResponsesWSModel,
+        )
+        if native and has_persistent_reasoning(settings):
+            defer_model_dispatch(model, on_model_dispatch)
+        else:
+            on_model_dispatch()
     return items
 
 
@@ -3016,7 +3028,7 @@ async def run_single_turn_streamed(
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
         return model.stream_response(
             filtered.instructions,
-            _model_attempt_input(filtered.input, model_settings, on_model_dispatch),
+            _model_attempt_input(model, filtered.input, model_settings, on_model_dispatch),
             model_settings,
             all_tools,
             output_schema,
@@ -3505,7 +3517,9 @@ async def get_new_response(
         new_response = await get_response_with_retry(
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
-                input=_model_attempt_input(filtered.input, model_settings, on_model_dispatch),
+                input=_model_attempt_input(
+                    model, filtered.input, model_settings, on_model_dispatch
+                ),
                 model_settings=model_settings,
                 tools=all_tools,
                 output_schema=output_schema,
