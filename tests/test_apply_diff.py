@@ -405,6 +405,24 @@ def test_apply_diff_with_crlf_input_and_crlf_diff_preserves_crlf() -> None:
     assert apply_diff(input_text, diff) == "line1\r\nupdated\r\nline3\r\n"
 
 
+def test_apply_diff_preserves_mixed_line_endings_on_update() -> None:
+    original = "header\r\ncontext\nold\nfooter\r\n"
+    diff = "@@ header\n context\n-old\n+new\n footer\n"
+    assert apply_diff(original, diff) == "header\r\ncontext\nnew\nfooter\r\n"
+
+
+def test_apply_diff_pairs_replacement_endings_and_uses_default_for_extra_lines() -> None:
+    original = "one\r\ntwo\nlast"
+    diff = "@@\n-one\n-two\n+first\n+second\n+extra\n last"
+    assert apply_diff(original, diff) == "first\r\nsecond\nextra\r\nlast"
+
+
+def test_apply_diff_preserves_mixed_blank_lines_across_separate_edits() -> None:
+    original = "first\n\r\nremove\n\nmiddle\r\n\r\nlast\n"
+    diff = "@@\n first\n \n-remove\n \n middle\n \n-last\n+updated\n"
+    assert apply_diff(original, diff) == "first\n\r\n\nmiddle\r\n\r\nupdated\n"
+
+
 def test_apply_diff_create_mode_preserves_crlf_newlines() -> None:
     diff = "\r\n".join(["+hello", "+world", "+"])
     assert apply_diff("", diff, mode="create") == "hello\r\nworld\r\n"
