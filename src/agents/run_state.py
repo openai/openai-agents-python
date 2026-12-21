@@ -4718,12 +4718,19 @@ def _has_provider_items(saved: Mapping[str, Any]) -> bool:
     if isinstance(step, Mapping) and "checkpoint_reason" in step:
         return True
     responses = saved.get("model_responses")
-    if isinstance(responses, list) and any(
-        isinstance(response, Mapping)
-        and ("end_turn" in response or "checkpoint_reason" in response)
-        for response in responses
-    ):
-        return True
+    if isinstance(responses, list):
+        for response in responses:
+            if not isinstance(response, Mapping):
+                continue
+            if "end_turn" in response or "checkpoint_reason" in response:
+                return True
+            # A handoff filter can leave a format echo only in the raw response.
+            output = response.get("output")
+            if isinstance(output, list) and any(
+                isinstance(item, Mapping) and item.get("type") == "configuration_update"
+                for item in output
+            ):
+                return True
     # Original or pending input may contain the snapshot's only provider data.
     if any(is_timing_input(item) for item in _run_state_raw_items(saved)):
         return True

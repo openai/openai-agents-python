@@ -2716,6 +2716,9 @@ def _model_attempt_input(
         if native and has_persistent_reasoning(settings):
             defer_model_dispatch(model, on_model_dispatch)
         else:
+            # A worker can select an incompatible adapter when resuming a checkpoint.
+            if reject := getattr(type(model), "_reject_persistent_reasoning", None):
+                reject(settings, items)
             on_model_dispatch()
     return items
 

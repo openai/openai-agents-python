@@ -650,31 +650,27 @@ class RunResult(RunResultBase):
         self.__dict__["_last_agent"] = None
 
     def to_state(self) -> RunState[Any]:
-        """Create a RunState from this result to resume execution.
+        """Return a RunState that keeps the original turn count and limit.
 
-        Check ``checkpoint_reason`` before treating an empty ``interruptions`` list
-        as success. At a checkpoint, save the state without approving anything.
-        If a tool needs approval instead, approve or reject the pending calls
-        on the state before resuming. After reviewing a call, use
-        ``state.approve(item)`` or ``state.reject(item)`` for that interruption.
+        If ``checkpoint_reason`` is set, the model paused. No approval is needed.
+        If ``interruptions`` lists tool calls, review each one and call
+        ``state.approve(item)`` or ``state.reject(item)`` before resuming.
 
-        The saved state keeps the original turn count and limit. Resume only
-        when turns remain and the provider is ready. Some providers require
-        an update, such as a new deadline, before the next request.
+        To renew an expired Responses deadline once, use the same agent on both workers.
 
-        Example:
-            ```python
-            from agents import Runner, RunState
+        ```python
+        from agents import OpenAIResponsesModel, Runner, RunState
 
-            result = await Runner.run(agent, "Check the report", max_turns=12)
+        result = await Runner.run(agent, "Check the report", max_turns=12)
+        if result.checkpoint_reason == "reasoning_deadline_exceeded":
+            saved = result.to_state().to_string()
 
-            if result.checkpoint_reason is not None:
-                saved = result.to_state().to_string()
-
-                # Later, once the provider is ready, use the same agent configuration.
-                state = await RunState.from_string(agent, saved)
-                resumed = await Runner.run(agent, state)
-            ```
+            # On the next worker, load saved from trusted storage.
+            state = await RunState.from_string(agent, saved)
+            if state.has_remaining_turns:
+                state.add_input([OpenAIResponsesModel.persistent_reasoning_update()])
+                result = await Runner.run(agent, state)
+        ```
         """
         # Create a RunState from the current result
         original_input_for_state = getattr(self, "_original_input", None)
@@ -1443,36 +1439,15 @@ class RunResultStreaming(RunResultBase):
                 break
 
     def to_state(self) -> RunState[Any]:
-        """Create a RunState from this streaming result to resume execution.
+        """Return a RunState after you finish reading ``stream_events()``.
 
-        Finish reading ``stream_events()`` first. A completed stream can represent
-        a paused run even when no tools need approval.
+        A completed stream can be paused. Check ``checkpoint_reason`` and
+        ``interruptions`` before using ``final_output``. Save a model checkpoint
+        without approving tools. For tool interruptions, review each call and
+        use ``state.approve(item)`` or ``state.reject(item)``.
 
-        Check ``checkpoint_reason`` before treating an empty ``interruptions`` list
-        as success. At a checkpoint, save the state without approving anything.
-        If a tool needs approval instead, approve or reject the pending calls
-        on the state before resuming. After reviewing a call, use
-        ``state.approve(item)`` or ``state.reject(item)`` for that interruption.
-
-        The saved state keeps the original turn count and limit. Resume only
-        when turns remain and the provider is ready. Some providers require
-        an update, such as a new deadline, before the next request.
-
-        Example:
-            ```python
-            from agents import Runner, RunState
-
-            result = Runner.run_streamed(agent, "Check the report", max_turns=12)
-            async for event in result.stream_events():
-                pass
-
-            if result.checkpoint_reason is not None:
-                saved = result.to_state().to_string()
-
-                # Later, once the provider is ready, use the same agent configuration.
-                state = await RunState.from_string(agent, saved)
-                resumed = await Runner.run(agent, state)
-            ```
+        The state keeps the original turn budget. See ``RunResult.to_state()``
+        for an example that renews an expired Responses deadline.
         """
         # Create a RunState from the current result
         # Use _original_input (updated on handoffs/resume when input history changes).

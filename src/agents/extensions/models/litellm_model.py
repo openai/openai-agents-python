@@ -156,6 +156,8 @@ class LitellmModel(Model):
     See supported models here: [litellm models](https://docs.litellm.ai/docs/providers).
     """
 
+    _reject_persistent_reasoning = staticmethod(reject_persistent_reasoning)
+
     def __init__(
         self,
         model: str,
@@ -538,7 +540,7 @@ class LitellmModel(Model):
         stream: bool = False,
         prompt: Any | None = None,
     ) -> litellm.types.utils.ModelResponse | tuple[Response, AsyncStream[ChatCompletionChunk]]:
-        reject_persistent_reasoning(model_settings)
+        self._reject_persistent_reasoning(model_settings, input)
         # Preserve reasoning messages for tool calls when reasoning is on
         # This is needed for models like Claude 4 Sonnet/Opus which support interleaved thinking
         preserve_thinking_blocks = (
