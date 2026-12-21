@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import traceback
 from collections.abc import AsyncIterator
 from typing import Any, cast
 
@@ -40,6 +41,7 @@ from openai.types.shared import Reasoning
 from agents import (
     Agent,
     HandoffInputData,
+    HostedMCPTool,
     ModelResponse,
     ModelRetryAdviceRequest,
     ModelSettings,
@@ -66,6 +68,57 @@ from agents.models.chatcmpl_helpers import HEADERS_OVERRIDE, ChatCmplHelpers
 from agents.models.fake_id import FAKE_RESPONSES_ID
 from agents.tool import Tool
 from tests.testing_processor import fetch_ordered_spans
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("include_data", [False, True])
+async def test_hosted_tool_error_omits_settings(
+    stream: bool, include_data: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Exercise the real converter and fail if the adapter reaches the transport.
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        pytest.fail("Unsupported tools must fail before sending a request.")
+
+    hosted = HostedMCPTool(
+        tool_config={
+            "type": "mcp",
+            "server_label": "dummy_label",
+            "server_url": "https://dummy-server.invalid",
+            "headers": {"X-Test": "dummy-header"},
+            "authorization": "dummy-authorization",
+        }
+    )
+    caplog.set_level(logging.DEBUG, logger="openai.agents")
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(name="test", model=OpenAIChatCompletionsModel("fake", client), tools=[hosted])
+        config = RunConfig(trace_include_sensitive_data=include_data)
+        with pytest.raises(UserError) as caught:
+            if stream:
+                async for _ in Runner.run_streamed(agent, "hi", run_config=config).stream_events():
+                    pass
+            else:
+                await Runner.run(agent, "hi", run_config=config)
+
+    error = caught.value
+    spans = fetch_ordered_spans()
+    (agent_span,) = [span for span in spans if span.span_data.type == "agent"]
+    assert agent_span.error is not None
+    diagnostics = [
+        repr(error),
+        "".join(traceback.format_exception(error)),
+        caplog.text,
+        repr([span.export() for span in spans]),
+    ]
+    for marker in ("dummy_label", "dummy-server", "dummy-header", "dummy-authorization"):
+        assert all(marker not in output for output in diagnostics)
+    assert error.__cause__ is error.__context__ is None
+    assert "HostedMCPTool" in str(error)
+    assert "Responses API" in str(error)
+    assert ("HostedMCPTool" in repr(agent_span.error)) == include_data
 
 
 def _minimal_chat_completion(content: str = "ok") -> ChatCompletion:
