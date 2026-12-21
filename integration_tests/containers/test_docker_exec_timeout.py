@@ -51,8 +51,10 @@ async def test_docker_timeout_isolates_overlapping_commands(image: str) -> None:
                 assert before.ok()
                 for _ in range(2):
                     with pytest.raises(ExecTimeoutError) as stopped:
-                        await session.exec("exec sleep 30", timeout=0.5)
-                    assert stopped.value.context["termination_confirmed"] is True
+                        await session.exec("echo $$ >> sleepers; exec sleep 30", timeout=0.5)
+                    assert stopped.value.context["termination_confirmed"] is False
+                pids = (await session.exec("cat sleepers")).stdout.splitlines()
+                assert len(pids) == 2
                 for _ in range(20):
                     after = await session.exec(zombie_pids)
                     assert after.ok()
@@ -60,6 +62,9 @@ async def test_docker_timeout_isolates_overlapping_commands(image: str) -> None:
                         break
                     await asyncio.sleep(0.05)
                 assert after.stdout == before.stdout
+
+                for pid in pids:
+                    assert (await session.exec(f"test ! -d /proc/{int(pid)}")).ok()
 
                 # Direct Docker execution must not interpret a file without a shebang.
                 assert (await session.exec("echo 'touch ran' > tool; chmod +x tool")).ok()
@@ -95,13 +100,27 @@ async def test_docker_timeout_isolates_overlapping_commands(image: str) -> None:
                     assert ready.ok()
                     with pytest.raises(ExecTimeoutError) as error:
                         await session.exec(command, timeout=1)
-                    assert error.value.context["termination_confirmed"] is True
+                    assert error.value.context["termination_confirmed"] is False
                     assert (await session.exec("cat started")).stdout == b"ready\nready\n"
                 finally:
                     await session.exec("touch release")
                     result = await asyncio.wait_for(survivor, timeout=5)
                 assert (result.exit_code, result.stdout) == (0, b"parent\nsurvived\n")
                 assert (await session.exec("cat finished")).stdout == b"done\n"
+
+                if image == DEFAULT_PYTHON_SANDBOX_IMAGE:
+                    # A child can leave the group and close its streams before the supervisor exits.
+                    detached = (
+                        "import os, time; os.setsid(); "
+                        "open('detached', 'w').close(); time.sleep(10)"
+                    )
+                    with pytest.raises(ExecTimeoutError) as timeout:
+                        await session.exec(
+                            f'python -c "{detached}" </dev/null >/dev/null 2>&1 & wait',
+                            timeout=1,
+                        )
+                    assert (await session.exec("test -f detached")).ok()
+                    assert timeout.value.context["termination_confirmed"] is False
         finally:
             await client.delete(session)
     finally:

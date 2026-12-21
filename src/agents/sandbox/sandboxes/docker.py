@@ -332,7 +332,7 @@ exit "$status"
 """
 
 
-# Leave a bounded interval for the worker to collect the exit status after a stop.
+# Give the worker a bounded interval to drain the attach stream after requesting a stop.
 _EXEC_STOP_GRACE_S = 0.5
 
 
@@ -361,7 +361,7 @@ def _read_ssh_pipe(fd: int, size: int, timeout: float) -> bytes:
     return os.read(fd, size)
 
 
-def _supervise_shell(raw: Any, deadline: float) -> tuple[bool, tuple[bytes, bytes]]:
+def _supervise_shell(raw: Any, deadline: float) -> tuple[bytes, bytes]:
     """Drive one Docker attach stream entirely on its owning worker."""
 
     # Docker's shell-out SSH adapter wraps a buffered subprocess pipe. No output
@@ -441,21 +441,16 @@ def _supervise_shell(raw: Any, deadline: float) -> tuple[bool, tuple[bytes, byte
                         raw.sendall(b"done\n")
                         phase = "finished"
     except TimeoutError:
-        if phase == "finished":
-            raise asyncio.TimeoutError from None
-        try:
-            raw.settimeout(_EXEC_STOP_GRACE_S)
-            raw.sendall(b"stop\n")
-            # A detached process may still hold an output pipe.
-            while (budget := deadline + _EXEC_STOP_GRACE_S - time.monotonic()) > 0:
-                if not receive(65536, budget):
-                    break
-        except Exception:
-            raise asyncio.TimeoutError from None
-        if phase == "starting":
-            raise asyncio.TimeoutError from None
-        return True, (b"", b"")
-    return False, (bytes(stdout), bytes(stderr))
+        if phase != "finished":
+            with suppress(Exception):
+                raw.settimeout(_EXEC_STOP_GRACE_S)
+                raw.sendall(b"stop\n")
+                # A detached process may still hold an output pipe.
+                while (budget := deadline + _EXEC_STOP_GRACE_S - time.monotonic()) > 0:
+                    if not receive(65536, budget):
+                        break
+        raise
+    return bytes(stdout), bytes(stderr)
 
 
 class DockerSandboxSession(BaseSandboxSession):
@@ -836,19 +831,10 @@ class DockerSandboxSession(BaseSandboxSession):
             )["Id"]
             stream = self._start_exec_socket(api=api, exec_id=exec_id)
             try:
-                stopped, output = _supervise_shell(stream.raw_sock, deadline)
+                output = _supervise_shell(stream.raw_sock, deadline)
             finally:
                 with suppress(Exception):
                     stream.close()
-            if stopped:
-                confirmed = False
-                with suppress(Exception):
-                    confirmed = api.exec_inspect(exec_id)["ExitCode"] == 137
-                raise ExecTimeoutError(
-                    command=command_for_errors,
-                    timeout_s=timeout,
-                    context={"termination_confirmed": confirmed},
-                )
             return api.exec_inspect(exec_id)["ExitCode"], output
 
         future = asyncio.get_running_loop().run_in_executor(_DOCKER_EXECUTOR, run)
@@ -861,15 +847,14 @@ class DockerSandboxSession(BaseSandboxSession):
             exit_code, (stdout, stderr) = await asyncio.wait_for(future, timeout=limit)
             if deadline is not None and time.monotonic() >= deadline:
                 raise asyncio.TimeoutError
-        except ExecTimeoutError:
-            raise
         except Exception as e:
-            # The grace interval only allows the worker to report a stop. Late
+            # The grace interval only allows the worker to finish cleanup. Late
             # startup and inspection failures still count as timeouts.
             if not isinstance(e, (TimeoutError, asyncio.TimeoutError)) and (
                 deadline is None or time.monotonic() < deadline
             ):
                 raise ExecTransportError(command=command_for_errors, cause=e) from e
+            # Docker only reports the supervisor's exit. Descendants can leave its group.
             raise ExecTimeoutError(
                 command=command_for_errors,
                 timeout_s=timeout,
@@ -935,10 +920,11 @@ class DockerSandboxSession(BaseSandboxSession):
     ) -> ExecResult:
         """Run a command, attempting group termination on timeout with the default shell.
 
+        Descendants that leave the process group can keep modifying the workspace.
         Direct commands and custom shells retain Docker's native launch semantics and
-        may continue after a timeout. Treat termination as unconfirmed unless
-        ``error.context.get("termination_confirmed", False)`` is true on the
-        ``ExecTimeoutError``. Protected mounts can redact the entire context.
+        may also continue after a timeout. Docker cannot verify that all descendants
+        stopped, so ``ExecTimeoutError.context["termination_confirmed"]`` is false
+        even if the supervisor exited. Protected mounts can redact the entire context.
         """
         sanitized_command = self._prepare_exec_command(*command, shell=shell, user=None)
         return await self._exec_internal_for_user(

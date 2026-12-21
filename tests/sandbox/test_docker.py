@@ -3996,7 +3996,7 @@ async def test_docker_exec_timeout_uses_shared_executor(
     monkeypatch.setattr(api.socket, "recv", receive)
     with pytest.raises(ExecTimeoutError) as error:
         await session.exec("sleep 10", timeout=10)
-    assert error.value.context["termination_confirmed"] is (phase == "running")
+    assert error.value.context["termination_confirmed"] is False
     assert api.socket.closed
     if phase == "attach":
         assert api.socket.sent == [b"\n"]
@@ -4040,7 +4040,7 @@ async def test_docker_exec_times_out_on_silent_ssh_pipe(monkeypatch: pytest.Monk
         monkeypatch.setattr(api.socket, "sendall", send)
         with pytest.raises(ExecTimeoutError) as error:
             await session.exec("sleep 10", timeout=10)
-        assert error.value.context["termination_confirmed"] is True
+        assert error.value.context["termination_confirmed"] is False
         assert api.socket.sent[1:] == [b"start\n", b"stop\n"]
         assert api.socket.closed
 
