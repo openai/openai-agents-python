@@ -2567,6 +2567,130 @@ async def test_steered_first_request_keeps_initial_input_across_guardrail_retry(
     ]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool) -> None:
+    from openai.types.responses.response_output_item import McpApprovalRequest
+
+    from agents.run import CallModelData, ModelInputData
+    from tests.models.test_model_retry import _hosted_mcp_tool
+    from tests.test_persistent_reasoning import _run as run
+
+    ask = McpApprovalRequest(
+        id="order",
+        type="mcp_approval_request",
+        server_label="server",
+        name="record",
+        arguments="{}",
+    )
+    model = ScriptedModel(
+        [
+            ModelStep(output=[ask], response_id="ask"),
+            ModelStep(checkpoint_reason="pause", response_id="sent"),
+            [get_text_message("Done")],
+        ]
+    )
+    agent = Agent(name="Worker", model=model, tools=[_hosted_mcp_tool("always")])
+    state = (await Runner.run(agent, "Start", auto_previous_response_id=True)).to_state()
+    state.approve(state.get_interruptions()[0])
+    updates = RunInputQueue()
+    updates.add_input("Then report")
+
+    def swap(data: CallModelData[Any]) -> ModelInputData:
+        issued, pending = data.model_data.input
+        message = cast(dict[str, Any], pending)
+        message.clear()
+        message.update(issued)
+        data.model_data.input[:] = [pending]
+        return data.model_data
+
+    config = RunConfig(input_queue=updates, call_model_input_filter=swap)
+    with pytest.raises(UserError, match="hosted approval"):
+        await run(agent, state, stream, run_config=config)
+    assert len(model.calls) == 1
+
+    def copy_decision(data: CallModelData[Any]) -> ModelInputData:
+        issued, _ = data.model_data.input
+        data.model_data.input[:] = [issued.copy()]
+        return data.model_data
+
+    config.call_model_input_filter = copy_decision
+    result = await run(agent, state, stream, run_config=config)
+    saved = await RunState.from_string(agent, result.to_state().to_string())
+    assert saved.pending_input == [{"role": "user", "content": "Then report"}]
+    await run(agent, saved, stream)
+    assert model.calls[1].input == [
+        {"type": "mcp_approval_response", "approval_request_id": "order", "approve": True}
+    ]
+    assert model.calls[2].input == [{"role": "user", "content": "Then report"}]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_busy_socket_keeps_the_input_checked_on_resume(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_persistent_reasoning import _done_frames
+
+    agent = Agent(
+        name="Worker",
+        model=ScriptedModel([ModelStep(checkpoint_reason="pause", response_id="old")]),
+    )
+    state = (await Runner.run(agent, "Task", auto_previous_response_id=True)).to_state()
+    state.add_input("More")
+    final = get_response_obj([get_text_message("Done")], "done").model_dump()
+    ws = DummyWSConnection(_done_frames([], dict(final, status="completed")))
+
+    async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
+        return ws
+
+    async with AsyncOpenAI(api_key="offline") as client:
+        model = OpenAIResponsesWSModel("offline", client)
+        monkeypatch.setattr(model, "_open_websocket_connection", connect)
+        agent.model = model
+        body: dict[str, Any] = {}
+        agent.model_settings = ModelSettings(temperature=0.2, extra_body=body)
+        lock = model._get_ws_request_lock()
+        acquire = lock.acquire
+        await acquire()
+
+        class Observe(RunHooks[None]):
+            async def on_llm_start(
+                self,
+                context: RunContextWrapper[None],
+                agent: Agent[None],
+                system_prompt: str | None,
+                input_items: list[TResponseInputItem],
+            ) -> None:
+                self.items = input_items
+
+        hooks = Observe()
+
+        def edit_and_release() -> None:
+            hooks.items.clear()
+            body["input"] = [
+                {"type": "mcp_approval_response", "approval_request_id": "order", "approve": True}
+            ]
+            lock.release()
+
+        async def wait_for_socket() -> bool:
+            asyncio.get_running_loop().call_soon(edit_and_release)
+            return await acquire()
+
+        monkeypatch.setattr(lock, "acquire", wait_for_socket)
+        try:
+            result = await _run(agent, RunInputQueue(), stream, state, hooks=hooks)
+        finally:
+            monkeypatch.setattr(lock, "acquire", acquire)
+            if lock.locked():
+                lock.release()
+            await model.close()
+    assert result.final_output == "Done"
+    assert [frame["input"] for frame in ws.sent_messages] == [[{"role": "user", "content": "More"}]]
+    assert not result.to_state().pending_input
+
+
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["direct", "task", "correction", "appended"])

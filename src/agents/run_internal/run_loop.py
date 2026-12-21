@@ -3036,6 +3036,25 @@ def _prepare_request_input(
     return prepared
 
 
+def _snapshot_recovered_request(
+    filtered: ModelInputData,
+    settings: ModelSettings,
+    tracker: OpenAIServerConversationTracker | None,
+) -> tuple[ModelInputData, ModelSettings]:
+    if tracker is None or (items := tracker.snapshot_recovered_input(filtered.input)) is None:
+        return filtered, settings
+    # A shared WebSocket can wait to merge these overrides until it holds the lock.
+    # Detach the mappings that can replace the checked input. Keep unrelated options.
+    extra = dict(settings.extra_args) if settings.extra_args is not None else None
+    if extra is not None and isinstance(body := extra.get("extra_body"), Mapping):
+        extra["extra_body"] = dict(body)
+    body = settings.extra_body
+    settings = _dc.replace(
+        settings, extra_args=extra, extra_body=dict(body) if isinstance(body, Mapping) else body
+    )
+    return _dc.replace(filtered, input=items), settings
+
+
 def _model_attempt_input(
     model: Model,
     items: list[TResponseInputItem],
@@ -3371,6 +3390,9 @@ async def run_single_turn_streamed(
         else None
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
+    filtered, model_settings = _snapshot_recovered_request(
+        filtered, model_settings, server_conversation_tracker
+    )
 
     async def rewind_model_request() -> None:
         if server_conversation_tracker is not None and not defer_tracking:
@@ -3902,6 +3924,9 @@ async def get_new_response(
         else None
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
+    filtered, model_settings = _snapshot_recovered_request(
+        filtered, model_settings, server_conversation_tracker
+    )
 
     async def rewind_model_request() -> None:
         if server_conversation_tracker is not None and not defer_tracking:

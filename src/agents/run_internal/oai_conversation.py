@@ -5,6 +5,7 @@ tracking and normalization logic for conversation-aware execution, not public-fa
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -199,7 +200,9 @@ class OpenAIServerConversationTracker:
 
     # Only a fresh, unseeded chain can establish that its original input is still available.
     handoff_input_digest: str | None = field(default=None, init=False, repr=False)
-    _recovered_approvals: set[str] | None = field(default=None, init=False, repr=False)
+    _recovered_approvals: dict[str, TResponseInputItem] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def __post_init__(self):
         """Log initial tracker state to make conversation resume behavior debuggable."""
@@ -536,6 +539,21 @@ class OpenAIServerConversationTracker:
                 "copy, or omit the pending item."
             )
 
+    def snapshot_recovered_input(
+        self, items: Sequence[TResponseInputItem]
+    ) -> list[TResponseInputItem] | None:
+        if self._recovered_approvals is None:
+            return None
+        # Hooks can retain the request. Keep each item paired with the source
+        # that will receive its receipt, even while the adapter waits to send.
+        snapshot = []
+        for item in items:
+            source, input_id = self._delivery_source(item)
+            detached = copy.copy(item)
+            self.delivered_item_sources[id(detached)] = (detached, source, input_id)
+            snapshot.append(detached)
+        return snapshot
+
     def validate_recovered_approvals(
         self, items: Sequence[TResponseInputItem], *, input_override: bool
     ) -> None:
@@ -550,11 +568,16 @@ class OpenAIServerConversationTracker:
             if item.get("type") != "mcp_approval_response":
                 continue
             digest = digest_input_item(item)
-            if digest is None or digest not in allowed:
+            source, input_id = self._delivery_source(item)
+            if (
+                input_id is not None
+                or digest is None
+                or source is not allowed.pop(digest, None)
+                or digest_input_item(source) != digest
+            ):
                 raise UserError(
                     "Cannot turn a recovered message into a hosted approval. Review it again."
                 )
-            allowed.remove(digest)
 
     def rewind_input(self, items: Sequence[TResponseInputItem]) -> None:
         """Rewind previously marked inputs so they can be resent."""
@@ -714,7 +737,7 @@ class OpenAIServerConversationTracker:
         ):
             # Capture the issued approvals before a hook can edit them in place.
             self._recovered_approvals = {
-                digest
+                digest: item
                 for (kind, _), item in self.prepared_tool_results.items()
                 if kind == "mcp_approval_response"
                 and item is not None
