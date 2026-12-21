@@ -66,7 +66,7 @@ def render_manifest_description(
     root = root.rstrip("/") or "/"
     root_path = posix_path_as_path(coerce_posix_path(root))
 
-    def _mount_full_path(entry: str | Path, artifact: Mount) -> Path:
+    def _mount_full_path(path: Path, artifact: Mount) -> Path:
         if artifact.mount_path is not None:
             mount_path = coerce_posix_path(artifact.mount_path)
             return posix_path_as_path(
@@ -74,7 +74,7 @@ def render_manifest_description(
                 if mount_path.is_absolute()
                 else coerce_posix_path(root_path) / mount_path
             )
-        return root_path / coerce_rel_path(entry)
+        return root_path / path
 
     class _Node:
         def __init__(self) -> None:
@@ -113,20 +113,19 @@ def render_manifest_description(
         if is_dir or limit < len(parts):
             node.is_dir = True
 
-    def _insert_entry_tree(
-        path: Path,
-        artifact: BaseEntry,
-        *,
-        full_path: Path | None = None,
-    ) -> None:
-        stack: list[tuple[Path, BaseEntry, Path | None]] = [(path, artifact, full_path)]
+    def _insert_entry_tree(path: Path, artifact: BaseEntry) -> None:
+        stack = [(path, artifact)]
         while stack:
-            current_path, current_artifact, current_full_path = stack.pop()
+            current_path, current_artifact = stack.pop()
             _insert_path(
                 current_path,
                 description=current_artifact.description,
                 is_dir=current_artifact.permissions.directory,
-                full_path=current_full_path,
+                full_path=(
+                    _mount_full_path(current_path, current_artifact)
+                    if isinstance(current_artifact, Mount)
+                    else None
+                ),
                 max_depth=depth,
             )
             if not isinstance(current_artifact, Dir):
@@ -135,19 +134,13 @@ def render_manifest_description(
                 continue
 
             for child_name, child_artifact in current_artifact.children.items():
-                child_rel_path = coerce_rel_path(child_name)
-                child_path = current_path / child_rel_path
-                child_full_path = (
-                    current_full_path / child_rel_path if current_full_path is not None else None
-                )
-                stack.append((child_path, child_artifact, child_full_path))
+                stack.append((current_path / coerce_rel_path(child_name), child_artifact))
 
     for entry, artifact in entries.items():
         path = coerce_rel_path(entry)
         if path.is_absolute():
             path = path.relative_to(path.anchor)
-        full_path = _mount_full_path(entry, artifact) if isinstance(artifact, Mount) else None
-        _insert_entry_tree(path, artifact, full_path=full_path)
+        _insert_entry_tree(path, artifact)
 
     def _collect(
         node: _Node,
