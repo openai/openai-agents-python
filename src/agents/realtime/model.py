@@ -21,6 +21,7 @@ from .model_inputs import RealtimeModelSendEvent
 @dataclass
 class _DeliveryScope:
     model: RealtimeModel | None
+    update_write_started: bool = False
 
 
 _DELIVERY_SCOPES: ContextVar[tuple[_DeliveryScope, ...]] = ContextVar(
@@ -29,9 +30,8 @@ _DELIVERY_SCOPES: ContextVar[tuple[_DeliveryScope, ...]] = ContextVar(
 
 
 @contextmanager
-def _blocking_delivery(model: RealtimeModel) -> Iterator[None]:
+def _blocking_delivery(scope: _DeliveryScope) -> Iterator[None]:
     """Mark work that a model send can be waiting for, including listener callbacks."""
-    scope = _DeliveryScope(model)
     token = _DELIVERY_SCOPES.set((*_DELIVERY_SCOPES.get(), scope))
     try:
         yield
@@ -211,7 +211,7 @@ class RealtimeModel(abc.ABC):
         the blocked sender. Direct callbacks awaited within send_event inherit its
         scope automatically. Leave independent receive loops unmarked.
         """
-        return _blocking_delivery(self)
+        return _blocking_delivery(_DeliveryScope(self))
 
     async def send_event_if(
         self, event: RealtimeModelSendEvent, send_if: Callable[[], bool]

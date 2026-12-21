@@ -121,6 +121,7 @@ from .config import (
 from .handoffs import collect_enabled_handoffs, filter_enabled_handoffs
 from .items import RealtimeMessageItem, RealtimeToolCallItem
 from .model import (
+    _DELIVERY_SCOPES,
     RealtimeModel,
     RealtimeModelConfig,
     RealtimeModelListener,
@@ -864,6 +865,11 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         """Send a raw message to the model."""
         assert self._websocket is not None, "Not connected"
         payload = event.model_dump_json(exclude_unset=True)
+        if isinstance(event, OpenAISessionUpdateEvent):
+            # The socket can write the frame before its flow-control wait completes.
+            scopes = _DELIVERY_SCOPES.get()
+            if scopes and scopes[-1].model is self:
+                scopes[-1].update_write_started = True
         await self._websocket.send(payload)
 
     async def _send_raw_message_if(

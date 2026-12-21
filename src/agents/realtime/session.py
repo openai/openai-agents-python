@@ -94,6 +94,7 @@ from .model import (
     RealtimeModelConfig,
     RealtimeModelListener,
     _blocking_delivery,
+    _DeliveryScope,
 )
 from .model_events import (
     RealtimeModelEndOfStreamEvent,
@@ -481,18 +482,19 @@ class RealtimeSession(RealtimeModelListener):
             # Cleanup is already waiting for this tracked task, so waiting here would form a cycle.
             raise asyncio.CancelledError
 
-        if cleanup_task is None:
-            self._closing = True
-            # Event delivery has stopped, even if transport cleanup must later be retried.
-            self._wake_event_iterators()
-            cleanup_task = asyncio.create_task(
-                self._cleanup(),
-                name="agents-realtime-session-cleanup",
-            )
-            self._cleanup_task = cleanup_task
-            cleanup_task.add_done_callback(self._on_cleanup_task_done)
+        await asyncio.shield(cleanup_task or self._start_cleanup())
 
-        await asyncio.shield(cleanup_task)
+    def _start_cleanup(self) -> asyncio.Task[None]:
+        self._closing = True
+        # Event delivery has stopped, even if transport cleanup must later be retried.
+        self._wake_event_iterators()
+        cleanup_task = asyncio.create_task(
+            self._cleanup(),
+            name="agents-realtime-session-cleanup",
+        )
+        self._cleanup_task = cleanup_task
+        cleanup_task.add_done_callback(self._on_cleanup_task_done)
+        return cleanup_task
 
     async def send_message(self, message: RealtimeUserInput) -> None:
         """Send a message to the model."""
@@ -512,6 +514,8 @@ class RealtimeSession(RealtimeModelListener):
         Calls received during submission use the previously committed agent.
         An inline tool or listener that blocks the submission cannot update this session
         reentrantly. Such calls raise UserError. Independent updates wait for their turn.
+        If a WebSocket settings write fails or is cancelled with an unknown outcome,
+        the session closes. Start a new session before continuing.
         """
         self._check_reentrant_agent_update()
         update = await self._prepare_agent_update(agent, next(self._agent_update_order))
@@ -552,9 +556,26 @@ class RealtimeSession(RealtimeModelListener):
             if update.order <= self._committed_agent_update:
                 return
             self._deferred_handoffs = deferred
+            scope = _DeliveryScope(self._model)
             try:
-                with _blocking_delivery(self._model):
+                with _blocking_delivery(scope):
                     await self._model.send_event(update.event)
+            except BaseException:
+                # Stop dispatch before releasing the slot. Cleanup may need to cancel
+                # this very handoff or listener, so it must not be awaited here.
+                if scope.update_write_started and not self._closing and not self._closed:
+                    if output is not None:
+                        # A model-initiated handoff has no update_agent caller to notify.
+                        self._put_event_nowait(
+                            RealtimeError(
+                                info=self._event_info,
+                                error={
+                                    "message": "Handoff settings write failed. Closing session."
+                                },
+                            )
+                        )
+                    self._start_cleanup()
+                raise
             finally:
                 self._deferred_handoffs = None
             if self._closing or self._closed:
