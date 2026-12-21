@@ -3073,7 +3073,7 @@ async def run_single_turn_streamed(
         # Streaming uses the same rewind helper, so a successful retry must restore delivered
         # input tracking before the next turn computes server-managed deltas.
         server_conversation_tracker.mark_input_as_sent(filtered.input)
-        server_conversation_tracker.mark_input_as_accepted(filtered.input)
+        server_conversation_tracker.mark_input_as_accepted(filtered.input, final_response)
         server_conversation_tracker.track_server_items(final_response)
     if run_state is not None:
         run_state._handoff_guardrails_pending = False
@@ -3416,7 +3416,7 @@ async def get_new_response(
         # filtered input as delivered again once a retry succeeds so subsequent turns only send
         # new deltas.
         server_conversation_tracker.mark_input_as_sent(filtered.input)
-        server_conversation_tracker.mark_input_as_accepted(filtered.input)
+        server_conversation_tracker.mark_input_as_accepted(filtered.input, new_response)
         server_conversation_tracker.track_server_items(new_response)
 
     record_compaction_model_response(
