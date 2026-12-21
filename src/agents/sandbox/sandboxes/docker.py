@@ -6,7 +6,9 @@ import logging
 import os
 import posixpath
 import re
+import selectors
 import socket
+import sys
 import tarfile
 import tempfile
 import threading
@@ -283,6 +285,188 @@ class _DockerExecSocket:
                     cast(Any, self.response).close()
                 except Exception:
                     pass
+
+
+# Docker attaches stdin to this exec alone. Echo the challenge before waiting for
+# authorization so a writable socket cannot be mistaken for a ready supervisor.
+# Only signal our own group, and only if this shell is its leader. Never use a PID
+# supplied by the workload, a path in the container, or a host-namespace PID.
+_TIMED_EXEC_SCRIPT = r"""
+# Save inherited control names in shell-local positional parameters. Imported
+# variables would otherwise retain their export attribute on assignment.
+set -- "${_agents_token+x}" "${_agents_token-}" "${action+x}" "${action-}" "$@"
+unset _agents_token action
+IFS= read -r _agents_token || exit 125
+[ -n "$_agents_token" ] || exit 125
+printf '\000%s\000' "$_agents_token" >&2
+IFS= read -r action && [ "$action" = start ] || exit 125
+# Give only the watcher a copy of the control stream. Keep the workload in the
+# foreground so it inherits normal signal dispositions.
+exec 3<&0
+(
+    IFS= read -r action || exit 125
+    [ "$action" = done ] && exit 0
+    if [ "$action" = stop ] && read -r pid comm state parent group rest < /proc/self/stat &&
+       [ "$group" = "$$" ]; then
+        kill -KILL 0
+    fi
+    exit 125
+) <&3 &
+exec 3<&-
+# Forward the command's stderr without the supervisor's signal diagnostics.
+exec 4>&2
+{
+    (
+        unset _agents_token action
+        if [ "$1" = x ]; then export _agents_token="$2"; fi
+        if [ "$3" = x ]; then export action="$4"; fi
+        shift 4
+        exec "$@" </dev/null 2>&4 4>&-
+    )
+    status=$?
+} 2>/dev/null
+exec 4>&-
+printf '\000%s\000' "$_agents_token" >&2
+wait "$!" || exit 125
+exit "$status"
+"""
+
+
+# Give the worker a bounded interval to drain the attach stream after requesting a stop.
+_EXEC_STOP_GRACE_S = 0.5
+
+
+def _wait_for_windows_pipe(handle: int, timeout: float) -> int:
+    """Wait for readable bytes on a synchronous pipe owned by this worker."""
+    if sys.platform == "win32":
+        import _winapi
+
+        end = time.monotonic() + timeout
+        try:
+            while not (available := _winapi.PeekNamedPipe(handle)[0]):
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                time.sleep(min(remaining, 0.01))
+            return int(available)
+        except BrokenPipeError:
+            return 0
+    raise RuntimeError("Windows pipe handles require Windows")
+
+
+def _read_ssh_pipe(pipe: io.BufferedReader, size: int, timeout: float) -> bytes:
+    """Wait on the SSH subprocess pipe itself, since socket timeouts do not apply to it."""
+    fd = pipe.fileno()
+    if sys.platform == "win32":
+        import msvcrt
+
+        # Even on EOF the HTTP upgrade may already have buffered native output.
+        _wait_for_windows_pipe(msvcrt.get_osfhandle(fd), timeout)
+    else:
+        with selectors.DefaultSelector() as selector:
+            selector.register(fd, selectors.EVENT_READ)
+            if not selector.select(timeout):
+                raise TimeoutError
+    # Drain any buffered bytes first and never block waiting for a full frame.
+    return pipe.read1(size)
+
+
+def _read_timed_exec(raw: Any, deadline: float, *, supervise_shell: bool) -> tuple[bytes, bytes]:
+    """Drive one Docker attach stream entirely on its owning worker."""
+
+    # Docker's shell-out SSH adapter wraps a buffered subprocess pipe.
+    pipe = getattr(getattr(raw, "proc", None), "stdout", None)
+
+    def receive(size: int, timeout: float) -> bytes:
+        if pipe is not None:
+            return _read_ssh_pipe(pipe, size, timeout)
+        raw.settimeout(timeout)
+        if isinstance(raw, docker_socket.NpipeSocket):
+            # These docker-py versions use synchronous ReadFile even after settimeout.
+            # Only read bytes already available to this pipe's sole reader.
+            if docker.__version__ in ("6.1.0", "6.1.1"):
+                available = _wait_for_windows_pipe(int(raw._handle), timeout)
+                if not available:
+                    return b""
+                size = min(size, available)
+            data = bytearray(size)
+            try:
+                return bytes(data[: raw.recv_into(data)])
+            except Exception as error:
+                if getattr(error, "winerror", None) == 109:
+                    return b""
+                raise
+        return cast(bytes, raw.recv(size))
+
+    marker = None
+    if supervise_shell:
+        token = uuid.uuid4().hex.encode()
+        marker = b"\0" + token + b"\0"
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            with suppress(Exception):
+                raw.settimeout(_EXEC_STOP_GRACE_S)
+                raw.sendall(b"\n")
+            raise asyncio.TimeoutError
+        raw.settimeout(budget)
+        raw.sendall(token + b"\n")
+
+    stdout, stderr = bytearray(), bytearray()
+    remaining = 0
+    header = bytearray()
+    output = stdout
+    phase = "starting"
+    try:
+        while True:
+            # Read Docker's eight-byte multiplex headers directly. Polling the file
+            # descriptor between header and payload can strand decrypted TLS data
+            # while the shell waits for our completion acknowledgement.
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise TimeoutError
+            size = min(remaining, 65536) if remaining else 8 - len(header)
+            chunk = receive(size, budget)
+            if not chunk:
+                if header or remaining:
+                    raise EOFError("Truncated Docker exec frame")
+                break
+            if not remaining:
+                header.extend(chunk)
+                if len(header) == 8:
+                    if header[0] not in (docker_socket.STDOUT, docker_socket.STDERR):
+                        raise ValueError("Unexpected Docker exec stream")
+                    output = stdout if header[0] == docker_socket.STDOUT else stderr
+                    remaining = int.from_bytes(header[4:], "big")
+                    header.clear()
+                continue
+            remaining -= len(chunk)
+            output.extend(chunk)
+            if marker is not None and output is stderr and phase != "finished":
+                start = max(0, len(stderr) - len(chunk) - len(marker) + 1)
+                index = stderr.find(marker, start)
+                if index >= 0:
+                    del stderr[index : index + len(marker)]
+                    if phase == "starting":
+                        budget = deadline - time.monotonic()
+                        if budget <= 0:
+                            raise TimeoutError
+                        raw.settimeout(budget)
+                        raw.sendall(b"start\n")
+                        phase = "running"
+                    else:
+                        raw.sendall(b"done\n")
+                        phase = "finished"
+    except TimeoutError:
+        if supervise_shell and phase != "finished":
+            with suppress(Exception):
+                raw.settimeout(_EXEC_STOP_GRACE_S)
+                raw.sendall(b"stop\n")
+                # A detached process may still hold an output pipe.
+                while (budget := deadline + _EXEC_STOP_GRACE_S - time.monotonic()) > 0:
+                    if not receive(65536, budget):
+                        break
+        raise
+    return bytes(stdout), bytes(stderr)
 
 
 class DockerSandboxSession(BaseSandboxSession):
@@ -642,43 +826,68 @@ class DockerSandboxSession(BaseSandboxSession):
         command_for_errors: tuple[str | Path, ...],
         kill_on_timeout: bool,
     ) -> ExecResult:
-        loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(
-            _DOCKER_EXECUTOR,
-            lambda: self._container.exec_run(
-                cmd=cmd,
-                demux=True,
+        deadline = time.monotonic() + timeout if timeout is not None else None
+
+        def run() -> tuple[int | None, tuple[bytes | None, bytes | None]]:
+            if deadline is None:
+                result = self._container.exec_run(
+                    cmd=cmd, demux=True, workdir=workdir, user=user or ""
+                )
+                return result.exit_code, cast(tuple[bytes | None, bytes | None], result.output)
+
+            client = self._container.client
+            assert client is not None
+            api = client.api
+            # Keep native argv and stdin semantics. An attached stream lets the
+            # worker stop reading at the deadline even if the command lives on.
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError
+            exec_id = api.exec_create(
+                self._container.id,
+                ["sh", "-c", _TIMED_EXEC_SCRIPT, "sh", *cmd] if kill_on_timeout else cmd,
+                stdin=kill_on_timeout,
                 workdir=workdir,
                 user=user or "",
-            ),
-        )
-        try:
-            exec_result = await asyncio.wait_for(future, timeout=timeout)
-        except asyncio.TimeoutError as e:
-            if kill_on_timeout:
-                # Best-effort: kill processes matching the command line.
-                # If this fails, the caller still gets a timeout error.
-                try:
-                    pattern = " ".join(str(c) for c in command_for_errors).replace("'", "'\\''")
-                    self._container.exec_run(
-                        cmd=[
-                            "sh",
-                            "-lc",
-                            f"pkill -f -- '{pattern}' >/dev/null 2>&1 || true",
-                        ],
-                        demux=True,
-                        user=user or "",
-                    )
-                except Exception:
-                    pass
-            raise ExecTimeoutError(command=command_for_errors, timeout_s=timeout, cause=e) from e
-        except Exception as e:
-            raise ExecTransportError(command=command_for_errors, cause=e) from e
+            )["Id"]
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError
+            stream = self._start_exec_socket(api=api, exec_id=exec_id)
+            try:
+                output = _read_timed_exec(
+                    stream.raw_sock, deadline, supervise_shell=kill_on_timeout
+                )
+            finally:
+                with suppress(Exception):
+                    stream.close()
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError
+            return api.exec_inspect(exec_id)["ExitCode"], output
 
-        stdout, stderr = exec_result.output
+        future = asyncio.get_running_loop().run_in_executor(_DOCKER_EXECUTOR, run)
+        try:
+            limit = (
+                timeout + _EXEC_STOP_GRACE_S if timeout is not None and kill_on_timeout else timeout
+            )
+            exit_code, (stdout, stderr) = await asyncio.wait_for(future, timeout=limit)
+            if deadline is not None and time.monotonic() >= deadline:
+                raise asyncio.TimeoutError
+        except Exception as e:
+            # The grace interval only allows the worker to finish cleanup. Late
+            # startup and inspection failures still count as timeouts.
+            if not isinstance(e, (TimeoutError, asyncio.TimeoutError)) and (
+                deadline is None or time.monotonic() < deadline
+            ):
+                raise ExecTransportError(command=command_for_errors, cause=e) from e
+            # Docker reports only the exec process's exit. Descendants can leave its group.
+            raise ExecTimeoutError(
+                command=command_for_errors,
+                timeout_s=timeout,
+                context={"termination_confirmed": False},
+                cause=e,
+            ) from e
+
         stdout_bytes = stdout or b""
         stderr_bytes = stderr or b""
-        exit_code = exec_result.exit_code
         if exit_code is None:
             raise ExecTransportError(
                 command=command_for_errors,
@@ -725,6 +934,7 @@ class DockerSandboxSession(BaseSandboxSession):
             return user.name
         return user
 
+    @redact_mount_error_data
     async def exec(
         self,
         *command: str | Path,
@@ -732,14 +942,20 @@ class DockerSandboxSession(BaseSandboxSession):
         shell: bool | list[str] = True,
         user: str | User | None = None,
     ) -> ExecResult:
-        if user is None:
-            return await super().exec(*command, timeout=timeout, shell=shell, user=None)
+        """Run a command, attempting group termination on timeout with the default shell.
 
+        Descendants that leave the process group can keep modifying the workspace.
+        Direct commands and custom shells retain Docker's native launch semantics and
+        may also continue after a timeout. Docker cannot verify that all descendants
+        stopped, so ``ExecTimeoutError.context["termination_confirmed"]`` is false
+        even if the supervisor exited. Protected mounts can redact the entire context.
+        """
         sanitized_command = self._prepare_exec_command(*command, shell=shell, user=None)
         return await self._exec_internal_for_user(
             *sanitized_command,
             timeout=timeout,
             user=self._coerce_exec_user(user),
+            kill_on_timeout=shell is True,
         )
 
     async def _exec_internal(
@@ -752,6 +968,7 @@ class DockerSandboxSession(BaseSandboxSession):
         *command: str | Path,
         timeout: float | None = None,
         user: str | None = None,
+        kill_on_timeout: bool = False,
     ) -> ExecResult:
         # `docker-py` is synchronous and can block indefinitely (e.g. hung
         # process, daemon issues). Run in a worker thread so we can enforce a
@@ -778,7 +995,7 @@ class DockerSandboxSession(BaseSandboxSession):
             user=user,
             timeout=timeout,
             command_for_errors=command,
-            kill_on_timeout=True,
+            kill_on_timeout=kill_on_timeout,
         )
 
     async def _stream_into_exec(
@@ -1931,6 +2148,8 @@ class DockerSandboxClient(BaseSandboxClient[DockerSandboxClientOptions]):
         if manifest is not None:
             environment = await manifest.environment.resolve()
         create_kwargs: dict[str, object] = {
+            # Reap orphaned children after a timed exec kills its process group.
+            "init": True,
             "entrypoint": ["tail"],
             "image": image,
             "detach": True,
