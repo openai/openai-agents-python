@@ -17,17 +17,23 @@ from agents import (
     Agent,
     ComputerProvider,
     ComputerTool,
+    GuardrailFunctionOutput,
+    InputGuardrail,
     RunConfig,
     RunContextWrapper,
     RunHooks,
     Runner,
+    TResponseInputItem,
     UserError,
     dispose_resolved_computers,
     resolve_computer,
 )
 from agents.computer import AsyncComputer, Button, Computer, Environment
+from agents.decorators import tool as agent_tool
 from agents.models.openai_responses import Converter
-from agents.testing import ScriptedModel
+from agents.testing import ModelCall, ModelStep, ScriptedModel, function_call
+from agents.tool_context import ToolContext
+from tests.memory.test_session_context_wrapper import ContextAwareSession, TenantContext
 
 
 class FakeComputer(Computer):
@@ -104,6 +110,17 @@ def _make_message(text: str) -> ResponseOutputMessage:
         role="assistant",
         status="completed",
         type="message",
+    )
+
+
+def _screenshot_call() -> ResponseComputerToolCall:
+    return ResponseComputerToolCall(
+        id="computer-call",
+        type="computer_call",
+        action=ActionScreenshot(type="screenshot"),
+        call_id="computer-call",
+        pending_safety_checks=[],
+        status="completed",
     )
 
 
@@ -275,21 +292,7 @@ async def test_runner_preserves_concrete_computer_tool_identity_for_hooks() -> N
             self.ended.append(tool)
 
     tool = ComputerTool(computer=FakeComputer("concrete"))
-    model = ScriptedModel(
-        steps=[
-            [
-                ResponseComputerToolCall(
-                    id="computer-call",
-                    type="computer_call",
-                    action=ActionScreenshot(type="screenshot"),
-                    call_id="computer-call",
-                    pending_safety_checks=[],
-                    status="completed",
-                )
-            ]
-        ]
-    )
-    model.enqueue([_make_message("done")])
+    model = ScriptedModel([[_screenshot_call()], [_make_message("done")]])
     agent = Agent(name="ComputerAgent", model=model, tools=[tool])
     hooks = IdentityHooks()
 
@@ -387,6 +390,257 @@ async def test_concurrent_runs_keep_computer_provider_instances_isolated() -> No
     assert serialized_widths == [1001, 1002]
     assert [computer.label for computer in created] == ["computer-1", "computer-2"]
     assert disposed == created
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_tool", [False, True])
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_run_cannot_dispose_another_runs_computer_on_shared_context(
+    same_tool: bool, streamed: bool
+) -> None:
+    context = RunContextWrapper(context=None)
+    created: list[FakeComputer] = []
+    disposed: list[FakeComputer] = []
+    screenshots: list[FakeComputer] = []
+    ready = asyncio.Event()
+    resume = asyncio.Event()
+
+    class Screen(FakeComputer):
+        def screenshot(self) -> str:
+            assert self not in disposed
+            screenshots.append(self)
+            return super().screenshot()
+
+    def create(*, run_context: RunContextWrapper[Any]) -> FakeComputer:
+        assert run_context is context
+        created.append(Screen())
+        return created[-1]
+
+    def dispose(*, run_context: RunContextWrapper[Any], computer: FakeComputer) -> None:
+        disposed.append(computer)
+
+    async def take_screenshot(_call: ModelCall) -> list[ResponseComputerToolCall]:
+        ready.set()
+        await resume.wait()
+        return [_screenshot_call()]
+
+    tool = ComputerTool(computer=ComputerProvider(create=create, dispose=dispose))
+    model = ScriptedModel([ModelStep.respond(take_screenshot), [_make_message("done")]])
+    first = Agent(name="first", model=model, tools=[tool])
+    other = Agent(
+        name="other",
+        model=ScriptedModel([[_make_message("other")]]),
+        tools=[tool] if same_tool else [],
+    )
+    task = asyncio.create_task(Runner.run(first, "go", context=context))
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=5)
+        if streamed:
+            stream = Runner.run_streamed(other, "go", context=context)
+            async for _ in stream.stream_events():
+                pass
+            assert stream.final_output == "other"
+        else:
+            assert (await Runner.run(other, "go", context=context)).final_output == "other"
+        assert len(created) == (2 if same_tool else 1)
+        assert disposed == created[1:]
+    finally:
+        resume.set()
+        result = await task
+
+    assert result.final_output == "done"
+    assert result.context_wrapper is context
+    assert screenshots == [created[0]]
+    assert disposed == created[1:] + [created[0]]
+
+
+@pytest.mark.asyncio
+async def test_pending_computer_is_shared_only_within_its_run() -> None:
+    context = RunContextWrapper(context=None)
+    creating = asyncio.Event()
+    release = asyncio.Event()
+    created: list[FakeComputer] = []
+    disposed: list[FakeComputer] = []
+    inspected: list[Computer | AsyncComputer] = []
+
+    async def create(*, run_context: RunContextWrapper[Any]) -> FakeComputer:
+        computer = FakeComputer()
+        created.append(computer)
+        if len(created) == 1:
+            creating.set()
+            await release.wait()
+        return computer
+
+    def dispose(*, run_context: RunContextWrapper[Any], computer: FakeComputer) -> None:
+        disposed.append(computer)
+
+    tool = ComputerTool(computer=ComputerProvider(create=create, dispose=dispose))
+
+    async def inspect_screen(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], input: Any
+    ) -> GuardrailFunctionOutput:
+        inspected.append(await resolve_computer(tool=tool, run_context=ctx))
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    model = ScriptedModel([[_make_message("second")], [_make_message("first")]])
+    agent = Agent(
+        name="computer",
+        model=model,
+        tools=[tool],
+        input_guardrails=[InputGuardrail(inspect_screen)],
+    )
+    stream = Runner.run_streamed(agent, "first", context=context)
+    try:
+        await asyncio.wait_for(creating.wait(), timeout=5)
+        result = await asyncio.wait_for(Runner.run(agent, "second", context=context), timeout=5)
+        assert result.final_output == "second"
+        assert len(created) == 2
+        assert disposed == inspected == [created[1]]
+    finally:
+        release.set()
+        async for _ in stream.stream_events():
+            pass
+
+    assert stream.final_output == "first"
+    assert inspected == disposed == [created[1], created[0]]
+    assert [cast(ComputerTool[Any], call.tools[0]).computer for call in model.calls] == inspected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("fail_read", [False, True])
+async def test_computer_resolved_during_session_read(streamed: bool, fail_read: bool) -> None:
+    create = AsyncMock(side_effect=lambda **kwargs: FakeComputer())
+    dispose = AsyncMock()
+    tool = ComputerTool(computer=ComputerProvider[FakeComputer](create=create, dispose=dispose))
+
+    class BrowserSession(ContextAwareSession):
+        async def get_items(
+            self, limit: int | None = None, *, wrapper: RunContextWrapper[Any] | None = None
+        ) -> list[TResponseInputItem]:
+            assert wrapper is not None
+            self.screen = await resolve_computer(tool=tool, run_context=wrapper)
+            if fail_read:
+                raise RuntimeError("history unavailable")
+            return []
+
+    model = ScriptedModel([[_make_message("done")]])
+    agent = Agent(name="browser", model=model, tools=[tool])
+    context = RunContextWrapper(context=TenantContext("tenant"))
+    session = BrowserSession()
+
+    async def run() -> None:
+        if streamed:
+            result = Runner.run_streamed(agent, "go", context=context, session=session)
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(agent, "go", context=context, session=session)
+
+    if fail_read:
+        with pytest.raises(RuntimeError, match="history unavailable"):
+            await run()
+        assert not model.calls
+    else:
+        await run()
+        assert cast(ComputerTool[Any], model.calls[0].tools[0]).computer is session.screen
+    create.assert_awaited_once()
+    dispose.assert_awaited_once_with(run_context=context, computer=session.screen)
+
+
+def _preview_width(tool: ComputerTool[Any]) -> int:
+    payload = Converter.convert_tools(tools=[tool], handoffs=[], model="computer-use-preview")
+    return cast(int, cast(dict[str, Any], payload.tools[0])["display_width"])
+
+
+@pytest.mark.asyncio
+async def test_manual_preview_uses_the_computer_selected_by_the_function_tool() -> None:
+    parent = RunContextWrapper(context=None)
+    owned = FakeComputer(dimensions=(1024, 768))
+    manual = FakeComputer(dimensions=(800, 600))
+    replacement = FakeComputer(dimensions=(900, 600))
+    dispose = AsyncMock()
+    screen = ComputerTool(
+        computer=ComputerProvider[FakeComputer](
+            create=AsyncMock(side_effect=[owned, manual, replacement]), dispose=dispose
+        )
+    )
+
+    @agent_tool(failure_error_function=None)
+    async def inspect_screen(ctx: ToolContext[Any]) -> str:
+        assert await resolve_computer(tool=screen, run_context=ctx) is manual
+        try:
+            assert _preview_width(screen) == 800
+            assert await resolve_computer(tool=screen, run_context=parent) is owned
+            assert _preview_width(screen) == 1024
+            assert await resolve_computer(tool=screen, run_context=ctx) is manual
+            assert _preview_width(screen) == 800
+        finally:
+            await dispose_resolved_computers(run_context=ctx)
+        dispose.assert_awaited_once_with(run_context=ctx, computer=manual)
+        assert _preview_width(screen) == 1024
+
+        async def reacquire() -> None:
+            assert await resolve_computer(tool=screen, run_context=ctx) is replacement
+            assert _preview_width(screen) == 900
+
+        # A sibling can reuse the wrapper without reviving this task's released selection.
+        try:
+            await asyncio.create_task(reacquire())
+            assert _preview_width(screen) == 1024
+        finally:
+            await dispose_resolved_computers(run_context=ctx)
+        dispose.assert_awaited_with(run_context=ctx, computer=replacement)
+        return "ok"
+
+    model = ScriptedModel(
+        [[function_call("inspect_screen", {}, call_id="inspect")], [_make_message("done")]]
+    )
+    agent = Agent(name="browser", model=model, tools=[screen, inspect_screen])
+    result = await Runner.run(agent, "go", context=parent)
+    assert result.final_output == "done"
+    assert dispose.await_count == 3
+    dispose.assert_awaited_with(run_context=parent, computer=owned)
+
+
+@pytest.mark.asyncio
+async def test_runner_leaves_standalone_computer_with_its_caller() -> None:
+    context = RunContextWrapper(context=None)
+    standalone = FakeComputer(dimensions=(800, 600))
+    owned = FakeComputer(dimensions=(1024, 768))
+    dispose = AsyncMock()
+    provider = ComputerProvider[FakeComputer](
+        create=AsyncMock(side_effect=[standalone, owned]), dispose=dispose
+    )
+    tool = ComputerTool(computer=provider)
+    model = ScriptedModel([[_make_message("done")]])
+
+    async def inspect_screen(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], input: Any
+    ) -> GuardrailFunctionOutput:
+        assert await resolve_computer(tool=tool, run_context=ctx) is owned
+        assert _preview_width(tool) == 1024
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    agent = Agent(
+        name="computer",
+        model=model,
+        tools=[tool],
+        input_guardrails=[InputGuardrail(inspect_screen, run_in_parallel=False)],
+    )
+
+    assert await resolve_computer(tool=tool, run_context=context) is standalone
+    try:
+        await Runner.run(agent, "go", context=context)
+        assert cast(ComputerTool[Any], model.calls[0].tools[0]).computer is owned
+        dispose.assert_awaited_once_with(run_context=context, computer=owned)
+        assert tool.computer is standalone
+        assert _preview_width(tool) == 800
+        assert await resolve_computer(tool=tool, run_context=context) is standalone
+    finally:
+        await dispose_resolved_computers(run_context=context)
+    dispose.assert_awaited_with(run_context=context, computer=standalone)
+    assert tool.computer is provider
 
 
 @pytest.mark.asyncio

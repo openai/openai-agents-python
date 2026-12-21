@@ -131,18 +131,18 @@ class ComputerAction:
                 )
 
             _raise_if_stopped()
-            computer = await resolve_computer(
-                tool=action.computer_tool, run_context=context_wrapper
-            )
+            tool = action.computer_tool
+            computer = await resolve_computer(tool=tool, run_context=context_wrapper)
+            # Retried actions can carry the configured provider instead of the model's snapshot.
+            if tool.computer is not computer:
+                tool = dataclasses.replace(tool, computer=computer)
             agent_hooks = agent.hooks
             _raise_if_stopped()
             context_wrapper._mark_tool_invocation_executed(
                 action.tool_call,
-                tool_name=action.computer_tool.name,
+                tool_name=tool.name,
             )
-            await run_tool_start_hooks(
-                hooks, agent_hooks, context_wrapper, agent, action.computer_tool
-            )
+            await run_tool_start_hooks(hooks, agent_hooks, context_wrapper, agent, tool)
 
             try:
                 output = await cls._execute_action_and_capture(computer, action.tool_call)
@@ -187,10 +187,10 @@ class ComputerAction:
 
             async def finalize_output() -> None:
                 custom_data = await maybe_extract_custom_data(
-                    action.computer_tool.custom_data_extractor,
+                    tool.custom_data_extractor,
                     ComputerToolCustomDataContext(
                         run_context=context_wrapper,
-                        tool=action.computer_tool,
+                        tool=tool,
                         tool_call=action.tool_call,
                         output=image_url,
                         raw_item=copy.deepcopy(raw_item),
@@ -199,11 +199,9 @@ class ComputerAction:
                 output_item.custom_data = custom_data
 
                 await gather_with_cancel(
-                    hooks.on_tool_end(context_wrapper, agent, action.computer_tool, output),
+                    hooks.on_tool_end(context_wrapper, agent, tool, output),
                     (
-                        agent_hooks.on_tool_end(
-                            context_wrapper, agent, action.computer_tool, output
-                        )
+                        agent_hooks.on_tool_end(context_wrapper, agent, tool, output)
                         if agent_hooks is not None
                         else _coro.noop_coroutine()
                     ),

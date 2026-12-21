@@ -10,10 +10,10 @@ import json
 import math
 import typing
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import FunctionType, UnionType
 from typing import (
@@ -105,6 +105,7 @@ from .run_internal.run_cancellation import (
     _recovery_stopped,
     _release_all,
     _require_tool_output,
+    _run_cleanup,
 )
 from .strict_schema import _copy_json_schema, ensure_strict_json_schema
 from .tool_context import ToolContext
@@ -988,38 +989,111 @@ class _ResolvedComputer:
     dispose: ComputerDispose[ComputerLike] | None = None
 
 
-_computer_cache: weakref.WeakKeyDictionary[
-    ComputerTool[Any],
-    weakref.WeakKeyDictionary[RunContextWrapper[Any], _ResolvedComputer | asyncio.Event],
-] = weakref.WeakKeyDictionary()
+_ComputerCache = dict[ComputerTool[Any], _ResolvedComputer | asyncio.Event]
+
+
+@dataclass
+class _ComputerRun:
+    context: weakref.ReferenceType[RunContextWrapper[Any]]
+    computers: _ComputerCache = field(default_factory=dict)
+    manual: dict[
+        ComputerTool[Any],
+        tuple[
+            weakref.ReferenceType[RunContextWrapper[Any]], weakref.ReferenceType[_ResolvedComputer]
+        ],
+    ] = field(default_factory=dict)
+
+
+_computer_run: ContextVar[_ComputerRun | None] = ContextVar("computer_run", default=None)
 _computer_initializations: ContextVar[tuple[asyncio.Event, ...]] = ContextVar(
     "computer_initializations", default=()
 )
 _computer_initializer_map: weakref.WeakKeyDictionary[ComputerTool[Any], ComputerConfig] = (
     weakref.WeakKeyDictionary()
 )
-_computers_by_run_context: weakref.WeakKeyDictionary[
-    RunContextWrapper[Any], dict[ComputerTool[Any], _ResolvedComputer]
-] = weakref.WeakKeyDictionary()
+_standalone_computers: weakref.WeakKeyDictionary[RunContextWrapper[Any], _ComputerCache] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+@contextlib.asynccontextmanager
+async def _computer_run_scope(run_context: RunContextWrapper[Any]) -> AsyncIterator[None]:
+    """Share computer initialization across tasks in one run, even when runs reuse a wrapper."""
+    run = _ComputerRun(weakref.ref(run_context))
+    token = _computer_run.set(run)
+    try:
+        yield
+    except BaseException:
+        # Session preparation can acquire a computer before the normal turn cleanup is installed.
+        if run.computers:
+            try:
+                await _run_cleanup("protected", dispose_resolved_computers, run_context=run_context)
+            except asyncio.CancelledError:
+                # Preserve the original preparation failure.
+                pass
+        raise
+    finally:
+        _computer_run.reset(token)
+
+
+def _computer_cache_for(run_context: RunContextWrapper[Any]) -> tuple[_ComputerCache, bool]:
+    run = _computer_run.get()
+    if run is not None and run.context() is run_context:
+        return run.computers, False
+    # Standalone resolution also binds the original tool for manual request serialization.
+    return _standalone_computers.setdefault(run_context, {}), True
+
+
+def _select_computer(
+    tool: ComputerTool[Any], run_context: RunContextWrapper[Any], resolved: _ResolvedComputer
+) -> ComputerLike:
+    run = _computer_run.get()
+    if run is not None and (run.context() is not run_context or tool in run.manual):
+        # A callback may resolve the same tool with its own ToolContext. Keep that selection
+        # local to the task without moving the device out of its owner's cache.
+        manual = run.manual.copy()
+        if run.context() is run_context:
+            manual.pop(tool, None)
+        else:
+            manual[tool] = weakref.ref(run_context), weakref.ref(resolved)
+        _computer_run.set(replace(run, manual=manual))
+    return resolved.computer
+
+
+def _computer_for_serialization(tool: ComputerTool[Any]) -> ComputerConfig:
+    run = _computer_run.get()
+    if run is not None:
+        selected = run.manual.get(tool)
+        if selected is not None:
+            # A later acquisition on the same wrapper belongs to the caller that selected it.
+            context, entry = selected[0](), selected[1]()
+            if (
+                context is not None
+                and entry is not None
+                and _standalone_computers.get(context, {}).get(tool) is entry
+            ):
+                return entry.computer
+        if isinstance(resolved := run.computers.get(tool), _ResolvedComputer):
+            return resolved.computer
+    return tool.computer
 
 
 async def resolve_computer(
     *, tool: ComputerTool[Any], run_context: RunContextWrapper[Any]
 ) -> ComputerLike:
-    """Resolve a computer for a given run context, initializing it if needed."""
-    per_context = _computer_cache.get(tool)
-    if per_context is None:
-        per_context = weakref.WeakKeyDictionary()
-        _computer_cache[tool] = per_context
+    """Resolve a computer once per tool in the current run.
 
-    while isinstance(cached := per_context.get(run_context), asyncio.Event):
+    Calls outside the runner share a separate cache per wrapper. The caller must release those
+    computers with dispose_resolved_computers, even if a later run uses the same wrapper.
+    """
+    cache, standalone = _computer_cache_for(run_context)
+    while isinstance(cached := cache.get(tool), asyncio.Event):
         if cached in _computer_initializations.get():
             raise UserError("A computer provider cannot wait on its own initialization.")
         await cached.wait()
 
     if cached is not None:
-        _track_resolved_computer(tool=tool, run_context=run_context, resolved=cached)
-        return cached.computer
+        return _select_computer(tool, run_context, cached)
 
     initializer_config = _get_computer_initializer(tool)
     lifecycle: ComputerProvider[Any] | None = (
@@ -1042,7 +1116,7 @@ async def resolve_computer(
     if initializer is not None:
         _raise_if_stopped()
         pending = asyncio.Event()
-        per_context[run_context] = pending
+        cache[tool] = pending
         token = _computer_initializations.set((*_computer_initializations.get(), pending))
         try:
             computer_candidate = initializer(run_context=run_context)
@@ -1053,7 +1127,7 @@ async def resolve_computer(
             )
         finally:
             _computer_initializations.reset(token)
-            del per_context[run_context]
+            del cache[tool]
             # Waiters recheck the cache after this task publishes the result or exits on failure.
             pending.set()
     else:
@@ -1063,31 +1137,26 @@ async def resolve_computer(
         raise UserError("The computer tool did not provide a computer instance.")
 
     resolved = _ResolvedComputer(computer=computer, dispose=disposer)
-    per_context[run_context] = resolved
-    _track_resolved_computer(tool=tool, run_context=run_context, resolved=resolved)
-    tool.computer = computer
-    return computer
+    cache[tool] = resolved
+    if standalone:
+        tool.computer = computer
+    return _select_computer(tool, run_context, resolved)
 
 
 async def dispose_resolved_computers(*, run_context: RunContextWrapper[Any]) -> None:
-    """Dispose any computer instances created for the provided run context."""
-    resolved_by_tool = _computers_by_run_context.pop(run_context, None)
-    if not resolved_by_tool:
-        return
-
+    """Release computers for this run, or standalone resolutions for the wrapper outside a run."""
+    cache, standalone = _computer_cache_for(run_context)
     disposers: list[tuple[ComputerDispose[ComputerLike], ComputerLike]] = []
-
-    for tool, _resolved in resolved_by_tool.items():
-        per_context = _computer_cache.get(tool)
-        if per_context is not None:
-            per_context.pop(run_context, None)
-
-        initializer = _get_computer_initializer(tool)
-        if initializer is not None:
-            tool.computer = initializer
-
-        if _resolved.dispose is not None:
-            disposers.append((_resolved.dispose, _resolved.computer))
+    for tool, resolved in list(cache.items()):
+        if isinstance(resolved, asyncio.Event):
+            continue
+        del cache[tool]
+        if standalone:
+            initializer = _get_computer_initializer(tool)
+            if initializer is not None:
+                tool.computer = initializer
+        if resolved.dispose is not None:
+            disposers.append((resolved.dispose, resolved.computer))
 
     async def release(resource: tuple[ComputerDispose[ComputerLike], ComputerLike]) -> None:
         dispose, computer = resource
@@ -3132,16 +3201,3 @@ def _get_computer_initializer(tool: ComputerTool[Any]) -> ComputerConfig | None:
 def _computer_tool_uses_run_scoped_initializer(tool: ComputerTool[Any]) -> bool:
     """Return whether the tool creates a computer for each run context."""
     return _get_computer_initializer(tool) is not None
-
-
-def _track_resolved_computer(
-    *,
-    tool: ComputerTool[Any],
-    run_context: RunContextWrapper[Any],
-    resolved: _ResolvedComputer,
-) -> None:
-    resolved_by_run = _computers_by_run_context.get(run_context)
-    if resolved_by_run is None:
-        resolved_by_run = {}
-        _computers_by_run_context[run_context] = resolved_by_run
-    resolved_by_run[tool] = resolved
