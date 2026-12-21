@@ -2800,6 +2800,8 @@ async def test_unix_local_delete_declines_ambiguous_mount_target(
         assert sentinel.read_bytes() == b"external"
         with pytest.raises(WorkspaceStartError):
             await session.start()
+        with pytest.raises(WorkspaceStartError):
+            await session.apply_manifest(only_ephemeral=True)
         apply.assert_not_awaited()
     finally:
         await session.shutdown()
@@ -2856,6 +2858,120 @@ async def test_unix_local_mount_rejects_redirected_parent_segment(
         finally:
             await resumed.shutdown()
     finally:
+        await session.shutdown()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_unix_local_resume_excludes_retained_ephemeral_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    root = tmp_path / "workspace"
+    target = root / "volume"
+    mount = S3Mount(
+        bucket="bucket",
+        access_key_id="test-only-id",
+        secret_access_key="test-only-secret",
+        mount_strategy=InContainerMountStrategy(pattern=RcloneMountPattern()),
+    )
+    manifest = Manifest(root=str(root), entries={"volume": mount})
+    session = await client.create(
+        manifest=manifest.with_in_container_mount_credential_exposure_acknowledged("volume")
+    )
+    config = root / ".sandbox-rclone-config" / session.state.session_id.hex / "s3.conf"
+
+    # Stand in for the host helper while exercising actual archive generation on resume.
+    async def attach(*args: object, **kwargs: object) -> list[object]:
+        target.mkdir()
+        config.parent.mkdir(parents=True)
+        config.write_bytes(b"synthetic")
+        return []
+
+    monkeypatch.setattr(S3Mount, "apply", attach)
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == target and target.exists())
+    await session.start()
+    (root / "local").write_bytes(b"local")
+    await session.stop()
+    resumed = await client.resume(session.state)
+    try:
+        await resumed.start()
+        assert config.is_file()
+        with await resumed.persist_workspace() as archive, tarfile.open(fileobj=archive) as tar:
+            assert "./local" in tar.getnames()
+            assert f"./{config.relative_to(root)}" not in tar.getnames()
+    finally:
+        await resumed.shutdown()
+        await session.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario", ["attached", "replaced", "later_failure", "cancelled", "durable"]
+)
+async def test_unix_local_delete_only_detaches_owned_temporary_grants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    client = UnixLocalSandboxClient()
+    target = tmp_path / "volume"
+    target.mkdir()
+    session = await client.create(
+        manifest=Manifest(
+            extra_path_grants=(SandboxPathGrant(path=str(tmp_path), read_only=False),),
+            entries={
+                "logical": S3Mount(
+                    bucket="bucket",
+                    mount_path=target,
+                    ephemeral=scenario != "durable",
+                    mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+                )
+            },
+        )
+    )
+    root = Path(session.state.manifest.root)
+    attached = False
+    detached: list[Path] = []
+
+    # Simulate the host mount boundary and keep actual filesystem identity checks.
+    async def attach(*args: object, **kwargs: object) -> list[object]:
+        nonlocal attached
+        attached = True
+        return []
+
+    async def detach(self: S3Mount, session: Any, dest: Path, base_dir: Path) -> None:
+        nonlocal attached
+        detached.append(dest)
+        attached = False
+
+    monkeypatch.setattr(S3Mount, "apply", attach)
+    monkeypatch.setattr(S3Mount, "unmount", detach)
+    monkeypatch.setattr(
+        Path, "is_mount", lambda path: attached and path.resolve() == target.resolve()
+    )
+    replaced = scenario == "replaced"
+    try:
+        if scenario in {"later_failure", "cancelled"}:
+            session.state.manifest.entries["later"] = File(content=b"later")
+            failure = RuntimeError if scenario == "later_failure" else asyncio.CancelledError
+            monkeypatch.setattr(File, "apply", AsyncMock(side_effect=failure("later")))
+            with pytest.raises(failure):
+                await session.start()
+        else:
+            await session.start()
+        assert attached
+        if replaced:
+            target.rename(tmp_path / "original")
+            target.mkdir()
+        sentinel = target / "keep"
+        sentinel.write_bytes(b"external")
+        await client.delete(session)
+        retained = replaced or scenario == "durable"
+        assert detached == ([] if retained else [target])
+        assert attached is retained
+        assert sentinel.read_bytes() == b"external"
+        assert root.exists() is replaced
+    finally:
+        attached = False
         await session.shutdown()
         shutil.rmtree(root, ignore_errors=True)
 
@@ -3076,7 +3192,9 @@ async def test_unix_local_persist_excludes_mount_covering_workspace(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["unchanged", "removed", "moved"])
 async def test_unix_local_delete_preserves_workspace_when_mount_stays_attached(
+    change: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = UnixLocalSandboxClient()
@@ -3109,6 +3227,13 @@ async def test_unix_local_delete_preserves_workspace_when_mount_stays_attached(
     await session.start()
     sentinel = target / "remote.txt"
     sentinel.write_bytes(b"remote")
+    if change == "removed":
+        session.state.manifest.entries.pop("logical")
+    elif change == "moved":
+        session.state.manifest.entries["logical"] = session.state.manifest.entries[
+            "logical"
+        ].model_copy(update={"mount_path": Path("new")})
+    (root / "local").write_bytes(b"local")
 
     # Simulate the host mount and command status without attaching external storage.
     async def busy(*args: object, **kwargs: object) -> ExecResult:
@@ -3116,8 +3241,16 @@ async def test_unix_local_delete_preserves_workspace_when_mount_stays_attached(
 
     monkeypatch.setattr(session._inner, "exec", busy)
     try:
+        with await session.persist_workspace() as archive, tarfile.open(fileobj=archive) as tar:
+            assert "./local" in tar.getnames()
+            assert "./actual/remote.txt" not in tar.getnames()
         await client.delete(session)
         assert sentinel.read_bytes() == b"remote"
+        assert (root / "local").read_bytes() == b"local"
+        if change != "unchanged":
+            attached = False
+            await client.delete(session)
+            assert not root.exists()
     finally:
         await session.shutdown()
         shutil.rmtree(root, ignore_errors=True)

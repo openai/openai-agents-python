@@ -43,6 +43,7 @@ from .session.sandbox_session_state import SandboxSessionState
 from .snapshot import NoopSnapshotSpec, SnapshotBase, SnapshotSpec
 from .snapshot_defaults import resolve_default_local_snapshot_spec
 from .types import User
+from .workspace_paths import linux_mount_path_identity
 
 
 def _supports_trace_spans() -> bool:
@@ -866,6 +867,12 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             return session_state
         processed_state = session_state.model_copy(update={"manifest": processed_manifest})
         processed_state = processed_state.rebind_persisted_path_grants(processed_manifest)
+        if capabilities:
+            processed_state._resume_mount_paths = frozenset(
+                linux_mount_path_identity(path)
+                for mount, path in resume_manifest.mount_targets()
+                if not mount.ephemeral
+            )
         if not processed_state.mount_authority_redacted:
             return processed_state
         processed_trusted_manifest = cls._process_manifest(

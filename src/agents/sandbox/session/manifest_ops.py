@@ -94,10 +94,17 @@ def _build_manifest_applier(
     max_entry_concurrency = (
         session._max_manifest_entry_concurrency if include_entry_concurrency else None
     )
+
+    async def apply_entry(entry: BaseEntry, dest: Path, base_dir: Path) -> list[MaterializedFile]:
+        files = await entry.apply(session, dest, base_dir)
+        if isinstance(entry, Mount):
+            await session._after_mount_applied(entry, dest)
+        return files
+
     return ManifestApplier(
         mkdir=lambda path: session.mkdir(path, parents=True),
         exec_checked_nonzero=session._exec_checked_nonzero,
-        apply_entry=lambda artifact, dest, base_dir: artifact.apply(session, dest, base_dir),
+        apply_entry=apply_entry,
         max_entry_concurrency=max_entry_concurrency,
     )
 

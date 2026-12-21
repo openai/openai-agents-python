@@ -2,28 +2,118 @@ from __future__ import annotations
 
 import io
 import tarfile
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 
-from agents.sandbox import Manifest
+from agents import RunConfig, Runner
+from agents.sandbox import Manifest, SandboxAgent, SandboxRunConfig
+from agents.sandbox.capabilities import Capability
+from agents.sandbox.entries import Dir, InContainerMountStrategy, MountpointMountPattern, S3Mount
+from agents.sandbox.errors import WorkspaceArchiveWriteError
 from agents.sandbox.snapshot import NoopSnapshot
+from agents.testing import ScriptedModel
+from tests.test_responses import get_final_output_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["e2b", "daytona"])
+async def test_resume_activates_capability_added_mount_once(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Use the provider reconnect doubles and observe activation without starting a FUSE process.
+    activated: list[Path] = []
+
+    async def activate(self: S3Mount, session: Any, dest: Path, base_dir: Path) -> list[Any]:
+        activated.append(dest)
+        return []
+
+    monkeypatch.setattr(S3Mount, "apply", activate)
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+    )
+
+    class Update(Capability):
+        def process_manifest(self, manifest: Manifest) -> Manifest:
+            tmp = manifest.entries["tmp"]
+            assert isinstance(tmp, Dir)
+            tmp.children["new"] = mount.model_copy(deep=True)
+            return manifest
+
+    manifest = Manifest(root="/workspace", entries={"existing": mount, "tmp": Dir(ephemeral=True)})
+
+    async def run(client: Any, state: Any) -> None:
+        agent = SandboxAgent(
+            name="worker",
+            capabilities=[Update(type="add-mount")],
+            model=ScriptedModel([[get_final_output_message("done")]]),
+        )
+        config = RunConfig(sandbox=SandboxRunConfig(client=client, session_state=state))
+        await Runner.run(agent, "go", run_config=config)
+        assert activated == [Path("/workspace/tmp/new")]
+
+    if backend == "e2b":
+        import test_e2b as e2b
+
+        session, live = e2b._session(workspace_root_ready=True)
+        live.commands.exec_root_ready = True
+        monkeypatch.setattr(
+            e2b.e2b_module,
+            "_import_sandbox_class",
+            lambda _: AsyncMock(connect=AsyncMock(return_value=live)),
+        )
+        session.state.manifest = manifest
+        await run(e2b.E2BSandboxClient(), session.state)
+    else:
+        import test_daytona as daytona
+
+        module = daytona._load_daytona_module(monkeypatch)
+        async with module.DaytonaSandboxClient() as client:
+            created = await client.create(
+                manifest=manifest, options=module.DaytonaSandboxClientOptions()
+            )
+            state = created.state
+            state.workspace_root_ready = True
+            await run(client, state)
 
 
 async def _hydrate_with_transport_double(
-    backend: str, raw: bytes, monkeypatch: pytest.MonkeyPatch
+    backend: str, raw: bytes, monkeypatch: pytest.MonkeyPatch, *, mounted_root: bool = False
 ) -> bytes:
     # Provider-wire interception is required: do not restore privilege bits on a real filesystem.
     session: Any
     sandbox: Any
+
+    async def hydrate(session: Any) -> None:
+        if mounted_root:
+            session.state.manifest = Manifest(
+                root="/workspace",
+                entries={
+                    "volume": S3Mount(
+                        bucket="bucket",
+                        mount_path=Path("."),
+                        ephemeral=False,
+                        mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+                    )
+                },
+            )
+        await session.hydrate_workspace(io.BytesIO(raw))
+
     if backend == "blaxel":
         import test_blaxel as helpers
 
         sandbox = helpers._FakeSandboxInstance()
         session = helpers._make_session(sandbox)
-        await session.hydrate_workspace(io.BytesIO(raw))
-        return cast(bytes, sandbox.fs.write_binary_calls[-1][1])
+        await hydrate(session)
+        return (
+            cast(bytes, sandbox.fs.write_binary_calls[-1][1])
+            if sandbox.fs.write_binary_calls
+            else b""
+        )
     if backend in {"cloudflare", "cloudflare-snapshot"}:
         import test_cloudflare as cloudflare_helpers
 
@@ -55,23 +145,27 @@ async def _hydrate_with_transport_double(
             ),
             sandbox=sandbox,
         )
-        await session.hydrate_workspace(io.BytesIO(raw))
-        return cast(bytes, sandbox.fs.upload_file_calls[-1][0])
+        await hydrate(session)
+        return (
+            cast(bytes, sandbox.fs.upload_file_calls[-1][0])
+            if sandbox.fs.upload_file_calls
+            else b""
+        )
     if backend == "e2b":
         import test_e2b as e2b_helpers
 
         session, sandbox = e2b_helpers._session(workspace_root_ready=True)
         write = AsyncMock()
         monkeypatch.setattr(sandbox.files, "write", write)
-        await session.hydrate_workspace(io.BytesIO(raw))
-        return cast(bytes, write.call_args.args[1])
+        await hydrate(session)
+        return cast(bytes, write.call_args.args[1]) if write.call_args else b""
     if backend == "modal":
         import test_modal as modal_helpers
 
         module, _, _ = modal_helpers._load_modal_module(monkeypatch)
         sandbox = modal_helpers._RecordingHydrationSandbox()
         session = modal_helpers._hydration_session(module, monkeypatch, sandbox)
-        await session.hydrate_workspace(io.BytesIO(raw))
+        await hydrate(session)
         return b"".join(sandbox.payloads)
     if backend == "vercel":
         import test_vercel as vercel_helpers
@@ -90,6 +184,28 @@ async def _hydrate_with_transport_double(
         await session.hydrate_workspace(io.BytesIO(raw))
         return cast(bytes, sandbox.write_files_calls[-1][0]["content"])
     raise AssertionError(backend)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["blaxel", "daytona", "e2b", "modal"])
+async def test_provider_hydration_protects_mounted_root_metadata(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        root = tarfile.TarInfo(".")
+        root.type = tarfile.DIRTYPE
+        root.mode = 0o700
+        tar.addfile(root)
+
+    assert (
+        await _hydrate_with_transport_double(
+            backend, archive.getvalue(), monkeypatch, mounted_root=True
+        )
+        == b""
+    )
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await _hydrate_with_transport_double(backend, b"invalid", monkeypatch, mounted_root=True)
 
 
 @pytest.mark.asyncio

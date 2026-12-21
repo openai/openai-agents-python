@@ -16,6 +16,7 @@ from .._mount_security import (
     redact_mount_error_data,
     validate_manifest_mount_credential_boundaries,
 )
+from ..entries import Mount
 from ..errors import OpName, SandboxError
 from ..files import FileEntry
 from ..manifest import Manifest
@@ -550,6 +551,13 @@ class SandboxSession(BaseSandboxSession):
             manifest=manifest,
             session_running=session_running,
         )
+
+    # Keep entry I/O instrumented while the backend owns mount selection and acquisition.
+    async def _manifest_for_application(self) -> Manifest:
+        return await self._inner._manifest_for_application()
+
+    async def _after_mount_applied(self, mount: Mount, dest: Path) -> None:
+        await self._inner._after_mount_applied(mount, dest)
 
     async def apply_manifest(self, *, only_ephemeral: bool = False) -> MaterializationResult:
         return await super().apply_manifest(only_ephemeral=only_ephemeral)

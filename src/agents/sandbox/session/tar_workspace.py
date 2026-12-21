@@ -5,6 +5,9 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..errors import WorkspaceStartError
+from ..util.tar_utils import validate_tar_bytes
+from ..workspace_paths import linux_mount_path_identity, sandbox_path_str
 from . import manifest_ops
 
 if TYPE_CHECKING:
@@ -17,6 +20,7 @@ __all__ = [
     "reapply_after_tar_resume",
     "shell_tar_exclude_args",
     "tar_mounts_to_detach",
+    "validate_workspace_tar_for_extraction",
     "workspace_tar_exclude_args",
 ]
 
@@ -27,16 +31,45 @@ def tar_mounts_to_detach(manifest: Manifest) -> list[tuple[Mount, Path]]:
     return [(mount, path) for mount, path in manifest.ephemeral_mount_targets() if mount.ephemeral]
 
 
-async def reapply_after_tar_resume(session: BaseSandboxSession) -> None:
-    # These backends preserve the attached volumes when reusing a live workspace.
-    retained = []
+async def reapply_after_tar_resume(
+    session: BaseSandboxSession, *, restored: Iterable[tuple[Mount, Path]] = ()
+) -> None:
+    retained = list(restored)
     if session._can_reuse_preserved_workspace_on_resume():
-        retained = [
-            (mount, path)
-            for mount, path in session.state.manifest.mount_targets()
-            if not mount.ephemeral
-        ]
+        # Capabilities may have added targets since the saved backend was last active.
+        previous = session.state._resume_mount_paths
+        restored_paths = {linux_mount_path_identity(path) for _, path in retained}
+        for mount, path in session.state.manifest.mount_targets():
+            identity = linux_mount_path_identity(path)
+            if mount.ephemeral or identity in restored_paths:
+                continue
+            if session.state.workspace_root_ready:
+                if previous is None or identity in previous:
+                    retained.append((mount, path))
+            elif getattr(mount.mount_strategy, "pattern", None) is not None:
+                # A successful directory probe can also follow an interrupted first start.
+                # Only exit code 32 confirms that an existing directory is not a mount.
+                result = await session.exec(
+                    "sh",
+                    "-c",
+                    'if [ -d "$1" ]; then mountpoint -q -- "$1"; [ "$?" -eq 32 ]; fi',
+                    "sh",
+                    sandbox_path_str(path),
+                    shell=False,
+                    timeout=10.0,
+                )
+                if not result.ok():
+                    raise WorkspaceStartError(
+                        path=path, context={"reason": "unknown_existing_mount"}
+                    )
     await manifest_ops.reapply_except_retained_mounts(session, retained)
+
+
+def validate_workspace_tar_for_extraction(data: bytes, *, protected: set[Path]) -> bool:
+    """Validate every member and return whether the destination permits extraction."""
+    validate_tar_bytes(data, reject_rel_paths=protected, allow_external_symlink_targets=False)
+    # Even a directory header for "." can change a mounted root's permissions and timestamps.
+    return Path(".") not in protected
 
 
 def workspace_tar_exclude_args(session: BaseSandboxSession) -> list[str]:

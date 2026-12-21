@@ -18,7 +18,7 @@ from ...run_config import (
 from ...run_internal.run_cancellation import _begin_pre_stop_hook, _current_owner, _run_cleanup
 from .._mount_security import redact_mount_error_data, validate_manifest_mount_credential_boundaries
 from ..apply_patch import PatchFormat, WorkspaceEditor
-from ..entries import BaseEntry
+from ..entries import BaseEntry, Mount
 from ..entries.mounts.patterns import generated_mount_paths
 from ..errors import (
     ExecNonZeroError,
@@ -256,6 +256,7 @@ class BaseSandboxSession(abc.ABC):
                 raise
             raise wrapped from e
         await self._after_start()
+        self.state._resume_mount_paths = None
         self.state.workspace_root_ready = True
 
     def _set_concurrency_limits(self, limits: SandboxConcurrencyLimits) -> None:
@@ -304,7 +305,8 @@ class BaseSandboxSession(abc.ABC):
     def _mark_workspace_root_ready_from_probe(self) -> None:
         """Record that the preserved-backend workspace root was proven ready."""
 
-        self.state.workspace_root_ready = True
+        # A directory probe permits workspace reuse but cannot establish that start completed.
+        # Publish readiness only after the manifest and backend startup both succeed.
         self._start_workspace_root_ready = True
 
     def _set_start_state_preserved(self, workspace: bool, *, system: bool | None = None) -> None:
@@ -1453,6 +1455,10 @@ class BaseSandboxSession(abc.ABC):
     def _safe_zip_member_rel_path(member) -> Path | None:
         return archive_ops.safe_zip_member_rel_path(member)
 
+    async def _manifest_for_application(self) -> Manifest:
+        """Select entries for this pass without changing the session manifest."""
+        return self.state.manifest
+
     async def _apply_manifest(
         self,
         *,
@@ -1461,6 +1467,7 @@ class BaseSandboxSession(abc.ABC):
     ) -> MaterializationResult:
         return await manifest_ops.apply_manifest(
             self,
+            manifest=await self._manifest_for_application(),
             only_ephemeral=only_ephemeral,
             provision_accounts=provision_accounts,
         )
@@ -1575,6 +1582,11 @@ class BaseSandboxSession(abc.ABC):
         """Return a stable digest of the manifest state that affects resume correctness."""
 
         return snapshot_lifecycle.resume_manifest_digest(self)
+
+    async def _after_mount_applied(self, mount: Mount, dest: Path) -> None:
+        """Let the backend record ownership before the next entry runs."""
+
+        return
 
     async def _apply_entry_batch(
         self,

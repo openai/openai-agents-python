@@ -63,6 +63,7 @@ from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxCli
 from ....sandbox.session.tar_workspace import (
     reapply_after_tar_resume,
     tar_mounts_to_detach,
+    validate_workspace_tar_for_extraction,
     workspace_tar_exclude_args,
 )
 from ....sandbox.snapshot import NoopSnapshot, SnapshotBase, SnapshotSpec, resolve_snapshot
@@ -77,7 +78,6 @@ from ....sandbox.util.retry import (
 from ....sandbox.util.tar_utils import (
     UnsafeTarMemberError,
     prepare_tar_bytes_for_hydration,
-    validate_tar_bytes,
 )
 from ....sandbox.workspace_paths import (
     coerce_posix_path,
@@ -1340,11 +1340,11 @@ class DaytonaSandboxSession(BaseSandboxSession):
             raise WorkspaceWriteTypeError(path=Path(tar_path), actual_type=type(payload).__name__)
 
         try:
-            validate_tar_bytes(
+            if not validate_workspace_tar_for_extraction(
                 bytes(payload),
-                reject_rel_paths=self._mount_relpaths_within_workspace(),
-                allow_external_symlink_targets=False,
-            )
+                protected=self._mount_relpaths_within_workspace(),
+            ):
+                return
         except UnsafeTarMemberError as e:
             raise WorkspaceArchiveWriteError(
                 path=root,

@@ -9,7 +9,7 @@ import stat
 import sys
 import tarfile
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import BinaryIO, cast
@@ -217,12 +217,15 @@ def strip_tar_member_prefix(
         raise
 
 
-def prepare_tar_for_hydration(data: io.IOBase) -> io.IOBase:
+def prepare_tar_for_hydration(
+    data: io.IOBase, *, omit_directories: Collection[Path] = ()
+) -> io.IOBase:
     """Suppress regular-file setuid/setgid bits in an already validated, seekable TAR.
 
     Keep ownership and ordinary modes, including executable and group-write bits.
-    Directory setgid/sticky bits retain their workspace semantics. Archives without
-    regular-file privilege bits are returned unchanged and rewound. Otherwise return
+    Directory setgid/sticky bits retain their workspace semantics. Omit only exact
+    empty directory headers requested by the caller. Archives requiring no edits
+    are returned unchanged and rewound. Otherwise return
     a temporary TAR, copying payloads without buffering them in memory. The caller
     must close the returned stream; the input remains caller-owned.
     """
@@ -233,7 +236,16 @@ def prepare_tar_for_hydration(data: io.IOBase) -> io.IOBase:
     with tarfile.open(fileobj=data, mode="r:*") as source:
         source_stream = cast(BinaryIO, source.fileobj)
         members = source.getmembers()
-        if not any(member.isreg() and member.mode & 0o6000 for member in members):
+
+        def omit(member: tarfile.TarInfo) -> bool:
+            return (
+                bool(omit_directories)
+                and member.isdir()
+                and member.size == 0
+                and safe_tar_member_rel_path(member) in omit_directories
+            )
+
+        if not any((member.isreg() and member.mode & 0o6000) or omit(member) for member in members):
             data.seek(0)
             return data
 
@@ -241,8 +253,12 @@ def prepare_tar_for_hydration(data: io.IOBase) -> io.IOBase:
         try:
             # Keep the original archive records, including sparse maps and PAX metadata.
             # Repacking extractfile() payloads would expand sparse holes on the host.
-            edits: list[tuple[int, bytes]] = []
+            edits: list[tuple[int, int, bytes]] = []
             for member in members:
+                if omit(member):
+                    # Remove the directory header together with any per-member extended headers.
+                    edits.append((member.offset, member.offset_data, b""))
+                    continue
                 if not (member.isreg() and member.mode & 0o6000):
                     continue
                 offset = member.offset
@@ -268,7 +284,7 @@ def prepare_tar_for_hydration(data: io.IOBase) -> io.IOBase:
                     header[100:108] = mode_header.tobuf(format=tarfile.GNU_FORMAT)[100:108]
                     header[148:156] = b" " * 8
                     header[148:156] = f"{sum(header):06o}\0 ".encode("ascii")
-                    edits.append((offset, bytes(header)))
+                    edits.append((offset, offset + tarfile.BLOCKSIZE, bytes(header)))
                     break
             source_stream.seek(0)
             with ExitStack() as stack:
@@ -304,7 +320,7 @@ def prepare_tar_for_hydration(data: io.IOBase) -> io.IOBase:
                     if isinstance(source.fileobj, zstd.ZstdFile):
                         sink = cast(BinaryIO, stack.enter_context(zstd.ZstdFile(output, mode="w")))
                 position = 0
-                for offset, edited_header in edits:
+                for offset, end, edited_header in edits:
                     remaining = offset - position
                     while remaining:
                         chunk = source_stream.read(min(io.DEFAULT_BUFFER_SIZE, remaining))
@@ -312,9 +328,9 @@ def prepare_tar_for_hydration(data: io.IOBase) -> io.IOBase:
                             raise tarfile.ReadError("unexpected end of data")
                         sink.write(chunk)
                         remaining -= len(chunk)
-                    source_stream.read(tarfile.BLOCKSIZE)
+                    source_stream.seek(end)
                     sink.write(edited_header)
-                    position = offset + tarfile.BLOCKSIZE
+                    position = end
                 shutil.copyfileobj(source_stream, sink)
             output.seek(0)
             return cast(io.IOBase, output)
@@ -323,11 +339,13 @@ def prepare_tar_for_hydration(data: io.IOBase) -> io.IOBase:
             raise
 
 
-def prepare_tar_bytes_for_hydration(raw: bytes) -> bytes:
+def prepare_tar_bytes_for_hydration(
+    raw: bytes, *, omit_directories: Collection[Path] = ()
+) -> bytes:
     """Apply the stream hydration mode policy to a provider's validated TAR bytes."""
 
     with io.BytesIO(raw) as source:
-        with prepare_tar_for_hydration(source) as prepared:
+        with prepare_tar_for_hydration(source, omit_directories=omit_directories) as prepared:
             if prepared is source:
                 return raw
             return cast(bytes, prepared.read())

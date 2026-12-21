@@ -53,7 +53,7 @@ from ..errors import (
 )
 from ..files import FileEntry
 from ..manifest import Manifest
-from ..session import SandboxSession, SandboxSessionState
+from ..session import SandboxSession, SandboxSessionState, snapshot_lifecycle
 from ..session.base_sandbox_session import BaseSandboxSession
 from ..session.dependencies import Dependencies
 from ..session.manager import Instrumentation
@@ -913,7 +913,9 @@ class DockerSandboxSession(BaseSandboxSession):
             self._resume_workspace_probe_pending = False
 
         if result.ok():
+            # Docker also recovers the command working directory outside of start().
             self._mark_workspace_root_ready_from_probe()
+            self.state.workspace_root_ready = True
 
     @staticmethod
     def _coerce_exec_user(user: str | User | None) -> str | None:
@@ -1720,8 +1722,17 @@ class DockerSandboxSession(BaseSandboxSession):
                 retryable=retryable,
             ) from e
 
-    @redact_mount_error_data
+    async def _restore_snapshot_into_workspace_on_resume(self) -> None:
+        async with snapshot_lifecycle.workspace_archive_on_resume(
+            self, clear_workspace=False
+        ) as archive:
+            await self._hydrate_workspace(archive, clear_before_extract=True)
+
     async def hydrate_workspace(self, data: io.IOBase) -> None:
+        await self._hydrate_workspace(data, clear_before_extract=False)
+
+    @redact_mount_error_data
+    async def _hydrate_workspace(self, data: io.IOBase, *, clear_before_extract: bool) -> None:
         root = self._workspace_root_path()
         error_root = posix_path_for_error(root)
         with tempfile.TemporaryFile() as archive:
@@ -1761,6 +1772,9 @@ class DockerSandboxSession(BaseSandboxSession):
                 raise WorkspaceArchiveWriteError(path=error_root, cause=e) from e
 
             with prepared:
+                # Reject legacy archives containing mounted files before deleting live siblings.
+                if clear_before_extract:
+                    await self._clear_workspace_root_on_resume()
                 await self._exec_checked(
                     "mkdir",
                     "-p",

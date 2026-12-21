@@ -70,7 +70,7 @@ from agents.sandbox.sandboxes.docker import (
 from agents.sandbox.session import SandboxSession
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_COMMAND
-from agents.sandbox.snapshot import NoopSnapshot
+from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
 from agents.sandbox.types import ExecResult, Permissions
 
 
@@ -1898,6 +1898,50 @@ async def test_docker_hydrate_workspace_rejects_unsafe_tar_members(
         "reason": reason,
         "member": member_name,
     }
+
+
+@pytest.mark.asyncio
+async def test_docker_resume_validates_before_clearing_live_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "container" / "workspace"
+    remote = workspace / "data" / "report"
+    remote.parent.mkdir(parents=True)
+    remote.write_bytes(b"external")
+    local = workspace / "local"
+    local.write_bytes(b"live")
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        mount_strategy=DockerVolumeMountStrategy(driver="rclone"),
+    )
+    session = _HostBackedDockerSession(
+        host_root=tmp_path / "container",
+        manifest=Manifest(root="/workspace", entries={"data": mount}),
+    )
+    snapshot = LocalSnapshot(id="docker-snapshot", base_path=tmp_path / "snapshots")
+    session.state.snapshot = snapshot
+    await snapshot.persist(io.BytesIO(_tar_bytes("data/report")))
+
+    # Use the host-backed filesystem for cleanup and record only the final container stream.
+    extracted: list[str] = []
+
+    async def extract(*, cmd: list[str], stream: io.IOBase, error_path: Path) -> None:
+        assert not local.exists()
+        with tarfile.open(fileobj=stream) as tar:
+            extracted.extend(tar.getnames())
+
+    monkeypatch.setattr(session, "_stream_into_exec", extract)
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.start()
+    assert local.read_bytes() == b"live"
+    assert remote.read_bytes() == b"external"
+    assert not extracted
+
+    await snapshot.persist(io.BytesIO(_tar_bytes("restored")))
+    await session.start()
+    assert extracted == ["restored"]
+    assert remote.read_bytes() == b"external"
 
 
 @pytest.mark.asyncio

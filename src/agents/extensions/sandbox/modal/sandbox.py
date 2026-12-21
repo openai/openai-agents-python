@@ -58,7 +58,6 @@ from ....sandbox.manifest import Manifest
 from ....sandbox.session import (
     SandboxSession,
     SandboxSessionState,
-    manifest_ops,
     snapshot_lifecycle,
 )
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
@@ -81,7 +80,11 @@ from ....sandbox.session.pty_types import (
     resolve_pty_write_yield_time_ms,
 )
 from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
-from ....sandbox.session.tar_workspace import literal_tar_flags
+from ....sandbox.session.tar_workspace import (
+    literal_tar_flags,
+    reapply_after_tar_resume,
+    validate_workspace_tar_for_extraction,
+)
 from ....sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ....sandbox.types import ExecResult, ExposedPortEndpoint, User
 from ....sandbox.util.retry import (
@@ -94,10 +97,10 @@ from ....sandbox.util.retry import (
 from ....sandbox.util.tar_utils import (
     UnsafeTarMemberError,
     prepare_tar_bytes_for_hydration,
-    validate_tar_bytes,
 )
 from ....sandbox.workspace_paths import (
     coerce_posix_path,
+    linux_mount_path_identity,
     posix_path_as_path,
     posix_path_for_error,
     sandbox_path_str,
@@ -758,20 +761,24 @@ class ModalSandboxSession(BaseSandboxSession):
         )
         async with _override_modal_image_builder_version(self.state.image_builder_version):
             if self.state.sandbox_create_timeout_s is None:
-                self._sandbox = await create_coro
+                sandbox = await create_coro
             else:
-                self._sandbox = await asyncio.wait_for(
+                sandbox = await asyncio.wait_for(
                     create_coro, timeout=self.state.sandbox_create_timeout_s
                 )
 
-        # Persist sandbox id for future resume.
-        assert self._sandbox is not None
-        self.state.sandbox_id = self._sandbox.object_id
-        self.state.workspace_root_ready = False
+        self._set_new_sandbox(sandbox)
 
         assert self._image is not None
         self.state.image_id = self._image.object_id
         return False
+
+    def _set_new_sandbox(self, sandbox: modal.Sandbox, *, system_preserved: bool = False) -> None:
+        # A new sandbox has no live mount helpers, even when its image contains the workspace.
+        self._sandbox = sandbox
+        self.state.sandbox_id = sandbox.object_id
+        self.state.workspace_root_ready = False
+        self._set_start_state_preserved(False, system=system_preserved)
 
     async def snapshot_filesystem(self) -> str:
         """Snapshot the current sandbox filesystem and return the resulting Modal image ID.
@@ -1796,9 +1803,7 @@ class ModalSandboxSession(BaseSandboxSession):
         return refreshed
 
     def _modal_snapshot_plain_skip_relpaths(self, root: Path) -> set[Path]:
-        plain_skip = set(self.state.manifest.ephemeral_entry_paths())
-        if self._runtime_persist_workspace_skip_relpaths:
-            plain_skip.update(self._runtime_persist_workspace_skip_relpaths)
+        plain_skip = self._persist_workspace_skip_relpaths()
 
         mount_skip_rel_paths: set[Path] = set()
         for rel_path, artifact in self.state.manifest.iter_entries():
@@ -1872,15 +1877,19 @@ class ModalSandboxSession(BaseSandboxSession):
             return await self._hydrate_workspace_via_tar(io.BytesIO(raw))
         await self._restore_snapshot_filesystem_image(snapshot_id=snapshot_id, root=root)
 
+    async def _reapply_ephemeral_manifest_on_resume(self) -> None:
+        await reapply_after_tar_resume(self)
+
     async def _restore_snapshot_and_reapply_ephemeral_on_resume(self) -> None:
         if self.state.workspace_persistence != _WORKSPACE_PERSISTENCE_SNAPSHOT_DIRECTORY:
-            return await super()._restore_snapshot_and_reapply_ephemeral_on_resume()
+            await super()._restore_snapshot_and_reapply_ephemeral_on_resume()
+            return
 
         async with snapshot_lifecycle.workspace_archive_on_resume(self) as archive:
             restored = await self._hydrate_workspace_via_snapshot_directory(archive)
         if self.should_provision_manifest_accounts_on_resume():
             await self.provision_manifest_accounts()
-        await manifest_ops.reapply_except_retained_mounts(self, restored)
+        await reapply_after_tar_resume(self, restored=restored)
 
     async def _hydrate_workspace_via_snapshot_directory(
         self, data: io.IOBase
@@ -1969,8 +1978,7 @@ class ModalSandboxSession(BaseSandboxSession):
                 pass
             self._image = image
             self.state.image_id = snapshot_id
-            self._sandbox = sb
-            self.state.sandbox_id = sb.object_id
+            self._set_new_sandbox(sb, system_preserved=self._system_state_preserved_on_start())
 
         try:
             await asyncio.wait_for(
@@ -2053,13 +2061,14 @@ class ModalSandboxSession(BaseSandboxSession):
             ) from e
 
     def _snapshot_directory_mount_targets_to_restore(self, root: Path) -> list[tuple[Mount, Path]]:
+        root_identity = linux_mount_path_identity(root)
         mount_targets: list[tuple[Mount, Path]] = []
         for mount_entry, mount_path in self.state.manifest.mount_targets():
             if mount_entry.ephemeral:
                 continue
             if isinstance(mount_entry.mount_strategy, ModalCloudBucketMountStrategy):
                 continue
-            if mount_path != root and root not in mount_path.parents:
+            if not linux_mount_path_identity(mount_path).is_relative_to(root_identity):
                 continue
             mount_targets.append((mount_entry, mount_path))
         return mount_targets
@@ -2080,12 +2089,12 @@ class ModalSandboxSession(BaseSandboxSession):
             # member-type and link validation and still create it, so reject them
             # instead. The producing side already excludes these paths via
             # `_persist_workspace_skip_relpaths()`.
-            validate_tar_bytes(
+            if not validate_workspace_tar_for_extraction(
                 bytes(raw),
-                reject_rel_paths=self.state.manifest.ephemeral_persistence_paths()
+                protected=self.state.manifest.ephemeral_persistence_paths()
                 | self._mount_relpaths_within_workspace(),
-                allow_external_symlink_targets=False,
-            )
+            ):
+                return
         except UnsafeTarMemberError as e:
             raise WorkspaceArchiveWriteError(
                 path=root, context={"reason": e.reason, "member": e.member}, cause=e
@@ -2179,11 +2188,11 @@ class ModalSandboxClient(BaseSandboxClient[ModalSandboxClientOptions]):
         if workspace_persistence != _WORKSPACE_PERSISTENCE_SNAPSHOT_DIRECTORY:
             return
 
-        root = posix_path_as_path(coerce_posix_path(manifest.root))
+        root = linux_mount_path_identity(manifest.root)
         for mount_entry, mount_path in manifest.mount_targets():
             if not isinstance(mount_entry.mount_strategy, ModalCloudBucketMountStrategy):
                 continue
-            if mount_path == root or root in mount_path.parents:
+            if linux_mount_path_identity(mount_path).is_relative_to(root):
                 raise MountConfigError(
                     message=(
                         "snapshot_directory is not supported when a Modal cloud bucket mount "
