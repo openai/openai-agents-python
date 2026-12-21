@@ -365,6 +365,8 @@ async def test_deadline_and_request_bound() -> None:
     "content, options",
     [
         pytest.param("\x00" * 65536 + "🐍", {}, id="text"),
+        pytest.param("🐍" * 16384, {}, id="utf-8"),
+        pytest.param("\x00" * 12000, {}, id="json-escaping"),
         pytest.param([Part(raw=b"x" * 1024)] * 64, {}, id="parts"),
         pytest.param([Part(text="ok", metadata={"nested": ["x" * 1024] * 64})], {}, id="metadata"),
         pytest.param("ok", {"accepted_output_modes": ["x" * 1024] * 64}, id="modes"),
@@ -387,6 +389,44 @@ async def test_oversized_continuation_stops_before_preflight(
         assert error.value.reason == "request" and not error.value.outcome_unknown
         assert error.value.__context__ is None
         assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_continuation_size_before_discovery_and_after_context_inheritance() -> None:
+    calls = []
+    sizes = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "GET":
+            calls.append("card")
+            return httpx2.Response(200, json=MessageToDict(CARD))
+        method = json.loads(request.content)["method"]
+        calls.append(method)
+        if method == "GetTask":
+            return envelope(request, task())
+        sizes.append(len(request.content))
+        return envelope(request, {"task": task()})
+
+    async with (
+        httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http,
+        httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as card_http,
+    ):
+        client = A2AClient(
+            rpc_url=URL, card_url=URL + "/card", http_client=http, card_http_client=card_http
+        )
+        await client.continue_task("🐍", task_id="t", context_id="c")
+        exact = "🐍" + "x" * (65536 - sizes[0])
+        calls.clear()
+        await client.continue_task(exact, task_id="t", context_id="c")
+        assert sizes[-1] == 65536
+        assert calls == ["card", "GetTask", "card", "SendMessage"]
+
+        for context_id, expected in (("c", []), (None, ["card", "GetTask"])):
+            calls.clear()
+            with pytest.raises(A2AError, match="exceeds 64 KiB") as error:
+                await client.continue_task(exact + "x", task_id="t", context_id=context_id)
+            assert error.value.reason == "request" and not error.value.outcome_unknown
+            assert calls == expected
 
 
 @pytest.mark.asyncio
