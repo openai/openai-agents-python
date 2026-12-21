@@ -101,6 +101,33 @@ def test_plugin_exports() -> None:
         assert getattr(agents, name) is getattr(agents.plugins, name)
 
 
+def test_plugin_fields_follow_released_agent_fields() -> None:
+    from dataclasses import dataclass, fields, replace
+    from inspect import Parameter, signature
+
+    # Dataclass consumers rely on the existing field order even for subclasses.
+    for agent_type in (Agent, SandboxAgent):
+        params = signature(agent_type).parameters
+        assert params["plugins"].kind == Parameter.KEYWORD_ONLY
+        positional = [p.name for p in params.values() if p.kind == Parameter.POSITIONAL_OR_KEYWORD]
+        assert [f.name for f in fields(agent_type) if f.init] == [*positional, "plugins"]
+
+    @dataclass
+    class TeamAgent(SandboxAgent[None]):
+        def __post_init__(self) -> None:
+            super().__post_init__()
+            self.instructions = "team policy"
+
+    plugin = Plugin[None](name="team", version="1")
+    agent = TeamAgent(name="a", plugins=[plugin], run_as="sandbox")
+    assert agent.instructions == "team policy"
+    assert isinstance(agent, Agent)
+    assert replace(agent, name="b").plugins == (plugin,)
+    clone = agent.clone(plugins=())
+    assert isinstance(clone, TeamAgent) and clone.run_as == agent.run_as
+    assert not clone.plugins and agent.plugins == (plugin,)
+
+
 def test_plugin_api_and_installation_errors() -> None:
     with pytest.raises(PluginError, match="reader.*API 2"):
         Plugin(name="reader", version="0.2", api_version=PLUGIN_API_VERSION + 1)

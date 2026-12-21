@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .._config_coercion import coerce_pydantic_config
 from .._public_agent import get_public_agent
-from ..agent import Agent
+from ..agent import Agent, _AgentFields
 from ..run_context import RunContextWrapper, TContext
 from .capabilities import Capability
 from .capabilities.capabilities import Capabilities
@@ -29,13 +29,7 @@ if TYPE_CHECKING:
 
 
 @dataclass
-class SandboxAgent(Agent[TContext]):
-    """An `Agent` with sandbox-specific configuration.
-
-    Runtime transport details such as the sandbox client, client options, and live session are
-    provided at run time through `RunConfig(sandbox=...)`, not stored on the agent itself.
-    """
-
+class _SandboxAgentFields(_AgentFields[TContext]):
     default_manifest: Manifest | None = None
     """Default sandbox manifest for new sessions created by `Runner` sandbox execution.
 
@@ -62,6 +56,17 @@ class SandboxAgent(Agent[TContext]):
     _sandbox_capability_tools: list[Tool] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+
+
+# Dataclasses collect fields from bases in reverse order. Keep the existing
+# sandbox fields ahead of the keyword-only plugins field inherited from Agent.
+@dataclass
+class SandboxAgent(Agent[TContext], _SandboxAgentFields[TContext]):
+    """An `Agent` with sandbox-specific configuration.
+
+    Runtime transport details such as the sandbox client, client options, and live session are
+    provided at run time through `RunConfig(sandbox=...)`, not stored on the agent itself.
+    """
 
     if TYPE_CHECKING:
 
