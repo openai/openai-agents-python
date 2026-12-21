@@ -1,0 +1,11 @@
+[project]
+name = "demo-lookup"
+version = "1.0.0"
+description = "An independent lookup tool with app-supplied access checks."
+requires-python = ">=3.10"
+dependencies = ["openai-agents>=0.28,<0.29"]
+keywords = ["openai-agents", "tool", "lookup"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

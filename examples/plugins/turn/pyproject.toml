@@ -1,0 +1,14 @@
+[project]
+name = "demo-turn"
+version = "1.0.1"
+description = "Add model instructions for one turn of an Agents SDK run."
+requires-python = ">=3.10"
+dependencies = ["openai-agents>=0.28,<0.29"]
+keywords = ["openai-agents", "plugin", "instructions"]
+
+[project.entry-points."agents.plugins"]
+turn = "demo_turn:instruct_on"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

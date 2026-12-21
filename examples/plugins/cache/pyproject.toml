@@ -1,0 +1,14 @@
+[project]
+name = "openai-agents-read-cache"
+version = "1.0.0"
+description = "Cache app-selected, authorized reads in the OpenAI Agents SDK."
+requires-python = ">=3.10"
+dependencies = ["openai-agents>=0.28,<0.29"]
+keywords = ["openai-agents", "plugin", "cache"]
+
+[project.entry-points."agents.plugins"]
+read-cache = "openai_agents_read_cache:read_cache"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

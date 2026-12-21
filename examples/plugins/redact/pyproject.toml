@@ -1,0 +1,14 @@
+[project]
+name = "demo-redact"
+version = "1.0.0"
+description = "Mask a literal value across chunks of client text."
+requires-python = ">=3.10"
+dependencies = ["openai-agents>=0.28,<0.29"]
+keywords = ["openai-agents", "plugin", "redaction"]
+
+[project.entry-points."agents.plugins"]
+redact = "demo_redact:redact"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
