@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
+import uuid
 from collections.abc import Sequence
+from contextvars import ContextVar
 
-from ...logger import log_tool_action_error
+from ...logger import log_model_and_tool_action_error, log_tool_action_error
 from ..errors import OpName
 from .events import EventPayloadPolicy, SandboxSessionEvent, SandboxSessionFinishEvent
-from .sinks import ChainedSink, EventSink
+from .sinks import ChainedSink, EventSink, WorkspaceJsonlSink
 from .utils import _safe_decode
 
 logger = logging.getLogger(__name__)
+
+_sink_delivery: ContextVar[object | None] = ContextVar("sandbox_sink_delivery", default=None)
 
 
 class Instrumentation:
@@ -27,6 +32,29 @@ class Instrumentation:
         self.payload_policy = payload_policy if payload_policy is not None else EventPayloadPolicy()
         self.payload_policy_by_op = dict(payload_policy_by_op or {})
         self._tasks: set[asyncio.Task[None]] = set()
+        self._delivery_id = object()
+        self._workspace_tasks: dict[asyncio.Task[None], uuid.UUID] = {}
+
+    def _in_sink_delivery(self) -> bool:
+        return _sink_delivery.get() is self._delivery_id
+
+    def _pending_workspace_writes(self, session_id: uuid.UUID) -> list[asyncio.Future[None]]:
+        return [
+            task
+            for task, owner in self._workspace_tasks.items()
+            if owner == session_id and not task.done() and task is not asyncio.current_task()
+        ]
+
+    def _track_delivery(
+        self, task: asyncio.Task[None], sink: EventSink, event: SandboxSessionEvent
+    ) -> None:
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        # Application callbacks can wait for later events. Only the SDK workspace sink
+        # has a delivery lifecycle independent of shutdown notifications.
+        if isinstance(sink, WorkspaceJsonlSink):
+            self._workspace_tasks[task] = event.session_id
+            task.add_done_callback(self._workspace_tasks.pop)
 
     @property
     def sinks(self) -> list[EventSink]:
@@ -36,6 +64,16 @@ class Instrumentation:
         self._sinks.append(sink)
 
     async def emit(self, event: SandboxSessionEvent) -> None:
+        if not self._sinks:
+            return
+        # Inline handlers and tasks spawned during delivery share the same identity.
+        token = _sink_delivery.set(self._delivery_id)
+        try:
+            await self._emit(event)
+        finally:
+            _sink_delivery.reset(token)
+
+    async def _emit(self, event: SandboxSessionEvent) -> None:
         for sink in self._sinks:
             if isinstance(sink, ChainedSink):
                 for inner in sink.sinks:
@@ -43,7 +81,9 @@ class Instrumentation:
                     per_sink_event = self._apply_policy(event, policy)
                     # ChainedSink promises in-order delivery; ensure each sink completes
                     # before moving on, regardless of inner sink.mode.
-                    await self._deliver_chained(inner, per_sink_event)
+                    await self._invoke_sink(
+                        inner, per_sink_event, force_no_raise=inner.mode == "best_effort"
+                    )
             else:
                 policy = self._policy_for(event.op, sink)
                 per_sink_event = self._apply_policy(event, policy)
@@ -99,57 +139,27 @@ class Instrumentation:
         return out
 
     async def _deliver(self, sink: EventSink, event: SandboxSessionEvent) -> None:
-        async def _run() -> None:
-            await sink.handle(event)
-
         if sink.mode == "sync":
-            try:
-                await _run()
-            except Exception as exc:
-                self._handle_sink_error(sink, event, exc)
-        elif sink.mode == "async":
-            if sink.on_error == "raise":
-                await _run()
-                return
-
-            async def _task() -> None:
-                try:
-                    await _run()
-                except Exception as exc:
-                    self._handle_sink_error(sink, event, exc)
-
-            task = asyncio.create_task(_task())
-            # Track background deliveries so the task is kept alive and can be discarded once done.
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
-        elif sink.mode == "best_effort":
-
-            async def _task() -> None:
-                try:
-                    await _run()
-                except Exception as exc:
-                    self._handle_sink_error(sink, event, exc, force_no_raise=True)
-
-            task = asyncio.create_task(_task())
-            # Same bookkeeping as async mode, but failures are always swallowed after logging.
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+            await self._invoke_sink(sink, event)
+        elif sink.mode == "async" and sink.on_error == "raise":
+            await sink.handle(event)
+        elif sink.mode in ("async", "best_effort"):
+            delivery = self._invoke_sink(sink, event, force_no_raise=sink.mode == "best_effort")
+            self._track_delivery(asyncio.create_task(delivery), sink, event)
         else:
             raise AssertionError(f"unknown sink.mode: {sink.mode!r}")
 
-    async def _deliver_chained(self, sink: EventSink, event: SandboxSessionEvent) -> None:
-        """
-        Deliver an event to a sink as part of a ChainedSink group.
-
-        The ChainedSink contract is "run in order", which implies later sinks should not
-        observe side effects before earlier sinks complete. To uphold that, we always
-        await completion here (ignoring sink.mode scheduling).
-        """
+    async def _invoke_sink(
+        self, sink: EventSink, event: SandboxSessionEvent, *, force_no_raise: bool = False
+    ) -> None:
+        # Inline handlers can run during cleanup with an active model exception.
+        active_error = sys.exc_info()[0] is not None
         try:
             await sink.handle(event)
         except Exception as exc:
-            force_no_raise = sink.mode == "best_effort"
-            self._handle_sink_error(sink, event, exc, force_no_raise=force_no_raise)
+            self._handle_sink_error(
+                sink, event, exc, force_no_raise=force_no_raise, active_error=active_error
+            )
 
     def _handle_sink_error(
         self,
@@ -157,11 +167,15 @@ class Instrumentation:
         event: SandboxSessionEvent,
         exc: Exception,
         *,
-        force_no_raise: bool = False,
+        force_no_raise: bool,
+        active_error: bool,
     ) -> None:
         if force_no_raise or sink.on_error in ("log", "ignore"):
             if sink.on_error == "log":
-                log_tool_action_error(
+                log_error = (
+                    log_model_and_tool_action_error if active_error else log_tool_action_error
+                )
+                log_error(
                     logger,
                     "Sandbox event sink failed (ignored)",
                     exc,

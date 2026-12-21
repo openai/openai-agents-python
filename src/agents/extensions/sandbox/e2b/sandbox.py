@@ -22,20 +22,21 @@ import io
 import json
 import logging
 import shlex
+import sys
 import time
 import uuid
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, NoReturn, cast
+from typing import Any, Concatenate, Literal, NoReturn, ParamSpec, cast
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
-from ....logger import log_tool_action_warning
+from ....logger import log_model_and_tool_action_warning, log_tool_action_warning
 from ....sandbox._mount_security import redact_mount_error_data
 from ....sandbox.entries import Mount
 from ....sandbox.errors import (
@@ -64,6 +65,7 @@ from ....sandbox.session.pty_types import (
     PTY_PROCESSES_MAX,
     PTY_PROCESSES_WARNING,
     PtyExecUpdate,
+    _settle_pty_cleanup,
     allocate_pty_process_id,
     clamp_pty_yield_time_ms,
     process_id_to_prune_from_meta,
@@ -92,6 +94,8 @@ from ....sandbox.util.tar_utils import (
     prepare_tar_bytes_for_hydration,
 )
 from ....sandbox.workspace_paths import posix_path_for_error, sandbox_path_str
+
+_IOParams = ParamSpec("_IOParams")
 
 WorkspacePersistenceMode = Literal["tar", "snapshot"]
 E2BTimeoutAction = Literal["kill", "pause"]
@@ -717,6 +721,47 @@ class _E2BPtySize:
     cols: int
 
 
+@dataclass(frozen=True)
+class _CleanupTarget:
+    requested_start: int
+    restore_generation: int
+
+
+class _E2BCloseLock(asyncio.Lock):
+    """Let the task running aclose call shutdown without waiting on its own close."""
+
+    owner: asyncio.Task[object] | None = None
+    requested_start = 0
+    restore_generation = 0
+
+    def __init__(self, lifecycle_lock: asyncio.Lock) -> None:
+        super().__init__()
+        self._lifecycle_lock = lifecycle_lock
+
+    def target(self) -> _CleanupTarget:
+        # Stop and shutdown inside aclose belong to the original close request.
+        if self.owner is asyncio.current_task():
+            return self._owner_target
+        return _CleanupTarget(self.requested_start, self.restore_generation)
+
+    async def acquire(self) -> Literal[True]:
+        target = self.target()
+        await super().acquire()
+        try:
+            # Let an earlier shutdown finish pausing before any pre-stop hook can wake it.
+            async with self._lifecycle_lock:
+                self.owner = asyncio.current_task()
+                self._owner_target = target
+        except BaseException:
+            super().release()
+            raise
+        return True
+
+    def release(self) -> None:
+        self.owner = None
+        super().release()
+
+
 class E2BSandboxSession(BaseSandboxSession):
     """E2B-backed sandbox session implementation."""
 
@@ -736,6 +781,15 @@ class E2BSandboxSession(BaseSandboxSession):
     ) -> None:
         self.state = state
         self._sandbox = _as_sandbox_api(sandbox)
+        self._instrumentation: Instrumentation | None = None
+        self._pending_io: dict[asyncio.Future[None], _E2BSandboxAPI] = {}
+        self._lifecycle_lock = asyncio.Lock()
+        self._close_lock = _E2BCloseLock(self._lifecycle_lock)
+        self._aclose_lock = self._close_lock
+        self._pty_lifecycle_lock = asyncio.Lock()
+        self._startup_task: asyncio.Task[object] | None = None
+        self._entered_start = 0
+        self._release_action: Literal["pause", "deleted_pause", "kill"] | None = None
         self._workspace_root_ready = state.workspace_root_ready
         self._skip_next_workspace_root_mkdir = False
         self._pty_lock = asyncio.Lock()
@@ -783,6 +837,43 @@ class E2BSandboxSession(BaseSandboxSession):
     def _current_runtime_helper_cache_key(self) -> object | None:
         return self.state.sandbox_id
 
+    def _can_auto_resume(self) -> bool:
+        return self.state.auto_resume and self.state.on_timeout == "pause"
+
+    def _in_sink_delivery(self) -> bool:
+        return self._instrumentation is not None and self._instrumentation._in_sink_delivery()
+
+    def _invalidate_pause(self) -> None:
+        if self._release_action in ("pause", "deleted_pause") and self._can_auto_resume():
+            # A queued shutdown event must not revive an explicitly deleted sandbox.
+            if self._release_action == "deleted_pause" and self._in_sink_delivery():
+                raise RuntimeError("Cannot access a deleted E2B sandbox from an event sink.")
+            self._release_action = None
+
+    async def _workspace_io(
+        self,
+        operation: Callable[Concatenate[object, _IOParams], Awaitable[object]],
+        /,
+        *args: _IOParams.args,
+        **kwargs: _IOParams.kwargs,
+    ) -> object:
+        # A request can wake the workspace even if a pause began after it was sent.
+        sandbox = self._sandbox
+        self._invalidate_pause()
+        # Wait for the request itself, independently of the caller or observer's lifetime.
+        done: asyncio.Future[None] | None = None
+        if self.state.pause_on_exit and self._can_auto_resume():
+            done = asyncio.get_running_loop().create_future()
+            self._pending_io[done] = sandbox
+        try:
+            return await operation(sandbox, *args, **kwargs)
+        finally:
+            if done is not None:
+                self._pending_io.pop(done)
+                done.set_result(None)
+            if self._sandbox is sandbox and self._release_action == "pause":
+                self._invalidate_pause()
+
     async def _resolved_envs(self) -> dict[str, str]:
         manifest_envs = await self.state.manifest.environment.resolve()
         # Manifest envs take precedence over base envs supplied via client options.
@@ -801,8 +892,8 @@ class E2BSandboxSession(BaseSandboxSession):
         if path.as_posix() == "/":
             return
         try:
-            await _sandbox_make_dir(
-                self._sandbox,
+            await self._workspace_io(
+                _sandbox_make_dir,
                 sandbox_path_str(path),
                 request_timeout=self.state.timeouts.fast_op_s,
             )
@@ -817,8 +908,8 @@ class E2BSandboxSession(BaseSandboxSession):
         """Create the workspace root through the command API before using it as `cwd`."""
         root = self._workspace_root_path().as_posix()
         envs = await self._resolved_envs()
-        result = await _sandbox_run_command(
-            self._sandbox,
+        result = await self._workspace_io(
+            _sandbox_run_command,
             f"mkdir -p -- {shlex.quote(root)}",
             timeout=self.state.timeouts.fast_op_s,
             cwd="/",
@@ -849,6 +940,28 @@ class E2BSandboxSession(BaseSandboxSession):
         super()._mark_workspace_root_ready_from_probe()
         self._workspace_root_ready = True
 
+    @asynccontextmanager
+    async def _start_request(self) -> AsyncIterator[int]:
+        # Preserve request order, but only supersede cleanup when startup actually enters.
+        self._close_lock.requested_start += 1
+        request = self._close_lock.requested_start
+        async with self._lifecycle_lock:
+            yield request
+
+    async def start(self) -> None:
+        async with self._start_request() as request:
+            await self._start_locked(request)
+
+    async def _start_locked(self, request: int) -> None:
+        self._entered_start = request
+        # Workspace setup can auto-resume a paused handle, even if startup later fails.
+        self._release_action = None
+        self._startup_task = asyncio.current_task()
+        try:
+            await super().start()
+        finally:
+            self._startup_task = None
+
     async def _prepare_backend_workspace(self) -> None:
         try:
             preserved = self._workspace_state_preserved_on_start()
@@ -874,43 +987,126 @@ class E2BSandboxSession(BaseSandboxSession):
     async def _after_start_failed(self) -> None:
         self._skip_next_workspace_root_mkdir = False
 
-    async def _shutdown_backend(self) -> None:
-        # Best-effort kill of the remote sandbox.
+    def _owns_target(self, target: _CleanupTarget) -> bool:
+        # Follow earlier startup work through native restoration, even if setup then fails.
+        return (
+            self._entered_start <= target.requested_start
+            and self._close_lock.restore_generation == target.restore_generation
+        )
+
+    async def stop(self) -> None:
+        # Repeating snapshot commands after a successful pause can wake the sandbox again.
+        target = self._close_lock.target()
+        async with self._lifecycle_lock:
+            if self._owns_target(target) and self._release_action is None:
+                self._stop_target = target
+                await super().stop()
+
+    async def _persist_snapshot(self) -> None:
+        # A separate restore can complete while stop waits for PTY termination.
+        if self._owns_target(self._stop_target) and self._release_action is None:
+            await super()._persist_snapshot()
+
+    async def shutdown(self) -> None:
+        await self._shutdown(deleting=False)
+
+    @redact_mount_error_data
+    async def _shutdown(self, *, deleting: bool) -> None:
+        target = self._close_lock.target()
+        close_lock = self._close_lock
+        instrumentation = self._instrumentation
+        while True:
+            active_close = (
+                close_lock
+                if close_lock.locked() and close_lock.owner is not asyncio.current_task()
+                else None
+            )
+            async with (
+                active_close or nullcontext(),
+                self._lifecycle_lock,
+                self._pty_lifecycle_lock,
+            ):
+                if not self._owns_target(target):
+                    return
+                if self._release_action is None:
+                    await self._drain_pty_processes()
+                    # Native snapshot hydration can replace the sandbox during PTY cleanup.
+                    if not self._owns_target(target):
+                        return
+                pending: list[asyncio.Future[None]] = []
+                if self.state.pause_on_exit and self._can_auto_resume():
+                    if instrumentation is not None:
+                        pending = instrumentation._pending_workspace_writes(self.state.session_id)
+                    if deleting:
+                        pending.extend(
+                            done
+                            for done, handle in self._pending_io.items()
+                            if handle is self._sandbox
+                        )
+                if not pending:
+                    if self._release_action is not None:
+                        if deleting and self._release_action == "pause":
+                            self._release_action = "deleted_pause"
+                        return
+                    released = await self._release_sandbox(self._sandbox, deleting=deleting)
+                    # Application traffic can wake the sandbox before the pause response.
+                    # Recheck pending requests only after a successful, invalidated release.
+                    if deleting and released and self._release_action is None:
+                        continue
+                    return
+            # Wait outside the locks without propagating cancellation to the sink.
+            await asyncio.wait(pending)
+
+    async def _release_sandbox(self, sandbox: _E2BSandboxAPI, *, deleting: bool) -> bool:
+        sandbox_id = self.state.sandbox_id
+        pause_on_exit = self.state.pause_on_exit
+        # A provider exception during cleanup can chain an active model failure.
+        warn = (
+            log_model_and_tool_action_warning
+            if sys.exc_info()[0] is not None
+            else log_tool_action_warning
+        )
+
         def diagnostic_extra() -> dict[str, object]:
             return {
-                "sandbox_id": self.state.sandbox_id,
-                "pause_on_exit": self.state.pause_on_exit,
+                "sandbox_id": sandbox_id,
+                "pause_on_exit": pause_on_exit,
             }
 
-        try:
-            if self.state.pause_on_exit:
-                await _sandbox_pause(self._sandbox)
-            else:
-                await _sandbox_kill(self._sandbox)
-        except Exception as e:
-            if self.state.pause_on_exit:
-                log_tool_action_warning(
+        if pause_on_exit:
+            # The lifecycle lock excludes other releases. Let I/O invalidate this pause even
+            # if the provider has suspended the sandbox but has not yet replied.
+            self._release_action = "deleted_pause" if deleting else "pause"
+            try:
+                await _sandbox_pause(sandbox)
+                return True
+            except BaseException as e:
+                self._release_action = None
+                if not isinstance(e, Exception):
+                    raise
+                warn(
                     logger,
                     "Failed to pause E2B sandbox on shutdown; falling back to kill.",
                     e,
                     diagnostic_extra=diagnostic_extra,
                 )
-                try:
-                    await _sandbox_kill(self._sandbox)
-                except Exception as kill_exc:
-                    log_tool_action_warning(
-                        logger,
-                        "Failed to kill E2B sandbox after pause fallback failure.",
-                        kill_exc,
-                        diagnostic_extra=diagnostic_extra,
-                    )
-            else:
-                log_tool_action_warning(
-                    logger,
-                    "Failed to kill E2B sandbox on shutdown.",
-                    e,
-                    diagnostic_extra=diagnostic_extra,
-                )
+
+        try:
+            await _sandbox_kill(sandbox)
+        except Exception as e:
+            warn(
+                logger,
+                "Failed to kill E2B sandbox after pause fallback failure."
+                if pause_on_exit
+                else "Failed to kill E2B sandbox on shutdown.",
+                e,
+                diagnostic_extra=diagnostic_extra,
+            )
+            return False
+        # A late provider response cannot settle a deletion of a replacement sandbox.
+        if sandbox is self._sandbox:
+            self._release_action = "kill"
+        return True
 
     async def _exec_internal(
         self,
@@ -934,8 +1130,8 @@ class E2BSandboxSession(BaseSandboxSession):
         command_exit_exc = _import_command_exit_exception()
 
         try:
-            result = await _sandbox_run_command(
-                self._sandbox,
+            result = await self._workspace_io(
+                _sandbox_run_command,
                 cmd_str,
                 timeout=exec_timeout,
                 cwd=cwd,
@@ -978,6 +1174,35 @@ class E2BSandboxSession(BaseSandboxSession):
         yield_time_s: float | None = None,
         max_output_tokens: int | None = None,
     ) -> PtyExecUpdate:
+        # Manifest entries can launch processes while start holds the lifecycle lock.
+        # Wait for registration before shutdown, but collect output independently.
+        async with self._pty_lifecycle_lock:
+            process_id, entry = await self._start_pty_process(
+                *command, timeout=timeout, shell=shell, user=user, tty=tty
+            )
+
+        yield_time_ms = 10_000 if yield_time_s is None else int(yield_time_s * 1000)
+        output, original_token_count, output_closed = await self._collect_pty_output(
+            entry=entry,
+            yield_time_ms=clamp_pty_yield_time_ms(yield_time_ms),
+            max_output_tokens=max_output_tokens,
+        )
+        return await self._finalize_pty_update(
+            process_id=process_id,
+            entry=entry,
+            output=output,
+            original_token_count=original_token_count,
+            output_closed=output_closed,
+        )
+
+    async def _start_pty_process(
+        self,
+        *command: str | Path,
+        timeout: float | None,
+        shell: bool | list[str],
+        user: str | User | None,
+        tty: bool,
+    ) -> tuple[int, _E2BPtyProcessEntry]:
         sanitized_command = self._prepare_exec_command(*command, shell=shell, user=user)
         command_text = shlex.join(str(part) for part in sanitized_command)
         envs = await self._resolved_envs()
@@ -1006,6 +1231,8 @@ class E2BSandboxSession(BaseSandboxSession):
         process_id = 0
         process_count = 0
         try:
+            # PTY registration already excludes shutdown until the handle is published.
+            self._invalidate_pause()
             if tty:
                 handle = await self._sandbox.pty.create(
                     size=_E2BPtySize(rows=24, cols=80),
@@ -1040,13 +1267,15 @@ class E2BSandboxSession(BaseSandboxSession):
                 self._pty_processes[process_id] = entry
                 process_count = len(self._pty_processes)
                 registered = True
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as cancellation:
             if not registered and entry.handle is not None:
-                await self._terminate_pty_entry(entry)
+                await _settle_pty_cleanup(
+                    self._terminate_pty_entry(entry), initial_cancellation=cancellation
+                )
             raise
         except Exception as e:
             if not registered and entry.handle is not None:
-                await self._terminate_pty_entry(entry)
+                await _settle_pty_cleanup(self._terminate_pty_entry(entry))
             if isinstance(e, ExecTransportError):
                 raise
             _raise_e2b_exec_error(
@@ -1057,7 +1286,7 @@ class E2BSandboxSession(BaseSandboxSession):
             )
 
         if pruned_entry is not None:
-            await self._terminate_pty_entry(pruned_entry)
+            await _settle_pty_cleanup(self._terminate_pty_entry(pruned_entry))
 
         if process_count >= PTY_PROCESSES_WARNING:
             logger.warning(
@@ -1065,19 +1294,7 @@ class E2BSandboxSession(BaseSandboxSession):
                 process_count,
             )
 
-        yield_time_ms = 10_000 if yield_time_s is None else int(yield_time_s * 1000)
-        output, original_token_count, output_closed = await self._collect_pty_output(
-            entry=entry,
-            yield_time_ms=clamp_pty_yield_time_ms(yield_time_ms),
-            max_output_tokens=max_output_tokens,
-        )
-        return await self._finalize_pty_update(
-            process_id=process_id,
-            entry=entry,
-            output=output,
-            original_token_count=original_token_count,
-            output_closed=output_closed,
-        )
+        return process_id, entry
 
     async def pty_write_stdin(
         self,
@@ -1087,20 +1304,23 @@ class E2BSandboxSession(BaseSandboxSession):
         yield_time_s: float | None = None,
         max_output_tokens: int | None = None,
     ) -> PtyExecUpdate:
-        async with self._pty_lock:
-            entry = self._resolve_pty_session_entry(
-                pty_processes=self._pty_processes,
-                session_id=session_id,
-            )
+        # Protect the handle through input delivery, without delaying cleanup for output.
+        async with self._pty_lifecycle_lock:
+            async with self._pty_lock:
+                entry = self._resolve_pty_session_entry(
+                    pty_processes=self._pty_processes,
+                    session_id=session_id,
+                )
 
+            if chars:
+                if not entry.tty:
+                    raise RuntimeError("stdin is not available for this process")
+                await self._sandbox.pty.send_stdin(
+                    cast(Any, entry.handle).pid,
+                    chars.encode("utf-8"),
+                    request_timeout=self.state.timeouts.fast_op_s,
+                )
         if chars:
-            if not entry.tty:
-                raise RuntimeError("stdin is not available for this process")
-            await self._sandbox.pty.send_stdin(
-                cast(Any, entry.handle).pid,
-                chars.encode("utf-8"),
-                request_timeout=self.state.timeouts.fast_op_s,
-            )
             await asyncio.sleep(0.1)
 
         yield_time_ms = 250 if yield_time_s is None else int(yield_time_s * 1000)
@@ -1121,13 +1341,23 @@ class E2BSandboxSession(BaseSandboxSession):
         )
 
     async def pty_terminate_all(self) -> None:
+        # Keep shutdown behind a detached batch until all its waiters have settled.
+        async with self._pty_lifecycle_lock:
+            await self._drain_pty_processes()
+
+    async def _drain_pty_processes(self) -> None:
         async with self._pty_lock:
             entries = list(self._pty_processes.values())
             self._pty_processes.clear()
             self._reserved_pty_process_ids.clear()
 
-        for entry in entries:
-            await self._terminate_pty_entry(entry)
+        async def terminate_entries() -> None:
+            for entry in entries:
+                await self._terminate_pty_entry(entry)
+
+        if entries:
+            # Finish the detached batch before propagating cancellation to the caller.
+            await _settle_pty_cleanup(terminate_entries())
 
     async def _read_for_availability(
         self, path: Path, *, user: str | User | None = None
@@ -1140,8 +1370,8 @@ class E2BSandboxSession(BaseSandboxSession):
     async def _read_bounded(self, path: Path, *, max_bytes: int) -> bytes:
         workspace_path = await self._validate_path_access(path)
         try:
-            stream = await _sandbox_read_file(
-                self._sandbox, sandbox_path_str(workspace_path), format="stream"
+            stream = await self._workspace_io(
+                _sandbox_read_file, sandbox_path_str(workspace_path), format="stream"
             )
             async with cast(Any, stream) as chunks:
                 return await collect_bounded(chunks, max_bytes)
@@ -1160,8 +1390,8 @@ class E2BSandboxSession(BaseSandboxSession):
         not_found_error_types = _e2b_not_found_error_types()
 
         try:
-            content = await _sandbox_read_file(
-                self._sandbox, sandbox_path_str(workspace_path), format="bytes"
+            content = await self._workspace_io(
+                _sandbox_read_file, sandbox_path_str(workspace_path), format="bytes"
             )
             if isinstance(content, bytes | bytearray):
                 data = bytes(content)
@@ -1242,8 +1472,8 @@ class E2BSandboxSession(BaseSandboxSession):
         workspace_path = await self._validate_path_access(path, for_write=True)
 
         try:
-            await _sandbox_write_file(
-                self._sandbox,
+            await self._workspace_io(
+                _sandbox_write_file,
                 sandbox_path_str(workspace_path),
                 bytes(payload),
                 request_timeout=self.state.timeouts.file_upload_s,
@@ -1256,8 +1486,8 @@ class E2BSandboxSession(BaseSandboxSession):
             return False
         try:
             return bool(
-                await _sandbox_is_running(
-                    self._sandbox,
+                await self._workspace_io(
+                    _sandbox_is_running,
                     request_timeout=self.state.timeouts.keepalive_s,
                 )
             )
@@ -1387,13 +1617,11 @@ class E2BSandboxSession(BaseSandboxSession):
             return None
 
     async def _terminate_pty_entry(self, entry: _E2BPtyProcessEntry) -> None:
-        if self._entry_exit_code(entry) is not None:
-            return
-
+        # An exit code can arrive before the provider finishes streaming output.
         wait_task = entry.wait_task
 
         kill = getattr(entry.handle, "kill", None)
-        if callable(kill):
+        if self._entry_exit_code(entry) is None and callable(kill):
             try:
                 await kill()
             except Exception:
@@ -1403,6 +1631,14 @@ class E2BSandboxSession(BaseSandboxSession):
             if not wait_task.done():
                 wait_task.cancel()
             await asyncio.gather(wait_task, return_exceptions=True)
+
+        # E2B starts its own stream reader before the first stdin write or SDK waiter.
+        disconnect = getattr(entry.handle, "disconnect", None)
+        if callable(disconnect):
+            try:
+                await disconnect()
+            except Exception:
+                pass
 
     async def _restore_snapshot_into_workspace_on_resume(self) -> None:
         if self._mount_relpaths_within_workspace():
@@ -1430,8 +1666,8 @@ class E2BSandboxSession(BaseSandboxSession):
         error_root = posix_path_for_error(self._workspace_root_path())
         try:
             envs = await self._resolved_envs()
-            result = await _sandbox_run_command(
-                self._sandbox,
+            result = await self._workspace_io(
+                _sandbox_run_command,
                 tar_cmd,
                 timeout=self.state.timeouts.snapshot_tar_s,
                 cwd="/",
@@ -1689,6 +1925,9 @@ class E2BSandboxSession(BaseSandboxSession):
                     mcp=self.state.mcp,
                 )
                 self._sandbox = _as_sandbox_api(sandbox)
+                self._release_action = None
+                if asyncio.current_task() is not self._startup_task:
+                    self._close_lock.restore_generation += 1
                 self.state.sandbox_id = str(_sandbox_id(sandbox))
                 # The image has a usable root, but a reconnect must rebuild its live helpers.
                 if self.state.manifest.mount_targets():
@@ -1731,14 +1970,14 @@ class E2BSandboxSession(BaseSandboxSession):
                 await self._clear_workspace_root_on_resume()
             await self._ensure_workspace_root()
             envs = await self._resolved_envs()
-            await _sandbox_write_file(
-                self._sandbox,
+            await self._workspace_io(
+                _sandbox_write_file,
                 tar_path,
                 bytes(raw),
                 request_timeout=self.state.timeouts.file_upload_s,
             )
-            result = await _sandbox_run_command(
-                self._sandbox,
+            result = await self._workspace_io(
+                _sandbox_run_command,
                 f"tar -C {shlex.quote(root.as_posix())} -xf {shlex.quote(tar_path)}",
                 timeout=self.state.timeouts.snapshot_tar_s,
                 cwd="/",
@@ -1762,8 +2001,8 @@ class E2BSandboxSession(BaseSandboxSession):
         finally:
             try:
                 envs = await self._resolved_envs()
-                await _sandbox_run_command(
-                    self._sandbox,
+                await self._workspace_io(
+                    _sandbox_run_command,
                     f"rm -f -- {shlex.quote(tar_path)}",
                     timeout=self.state.timeouts.cleanup_s,
                     cwd="/",
@@ -1771,6 +2010,40 @@ class E2BSandboxSession(BaseSandboxSession):
                 )
             except Exception:
                 pass
+
+
+class _E2BSandboxSessionWrapper(SandboxSession):
+    async def start(self) -> None:
+        # Register before an inline sink can suspend the public start operation.
+        inner = cast(E2BSandboxSession, self._inner)
+        async with inner._start_request() as request:
+            await self._annotate(
+                op="start", start_data=None, run=lambda: inner._start_locked(request)
+            )
+
+    @redact_mount_error_data
+    async def aclose(self) -> None:
+        # Keep the provider and dependency cleanup together, but let delete retry an
+        # interrupted pause even if a background observer is still waiting for finish.
+        lock = cast(E2BSandboxSession, self._inner)._close_lock
+        await lock.acquire()
+        try:
+            await BaseSandboxSession._aclose_impl(self)
+        finally:
+            lock.release()
+            await self._instrumentation.flush()
+
+    async def stop(self) -> None:
+        await self._run_cleanup(super().stop)
+
+    async def shutdown(self) -> None:
+        await self._run_cleanup(super().shutdown)
+
+    async def _run_cleanup(self, operation: Callable[[], Awaitable[None]]) -> None:
+        # Serialize before emitting start so both events belong to the same cleanup target.
+        lock = cast(E2BSandboxSession, self._inner)._close_lock
+        async with lock if lock.owner is not asyncio.current_task() else nullcontext():
+            await operation()
 
 
 class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
@@ -1787,6 +2060,13 @@ class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
             instrumentation if instrumentation is not None else Instrumentation()
         )
         self._dependencies = dependencies
+
+    def _wrap_e2b_session(self, inner: E2BSandboxSession) -> SandboxSession:
+        session = _E2BSandboxSessionWrapper(
+            inner, instrumentation=self._instrumentation, dependencies=self._resolve_dependencies()
+        )
+        inner._instrumentation = self._instrumentation
+        return session
 
     @redact_mount_error_data
     async def create(
@@ -1863,12 +2143,13 @@ class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
             exposed_ports=options.exposed_ports,
         )
         inner = E2BSandboxSession.from_state(state, sandbox=sandbox)
-        return self._wrap_session(inner, instrumentation=self._instrumentation)
+        return self._wrap_e2b_session(inner)
 
     async def delete(self, session: SandboxSession) -> SandboxSession:
         inner = session._inner
         if not isinstance(inner, E2BSandboxSession):
             raise TypeError("E2BSandboxClient.delete expects an E2BSandboxSession")
+        await inner._shutdown(deleting=True)
         return session
 
     @redact_mount_error_data
@@ -1939,7 +2220,7 @@ class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
 
         inner = E2BSandboxSession.from_state(state, sandbox=sandbox)
         inner._set_start_state_preserved(reconnected, system=reconnected)
-        return self._wrap_session(inner, instrumentation=self._instrumentation)
+        return self._wrap_e2b_session(inner)
 
     def deserialize_session_state(self, payload: dict[str, object]) -> SandboxSessionState:
         return self._deserialize_session_state_payload(payload, E2BSandboxSessionState)

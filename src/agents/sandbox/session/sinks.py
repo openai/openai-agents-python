@@ -27,16 +27,10 @@ def _unwrap_session_wrapper(session: BaseSandboxSession) -> BaseSandboxSession:
     unwrap to the underlying session to avoid recursive event loops.
     """
 
-    # Avoid importing session.sandbox_session.SandboxSession here
-    # (would create a dependency cycle).
-    cls = type(session)
-    if not (
-        cls.__name__ == "SandboxSession"
-        and cls.__module__ == "agents.sandbox.session.sandbox_session"
-    ):
-        return session
-    inner = getattr(session, "_inner", None)
-    return inner if isinstance(inner, BaseSandboxSession) else session
+    # Import at binding time to avoid a module-level dependency cycle.
+    from .sandbox_session import SandboxSession
+
+    return session._inner if isinstance(session, SandboxSession) else session
 
 
 class EventSink(abc.ABC):
