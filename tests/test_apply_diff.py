@@ -171,6 +171,35 @@ def test_apply_diff_stacked_anchors_narrow_to_the_named_block() -> None:
     )
 
 
+def test_apply_diff_rejects_ambiguous_repeated_anchor_between_hunks() -> None:
+    source = (
+        "def run():\n    return 1\n"
+        "def setup():\n    return 2\n"
+        "def other():\n    return 1\n"
+        "def run():\n    return 1\n"
+    )
+    first = "@@ def setup():\n-    return 2\n+    return 3\n"
+    change = "-    return 1\n+    return 4"
+
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, first + "@@ def run():\n" + change)
+
+    # Including the declaration in the context identifies the intended function.
+    assert apply_diff(source, first + "@@\n def run():\n" + change) == (
+        "def run():\n    return 1\n"
+        "def setup():\n    return 3\n"
+        "def other():\n    return 1\n"
+        "def run():\n    return 4\n"
+    )
+
+
+@pytest.mark.parametrize("later", ["c", "  b"], ids=["no-match", "weaker-match"])
+def test_apply_diff_reuses_prior_anchor_when_its_context_is_stronger(later: str) -> None:
+    source = f"group\na\nb\ngroup\n{later}"
+    diff = "@@ group\n-a\n+A\n@@ group\n-b\n+B"
+    assert apply_diff(source, diff) == f"group\nA\nB\ngroup\n{later}"
+
+
 def test_apply_diff_single_anchor_stays_advisory_when_unmatched() -> None:
     """A single unmatched anchor keeps its established context fallback."""
     input_text = "a\nb\n"
