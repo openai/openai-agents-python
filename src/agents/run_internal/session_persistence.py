@@ -12,20 +12,25 @@ import inspect
 import json
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any, cast
 
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 
 from .. import _debug
 from .._tool_identity import get_hosted_mcp_approval_request_identity
+from .._tool_invocation import tool_output_identity
 from ..agent import Agent
 from ..exceptions import UserError
 from ..items import (
+    CompactionItem,
     HandoffOutputItem,
     InputItem,
     ItemHelpers,
     MCPApprovalResponseItem,
+    MessageOutputItem,
     ModelResponse,
+    ReasoningItem,
     RunItem,
     ToolCallItem,
     ToolCallOutputItem,
@@ -69,6 +74,7 @@ from .items import (
     NestedHistoryOwnedItem,
     NestedHistoryOwnedItemRef,
     ReasoningItemIdPolicy,
+    _dedupe_key,
     apply_reasoning_item_id_policy,
     copy_input_items,
     deduplicate_input_items_preferring_latest,
@@ -82,6 +88,7 @@ from .items import (
     order_current_turn_tool_outputs,
     reconcile_nested_history_owned_input_after_rewrite,
     run_item_to_input_item,
+    run_items_to_input_items,
     strip_internal_input_item_metadata,
 )
 from .oai_conversation import OpenAIServerConversationTracker
@@ -748,6 +755,72 @@ def resumed_failure_items(
     return public_items + boundary.pending_items(run_state._generated_items, public_items)
 
 
+def _handoff_model_prefix(
+    turn_result: SingleStepResult, response_items: Sequence[RunItem]
+) -> list[RunItem]:
+    """Apply an explicit input_items selection to tools already present at the pause."""
+    # Older checkpoints can store local outputs separately from their processed calls.
+    # Match unmarked items by replay identity, including the expected typed output.
+    current_keys = {nested_history_run_item_occurrence_key(item) for item in response_items} - {
+        None
+    }
+    current = run_items_to_input_items(response_items)
+
+    def response_identity(item: TResponseInputItem) -> tuple[str, object] | None:
+        identity = _dedupe_key(item)
+        if identity is None:
+            return None
+        # Only program results can repeat under the same call ID across turns.
+        return identity, item.get("id") if item.get("type") == "program_output" else None
+
+    current_ids = {response_identity(item) for item in current} - {None}
+    current_requests = {_held_pair_identity(item) for item in current} - {None}
+
+    selected = run_items_to_input_items(turn_result.new_step_items)
+    selected_ids = {_dedupe_key(item) for item in selected} - {None}
+    selected_outputs = {tool_output_identity(item) for item in selected} - {None}
+    excluded: set[int] = set()
+    requests: dict[int, TResponseInputItem] = {}
+    for index, item in enumerate(turn_result.pre_step_items):
+        if isinstance(item, (InputItem, MessageOutputItem, CompactionItem, ReasoningItem)):
+            continue
+        key = nested_history_run_item_occurrence_key(item)
+        if key is not None and key not in current_keys:
+            continue
+        payload = run_item_to_input_item(item)
+        if payload is None:
+            continue
+        if (
+            key is None
+            and response_identity(payload) not in current_ids
+            and tool_output_identity(payload) not in current_requests
+        ):
+            continue
+
+        # Keep local requests only for selected outputs. Let replay resolve active
+        # parent programs and server searches, which may have no call ID.
+        excluded.add(index)
+        if _dedupe_key(payload) not in selected_ids and (
+            _held_pair_identity(payload) in selected_outputs
+            or payload.get("type") in ("program", "tool_search_call")
+        ):
+            requests[index] = payload
+
+    # Leave the callback's original prefix intact for deferred session redaction.
+    required = _held_items_safe_to_settle(list(requests.values()), turn_result.new_step_items, None)
+    retained = {id(item) for item in required}
+    excluded.difference_update(index for index, item in requests.items() if id(item) in retained)
+    prefix: list[RunItem] = []
+    for index, item in enumerate(turn_result.pre_step_items):
+        if index not in excluded:
+            prefix.append(item)
+            continue
+        # Reasoning belongs to the immediately following model item.
+        while prefix and isinstance(prefix[-1], ReasoningItem):
+            prefix.pop()
+    return prefix
+
+
 def resumed_turn_items(
     turn_result: SingleStepResult, session_items: list[RunItem], run_state: RunState
 ) -> tuple[list[RunItem], list[RunItem], list[RunItem]]:
@@ -757,7 +830,11 @@ def resumed_turn_items(
     for index, output in enumerate(turn_result.model_response.output):
         if (call_id := extract_tool_call_id(output)) is not None:
             call_positions.setdefault(call_id, index)
-    generated_items = list(turn_result.pre_step_items) + list(turn_result.new_step_items)
+    if turn_result.handoff_input_filtered and turn_result.session_step_items is not None:
+        pre_step_items = _handoff_model_prefix(turn_result, boundary.items)
+    else:
+        pre_step_items = turn_result.pre_step_items
+    generated_items = pre_step_items + turn_result.new_step_items
     # A handoff may filter model history, so locate its remaining response anchors again.
     generated_output_start = _identity_sequence_start(generated_items, boundary.processed_items)
     session_output_start = boundary.session_output_start
@@ -797,6 +874,12 @@ def update_run_state_after_resume(
         # "run again". Normalizing here, before the fallible Session append, lets the existing
         # pending-write checkpoint carry the handoff batch without a new persisted step type.
         run_state._current_agent = next_step.new_agent
+        if turn_result.handoff_input_filtered and run_state._last_processed_response is not None:
+            # The filter has committed the model history. Keep the tool bindings for
+            # checkpoint validation, but leave no source items for a retry to merge.
+            run_state._last_processed_response = replace(
+                run_state._last_processed_response, new_items=[]
+            )
         next_step = NextStepRunAgain()
     run_state._current_step = next_step  # type: ignore[assignment]
     run_state._retain_history(generated_items, session_items)

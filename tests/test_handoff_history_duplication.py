@@ -22,6 +22,8 @@ from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 
 from agents import (
     Agent,
+    GuardrailFunctionOutput,
+    ProgrammaticToolCallingTool,
     RunConfig,
     RunContextWrapper,
     RunHooks,
@@ -30,6 +32,7 @@ from agents import (
     function_tool,
     handoff,
 )
+from agents.decorators import output_guardrail
 from agents.extensions.handoff_filters import remove_all_tools
 from agents.handoffs import (
     HandoffInputData,
@@ -51,6 +54,7 @@ from agents.items import (
     ToolApprovalItem,
     ToolCallItem,
     ToolCallOutputItem,
+    ToolSearchOutputItem,
     TResponseInputItem,
 )
 from agents.models.chatcmpl_converter import Converter
@@ -65,8 +69,10 @@ from agents.run_internal.session_persistence import (
 )
 from agents.testing import ScriptedModel
 
+from .deferred_session_writes.helpers import _FailingResumeSession
 from .model_test_helpers import get_exact_output_stream_step
 from .test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
+from .utils.run_cancellation import ConfirmationDesk
 from .utils.simple_session import SimpleListSession
 
 
@@ -2463,3 +2469,343 @@ def test_second_pass_nesting_keeps_empty_turns_provider_valid() -> None:
     messages = Converter.items_to_messages(cast(Any, transcript))
     assert [message["role"] for message in messages] == ["user", "assistant", "user"]
     assert messages[1].get("content") == ""
+
+
+def _completed_search(
+    search_id: str | None,
+) -> tuple[ResponseToolSearchCall, ResponseToolSearchOutputItem]:
+    return (
+        ResponseToolSearchCall(
+            id="search_call",
+            call_id=search_id,
+            arguments={"query": "profile"},
+            execution="server",
+            status="completed",
+            type="tool_search_call",
+        ),
+        ResponseToolSearchOutputItem(
+            id="search_output",
+            call_id=search_id,
+            tools=[],
+            execution="server",
+            status="completed",
+            type="tool_search_output",
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "streamed, resume, selected",
+    [
+        pytest.param(False, None, None, id="uninterrupted"),
+        pytest.param(False, "memory", None, id="approval"),
+        pytest.param(False, "legacy", None, id="legacy-later-turn"),
+        pytest.param(True, "json", None, id="streamed-round-trip"),
+        pytest.param(False, "memory", "confirm", id="selected-local-output"),
+        pytest.param(False, "memory", "search", id="selected-search-output"),
+        pytest.param(False, "memory", "anonymous", id="anonymous-search-output"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_handoff_current_turn_filter(
+    streamed: bool, resume: str | None, selected: str | None
+) -> None:
+    """A sibling approval must not move this turn's lookup into earlier model history."""
+
+    @function_tool(needs_approval=resume is not None)
+    def confirm() -> str:
+        return "confirmed"
+
+    @function_tool
+    def lookup() -> str:
+        return "quote"
+
+    def select_input(data: HandoffInputData) -> HandoffInputData:
+        if selected in ("search", "anonymous"):
+            return data.clone(
+                pre_handoff_items=tuple(
+                    item
+                    for item in data.pre_handoff_items
+                    if not isinstance(item, ToolSearchOutputItem)
+                ),
+                input_items=tuple(
+                    item
+                    for item in data.pre_handoff_items
+                    if isinstance(item, ToolSearchOutputItem)
+                ),
+            )
+        if selected == "confirm":
+            # A filter can rebuild a search result without its optional provider ID.
+            def redact_search(item: ToolSearchOutputItem) -> ToolSearchOutputItem:
+                payload = dict(item.to_input_item())
+                payload.pop("id", None)
+                return dataclasses.replace(item, raw_item=payload)
+
+            return data.clone(
+                pre_handoff_items=tuple(
+                    redact_search(item) if isinstance(item, ToolSearchOutputItem) else item
+                    for item in data.pre_handoff_items
+                ),
+                input_items=tuple(
+                    item
+                    for item in data.new_items
+                    if isinstance(item, ToolCallOutputItem) and item.call_id == "confirm"
+                ),
+            )
+        return data.clone(
+            input_items=tuple(
+                item for item in data.new_items if isinstance(item, MessageOutputItem)
+            )
+        )
+
+    source_model = ScriptedModel()
+    target_model = ScriptedModel()
+    target = Agent(name="target", model=target_model)
+    source = Agent(
+        name="source",
+        model=source_model,
+        tools=[confirm, lookup],
+        handoffs=[handoff(target, input_filter=select_input)],
+    )
+    # Preserve the completed server search items verbatim in the scripted stream.
+    search_id = None if selected == "anonymous" else "search"
+    handoff_turn = [
+        get_text_message("forward me"),
+        get_function_tool_call("confirm", "{}", call_id="confirm"),
+        _create_reasoning_item(source).raw_item,
+        get_function_tool_call("lookup", "{}", call_id="current"),
+        *_completed_search(search_id),
+        get_handoff_tool_call(target, call_id="transfer"),
+    ]
+    source_model.extend(
+        [
+            [get_function_tool_call("lookup", "{}", call_id="earlier")],
+            get_exact_output_stream_step(handoff_turn) if streamed else handoff_turn,
+        ]
+    )
+    target_model.extend([[get_text_message("done")]])
+    session = SimpleListSession()
+
+    async def run(value: str | RunState[Any, Agent[Any]]) -> RunResult | RunResultStreaming:
+        if streamed:
+            stream = Runner.run_streamed(source, value, session=session)
+            async for _ in stream.stream_events():
+                pass
+            return stream
+        return await Runner.run(source, value, session=session)
+
+    result = await run("start")
+    if resume:
+        state = result.to_state()
+        if resume == "legacy":
+            # Schema 1.16 stored processed calls separately from the generated tool outputs.
+            payload = json.loads(state.to_string())
+            payload["$schemaVersion"] = "1.16"
+            payload["context"].pop("function_tool_approvals", None)
+            for key in (
+                "generated_session_item_indexes",
+                "current_response_generated_item_ownership",
+                "pending_session_write",
+            ):
+                payload.pop(key, None)
+            state = await RunState.from_json(source, payload)
+        elif resume == "json":
+            state = await RunState.from_string(source, state.to_string())
+        state.approve(state.get_interruptions()[0])
+        result = await run(state)
+
+    assert result.final_output == "done"
+    received = target_model.calls[0].input
+    assert isinstance(received, list)
+    expected_ids = [None, "earlier", "earlier", None]
+    if selected:
+        output_id = selected if selected == "confirm" else search_id
+        expected_ids.extend([output_id, output_id])
+    assert [item.get("call_id") for item in received] == expected_ids
+    assert _input_item_text(received[3]) == "forward me"
+    if selected in ("search", "anonymous"):
+        assert [item.get("type") for item in received[-2:]] == [
+            "tool_search_call",
+            "tool_search_output",
+        ]
+    assert [item.get("call_id") for item in result.to_input_list(mode="normalized")] == [
+        *expected_ids,
+        None,
+    ]
+    saved = await session.get_items()
+    for call_id in ("earlier", "confirm", "current", "transfer"):
+        assert [item.get("type") for item in saved if item.get("call_id") == call_id] == [
+            "function_call",
+            "function_call_output",
+        ]
+    assert sum(_input_item_text(item) == "forward me" for item in saved) == 1
+    assert [
+        item.get("type")
+        for item in saved
+        if item.get("type") in ("tool_search_call", "tool_search_output")
+    ] == [
+        "tool_search_call",
+        "tool_search_output",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["run", "stream", "stream_after_cancel", "guarded_request"])
+@pytest.mark.asyncio
+async def test_handoff_current_turn_filter_survives_retry(mode: str) -> None:
+    """A checkpoint taken after a transfer must keep the selected model history."""
+
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "confirmed"
+
+    @output_guardrail
+    def check(ctx: Any, agent: Any, output: Any) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    target_model = ScriptedModel()
+    target = Agent(name="target", model=target_model)
+    if mode == "guarded_request":
+        target.output_guardrails = [check]
+        target_model.enqueue(RuntimeError("model failed"))
+    source_model = ScriptedModel()
+    source = Agent(
+        name="source",
+        model=source_model,
+        tools=[confirm],
+        handoffs=[handoff(target, input_filter=lambda data: data.clone(input_items=()))],
+    )
+    call = cast(
+        ResponseFunctionToolCall, get_function_tool_call("confirm", "{}", call_id="confirm")
+    )
+    transfer = cast(ResponseFunctionToolCall, get_handoff_tool_call(target, call_id="transfer"))
+    call.id, transfer.id = "item-confirm", "item-transfer"
+    source_model.extend([[call, *_completed_search("search"), transfer]])
+    target_model.extend([[get_text_message("done")]])
+    session = _FailingResumeSession()
+    state = (await Runner.run(source, "start", session=session)).to_state()
+    state.approve(state.get_interruptions()[0])
+    if mode == "stream_after_cancel":
+        # Interrupt after accepting the receipt so the next stream owns the unfinished response.
+        desk = ConfirmationDesk()
+
+        class Notify(RunHooks[None]):
+            async def on_tool_end(self, *args: Any) -> None:
+                await desk.lookup()
+
+        await desk.interrupt(lambda: Runner.run(source, state, session=session, hooks=Notify()))
+
+    if mode == "guarded_request":
+        with pytest.raises(RuntimeError, match="model failed"):
+            await Runner.run(source, state, session=session)
+    else:
+        session.failure = "before"
+        if mode == "run":
+            with pytest.raises(RuntimeError, match="session append failed"):
+                await Runner.run(source, state, session=session)
+        else:
+            stream = Runner.run_streamed(source, state, session=session)
+            with pytest.raises(RuntimeError, match="session append failed"):
+                async for _ in stream.stream_events():
+                    pass
+            state = stream.to_state()
+
+    checkpoint = state.to_string()
+    assert json.loads(checkpoint)["generated_items"] == []
+    restored = await RunState.from_string(source, checkpoint)
+    result = await Runner.run(source, restored, session=session)
+    received = target_model.calls[-1].input
+    assert isinstance(received, list)
+    assert [_input_item_text(item) for item in received] == ["start"]
+    assert result.final_output == "done"
+    assert [_input_item_text(item) for item in result.to_input_list(mode="normalized")] == [
+        "start",
+        "done",
+    ]
+    saved = await session.get_items()
+    assert [item.get("type") for item in saved if item.get("call_id") == "search"] == [
+        "tool_search_call",
+        "tool_search_output",
+    ]
+    for call_id in ("confirm", "transfer"):
+        assert [item.get("type") for item in saved if item.get("call_id") == call_id] == [
+            "function_call",
+            "function_call_output",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_resumed_handoff_preserves_program_for_selected_child_output() -> None:
+    from .test_programmatic_tool_calling import _function_call, _program
+
+    @function_tool(allowed_callers=["programmatic"], needs_approval=True)
+    def lookup_inventory(sku: str) -> str:
+        return "available"
+
+    def select_output(data: HandoffInputData) -> HandoffInputData:
+        return data.clone(
+            input_items=tuple(
+                item for item in data.new_items if isinstance(item, ToolCallOutputItem)
+            )
+        )
+
+    target_model = ScriptedModel([[get_text_message("done")]])
+    target = Agent(name="target", model=target_model)
+    source = Agent(
+        name="source",
+        model=ScriptedModel([[_program(), _function_call(), get_handoff_tool_call(target)]]),
+        tools=[ProgrammaticToolCallingTool(), lookup_inventory],
+        handoffs=[handoff(target, input_filter=select_output)],
+    )
+    state = (await Runner.run(source, "start")).to_state()
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(source, state)
+
+    received = target_model.calls[0].input
+    assert isinstance(received, list)
+    expected = ["program", "function_call", "function_call_output"]
+    assert [item.get("type") for item in received[1:]] == expected
+    assert [item.get("type") for item in result.to_input_list(mode="normalized")[1:-1]] == expected
+
+
+@pytest.mark.asyncio
+async def test_resumed_handoff_preserves_earlier_output_of_same_program() -> None:
+    from .test_programmatic_tool_calling import _function_call, _program, _program_output
+
+    @function_tool(allowed_callers=["programmatic"])
+    def lookup_inventory(sku: str) -> str:
+        return "available"
+
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "confirmed"
+
+    target_model = ScriptedModel([[get_text_message("done")]])
+    target = Agent(name="target", model=target_model)
+    earlier = _program_output("incomplete")
+    model = ScriptedModel(
+        [
+            [_program(), _function_call()],
+            [earlier, _function_call().model_copy(update={"id": "second", "call_id": "lookup2"})],
+            [
+                earlier.model_copy(update={"id": "latest"}),
+                get_function_tool_call("confirm", "{}", call_id="confirm"),
+                get_handoff_tool_call(target),
+            ],
+        ]
+    )
+    source = Agent(
+        name="source",
+        model=model,
+        tools=[ProgrammaticToolCallingTool(), lookup_inventory, confirm],
+        handoffs=[handoff(target, input_filter=lambda data: data.clone(input_items=()))],
+    )
+    state = (await Runner.run(source, "start")).to_state()
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(source, state)
+
+    received = target_model.calls[0].input
+    assert isinstance(received, list)
+    for items in (received, result.to_input_list(mode="normalized")):
+        assert [item.get("id") for item in items if item.get("type") == "program_output"] == [
+            earlier.id
+        ]
