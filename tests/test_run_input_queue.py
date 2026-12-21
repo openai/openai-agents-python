@@ -2625,18 +2625,35 @@ async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool, auto: bool)
         await run(agent, state, stream, run_config=config)
     assert len(model.calls) == 1
 
+    updates.add_input("Use metric units")
+    updates.add_input("Use metric units")
+
     def copy_decision(data: CallModelData[Any]) -> ModelInputData:
-        issued, _ = data.model_data.input
-        data.model_data.input[:] = [issued.copy()]
+        issued, _, first, second = data.model_data.input
+        data.model_data.input[:] = [issued.copy(), first, second]
         return data.model_data
 
+    class Copy(RunHooks[None]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[None],
+            agent: Agent[None],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            issued, first, second = input_items
+            # Copy the second occurrence and keep the first message by identity.
+            input_items[:] = [issued.copy(), second.copy(), first]
+
     config.call_model_input_filter = copy_decision
-    result = await run(agent, state, stream, run_config=config)
+    result = await run(agent, state, stream, run_config=config, hooks=Copy())
     saved = await RunState.from_string(agent, result.to_state().to_string())
     assert saved.pending_input == [{"role": "user", "content": "Then report"}]
     await run(agent, saved, stream)
     assert model.calls[1].input == [
-        {"type": "mcp_approval_response", "approval_request_id": "order", "approve": True}
+        {"type": "mcp_approval_response", "approval_request_id": "order", "approve": True},
+        {"role": "user", "content": "Use metric units"},
+        {"role": "user", "content": "Use metric units"},
     ]
     assert model.calls[2].input == [{"role": "user", "content": "Then report"}]
 

@@ -474,71 +474,49 @@ class OpenAIServerConversationTracker:
 
         self.remaining_initial_input = remaining or None
 
-    def validate_pending_input_filter(self, items: Sequence[TResponseInputItem]) -> None:
-        """Reject filter rewrites whose pending-input lineage cannot be determined safely."""
+    def _delivery_sources(
+        self, items: Sequence[TResponseInputItem]
+    ) -> list[_PreparedSourceIdentity | None]:
+        """Match retained items first, then assign remaining occurrences to unchanged copies."""
+        sources: list[_PreparedSourceIdentity | None] = [None] * len(items)
+        retained: set[tuple[int, str | None]] = set()
+        copies: dict[str, list[int]] = {}
+        for index, item in enumerate(items):
+            entry = self.prepared_item_sources.get(id(item))
+            if entry is not None and entry[0] is item:
+                sources[index] = (entry[1], entry[2])
+                retained.add((id(entry[1]), entry[2]))
+            elif fingerprint := _fingerprint_for_tracker(item):
+                copies.setdefault(fingerprint, []).append(index)
+
+        error = (
+            "The runner cannot safely associate a reconstructed item with pending RunState "
+            "input. Preserve the item in filters and hooks, return an unchanged copy, or omit it."
+        )
+        for fingerprint, indices in copies.items():
+            candidates = [
+                source
+                for source in self.prepared_item_sources_by_fingerprint.get(fingerprint, [])
+                if (id(source[0]), source[1]) not in retained
+            ]
+            if len(indices) < len(candidates):
+                # Identical pending messages are interchangeable, but an original
+                # item and a pending message have different receipt semantics.
+                input_ids = {input_id for _, input_id in candidates}
+                if None in input_ids and len(input_ids) > 1:
+                    raise UserError(error)
+            for index, source in zip(indices, candidates, strict=False):
+                sources[index] = source
+
         pending_ids = {
             input_id
-            for _prepared_item, _source_item, input_id in self.prepared_item_sources.values()
+            for _, _, input_id in self.prepared_item_sources.values()
             if input_id is not None
         }
-        if not pending_ids:
-            return
-
-        sources_by_fingerprint = {
-            fingerprint: list(sources)
-            for fingerprint, sources in self.prepared_item_sources_by_fingerprint.items()
-        }
-        filtered_counts_by_fingerprint: dict[str, int] = {}
-        for item in items:
-            fingerprint = _fingerprint_for_tracker(item)
-            if fingerprint:
-                filtered_counts_by_fingerprint[fingerprint] = (
-                    filtered_counts_by_fingerprint.get(fingerprint, 0) + 1
-                )
-
-        matched_pending_ids: set[str] = set()
-        unmatched_filtered_item = False
-        for item in items:
-            direct_entry = self.prepared_item_sources.get(id(item))
-            source: _PreparedSourceIdentity | None = None
-            if direct_entry is not None and direct_entry[0] is item:
-                source = (direct_entry[1], direct_entry[2])
-
-            fingerprint = _fingerprint_for_tracker(item)
-            candidates = (
-                sources_by_fingerprint.get(fingerprint, []) if fingerprint is not None else []
-            )
-            if source is not None:
-                for index, candidate in enumerate(candidates):
-                    if candidate[0] is source[0] and candidate[1] == source[1]:
-                        candidates.pop(index)
-                        break
-            elif candidates:
-                candidate_input_ids = {candidate[1] for candidate in candidates}
-                if (
-                    None in candidate_input_ids
-                    and len(candidate_input_ids) > 1
-                    and fingerprint is not None
-                    and filtered_counts_by_fingerprint.get(fingerprint, 0) < len(candidates)
-                ):
-                    raise UserError(
-                        "call_model_input_filter cannot safely associate a reconstructed item "
-                        "with pending RunState input. Preserve the input item object, return an "
-                        "unchanged copy, or omit the pending item."
-                    )
-                source = candidates.pop(0)
-            else:
-                unmatched_filtered_item = True
-
-            if source is not None and source[1] is not None:
-                matched_pending_ids.add(source[1])
-
-        if pending_ids - matched_pending_ids and unmatched_filtered_item:
-            raise UserError(
-                "call_model_input_filter cannot safely associate a reconstructed item with "
-                "pending RunState input. Preserve the input item object, return an unchanged "
-                "copy, or omit the pending item."
-            )
+        matched = {source[1] for source in sources if source is not None}
+        if pending_ids - matched and any(source is None for source in sources):
+            raise UserError(error)
+        return sources
 
     def snapshot_delivery(
         self, items: Sequence[TResponseInputItem]
@@ -548,8 +526,8 @@ class OpenAIServerConversationTracker:
         # Hooks can retain the request. Keep each item paired with the source
         # that will receive its receipt, even while the adapter waits to send.
         snapshot = []
-        for item in items:
-            source, input_id = self._delivery_source(item)
+        for item, matched in zip(items, self._delivery_sources(items), strict=True):
+            source, input_id = matched if matched is not None else self._delivery_source(item)
             detached = copy.copy(item)
             self.delivered_item_sources[id(detached)] = (detached, source, input_id)
             snapshot.append(detached)

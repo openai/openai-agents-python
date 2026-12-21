@@ -3037,19 +3037,25 @@ def _prepare_request_input(
     return prepared
 
 
-def _snapshot_delivery(
+def _prepare_delivery(
     filtered: ModelInputData,
     tracker: OpenAIServerConversationTracker | None,
     history: list[RunItem] | None,
+    *,
+    defer_tracking: bool,
 ) -> tuple[ModelInputData, bool]:
     if tracker is None:
         # A local write moves the batch to the end of history before dispatch.
         # It can still be there when a different worker resumes the run.
         return filtered, bool(history and isinstance(history[-1], InputItem))
+    # Marking input consumes its source mapping. Resolve post-hook copies first,
+    # so dispatch, retry and acceptance all use the same delivery identities.
     items = tracker.snapshot_delivery(filtered.input)
-    if items is None:
-        return filtered, False
-    return _dc.replace(filtered, input=items), True
+    if items is not None:
+        filtered = _dc.replace(filtered, input=items)
+    if not defer_tracking:
+        tracker.mark_input_as_sent(filtered.input)
+    return filtered, items is not None
 
 
 def _snapshot_request_settings(settings: ModelSettings) -> ModelSettings:
@@ -3342,18 +3348,14 @@ async def run_single_turn_streamed(
         )
         return steer
 
-    # Retry only rewinds input we marked before dispatch. Hooks may subsequently
-    # disable interruption, but they cannot change when we marked this input.
+    # Keep steerable input available until the runner accepts a response.
     defer_tracking = get_steer() is not None
     if server_conversation_tracker is not None:
-        server_conversation_tracker.validate_pending_input_filter(filtered.input)
         logger.debug(
             "filtered.input has %s items; ids=%s",
             len(filtered.input),
             [id(i) for i in filtered.input],
         )
-        if not defer_tracking:
-            server_conversation_tracker.mark_input_as_sent(filtered.input)
 
     if steer is None or not steer.done():
         await _run_llm_start_hooks(hooks, public_agent, context_wrapper, filtered)
@@ -3406,8 +3408,11 @@ async def run_single_turn_streamed(
         else None
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
-    filtered, protected_input = _snapshot_delivery(
-        filtered, server_conversation_tracker, streamed_result._model_input_items
+    filtered, protected_input = _prepare_delivery(
+        filtered,
+        server_conversation_tracker,
+        streamed_result._model_input_items,
+        defer_tracking=defer_tracking,
     )
 
     async def rewind_model_request() -> None:
@@ -3902,14 +3907,8 @@ async def get_new_response(
         )
         return steer
 
-    # Retry only rewinds input we marked before dispatch. Hooks may subsequently
-    # disable interruption, but they cannot change when we marked this input.
+    # Keep steerable input available until the runner accepts a response.
     defer_tracking = get_steer() is not None
-    if server_conversation_tracker is not None:
-        server_conversation_tracker.validate_pending_input_filter(filtered.input)
-        if not defer_tracking:
-            server_conversation_tracker.mark_input_as_sent(filtered.input)
-
     if steer is None or not steer.done():
         await _run_llm_start_hooks(hooks, public_agent, context_wrapper, filtered)
 
@@ -3944,8 +3943,8 @@ async def get_new_response(
         else None
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
-    filtered, protected_input = _snapshot_delivery(
-        filtered, server_conversation_tracker, input_history
+    filtered, protected_input = _prepare_delivery(
+        filtered, server_conversation_tracker, input_history, defer_tracking=defer_tracking
     )
 
     async def rewind_model_request() -> None:
