@@ -84,8 +84,36 @@ async def test_stream_preserves_the_original_question_answer_and_citations() -> 
     model = tool_call("search_documents")
     answer = await ask(Search("Am I eligible?", stream, preview.append), model)
     assert len(model.calls) == 1
+    settings = model.calls[0].model_settings
+    assert settings.tool_choice == "required"
+    assert settings.parallel_tool_calls is False
     assert answer.model_dump() == {"answer": "Yes, within 30 days.", "citations": [citation]}
     assert preview == ["Yes, ", "within 30 days."]
+
+
+async def test_mixed_preview_cannot_be_confirmed_by_the_first_search() -> None:
+    preview: list[str] = []
+    results = iter(
+        [
+            {"answer": "Yes", "citations": [{"document": "policy.pdf", "page": 7}]},
+            {"answer": "No"},
+        ]
+    )
+
+    async def stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
+        yield next(results)
+
+    model = ScriptedModel(
+        [
+            [
+                function_call("search_documents", {}, call_id="first"),
+                function_call("search_documents", {}, call_id="second"),
+            ]
+        ]
+    )
+    with pytest.raises(ModelBehaviorError, match="Expected exactly one search result"):
+        await ask(Search("Am I eligible?", stream, preview.append), model)
+    assert sorted(preview) == ["No", "Yes"]
 
 
 async def test_retrieval_failure_reaches_the_app_before_parsing() -> None:

@@ -70,6 +70,9 @@ async def ask(search: Search, model: Model | str) -> CitedAnswer:
         ctx: RunContextWrapper[Search], results: list[FunctionToolResult]
     ) -> ToolsToFinalOutputResult:
         nonlocal search_output
+        # All searches share one preview, so only a single result can confirm it.
+        if len(results) != 1:
+            raise ModelBehaviorError("Expected exactly one search result.")
         # These results come from executed function tools, not model-supplied output items.
         search_output = results[0].output
         return ToolsToFinalOutputResult(is_final_output=True, final_output=search_output)
