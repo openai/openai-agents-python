@@ -14,6 +14,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
 from typing import cast
 
 import docker.errors  # type: ignore[import-untyped]
@@ -411,6 +412,7 @@ class _HostBackedDockerSession(DockerSandboxSession):
         *command: str | Path,
         timeout: float | None = None,
         user: str | None = None,
+        kill_on_timeout: bool = False,
     ) -> ExecResult:
         cmd = [str(part) for part in command]
         if cmd[:2] == ["sh", "-c"] and "READ_PATH_PROBE_V3" in cmd[2]:
@@ -1978,6 +1980,7 @@ async def test_docker_create_container_publishes_exposed_ports(
     assert created is container
     assert docker_client.containers.calls == [
         {
+            "init": True,
             "entrypoint": ["tail"],
             "image": DEFAULT_PYTHON_SANDBOX_IMAGE,
             "detach": True,
@@ -2503,6 +2506,7 @@ async def test_docker_create_container_mounts_s3_with_volume_driver_ignoring_mou
     assert created is container
     assert docker_client.containers.calls == [
         {
+            "init": True,
             "entrypoint": ["tail"],
             "image": DEFAULT_PYTHON_SANDBOX_IMAGE,
             "detach": True,
@@ -2566,6 +2570,7 @@ async def test_docker_create_container_mounts_s3_with_rclone_driver(
     assert created is container
     assert docker_client.containers.calls == [
         {
+            "init": True,
             "entrypoint": ["tail"],
             "image": DEFAULT_PYTHON_SANDBOX_IMAGE,
             "detach": True,
@@ -2621,6 +2626,7 @@ async def test_docker_create_container_mounts_gcs_with_rclone_driver(
     assert created is container
     assert docker_client.containers.calls == [
         {
+            "init": True,
             "entrypoint": ["tail"],
             "image": DEFAULT_PYTHON_SANDBOX_IMAGE,
             "detach": True,
@@ -2676,6 +2682,7 @@ async def test_docker_create_container_mounts_gcs_hmac_with_rclone_s3_compat(
     assert created is container
     assert docker_client.containers.calls == [
         {
+            "init": True,
             "entrypoint": ["tail"],
             "image": DEFAULT_PYTHON_SANDBOX_IMAGE,
             "detach": True,
@@ -2734,6 +2741,7 @@ async def test_docker_create_container_mounts_azure_with_rclone_driver(
     assert created is container
     assert docker_client.containers.calls == [
         {
+            "init": True,
             "entrypoint": ["tail"],
             "image": DEFAULT_PYTHON_SANDBOX_IMAGE,
             "detach": True,
@@ -2793,6 +2801,7 @@ async def test_docker_create_container_mounts_box_with_rclone_driver(
     assert created is container
     assert docker_client.containers.calls == [
         {
+            "init": True,
             "entrypoint": ["tail"],
             "image": DEFAULT_PYTHON_SANDBOX_IMAGE,
             "detach": True,
@@ -3815,6 +3824,12 @@ class _FakePtySocket:
         for chunk in initial_chunks or []:
             self._chunks.put(chunk)
 
+    def settimeout(self, timeout: float) -> None:
+        assert timeout > 0
+
+    def recv(self, size: int) -> bytes:
+        raise AssertionError("Unexpected socket read.")
+
     def sendall(self, payload: bytes) -> None:
         self.sent.append(payload)
         self._api.running = False
@@ -3936,10 +3951,164 @@ def _assert_pty_kill_call(call: dict[str, object]) -> None:
     assert cmd[3] == "sh"
 
 
+def _supervisor_marker(token: bytes) -> bytes:
+    marker = b"\0" + token.rstrip() + b"\0"
+    return b"\x02\0\0\0" + len(marker).to_bytes(4, "big") + marker
+
+
 @pytest.mark.asyncio
-async def test_docker_exec_timeout_uses_shared_executor(monkeypatch: pytest.MonkeyPatch) -> None:
-    container = _ExecRunContainer()
-    session = DockerSandboxSession(
+@pytest.mark.parametrize("phase", ["attach", "readiness", "running"])
+async def test_docker_exec_timeout_uses_shared_executor(
+    monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    # Control Docker's blocking attachment and read deadlines without a daemon.
+    api = _FakePtyApi()
+    container = _FakePtyContainer(api)
+    session = _timed_session(container)
+    now = 0.0
+
+    def start(exec_id: str, **kwargs: object) -> _FakePtySocket:
+        nonlocal now
+        assert threading.current_thread().name.startswith("agents-docker-sandbox")
+        if phase == "attach":
+            now = 11
+        return api.socket
+
+    ready = io.BytesIO()
+
+    def receive(size: int) -> bytes:
+        nonlocal now
+        if not ready.tell():
+            ready.write(_supervisor_marker(api.socket.sent[0]))
+            ready.seek(0)
+        if chunk := ready.read(size):
+            if phase == "readiness" and ready.tell() == len(ready.getvalue()):
+                now = 10
+            return chunk
+        if now < 10:
+            now = 10
+            raise TimeoutError
+        api.exit_code = 137 if phase == "running" else 125
+        return b""
+
+    monkeypatch.setattr(docker_sandbox, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(api, "exec_start", start)
+    monkeypatch.setattr(api.socket, "recv", receive)
+    with pytest.raises(ExecTimeoutError) as error:
+        await session.exec("sleep 10", timeout=10)
+    assert error.value.context["termination_confirmed"] is (phase == "running")
+    assert api.socket.closed
+    if phase == "attach":
+        assert api.socket.sent == [b"\n"]
+    elif phase == "readiness":
+        assert api.socket.sent[1:] == [b"stop\n"]
+    else:
+        assert api.socket.sent[1:] == [b"start\n", b"stop\n"]
+    assert not container.exec_calls
+
+
+@pytest.mark.asyncio
+async def test_docker_exec_times_out_on_silent_ssh_pipe(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Docker's external SSH client reads a blocking subprocess pipe. Keep the
+    # writer open until stop and split a header to exercise a partial read.
+    api = _FakePtyApi()
+    session = _timed_session(_FakePtyContainer(api))
+    now = 0.0
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as stdout, os.fdopen(writer, "wb", buffering=0) as stdin:
+
+        def send(payload: bytes) -> None:
+            nonlocal now
+            api.socket.sent.append(payload)
+            if payload == b"stop\n":
+                stdin.close()
+                api.exit_code = 137
+            elif payload == b"start\n":
+                stdin.write(b"\x01")
+                now = 9.99
+            else:
+                stdin.write(_supervisor_marker(payload))
+
+        def advance(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        monkeypatch.setattr(
+            docker_sandbox, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance)
+        )
+        monkeypatch.setattr(api.socket, "proc", SimpleNamespace(stdout=stdout), raising=False)
+        monkeypatch.setattr(api.socket, "sendall", send)
+        with pytest.raises(ExecTimeoutError) as error:
+            await session.exec("sleep 10", timeout=10)
+        assert error.value.context["termination_confirmed"] is True
+        assert api.socket.sent[1:] == [b"start\n", b"stop\n"]
+        assert api.socket.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "late_start_failure", [True, False], ids=["start-error", "inspect-success"]
+)
+async def test_docker_exec_grace_is_only_for_cleanup(
+    monkeypatch: pytest.MonkeyPatch, late_start_failure: bool
+) -> None:
+    # Control completion time without delaying the event loop or the Docker worker.
+    api = _FakePtyApi()
+    session = _timed_session(_FakePtyContainer(api))
+    now = 0.0
+
+    def start(exec_id: str, **kwargs: object) -> _FakePtySocket:
+        nonlocal now
+        if late_start_failure:
+            now = 10.1
+            raise OSError("Late attach failure")
+        return api.socket
+
+    def inspect(exec_id: str) -> dict[str, object]:
+        nonlocal now
+        now = 10.1
+        return {"Running": False, "ExitCode": 0}
+
+    monkeypatch.setattr(docker_sandbox, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(api, "exec_start", start)
+    frames = io.BytesIO()
+
+    def receive(size: int) -> bytes:
+        if not frames.tell():
+            frames.write(_supervisor_marker(api.socket.sent[0]) * 2)
+            frames.seek(0)
+        return frames.read(size)
+
+    monkeypatch.setattr(api.socket, "recv", receive)
+    monkeypatch.setattr(api, "exec_inspect", inspect)
+    with pytest.raises(ExecTimeoutError) as error:
+        await session.exec("true", timeout=10)
+    assert error.value.context["termination_confirmed"] is False
+    assert now == 10.1
+
+
+@pytest.mark.asyncio
+async def test_docker_native_timeout_with_protected_mount_is_unconfirmed() -> None:
+    session = _timed_session(_FakePtyContainer(_FakePtyApi()))
+    session.state.manifest = Manifest(
+        entries={
+            "data": S3Mount(
+                bucket="bucket",
+                access_key_id="access-key",
+                secret_access_key="mount-secret",
+                mount_strategy=DockerVolumeMountStrategy(driver="rclone"),
+            )
+        }
+    )
+    with pytest.raises(ExecTimeoutError) as error:
+        await session.exec("sensitive-command", shell=False, timeout=0)
+    assert not error.value.context.get("termination_confirmed", False)
+    assert error.value.context == {}
+    assert error.value.command == ()
+
+
+def _timed_session(container: _FakePtyContainer) -> DockerSandboxSession:
+    return DockerSandboxSession(
         docker_client=object(),
         container=container,
         state=DockerSandboxSessionState(
@@ -3947,40 +4116,49 @@ async def test_docker_exec_timeout_uses_shared_executor(monkeypatch: pytest.Monk
             snapshot=NoopSnapshot(id="snapshot"),
             image=DEFAULT_PYTHON_SANDBOX_IMAGE,
             container_id="container",
+            workspace_root_ready=True,
         ),
     )
 
-    submitted_executors: list[object] = []
-    loop = asyncio.get_running_loop()
 
-    def fake_run_in_executor(executor: object, func: object) -> asyncio.Future[object]:
-        _ = func
-        submitted_executors.append(executor)
-        return asyncio.Future()
+@pytest.mark.asyncio
+async def test_docker_timed_exec_preserves_binary_output_and_argv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Docker can split the shell's completion marker across arbitrary stream frames.
+    api = _FakePtyApi()
+    session = _timed_session(_FakePtyContainer(api))
 
-    monkeypatch.setattr(loop, "run_in_executor", fake_run_in_executor)
+    # As with decrypted TLS data, the final header and payload are buffered
+    # together without another descriptor event until the acknowledgement.
+    payload = io.BytesIO()
 
-    with pytest.raises(ExecTimeoutError):
-        await session._exec_internal("sleep", "10", timeout=0.01)
-    with pytest.raises(ExecTimeoutError):
-        await session._exec_internal("sleep", "20", timeout=0.01)
+    def frame(channel: int, data: bytes) -> bytes:
+        return bytes([channel, 0, 0, 0]) + len(data).to_bytes(4, "big") + data
 
-    assert submitted_executors == [
-        docker_sandbox._DOCKER_EXECUTOR,
-        docker_sandbox._DOCKER_EXECUTOR,
-    ]
-    assert container.exec_calls == [
-        {
-            "cmd": ["sh", "-lc", "pkill -f -- 'sleep 10' >/dev/null 2>&1 || true"],
-            "demux": True,
-            "workdir": None,
-        },
-        {
-            "cmd": ["sh", "-lc", "pkill -f -- 'sleep 20' >/dev/null 2>&1 || true"],
-            "demux": True,
-            "workdir": None,
-        },
-    ]
+    def receive(size: int) -> bytes:
+        if not payload.tell():
+            marker = b"\0" + api.socket.sent[0].rstrip() + b"\0"
+            payload.write(_supervisor_marker(api.socket.sent[0]))
+            payload.write(frame(2, b"err\0" + marker[:4]))
+            payload.write(frame(1, b"out\0"))
+            payload.write(frame(2, marker[4:]))
+            payload.seek(0)
+        chunk = payload.read(min(size, 5))
+        if not chunk:
+            assert api.socket.sent[-1] == b"done\n"
+            api.exit_code = 17
+        return chunk
+
+    monkeypatch.setattr(api.socket, "recv", receive)
+    result = await session.exec("cmd", "a b", timeout=2, user="worker")
+    assert (result.exit_code, result.stdout, result.stderr) == (17, b"out\0", b"err\0")
+    [call] = api.exec_create_calls
+    assert cast(list[str], call["cmd"])[-3:] == ["sh", "-lc", "cmd 'a b'"]
+    assert call["workdir"] == "/workspace"
+    assert call["user"] == "worker"
+    assert api.socket.sent[1:] == [b"start\n", b"done\n"]
+    assert api.socket.closed
 
 
 @pytest.mark.asyncio
@@ -4144,7 +4322,7 @@ async def test_docker_exec_uses_native_docker_user_without_sudo(
 
     monkeypatch.setattr(loop, "run_in_executor", fake_run_in_executor)
 
-    result = await session.exec("whoami", timeout=0.01, user="sandbox-user")
+    result = await session.exec("whoami", timeout=0.01, user="sandbox-user", shell=["sh", "-lc"])
 
     assert result.ok()
     assert container.exec_calls == [
