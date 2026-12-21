@@ -2614,6 +2614,71 @@ async def test_a_live_message_cannot_acknowledge_a_withheld_original(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["run", "failed_hook", "ambiguous_copy"])
+async def test_steered_task_keeps_receipts_after_the_queue_drains(mode: str) -> None:
+    updates = RunInputQueue()
+    model = ScriptedModel(
+        [
+            ModelStep(response_id="update", end_turn=False),
+            ModelStep(response_id="accepted", checkpoint_reason="pause"),
+            [get_text_message("Done")],
+        ]
+    )
+    agent = Agent(name="Worker", model=model)
+    task: list[TResponseInputItem] = [
+        {"role": "user", "content": text} for text in ("Report", "Hold", "Report")
+    ]
+
+    class Last(RunHooks[None]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[None],
+            agent: Agent[None],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            if not model.calls and len(input_items) == len(task):
+                updates.steer("Update")
+            elif model.calls and mode == "ambiguous_copy":
+                input_items[:] = [input_items[-1].copy()]
+            else:
+                input_items[:] = input_items[-1:]
+
+        async def on_llm_end(self, *args: Any) -> None:
+            if mode == "failed_hook" and len(model.calls) == 2:
+                raise RuntimeError("hook failed")
+
+    config = RunConfig(input_queue=updates)
+    if mode == "run":
+        result = await Runner.run(
+            agent, task, hooks=Last(), run_config=config, auto_previous_response_id=True
+        )
+    else:
+        streamed = Runner.run_streamed(
+            agent, task, hooks=Last(), run_config=config, auto_previous_response_id=True
+        )
+        if mode == "ambiguous_copy":
+            with pytest.raises(UserError, match="cannot safely associate"):
+                async for _ in streamed.stream_events():
+                    pass
+            assert len(model.calls) == 1
+            assert streamed.to_state().pending_input == task
+            return
+        with pytest.raises(RuntimeError, match="hook failed"):
+            async for _ in streamed.stream_events():
+                pass
+        failed = await RunState.from_string(agent, streamed.to_state().to_string())
+        result = await Runner.run(agent, failed)
+    assert result.checkpoint_reason == "pause"
+    assert len(model.calls) == 2
+    state = await RunState.from_string(agent, result.to_state().to_string())
+    assert state.pending_input == task[:2]
+    assert (await Runner.run(agent, state)).final_output == "Done"
+    assert model.calls[2].previous_response_id == "accepted"
+    assert model.calls[2].input == task[:2]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 async def test_a_partial_copy_cannot_change_the_order_of_withheld_messages(stream: bool) -> None:
     updates = RunInputQueue()

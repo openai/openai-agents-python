@@ -440,6 +440,10 @@ class OpenAIServerConversationTracker:
         if not self._steered_original:
             self._steered_original = tuple(self.remaining_initial_input or ())
 
+    @property
+    def tracking_steered_task(self) -> bool:
+        return bool(self._steered_original)
+
     def withheld_original(self) -> dict[int, TResponseInputItem]:
         if not self._steered_original or not self.remaining_initial_input:
             return {}
@@ -616,6 +620,9 @@ class OpenAIServerConversationTracker:
         self.prepared_item_sources_by_fingerprint.clear()
         self.prepared_tool_results.clear()
         self.delivered_item_sources.clear()
+        if not self.remaining_initial_input:
+            # Keep the last receipt through response acceptance, then release the task.
+            self._steered_original = ()
 
         prepared_initial_items: list[TResponseInputItem] = []
         prepared_generated_items: list[TResponseInputItem] = []
@@ -737,7 +744,11 @@ class OpenAIServerConversationTracker:
         pending = any(
             input_id is not None for _, _, input_id in self.prepared_item_sources.values()
         )
-        if pending or (self.live_queue and self.prepared_tool_results):
+        if (
+            pending
+            or self.tracking_steered_task
+            or (self.live_queue and self.prepared_tool_results)
+        ):
             # A message can arrive after dispatch. Bind issued decisions before
             # hooks can edit them, even when the queue is still empty.
             self._approval_sources = {
