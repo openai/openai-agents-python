@@ -2619,6 +2619,93 @@ async def test_e2b_delete_after_failed_context_entry(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation, cleanup",
+    [("start", "stop"), ("start", "shutdown"), ("persist_workspace", "shutdown")],
+)
+async def test_e2b_start_callback_rejects_reentrant_cleanup(
+    monkeypatch: pytest.MonkeyPatch, operation: str, cleanup: str
+) -> None:
+    entered = asyncio.Event()
+    deleting = asyncio.Event()
+    exited = asyncio.Event()
+    sandbox = _FakeE2BSandbox()
+
+    async def on_event(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == operation and event.phase == "start":
+            entered.set()
+            await deleting.wait()
+            try:
+                if cleanup == "stop":
+                    await session.stop()
+                elif operation == "persist_workspace":
+                    await session.shutdown()
+                else:
+                    # The callback can delegate cleanup to a child task and await its result.
+                    await asyncio.gather(session.shutdown())
+            finally:
+                exited.set()
+
+    client, session = await _create_e2b_session(
+        monkeypatch, sandbox, instrumentation=Instrumentation(sinks=[CallbackSink(on_event)])
+    )
+
+    if operation == "persist_workspace":
+        await session.start()
+    initial_commands = list(sandbox.commands.calls)
+
+    async def run() -> None:
+        with pytest.raises(RuntimeError, match="sandbox event sink failed") as raised:
+            if operation == "start":
+                await session.start()
+            else:
+                await session.persist_workspace()
+        cause = raised.value.__context__
+        assert isinstance(cause, RuntimeError)
+        assert "start callback" in str(cause)
+
+    async def delete() -> None:
+        await entered.wait()
+        deleting.set()
+        await client.delete(session)
+        assert exited.is_set()
+
+    await asyncio.wait_for(asyncio.gather(run(), delete()), timeout=5)
+    assert sandbox.commands.calls == initial_commands
+    assert sandbox.kill_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_e2b_background_start_callback_can_wait_for_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requested = asyncio.Event()
+    sandbox = _AutoResumingSandbox()
+
+    async def cleanup(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "start":
+            requested.set()
+            await session.shutdown()
+
+    async def observe(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "start":
+            await requested.wait()
+            assert sandbox.pause_calls == 0
+
+    instrumentation = Instrumentation(
+        sinks=[CallbackSink(cleanup, mode="best_effort"), CallbackSink(observe)]
+    )
+    _, session = await _create_e2b_session(
+        monkeypatch, sandbox, pause_on_exit=True, instrumentation=instrumentation
+    )
+    await asyncio.wait_for(session.start(), timeout=5)
+    await asyncio.wait_for(instrumentation.flush(), timeout=5)
+    assert sandbox.commands.calls
+    assert sandbox.paused
+    assert sandbox.pause_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_e2b_failed_start_callback_can_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
     killing = asyncio.Event()
     deleting = asyncio.Event()

@@ -16,6 +16,10 @@ from .utils import _safe_decode
 logger = logging.getLogger(__name__)
 
 _sink_delivery: ContextVar[object | None] = ContextVar("sandbox_sink_delivery", default=None)
+# Inline callbacks and their children can block the operation that emitted the event.
+_inline_operations: ContextVar[tuple[object, ...]] = ContextVar(
+    "sandbox_inline_operations", default=()
+)
 
 
 class Instrumentation:
@@ -145,7 +149,12 @@ class Instrumentation:
             await sink.handle(event)
         elif sink.mode in ("async", "best_effort"):
             delivery = self._invoke_sink(sink, event, force_no_raise=sink.mode == "best_effort")
-            self._track_delivery(asyncio.create_task(delivery), sink, event)
+            # Detached delivery can wait for the emitting operation to finish.
+            token = _inline_operations.set(())
+            try:
+                self._track_delivery(asyncio.create_task(delivery), sink, event)
+            finally:
+                _inline_operations.reset(token)
         else:
             raise AssertionError(f"unknown sink.mode: {sink.mode!r}")
 

@@ -59,7 +59,7 @@ from ....sandbox.session.base_sandbox_session import (
 )
 from ....sandbox.session.bounded_read import collect_bounded
 from ....sandbox.session.dependencies import Dependencies
-from ....sandbox.session.manager import Instrumentation
+from ....sandbox.session.manager import Instrumentation, _inline_operations
 from ....sandbox.session.pty_output import collect_pty_output
 from ....sandbox.session.pty_types import (
     PTY_PROCESSES_MAX,
@@ -737,8 +737,32 @@ class _E2BCloseLock(asyncio.Lock):
     def __init__(self, lifecycle_lock: asyncio.Lock) -> None:
         super().__init__()
         self._lifecycle_lock = lifecycle_lock
+        self._reservations: dict[asyncio.Lock, object] = {}
+
+    def check_reentry(self, lock: asyncio.Lock | None = None) -> None:
+        # Cleanup takes the lifecycle lock before the export lock. A callback holding
+        # either reservation must never wait for cleanup or reverse this order.
+        for held, identity in self._reservations.items():
+            if (lock is None or held is lock) and identity in _inline_operations.get():
+                raise RuntimeError(
+                    "Cannot reenter the E2B session lifecycle from a start callback."
+                )
+
+    @asynccontextmanager
+    async def reserve(self, lock: asyncio.Lock) -> AsyncIterator[None]:
+        # A callback can outlive its operation, so give each reservation a fresh identity.
+        async with lock:
+            identity = object()
+            self._reservations[lock] = identity
+            token = _inline_operations.set((*_inline_operations.get(), identity))
+            try:
+                yield
+            finally:
+                _inline_operations.reset(token)
+                del self._reservations[lock]
 
     def target(self) -> _CleanupTarget:
+        self.check_reentry()
         # Stop and shutdown inside aclose belong to the original close request.
         if self.owner is asyncio.current_task():
             return self._owner_target
@@ -943,10 +967,11 @@ class E2BSandboxSession(BaseSandboxSession):
 
     @asynccontextmanager
     async def _start_request(self) -> AsyncIterator[int]:
+        self._close_lock.check_reentry()
         # Preserve request order, but only supersede cleanup when startup actually enters.
         self._close_lock.requested_start += 1
         request = self._close_lock.requested_start
-        async with self._lifecycle_lock:
+        async with self._close_lock.reserve(self._lifecycle_lock):
             yield request
 
     async def start(self) -> None:
@@ -1703,9 +1728,15 @@ class E2BSandboxSession(BaseSandboxSession):
                 retryable=retryable,
             ) from e
 
+    @asynccontextmanager
+    async def _export_request(self) -> AsyncIterator[None]:
+        # A startup callback may export the workspace in the normal lock order.
+        self._close_lock.check_reentry(self._export_lock)
+        async with self._close_lock.reserve(self._export_lock):
+            yield
+
     async def persist_workspace(self) -> io.IOBase:
-        # Direct exports and stop share this boundary, but stop already holds the lifecycle lock.
-        async with self._export_lock:
+        async with self._export_request():
             return await self._persist_workspace_locked()
 
     async def _persist_workspace_locked(self) -> io.IOBase:
@@ -2038,7 +2069,7 @@ class _E2BSandboxSessionWrapper(SandboxSession):
     async def persist_workspace(self) -> io.IOBase:
         inner = cast(E2BSandboxSession, self._inner)
         async with AsyncExitStack() as pending:
-            await pending.enter_async_context(inner._export_lock)
+            await pending.enter_async_context(inner._export_request())
 
             async def run() -> io.IOBase:
                 async with pending.pop_all():
