@@ -3,12 +3,13 @@
 import asyncio
 import unittest
 from dataclasses import replace
+from typing import Any
 
 from agents_read_cache import CacheScope, read_cache
 from app import NORTH, SOUTH, Inventory, User, build_agents, is_stock, read
 from warehouse_lookup import warehouse_lookup
 
-from agents import Agent, RunConfig, Runner, UserError
+from agents import Agent, AgentHooks, RunConfig, Runner, RunState, ToolSearchTool, UserError
 from agents.decorators import tool
 from agents.plugins import ToolCall, ToolResult, install_plugins
 from agents.testing import ScriptedModel, function_call
@@ -43,6 +44,52 @@ class RunnerChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await read(self.cached, NORTH, "cold", "cup"), "Access denied.")
         self.assertEqual((self.store.checks, self.store.backend_reads), (6, 2))
 
+    async def test_changed_call_never_poisons_cache_or_reaches_end_hook(self) -> None:
+        for phase in ("start", "authorize", "backend", "hit"):
+            with self.subTest(phase=phase):
+                await self.check_changed_call(phase)
+
+    async def check_changed_call(self, phase: str) -> None:
+        ended: list[str] = []
+
+        class Hooks(AgentHooks[User]):
+            context: Any
+
+            async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+                self.context = context
+                if phase == "start" and context.tool_call_id == "changed":
+                    context.context = SOUTH
+
+            async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: Any) -> None:
+                ended.append(context.tool_call_id)
+
+        hooks = Hooks()
+
+        class Store(Inventory):
+            async def authorize(self, call: ToolCall) -> CacheScope | None:
+                if call.call_id == "changed":
+                    if phase == "authorize":
+                        hooks.context.context = SOUTH
+                    elif phase == "hit":
+                        hooks.context.tool_call.arguments = '{"sku":"cup"}'
+                return await super().authorize(call)
+
+            async def read_stock(self, user: User, sku: str) -> dict[str, int] | str:
+                if phase == "backend" and hooks.context.tool_call_id == "changed":
+                    hooks.context.context = SOUTH
+                    user = hooks.context.context
+                return await super().read_stock(user, sku)
+
+        store = Store()
+        agent = build_agents(store)[0].clone(hooks=hooks)
+        if phase == "hit":
+            self.assertEqual(await read(agent, NORTH, "warm"), {"available": 7})
+        with self.assertRaisesRegex(UserError, "invocation changed"):
+            await read(agent, NORTH, "changed")
+        self.assertNotIn("changed", ended)
+        self.assertEqual(await read(agent, NORTH, "fresh"), {"available": 7})
+        self.assertEqual(await read(agent, SOUTH, "other"), {"available": 19})
+
     async def test_app_keeps_authority_after_cache_removal(self) -> None:
         self.assertEqual(await read(self.cached, NORTH, "warm"), {"available": 7})
         self.store.stock["north", "mug"] = 2
@@ -68,6 +115,81 @@ class RunnerChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await read(self.cached, other, "retry", "cup"), {"available": 0})
         self.assertEqual(await read(self.cached, other, "hit", "cup"), {"available": 0})
         self.assertEqual((self.store.checks, self.store.backend_reads), (6, 5))
+
+    async def test_empty_namespace_cannot_skip_authorization(self) -> None:
+        checked: list[str | None] = []
+        reads: list[str] = []
+
+        async def deny(call: ToolCall) -> None:
+            checked.append(call.namespace)
+
+        cache = read_cache(tools={(None, "count")}, authorize=deny, is_success=is_stock)
+        for approval in (False, True):
+
+            @tool(needs_approval=approval)
+            async def count() -> str:
+                reads.append("read")
+                return "restricted"
+
+            for namespace in (None, ""):
+                with self.subTest(approval=approval, namespace=namespace):
+                    call = function_call("count", {}, call_id="one", namespace=namespace)
+                    agent = install_plugins(
+                        Agent(
+                            name="shop",
+                            model=ScriptedModel([[call]]),
+                            tools=[count],
+                            tool_use_behavior="stop_on_first_tool",
+                        ),
+                        cache,
+                    )
+                    config = RunConfig(tracing_disabled=True)
+                    result = await Runner.run(agent, "Read.", run_config=config)
+                    if approval:
+                        state = await RunState.from_string(agent, result.to_state().to_string())
+                        state.approve(state.get_interruptions()[0])
+                        result = await Runner.run(agent, state, run_config=config)
+                    self.assertEqual(result.final_output, "Access denied.")
+        self.assertEqual(checked, [None] * 4)
+        self.assertEqual(reads, [])
+
+    async def test_deferred_read_has_a_distinct_selector(self) -> None:
+        events: list[str] = []
+
+        @tool(name_override="read")
+        async def ordinary() -> str:
+            events.append("bare")
+            return "public"
+
+        @tool(name_override="read", defer_loading=True)
+        async def deferred() -> str:
+            events.append("deferred")
+            return "restricted"
+
+        async def deny(call: ToolCall) -> None:
+            events.append("denied")
+
+        cache = read_cache(tools={("read", "read")}, authorize=deny, is_success=is_stock)
+        model = ScriptedModel(
+            [
+                [function_call("read", {}, call_id="deferred", namespace="read")],
+                [function_call("read", {}, call_id="bare")],
+            ]
+        )
+        agent = install_plugins(
+            Agent(
+                name="shop",
+                model=model,
+                tools=[ordinary, deferred, ToolSearchTool()],
+                tool_use_behavior="stop_on_first_tool",
+            ),
+            cache,
+        )
+        config = RunConfig(tracing_disabled=True)
+        first = await Runner.run(agent, "Read.", run_config=config)
+        second = await Runner.run(agent, "Read.", run_config=config)
+        self.assertEqual((first.final_output, second.final_output), ("Access denied.", "public"))
+        self.assertEqual(events, ["denied", "bare"])
 
     async def test_warm_cache_cannot_grant_tool_approval(self) -> None:
         @tool(needs_approval=True)

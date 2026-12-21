@@ -33,7 +33,12 @@ class ModelRequest:
 
 @dataclass(frozen=True)
 class ToolCall:
-    """An authorized function call with the original JSON arguments and application context."""
+    """An authorized function call with the original JSON arguments and application context.
+
+    Match (namespace, name) together. A bare tool has namespace None. A namespaced
+    tool keeps its explicit namespace. For a deferred top-level tool, namespace
+    equals name, distinguishing it from a bare tool with the same name.
+    """
 
     name: str
     arguments: str
@@ -49,7 +54,11 @@ class ToolResult:
 
     is_error marks SDK-generated failures and errors signaled by inner wrappers.
     Tools can also return application-specific failures as ordinary values.
-    Returning a new result never exempts it from the tool's output schema.
+    The SDK applies the declared output type adapter to new or changed results.
+    A wrapper that returns the unchanged result avoids repeating validation.
+    Original SDK errors bypass the adapter. Custom error JSON is checked before
+    the first wrapper receives it. Return new values instead of modifying delegated
+    objects. Pydantic can trust existing model instances by design.
     """
 
     value: Any
@@ -76,6 +85,15 @@ class Plugin:
     can skip inner wrappers. Each transform_text receives the preceding
     iterator's output for client delivery only, scoped to one stream.
 
+    filter_assistant_text receives the joined text and the joined refusal
+    of each assistant message separately. Return safe text and never erase
+    a refusal. The runner disables model spans, retains only normalized usage
+    counters and replaces provider events with filtered deltas and a completion
+    at turn end. It skips automatic session compaction because the provider
+    can return the original message when compacting by response ID.
+    The starting agent's filters also run after each handoff, following the
+    active agent's filters. Other channels such as tool calls are unchanged.
+
     Tools, handoffs and guardrails append to the agent's existing lists.
     Native guardrail timing applies. Use a sequential input guardrail to
     block the first model call. Output checks belong to the final agent
@@ -94,6 +112,7 @@ class Plugin:
     handoffs: tuple[Handoff[Any, Any], ...] = ()
     input_guardrails: tuple[InputGuardrail[Any], ...] = ()
     output_guardrails: tuple[OutputGuardrail[Any], ...] = ()
+    filter_assistant_text: Callable[[str], str] | None = None
 
 
 @dataclass(frozen=True)

@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "example-split-secret-redactor"
-version = "1.0.0"
-description = "Mask a synthetic literal across text deltas using Agents plugin API v1."
+version = "1.1.0"
+description = "Mask assistant text and refusals or filter just the client stream."
 authors = [{ name = "Birch (example author)" }]
 requires-python = ">=3.10"
 dependencies = ["openai-agents==0.28.0"]

@@ -1,4 +1,4 @@
-"""Mask one synthetic literal in client text, including across chunk boundaries."""
+"""Mask private assistant text, or filter only a client text stream."""
 
 from collections.abc import AsyncIterator
 
@@ -27,7 +27,26 @@ async def redact(chunks: AsyncIterator[str]) -> AsyncIterator[str]:
 
 redactor = Plugin(
     name="split-secret-redactor",
-    version="1.0.0",
+    version="1.1.0",
     api_version=1,
     transform_text=redact,
 )
+
+
+def protect_assistant_text(literal: str) -> Plugin:
+    """Mask an app-supplied literal in assistant messages and refusals before delivery."""
+    if not literal:
+        raise ValueError("Provide a nonempty private value.")
+
+    def mask(text: str) -> str:
+        safe = text.replace(literal, "[REDACTED]")
+        if literal in safe:
+            raise ValueError("The replacement would reveal the private value.")
+        return safe
+
+    return Plugin(
+        name="assistant-text-redactor",
+        version="1.1.0",
+        api_version=1,
+        filter_assistant_text=mask,
+    )

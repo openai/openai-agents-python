@@ -18,6 +18,7 @@ from ..exceptions import UserError
 from ..guardrail import InputGuardrailResult
 from ..items import ModelResponse, RunItem, ToolApprovalItem, TResponseInputItem
 from ..memory import Session
+from ..models.interface import Model
 from ..models.openai_agent_registration import add_openai_harness_id_to_metadata
 from ..models.openai_chatcompletions import OpenAIChatCompletionsModel
 from ..result import RunResult
@@ -330,13 +331,28 @@ def validate_output_guardrails_with_server_managed_conversation(
     conversation_id: str | None,
     previous_response_id: str | None,
     auto_previous_response_id: bool,
+    resumed_state: RunState[Any] | None = None,
+    model: Model | None = None,
 ) -> None:
     """Reject an output-guardrail run whose rejected history cannot be locally replaced."""
     if conversation_id is None and previous_response_id is None and not auto_previous_response_id:
         return
     if not agent.output_guardrails and not run_config.output_guardrails:
         return
-    if isinstance(get_model(agent, run_config), OpenAIChatCompletionsModel):
+    if model is None:
+        # An interruption may execute pending tools before a model call. Later
+        # turns, including handoffs within the same resumed stream, check writers first.
+        pending = resumed_state is not None and isinstance(
+            resumed_state._current_step, NextStepInterruption
+        )
+        if (
+            not pending
+            and agent._plugins is not None
+            and any(plugin.before_model is not None for plugin in agent._plugins.plugins)
+        ):
+            return
+        model = get_model(agent, run_config)
+    if isinstance(model, OpenAIChatCompletionsModel):
         # Chat Completions owns its released warn-and-ignore or strict rejection behavior.
         return
     raise UserError(

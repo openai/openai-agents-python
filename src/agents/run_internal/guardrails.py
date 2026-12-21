@@ -47,7 +47,9 @@ class _InputGuardrailToolGate:
     stream: weakref.ReferenceType[RunResultStreaming] | None = None
     plugin_waiters: set[asyncio.Future[None]] = field(default_factory=set)
     should_cancel: Callable[[], bool] | None = None
+    plugin_rejection: InputGuardrailResult | None = None
     rejection: InputGuardrailResult | None = None
+    failure: Exception | asyncio.CancelledError | None = None
     task: asyncio.Task[Any] | None = None
     awaited_parent: _InputGuardrailToolGate | None = None
     enclosing: _InputGuardrailToolGate | None = None
@@ -142,7 +144,7 @@ def raise_if_input_guardrail_rejected(*, enclosing_only: bool = False) -> None:
         raise InputGuardrailTripwireTriggered(rejection)
 
 
-async def wait_for_plugin_work(work: asyncio.Future[Any]) -> None:
+async def wait_for_plugin_work(work: asyncio.Future[Any], timeout: float | None = None) -> None:
     """Wait for completion without forwarding a parent cancellation to the children.
 
     Like asyncio.wait, leave the outcome to the caller. Keep the actual waiter visible
@@ -150,38 +152,58 @@ async def wait_for_plugin_work(work: asyncio.Future[Any]) -> None:
     """
     gate = _input_guardrail_tool_gate.get()
     if gate is None:
-        await asyncio.wait((work,))
+        await asyncio.wait((work,), timeout=timeout)
         return
-    waiter = asyncio.get_running_loop().create_future()
+    loop = asyncio.get_running_loop()
+    waiter = loop.create_future()
     gate.plugin_waiters.add(waiter)
 
     def completed(_: asyncio.Future[Any]) -> None:
         if not waiter.done():
             waiter.set_result(None)
 
+    timer = loop.call_later(timeout, completed, work) if timeout is not None else None
     work.add_done_callback(completed)
     try:
         await waiter
     finally:
+        if timer is not None:
+            timer.cancel()
         work.remove_done_callback(completed)
         if not waiter.cancelled():
             gate.plugin_waiters.discard(waiter)
 
 
-def raise_if_plugin_stopped() -> None:
+def input_guardrail_failure() -> Exception | asyncio.CancelledError | None:
+    gate = _input_guardrail_tool_gate.get()
+    while gate is not None and gate.failure is None:
+        gate = gate.enclosing
+    return gate.failure if gate is not None else None
+
+
+def raise_if_plugin_stopped(*, in_worker: bool = False) -> None:
     """Check the run's decision before a suspended plugin can start more work."""
     raise_if_input_guardrail_rejected()
-    _raise_if_stopped()
+    # run_sync_tool checks the captured cancellation source in the worker.
+    # Looking up the current asyncio task there would require a running loop.
+    if not in_worker:
+        _raise_if_stopped()
     # Ordinary streams can stop before cancellation reaches the tool batch.
     gate = _input_guardrail_tool_gate.get()
-    if gate is None:
-        return
-    if any(waiter.cancelled() for waiter in gate.plugin_waiters):
-        raise asyncio.CancelledError
-    if gate.stream is not None:
-        stream = gate.stream()
-        if stream is None or stream._cancel_mode == "immediate":
+    if (error := input_guardrail_failure()) is not None:
+        raise error
+    while gate is not None:
+        if gate.plugin_rejection is not None and (
+            gate.should_cancel is None or gate.should_cancel()
+        ):
+            raise InputGuardrailTripwireTriggered(gate.plugin_rejection)
+        if any(waiter.cancelled() for waiter in tuple(gate.plugin_waiters)):
             raise asyncio.CancelledError
+        if gate.stream is not None:
+            stream = gate.stream()
+            if stream is None or stream._cancel_mode == "immediate":
+                raise asyncio.CancelledError
+        gate = gate.enclosing
 
 
 @contextmanager
@@ -197,19 +219,41 @@ def cancel_tools_on_input_guardrail_rejection(cancel: Callable[[], None]) -> Ite
             gate.cancel_tools.discard(cancel)
 
 
+def _block_stream_text() -> None:
+    """Stop buffered delivery before the collector starts draining sibling checks."""
+    gate = _input_guardrail_tool_gate.get()
+    if gate is not None and gate.stream is not None and (stream := gate.stream()) is not None:
+        stream._text_guardrail_blocked = True
+
+
 async def run_single_input_guardrail(
     agent: Agent[Any],
     guardrail: InputGuardrail[TContext],
     input: str | list[TResponseInputItem],
     context: RunContextWrapper[TContext],
 ) -> InputGuardrailResult:
-    with (
-        input_guardrail_tool_gate_scope(checking=True),
-        guardrail_span(guardrail.get_name()) as span_guardrail,
-    ):
-        result = await guardrail.run(agent, input, context)
-        span_guardrail.span_data.triggered = result.output.tripwire_triggered
+    try:
+        with (
+            input_guardrail_tool_gate_scope(checking=True),
+            guardrail_span(guardrail.get_name()) as span_guardrail,
+        ):
+            result = await guardrail.run(agent, input, context)
+            span_guardrail.span_data.triggered = result.output.tripwire_triggered
+        # A waiting plugin can resume before as_completed delivers the verdict.
+        # Block admission now, leaving result collection and cancellation to the runner.
+        gate = _input_guardrail_tool_gate.get()
+        if result.output.tripwire_triggered and gate is not None and gate.plugin_rejection is None:
+            gate.plugin_rejection = result
+            _block_stream_text()
         return result
+    except (Exception, asyncio.CancelledError) as error:
+        # A cancelled dependency cannot admit new work. Publish the failure before
+        # cleanup, without letting cancellation of siblings replace a prior verdict.
+        gate = _input_guardrail_tool_gate.get()
+        if gate is not None and gate.failure is None and gate.rejection is None:
+            gate.failure = error
+            _block_stream_text()
+        raise
 
 
 async def run_single_output_guardrail(
@@ -219,7 +263,13 @@ async def run_single_output_guardrail(
     context: RunContextWrapper[TContext],
 ) -> OutputGuardrailResult:
     with guardrail_span(guardrail.get_name()) as span_guardrail:
-        result = await guardrail.run(agent=agent, agent_output=agent_output, context=context)
+        try:
+            result = await guardrail.run(agent=agent, agent_output=agent_output, context=context)
+        except (Exception, asyncio.CancelledError):
+            _block_stream_text()
+            raise
+        if result.output.tripwire_triggered:
+            _block_stream_text()
         span_guardrail.span_data.triggered = result.output.tripwire_triggered
         return result
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, cast
 
@@ -120,6 +121,7 @@ class ToolContext(RunContextWrapper[TContext]):
         # Internal adapter hook used to attach SDK-only custom data to the emitted output item.
         self._custom_data: dict[str, Any] | None = None
         self._function_tool_arguments: PreparedFunctionArguments | None = None
+        self._before_sync_invoke: Callable[[], None] | None = None
 
     @property
     def qualified_tool_name(self) -> str:

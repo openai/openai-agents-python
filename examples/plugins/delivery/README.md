@@ -1,10 +1,10 @@
-# Change instructions by turn and mask client text
+# Protect assistant text and change instructions by turn
 
-The [offline app](__main__.py) shows how two plugins change a run. One changes instructions on the first turn. The other hides `DEMO-SECRET` in the client stream. The app uses a dummy key and prints the raw answer for comparison. Never use a real secret here.
+The [offline app](__main__.py) uses two independently installed plugins. One changes the first request. The other masks a synthetic private value in answers and refusals before they reach the client, app, SQLite session or SDK traces. The provider sends the value across several chunks, then repeats it in a done event, an output item, the completed response and token usage details. Never put a real secret in this example.
 
 ## Build and run
 
-Use Python 3.10 or later, `uv`, and a checkout that includes `agents.plugins` API v1 and `stream_text()`. Both example packages pin the local SDK version, `openai-agents==0.28.0`. A PyPI package with the same version may lack this API. If the SDK changes live in a separate checkout, set `sdk` below to its path.
+Use Python 3.10 or later, `uv`, and a checkout that includes `agents.plugins` API v1, `Plugin.filter_assistant_text` and `stream_text()`. Both example packages pin the local SDK version, `openai-agents==0.28.0`. A PyPI package with the same version may lack this API. If the SDK changes live in a separate checkout, set `sdk` below to its path.
 
 Run these commands from the repository root in a POSIX shell. The initial setup and wheel builds may need to download dependencies. The app and tests run offline.
 
@@ -24,26 +24,45 @@ PYTHONPATH="$build/packages" uv run --offline --no-sync python -m pytest -q "$ex
 
 `make sync` supplies the dependencies. The temporary directory holds the three wheels and their installed packages. Setting `PYTHONPATH` for each command loads those packages without adding the plugins to the project's environment.
 
+## Protect an existing agent
+
+Install the policy on the starting agent. Supply the value from your app. The following function takes an existing agent and uses the example's synthetic value.
+
+```python
+from agents import Agent
+from agents.plugins import install_plugins
+from split_secret_redactor import protect_assistant_text
+
+
+def protect(agent: Agent) -> Agent:
+    return install_plugins(agent, protect_assistant_text("DEMO-SECRET"))
+```
+
+Use the returned agent with `Runner.run()` or `Runner.run_streamed()`. Keep the original so you can rebuild the configuration after an upgrade. Use the wheel built from this checkout and `example-split-secret-redactor` 1.1.0. Earlier builds lack the assistant filter.
+
 ## Read the output
 
-The app uses `OpenAIResponsesModel` and `AsyncOpenAI`. An `httpx.MockTransport` reads the serialized requests and returns local streaming responses. On turn 1 the model requests the app's `read_gauge` tool. On turn 2 it reports the reading. The app checks each observation before printing JSON.
+The app uses `OpenAIResponsesModel` and `AsyncOpenAI`. An `httpx.MockTransport` reads each serialized request and returns local streaming responses. The gauge run takes two turns. The first calls the app's tool and the second reports its reading. Another run returns a refusal. Its app handler receives the filtered refusal and uses it as the final answer.
 
 | JSON field | Expected observation |
 | --- | --- |
-| `request_bodies` | Both serialized JSON request bodies, decoded at the HTTP transport. The example omits headers and uses synthetic input. |
-| `wire_instructions` | The plugin sets `Read the gauge.` on turn 1. Turn 2 keeps the original `Help with the gauge.` The app's final input filter adds `Use metric units.` to both. |
-| `changes` | The synchronous `on_change` callback credits `turn-instructions` version `1.0.0` with changing `instructions` on turn 1 only. The app's filter can still change the request after that callback. |
-| `conflict` | A separate run names both competing plugins and the field. It sends zero requests. |
-| `client_chunks` | Joining the chunks from `stream_text()` gives `Reading 21 C. [REDACTED].` |
-| `app_final_output` and `session_assistant_text` | Both `result.final_output` and the message read back from `SQLiteSession` contain `Reading 21 C. DEMO-SECRET.` |
-| `trace` | The local processor sees two response spans. Both omit model input and response data. The trace and span exports contain no `DEMO-SECRET`. |
+| `request_bodies` | Both gauge requests as decoded at the HTTP transport. The app omits headers. |
+| `wire_instructions` | The first request says `Read the gauge. Use metric units.` The second says `Help with the gauge. Use metric units.` The app adds the units to both. |
+| `changes` and `conflict` | Only `turn-instructions` 1.0.0 changes turn 1. Two writers on the same turn cause an error naming both and zero sends. |
+| `client_chunks`, `app_final_output` and `session_assistant_text` | All three show `Reading 21 C. [REDACTED].` |
+| `refusal` | The refusal delta, completed response, app and store all show `I cannot share [REDACTED]. Try support.` |
+| `trace` | The SDK disables model spans on all three calls despite the app requesting sensitive data. The processor still receives run traces and other spans. It checks for the private value in each export. |
 
-## What each plugin can change
+## What changes during a protected run
 
-Aster's [turn instructions](turn_instructions/src/turn_instructions/__init__.py) use the runner's one-based turn number. The callback returns a replacement string for a configured turn and `None` otherwise. `install_plugins()` returns a new agent. To remove or upgrade a plugin, start from the original agent again.
+The SDK waits for a clean end of the model turn. It joins the text parts of each assistant message before calling the filter. It joins and filters refusal parts separately. The policy replaces each exact, case-sensitive match. It runs before model-end hooks, output validation, error handlers and session writes. If a filter fails, the SDK stops the run without publishing that turn's original text. A malformed token count becomes zero. If the SDK cannot safely read the response, it raises a generic model error without the provider payload. A refusal must stay nonempty. Without an app handler it raises `ModelRefusalError` with the filtered reason.
 
-Birch's [redactor](split_secret_redactor/src/split_secret_redactor/__init__.py) matches only the exact, case-sensitive text `DEMO-SECRET`. It holds the longest suffix that could start a match and sends the rest immediately. For example, when a chunk ends in `DEMO-`, the client waits only for that part. A clean end releases any incomplete match. If the source raises, the redactor drops the pending text and propagates the error. Each stream has its own buffer. If you join text across separate runs or approval pauses, apply one transform to the combined stream. Never fall back to forwarding raw events on failure.
+**Retries.** The SDK still checks whether the request can safely run again. A protected run passes the app retry policy a generic error, status code, timing and retry flags. It omits provider messages, request IDs and detailed error codes. Use the normalized flags for retry decisions. The policy runs in a separate task so it cannot inherit the active provider exception. The model adapter remains trusted.
 
-**The redactor changes only client text.** Choose `stream_text()` or `stream_events()` for a run. Consume the iterator to completion or close it if you stop early. Raw events, app results, and session history can expose the original text. Protect stored history, logs, errors, and any other copies separately. The app sets `trace_include_sensitive_data=False` and uses only a local trace processor. This setting controls SDK span payloads and cannot sanitize every error or log.
+**Streaming trades token latency for privacy.** The SDK withholds the provider's raw event stream. After each turn, `stream_events()` can deliver a filtered text or refusal delta per message and a new `response.completed` event. Normal SDK item events use the same filtered data. The SDK validates completion metadata before publishing any deltas. It drops original text annotations, token probabilities and extra provider fields. The rebuilt completion shows an empty tool list and `tool_choice="none"` to omit the original request configuration. This does not change the request or the tool calls in the output. The SDK keeps normalized token counters and omits raw usage snapshots even if the app requests them. Use `stream_text()` for text only. Consume just one iterator per run. The older `redactor` export masks client text only and leaves app and stored copies unchanged.
 
-Plugins run with the app's privileges. Install only trusted code. Keep credentials, tool approvals, and storage policy in the app.
+The SDK skips automatic session compaction for protected responses. Compaction by response ID could restore unfiltered provider text to local history. Plan for longer histories. If you compact manually, use the filtered history and check the result before replacing stored messages.
+
+The starting agent's policy follows handoffs. A destination's filters run first. Configure separate runs, including agents invoked as tools, independently. An exact match must fit within one message and one kind of content. If your UI concatenates messages or joins separate runs, protect the combined display too. A text change can invalidate structured output. Use a filter that preserves your schema.
+
+**Trust and limits.** Install only trusted Python plugins and model adapters. The adapter must honor the SDK's model tracing setting. The model provider sees the original text. This policy does not rewrite remote conversation history or old session rows. It does not cover prompts, tool arguments or results, reasoning, audio, images, transport errors, provider logs or custom telemetry. Protect these separately. The app still owns credentials, permissions and approvals.

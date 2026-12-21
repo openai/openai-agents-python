@@ -683,6 +683,22 @@ class RunResult(RunResultBase):
 
 
 @dataclass
+class _TextProducer:
+    """Remember a reader stop even while the SDK owns the pending event pull."""
+
+    interruptible: asyncio.Task[None] | None = None
+    stopped: bool = False
+
+    def stop(self) -> None:
+        if self.stopped:
+            return
+        self.stopped = True
+        # Leave a failing producer alone so it can report its original error.
+        if self.interruptible is not None and self.interruptible is not asyncio.current_task():
+            self.interruptible.cancel()
+
+
+@dataclass
 class RunResultStreaming(RunResultBase):
     """The result of an agent run in streaming mode. You can use the `stream_events` method to
     receive semantic events as they are generated.
@@ -738,6 +754,8 @@ class RunResultStreaming(RunResultBase):
     _stored_exception: BaseException | None = field(default=None, repr=False)
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
+    _text_guardrail_blocked: bool = field(default=False, init=False, repr=False)
+    _text_producer: _TextProducer | None = field(default=None, init=False, repr=False)
     _cancel_mode: Literal["none", "immediate", "after_turn"] = field(default="none", repr=False)
     _last_processed_response: ProcessedResponse | None = field(default=None, repr=False)
     """The last processed model response. This is needed for resuming from interruptions."""
@@ -1078,7 +1096,8 @@ class RunResultStreaming(RunResultBase):
         self._cancel_mode = mode
 
         if mode == "immediate":
-            # Existing behavior - immediate shutdown
+            if self._text_producer is not None:
+                self._text_producer.stop()
             self._request_stop()
             self.is_complete = True  # Mark the run as complete to stop event streaming
 
@@ -1116,10 +1135,18 @@ class RunResultStreaming(RunResultBase):
         """Consume output text deltas through the starting agent's client transforms.
 
         Use this instead of stream_events() for one run. Transforms leave final_output,
-        run items and session history unchanged. Close the iterator if you stop early.
+        run items and session history unchanged. If a transform finishes early, the
+        runner drains the remaining events. After the first pull, close the iterator
+        to stop the run early. Before the first pull, call result.cancel() and then
+        drain this iterator. Closing an unstarted async generator has no effect.
         """
         try:
-            async with aclosing(self._text_stream()) as text:
+            chain = _starting_agent_for_state(self)._plugins
+            transforms = chain is not None and any(
+                p.transform_text is not None for p in chain.plugins
+            )
+            source = self._transformed_text_stream() if transforms else self._text_stream()
+            async with aclosing(source) as text:
                 async for chunk in text:
                     yield chunk
         except BaseException as error:
@@ -1127,39 +1154,133 @@ class RunResultStreaming(RunResultBase):
                 raise
             # A redacted event error must not retain the result, transforms or last delta.
             _detach_data_redacted_error_traceback(error)
-            self = text = chunk = cast(Any, None)
+            self = text = chunk = chain = source = cast(Any, None)
             _raise_data_redacted_error(error)
 
-    async def _text_stream(self) -> AsyncGenerator[str, None]:
+    def _text_delivery_stopped(self) -> bool:
+        return (
+            self._text_guardrail_blocked
+            or self._cancel_mode == "immediate"
+            or self._stream_error_stops_delivery()
+        )
+
+    async def _transformed_text_stream(self) -> AsyncGenerator[str, None]:
+        """Keep reader cancellation independent of a transform that catches it."""
+        # Use one task for the lifetime of the transform so context managers can
+        # span yields. Only pull on demand, even if the source has buffered events.
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future[str] = loop.create_future()
+        demand = asyncio.Event()
+        state = _TextProducer()
+        self._text_producer = state
+
+        async def produce() -> None:
+            async with aclosing(self._text_stream(state)) as text:
+                async for chunk in text:
+                    if state.stopped:
+                        return
+                    ready.set_result(chunk)
+                    await demand.wait()
+                    demand.clear()
+
+        producer = asyncio.create_task(produce())
+        try:
+            while True:
+                await asyncio.wait((producer, ready), return_when=asyncio.FIRST_COMPLETED)
+                if producer.done():
+                    if producer.cancelled() and self._cancel_mode != "immediate":
+                        producer.result()
+                    break
+                if not self._text_delivery_stopped():
+                    yield ready.result()
+                ready = loop.create_future()
+                demand.set()
+        except GeneratorExit:
+            # Explicit close must surface cleanup errors just like normal exhaustion.
+            pass
+        finally:
+            if not producer.done():
+                if not self.is_complete and not self._text_delivery_stopped():
+                    self.cancel()
+                state.stop()
+            # Forward the stop only once. A second cancellation must not interrupt
+            # a transform's asynchronous finalizer or leave its exception unread.
+            cancelled = None
+            while not producer.done():
+                try:
+                    await asyncio.wait((producer,))
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            self._text_producer = None
+            error = None if producer.cancelled() else producer.exception()
+        # If the reader failed or was cancelled, its exception already took precedence.
+        if cancelled is not None:
+            raise cancelled
+        if error is not None:
+            raise error
+
+    async def _text_stream(self, state: _TextProducer | None = None) -> AsyncGenerator[str, None]:
         events = self.stream_events()
         source_error: BaseException | None = None
 
         def delivery_stopped() -> bool:
-            return source_error is not None or self._cancel_mode == "immediate"
+            # A transform may suspend while the runner rejects a pending chunk.
+            return (
+                (state is not None and state.stopped)
+                or source_error is not None
+                or self._text_delivery_stopped()
+            )
 
         async def deltas() -> AsyncIterator[str]:
             nonlocal source_error
-            try:
-                async for event in events:
-                    if (
-                        event.type == "raw_response_event"
-                        and event.data.type == "response.output_text.delta"
-                    ):
-                        yield event.data.delta
-            except (Exception, asyncio.CancelledError) as error:
-                # A transform may catch this, but only the runner owns the terminal verdict.
-                source_error = error
-                raise
+            # Only interrupt the transform itself. While stream_events owns the pull,
+            # its sentinel wakes the reader and its normal drain joins the provider.
+            owner = state.interruptible if state is not None else None
+            while True:
+                if state is not None:
+                    state.interruptible = None
+                try:
+                    event = await anext(events, None)
+                except (Exception, asyncio.CancelledError) as error:
+                    # A transform may catch this, but the runner owns the terminal verdict.
+                    source_error = error
+                    if state is not None and state.stopped:
+                        raise asyncio.CancelledError from None
+                    raise
+                finally:
+                    # Control returns to the transform on a delta, EOF or source failure.
+                    if state is not None:
+                        state.interruptible = owner
+
+                if state is not None and state.stopped:
+                    if event is None:
+                        # Cancel instead of asking a buffering transform to flush.
+                        raise asyncio.CancelledError
+                    continue
+                if event is None:
+                    return
+                if (
+                    event.type == "raw_response_event"
+                    and event.data.type == "response.output_text.delta"
+                ):
+                    yield event.data.delta
 
         async def finish() -> None:
-            if not self.is_complete:
-                self.cancel()
-            # Even a transform that never read its input must drive stream_events cleanup.
-            async for _ in events:
-                pass
+            nonlocal source_error
+            try:
+                async for _ in events:
+                    pass
+            except Exception as error:
+                # A transform can fail before it reads the runner's terminal verdict.
+                if error is self._stored_exception:
+                    source_error = error
+                raise
 
         async with AsyncExitStack() as layers:
             layers.push_async_callback(finish)
+            # Even a stop queued before the first pull must drain the provider.
+            if delivery_stopped():
+                return
             text = deltas()
             layers.push_async_callback(_close_async_iterator, text)
             try:
@@ -1171,14 +1292,28 @@ class RunResultStreaming(RunResultBase):
                             if transformed is not text:
                                 layers.push_async_callback(_close_async_iterator, transformed)
                             text = transformed
-                while not delivery_stopped():
-                    chunk = await anext(text, None)
-                    if chunk is None or delivery_stopped():
-                        break
-                    yield chunk
+                # Interrupt active pulls and demand waits, never the exit stack
+                # that closes acquired transforms and drains the event source.
+                if state is not None:
+                    state.interruptible = asyncio.current_task()
+                try:
+                    while not delivery_stopped():
+                        chunk = await anext(text, None)
+                        if chunk is None or delivery_stopped():
+                            break
+                        yield chunk
+                finally:
+                    if state is not None:
+                        state.interruptible = None
                 if source_error is not None:
                     raise source_error
-            except (Exception, asyncio.CancelledError) as error:
+            except BaseException as error:
+                # Request the stop before closing transforms. A transform's finalizer
+                # can suspend until the producer shuts down. A normal preview drains.
+                if not self.is_complete and not self._text_delivery_stopped():
+                    self.cancel()
+                if isinstance(error, GeneratorExit):
+                    raise
                 # Preserve the primary failure if another layer also fails during cleanup.
                 with suppress(Exception, asyncio.CancelledError):
                     await layers.aclose()
@@ -1255,16 +1390,7 @@ class RunResultStreaming(RunResultBase):
         try:
             while True:
                 register_current_consumer()
-                self._check_errors()
-                should_drain_queued_events = isinstance(
-                    self._stored_exception, MaxTurnsExceeded
-                ) or (
-                    self._stored_exception is not None
-                    and _should_drain_stream_events_before_raising(self._stored_exception)
-                )
-                if self._stored_exception is not None and (
-                    not should_drain_queued_events or self._event_queue.empty()
-                ):
+                if self._stream_error_stops_delivery():
                     logger.debug("Breaking due to stored exception")
                     self.is_complete = True
                     break
@@ -1365,6 +1491,17 @@ class RunResultStreaming(RunResultBase):
             tool_input_guardrail_results=self.tool_input_guardrail_results,
             tool_output_guardrail_results=self.tool_output_guardrail_results,
         )
+
+    def _stream_error_stops_delivery(self) -> bool:
+        """Apply the same terminal error and queue policy before event or text delivery."""
+        self._check_errors()
+        error = self._stored_exception
+        if error is None:
+            return False
+        drain = isinstance(error, MaxTurnsExceeded) or _should_drain_stream_events_before_raising(
+            error
+        )
+        return not drain or self._event_queue.empty()
 
     def _check_errors(self):
         if (

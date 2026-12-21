@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import random
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -36,7 +37,7 @@ from ..retry import (
     _evaluate_policy,
     retry_policy_retries_safe_transport_errors,
 )
-from ..usage import RequestUsage, Usage
+from ..usage import RequestUsage, Usage, _usage_counters
 from ..util._error_tracing import mark_model_timeout_task
 from .run_cancellation import (
     _create_callback_task,
@@ -48,6 +49,7 @@ from .run_cancellation import (
     _stop_task,
 )
 
+WaitForAttempt = Callable[[asyncio.Future[Any], float], Awaitable[None]]
 GetResponseCallable = Callable[[], Awaitable[ModelResponse]]
 GetStreamCallable = Callable[[], AsyncIterator[TResponseStreamEvent]]
 RewindCallable = Callable[[], Awaitable[None]]
@@ -76,8 +78,8 @@ _LEGACY_NETWORK_ERROR_TYPE_NAMES = (
 )
 
 
-class _StreamAttemptSkipped(Exception):
-    """The runner declined to start the model stream before provider retry handling applies."""
+class _ModelAttemptSkipped(Exception):
+    """The runner declined to start the model request before provider retry handling applies."""
 
     def __init__(self, reason: Exception) -> None:
         super().__init__(reason)
@@ -276,10 +278,13 @@ async def _run_stream_attempt_in_one_task(
     stream: AsyncIterator[TResponseStreamEvent] | None = None
     terminal_result: tuple[str, TResponseStreamEvent | BaseException | None] | None = None
     try:
-        _raise_if_stopped()
-        stream = get_stream()
         while True:
             await requests.get()
+            if stream is None:
+                # An eager task can wait for its first pull after cancellation.
+                # Keep admission and provider entry together with no intervening wait.
+                _raise_if_stopped()
+                stream = get_stream()
             try:
                 event = await stream.__anext__()
             except StopAsyncIteration:
@@ -303,6 +308,7 @@ async def _await_model_attempt(
     timeout: float | None,
     *,
     timeout_error_seconds: float | None = None,
+    wait_for_attempt: WaitForAttempt | None = None,
 ) -> T:
     """Await one model operation and turn only this deadline into a timeout error."""
     if timeout is None:
@@ -310,12 +316,15 @@ async def _await_model_attempt(
 
     task = asyncio.ensure_future(awaitable)
     try:
-        done, pending = await asyncio.wait({task}, timeout=timeout)
+        if wait_for_attempt is not None:
+            await wait_for_attempt(task, timeout)
+        else:
+            await asyncio.wait({task}, timeout=timeout)
     except asyncio.CancelledError:
         await _cancel_and_drain_model_attempt_task(task)
         raise
 
-    if task in done:
+    if task.done():
         return await task
 
     timeout_error = ModelTimeoutError(
@@ -324,7 +333,7 @@ async def _await_model_attempt(
     await _cancel_and_drain_model_attempt_task(task, timeout_error, cancel_cleanup=True)
     # A traceback retains this frame's locals. Discard every reference that can keep the
     # cancelled provider task, its cleanup exception, or provider payload locals reachable.
-    del awaitable, task, done, pending
+    del awaitable, task
     raise timeout_error from None
 
 
@@ -413,6 +422,42 @@ def _stream_event_blocks_retry(event: TResponseStreamEvent) -> bool:
     return event_type not in _RETRY_SAFE_STREAM_EVENT_TYPES
 
 
+def _protected_retry_context(context: RetryPolicyContext) -> RetryPolicyContext:
+    """Expose retry controls without provider messages, exception chains or response frames."""
+    facts = context.normalized
+    safe_facts = ModelRetryNormalizedError(
+        status_code=facts.status_code,
+        retry_after=facts.retry_after,
+        is_abort=facts.is_abort,
+        is_network_error=facts.is_network_error,
+        is_timeout=facts.is_timeout,
+    )
+    advice = context.provider_advice
+    return RetryPolicyContext(
+        error=ModelBehaviorError("Protected model request failed."),
+        attempt=context.attempt,
+        max_retries=context.max_retries,
+        stream=context.stream,
+        normalized=safe_facts,
+        provider_advice=ModelRetryAdvice(
+            suggested=advice.suggested,
+            retry_after=advice.retry_after,
+            replay_safety=context.replay_safety,
+            response_started=context.response_started,
+        )
+        if advice is not None
+        else None,
+        previous_response_id=context.previous_response_id,
+        conversation_id=context.conversation_id,
+    )
+
+
+async def _protected_policy(policy: RetryPolicy, context: RetryPolicyContext) -> RetryDecision:
+    # Even an eager task must leave the provider's exception handler before calling app code.
+    await asyncio.sleep(0)
+    return await _evaluate_policy(policy, context)
+
+
 async def _evaluate_retry(
     *,
     error: Exception,
@@ -425,6 +470,7 @@ async def _evaluate_retry(
     has_hosted_mcp: bool,
     emitted_retry_unsafe_event: bool,
     provider_advice: ModelRetryAdvice | None,
+    protect_output: bool = False,
     previous_response_id: str | None = None,
     conversation_id: str | None = None,
 ) -> RetryDecision:
@@ -463,7 +509,22 @@ async def _evaluate_retry(
     if retry_policy is None:
         return RetryDecision(retry=False)
 
-    decision = await _evaluate_policy(retry_policy, context)
+    if protect_output:
+        # A synchronous policy can otherwise recover the original failure via sys.exc_info().
+        safe_context = _protected_retry_context(context)
+        policy_task = _create_callback_task(_protected_policy(retry_policy, safe_context))
+        try:
+            # Keep caller cancellation authoritative if the policy catches its own cancellation.
+            await asyncio.wait({policy_task})
+            decision = policy_task.result()
+        except asyncio.CancelledError:
+            await _cancel_and_drain_model_attempt_task(policy_task)
+            raise
+        except Exception:
+            # An exception escaping this handler would chain the original provider failure.
+            raise ModelBehaviorError("Protected retry policy failed.") from None
+    else:
+        decision = await _evaluate_policy(retry_policy, context)
     if not decision.retry:
         return decision
 
@@ -607,6 +668,8 @@ async def get_response_with_retry(
     replay_unsafe_request: bool = False,
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
+    protect_output: bool = False,
+    wait_for_attempt: WaitForAttempt | None = None,
 ) -> ModelResponse:
     def attempt() -> Awaitable[ModelResponse]:
         if not _in_run_scope():
@@ -643,14 +706,27 @@ async def get_response_with_retry(
                 ),
                 websocket_pre_event_retries_disabled(disable_websocket_pre_event_retry),
             ):
-                response = await _await_model_attempt(attempt(), timeout)
+                response = await _await_model_attempt(
+                    attempt(), timeout, wait_for_attempt=wait_for_attempt
+                )
+            if protect_output:
+                response = copy.copy(response)
+                response.usage = _usage_counters(response.usage)
+                response.raw_usage = None
             response.usage = apply_retry_attempt_usage(
                 response.usage, request_attempt - 1, reported_usage
             )
             return response
+        except _ModelAttemptSkipped as skipped:
+            raise skipped.reason from None
         except Exception as error:
             if isinstance(error, ModelBehaviorError) and error._terminal_usage is not None:
-                reported_usage[request_attempt] = error._terminal_usage
+                # The trusted adapter may need the original details for retry advice.
+                reported_usage[request_attempt] = (
+                    _usage_counters(error._terminal_usage)
+                    if protect_output
+                    else error._terminal_usage
+                )
             if _recovery_stopped():
                 raise
             if (
@@ -699,6 +775,7 @@ async def get_response_with_retry(
                 has_hosted_mcp=has_hosted_mcp,
                 emitted_retry_unsafe_event=False,
                 provider_advice=provider_advice,
+                protect_output=protect_output,
                 previous_response_id=previous_response_id,
                 conversation_id=conversation_id,
             )
@@ -732,6 +809,7 @@ async def stream_response_with_retry(
     replay_unsafe_request: bool = False,
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
+    protect_output: bool = False,
     on_failure: Callable[[Exception], None] | None = None,
 ) -> AsyncGenerator[TResponseStreamEvent, None]:
     request_attempt = 1
@@ -856,7 +934,7 @@ async def stream_response_with_retry(
                 if stream_owner is not None and not stream_owner.done():
                     await _cancel_and_drain_model_attempt_task(stream_owner)
             return
-        except _StreamAttemptSkipped as skipped:
+        except _ModelAttemptSkipped as skipped:
             raise skipped.reason from None
         except BaseException as error:
             if (
@@ -867,7 +945,11 @@ async def stream_response_with_retry(
                 # Keep a detached report only if it can be added without masking the error.
                 snapshot = Usage()
                 try:
-                    snapshot.add(error._terminal_usage)
+                    snapshot.add(
+                        _usage_counters(error._terminal_usage)
+                        if protect_output
+                        else error._terminal_usage
+                    )
                 except (AttributeError, TypeError, ValueError):
                     pass
                 else:
@@ -931,6 +1013,7 @@ async def stream_response_with_retry(
                 has_hosted_mcp=has_hosted_mcp,
                 emitted_retry_unsafe_event=emitted_retry_unsafe_event,
                 provider_advice=provider_advice,
+                protect_output=protect_output,
                 previous_response_id=previous_response_id,
                 conversation_id=conversation_id,
             )

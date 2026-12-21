@@ -691,6 +691,13 @@ class FunctionTool:
         return copied_tool
 
 
+class _ToolAdmissionError(Exception):
+    """A queued invocation lost authorization before the tool started."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+
 class _FailureHandlingFunctionToolInvoker:
     """Internal callable that rebinds wrapper error handling for copied FunctionTools."""
 
@@ -735,6 +742,9 @@ class _FailureHandlingFunctionToolInvoker:
         _raise_if_stopped()
         try:
             return await self._invoke_tool_impl(ctx, input)
+        except _ToolAdmissionError as stopped:
+            # Admission failures belong to the runner, not to the tool's error formatter.
+            raise stopped.error from None
         except _HandoffGuardrailConfigError:
             # Only the application can correct a nested resume's configuration.
             raise
@@ -2361,6 +2371,7 @@ async def _invoke_function_tool_with_metadata(
     arguments: str,
     producer: AbstractContextManager[None] | None = None,
     on_timed_return: Callable[[], None] | None = None,
+    before_timed_invoke: Callable[[], None] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
@@ -2390,9 +2401,18 @@ async def _invoke_function_tool_with_metadata(
             is_sdk_generated_error=_consume_function_tool_default_failure(context),
         )
 
-    tool_task = (
-        _create_callback_task(invoke_scoped()) if scoped else asyncio.ensure_future(invoke())
-    )
+    if before_timed_invoke is not None:
+
+        async def invoke_checked() -> Any:
+            # Cancellation can happen between scheduling this task and starting the tool.
+            before_timed_invoke()
+            return await (invoke_scoped() if scoped else invoke())
+
+        tool_task = _create_callback_task(invoke_checked())
+    else:
+        tool_task = (
+            _create_callback_task(invoke_scoped()) if scoped else asyncio.ensure_future(invoke())
+        )
     try:
         if scoped:
             output = await _await_timed_tool(tool_task, timeout_seconds)
@@ -2534,6 +2554,7 @@ def _validate_function_tool_output(
     tool_name: str,
     output: Any,
     output_type_adapter: TypeAdapter[Any] | None,
+    allow_json: bool = False,
 ) -> Any:
     """Validate a typed function output before it reaches hooks or serialization."""
     if output_type_adapter is None:
@@ -2543,6 +2564,8 @@ def _validate_function_tool_output(
         f"Function tool {tool_name} returned an output that does not match its declared output type"
     )
     try:
+        if allow_json and isinstance(output, str):
+            return output_type_adapter.validate_json(output)
         return output_type_adapter.validate_python(output)
     except ValidationError as error:
         if not _debug.DONT_LOG_TOOL_DATA:
@@ -2939,6 +2962,19 @@ def function_tool(
                     result = await the_func(ctx, *args, **kwargs_dict)
                 else:
                     result = await the_func(*args, **kwargs_dict)
+            elif (check := ctx._before_sync_invoke) is not None:
+                ctx._before_sync_invoke = None
+
+                def invoke_sync() -> Any:
+                    try:
+                        check()
+                    except Exception as error:
+                        raise _ToolAdmissionError(error) from None
+                    if schema.takes_context:
+                        return the_func(ctx, *args, **kwargs_dict)
+                    return the_func(*args, **kwargs_dict)
+
+                result = await run_sync_tool(invoke_sync)
             else:
                 if schema.takes_context:
                     result = await run_sync_tool(the_func, ctx, *args, **kwargs_dict)

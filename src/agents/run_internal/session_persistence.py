@@ -57,6 +57,7 @@ from ..models.fake_id import FAKE_RESPONSES_ID
 from ..run_config import RunConfig
 from ..run_context import RunContextWrapper
 from ..run_state import RunState, _PendingSessionWrite
+from .assistant_text import assistant_text_filters
 from .blocked_output import (
     _current_response_boundary,
     _identity_sequence_start,
@@ -131,12 +132,19 @@ def prepare_compaction_model_input(
     session: Session | None,
     wrapper: RunContextWrapper[Any],
     input_items: list[TResponseInputItem],
+    *,
+    protected: bool = False,
 ) -> tuple[str, ...] | None:
     """Snapshot the model input without retaining mutable or plaintext history."""
     if session is None or not is_openai_responses_compaction_aware_session(session):
         return None
     # A failed request must not reuse evidence from an earlier model exchange.
     wrapper._session_compaction_model_exchange = ((), None)  # type: ignore[attr-defined]
+    # A compactor can retrieve the unfiltered response by ID. Never authorize
+    # replacement of the protected local history with provider history.
+    wrapper._session_compaction_protected = protected  # type: ignore[attr-defined]
+    if protected:
+        return None
     ignore_ids = _ignore_ids_for_matching(session)
     return tuple(
         digest
@@ -801,6 +809,8 @@ async def _apply_post_write_compaction(
     """
     if not response_id or not is_openai_responses_compaction_aware_session(session):
         return
+    if getattr(wrapper, "_session_compaction_protected", False):
+        return
 
     if has_local_tool_outputs:
         defer_compaction = getattr(session, "_defer_compaction", None)
@@ -991,7 +1001,12 @@ async def save_result_to_session(
                 + saved_run_items_count
                 + settled_batch_items
             ),
-            "response_id": response_id,
+            # Keep compaction disabled even if the checkpoint is restored separately.
+            "response_id": (
+                None
+                if getattr(compaction_wrapper, "_session_compaction_protected", False)
+                else response_id
+            ),
             "store": store,
             "has_local_tool_outputs": has_local_tool_outputs,
         }
@@ -1548,6 +1563,14 @@ async def resume_pending_session_write(
     including independently restored RunState copies. Session has no distributed compare-and-swap
     or backend identity contract. A changed tail is not repaired or searched for similar items.
     """
+    # A restored approval can settle a held write before the next model call.
+    agent = run_state._current_agent or run_state._starting_agent
+    if (
+        wrapper is not None
+        and isinstance(agent, Agent)
+        and assistant_text_filters(agent, run_state)
+    ):
+        wrapper._session_compaction_protected = True  # type: ignore[attr-defined]
     pending = run_state._pending_session_write
     if pending is None:
         return

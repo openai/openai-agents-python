@@ -364,6 +364,36 @@ def _usage_delta(start: Usage, end: Usage) -> Usage:
     )
 
 
+def _usage_counters(usage: Usage) -> Usage:
+    """Keep documented counters without provider extensions that can repeat assistant text."""
+
+    def count(value: object) -> int:
+        # The wire parser can retain nonnumeric detail fields. Never do arithmetic on them.
+        return value if type(value) is int and value >= 0 else 0
+
+    def counters(entry: Usage | RequestUsage) -> dict[str, Any]:
+        return {
+            "input_tokens": count(entry.input_tokens),
+            "output_tokens": count(entry.output_tokens),
+            "total_tokens": count(entry.total_tokens),
+            "input_tokens_details": _make_input_tokens_details(
+                cached_tokens=count(_cached_tokens(entry.input_tokens_details)),
+                cache_write_tokens=count(_cache_write_tokens(entry.input_tokens_details)),
+            ),
+            "output_tokens_details": OutputTokensDetails(
+                reasoning_tokens=count(getattr(entry.output_tokens_details, "reasoning_tokens", 0))
+            ),
+        }
+
+    return Usage(
+        **counters(usage),
+        requests=count(usage.requests),
+        request_usage_entries=[
+            RequestUsage(**counters(entry)) for entry in usage.request_usage_entries
+        ],
+    )
+
+
 _REQUEST_WITHOUT_USAGE_ATTR = "_agents_sdk_request_completed_without_usage"
 
 

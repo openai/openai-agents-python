@@ -109,6 +109,7 @@ from ..items import (
 )
 from ..lifecycle import RunHooks
 from ..logger import log_tool_action_error, logger
+from ..plugins import _is_local_function
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
@@ -1209,7 +1210,27 @@ async def execute_tools_and_side_effects(
         and get_mapping_or_attr(item.raw_item, "status") == "completed"
     ]
 
+    # Keep invocation identity through replay detection. Once a wrapped call has an
+    # accepted output, detach its history from any reference retained by a model hook.
+    plugin_calls: dict[str, ToolCallItem] = {}
+    if public_agent._plugins is not None:
+        wrapped = {
+            id(run.tool_call)
+            for run in processed_response.functions
+            if _is_local_function(run.function_tool)
+        }
+        plugin_calls = {
+            call.raw_item.call_id: call
+            for call in new_step_items
+            if isinstance(call, ToolCallItem)
+            and isinstance(call.raw_item, ResponseFunctionToolCall)
+            and id(call.raw_item) in wrapped
+        }
+
     def _commit_accepted_response_tool_output(batch: _ToolOutputCommitter, item: RunItem) -> None:
+        if plugin_calls and (call_id := extract_tool_call_id(item.raw_item)) is not None:
+            if (call := plugin_calls.pop(call_id, None)) is not None:
+                call.raw_item = deepcopy(call.raw_item)
         committed_outputs.append(item)
         if (accepted_state := _accepted_response_checkpoint()) is not None:
             if item not in accepted_state._generated_items:
@@ -3074,6 +3095,21 @@ async def resolve_interrupted_turn(
             ),
         ),
     )
+
+    # Resume dispatch uses validated copies. Keep the matching history on the same
+    # invocation even if a model hook still holds the original provider object.
+    if public_agent._plugins is not None and function_tool_runs:
+        approved_calls = {
+            run.tool_call.call_id: run.tool_call
+            for run in function_tool_runs
+            if _is_local_function(run.function_tool)
+        }
+        for item in response_boundary.processed_items:
+            if isinstance(item, ToolCallItem) and isinstance(
+                item.raw_item, ResponseFunctionToolCall
+            ):
+                if (approved := approved_calls.get(item.raw_item.call_id)) is not None:
+                    item.raw_item = approved.model_copy(deep=True)
 
     pending_computer_actions: list[ToolRunComputerAction] = []
     for action in processed_response.computer_actions:

@@ -7,6 +7,8 @@ from typing import Any
 
 import pytest
 from openai.types.responses import ResponseTextDeltaEvent
+from pydantic import BaseModel, model_validator
+from typing_extensions import TypedDict
 
 from agents import (
     Agent,
@@ -230,6 +232,120 @@ class Record:
     value: str
 
 
+@pytest.mark.parametrize("mode", ["ordinary", "cached", "replaced"])
+async def test_typed_wrapper_values_use_the_tools_output_adapter(mode: str) -> None:
+    class Stock(BaseModel):
+        available: int
+
+    seen: list[Any] = []
+
+    @tool_output_guardrail
+    def check(data: ToolOutputGuardrailData) -> ToolGuardrailFunctionOutput:
+        seen.append(data.output)
+        return ToolGuardrailFunctionOutput.allow()
+
+    def extract(data: Any) -> None:
+        seen.append(data.output)
+
+    class Hooks(AgentHooks[Any]):
+        async def on_tool_end(
+            self, context: Any, agent: Agent[Any], tool: Any, result: Any
+        ) -> None:
+            seen.append(result)
+
+    value = {"available": "7", "extra": "internal"}
+
+    @tool(output_type=Stock, tool_output_guardrails=[check], custom_data_extractor=extract)
+    async def read() -> dict[str, str]:
+        assert mode != "cached"
+        return value
+
+    async def wrap(call: ToolCall, call_next: CallNext) -> ToolResult:
+        if mode == "replaced":
+            await call_next()
+        return ToolResult(value)
+
+    model = ScriptedModel([[function_call("read", {}, call_id="c")]])
+    agent = Agent(
+        name="app", model=model, tools=[read], hooks=Hooks(), tool_use_behavior="stop_on_first_tool"
+    )
+    if mode != "ordinary":
+        agent = install_plugins(agent, Plugin("cache", "1", wrap_tool=wrap))
+    result = await Runner.run(agent, "go")
+    item = result.new_items[-1]
+    assert isinstance(item, ToolCallOutputItem)
+    assert [*seen, item.output] == [Stock(available=7)] * 4
+    assert result.final_output == "available=7"
+    assert "internal" not in str(item.raw_item)
+
+
+async def test_delegation_does_not_repeat_output_transforms() -> None:
+    class Stock(BaseModel):
+        count: int
+
+        @model_validator(mode="after")
+        def scale(self) -> Stock:
+            return self.model_copy(update={"count": self.count + 1})
+
+    @tool(output_type=Stock)
+    async def read() -> dict[str, int]:
+        return {"count": 0}
+
+    async def observe(call: ToolCall, call_next: CallNext) -> ToolResult:
+        return await call_next()
+
+    async def run(*plugins: Plugin) -> tuple[Any, Any]:
+        model = ScriptedModel([[function_call("read", {}, call_id="c")]])
+        agent = Agent(name="app", model=model, tools=[read], tool_use_behavior="stop_on_first_tool")
+        result = await Runner.run(install_plugins(agent, *plugins) if plugins else agent, "go")
+        output = result.new_items[-1]
+        assert isinstance(output, ToolCallOutputItem)
+        return result.final_output, output.raw_item
+
+    baseline = await run()
+    first = Plugin("first", "1", wrap_tool=observe)
+    second = Plugin("second", "1", wrap_tool=observe)
+    assert await run(first) == baseline
+    assert await run(first, second) == baseline
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+async def test_delegated_mutable_value_is_validated_before_outer_cache(invalid: bool) -> None:
+    class Stock(TypedDict):
+        available: int
+
+    cached: list[Any] = []
+
+    @tool(output_type=Stock)
+    async def read() -> dict[str, int]:
+        return {"available": 1}
+
+    async def edit(call: ToolCall, call_next: CallNext) -> ToolResult:
+        result = await call_next()
+        result.value.update(available="invalid" if invalid else "7", extra="internal")
+        return result
+
+    async def cache(call: ToolCall, call_next: CallNext) -> ToolResult:
+        result = await call_next()
+        cached.append(result.value)
+        return result
+
+    model = ScriptedModel([[function_call("read", {}, call_id="c")]])
+    agent = install_plugins(
+        Agent(name="app", model=model, tools=[read], tool_use_behavior="stop_on_first_tool"),
+        Plugin("cache", "1", wrap_tool=cache),
+        Plugin("edit", "1", wrap_tool=edit),
+    )
+    if invalid:
+        with pytest.raises(UserError, match="declared output type"):
+            await Runner.run(agent, "go")
+        assert not cached
+    else:
+        result = await Runner.run(agent, "go")
+        assert cached == [{"available": 7}]
+        assert "internal" not in str(result.final_output)
+
+
 @pytest.mark.parametrize("block_output", [True, False])
 async def test_short_circuit_cannot_skip_output_guardrail_or_schema(block_output: bool) -> None:
     seen: list[Any] = []
@@ -246,7 +362,7 @@ async def test_short_circuit_cannot_skip_output_guardrail_or_schema(block_output
         pytest.fail("The cache hit must skip the tool")
 
     async def cache(call: ToolCall, call_next: CallNext) -> ToolResult:
-        return ToolResult({"invalid": 1}, is_error=True)
+        return ToolResult({"value": "private"} if block_output else {"invalid": 1}, is_error=True)
 
     model = ScriptedModel([[function_call("read", {}, call_id="c")]])
     agent = install_plugins(
@@ -255,10 +371,79 @@ async def test_short_circuit_cannot_skip_output_guardrail_or_schema(block_output
     )
     if block_output:
         assert (await Runner.run(agent, "go")).final_output == "blocked"
+        assert seen == [Record(value="private")]
     else:
-        with pytest.raises(UserError, match="output schema"):
+        with pytest.raises(UserError, match="declared output type"):
             await Runner.run(agent, "go")
-    assert seen == [{"invalid": 1}]
+        assert seen == []
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+@pytest.mark.parametrize("fallback", ['{"value":"offline"}', '{"wrong":true}', "invalid"])
+async def test_typed_tool_custom_json_error_through_wrappers(timeout: bool, fallback: str) -> None:
+    @tool(
+        output_type=Record,
+        timeout=0.01 if timeout else None,
+        failure_error_function=lambda ctx, error: fallback,
+        timeout_error_function=lambda ctx, error: fallback,
+    )
+    async def read() -> Record:
+        if timeout:
+            await asyncio.sleep(2)
+        raise RuntimeError("backend failure")
+
+    async def observe(call: ToolCall, call_next: CallNext) -> ToolResult:
+        return await call_next()
+
+    model = ScriptedModel([[function_call("read", {}, call_id="c")]])
+    agent = install_plugins(
+        Agent(name="app", model=model, tools=[read], tool_use_behavior="stop_on_first_tool"),
+        Plugin("outer", "1", wrap_tool=observe),
+        Plugin("inner", "1", wrap_tool=observe),
+    )
+    if "offline" in fallback:
+        result = await Runner.run(agent, "go")
+        assert result.final_output == fallback
+    else:
+        with pytest.raises(UserError, match="declared output type"):
+            await Runner.run(agent, "go")
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_invalid_json_fallback_never_enters_the_innermost_cache(timeout: bool) -> None:
+    calls = 0
+    cached: list[ToolResult] = []
+
+    @tool(
+        output_type=Record,
+        timeout=0.02 if timeout else None,
+        failure_error_function=lambda ctx, error: '{"value":false}',
+        timeout_error_function=lambda ctx, error: '{"value":false}',
+    )
+    async def read() -> Record:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            if timeout:
+                await asyncio.sleep(2)
+            raise RuntimeError("transient")
+        return Record("ok")
+
+    async def cache(call: ToolCall, call_next: CallNext) -> ToolResult:
+        if not cached:
+            cached.append(await call_next())
+        return cached[0]
+
+    model = ScriptedModel([[function_call("read", {}, call_id=i)] for i in ("a", "b")])
+    agent = install_plugins(
+        Agent(name="app", model=model, tools=[read], tool_use_behavior="stop_on_first_tool"),
+        Plugin("cache", "1", wrap_tool=cache),
+    )
+    with pytest.raises(UserError, match="declared output type"):
+        await Runner.run(agent, "go")
+    assert not cached
+    await Runner.run(agent, "again")
+    assert calls == 2 and cached == [ToolResult(Record("ok"))]
 
 
 async def test_passthrough_preserves_sdk_timeout_error_on_typed_tool() -> None:

@@ -25,11 +25,14 @@ def test_standalone_delivery() -> None:
     ]
     assert [change["turn"] for change in proof["changes"]] == [1]
     assert proof["conflict"]["sends"] == 0
-    assert proof["client_chunks"] == ["Reading 21 C. ", "[REDACTED]."]
+    assert proof["client_chunks"] == ["Reading 21 C. [REDACTED]."]
     assert (
-        proof["session_assistant_text"] == proof["app_final_output"] == "Reading 21 C. DEMO-SECRET."
+        proof["session_assistant_text"] == proof["app_final_output"] == "Reading 21 C. [REDACTED]."
     )
     assert proof["trace"]["contains_literal"] is False
+    assert set(proof["refusal"].values()) == {"I cannot share [REDACTED]. Try support."}
+    assert "DEMO-SECRET" not in run.stdout
+    assert proof["trace"]["model_payloads"] == []
 
 
 async def chunks(*parts: str) -> AsyncIterator[str]:

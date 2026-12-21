@@ -1085,6 +1085,7 @@ class AgentRunner:
                         run_config,
                         conversation_id=conversation_id,
                         previous_response_id=previous_response_id,
+                        resumed_state=run_state if is_resumed_state else None,
                         auto_previous_response_id=auto_previous_response_id,
                     )
                     if is_resumed_state and run_state is not None:
@@ -2869,6 +2870,7 @@ class AgentRunner:
                 run_config,
                 conversation_id=conversation_id,
                 previous_response_id=previous_response_id,
+                resumed_state=run_state if is_resumed_state else None,
                 auto_previous_response_id=auto_previous_response_id,
             )
 

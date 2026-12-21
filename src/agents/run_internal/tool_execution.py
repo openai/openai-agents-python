@@ -21,6 +21,7 @@ from openai.types.responses.response_input_item_param import (
     ComputerCallOutputAcknowledgedSafetyCheck,
 )
 from openai.types.responses.response_input_param import McpApprovalResponse
+from pydantic import BaseModel
 
 from .. import _debug
 from .._function_tool_arguments import FunctionToolApproval
@@ -32,6 +33,7 @@ from .._tool_identity import (
     get_function_tool_lookup_key,
     get_function_tool_lookup_key_for_call,
     get_function_tool_lookup_key_for_tool,
+    get_function_tool_namespace,
     get_function_tool_trace_name,
     get_hosted_mcp_approval_request_identity,
     get_tool_approval_item_call_id,
@@ -43,6 +45,7 @@ from .._tool_identity import (
     should_allow_bare_name_approval_alias,
     tool_trace_name,
 )
+from .._tool_invocation import tool_invocation_identity
 from ..agent import Agent
 from ..agent_tool_state import (
     _interruptions_for_checkpoint,
@@ -80,6 +83,7 @@ from ..plugins import Plugin, ToolCall, ToolResult, _is_local_function
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import RunContextWrapper
 from ..tool import (
+    _SYNC_FUNCTION_TOOL_MARKER,
     ApplyPatchTool,
     ComputerTool,
     ComputerToolSafetyCheckData,
@@ -97,6 +101,7 @@ from ..tool import (
     _FunctionToolInvocationResult,
     _invoke_function_tool_with_metadata,
     _is_programmatic_tool_call,
+    _validate_function_tool_output,
     default_tool_error_function,
     get_function_tool_origin,
     maybe_invoke_function_tool_failure_error_function,
@@ -123,6 +128,7 @@ from .agent_bindings import AgentBindings, bind_public_agent
 from .approvals import append_approval_error_output
 from .guardrails import (
     cancel_tools_on_input_guardrail_rejection,
+    input_guardrail_failure,
     input_guardrail_rejection,
     raise_if_input_guardrail_rejected,
     raise_if_plugin_stopped,
@@ -246,6 +252,35 @@ class _FunctionToolTaskState:
     order: int
     invoke_task: asyncio.Task[Any] | None = None
     in_post_invoke_phase: bool = False
+
+
+def _typed_output_state(value: Any) -> object:
+    """Compare typed output fields without running validators or serializers."""
+    if type(value) is dict:
+        return dict, tuple((type(k), k, _typed_output_state(v)) for k, v in value.items())
+    if type(value) in (list, tuple):
+        return type(value), tuple(_typed_output_state(item) for item in value)
+    if isinstance(value, BaseModel):
+        return type(value), _typed_output_state(vars(value)), _typed_output_state(value.model_extra)
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return type(value), tuple(
+            _typed_output_state(getattr(value, f.name)) for f in dataclasses.fields(value)
+        )
+    if type(value) in (str, int, float, bool, type(None)):
+        return type(value), value
+    # Opaque application objects retain their identity.
+    return type(value), id(value)
+
+
+@dataclasses.dataclass(frozen=True)
+class _PluginInvocation:
+    """Bind the authorized call and its checks across plugin and tool suspension points."""
+
+    plugins: tuple[Plugin, ...]
+    call: ToolCall
+    backend: ToolContext[Any]
+    check_identity: Callable[[], None]
+    check_admission: Callable[[], None]
 
 
 def _background_cleanup_task_exception_message(exc: BaseException) -> str | None:
@@ -2009,13 +2044,14 @@ class _FunctionToolBatchExecutor:
                     tool_context=tool_context,
                     approval_evaluation=task_state.tool_run._approval_evaluation,
                 )
-                if approval_result is not None:
+                if isinstance(approval_result, FunctionToolResult):
                     if isinstance(approval_result.run_item, ToolCallOutputItem):
                         _commit_tool_refusal(approval_result.run_item, self.tool_output_committer)
                     result = approval_result
                 else:
                     result = await self._execute_single_tool_body(
                         outer_task=outer_task,
+                        approval=approval_result,
                         task_state=task_state,
                         func_tool=func_tool,
                         tool_call=tool_call,
@@ -2026,6 +2062,9 @@ class _FunctionToolBatchExecutor:
                 _mark_function_span_cancelled(span_fn)
                 raise
             except Exception as e:
+                if e is input_guardrail_failure():
+                    # A suspended wrapper observed the runner's failure, not a tool error.
+                    raise
                 trace_error = get_trace_tool_error(
                     trace_include_sensitive_data=self.config.trace_include_sensitive_data,
                     error_message=str(e),
@@ -2065,7 +2104,8 @@ class _FunctionToolBatchExecutor:
         span_fn: Span[Any],
         tool_context: ToolContext[Any],
         approval_evaluation: FunctionToolApproval | None,
-    ) -> Any | None:
+    ) -> FunctionToolResult | tuple[ToolApprovalItem, bool]:
+        """Return a final result or the current invocation and whether it needed a grant."""
         tool_namespace = get_tool_call_namespace(raw_tool_call)
         if tool_namespace is None and is_deferred_top_level_function_tool(func_tool):
             tool_namespace = func_tool.name
@@ -2111,7 +2151,7 @@ class _FunctionToolBatchExecutor:
                 current_invocation=current_approval_item,
             )
             if approval_status is None and evaluation.outcome == "invoke":
-                return None
+                return current_approval_item, False
 
         if approval_status is None:
             if self._should_run_pre_approval_tool_input_guardrails():
@@ -2161,7 +2201,7 @@ class _FunctionToolBatchExecutor:
             )
 
         if approval_status is not False:
-            return None
+            return current_approval_item, True
 
         rejection_message = await resolve_approval_rejection_message(
             context_wrapper=self.context_wrapper,
@@ -2208,12 +2248,120 @@ class _FunctionToolBatchExecutor:
         self,
         *,
         outer_task: asyncio.Task[Any] | None,
+        approval: tuple[ToolApprovalItem, bool],
         task_state: _FunctionToolTaskState,
         func_tool: FunctionTool,
         tool_call: ResponseFunctionToolCall,
         tool_context: ToolContext[Any],
         agent_hooks: Any,
     ) -> Any:
+        # Bind the wrapper and its continuation to the same authorized invocation before
+        # guardrails and start hooks gain access to the mutable provider call.
+        chain = self.public_agent._plugins
+        plugins = chain.plugins if chain is not None and _is_local_function(func_tool) else ()
+        context_namespace = tool_context.tool_namespace
+
+        def dispatch_namespace() -> str | None:
+            # The wire call can spell an absent namespace as an empty string. Match
+            # the bound tool, including the synthetic scope for deferred tools.
+            if is_deferred_top_level_function_tool(func_tool):
+                return func_tool.name
+            return get_function_tool_namespace(func_tool)
+
+        plugin_call = (
+            ToolCall(
+                name=func_tool.name,
+                arguments=tool_call.arguments,
+                context=tool_context.context,
+                agent_name=self.public_agent.name,
+                call_id=tool_call.call_id,
+                namespace=dispatch_namespace(),
+            )
+            if plugins
+            else None
+        )
+        invoker = func_tool.on_invoke_tool
+        # Hooks and extractors can retain their context after accepting an output.
+        # Keep their mutable call separate from the call saved for replay.
+        if plugin_call is not None:
+            tool_context.tool_call = copy.deepcopy(tool_context.tool_call)
+        raw = tool_context.tool_call if plugin_call is not None else None
+        backend = tool_context
+        raw_name = raw.name if raw is not None else None
+        raw_namespace = get_tool_call_namespace(raw)
+        # Deferred calls strip their synthetic namespace for dispatch. A model hook
+        # can still hold the original call used for history and the next request.
+        replay_call = task_state.tool_run.tool_call
+        invocation_namespace = get_tool_call_namespace(tool_call)
+        tool_name = tool_context.tool_name
+        lookup_key = get_function_tool_lookup_key_for_tool(func_tool)
+        # Match the approval owner's identity, including the program caller. Keep
+        # exact argument checks too, since the approval fingerprint normalizes JSON.
+        identity = (
+            tool_invocation_identity(raw, tool_lookup_key=lookup_key) if raw is not None else None
+        )
+
+        def matches_call(candidate: ResponseFunctionToolCall, namespace: str | None) -> bool:
+            assert plugin_call is not None
+            return (
+                candidate.name == raw_name
+                and get_tool_call_namespace(candidate) == namespace
+                and candidate.arguments == plugin_call.arguments
+                and candidate.call_id == plugin_call.call_id
+                and tool_invocation_identity(candidate, tool_lookup_key=lookup_key) == identity
+            )
+
+        def matches_context(context: ToolContext[Any]) -> bool:
+            assert plugin_call is not None
+            return (
+                context.context is plugin_call.context
+                and context.tool_name == tool_name
+                and context.tool_call_id == plugin_call.call_id
+                and context.tool_arguments == plugin_call.arguments
+                and context.tool_namespace == context_namespace
+                and context.tool_call is not None
+                and matches_call(context.tool_call, raw_namespace)
+            )
+
+        def check_invocation() -> None:
+            assert plugin_call is not None
+            if (
+                func_tool.on_invoke_tool is not invoker
+                or func_tool.name != plugin_call.name
+                or self.context_wrapper.context is not plugin_call.context
+                or dispatch_namespace() != plugin_call.namespace
+                or tool_context.tool_call is not raw
+                or identity is None
+                or get_function_tool_lookup_key_for_tool(func_tool) != lookup_key
+                or not matches_context(tool_context)
+                or not matches_context(backend)
+                or task_state.tool_run.tool_call is not replay_call
+                or not matches_call(replay_call, raw_namespace)
+                or (
+                    tool_call is not replay_call
+                    and not matches_call(tool_call, invocation_namespace)
+                )
+            ):
+                raise UserError("Function tool invocation changed after authorization.")
+            # A start hook or a suspended wrapper can outlive the app's decision.
+            # An explicit denial also overrides a call that initially needed no grant.
+            item, needs_grant = approval
+            decision = self.context_wrapper.get_approval_status(
+                plugin_call.name,
+                plugin_call.call_id,
+                tool_namespace=item.tool_namespace,
+                tool_lookup_key=item.tool_lookup_key,
+                current_invocation=item,
+            )
+            if decision is False or (needs_grant and decision is not True):
+                raise UserError("Function tool approval is no longer valid.")
+
+        def check_plugin_admission(*, in_worker: bool = False) -> None:
+            raise_if_plugin_stopped(in_worker=in_worker)
+            if outer_task in self.teardown_cancelled_tasks:
+                raise asyncio.CancelledError
+            check_invocation()
+
         pending_nested_result = peek_agent_tool_run_result(
             task_state.tool_run.tool_call,
             scope_id=self.tool_state_scope_id,
@@ -2223,7 +2371,7 @@ class _FunctionToolBatchExecutor:
             _raise_if_stopped()
             dispatch = self.context_wrapper._mark_tool_invocation_executed(
                 tool_call,
-                tool_lookup_key=get_function_tool_lookup_key_for_tool(func_tool),
+                tool_lookup_key=lookup_key,
             )
         else:
             dispatch = _tool_dispatch(self.context_wrapper, None)
@@ -2254,9 +2402,21 @@ class _FunctionToolBatchExecutor:
                 )
 
             raise_if_input_guardrail_rejected()
+            if plugin_call is not None:
+                # A hook can keep its context and temporarily rebind it while a tool
+                # awaits I/O. Share usage and approvals, but pin the backend's caller.
+                backend = copy.copy(tool_context)
+                backend.tool_call = copy.deepcopy(raw)
+                if getattr(invoker, _SYNC_FUNCTION_TOOL_MARKER, False):
+                    backend._before_sync_invoke = lambda: check_plugin_admission(in_worker=True)
             invoke_task = _create_callback_task(
                 self._invoke_tool_and_run_post_invoke(
                     outer_task=outer_task,
+                    binding=_PluginInvocation(
+                        plugins, plugin_call, backend, check_invocation, check_plugin_admission
+                    )
+                    if plugin_call is not None
+                    else None,
                     task_state=task_state,
                     func_tool=func_tool,
                     tool_call=tool_call,
@@ -2265,10 +2425,13 @@ class _FunctionToolBatchExecutor:
                 ),
             )
             task_state.invoke_task = invoke_task
-            return await self._await_invoke_task(
+            result = await self._await_invoke_task(
                 outer_task=outer_task,
                 invoke_task=invoke_task,
             )
+            if plugin_call is not None:
+                check_invocation()
+            return result
 
     def _should_run_pre_approval_tool_input_guardrails(self) -> bool:
         tool_execution = self.config.tool_execution
@@ -2312,51 +2475,87 @@ class _FunctionToolBatchExecutor:
 
     async def _invoke_with_tool_plugins(
         self,
-        outer_task: asyncio.Task[Any] | None,
-        plugins: tuple[Plugin, ...],
-        call: ToolCall,
+        binding: _PluginInvocation,
+        func_tool: FunctionTool,
         invoke: Callable[[], Awaitable[_FunctionToolInvocationResult]],
     ) -> _FunctionToolInvocationResult:
         """Run one chain per authorized call, with the first wrapper outermost."""
-        wrappers = (plugin for plugin in plugins if plugin.wrap_tool is not None)
+        wrappers = (plugin for plugin in binding.plugins if plugin.wrap_tool is not None)
         owner = asyncio.current_task()
         original: ToolResult | None = None
 
         async def dispatch() -> ToolResult:
             nonlocal original
             # A wrapper may return after catching cancellation. The batch still owns the stop.
-            raise_if_plugin_stopped()
-            if outer_task in self.teardown_cancelled_tasks:
-                raise asyncio.CancelledError
+            binding.check_admission()
             plugin = next(wrappers, None)
             if plugin is None:
                 invocation = await invoke()
+                # A cache must never see a result for a different user or invocation.
+                binding.check_identity()
+                # Custom failure and timeout formatters bypass the decorator's Python
+                # output validation. Check their JSON before the first wrapper sees it.
+                if (
+                    not invocation.is_sdk_generated_error
+                    and isinstance(invocation.output, str)
+                    and func_tool._output_type_adapter is not None
+                ):
+                    _validate_function_tool_output(
+                        tool_name=binding.call.name,
+                        output=invocation.output,
+                        output_type_adapter=func_tool._output_type_adapter,
+                        allow_json=True,
+                    )
+                    binding.check_identity()
                 original = ToolResult(invocation.output, invocation.is_sdk_generated_error)
                 return original
 
             available = True
+            delegated: ToolResult | None = None
+            before: object = None
 
             async def call_next() -> ToolResult:
-                nonlocal available
+                nonlocal available, delegated, before
                 if not available or asyncio.current_task() is not owner:
                     raise UserError(
                         f"Plugin {plugin.name!r} can await call_next once in its own task"
                     )
                 available = False
-                return await dispatch()
+                delegated = await dispatch()
+                if func_tool._output_type_adapter is not None:
+                    before = _typed_output_state(delegated.value)
+                return delegated
 
             try:
                 assert plugin.wrap_tool is not None
-                result = await plugin.wrap_tool(call, call_next)
+                result = await plugin.wrap_tool(binding.call, call_next)
+                binding.check_identity()
                 if not isinstance(result, ToolResult):
                     raise UserError(
                         f"Plugin {plugin.name!r} must return a ToolResult from wrap_tool"
                     )
+                if func_tool._output_type_adapter is not None:
+                    # A pass-through must not repeat a transforming validator. A frozen
+                    # ToolResult can still contain a dictionary edited by the wrapper.
+                    if result is delegated and before == _typed_output_state(result.value):
+                        return result
+                    value = _validate_function_tool_output(
+                        tool_name=binding.call.name,
+                        output=result.value,
+                        output_type_adapter=func_tool._output_type_adapter,
+                        allow_json=True,
+                    )
+                    binding.check_identity()
+                    return ToolResult(value, is_error=result.is_error)
                 return result
             finally:
                 available = False
 
-        result = await dispatch()
+        try:
+            result = await dispatch()
+        finally:
+            # A cache hit never starts the worker that consumes this callback.
+            binding.backend._before_sync_invoke = None
         # Only the original SDK error can bypass the tool's output schema.
         return _FunctionToolInvocationResult(
             result.value, is_sdk_generated_error=result is original and result.is_error
@@ -2365,6 +2564,7 @@ class _FunctionToolBatchExecutor:
     async def _invoke_tool_and_run_post_invoke(
         self,
         *,
+        binding: _PluginInvocation | None,
         outer_task: asyncio.Task[Any] | None,
         task_state: _FunctionToolTaskState,
         func_tool: FunctionTool,
@@ -2390,26 +2590,17 @@ class _FunctionToolBatchExecutor:
         def invoke() -> Awaitable[_FunctionToolInvocationResult]:
             return _invoke_function_tool_with_metadata(
                 function_tool=func_tool,
-                context=tool_context,
-                arguments=tool_call.arguments,
+                context=binding.backend if binding is not None else tool_context,
+                arguments=binding.call.arguments if binding is not None else tool_call.arguments,
                 producer=_tool_producer(),
                 on_timed_return=begin_settlement,
+                before_timed_invoke=binding.check_admission if binding is not None else None,
             )
 
         try:
-            chain = self.public_agent._plugins
-            if chain is not None and _is_local_function(func_tool):
-                call = ToolCall(
-                    name=func_tool.name,
-                    arguments=tool_call.arguments,
-                    context=tool_context.context,
-                    agent_name=self.public_agent.name,
-                    call_id=tool_call.call_id,
-                    namespace=tool_context.tool_namespace,
-                )
-                invocation_result = await self._invoke_with_tool_plugins(
-                    outer_task, chain.plugins, call, invoke
-                )
+            if binding is not None:
+                invocation_result = await self._invoke_with_tool_plugins(binding, func_tool, invoke)
+                tool_context._custom_data = binding.backend._custom_data
             else:
                 invocation_result = await invoke()
             real_result = invocation_result.output
@@ -2417,8 +2608,8 @@ class _FunctionToolBatchExecutor:
         except asyncio.CancelledError as e:
             if outer_task in self.teardown_cancelled_tasks or _recovery_stopped():
                 raise
-            if chain is not None and _is_local_function(func_tool):
-                raise_if_plugin_stopped()
+            if binding is not None:
+                binding.check_admission()
 
             with _tool_producer():
                 result = await maybe_invoke_function_tool_failure_error_function(
@@ -2454,6 +2645,8 @@ class _FunctionToolBatchExecutor:
         if not task_state.in_post_invoke_phase:
             return real_result
 
+        if binding is not None:
+            binding.check_identity()
         output_guardrail_result = await _execute_tool_output_guardrails(
             func_tool=func_tool,
             tool_context=tool_context,
@@ -2461,6 +2654,8 @@ class _FunctionToolBatchExecutor:
             real_result=real_result,
             tool_output_guardrail_results=self.tool_output_guardrail_results,
         )
+        if binding is not None:
+            binding.check_identity()
         # Serializing the accepted value can invoke application validators and serializers.
         _raise_if_stopped(settling_tool=True)
         final_result = output_guardrail_result.output
@@ -2470,6 +2665,8 @@ class _FunctionToolBatchExecutor:
             final_result,
             bypass_output_schema=bypass_output_schema or output_guardrail_result.is_rejection,
         )
+        if binding is not None:
+            binding.check_identity()
         self._accept_output(task_state.tool_run, output_item)
         extractor = func_tool.custom_data_extractor
         extracted_custom_data = None
@@ -2487,6 +2684,8 @@ class _FunctionToolBatchExecutor:
         custom_data = merge_custom_data(tool_context._custom_data, extracted_custom_data)
         if custom_data:
             output_item.custom_data = custom_data
+        if binding is not None:
+            binding.check_identity()
         await gather_with_cancel(
             self.hooks.on_tool_end(tool_context, self.public_agent, func_tool, final_result),
             (
