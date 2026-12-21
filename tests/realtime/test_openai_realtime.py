@@ -7,12 +7,14 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
+import anyio
 import pytest
 import websockets
 from openai.types.realtime.realtime_session_create_request import RealtimeSessionCreateRequest
 from pydantic import TypeAdapter
 
 from agents import Agent, WebSearchTool, function_tool
+from agents.decorators import tool
 from agents.exceptions import UserError
 from agents.handoffs import handoff
 from agents.realtime import (
@@ -396,6 +398,201 @@ class TestConnectionLifecycle(TestOpenAIRealtimeWebSocketModel):
         assert model.model == default_model
         assert model._websocket is None
         assert model._websocket_task is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_reader_waits_for_agent_update_write(self, model, mock_websocket, cancel):
+        # Only the native reader can consume a frame while the writer is draining.
+        written, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        @tool(name_override="shared")
+        def original() -> str:
+            calls.append("original")
+            return "old"
+
+        @tool(name_override="shared", needs_approval=True)
+        def replacement() -> str:
+            calls.append("replacement")
+            return "new"
+
+        async def messages():
+            await written.wait()
+            yield json.dumps(
+                {"type": "session.updated", "event_id": "updated", "session": {"type": "realtime"}}
+            )
+            yield json.dumps(
+                {
+                    "type": "response.output_item.done",
+                    "event_id": "done",
+                    "response_id": "response",
+                    "output_index": 0,
+                    "item": {
+                        "id": "item",
+                        "type": "function_call",
+                        "call_id": "fresh",
+                        "name": "shared",
+                        "arguments": "{}",
+                        "status": "completed",
+                    },
+                }
+            )
+            await asyncio.Future()
+
+        async def drain(payload):
+            if json.loads(payload)["type"] == "session.update" and not written.is_set():
+                written.set()
+                await release.wait()
+
+        mock_websocket.__aiter__.side_effect = messages
+        source = RealtimeAgent(name="source", tools=[original])
+        target = RealtimeAgent(name="target", tools=[replacement])
+        session = RealtimeSession(
+            model,
+            source,
+            None,
+            model_config={"api_key": "test-key"},
+            run_config={"async_tool_calls": not cancel},
+        )
+        with (
+            anyio.fail_after(3),
+            patch("websockets.connect", new=AsyncMock(return_value=mock_websocket)),
+        ):
+            async with session:
+                mock_websocket.send.side_effect = drain
+                events = session.__aiter__()
+                update = asyncio.create_task(session.update_agent(target))
+                tasks = [update]
+                try:
+                    async for event in events:
+                        if event.type == "raw_model_event" and event.data.type == "function_call":
+                            break
+                    assert written.is_set()
+                    if cancel:
+                        update.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await update
+                        assert not any(
+                            e.type == "tool_approval_required" for e in [e async for e in events]
+                        )
+                    else:
+                        # A later submission must not claim the reader's already received call.
+                        tasks.append(asyncio.create_task(session.update_agent(source)))
+                        await asyncio.sleep(0)
+                        release.set()
+                        await asyncio.gather(*tasks)
+                        async for event in events:
+                            if event.type == "tool_approval_required":
+                                assert event.agent is target and event.tool is replacement
+                                break
+                        else:
+                            pytest.fail("Missing replacement approval")
+                finally:
+                    release.set()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                assert calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["cancel", "error", "before_write"])
+    async def test_agent_update_write_failure(self, model, mock_websocket, outcome):
+        # Exercise the native adapter while controlling the interval between write and drain.
+        written = asyncio.Event()
+        calls = []
+
+        @tool
+        def previous_tool() -> str:
+            calls.append("called")
+            return "done"
+
+        session = RealtimeSession(
+            model,
+            RealtimeAgent(name="source", tools=[previous_tool]),
+            None,
+            model_config={"api_key": "test-key"},
+            run_config={"async_tool_calls": False},
+        )
+        call = RealtimeModelToolCallEvent(name="previous_tool", call_id="after", arguments="{}")
+
+        async def write_then_drain(payload):
+            if json.loads(payload)["type"] == "session.update":
+                written.set()
+                if outcome == "cancel":
+                    await asyncio.Future()
+                raise OSError("write interrupted")
+
+        with patch("websockets.connect", new=AsyncMock(return_value=mock_websocket)):
+            async with session:
+                mock_websocket.send.side_effect = write_then_drain
+                if outcome == "before_write":
+                    with pytest.raises(UserError, match="Must be a function tool"):
+                        await session.update_agent(
+                            RealtimeAgent(name="invalid", tools=[WebSearchTool()])
+                        )
+                    assert not written.is_set()
+                    await session.on_event(call)
+                    assert calls == ["called"]
+                    return
+
+                update = asyncio.create_task(session.update_agent(RealtimeAgent(name="target")))
+                try:
+                    await asyncio.wait_for(written.wait(), timeout=2)
+                    if outcome == "cancel":
+                        update.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await update
+                    else:
+                        with pytest.raises(OSError, match="write interrupted"):
+                            await update
+                finally:
+                    update.cancel()
+                    await asyncio.gather(update, return_exceptions=True)
+                await session.on_event(call)
+                assert calls == []
+                with pytest.raises(UserError, match="closed"):
+                    await session.enter()
+        mock_websocket.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("background", [False, True])
+    async def test_failed_handoff_write_reports_terminal_error(
+        self, model, mock_websocket, background
+    ):
+        # Keep the native reader open until the failed write initiates shutdown.
+        async def messages():
+            yield await asyncio.Future()
+
+        mock_websocket.__aiter__.side_effect = messages
+        source = RealtimeAgent(name="source", handoffs=[RealtimeAgent(name="target")])
+        session = RealtimeSession(
+            model,
+            source,
+            None,
+            model_config={"api_key": "test-key"},
+            run_config={"async_tool_calls": background},
+        )
+        with patch("websockets.connect", new=AsyncMock(return_value=mock_websocket)):
+            async with session:
+                mock_websocket.send.reset_mock()
+                mock_websocket.send.side_effect = OSError("private transport detail")
+                consumer = asyncio.create_task(_collect_session_events(session))
+                try:
+                    await asyncio.sleep(0)
+                    call = RealtimeModelToolCallEvent(
+                        name="transfer_to_target", call_id="transfer", arguments="{}"
+                    )
+                    await session.on_event(call)
+                    events = await asyncio.wait_for(consumer, timeout=2)
+                    await session.on_event(call)
+                finally:
+                    consumer.cancel()
+                    await asyncio.gather(consumer, return_exceptions=True)
+
+        assert [event.error for event in events if event.type == "error"] == [
+            {"message": "Handoff settings write failed. Closing session."}
+        ]
+        assert not any(event.type == "handoff" for event in events)
+        mock_websocket.send.assert_awaited_once()
+        mock_websocket.close.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_connect_session_config_failure_releases_websocket(self, model, mock_websocket):

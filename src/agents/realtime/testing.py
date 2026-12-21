@@ -179,8 +179,14 @@ class ScriptedRealtimeModel(RealtimeModel):
             self._listeners.remove(listener)
 
     async def send_event(self, event: RealtimeModelSendEvent) -> None:
-        result, reentrant = await self._commit_send(event)
-        await self._finish_queued_delivery(result, reentrant)
+        try:
+            result, reentrant = await self._commit_send(event)
+            await self._finish_queued_delivery(result, reentrant)
+        except BaseException:
+            # Scripted failures never change remote settings.
+            if isinstance(event, RealtimeModelSendSessionUpdate):
+                self.mark_session_update_unsent(event)
+            raise
 
     async def send_event_if(
         self,
@@ -214,7 +220,9 @@ class ScriptedRealtimeModel(RealtimeModel):
             for listener in listeners:
                 if self.closed or self.close_calls != committed_close_calls:
                     return
-                await listener.on_event(event)
+                # A send can wait on this worker even when it predates the sender.
+                with self.blocking_delivery():
+                    await listener.on_event(event)
 
     async def close(self) -> None:
         self.close_calls += 1
