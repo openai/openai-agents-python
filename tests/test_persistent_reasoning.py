@@ -2515,6 +2515,65 @@ def _done_frames(items: list[tuple[int, dict[str, Any]]], *responses: dict[str, 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_status", [True, False])
+async def test_completed_stream_keeps_terminal_reasoning_after_tool_approval(
+    include_status: bool,
+) -> None:
+    actions: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def submit() -> str:
+        actions.append("submitted")
+        return "Submitted."
+
+    call = get_response_obj([get_function_tool_call("submit", "{}")], "resp_call").model_dump()
+    call["status"] = "completed"
+    reasoning = {"type": "reasoning", "id": "rs", "summary": [], "encrypted_content": "final"}
+    answer = get_response_obj([get_text_message("Done")], "resp_done").model_dump(
+        exclude={"status"}
+    )
+    if include_status:
+        answer["status"] = "completed"
+    answer["output"].insert(0, reasoning)
+    frames = _done_frames([(0, dict(reasoning, encrypted_content="earlier"))])
+    frames.append(
+        json.dumps({"type": "response.completed", "sequence_number": 1, "response": answer})
+    )
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if not actions:
+            return _reply(request, call)
+        assert json.loads(request.content)["input"][-1] == _update()
+        return httpx2.Response(
+            200,
+            content="".join(f"data: {frame}\n\n" for frame in frames),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            tools=[submit],
+            model_settings=ModelSettings(store=True, reasoning=Reasoning.model_validate(_NATIVE)),
+        )
+        paused = await _run(agent, "Submit", True)
+        assert not actions
+        state = await RunState.from_string(agent, paused.to_state().to_string())
+        state.approve(state.get_interruptions()[0])
+        state.add_input([_update()])
+        result = await _run(agent, state, True)
+
+    assert actions == ["submitted"]
+    assert result.final_output == "Done"
+    item = result.raw_responses[-1].output[0]
+    assert isinstance(item, ResponseReasoningItem) and item.encrypted_content == "final"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("missing", ["all", "encrypted", "partial"])
 async def test_ws_continuation_uses_done_items_when_completion_omits_output(

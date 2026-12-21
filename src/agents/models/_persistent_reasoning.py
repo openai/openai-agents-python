@@ -276,7 +276,7 @@ class StreamedOutput:
         if not is_completion(response):
             return False
         # A tool call continues the run even without an explicit end_turn override.
-        output = self.reconcile(response.output)
+        output = self.reconcile(response.output, completed=True)
         if output is None:
             return False
         if response.output and len(output) > len(response.output):
@@ -297,7 +297,9 @@ class StreamedOutput:
         response.output = output
         return True
 
-    def reconcile(self, terminal: list[ResponseOutputItem]) -> list[ResponseOutputItem] | None:
+    def reconcile(
+        self, terminal: list[ResponseOutputItem], *, completed: bool = False
+    ) -> list[ResponseOutputItem] | None:
         if self._conflict:
             return None
         if not self._items:
@@ -316,13 +318,16 @@ class StreamedOutput:
                 return None
             previous = index
             done = output.get(index)
-            # Either copy may omit encrypted reasoning or a completed function status.
-            if isinstance(item, responses.ResponseReasoningItem) and isinstance(
-                done, responses.ResponseReasoningItem
+            if (
+                isinstance(item, responses.ResponseReasoningItem)
+                and isinstance(done, responses.ResponseReasoningItem)
+                and item.encrypted_content != done.encrypted_content
             ):
+                # Either event can omit the ciphertext. A successful completion can
+                # also replace it. All other fields must still match.
                 if done.encrypted_content and not item.encrypted_content:
                     item = item.model_copy(update={"encrypted_content": done.encrypted_content})
-                elif item.encrypted_content and not done.encrypted_content:
+                elif item.encrypted_content and (completed or not done.encrypted_content):
                     done = done.model_copy(update={"encrypted_content": item.encrypted_content})
             elif isinstance(item, responses.ResponseFunctionToolCall) and isinstance(
                 done, responses.ResponseFunctionToolCall
