@@ -5705,21 +5705,19 @@ def _validate_completed_tool_invocations(
             occurrences_by_call_id.setdefault(next(iter(call_ids)), []).append(occurrence)
 
     if reconstruct_legacy:
+        output_call_ids = {call_id for _, call_id in restored_outputs}
         for call_id, occurrences in occurrences_by_call_id.items():
             if call_id in state._context._tool_invocations or call_id in uncanonical_call_ids:
                 continue
-            output_types = {
-                invocation_type
-                for invocation_type, output_call_id in restored_outputs
-                if output_call_id == call_id
-            }
-            if not output_types:
+            if call_id not in output_call_ids:
                 continue
             common_identities = set(occurrences[0])
             for occurrence in occurrences[1:]:
                 common_identities.intersection_update(occurrence)
             completed_identities = [
-                identity for identity in common_identities if identity[0] in output_types
+                identity
+                for identity in common_identities
+                if (identity[0], call_id) in restored_outputs
             ]
             if completed_identities:
                 identity = next(
