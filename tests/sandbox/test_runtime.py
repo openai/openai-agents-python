@@ -752,6 +752,33 @@ async def test_sandbox_session_routes_helper_path_checks_to_inner_session() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local POSIX shell and ls")
+@pytest.mark.parametrize("time_style", ["long-iso", "iso"])
+async def test_base_ls_ignores_time_style(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, time_style: str
+) -> None:
+    # Run the actual listing command so GNU ls applies the inherited timestamp format.
+    monkeypatch.setenv("TIME_STYLE", time_style)
+    workspace = tmp_path / "user's workspace"
+    workspace.mkdir()
+    (workspace / "report.txt").touch()
+    (workspace / " my notes.md").touch()
+    (workspace / "link").symlink_to("report.txt")
+    os.utime(workspace / "link", (0, 0), follow_symlinks=False)
+    session = _LocalShellExecSession(Manifest(root=str(workspace)))
+
+    entries = await session.ls(workspace)
+
+    assert sorted((entry.path, entry.kind) for entry in entries) == [
+        (str(workspace / " my notes.md"), EntryKind.FILE),
+        (str(workspace / "link"), EntryKind.SYMLINK),
+        (str(workspace / "report.txt"), EntryKind.FILE),
+    ]
+    result = await session.exec("sh", "-c", 'printf %s "$TIME_STYLE"', shell=False)
+    assert result.stdout == time_style.encode()
+
+
+@pytest.mark.asyncio
 async def test_remote_realpath_guard_fails_closed_on_symlink_cycle(tmp_path: Path) -> None:
     workspace_root = tmp_path / "workspace"
     workspace_root.mkdir()
