@@ -35,6 +35,7 @@ from ....sandbox.errors import (
     ExecTransportError,
     ExposedPortUnavailableError,
     InvalidManifestPathError as InvalidManifestPathError,
+    MountConfigError,
     SandboxError,
     WorkspaceArchiveReadError,
     WorkspaceArchiveWriteError,
@@ -62,6 +63,7 @@ from ....sandbox.session.pty_types import (
 from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
 from ....sandbox.session.tar_workspace import (
     reapply_after_tar_resume,
+    retained_mount_authority_error,
     tar_mounts_to_detach,
     validate_workspace_tar_for_extraction,
     workspace_tar_exclude_args,
@@ -660,10 +662,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
     async def _restore_snapshot_into_workspace_on_resume(self) -> None:
         if self._needs_snapshot_for_start():
             await self._prepare_workspace_root()
-        if (
-            self._can_reuse_preserved_workspace_on_resume()
-            and self._mount_relpaths_within_workspace()
-        ):
+        if self._mount_relpaths_within_workspace():
             # Validate older archives before clearing any live workspace contents.
             async with snapshot_lifecycle.workspace_archive_on_resume(
                 self, clear_workspace=False
@@ -1556,11 +1555,15 @@ class DaytonaSandboxClient(BaseSandboxClient[DaytonaSandboxClientOptions]):
         action: Literal["created", "started"] | None = None
         try:
             daytona_sandbox = await self._daytona.get(state.sandbox_id)
+            if error := retained_mount_authority_error(state):
+                raise error
             SandboxState = _import_sandbox_state()
             if getattr(daytona_sandbox, "state", None) != SandboxState.STARTED:
                 await daytona_sandbox.start(timeout=state.start_timeout)
                 action = "started"
             reconnected = True
+        except MountConfigError:
+            raise
         except Exception as e:
             log_tool_action_debug(logger, "Daytona sandbox lookup failed; recreating", e)
 
