@@ -13,12 +13,15 @@ from uuid import uuid4
 import anyio
 import httpx2
 from a2a.types import (
+    AgentCapabilities,
     AgentCard,
+    AgentSkill,
     CancelTaskRequest,
     GetTaskRequest,
     Message,
     Part,
     Role,
+    SecurityRequirement,
     SendMessageConfiguration,
     SendMessageRequest,
     Task,
@@ -483,12 +486,18 @@ def _parse_response(data: object, message: Protobuf) -> None:
         elif isinstance(target, Protobuf):
             target.SetInParent()
             _parse_response(value, target)
-        elif isinstance(value, list):
-            for item in value:
-                _parse_response(item, target.add())
         else:
-            for key, item in value.items():
-                _parse_response(item, target[key])
+            # ParseDict can silently accept [] or "" as an empty card entry.
+            if isinstance(message, (AgentCard, AgentCapabilities, AgentSkill, SecurityRequirement)):
+                entries = value if isinstance(value, list) else value.values()
+                if any(not isinstance(item, dict) for item in entries):
+                    raise ValueError
+            if isinstance(value, list):
+                for item in value:
+                    _parse_response(item, target.add())
+            else:
+                for key, item in value.items():
+                    _parse_response(item, target[key])
 
 
 def _parse_task(data: dict[str, Any], task_id: str, context_id: str) -> Task:
