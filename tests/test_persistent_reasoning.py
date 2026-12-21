@@ -2202,6 +2202,58 @@ async def test_busy_websocket_keeps_the_last_renewal_turn(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_policy_probe_after_websocket_url_error_cannot_spend_a_renewal(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answer = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    done = dict(answer, status="completed")
+    ws = DummyWSConnection(_done_frames([], _expired(), done, done))
+    query = {"q": "ok"}
+
+    async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
+        return ws
+
+    async with AsyncOpenAI(api_key="offline", default_query=query) as client:
+        model = OpenAIResponsesWSModel("offline", client)
+        monkeypatch.setattr(model, "_open_websocket_connection", connect)
+        agent = Agent(
+            name="Worker",
+            model=model,
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+            output_guardrails=[_allow_output],
+        )
+
+        async def probe(context: RetryPolicyContext) -> bool:
+            query["q"] = "ok"
+            await model.get_response(
+                None, "Probe", ModelSettings(), [], None, [], ModelTracing.DISABLED
+            )
+            return False
+
+        try:
+            state = (await Runner.run(agent, "Check", max_turns=2)).to_state()
+            state.add_input([_update()])
+            query["q"] = "x" * 100_000
+            config = RunConfig(
+                trace_include_sensitive_data=False,
+                model_settings=ModelSettings(retry=ModelRetrySettings(max_retries=1, policy=probe)),
+            )
+            with pytest.raises(httpx2.InvalidURL):
+                await _run(agent, state, stream, run_config=config)
+            assert len(ws.sent_messages) == 2 and _update() not in ws.sent_messages[-1]["input"]
+            restored = await RunState.from_string(agent, state.to_string())
+            assert restored.has_remaining_turns
+            assert (await _run(agent, restored, stream)).final_output == "Done"
+            assert (
+                len(ws.sent_messages) == 3 and ws.sent_messages[-1]["input"].count(_update()) == 1
+            )
+        finally:
+            await model.close()
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_timed_retry_policy_cannot_spend_a_rejected_renewals_turn() -> None:
     requests: list[dict[str, Any]] = []
 

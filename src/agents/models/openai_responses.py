@@ -117,7 +117,7 @@ from ._retry_runtime import (
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
 )
-from ._run_context import take_model_dispatch
+from ._run_context import defer_model_dispatch, take_model_dispatch
 from .default_models import _omit_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
@@ -654,6 +654,9 @@ class OpenAIResponsesModel(Model):
         conversation_id: str | None = None,
         prompt: ResponsePromptParam | None = None,
     ) -> ModelResponse:
+        # Tracing can reject a URL before _fetch_response starts. Keep the
+        # callback local until then so a retry policy's own request can't claim it.
+        on_dispatch = take_model_dispatch(self)
         with response_span(disabled=tracing.is_disabled()) as span_response:
             try:
                 redacted_response_id_endpoint_is_trusted = (
@@ -661,6 +664,8 @@ class OpenAIResponsesModel(Model):
                     and not tracing.is_disabled()
                     and self._uses_official_openai_endpoint()
                 )
+                if on_dispatch is not None:
+                    defer_model_dispatch(self, on_dispatch)
                 response = await self._fetch_response(
                     system_instructions,
                     input,
@@ -762,6 +767,7 @@ class OpenAIResponsesModel(Model):
         """
         Yields a partial message as it is generated, as well as the usage information.
         """
+        on_dispatch = take_model_dispatch(self)
         with response_span(disabled=tracing.is_disabled()) as span_response:
             try:
                 redacted_response_id_endpoint_is_trusted = (
@@ -771,6 +777,8 @@ class OpenAIResponsesModel(Model):
                 )
                 persistent = has_persistent_reasoning(model_settings)
                 streamed_output = StreamedOutput(persistent=persistent, tools=tools)
+                if on_dispatch is not None:
+                    defer_model_dispatch(self, on_dispatch)
                 stream = await self._fetch_response(
                     system_instructions,
                     input,
