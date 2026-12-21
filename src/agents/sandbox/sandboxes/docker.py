@@ -8,6 +8,7 @@ import posixpath
 import re
 import selectors
 import socket
+import ssl
 import sys
 import tarfile
 import tempfile
@@ -1006,15 +1007,8 @@ class DockerSandboxSession(BaseSandboxSession):
         error_path: Path,
         user: str | User | None = None,
     ) -> None:
-        # Frame the payload by length so the in-container reader terminates on a
-        # byte count rather than a stdin half-close. Docker's exec-attach stream
-        # does not carry a reliable stdin EOF over a TLS DOCKER_HOST: the
-        # ``shutdown(SHUT_WR)`` below is silently swallowed, so ``tar -x`` / ``cat``
-        # would block forever waiting for input that never ends (observed against
-        # Docker-in-Docker sidecars and remote daemons reached over TLS). Piping
-        # the real command through ``head -c <n>`` makes it stop after exactly
-        # ``<n>`` bytes, independent of transport, and keeps the deliberate
-        # avoidance of ``put_archive()`` (see ``write``) intact.
+        # Piping through head -c gives tar and cat EOF after the framed byte count.
+        # Docker cannot reliably deliver stdin EOF through a half-close over TLS.
         def _write() -> int | None:
             container_client = self._container.client
             assert container_client is not None
@@ -1080,10 +1074,10 @@ class DockerSandboxSession(BaseSandboxSession):
                         remaining -= len(chunk)
 
                     try:
-                        # Named-pipe shutdown closes both directions; length framing
-                        # already terminates stdin without closing the response stream.
+                        # Named-pipe shutdown closes both directions. SSLSocket.shutdown()
+                        # discards TLS state, so recv() would miss the peer's close_notify.
                         if hasattr(raw_sock, "shutdown"):
-                            if not isinstance(raw_sock, docker_socket.NpipeSocket):
+                            if not isinstance(raw_sock, (docker_socket.NpipeSocket, ssl.SSLSocket)):
                                 raw_sock.shutdown(socket.SHUT_WR)
                         else:
                             cast(Any, sock).flush()
