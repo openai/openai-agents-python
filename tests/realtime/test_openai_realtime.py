@@ -15,7 +15,12 @@ from pydantic import TypeAdapter
 from agents import Agent, WebSearchTool, function_tool
 from agents.exceptions import UserError
 from agents.handoffs import handoff
-from agents.realtime import RealtimeAgent, RealtimeSession, RealtimeSessionModelSettings
+from agents.realtime import (
+    RealtimeAgent,
+    RealtimeRunner,
+    RealtimeSession,
+    RealtimeSessionModelSettings,
+)
 from agents.realtime.items import AssistantAudio, AssistantMessageItem
 from agents.realtime.model import RealtimeModelConfig, RealtimePlaybackTracker
 from agents.realtime.model_events import (
@@ -134,6 +139,40 @@ class TestConnectionLifecycle(TestOpenAIRealtimeWebSocketModel):
                 assert model._websocket == mock_websocket
         assert model._websocket_task is not None
         assert model.model == "gpt-4o-realtime-preview"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("runner_model", [None, "runner-default"], ids=["transport", "runner"])
+    async def test_model_override_is_scoped_to_one_run(self, model, runner_model):
+        model.model = "transport-default"
+        runner = RealtimeRunner(
+            RealtimeAgent(name="test"),
+            model=model,
+            config={"model_settings": {"model_name": runner_model}} if runner_model else None,
+        )
+        # ScriptedRealtimeModel cannot expose the WebSocket URL or serialized session settings.
+        sockets = [AsyncMock(), AsyncMock()]
+        with patch("websockets.connect", new=AsyncMock(side_effect=sockets)) as connect:
+            async with await runner.run(
+                model_config={
+                    "api_key": "test-key",
+                    "initial_model_settings": {"model_name": "override"},
+                }
+            ):
+                assert model.model == "override"
+            async with await runner.run(model_config={"api_key": "test-key"}):
+                pass
+
+        for call, socket, expected in zip(
+            connect.await_args_list,
+            sockets,
+            ["override", runner_model or "transport-default"],
+            strict=True,
+        ):
+            assert call.args[0] == f"wss://api.openai.com/v1/realtime?model={expected}"
+            update = json.loads(socket.send.await_args_list[0].args[0])
+            assert update["type"] == "session.update"
+            assert update["session"]["model"] == expected
+        assert model.model == "transport-default"
 
     @pytest.mark.asyncio
     async def test_connect_defaults_to_gpt_realtime_2_1(self, model, mock_websocket):
@@ -342,7 +381,11 @@ class TestConnectionLifecycle(TestOpenAIRealtimeWebSocketModel):
     @pytest.mark.asyncio
     async def test_connect_websocket_failure_propagates(self, model):
         """Test that WebSocket connection failures are properly propagated."""
-        config = {"api_key": "test-key"}
+        default_model = model.model
+        config: RealtimeModelConfig = {
+            "api_key": "test-key",
+            "initial_model_settings": {"model_name": "failed-model"},
+        }
 
         with patch(
             "websockets.connect", side_effect=websockets.exceptions.ConnectionClosed(None, None)
@@ -350,7 +393,7 @@ class TestConnectionLifecycle(TestOpenAIRealtimeWebSocketModel):
             with pytest.raises(websockets.exceptions.ConnectionClosed):
                 await model.connect(config)
 
-        # Verify internal state remains clean after failure
+        assert model.model == default_model
         assert model._websocket is None
         assert model._websocket_task is None
 
