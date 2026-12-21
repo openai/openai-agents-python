@@ -1634,37 +1634,79 @@ async def test_agent_tool_rejects_a_returned_deadline_before_running_a_tool(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_agent_tool_checks_hook_settings_before_hosted_mcp_approval(stream: bool) -> None:
+@pytest.mark.parametrize("kind", ["mcp", "shell", "custom", "patch", "shell_policy"])
+async def test_agent_tool_checks_settings_before_approval_callback(stream: bool, kind: str) -> None:
     approvals: list[str] = []
+    policy_calls: list[str] = []
+    actions: list[str] = []
+    editor = RecordingEditor()
+    persistent = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
 
     def approve(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
         approvals.append(request.data.id)
         return {"approve": True}
 
+    def approve_local(*_: Any) -> Any:
+        approvals.append("order")
+        return {"approve": True}
+
+    def run_local(*_: Any) -> str:
+        actions.append("execute")
+        return "placed"
+
+    def needs_approval(*_: Any) -> bool:
+        policy_calls.append("check")
+        if kind == "shell_policy":
+            child.model_settings = persistent
+        return True
+
     class Hooks(AgentHooks[Any]):
         async def on_llm_end(
             self, context: RunContextWrapper[Any], agent: Agent[Any], response: ModelResponse
         ) -> None:
-            agent.model_settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
+            if kind != "shell_policy":
+                agent.model_settings = persistent
 
-    hosted = HostedMCPTool(
-        tool_config={
-            "type": "mcp",
-            "server_label": "orders",
-            "server_url": "https://orders.test/mcp",
-        },
-        on_approval_request=approve,
-    )
-    request = McpApprovalRequest(
-        type="mcp_approval_request",
-        id="order",
-        name="place_order",
-        arguments="{}",
-        server_label="orders",
-    )
+    tool: Any
+    request: Any
+    if kind == "mcp":
+        tool = HostedMCPTool(
+            tool_config={
+                "type": "mcp",
+                "server_label": "orders",
+                "server_url": "https://orders.test/mcp",
+            },
+            on_approval_request=approve,
+        )
+        request = McpApprovalRequest(
+            type="mcp_approval_request",
+            id="order",
+            name="place_order",
+            arguments="{}",
+            server_label="orders",
+        )
+    elif kind == "custom":
+        tool = CustomTool(
+            name="order",
+            description="Place order",
+            on_invoke_tool=run_local,
+            needs_approval=True,
+            on_approval=approve_local,
+        )
+        request = ResponseCustomToolCall(
+            type="custom_tool_call", name="order", call_id="order", input="check"
+        )
+    elif kind == "patch":
+        tool = ApplyPatchTool(editor=editor, needs_approval=True, on_approval=approve_local)
+        request = dict(make_apply_patch_dict("order"), id="patch", status="completed")
+    else:
+        tool = ShellTool(
+            executor=run_local, needs_approval=needs_approval, on_approval=approve_local
+        )
+        request = make_shell_call("order", status="completed")
     step = get_exact_output_stream_step([request]) if stream else ModelStep(output=[request])
     model = ScriptedModel([step, step, step, [get_text_message("Placed")]])
-    child = Agent(name="Child", model=model, tools=[hosted], hooks=Hooks())
+    child = Agent(name="Child", model=model, tools=[tool], hooks=Hooks())
     config = RunConfig()
     parent = Agent(
         name="Parent",
@@ -1691,11 +1733,13 @@ async def test_agent_tool_checks_hook_settings_before_hosted_mcp_approval(stream
         child.model_settings = ModelSettings()
         with pytest.raises(UserError, match="top-level agent"):
             await _run(parent, await RunState.from_string(parent, saved), stream)
-    assert len(model.calls) == 2 and approvals == []
+    assert len(model.calls) == 2 and not approvals and not actions and not editor.operations
+    assert len(policy_calls) == (2 if kind == "shell_policy" else 0)
 
     config.model_settings = ModelSettings(reasoning={})
     result = await _run(parent, await RunState.from_string(parent, saved), stream)
     assert result.final_output == "Done" and approvals == ["order"]
+    assert len(actions) + len(editor.operations) == (0 if kind == "mcp" else 1)
 
 
 @pytest.mark.asyncio

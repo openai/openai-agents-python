@@ -528,6 +528,7 @@ class ShellAction:
                     raw_item=call.tool_call,
                     agent=agent,
                     context_wrapper=context_wrapper,
+                    run_config=config,
                     on_approval=shell_tool.on_approval,
                 )
 
@@ -770,6 +771,7 @@ class CustomToolAction:
                     raw_item=call.tool_call,
                     agent=agent,
                     context_wrapper=context_wrapper,
+                    run_config=config,
                     on_approval=custom_tool.runtime_on_approval(),
                 )
 
@@ -989,6 +991,7 @@ class ApplyPatchAction:
                     raw_item=call.tool_call,
                     agent=agent,
                     context_wrapper=context_wrapper,
+                    run_config=config,
                     on_approval=apply_patch_tool.on_approval,
                 )
 

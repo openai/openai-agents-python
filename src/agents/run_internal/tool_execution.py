@@ -1271,6 +1271,7 @@ async def resolve_approval_status(
     call_id: str,
     raw_item: Any,
     agent: Agent[Any],
+    run_config: RunConfig,
     context_wrapper: RunContextWrapper[Any],
     tool_namespace: str | None = None,
     tool_lookup_key: FunctionToolLookupKey | None = None,
@@ -1298,6 +1299,7 @@ async def resolve_approval_status(
         return approval_status, approval_item
     if on_approval is not None:
         _raise_if_stopped()
+        validate_tool_settings(agent, run_config)
     _issued_approval(context_wrapper, approval_item)
     if on_approval is not None:
         decision_result = on_approval(context_wrapper, approval_item)

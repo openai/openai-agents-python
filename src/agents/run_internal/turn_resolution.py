@@ -1192,6 +1192,9 @@ async def execute_tools_and_side_effects(
     )
     approval_items_by_call_id = index_approval_items_by_call_id(pre_step_items)
 
+    # Response hooks can change a child's settings before approval policies run.
+    if processed_response.has_tools_or_approvals_to_run():
+        validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
     _check_selected_handoff(processed_response.handoffs, run_config)
     plan = _build_plan_for_fresh_turn(
         processed_response=processed_response,
