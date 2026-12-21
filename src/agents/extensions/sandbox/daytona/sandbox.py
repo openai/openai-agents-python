@@ -19,16 +19,18 @@ import shlex
 import time
 import uuid
 from collections import deque
+from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ....logger import log_tool_action_debug
 from ....sandbox._mount_security import redact_mount_error_data
-from ....sandbox.entries import Mount
+from ....sandbox.entries import BaseEntry, Dir, LocalDir, LocalFile, Mount
 from ....sandbox.errors import (
     ExecTimeoutError,
     ExecTransportError,
@@ -42,6 +44,7 @@ from ....sandbox.errors import (
     WorkspaceWriteTypeError,
 )
 from ....sandbox.manifest import Manifest
+from ....sandbox.materialization import MaterializationResult
 from ....sandbox.session import SandboxSession, SandboxSessionState
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
 from ....sandbox.session.bounded_read import collect_bounded
@@ -59,7 +62,7 @@ from ....sandbox.session.pty_types import (
 )
 from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
 from ....sandbox.session.tar_workspace import shell_tar_exclude_args
-from ....sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
+from ....sandbox.snapshot import NoopSnapshot, SnapshotBase, SnapshotSpec, resolve_snapshot
 from ....sandbox.types import ExecResult, ExposedPortEndpoint, User
 from ....sandbox.util.retry import (
     TRANSIENT_HTTP_STATUS_CODES,
@@ -382,6 +385,46 @@ class DaytonaSandboxSessionState(SandboxSessionState):
     timeouts: DaytonaSandboxTimeouts = Field(default_factory=DaytonaSandboxTimeouts)
     exposed_port_url_ttl_s: int = 3600
 
+    @field_validator("manifest", mode="wrap")
+    @classmethod
+    def _mark_saved_sources(cls, value: object, handler: Any) -> Manifest:
+        manifest: Manifest = handler(value)
+        if not isinstance(value, Manifest):
+            # A private entry marker survives runner copies without authorizing a serialized value.
+            # A current capability can separately supply the same path at another destination.
+            for _, entry in manifest.iter_entries():
+                if isinstance(entry, (LocalFile, LocalDir)) and entry.src is not None:
+                    setattr(entry, _SAVED_LOCAL_SOURCE, True)
+        return manifest
+
+    def _requires_local_read(
+        self, *, only_ephemeral: bool = False, entries: Iterable[BaseEntry] | None = None
+    ) -> bool:
+        if entries is None:
+            entries = self.manifest.entries.values()
+        # An ephemeral directory is reapplied with all its children, even persistent ones.
+        pending = [(entry, only_ephemeral) for entry in entries]
+        while pending:
+            entry, ephemeral_only = pending.pop()
+            skip = ephemeral_only and not entry.ephemeral
+            if isinstance(entry, Dir):
+                pending.extend((child, skip) for child in entry.children.values())
+            elif (
+                not skip
+                and isinstance(entry, (LocalFile, LocalDir))
+                and entry.src is not None
+                and getattr(entry, _SAVED_LOCAL_SOURCE, False)
+            ):
+                return True
+        return False
+
+
+_SAVED_LOCAL_SOURCE = "_daytona_saved_local_source"
+_LOCAL_SOURCE_ERROR = (
+    "Daytona cannot read local sources from saved state. "
+    "Create a new sandbox with a trusted manifest."
+)
+
 
 @dataclass
 class _DaytonaPtySessionEntry:
@@ -403,6 +446,7 @@ class DaytonaSandboxSession(BaseSandboxSession):
 
     state: DaytonaSandboxSessionState
     _sandbox: Any
+    _created_for_resume: bool = False
     _pty_lock: asyncio.Lock
     _pty_sessions: dict[int, _DaytonaPtySessionEntry]
     _reserved_pty_process_ids: set[int]
@@ -521,8 +565,72 @@ class DaytonaSandboxSession(BaseSandboxSession):
                 message=message,
             )
 
+    async def _validate_manifest_application(
+        self,
+        *,
+        only_ephemeral: bool = False,
+        manifest: Manifest | None = None,
+        session_running: bool | None = None,
+    ) -> None:
+        await super()._validate_manifest_application(
+            only_ephemeral=only_ephemeral, manifest=manifest, session_running=session_running
+        )
+        if manifest is None:
+            if self.state._requires_local_read(only_ephemeral=only_ephemeral):
+                raise ValueError(_LOCAL_SOURCE_ERROR)
+        elif session_running and manifest is not self.state.manifest:
+            # Running injected sessions apply only the runner's delta, including changed metadata.
+            from ....sandbox.runtime_session_manager import SandboxRuntimeSessionManager
+
+            changes = SandboxRuntimeSessionManager._diff_live_session_entries(
+                current_entries=self.state.manifest.entries, processed_entries=manifest.entries
+            )
+            if self.state._requires_local_read(entries=(entry for _, entry in changes)):
+                raise ValueError(_LOCAL_SOURCE_ERROR)
+
+    async def _apply_manifest(
+        self, *, only_ephemeral: bool = False, provision_accounts: bool = True
+    ) -> MaterializationResult:
+        # Startup can fall back to full application after a failed root probe or missing snapshot.
+        if not only_ephemeral and self.state._requires_local_read():
+            # Failed context entry skips __aexit__. A reconnect may still be retried explicitly.
+            discard = self._created_for_resume and not self.state.workspace_root_ready
+            try:
+                if discard:
+                    with suppress(Exception):
+                        await self._sandbox.delete()
+            finally:
+                await self._aclose_dependencies()
+                if not discard:
+                    self.set_dependencies(self.dependencies.clone())
+            raise ValueError(_LOCAL_SOURCE_ERROR)
+        return await super()._apply_manifest(
+            only_ephemeral=only_ephemeral, provision_accounts=provision_accounts
+        )
+
+    def _needs_snapshot_for_start(self) -> bool:
+        return (
+            not self._can_reuse_preserved_workspace_on_resume()
+            and self.state._requires_local_read()
+        )
+
     async def _prepare_backend_workspace(self) -> None:
-        await self._prepare_workspace_root()
+        # Direct from_state() callers skip client.resume(). Check before restoring any snapshot.
+        await self._validate_manifest_application(only_ephemeral=True)
+        # An empty root created before a denied rebuild would pass the next resume probe.
+        if not self._needs_snapshot_for_start():
+            await self._prepare_workspace_root()
+
+    async def _restore_snapshot_into_workspace_on_resume(self) -> None:
+        if self._needs_snapshot_for_start():
+            await self._prepare_workspace_root()
+        await super()._restore_snapshot_into_workspace_on_resume()
+
+    async def _persist_snapshot(self) -> None:
+        # Runner cleanup can call stop() even when startup could not restore the workspace.
+        if not self.state.workspace_root_ready and self.state._requires_local_read():
+            return
+        await super()._persist_snapshot()
 
     async def mkdir(
         self,
@@ -1382,6 +1490,8 @@ class DaytonaSandboxClient(BaseSandboxClient[DaytonaSandboxClientOptions]):
         if not isinstance(state, DaytonaSandboxSessionState):
             raise TypeError("DaytonaSandboxClient.resume expects a DaytonaSandboxSessionState")
         state.assert_path_grants_rebound()
+        if state._requires_local_read(only_ephemeral=True):
+            raise ValueError(_LOCAL_SOURCE_ERROR)
 
         daytona_sandbox = None
         reconnected = False
@@ -1395,6 +1505,8 @@ class DaytonaSandboxClient(BaseSandboxClient[DaytonaSandboxClientOptions]):
             log_tool_action_debug(logger, "Daytona sandbox lookup failed; recreating", e)
 
         if not reconnected or daytona_sandbox is None:
+            if isinstance(state.snapshot, NoopSnapshot) and state._requires_local_read():
+                raise ValueError(_LOCAL_SOURCE_ERROR)
             params = await self._build_create_params(
                 sandbox_snapshot_name=state.sandbox_snapshot_name,
                 image=state.image,
@@ -1409,6 +1521,7 @@ class DaytonaSandboxClient(BaseSandboxClient[DaytonaSandboxClientOptions]):
             state.workspace_root_ready = False
 
         inner = DaytonaSandboxSession.from_state(state, sandbox=daytona_sandbox)
+        inner._created_for_resume = not reconnected
         inner._set_start_state_preserved(reconnected, system=reconnected)
         return self._wrap_session(inner, instrumentation=self._instrumentation)
 
