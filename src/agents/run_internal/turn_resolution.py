@@ -56,7 +56,7 @@ from .._tool_invocation import (
     tool_invocation_identity_and_scope,
     tool_output_identity,
 )
-from ..agent import Agent, ToolsToFinalOutputResult
+from ..agent import Agent, AgentBase, ToolsToFinalOutputResult
 from ..agent_output import AgentOutputSchemaBase
 from ..agent_tool_state import (
     _interruptions_for_checkpoint,
@@ -574,6 +574,17 @@ def _mark_handoff_guardrails_pending(
         state._handoff_guardrails_pending = True
 
 
+def _check_selected_handoff(
+    handoffs: Sequence[ToolRunHandoff], run_config: RunConfig
+) -> AgentBase[Any] | None:
+    """Check a known destination before sibling actions and again before transfer."""
+    ref = handoffs[0].handoff._agent_ref if handoffs else None
+    target = ref() if ref is not None else None
+    if isinstance(target, Agent):
+        validate_tool_settings(target, run_config)
+    return target
+
+
 async def execute_handoffs(
     *,
     public_agent: Agent[TContext],
@@ -629,12 +640,9 @@ async def execute_handoffs(
     actual_handoff = run_handoffs[0]
     with handoff_span(from_agent=public_agent.name) as span_handoff:
         handoff = actual_handoff.handoff
-        if handoff._agent_ref is not None:
-            target_agent = handoff._agent_ref()
-            if target_agent is not None:
-                if isinstance(target_agent, Agent):
-                    validate_tool_settings(target_agent, run_config)
-                register_agent_tool_configuration(target_agent)
+        target_agent = _check_selected_handoff(run_handoffs, run_config)
+        if target_agent is not None:
+            register_agent_tool_configuration(target_agent)
         with context_wrapper._mark_tool_invocation_executed(
             actual_handoff.tool_call,
             invocation_role="handoff",
@@ -1184,6 +1192,7 @@ async def execute_tools_and_side_effects(
     )
     approval_items_by_call_id = index_approval_items_by_call_id(pre_step_items)
 
+    _check_selected_handoff(processed_response.handoffs, run_config)
     plan = _build_plan_for_fresh_turn(
         processed_response=processed_response,
         agent=public_agent,
@@ -3151,6 +3160,13 @@ async def resolve_interrupted_turn(
             invocation_role="handoff",
         )
     _validate_unresolved_function_calls(context_wrapper, missing_function_tools)
+    pending_handoffs = [
+        handoff
+        for handoff in reconciled_handoffs
+        if not handoff.tool_call.call_id
+        or handoff.tool_call.call_id not in executed_handoff_call_ids
+    ]
+    _check_selected_handoff(pending_handoffs, run_config)
     function_tool_runs = await _select_function_tool_runs_for_resume(
         selectable_function_runs,
         approval_items_by_call_id=function_approval_items_by_call_id,
@@ -3529,13 +3545,6 @@ async def resolve_interrupted_turn(
                 )
             )
         ]
-
-    pending_handoffs = [
-        handoff
-        for handoff in processed_response.handoffs
-        if not handoff.tool_call.call_id
-        or handoff.tool_call.call_id not in executed_handoff_call_ids
-    ]
 
     if pending_handoffs:
 

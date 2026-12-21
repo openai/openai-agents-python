@@ -1700,8 +1700,10 @@ async def test_agent_tool_checks_hook_settings_before_hosted_mcp_approval(stream
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("dynamic", [False, True], ids=["known", "dynamic"])
-async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, dynamic: bool) -> None:
+@pytest.mark.parametrize("destination", ["known", "saved", "dynamic"])
+async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, destination: str) -> None:
+    dynamic = destination == "dynamic"
+    actions: list[str] = []
     callbacks: list[str] = []
     transfers: list[str] = []
 
@@ -1730,9 +1732,19 @@ async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, dynamic: 
         else handoff(target, on_handoff=on_handoff)
     )
     transfer.failure_error_function = lambda ctx, err: "retry"
+
+    @function_tool(needs_approval=destination == "saved")
+    def record() -> str:
+        actions.append("record")
+        return "ok"
+
+    calls = [get_function_tool_call(transfer.tool_name, "{}")]
+    if not dynamic:
+        calls.append(get_function_tool_call("record", "{}", "work"))
     child = Agent(
         name="Child",
-        model=ScriptedModel([[get_function_tool_call(transfer.tool_name, "{}")]] * 3),
+        model=ScriptedModel([calls] * 3),
+        tools=[record],
         hooks=Hooks(),
         handoffs=[transfer],
     )
@@ -1751,19 +1763,27 @@ async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, dynamic: 
     first = await _run(parent, "Check", stream)
     saved = first.to_state()
     saved.approve(first.interruptions[0])
+    if destination == "saved":
+        # The destination changes while the sibling tool awaits approval.
+        target.model_settings = ModelSettings()
+        pending = await _run(parent, saved, stream)
+        saved = pending.to_state()
+        saved.approve(pending.interruptions[0])
+        target.model_settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
     snapshot = saved.to_string()
     for _ in range(2):
         state = await RunState.from_string(parent, snapshot)
         with pytest.raises(UserError, match="top-level agent"):
             await _run(parent, state, stream)
     assert callbacks == (["resolved"] * 2 if dynamic else [])
-    assert not transfers and not target_model.calls
+    assert not actions and not transfers and not target_model.calls
 
     config.model_settings = ModelSettings(reasoning={})
     state = await RunState.from_string(parent, snapshot)
     assert (await _run(parent, state, stream)).final_output == "Done"
     assert callbacks == (["resolved"] * 3 if dynamic else ["called"])
     assert transfers == ["Target"] and len(target_model.calls) == 1
+    assert actions == ([] if dynamic else ["record"])
 
 
 @pytest.mark.asyncio
