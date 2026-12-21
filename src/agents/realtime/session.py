@@ -5,6 +5,7 @@ import dataclasses
 import inspect
 import json
 from collections.abc import AsyncIterator, Sequence
+from contextlib import suppress as _suppress
 from contextvars import ContextVar as _ContextVar
 from functools import partial
 from typing import Any, cast
@@ -35,6 +36,7 @@ from ..exceptions import (
     _clear_data_redacted_error_traceback,
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
+    _mark_error_data_redacted,
     _raise_data_redacted_error,
 )
 from ..guardrail import OutputGuardrail
@@ -103,13 +105,27 @@ from .model_inputs import (
     RealtimeModelSendToolOutput,
     RealtimeModelSendUserInput,
 )
-from .openai_realtime import OpenAIRealtimeWebSocketModel, _check_native_connection_available
+from .openai_realtime import (
+    _LISTENER_SCOPES,
+    OpenAIRealtimeWebSocketModel,
+    _AudioBuffer,
+    _check_native_connection_available,
+    _raise_audio_stop,
+)
 
 REJECTION_MESSAGE = DEFAULT_APPROVAL_REJECTION_MESSAGE
 
 
 class _RealtimeSessionClosedSentinel:
     pass
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _QueuedAudio:
+    """Keep the original payload size until the last queued view is read."""
+
+    event: RealtimeRawModelEvent | RealtimeAudio
+    size: int
 
 
 _REALTIME_SESSION_CLOSED_SENTINEL = _RealtimeSessionClosedSentinel()
@@ -246,7 +262,21 @@ class RealtimeSession(RealtimeModelListener):
             model_config: Model configuration.
             run_config: Runtime configuration including guardrails.
         """
+        limit = run_config.get("max_buffered_audio_bytes") if run_config else None
+        if limit is not None and (
+            isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0
+        ):
+            del self, model, agent, context, model_config, run_config, limit
+            error = ValueError("max_buffered_audio_bytes must be a positive integer or None.")
+            _mark_error_data_redacted(error)
+            _raise_data_redacted_error(error)
         self._model = model
+        # Proxies and virtual subclasses implement only the public model interface.
+        self._native_model = (
+            cast(OpenAIRealtimeWebSocketModel, model)
+            if OpenAIRealtimeWebSocketModel in type(model).__mro__
+            else None
+        )
         self._current_agent = agent
         self._context_wrapper = RunContextWrapper(context)
         self._event_info = RealtimeEventInfo(context=self._context_wrapper)
@@ -259,9 +289,12 @@ class RealtimeSession(RealtimeModelListener):
             **(run_config_settings or {}),
             **(initial_model_settings or {}),
         }
-        self._event_queue: asyncio.Queue[RealtimeSessionEvent | _RealtimeSessionClosedSentinel] = (
-            asyncio.Queue()
-        )
+        self._audio_buffer = _AudioBuffer(limit) if limit is not None else None
+        self._listening = False
+        self._admission_refused = False
+        self._event_queue: asyncio.Queue[
+            RealtimeSessionEvent | _QueuedAudio | _RealtimeSessionClosedSentinel
+        ] = asyncio.Queue()
         self._event_iterator_waiters = 0
         self._closing = False
         self._closed = False
@@ -296,6 +329,10 @@ class RealtimeSession(RealtimeModelListener):
         self._async_tool_calls: bool = bool(self._run_config.get("async_tool_calls", True))
 
     @property
+    def _audio_overflow(self) -> bool:
+        return self._audio_buffer is not None and self._audio_buffer.terminal == "overflow"
+
+    @property
     def model(self) -> RealtimeModel:
         """Access the underlying model for adding listeners or other direct interaction."""
         return self._model
@@ -325,6 +362,7 @@ class RealtimeSession(RealtimeModelListener):
         # Credential callbacks can start nested sessions or shield a child close().
         # Keep enclosing attempts visible to those tasks without retaining sessions.
         self._connect_scope = object()
+        admission_error: AssertionError | None = None
         try:
 
             async def connect_model() -> None:
@@ -333,20 +371,57 @@ class RealtimeSession(RealtimeModelListener):
                 token = _CONNECT_SCOPES.set((*_CONNECT_SCOPES.get(), self._connect_scope))
                 listener_registered = False
                 try:
+                    if self._audio_buffer is not None and self._closing:
+                        return
                     # Check and register without suspending before connect starts.
-                    if OpenAIRealtimeWebSocketModel in type(self._model).__mro__:
-                        _check_native_connection_available(
-                            cast(OpenAIRealtimeWebSocketModel, self._model), model_config
-                        )
+                    if self._native_model is not None:
+                        _check_native_connection_available(self._native_model, model_config)
+                    if self._audio_buffer is not None and self._audio_buffer.terminal is not None:
+                        # A clean retry must not revive commands from a failed attempt.
+                        self._audio_buffer = _AudioBuffer(self._audio_buffer.limit)
                     # Preserve agent updates completed while the connection task was queued.
                     if self._current_dispatch_snapshot is previous_dispatch_snapshot:
                         self._current_dispatch_snapshot = initial_dispatch_snapshot
                     self._model.add_listener(self)
-                    listener_registered = True
-                    await self._model.connect(model_config)
-                except BaseException:
-                    if listener_registered:
+                    # A transport can deliver audio before registration returns.
+                    # We don't own a connection yet, so only undo registration.
+                    if self._audio_buffer is not None and self._closing:
                         self._model.remove_listener(self)
+                        return
+                    listener_registered = True
+                    self._listening = True
+                    if self._audio_buffer is not None:
+                        self._audio_buffer.request_close = self._start_cleanup
+                        if self._native_model is not None:
+                            self._native_model._session_audio_budget = self._audio_buffer
+                    await self._model.connect(model_config)
+                    self._admission_refused = False
+                except BaseException as error:
+                    # A session refused during a limited connection never acquired the model.
+                    # Its caller may run close() after another session has connected.
+                    if (
+                        not self._listening
+                        and isinstance(error, AssertionError)
+                        and (self._audio_buffer is not None or _is_error_data_redacted(error))
+                    ):
+                        self._admission_refused = True
+                    # Once a limited session starts closing, cleanup owns the listener.
+                    if listener_registered and not (
+                        self._audio_buffer is not None and self._closing
+                    ):
+                        self._model.remove_listener(self)
+                        self._listening = False
+                        if self._audio_buffer is not None:
+                            # Failed entry has no __aexit__. Retire any work
+                            # started by early events before the app retries.
+                            self._audio_buffer.terminal = "closed"
+                            self._audio_buffer.request_close = None
+                            if (
+                                self._tool_call_tasks
+                                or self._guardrail_tasks
+                                or not self._event_queue.empty()
+                            ):
+                                self._start_cleanup()
                     raise
                 finally:
                     _CONNECT_SCOPES.reset(token)
@@ -378,12 +453,35 @@ class RealtimeSession(RealtimeModelListener):
                 self._consume_task_result(close_task)
             raise
         else:
-            self._connect_task.result()
+            # Cleanup can cancel connect when audio arrives before entry finishes.
+            if not self._audio_overflow:
+                try:
+                    self._connect_task.result()
+                except AssertionError as error:
+                    if not _is_error_data_redacted(error):
+                        raise
+                    admission_error = error
         finally:
             if self._connect_task is not None and self._connect_task.done():
                 self._consume_task_result(self._connect_task)
             self._connect_scope = None
             self._connect_task = None
+
+        if self._audio_overflow or admission_error is not None:
+            if self._audio_overflow:
+                await self.close()
+            # Capturing traceback locals must not record credentials or instructions.
+            stored_exception = (
+                admission_error if admission_error is not None else self._stored_exception
+            )
+            del self, model_config, initial_model_settings
+            del initial_dispatch_snapshot, previous_dispatch_snapshot
+            if stored_exception is None:
+                _raise_audio_stop("overflow")
+            if _is_error_data_redacted(stored_exception):
+                _detach_data_redacted_error_traceback(stored_exception)
+                _raise_data_redacted_error(stored_exception)
+            raise stored_exception
 
         if self._closing or self._closed:
             raise UserError("Realtime session closed during entry.")
@@ -403,7 +501,12 @@ class RealtimeSession(RealtimeModelListener):
         pattern instead of this method. If you use this, you need to manually call `close()` when
         you are done.
         """
-        return await self.__aenter__()
+        try:
+            return await self.__aenter__()
+        except Exception as error:
+            if _is_error_data_redacted(error):
+                del self
+            raise
 
     async def __aexit__(self, _exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
         """End the session."""
@@ -412,15 +515,21 @@ class RealtimeSession(RealtimeModelListener):
     async def __aiter__(self) -> AsyncIterator[RealtimeSessionEvent]:
         """Iterate over events from the session."""
         while True:
-            if (
+            if self._audio_overflow:
+                # Transport shutdown may still be in progress. Report the error now.
+                if self._stored_exception is None:
+                    self = cast(Any, None)
+                    event = cast(Any, None)
+                    _raise_audio_stop("overflow")
+            elif (
                 self._closing or self._closed or self._model_stream_ended
             ) and self._event_queue.empty():
                 return
 
             # Check if there's a stored exception to raise
             if self._stored_exception is not None:
-                # Clean up resources before raising
-                await self.close()
+                if not self._audio_overflow:
+                    await self.close()
                 stored_exception = self._stored_exception
                 if isinstance(stored_exception, Exception) and _is_error_data_redacted(
                     stored_exception
@@ -428,8 +537,11 @@ class RealtimeSession(RealtimeModelListener):
                     _detach_data_redacted_error_traceback(stored_exception)
                     # Do not retain the session or the previously yielded raw event in the
                     # traceback frame that exposes a redacted error to the caller.
+                    overflow = self._audio_overflow
                     self = cast(Any, None)
                     event = cast(Any, None)
+                    if overflow:
+                        _raise_data_redacted_error(stored_exception)
                 raise stored_exception
 
             self._event_iterator_waiters += 1
@@ -438,10 +550,16 @@ class RealtimeSession(RealtimeModelListener):
             finally:
                 self._event_iterator_waiters -= 1
             if event is _REALTIME_SESSION_CLOSED_SENTINEL:
+                if self._audio_overflow:
+                    continue
                 if self._event_iterator_waiters:
                     # A resumed consumer may get here before an already-woken queue reader.
                     self._event_queue.put_nowait(event)
                 return
+            if isinstance(event, _QueuedAudio):
+                assert self._audio_buffer is not None
+                self._audio_buffer.queued -= event.size
+                event = event.event
             yield cast(RealtimeSessionEvent, event)
 
     async def close(self) -> None:
@@ -452,6 +570,14 @@ class RealtimeSession(RealtimeModelListener):
 
         cleanup_task = self._cleanup_task
         current_task = asyncio.current_task()
+        if (
+            self._audio_buffer is not None
+            and self._native_model is not None
+            and self._audio_buffer.in_transport_callback(self._native_model)
+        ):
+            # The transport waits for this listener. Only request the shared close.
+            self._start_cleanup()
+            return
         if cleanup_task is not None and (
             self._connect_scope in _CONNECT_SCOPES.get()
             or current_task in self._guardrail_tasks
@@ -461,44 +587,94 @@ class RealtimeSession(RealtimeModelListener):
             raise asyncio.CancelledError
 
         if cleanup_task is None:
-            self._closing = True
-            # Event delivery has stopped, even if transport cleanup must later be retried.
-            self._wake_event_iterators()
-            cleanup_task = asyncio.create_task(
-                self._cleanup(),
-                name="agents-realtime-session-cleanup",
-            )
-            self._cleanup_task = cleanup_task
-            cleanup_task.add_done_callback(self._on_cleanup_task_done)
+            cleanup_task = self._start_cleanup()
 
         await asyncio.shield(cleanup_task)
 
+    def _start_cleanup(self) -> asyncio.Task[None]:
+        if self._cleanup_task is not None:
+            return self._cleanup_task
+        self._closing = True
+        if self._audio_buffer is not None and not self._audio_overflow:
+            # A listener can close before we see the frame that would overflow.
+            self._audio_buffer.terminal = "closed"
+        # Event delivery has stopped, even if transport cleanup must later be retried.
+        self._wake_event_iterators()
+        task = asyncio.create_task(self._cleanup(), name="agents-realtime-session-cleanup")
+        self._cleanup_task = task
+        task.add_done_callback(self._on_cleanup_task_done)
+        return task
+
+    @property
+    def _send_stopped(self) -> bool:
+        if self._admission_refused and not self._listening:
+            return True
+        budget = self._audio_buffer
+        if budget is None:
+            return False
+        return budget.terminal is not None or (
+            self._native_model is not None
+            and self._native_model._session_audio_budget is not budget
+        )
+
+    def _check_can_send(self) -> None:
+        if self._send_stopped:
+            reason = self._audio_buffer.terminal if self._audio_buffer is not None else None
+            del self
+            _raise_audio_stop(reason)
+
     async def send_message(self, message: RealtimeUserInput) -> None:
         """Send a message to the model."""
-        await self._model.send_event(RealtimeModelSendUserInput(user_input=message))
+        try:
+            self._check_can_send()
+            await self._model.send_event(RealtimeModelSendUserInput(user_input=message))
+        finally:
+            if self._send_stopped:
+                del self, message
 
     async def send_audio(self, audio: bytes, *, commit: bool = False) -> None:
         """Send a raw audio chunk to the model."""
-        await self._model.send_event(RealtimeModelSendAudio(audio=audio, commit=commit))
+        try:
+            self._check_can_send()
+            await self._model.send_event(RealtimeModelSendAudio(audio=audio, commit=commit))
+        finally:
+            if self._send_stopped:
+                del self, audio, commit
 
     async def interrupt(self) -> None:
         """Interrupt model generation and audio playback without cancelling running tools."""
-        await self._model.send_event(RealtimeModelSendInterrupt(force_response_cancel=True))
+        try:
+            self._check_can_send()
+            await self._model.send_event(RealtimeModelSendInterrupt(force_response_cancel=True))
+        finally:
+            if self._send_stopped:
+                del self
 
     async def update_agent(self, agent: RealtimeAgent) -> None:
         """Update the active agent for this session and apply its settings to the model."""
-        updated_settings = await self._get_updated_model_settings_from_agent(
-            starting_settings=None,
-            agent=agent,
-        )
-        updated_snapshot = self._dispatch_snapshot_from_settings(agent, updated_settings)
+        attempt = self._audio_buffer
+        try:
+            self._check_can_send()
+            updated_settings = await self._get_updated_model_settings_from_agent(
+                starting_settings=None,
+                agent=agent,
+            )
+            if attempt is not self._audio_buffer:
+                _raise_audio_stop("closed")
+            self._check_can_send()
+            updated_snapshot = self._dispatch_snapshot_from_settings(agent, updated_settings)
 
-        self._current_agent = agent
-        self._current_dispatch_snapshot = updated_snapshot
+            self._current_agent = agent
+            self._current_dispatch_snapshot = updated_snapshot
 
-        await self._model.send_event(
-            RealtimeModelSendSessionUpdate(session_settings=updated_settings)
-        )
+            await self._model.send_event(
+                RealtimeModelSendSessionUpdate(session_settings=updated_settings)
+            )
+        finally:
+            if self._send_stopped or attempt is not self._audio_buffer:
+                del self, agent, attempt
+                updated_settings = {}
+                updated_snapshot = cast(Any, None)
 
     def _reconcile_output_response(self, response_id: str) -> None:
         if self._active_output_response_generation is None:
@@ -763,8 +939,40 @@ class RealtimeSession(RealtimeModelListener):
         """Put an event into the queue."""
         if self._closing or self._closed:
             return False
+        budget = self._audio_buffer
+        if budget is not None and isinstance(event, (RealtimeRawModelEvent, RealtimeAudio)):
+            size = self._queued_audio_size(event)
+            if budget.queued + size > budget.limit:
+                # Waiting for space here would also block interrupts on the WebSocket.
+                budget.terminal = "overflow"
+                while not self._event_queue.empty():
+                    self._event_queue.get_nowait()
+                budget.queued = 0
+                # The transport may need to cancel the current listener to close.
+                self._start_cleanup()
+                return False
+            if size:
+                budget.queued += size
+                self._event_queue.put_nowait(_QueuedAudio(event, size))
+                return True
         await self._event_queue.put(event)
         return True
+
+    def _queued_audio_size(self, event: RealtimeRawModelEvent | RealtimeAudio) -> int:
+        if isinstance(event, RealtimeAudio):
+            return len(event.audio.data)
+        model_event = event.data
+        if model_event.type == "audio":
+            # Normally the playback event follows and retains the same bytes.
+            if model_event.response_id in self._interrupted_response_ids:
+                return len(model_event.data)
+        elif model_event.type == "raw_server_event":
+            data = model_event.data
+            if isinstance(data, dict) and data.get("type") == "response.output_audio.delta":
+                delta = data.get("delta")
+                if isinstance(delta, str):
+                    return len(delta)
+        return 0
 
     def _put_event_nowait(self, event: RealtimeSessionEvent) -> bool:
         """Put an event into the unbounded queue from a synchronous callback."""
@@ -2187,10 +2395,18 @@ class RealtimeSession(RealtimeModelListener):
             self._consume_task_result(task)
 
         if pending:
-            logger.warning(
+            self._warn_on_cleanup(
                 "Realtime session cleanup timed out with %d background task(s) still stopping.",
                 len(pending),
             )
+
+    def _warn_on_cleanup(self, message: str, *args: object) -> None:
+        # A failing log handler must not replace the terminal error or prevent close.
+        if self._audio_overflow:
+            with _suppress(Exception):
+                logger.warning(message, *args)
+        else:
+            logger.warning(message, *args)
 
     def _wake_event_iterators(self) -> None:
         for _ in range(self._event_iterator_waiters):
@@ -2213,21 +2429,51 @@ class RealtimeSession(RealtimeModelListener):
             self._wake_event_iterators()
             return
 
-        # Stop new model events before cleanup yields control.
-        self._model.remove_listener(self)
+        if self._audio_buffer is not None:
+            # This task owns shutdown even when a listener requested it. Eager
+            # tasks must finish registering before cleanup checks task ownership.
+            _LISTENER_SCOPES.set(())
+            await asyncio.sleep(0)
 
-        # A late connect must settle before model.close() can release its transport.
-        connect_task = self._connect_task
-        if connect_task is not None and not connect_task.done():
-            connect_task.cancel()
-            await asyncio.gather(connect_task, return_exceptions=True)
+        # Removing the listener doesn't release the connection. A failed
+        # ordinary close can be retried as long as the session still owns it.
+        close_model = (
+            self._audio_buffer.request_close is not None
+            if self._audio_buffer is not None
+            else not self._admission_refused or self._listening
+        )
+        if self._listening or (self._audio_buffer is None and close_model):
+            self._model.remove_listener(self)
+            self._listening = False
+            # A late connect must settle before model.close() can release its transport.
+            connect_task = self._connect_task
+            if connect_task is not None and not connect_task.done():
+                connect_task.cancel()
+                await asyncio.gather(connect_task, return_exceptions=True)
 
         # Account for session-owned background work before closing its transport.
         await self._cancel_background_tasks()
         self._clear_response_bookkeeping()
 
-        # Close the model connection
-        await self._model.close()
+        if close_model:
+            try:
+                await self._model.close()
+            except (Exception, asyncio.CancelledError):
+                if not self._audio_overflow:
+                    if (
+                        self._audio_buffer is not None
+                        and self._native_model is not None
+                        and self._native_model._websocket is None
+                    ):
+                        # The native transport may raise after releasing the socket.
+                        self._audio_buffer.request_close = None
+                    raise
+                # Preserve the terminal error. A retry could close the runner's next connection.
+                self._warn_on_cleanup(
+                    "Failed to close Realtime transport after audio buffer overflow."
+                )
+            if self._audio_buffer is not None:
+                self._audio_buffer.request_close = None
 
         # Clear pending approval tracking
         self._pending_tool_calls.clear()
