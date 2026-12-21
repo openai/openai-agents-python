@@ -867,9 +867,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         payload = event.model_dump_json(exclude_unset=True)
         if isinstance(event, OpenAISessionUpdateEvent):
             # The socket can write the frame before its flow-control wait completes.
-            scopes = _DELIVERY_SCOPES.get()
-            if scopes and scopes[-1].model is self:
-                scopes[-1].update_write_started = True
+            for scope in reversed(_DELIVERY_SCOPES.get()):
+                if scope.model is self and scope.update is not None:
+                    scope.update_unsent = False
+                    break
         await self._websocket.send(payload)
 
     async def _send_raw_message_if(
@@ -1264,6 +1265,8 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def _send_session_update(self, event: RealtimeModelSendSessionUpdate) -> None:
         """Send a session update to the model."""
+        # Configuration and serialization can fail before the socket write.
+        self.mark_session_update_unsent(event)
         await self._update_session_config(event.session_settings)
 
     async def _handle_audio_delta(self, parsed: ResponseAudioDeltaEvent) -> None:

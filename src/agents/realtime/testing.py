@@ -179,8 +179,14 @@ class ScriptedRealtimeModel(RealtimeModel):
             self._listeners.remove(listener)
 
     async def send_event(self, event: RealtimeModelSendEvent) -> None:
-        result, reentrant = await self._commit_send(event)
-        await self._finish_queued_delivery(result, reentrant)
+        try:
+            result, reentrant = await self._commit_send(event)
+            await self._finish_queued_delivery(result, reentrant)
+        except BaseException:
+            # Scripted failures never change remote settings.
+            if isinstance(event, RealtimeModelSendSessionUpdate):
+                self.mark_session_update_unsent(event)
+            raise
 
     async def send_event_if(
         self,

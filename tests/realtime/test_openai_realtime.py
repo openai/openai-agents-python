@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
+import anyio
 import pytest
 import websockets
 from openai.types.realtime.realtime_session_create_request import RealtimeSessionCreateRequest
@@ -397,6 +398,99 @@ class TestConnectionLifecycle(TestOpenAIRealtimeWebSocketModel):
         assert model.model == default_model
         assert model._websocket is None
         assert model._websocket_task is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_reader_waits_for_agent_update_write(self, model, mock_websocket, cancel):
+        # Only the native reader can consume a frame while the writer is draining.
+        written, release = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        @tool(name_override="shared")
+        def original() -> str:
+            calls.append("original")
+            return "old"
+
+        @tool(name_override="shared", needs_approval=True)
+        def replacement() -> str:
+            calls.append("replacement")
+            return "new"
+
+        async def messages():
+            await written.wait()
+            yield json.dumps(
+                {"type": "session.updated", "event_id": "updated", "session": {"type": "realtime"}}
+            )
+            yield json.dumps(
+                {
+                    "type": "response.output_item.done",
+                    "event_id": "done",
+                    "response_id": "response",
+                    "output_index": 0,
+                    "item": {
+                        "id": "item",
+                        "type": "function_call",
+                        "call_id": "fresh",
+                        "name": "shared",
+                        "arguments": "{}",
+                        "status": "completed",
+                    },
+                }
+            )
+            await asyncio.Future()
+
+        async def drain(payload):
+            if json.loads(payload)["type"] == "session.update" and not written.is_set():
+                written.set()
+                await release.wait()
+
+        mock_websocket.__aiter__.side_effect = messages
+        source = RealtimeAgent(name="source", tools=[original])
+        target = RealtimeAgent(name="target", tools=[replacement])
+        session = RealtimeSession(
+            model,
+            source,
+            None,
+            model_config={"api_key": "test-key"},
+            run_config={"async_tool_calls": not cancel},
+        )
+        with (
+            anyio.fail_after(3),
+            patch("websockets.connect", new=AsyncMock(return_value=mock_websocket)),
+        ):
+            async with session:
+                mock_websocket.send.side_effect = drain
+                events = session.__aiter__()
+                update = asyncio.create_task(session.update_agent(target))
+                tasks = [update]
+                try:
+                    async for event in events:
+                        if event.type == "raw_model_event" and event.data.type == "function_call":
+                            break
+                    assert written.is_set()
+                    if cancel:
+                        update.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await update
+                        assert not any(
+                            e.type == "tool_approval_required" for e in [e async for e in events]
+                        )
+                    else:
+                        # A later submission must not claim the reader's already received call.
+                        tasks.append(asyncio.create_task(session.update_agent(source)))
+                        await asyncio.sleep(0)
+                        release.set()
+                        await asyncio.gather(*tasks)
+                        async for event in events:
+                            if event.type == "tool_approval_required":
+                                assert event.agent is target and event.tool is replacement
+                                break
+                        else:
+                            pytest.fail("Missing replacement approval")
+                finally:
+                    release.set()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                assert calls == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("outcome", ["cancel", "error", "before_write"])

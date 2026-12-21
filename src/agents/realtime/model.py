@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import abc
+import asyncio
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
@@ -15,13 +16,15 @@ from .config import (
     RealtimeSessionModelSettings,
 )
 from .model_events import RealtimeModelEvent
-from .model_inputs import RealtimeModelSendEvent
+from .model_inputs import RealtimeModelSendEvent, RealtimeModelSendSessionUpdate
 
 
 @dataclass
 class _DeliveryScope:
     model: RealtimeModel | None
-    update_write_started: bool = False
+    update: RealtimeModelSendSessionUpdate | None = None
+    update_unsent: bool = False
+    sender: asyncio.Task[object] | None = None
 
 
 _DELIVERY_SCOPES: ContextVar[tuple[_DeliveryScope, ...]] = ContextVar(
@@ -37,7 +40,9 @@ def _blocking_delivery(scope: _DeliveryScope) -> Iterator[None]:
         yield
     finally:
         # Tasks can inherit the context and outlive the callback.
+        scope.sender = None
         scope.model = None
+        scope.update = None
         _DELIVERY_SCOPES.reset(token)
 
 
@@ -197,6 +202,18 @@ class RealtimeModel(abc.ABC):
         """Send an event to the model."""
         pass
 
+    def mark_session_update_unsent(self, event: RealtimeModelSendSessionUpdate) -> None:
+        """Report a definite rejection before propagating a session update failure.
+
+        Call this from send_event with the original event only when the transport
+        guarantees the update was never sent. This keeps the previous agent active
+        and allows retry. Otherwise a failed or cancelled submission closes the session.
+        """
+        for scope in reversed(_DELIVERY_SCOPES.get()):
+            if scope.model is self and scope.update is event:
+                scope.update_unsent = True
+                return
+
     def blocking_delivery(self) -> AbstractContextManager[None]:
         """Mark listener delivery that can block a send on this model.
 
@@ -208,8 +225,11 @@ class RealtimeModel(abc.ABC):
                 await listener.on_event(event)
 
         This lets the session reject reentrant agent updates instead of waiting for
-        the blocked sender. Direct callbacks awaited within send_event inherit its
-        scope automatically. Leave independent receive loops unmarked.
+        the blocked sender. Direct awaits on the sender task are marked automatically.
+        If send_event waits for a child task, wrap its callback in blocking_delivery
+        too. Use these callbacks only for work under the previous
+        settings. Deliver calls using new settings on an independent receive loop
+        or after send_event returns. Leave independent receive loops unmarked.
         """
         return _blocking_delivery(_DeliveryScope(self))
 
