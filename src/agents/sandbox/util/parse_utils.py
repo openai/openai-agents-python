@@ -13,8 +13,8 @@ def parse_ls_la(output: str, *, base: str) -> list[FileEntry]:
         # drwxr-xr-x  2 root root     4096 Jan  1 00:00 dirname
         # -rw-r--r--  1 root root      123 Jan  1 00:00 file.txt
         # lrwxrwxrwx  1 root root       12 Jan  1 00:00 link -> target
-        parts = line.split(maxsplit=8)
-        if len(parts) < 9:
+        parts = line.split(maxsplit=7)
+        if len(parts) < 8:
             continue
 
         permissions_str = parts[0]
@@ -27,19 +27,19 @@ def parse_ls_la(output: str, *, base: str) -> list[FileEntry]:
             if parts[4].endswith(","):
                 # GNU coreutils prints "major, minor", which occupies two
                 # fields and shifts every following field by one.
-                parts = line.split(maxsplit=9)
-                if len(parts) < 10:
+                parts = line.split(maxsplit=8)
+                if len(parts) < 9:
                     continue
-                name = parts[9]
-            else:
-                # BSD ls prints a single hexadecimal identifier, e.g. 0x3000002.
-                name = parts[8]
         else:
             try:
                 size = int(parts[4])
             except ValueError:
                 continue
-            name = parts[8]
+
+        # Only the first space after the time or year separates metadata from the name.
+        _, _, name = parts[-1].partition(" ")
+        if not name:
+            continue
 
         kind_map: dict[str, EntryKind] = {
             "d": EntryKind.DIRECTORY,
@@ -53,8 +53,11 @@ def parse_ls_la(output: str, *, base: str) -> list[FileEntry]:
         if permissions_str[:1] not in {"d", "-"} and len(permissions_str) >= 2:
             permissions_str = "-" + permissions_str[1:]
 
-        if kind == EntryKind.SYMLINK and " -> " in name:
-            name = name.split(" -> ", 1)[0]
+        if kind == EntryKind.SYMLINK:
+            # A link name cannot be empty, so a leading arrow belongs to the name.
+            separator = name.find(" -> ", 1)
+            if separator != -1:
+                name = name[:separator]
 
         if name in {".", ".."}:
             continue

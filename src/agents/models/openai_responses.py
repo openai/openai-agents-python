@@ -994,7 +994,7 @@ class OpenAIResponsesModel(Model):
             if has_persistent_reasoning(model_settings):
                 failed = not is_completion(response) and checkpoint_reason(response) is None
             else:
-                failed = getattr(response, "status", None) in {"failed", "incomplete"}
+                failed = getattr(response, "status", None) in {"failed", "incomplete", "cancelled"}
             if failed:
                 raise response_terminal_failure_error(f"response.{response.status}", response)
             _mark_transport_request_without_usage(response)

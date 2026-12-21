@@ -577,6 +577,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     def __init__(self, *, transport_config: TransportConfig | None = None) -> None:
         self.model = DEFAULT_REALTIME_MODEL
+        self._model_before_override: str | None = None
         self._websocket: ClientConnection | None = None
         self._websocket_task: asyncio.Task[None] | None = None
         self._connection_attempt_active = False
@@ -663,6 +664,8 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                 headers=headers,
                 transport_config=self._transport_config,
             )
+            if model_name:
+                self._model_before_override = previous_model
             self._close_requested = False
             try:
                 self._websocket_task = asyncio.create_task(self._listen_for_messages())
@@ -680,6 +683,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                 raise
         except BaseException:
             self.model = previous_model
+            self._model_before_override = None
             raise
         finally:
             api_key = None
@@ -1381,6 +1385,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         # audio_interrupted for the old item on its first speech_started and send
         # conversation.item.truncate and conversation.item.retrieve for an item id the new
         # server session has never seen.
+        if self._model_before_override is not None:
+            self.model = self._model_before_override
+            self._model_before_override = None
         self._clear_response_audio_indexes()
         self._audio_state_tracker = ModelAudioTracker()
         self._current_item_id = None
