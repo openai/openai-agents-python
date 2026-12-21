@@ -1838,6 +1838,56 @@ async def test_changing_config_cannot_consume_another_runs_messages(stream: bool
 
 
 @pytest.mark.asyncio
+async def test_recovering_a_response_keeps_the_claimed_input_queue() -> None:
+    from agents.run_internal.run_cancellation import _run_with_cancellation
+    from tests.test_run_state_pending_input import _make_after_turn_state
+
+    class Offline(RunHooks[Any]):
+        async def on_llm_end(self, *args: Any) -> None:
+            raise UserError("Offline")
+
+    model, agent, state, destinations = await _make_after_turn_state(auto_previous_response_id=True)
+    state.add_input("Record Rome")
+    model.enqueue([get_function_tool_call("record_destination", '{"destination":"Rome"}', "rome")])
+    with pytest.raises(UserError, match="Offline"):
+        await _run_with_cancellation(lambda: Runner.run(agent, state, hooks=Offline()))
+    model.enqueue([get_text_message("Recovered")])
+
+    original, other = RunInputQueue(), RunInputQueue()
+    original.add_input("For the retry")
+    other.add_input("For the other run")
+    config = RunConfig(input_queue=original)
+    release = asyncio.Event()
+
+    async def hold(call: ModelCall) -> ModelStep:
+        await release.wait()
+        return ModelStep(output=[get_text_message("First")])
+
+    sibling = ScriptedModel([ModelStep.respond(hold), [get_text_message("Done")]])
+    stream = Runner.run_streamed(
+        Agent(name="Other", model=sibling), "Start", run_config=RunConfig(input_queue=other)
+    )
+    try:
+        # Change the config after the retry claims its queue but before the recovery worker starts.
+        asyncio.get_running_loop().call_soon(setattr, config, "input_queue", other)
+        result = await Runner.run(agent, state, run_config=config)
+    finally:
+        release.set()
+        async for _ in stream.stream_events():
+            pass
+
+    assert result.final_output == "Recovered" and destinations == ["Paris", "Rome"]
+    assert [
+        item.get("content") for item in model.calls[-1].input if item.get("role") == "user"
+    ] == ["For the retry"]
+    assert stream.final_output == "Done"
+    assert [
+        item.get("content") for item in sibling.calls[-1].input if item.get("role") == "user"
+    ] == ["Start", "For the other run"]
+    assert not original.pending_input and not other.pending_input
+
+
+@pytest.mark.asyncio
 async def test_steer_before_the_stream_task_starts_reaches_the_first_request() -> None:
     updates = RunInputQueue()
     model = ScriptedModel([[get_text_message("Revised")]])

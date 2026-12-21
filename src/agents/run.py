@@ -695,14 +695,17 @@ class AgentRunner:
                         input,
                         kwargs.get("hooks") is not None,
                     )
+                    input_queue = run_config.input_queue
 
                     async def run_body() -> RunResult:
                         # The response owner can run this body in a separate task.
                         async with contextlib.AsyncExitStack() as resources:
-                            return await self._run_impl(starting_agent, input, resources, **kwargs)
+                            return await self._run_impl(
+                                starting_agent, input, resources, input_queue, steer, **kwargs
+                            )
 
                     with (
-                        _input_queue_scope(run_config.input_queue),
+                        _input_queue_scope(input_queue) as steer,
                         agent_tool_configuration_run(configuration_agent),
                         input_guardrail_tool_gate_scope(
                             should_cancel_parallel_model_task_on_input_guardrail_trip,
@@ -742,6 +745,8 @@ class AgentRunner:
         starting_agent: Agent[TContext],
         input: str | list[TResponseInputItem] | RunState[TContext],
         resources: contextlib.AsyncExitStack,
+        input_queue: RunInputQueue | None,
+        steer: asyncio.Future[None] | None,
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResult:
         context = kwargs.get("context")
@@ -755,9 +760,6 @@ class AgentRunner:
         session = kwargs.get("session")
 
         run_config = cast(RunConfig, run_config)
-        input_queue = run_config.input_queue
-        # Keep the original signal across session loading and first-turn preparation.
-        steer = input_queue._steering if input_queue is not None else None
 
         is_resumed_state = isinstance(input, RunState)
         run_state: RunState[TContext] | None = (
