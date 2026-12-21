@@ -503,6 +503,10 @@
     "agents.voice.workflow": {
       "optional_bindings": {},
       "optional_exports": {}
+    },
+    "agents.plugins": {
+      "optional_bindings": {},
+      "optional_exports": {}
     }
   },
   "public_class_contracts": [
@@ -573,6 +577,11 @@
     }
   ],
   "public_properties": [
+    {
+      "class_name": "PluginSet",
+      "module": "agents.plugins",
+      "names": ["plugins"]
+    },
     {
       "class_name": "RunResultStreaming",
       "module": "agents.result",

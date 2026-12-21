@@ -3641,6 +3641,27 @@ def test_load_submodule_export_policy_collects_unsupported_platforms(tmp_path: P
     assert policy.dependency_installations[0].unsupported_platforms == ("win32",)
 
 
+def test_release_policy_tracks_properties_declared_on_public_plugin_classes() -> None:
+    """Include accessors that the release collector would otherwise miss."""
+    from agents import plugins
+
+    policy = load_submodule_export_policy(CONTRACT.with_name("released_api_contract_policy.json"))
+    tracked = {
+        (entry["class_name"], name)
+        for entry in policy.public_properties
+        if entry["module"] == plugins.__name__
+        for name in entry["names"]
+    }
+    for export in plugins.__all__:
+        cls = getattr(plugins, export)
+        if inspect.isclass(cls):
+            for name, member in vars(cls).items():
+                if isinstance(member, property) and not name.startswith("_"):
+                    assert (export, name) in tracked, (
+                        f"Add agents.plugins.{export}.{name} to public_properties."
+                    )
+
+
 def test_repository_release_policy_declares_v020_contract_surfaces() -> None:
     policy = load_submodule_export_policy(CONTRACT.with_name("released_api_contract_policy.json"))
 
@@ -3672,6 +3693,11 @@ def test_repository_release_policy_declares_v020_contract_surfaces() -> None:
             "agents.voice.testing",
         }
     ) == (
+        {
+            "class_name": "PluginSet",
+            "module": "agents.plugins",
+            "names": ["plugins"],
+        },
         {
             "class_name": "RunResultStreaming",
             "module": "agents.result",

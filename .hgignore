@@ -1,0 +1,1 @@
+# Keep Hatch from copying ignore rules from a parent directory into the sdist.
