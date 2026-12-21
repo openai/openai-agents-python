@@ -128,6 +128,24 @@ async def test_listing_preserves_exact_child_names_and_metadata(tmp_path: Path) 
 
 @requires_posix_shell
 @pytest.mark.asyncio
+@pytest.mark.parametrize("time_style", ["long-iso", "iso"])
+async def test_listing_ignores_time_style(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, time_style: str
+) -> None:
+    monkeypatch.setenv("TIME_STYLE", time_style)
+    (tmp_path / "report.txt").write_bytes(b"data")
+    (tmp_path / " my link").symlink_to("report.txt")
+
+    entries = await _ListingSession(tmp_path).ls(tmp_path)
+
+    assert [(entry.path, entry.kind) for entry in entries] == [
+        (str(tmp_path / " my link"), EntryKind.SYMLINK),
+        (str(tmp_path / "report.txt"), EntryKind.FILE),
+    ]
+
+
+@requires_posix_shell
+@pytest.mark.asyncio
 async def test_listing_empty_directory_file_and_missing_path(tmp_path: Path) -> None:
     session = _ListingSession(tmp_path)
     assert await session.ls(tmp_path) == []
