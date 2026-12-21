@@ -3041,7 +3041,18 @@ async def test_ws_continuation_uses_done_items_when_completion_omits_output(
 @pytest.mark.parametrize("transport", ["sse", "ws", "ws_stream"])
 @pytest.mark.parametrize(
     "case",
-    ["encrypted", "subset", "pending", "unconfirmed", "identity", "conflict", "duplicate", "gap"],
+    [
+        "encrypted",
+        "subset",
+        "commentary",
+        "final_answer",
+        "pending",
+        "unconfirmed",
+        "identity",
+        "conflict",
+        "duplicate",
+        "gap",
+    ],
 )
 async def test_deadline_with_partial_terminal_output(
     transport: str, case: str, monkeypatch: pytest.MonkeyPatch
@@ -3056,6 +3067,12 @@ async def test_deadline_with_partial_terminal_output(
         # Items can finish out of order. Retain each exactly once in output order.
         payload["output"] = payload["output"][1::2]
         done = [*reversed(done), done[2]]
+    elif case in {"commentary", "final_answer"}:
+        # Only the message has a done event. The clock pair follows in the terminal frame.
+        message = payload["output"].pop(3)
+        if case == "final_answer":
+            message["phase"] = "final_answer"
+        done = [(3, message)]
     elif case in {"pending", "unconfirmed"}:
         done.append((len(items), get_function_tool_call("lookup", "{}", "pending").model_dump()))
         if case == "unconfirmed":
@@ -3095,12 +3112,15 @@ async def test_deadline_with_partial_terminal_output(
             model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False),
         )
         try:
-            if case in {"encrypted", "subset"}:
+            if case in {"encrypted", "subset", "commentary"}:
                 result = await _run(agent, "Check", transport != "ws")
                 assert result.checkpoint_reason == _EXPIRY
                 assert result.to_input_list()[1:] == items
                 state = await RunState.from_string(agent, result.to_state().to_string())
                 assert state.checkpoint_reason == _EXPIRY
+                assert [
+                    entry["raw_item"]["id"] for entry in state.to_json()["generated_items"]
+                ] == [item["id"] for item in items]
             else:
                 with pytest.raises(ModelBehaviorError):
                     await _run(agent, "Check", transport != "ws")

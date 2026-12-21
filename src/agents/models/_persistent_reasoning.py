@@ -324,13 +324,14 @@ class StreamedOutput:
             index = self._indices.get(key)
             if index is None:
                 index = previous + 1
-                # Compaction, reasoning and timing records can precede a
-                # terminal-only item. Never skip an action, answer or a
-                # different ID of the same type to make room for it.
+                # Keep omitted passive items in their slots. At expiry,
+                # checkpoint_reason verifies that every message is commentary.
+                # On success, don't move the terminal past a possible answer.
                 while (
                     (prefix := output.get(index)) is not None
                     and prefix.type in _CHECKPOINT_CLASSES
-                    and prefix.type not in ("message", item.type)
+                    and prefix.type != item.type
+                    and not (completed and prefix.type == "message")
                 ):
                     index += 1
                 self._indices[key] = index
