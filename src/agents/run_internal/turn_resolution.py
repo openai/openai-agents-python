@@ -1352,6 +1352,9 @@ async def execute_tools_and_side_effects(
             requests=plan.mcp_requests_with_callback,
             context_wrapper=context_wrapper,
             append_item=append_answer,
+            validate_settings=lambda: validate_tool_settings(
+                public_agent, run_config, bindings.model_settings_overrides
+            ),
         )
         _register_tool_call_items(context_wrapper, new_step_items)
 
@@ -3476,6 +3479,9 @@ async def resolve_interrupted_turn(
         requests=requests,
         context_wrapper=context_wrapper,
         append_item=append_if_new,
+        validate_settings=lambda: validate_tool_settings(
+            public_agent, run_config, bindings.model_settings_overrides
+        ),
     )
     _checkpoint_new_items()
     (

@@ -17,6 +17,7 @@ from openai.types.responses import (
     ResponseOutputItemDoneEvent,
     ResponseReasoningItem,
 )
+from openai.types.responses.response_output_item import McpApprovalRequest
 from openai.types.shared import Reasoning
 
 from agents import (
@@ -30,6 +31,8 @@ from agents import (
     HostedMCPTool,
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
+    MCPToolApprovalFunctionResult,
+    MCPToolApprovalRequest,
     Model,
     ModelBehaviorError,
     ModelProvider,
@@ -71,7 +74,7 @@ from agents.sandbox.memory.rollouts import terminal_metadata_for_result
 from agents.testing import ModelStep, ScriptedModel
 from agents.tool_context import ToolContext
 from tests.mcp.helpers import FakeMCPServer
-from tests.model_test_helpers import get_response_obj
+from tests.model_test_helpers import get_exact_output_stream_step, get_response_obj
 from tests.models.test_openai_responses import DummyWSConnection
 from tests.test_responses import get_function_tool_call, get_text_message
 from tests.utils.hitl import RecordingEditor, make_apply_patch_dict, make_shell_call
@@ -1631,6 +1634,72 @@ async def test_agent_tool_rejects_a_returned_deadline_before_running_a_tool(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+async def test_agent_tool_checks_hook_settings_before_hosted_mcp_approval(stream: bool) -> None:
+    approvals: list[str] = []
+
+    def approve(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
+        approvals.append(request.data.id)
+        return {"approve": True}
+
+    class Hooks(AgentHooks[Any]):
+        async def on_llm_end(
+            self, context: RunContextWrapper[Any], agent: Agent[Any], response: ModelResponse
+        ) -> None:
+            agent.model_settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
+
+    hosted = HostedMCPTool(
+        tool_config={
+            "type": "mcp",
+            "server_label": "orders",
+            "server_url": "https://orders.test/mcp",
+        },
+        on_approval_request=approve,
+    )
+    request = McpApprovalRequest(
+        type="mcp_approval_request",
+        id="order",
+        name="place_order",
+        arguments="{}",
+        server_label="orders",
+    )
+    step = get_exact_output_stream_step([request]) if stream else ModelStep(output=[request])
+    model = ScriptedModel([step, step, step, [get_text_message("Placed")]])
+    child = Agent(name="Child", model=model, tools=[hosted], hooks=Hooks())
+    config = RunConfig()
+    parent = Agent(
+        name="Parent",
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("child", '{"input":"Place order"}')],
+                [get_text_message("Done")],
+            ]
+        ),
+        tools=[
+            child.as_tool(
+                "child",
+                "Place order",
+                needs_approval=True,
+                run_config=config,
+                on_stream=(lambda _: None) if stream else None,
+            )
+        ],
+    )
+    state = (await _run(parent, "Start", stream)).to_state()
+    state.approve(state.get_interruptions()[0])
+    saved = state.to_string()
+    for _ in range(2):
+        child.model_settings = ModelSettings()
+        with pytest.raises(UserError, match="top-level agent"):
+            await _run(parent, await RunState.from_string(parent, saved), stream)
+    assert len(model.calls) == 2 and approvals == []
+
+    config.model_settings = ModelSettings(reasoning={})
+    result = await _run(parent, await RunState.from_string(parent, saved), stream)
+    assert result.final_output == "Done" and approvals == ["order"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("dynamic", [False, True], ids=["known", "dynamic"])
 async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, dynamic: bool) -> None:
     callbacks: list[str] = []
@@ -1904,9 +1973,14 @@ def _reply(
 ) -> httpx2.Response:
     if not json.loads(request.content).get("stream"):
         return httpx2.Response(200, json=payload)
-    if split_update and payload["output"][-1]["type"] == "configuration_update":
-        *terminal, update = payload["output"]
-        frames = _done_frames([(len(terminal), update)], dict(payload, output=terminal))
+    if split_update:
+        done, terminal = [], []
+        for index, item in enumerate(payload["output"]):
+            if item["type"] in {"compaction", "configuration_update"}:
+                done.append((index, item))
+            else:
+                terminal.append(item)
+        frames = _done_frames(done, dict(payload, output=terminal))
         return httpx2.Response(
             200,
             content="".join(f"data: {frame}\n\n" for frame in frames),
@@ -2154,15 +2228,13 @@ async def test_resume_does_not_resend_an_accepted_patch_result(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "stream,split",
-    [(False, False), (True, False), (True, True)],
-    ids=["complete", "stream", "split"],
-)
+@pytest.mark.parametrize("mode", ["complete", "stream", "split", "compacted"])
 @pytest.mark.parametrize("hosted", [False, True], ids=["patch", "hosted-mcp"])
 async def test_format_update_preserves_tool_result_delivery_after_hook_failure(
-    stream: bool, split: bool, hosted: bool
+    mode: str, hosted: bool
 ) -> None:
+    stream = mode != "complete"
+    split = mode in {"split", "compacted"}
     editor = _StatusOnlyEditor()
     call = get_response_obj([], "resp_call").model_dump(exclude_none=True)
     tool: ApplyPatchTool | HostedMCPTool
@@ -2194,9 +2266,12 @@ async def test_format_update_preserves_tool_result_delivery_after_hook_failure(
         call["output"] = [dict(make_apply_patch_dict("edit"), id="patch", status="completed")]
         expected = {"type": "apply_patch_call_output", "call_id": "edit", "status": "completed"}
     done = get_response_obj([get_text_message("Done")], "resp_done").model_dump(exclude_none=True)
-    done["output"].append(
-        {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
-    )
+    update = {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
+    if mode == "compacted":
+        compacted = {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
+        done["output"][:0] = [compacted, update]
+    else:
+        done["output"].append(update)
     requests: list[dict[str, Any]] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
@@ -3126,6 +3201,7 @@ async def test_failed_stream_keeps_later_server_acceptance(decision: str) -> Non
     "case",
     [
         "unrequested_update",
+        "compaction_update",
         "conflicting_update",
         "terminal_update_conflict",
         "encrypted",
@@ -3166,11 +3242,18 @@ async def test_persistent_tool_turn_replays_completed_items(
     first = get_response_obj([], "resp_work").model_dump()
     first.update(status="completed", output=[call])
     first["usage"].update(input_tokens=12, output_tokens=16, total_tokens=28)
-    unrequested = case in {"unrequested_update", "conflicting_update", "terminal_update_conflict"}
+    unrequested = case in {
+        "unrequested_update",
+        "compaction_update",
+        "conflicting_update",
+        "terminal_update_conflict",
+    }
     if unrequested:
         update = {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
         items = [update, call]
-        if case == "conflicting_update":
+        if case == "compaction_update":
+            items.insert(0, {"type": "compaction", "id": "cmp", "encrypted_content": "summary"})
+        elif case == "conflicting_update":
             first["output"] = [dict(_update(), id="cu"), call]
         elif case == "terminal_update_conflict":
             items = [dict(call, arguments='{"unexpected":true}')]
@@ -3214,8 +3297,9 @@ async def test_persistent_tool_turn_replays_completed_items(
         ]
     last = get_response_obj([get_text_message("Done")], "resp_final").model_dump()
     last["status"] = "completed"
-    # In the unrequested cases only one of the two items has a done event.
-    frames = _done_frames(list(enumerate(items[:1] if unrequested else items)), first)
+    # A populated terminal may confirm a call without a done event for that slot.
+    done_items = items[:-1] if unrequested and case != "terminal_update_conflict" else items
+    frames = _done_frames(list(enumerate(done_items)), first)
     if case == "cancelled":
         # Only the event envelope claims success, not the embedded response.
         frames[-1] = json.dumps(dict(json.loads(frames[-1]), type="response.completed"))

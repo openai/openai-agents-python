@@ -324,11 +324,16 @@ class StreamedOutput:
             index = self._indices.get(key)
             if index is None:
                 index = previous + 1
-                # A completed response can omit a leading replay record even
-                # when the following confirmed item had no done event.
-                if completed and item.type not in _REPLAY_CLASSES:
-                    while index in output and output[index].type in _REPLAY_CLASSES:
-                        index += 1
+                # Compaction, reasoning and timing records can precede a
+                # terminal-only item. Never skip an action, answer or a
+                # different ID of the same type to make room for it.
+                while (
+                    completed
+                    and (prefix := output.get(index)) is not None
+                    and prefix.type in _CHECKPOINT_CLASSES
+                    and prefix.type not in ("message", item.type)
+                ):
+                    index += 1
                 self._indices[key] = index
             if index <= previous:
                 return None
