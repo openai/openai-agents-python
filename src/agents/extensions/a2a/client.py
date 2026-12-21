@@ -257,6 +257,17 @@ async def _closing(
         await resource.aclose()
 
 
+def _encode_rpc(method: str, request: Protobuf) -> tuple[str, bytes]:
+    rpc_id = uuid4().hex
+    body = json.dumps(
+        {"jsonrpc": "2.0", "method": method, "id": rpc_id, "params": MessageToDict(request)},
+        ensure_ascii=False,
+    ).encode()
+    if len(body) > _REQUEST_LIMIT:
+        raise _Failure("request", _REQUEST_TOO_LARGE)
+    return rpc_id, body
+
+
 class _Operation:
     """Keep delivery uncertainty local to one public call, including its preflight reads."""
 
@@ -350,19 +361,11 @@ class _Operation:
             self.client._validate(card)
         return card
 
-    async def rpc(self, method: str, request: Protobuf) -> dict[str, Any]:
-        rpc_id = uuid4().hex
-        body = json.dumps(
-            {"jsonrpc": "2.0", "method": method, "id": rpc_id, "params": MessageToDict(request)},
-            ensure_ascii=False,
-        ).encode()
-        del request  # A cancelled HTTP wait should not retain the protobuf as well as the body.
-        if len(body) > _REQUEST_LIMIT:
-            raise _Failure("request", _REQUEST_TOO_LARGE)
+    async def rpc(self, rpc_id: str, body: bytes, *, mutating: bool) -> dict[str, Any]:
         if self.client._card_url is not None:
             await self.discover()
         reply = await self._fetch(
-            self.client._url, body=body, client=self.client._http, mutating=method != "GetTask"
+            self.client._url, body=body, client=self.client._http, mutating=mutating
         )
         if reply.get("jsonrpc") != "2.0" or reply.get("id") != rpc_id:
             raise ValueError
@@ -377,7 +380,10 @@ class _Operation:
 
     async def read(self, task_id: str, context_id: str | None) -> Task:
         try:
-            result = await self.rpc("GetTask", GetTaskRequest(id=task_id, history_length=0))
+            result = await self.rpc(
+                *_encode_rpc("GetTask", GetTaskRequest(id=task_id, history_length=0)),
+                mutating=False,
+            )
             return _parse_task(result, task_id, context_id or "")
         finally:
             del task_id, context_id
@@ -386,13 +392,16 @@ class _Operation:
         try:
             if context_id is not None:
                 await self.read(request.id, context_id)
-            result = await self.rpc("CancelTask", request)
+            result = await self.rpc(*_encode_rpc("CancelTask", request), mutating=True)
             return _parse_task(result, request.id, context_id or "")
         finally:
             del request, context_id
 
     async def send(self, request: SendMessageRequest) -> Message | Task:
+        encoded = None
         try:
+            # Check the complete caller-supplied envelope before discovery or a task read.
+            encoded = _encode_rpc("SendMessage", request)
             if request.message.task_id:
                 task = await self.read(request.message.task_id, request.message.context_id)
                 if task.status.state != TaskState.TASK_STATE_INPUT_REQUIRED:
@@ -400,13 +409,14 @@ class _Operation:
                 context_id = task.context_id
                 if len(context_id) > _REQUEST_LIMIT:
                     raise _Failure("request", _REQUEST_TOO_LARGE)
-                if context_id:
+                if context_id and not request.message.context_id:
                     request.message.context_id = context_id
+                    encoded = _encode_rpc("SendMessage", request)
                 del task, context_id
-            result = await self.rpc("SendMessage", request)
+            result = await self.rpc(*encoded, mutating=True)
             sent = request.message
         finally:
-            del request
+            del request, encoded
         if ("task" in result) == ("message" in result):
             raise ValueError
         if "task" in result:
