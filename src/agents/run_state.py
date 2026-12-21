@@ -231,6 +231,8 @@ class _PendingSessionWrite(TypedDict):
     held: NotRequired[bool]
     # Once acknowledged, only compaction remains; its replacement can change the history.
     append_acknowledged: NotRequired[bool]
+    # Pin the predecessor until acknowledgement, then the appended row across all branches.
+    compaction_tail_id: NotRequired[int]
     compaction_model_exchange: NotRequired[_SessionCompactionModelExchange]
     # Compaction inputs for the batch this checkpoint is settling, so a later, separate
     # resume_pending_session_write() call (not the original save_result_to_session() call)
@@ -334,7 +336,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.22": "Records current-response ownership for approvals propagated from nested agent tools.",
     "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
-    "1.28": "Records strict MCP argument omissions and accepted server tool results.",
+    "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
@@ -895,7 +897,8 @@ class RunState(Generic[TContext, TAgent]):
 
     Saves use schema 1.26 by default. Route snapshots to workers that support 1.28 when
     this run or a nested run records strict MCP argument omissions or delivery of hosted
-    MCP approval responses or status-only patch results. Earlier snapshots can still
+    MCP approval responses or status-only patch results, or retains a pending compaction row ID.
+    Earlier snapshots can still
     replay those results because they lack delivery records.
     Local MCP approval policies require at least schema 1.27 and a fresh decision for each
     pending local MCP approval after restoration. Use unique agent names so that
@@ -2244,7 +2247,7 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        Strict MCP omissions and server tool delivery records require schema 1.28.
+        Strict MCP omissions, tool delivery records and compaction row IDs require schema 1.28.
         Local MCP approval policies require at least 1.27. Other runs use 1.26.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
@@ -2414,11 +2417,11 @@ class RunState(Generic[TContext, TAgent]):
         ):
             result["$schemaVersion"] = MCP_APPROVAL_SCHEMA_VERSION
             result["mcp_approval_agents"] = policy_agents
-        if _has_response_metadata(result):
-            result["$schemaVersion"] = RESPONSE_METADATA_SCHEMA_VERSION
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
+        if _has_response_metadata(result):
+            result["$schemaVersion"] = RESPONSE_METADATA_SCHEMA_VERSION
         if self._requires_handoff_input_guardrails:
             result["requires_handoff_input_guardrails"] = True
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
@@ -4593,6 +4596,9 @@ def _deserialize_tool_output_guardrail_results(
 
 
 def _has_response_metadata(saved: Mapping[str, Any]) -> bool:
+    pending = saved.get("pending_session_write")
+    if isinstance(pending, Mapping) and "compaction_tail_id" in pending:
+        return True
     responses = saved.get("model_responses")
     return (
         isinstance(responses, list)
@@ -5290,6 +5296,7 @@ async def _build_run_state_from_json(
                 "store",
                 "has_local_tool_outputs",
                 "append_acknowledged",
+                "compaction_tail_id",
                 "compaction_model_exchange",
             }
             if _at_least(_PENDING_WRITE_COMPACTION_MIN_SCHEMA_VERSION)
@@ -5370,6 +5377,17 @@ async def _build_run_state_from_json(
             )
             or (
                 pending_write.get("append_acknowledged") is True and pending_write["before"] is None
+            )
+            or (
+                "compaction_tail_id" in pending_write
+                and (
+                    type(pending_write["compaction_tail_id"]) is not int
+                    or pending_write["compaction_tail_id"] < 0
+                    or (
+                        pending_write.get("append_acknowledged")
+                        and not pending_write["compaction_tail_id"]
+                    )
+                )
             )
             or (
                 "compaction_model_exchange" in pending_write
