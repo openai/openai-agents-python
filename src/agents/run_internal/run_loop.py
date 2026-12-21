@@ -70,7 +70,7 @@ from ..logger import (
 )
 from ..memory import Session
 from ..model_settings import ModelSettings
-from ..models import openai_responses
+from ..models import openai_chatcompletions, openai_responses
 from ..models._persistent_reasoning import has_persistent_reasoning
 from ..models._response_terminal import (
     response_error_event_failure_error,
@@ -633,7 +633,6 @@ class _PreparedTurn:
     prompt_config: ResponsePromptParam | None
     output_schema: AgentOutputSchemaBase | None
     model: Model | None = None
-    live_input: bool = False
 
 
 async def _prepare_turn(
@@ -782,8 +781,6 @@ async def check_pending_input(
         )
     if queue is not None and messages:
         _raise_if_stopped()
-        assert turn is not None
-        turn.live_input = True
         if require_live_input:
             run_state._current_step = NextStepRunAgain()
         for text in messages:
@@ -1551,6 +1548,7 @@ async def start_streaming(
                 processed_response=processed_response,
                 current_turn=current_turn,
                 resuming=resuming_continuation,
+                live_queue=input_queue is not None,
             )
             if accepted:
                 # A prior turn can separate the lists. Publish this receipt before end hooks run.
@@ -3042,10 +3040,14 @@ def _prepare_request_input(
 def _snapshot_pending_input(
     filtered: ModelInputData,
     tracker: OpenAIServerConversationTracker | None,
-    live_input: bool,
+    history: list[RunItem] | None,
 ) -> tuple[ModelInputData, bool]:
-    if tracker is None or (items := tracker.snapshot_pending_input(filtered.input)) is None:
-        return filtered, live_input
+    if tracker is None:
+        # A local write moves the batch to the end of history before dispatch.
+        # It can still be there when a different worker resumes the run.
+        return filtered, bool(history and isinstance(history[-1], InputItem))
+    if (items := tracker.snapshot_pending_input(filtered.input)) is None:
+        return filtered, False
     return _dc.replace(filtered, input=items), True
 
 
@@ -3073,11 +3075,13 @@ def _prepare_model_attempt(
     """Validate the actual request after hooks, including on retries."""
     items = items if isinstance(items, list) else list(items)
     if (turn_steering is not None or pending_input) and isinstance(
-        model, openai_responses.OpenAIResponsesModel
+        model,
+        (openai_responses.OpenAIResponsesModel, openai_chatcompletions.OpenAIChatCompletionsModel),
     ):
         settings = _snapshot_request_settings(settings)
-        if pending_input and _has_request_override(settings, {"input"}):
-            raise UserError("Remove the Responses input override before sending pending messages.")
+        field = "input" if isinstance(model, openai_responses.OpenAIResponsesModel) else "messages"
+        if pending_input and _has_request_override(settings, {field}):
+            raise UserError(f"Remove the {field} override before sending pending messages.")
     validate_run_settings(settings, items)
     if tracker is not None:
         tracker.validate_pending_approvals(items)
@@ -3400,7 +3404,7 @@ async def run_single_turn_streamed(
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
     filtered, pending_input = _snapshot_pending_input(
-        filtered, server_conversation_tracker, turn.live_input
+        filtered, server_conversation_tracker, streamed_result._model_input_items
     )
 
     async def rewind_model_request() -> None:
@@ -3765,7 +3769,7 @@ async def run_single_turn(
             prompt_cache_key_resolver=prompt_cache_key_resolver,
             steer=steer,
             model=turn.model,
-            live_input=turn.live_input,
+            input_history=generated_items,
             defer_llm_end_hooks=True,
             on_model_dispatch=on_model_dispatch,
             check_input=check_input,
@@ -3847,7 +3851,7 @@ async def get_new_response(
     on_model_dispatch: Callable[[], None] | None = None,
     steer: asyncio.Future[None] | None = None,
     model: Model | None = None,
-    live_input: bool = False,
+    input_history: list[RunItem] | None = None,
 ) -> ModelResponse:
     """Call the model and return the raw response, handling retries and hooks."""
     public_agent = bindings.public_agent
@@ -3938,7 +3942,7 @@ async def get_new_response(
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
     filtered, pending_input = _snapshot_pending_input(
-        filtered, server_conversation_tracker, live_input
+        filtered, server_conversation_tracker, input_history
     )
 
     async def rewind_model_request() -> None:

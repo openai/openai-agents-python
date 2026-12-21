@@ -268,8 +268,9 @@ def commit_server_response(
     processed_response: ProcessedResponse | None,
     current_turn: int,
     resuming: bool,
+    live_queue: bool = False,
 ) -> bool:
-    """Save a server response before local hooks or tools can fail on a resumed turn."""
+    """Save confirmed input or protected results before local hooks or tools can fail."""
     accepted_ids: set[str] = set()
     if admission_items:
         accepted_ids = discard_unaccepted_input(
@@ -282,16 +283,14 @@ def commit_server_response(
             [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
         )
 
-    if not accepted_ids:
+    # A live message can arrive during the request or a filter can omit it.
+    # Save any confirmed approval or patch result before running local hooks.
+    delivered = bool(model_response._accepted_tool_result_digests)
+    if not accepted_ids and not (delivered and (admission_items or live_queue)):
         if not resuming:
             return False
-        # Keep an ordinary step open so tools can stage input. A deferred batch
-        # can still deliver an approval or patch result that must not be resent.
-        delivered = bool(model_response._accepted_tool_result_digests)
-        protected = delivered and (
-            bool(admission_items)
-            or has_provider_history(run_state._original_input, generated_items)
-        )
+        # Keep an ordinary step open so tools can stage input.
+        protected = delivered and has_provider_history(run_state._original_input, generated_items)
         # Provider control or replay records may precede the confirming response.
         if not protected and not any(
             response.checkpoint_reason is not None

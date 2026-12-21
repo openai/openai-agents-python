@@ -380,8 +380,9 @@ class RunInputQueue:
     after the run stops to recover the messages. The queue is local to this process.
     ``RunState`` does not save it, and nested agent tools do not inherit it.
 
-    The runner raises ``UserError`` if a raw Responses ``input`` override would
-    replace a queued message. Remove the override before you retry.
+    The runner raises ``UserError`` if a raw request would replace a queued
+    message. Remove the ``input`` override for Responses or the ``messages``
+    override for Chat Completions before you retry.
     """
 
     def __init__(self) -> None:

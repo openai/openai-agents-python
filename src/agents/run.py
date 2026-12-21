@@ -1090,6 +1090,7 @@ class AgentRunner:
                         processed_response=processed_response,
                         current_turn=current_turn,
                         resuming=resuming_continuation,
+                        live_queue=input_queue is not None,
                     )
 
                 def _record_turn(

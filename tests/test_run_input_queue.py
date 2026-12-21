@@ -2641,6 +2641,143 @@ async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool, auto: bool)
     assert model.calls[2].input == [{"role": "user", "content": "Then report"}]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [False, True], ids=["withheld", "arrived_during_request"])
+async def test_accepted_approval_survives_a_failed_hook_with_live_input(late: bool) -> None:
+    from openai.types.responses import ResponseCompletedEvent
+    from openai.types.responses.response_output_item import McpApprovalRequest
+
+    from agents import MCPToolApprovalFunctionResult, MCPToolApprovalRequest
+    from agents.run import CallModelData, ModelInputData
+    from tests.models.test_model_retry import _hosted_mcp_tool
+
+    updates = RunInputQueue()
+    ask = McpApprovalRequest(
+        id="order",
+        type="mcp_approval_request",
+        server_label="server",
+        name="record",
+        arguments="{}",
+    )
+    response = ResponseCompletedEvent(
+        type="response.completed", sequence_number=0, response=get_response_obj([ask], "ask")
+    )
+
+    def confirm(call: ModelCall) -> ModelStep:
+        if late:
+            updates.steer("Then report")
+        return ModelStep(checkpoint_reason="pause", response_id="accepted")
+
+    model = ScriptedModel(
+        [
+            ModelStep.stream([response]),
+            ModelStep.respond(confirm),
+            [get_text_message("Done")],
+        ]
+    )
+
+    def approve(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
+        if not late:
+            updates.add_input("Then report")
+        return {"approve": True}
+
+    def omit_followup(data: CallModelData[Any]) -> ModelInputData:
+        data.model_data.input[:] = data.model_data.input[:1]
+        return data.model_data
+
+    class Fail(RunHooks[None]):
+        async def on_llm_end(
+            self, context: RunContextWrapper[None], agent: Agent[None], response: ModelResponse
+        ) -> None:
+            if response.response_id == "accepted":
+                raise UserError("Hook failed")
+
+    tool = _hosted_mcp_tool("always")
+    tool.on_approval_request = approve
+    agent = Agent(name="Worker", model=model, tools=[tool])
+    result = Runner.run_streamed(
+        agent,
+        "Start",
+        auto_previous_response_id=True,
+        hooks=Fail(),
+        run_config=RunConfig(input_queue=updates, call_model_input_filter=omit_followup),
+    )
+    with pytest.raises(UserError, match="Hook failed"):
+        async for _ in result.stream_events():
+            pass
+    state = await RunState.from_string(agent, result.to_state().to_string())
+    config = RunConfig(input_queue=updates)
+    checkpoint = await Runner.run(agent, state, run_config=config)
+    assert checkpoint.checkpoint_reason == "pause" and len(model.calls) == 2
+    saved = await RunState.from_string(agent, checkpoint.to_state().to_string())
+    assert saved.pending_input == ([] if late else [{"role": "user", "content": "Then report"}])
+    assert updates.pending_input == (["Then report"] if late else [])
+    assert (await Runner.run(agent, saved, run_config=config)).final_output == "Done"
+    assert model.calls[2].previous_response_id == "accepted"
+    assert model.calls[2].input == [{"role": "user", "content": "Then report"}]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [False, True])
+async def test_raw_override_cannot_hide_a_followup_saved_in_local_history(chat: bool) -> None:
+    from agents import OpenAIChatCompletionsModel
+    from tests.models.test_openai_chatcompletions import _minimal_chat_completion
+
+    updates = RunInputQueue()
+    updates.add_input("Correction")
+    message: TResponseInputItem = {"role": "user", "content": "Correction"}
+    config = RunConfig(input_queue=updates)
+
+    class Session(SimpleListSession):
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            await super().add_items(items)
+            if items == [message]:
+                result.cancel(mode="after_turn")
+
+    session = Session()
+    agent = Agent(name="Worker", model=ScriptedModel([[get_text_message("First")]]))
+    result = Runner.run_streamed(agent, "Task", run_config=config, session=session, max_turns=2)
+    async for _ in result.stream_events():
+        pass
+    state = await RunState.from_string(agent, result.to_state().to_string())
+    assert not updates.pending_input and not state.pending_input
+    assert (await session.get_items()).count(message) == 1
+
+    field = "messages" if chat else "input"
+    sent = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content)[field])
+        body = (
+            _minimal_chat_completion("Done").model_dump()
+            if chat
+            else dict(
+                get_response_obj([get_text_message("Done")], "resp").model_dump(),
+                status="completed",
+            )
+        )
+        return httpx2.Response(200, json=body)
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    ) as client:
+        adapter = OpenAIChatCompletionsModel if chat else OpenAIResponsesModel
+        agent.model = adapter("offline", client)
+        agent.model_settings = ModelSettings(
+            extra_body={field: [{"role": "user", "content": "Old"}]}
+        )
+        with pytest.raises(UserError, match="override"):
+            await Runner.run(agent, state, run_config=config, session=session)
+        assert not sent and state.has_remaining_turns
+        agent.model_settings.extra_body = None
+        state = await RunState.from_string(agent, state.to_string())
+        done = await Runner.run(agent, state, run_config=config, session=session)
+        assert done.final_output == "Done" and not done.to_state().has_remaining_turns
+        assert len(sent) == 1 and sent[0].count(message) == 1
+        assert (await session.get_items()).count(message) == 1
+
+
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
