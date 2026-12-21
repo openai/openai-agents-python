@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import bz2
 import errno
+import gzip
 import io
 import os
 import queue
@@ -14,6 +16,7 @@ import tarfile
 import threading
 import time
 import uuid
+import zipfile
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
@@ -1191,6 +1194,107 @@ async def test_stream_into_exec_requires_completed_exit_status() -> None:
             cmd=["cat"], stream=io.BytesIO(b"synthetic"), error_path=Path("/workspace/file")
         )
     assert api.sock.closed
+
+
+@pytest.mark.asyncio
+async def test_docker_extract_zip_avoids_decoded_spill(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Record actual Docker framing while stubbing unrelated container filesystem commands.
+    api = _RecordingStreamAPI()
+    session = _make_streaming_session(api)
+
+    async def validate(path: Path, **_kwargs: object) -> Path:
+        return path
+
+    async def execute(*args: object, **kwargs: object) -> ExecResult:
+        return ExecResult(stdout=b"", stderr=b"", exit_code=0)
+
+    def reject_rollover(*args: object, **kwargs: object) -> None:
+        pytest.fail("Decoded ZIP content spilled to host disk.")
+
+    monkeypatch.setattr(session, "_validate_path_access", validate)
+    monkeypatch.setattr(session, "exec", execute)
+    monkeypatch.setattr(docker_sandbox, "_STREAM_SPOOL_MAX_SIZE", 32)
+    monkeypatch.setattr(docker_sandbox.tempfile.SpooledTemporaryFile, "rollover", reject_rollover)
+    payload = b"member data" * 64
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("member.txt", payload)
+    data.seek(0)
+    await session.extract(Path("/workspace/input.zip"), data, archive_limits=None)
+    assert api.sock.sent == data.getvalue() + payload
+    assert [cast("list[str]", call["cmd"])[4] for call in api.exec_create_calls] == [
+        str(len(data.getvalue())),
+        str(len(payload)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_docker_write_checks_gzip_integrity_before_framing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The recording transport exposes the framed length and bytes sent to Docker.
+    api = _RecordingStreamAPI()
+    session = _make_streaming_session(api)
+
+    async def validate(path: Path, **_kwargs: object) -> Path:
+        return path
+
+    monkeypatch.setattr(session, "_validate_path_access", validate)
+    path = Path("/workspace/file")
+    monkeypatch.setattr(docker_sandbox, "_STREAM_SPOOL_MAX_SIZE", 8)
+    payload = b"compressed upload" * 8
+    compressed = gzip.compress(payload)
+    damaged = bytearray(compressed)
+    damaged[-8] ^= 1  # Corrupt the trailer CRC.
+    with gzip.GzipFile(fileobj=io.BytesIO(damaged)) as stream:
+        with pytest.raises(WorkspaceArchiveWriteError) as exc_info:
+            await session.write(path, stream, user="user")
+    assert isinstance(exc_info.value.cause, gzip.BadGzipFile)
+    assert not api.exec_create_calls
+
+    with io.BufferedReader(gzip.GzipFile(fileobj=io.BytesIO(compressed))) as stream:
+        assert stream.read(3) == payload[:3]
+        await session.write(path, stream, user="user")
+    framed = cast("list[str]", api.exec_create_calls[0]["cmd"])
+    assert framed[4] == str(len(payload[3:]))
+    assert bytes(api.sock.sent) == payload[3:]
+
+
+@pytest.mark.asyncio
+async def test_docker_write_bounds_one_way_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A gzip reader reports seekability even on a pipe, whereas a bzip2 reader does not.
+    class OneWay(io.BytesIO):
+        def seekable(self) -> bool:
+            return False
+
+        def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+            raise io.UnsupportedOperation("Cannot rewind this source")
+
+    api = _RecordingStreamAPI()
+    session = _make_streaming_session(api)
+
+    async def validate(path: Path, **_kwargs: object) -> Path:
+        return path
+
+    monkeypatch.setattr(session, "_validate_path_access", validate)
+    monkeypatch.setattr(docker_sandbox, "_STREAM_SPOOL_MAX_SIZE", 8)
+    path = Path("/workspace/file")
+    with gzip.GzipFile(fileobj=OneWay(gzip.compress(b"123456789"))) as stream:
+        with pytest.raises(WorkspaceArchiveWriteError) as exc_info:
+            await session.write(path, stream, user="user")
+        assert isinstance(exc_info.value.cause, io.UnsupportedOperation)
+        assert not stream.closed
+    assert not api.exec_create_calls
+    with gzip.GzipFile(fileobj=OneWay(gzip.compress(b"12345678"))) as stream:
+        await session.write(path, stream, user="user")
+        assert not stream.closed
+    assert bytes(api.sock.sent) == b"12345678"
+
+    # Explicitly non-seekable readers have always supported uploads beyond the memory threshold.
+    api.sock = _RecordingStreamSocket()
+    with bz2.BZ2File(OneWay(bz2.compress(b"123456789"))) as decoder:
+        await session.write(path, decoder, user="user")
+    assert bytes(api.sock.sent) == b"123456789"
 
 
 @pytest.mark.asyncio

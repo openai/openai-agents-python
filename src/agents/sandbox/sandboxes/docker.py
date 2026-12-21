@@ -70,7 +70,7 @@ from ..session.pty_types import (
     resolve_pty_write_yield_time_ms,
 )
 from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
-from ..session.workspace_payloads import coerce_write_payload
+from ..session.workspace_payloads import coerce_write_payload, is_seekable_decoding_payload
 from ..snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ..types import ExecResult, ExposedPortEndpoint, User
 from ..util.blocking_io import run_blocking_workspace_io
@@ -110,11 +110,32 @@ _STREAM_SPOOL_MAX_SIZE = 16 * 1024 * 1024
 _DEFERRED_CLEANUP_TIMEOUT_S = 30.0
 
 
+def _measure_decoded_stream(stream: io.IOBase) -> tuple[int, io.IOBase, io.IOBase | None]:
+    # Read through EOF so decoder errors surface before starting the upload.
+    start = stream.tell()
+    # Even a seekable gzip reader can wrap a pipe. Keep small uploads in memory.
+    with io.BytesIO() as buffer:
+        while buffer.tell() <= _STREAM_SPOOL_MAX_SIZE:
+            chunk = stream.read(min(1024 * 1024, _STREAM_SPOOL_MAX_SIZE + 1 - buffer.tell()))
+            if not chunk:
+                buffered = io.BytesIO(buffer.getvalue())
+                return buffer.tell(), buffered, buffered
+            buffer.write(chunk)
+        length = buffer.tell()
+
+    while chunk := stream.read(1024 * 1024):
+        length += len(chunk)
+    if stream.seek(start) != start:
+        raise io.UnsupportedOperation("Could not rewind decoded upload")
+    return length, stream, None
+
+
 def _measure_stream(stream: io.IOBase) -> tuple[int, io.IOBase, io.IOBase | None]:
     """Return ``(length, readable_stream, spool_to_close)`` for a length-framed write.
 
-    Seekable streams are measured in place (and rewound); ``spool_to_close`` is
-    ``None``. Non-seekable streams (e.g. an HTTP response body or pipe) are copied
+    Seekable decoders are validated in bounded reads and replayed from memory or
+    the original stream. Other seekable streams are measured in place and rewound.
+    Non-seekable streams (e.g. an HTTP response body or pipe) are copied
     into a ``SpooledTemporaryFile`` — kept in memory up to
     ``_STREAM_SPOOL_MAX_SIZE``, spilled to disk beyond it — so the byte length can
     be determined without buffering the whole payload in RAM; the spool is returned
@@ -122,6 +143,9 @@ def _measure_stream(stream: io.IOBase) -> tuple[int, io.IOBase, io.IOBase | None
 
     Callers run this on the executor thread, never the event loop.
     """
+    if is_seekable_decoding_payload(stream):
+        return _measure_decoded_stream(stream)
+
     try:
         start = stream.tell()
         stream.seek(0, io.SEEK_END)
@@ -1014,9 +1038,7 @@ class DockerSandboxSession(BaseSandboxSession):
             assert container_client is not None
             api = container_client.api
 
-            # Measure/spool on this executor thread (never the event loop). A
-            # non-seekable stream is spooled to a SpooledTemporaryFile (bounded
-            # memory, then disk) rather than read whole into RAM.
+            # Measure and validate the payload on this executor thread, off the event loop.
             payload_length, read_stream, spool = _measure_stream(stream)
             try:
                 framed_cmd = [
