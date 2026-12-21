@@ -444,10 +444,19 @@ class OpenAIServerConversationTracker:
     def tracking_steered_task(self) -> bool:
         return bool(self._steered_original)
 
-    def withheld_original(self) -> dict[int, TResponseInputItem]:
+    def withheld_original(self, *, in_flight: bool = False) -> dict[int, TResponseInputItem]:
         if not self._steered_original or not self.remaining_initial_input:
             return {}
         withheld = {id(item) for item in self.remaining_initial_input}
+        if in_flight:
+            # Until a reply arrives, recover only occurrences absent from this request.
+            prepared = {id(source) for _, source, _ in self.prepared_item_sources.values()}
+            for item, source, _ in self.delivered_item_sources.values():
+                if id(source) not in prepared and item.get("type") == "mcp_approval_response":
+                    # A hook created an approval without a source. Any omitted task
+                    # item could have authorized it, so do not replay the task.
+                    return {}
+                withheld.discard(id(source))
         return {
             index: item for index, item in enumerate(self._steered_original) if id(item) in withheld
         }

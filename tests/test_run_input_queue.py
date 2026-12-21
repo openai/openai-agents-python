@@ -3132,6 +3132,70 @@ async def test_busy_socket_keeps_the_checked_input(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize("send_approval", [False, True])
+async def test_replacement_timeout_keeps_only_omitted_originals(send_approval: bool) -> None:
+    from openai import APITimeoutError
+
+    task: TResponseInputItem = {"role": "user", "content": "Summarize"}
+    correction: TResponseInputItem = {"role": "user", "content": "Use June"}
+    approval: TResponseInputItem = {
+        "type": "mcp_approval_response",
+        "approval_request_id": "req",
+        "approve": True,
+    }
+    sent = []
+    updates = RunInputQueue()
+
+    class OmitTask(RunHooks[None]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[None],
+            agent: Agent[None],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            del input_items[0]
+            if send_approval:
+                decision = cast(dict[str, Any], input_items[0])
+                decision.clear()
+                decision.update(approval)
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content))
+        if len(sent) == 1:
+            raise httpx2.ReadTimeout("Lost reply", request=request)
+        response = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+        return httpx2.Response(200, json=dict(response, status="completed"))
+
+    async with AsyncOpenAI(
+        api_key="offline",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)),
+    ) as client:
+        agent = Agent(name="Worker", model=OpenAIResponsesModel("offline", client))
+        result = Runner.run_streamed(
+            agent,
+            [task, {"role": "user", "content": "Approve"}] if send_approval else [task],
+            hooks=OmitTask(),
+            run_config=RunConfig(input_queue=updates),
+            previous_response_id="parent",
+            max_turns=2,
+        )
+        updates.steer("Use June")
+        with pytest.raises(APITimeoutError):
+            async for _ in result.stream_events():
+                pass
+        assert sent[0]["input"] == ([approval, correction] if send_approval else [correction])
+        state = await RunState.from_string(agent, result.to_state().to_string())
+        assert state.pending_input == [task, correction]
+        assert (await Runner.run(agent, state)).final_output == "Done"
+    assert len(sent) == 2
+    assert sent[1]["previous_response_id"] == "parent"
+    assert sent[1]["input"] == [task, correction]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["direct", "task", "correction", "appended"])
 async def test_lost_first_reply_does_not_resend_a_hosted_approval(source: str) -> None:
     from openai import APITimeoutError

@@ -1528,7 +1528,10 @@ async def start_streaming(
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
         def _commit_model_turn() -> None:
-            streamed_result._withheld_original.clear()
+            if server_conversation_tracker is not None:
+                streamed_result._withheld_original = server_conversation_tracker.withheld_original(
+                    in_flight=True
+                )
             streamed_result.current_turn = current_turn
             if run_state is not None and _has_output_guardrails(current_agent, run_config):
                 run_state._current_turn = current_turn
