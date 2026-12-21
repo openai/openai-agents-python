@@ -1120,7 +1120,7 @@ class RealtimeSession(RealtimeModelListener):
 
     async def approve_tool_call(self, call_id: str, *, always: bool = False) -> None:
         """Approve a pending tool call and resume execution."""
-        if self._closing or self._closed:
+        if self._closing or self._closed or self._model_stream_ended:
             return
 
         pending = self._pending_tool_calls.get(call_id)
@@ -1313,6 +1313,7 @@ class RealtimeSession(RealtimeModelListener):
             return
 
         tool_context: ToolContext[Any] | None = None
+        keep_reserved_until_close = False
         try:
             if pending_output is not None:
                 await self._send_tool_output_completion(pending_output)
@@ -1370,6 +1371,10 @@ class RealtimeSession(RealtimeModelListener):
                 if approval_status is None:
                     return
 
+                # Guardrails can yield while the shared approval changes, even on redelivery.
+                used_per_call_approval = self._context_wrapper._has_per_call_approval(
+                    approval_item, event.call_id
+                )
                 self._context_wrapper._mark_tool_invocation_executed(
                     approval_item.raw_item,
                     tool_lookup_key=approval_item.tool_lookup_key,
@@ -1391,6 +1396,11 @@ class RealtimeSession(RealtimeModelListener):
                         )
                     )
                     mark_completed = True
+                    return
+
+                if self._model_stream_ended and used_per_call_approval:
+                    # A queued duplicate must still see the reservation when no output will follow.
+                    keep_reserved_until_close = True
                     return
 
                 await self._put_event(
@@ -1534,7 +1544,8 @@ class RealtimeSession(RealtimeModelListener):
         finally:
             if tool_context is not None:
                 tool_context._function_tool_arguments = None
-            self._finish_tool_call(event.call_id, mark_completed=mark_completed)
+            if not keep_reserved_until_close:
+                self._finish_tool_call(event.call_id, mark_completed=mark_completed)
 
     def _begin_tool_call(
         self,
