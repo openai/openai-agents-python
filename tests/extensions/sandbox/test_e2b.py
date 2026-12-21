@@ -2734,6 +2734,53 @@ async def test_e2b_stop_finish_rejects_recursive_close(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("context_exit", [False, True], ids=["stop", "context-exit"])
+async def test_e2b_stop_finish_can_await_shutdown_child(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, context_exit: bool
+) -> None:
+    saved = asyncio.Event()
+    deleting = asyncio.Event()
+    finished = asyncio.Event()
+    sandbox = _FakeE2BSandbox()
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.op == "stop" and event.phase == "finish":
+            assert await inner.state.snapshot.restorable()
+            saved.set()
+            await deleting.wait()
+            assert sandbox.kill_calls == 0
+            await asyncio.gather(inner.shutdown())
+            assert sandbox.kill_calls == 1
+            finished.set()
+
+    client, session = await _create_e2b_session(
+        monkeypatch,
+        sandbox,
+        snapshot=LocalSnapshotSpec(base_path=tmp_path),
+        instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
+    )
+    archive = _FakeE2BResult(stdout=base64.b64encode(_tar_bytes()).decode())
+
+    async def checkpoint() -> None:
+        if context_exit:
+            async with session:
+                sandbox.commands.next_result = archive
+        else:
+            await session.start()
+            sandbox.commands.next_result = archive
+            await session.stop()
+
+    async def delete() -> None:
+        await saved.wait()
+        deleting.set()
+        await client.delete(session)
+        assert finished.is_set()
+
+    await asyncio.wait_for(asyncio.gather(checkpoint(), delete()), timeout=5)
+    assert sandbox.kill_calls == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["direct", "gather", "checkpoint"])
 async def test_e2b_shutdown_callback_shares_close_with_awaited_cleanup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
@@ -3094,6 +3141,54 @@ class _AutoResumingSandbox(_FakeE2BSandbox):
     async def is_running(self, request_timeout: float | None = None) -> bool:
         self.paused = False
         return True
+
+
+@pytest.mark.asyncio
+async def test_e2b_stop_finish_child_cannot_pause_a_restarted_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    child: asyncio.Task[None] | None = None
+    paused_during_hook: list[bool] = []
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        nonlocal child
+        if event.op == "stop" and event.phase == "finish" and child is None:
+            # Use the captured wrapper so a nested notification could outlive this callback.
+            child = asyncio.create_task(session.shutdown())
+            child.add_done_callback(lambda _: started.set())
+            await started.wait()
+        elif event.op == "shutdown" and event.phase == "start" and asyncio.current_task() is child:
+            started.set()
+            await resume.wait()
+
+    _, session = await _create_e2b_session(
+        monkeypatch,
+        sandbox,
+        pause_on_exit=True,
+        instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
+    )
+
+    async def flush() -> None:
+        assert child is not None
+        resume.set()
+        await child
+        paused_during_hook.append(sandbox.paused)
+
+    async def restart_and_close() -> None:
+        await session.start()
+        await session.stop()
+        await session.start()
+        await session.exec("true", shell=False)
+        assert not sandbox.paused
+        session.register_pre_stop_hook(flush)
+        await session.aclose()
+
+    await asyncio.wait_for(restart_and_close(), timeout=5)
+    assert paused_during_hook == [False]
+    assert sandbox.paused
 
 
 @pytest.mark.asyncio
@@ -3721,11 +3816,13 @@ async def test_e2b_delete_retries_failed_shutdown(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["start", "cancel-start", "stop", "stop-child"])
+@pytest.mark.parametrize(
+    "operation", ["start", "cancel-start", "stop", "stop-child", "stop-shutdown"]
+)
 async def test_e2b_delete_waits_for_public_lifecycle_event(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, operation: str
 ) -> None:
-    saving = operation in ("stop", "stop-child")
+    saving = operation.startswith("stop")
     cancel = operation == "cancel-start"
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -3735,9 +3832,9 @@ async def test_e2b_delete_waits_for_public_lifecycle_event(
     async def observe(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
         nonlocal child
         if event.op == ("stop" if saving else "start") and event.phase == "start":
-            if operation == "stop-child":
-                # The spawned delete inherits the callback context but must wait for persistence.
-                child = asyncio.create_task(delete())
+            if operation in ("stop-child", "stop-shutdown"):
+                # A child started before persistence must still wait for the checkpoint.
+                child = asyncio.create_task(cleanup(session))
             entered.set()
             await release.wait()
 
@@ -3750,9 +3847,12 @@ async def test_e2b_delete_waits_for_public_lifecycle_event(
         instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
     )
 
-    async def delete() -> None:
+    async def cleanup(target: BaseSandboxSession) -> None:
         deleting.set()
-        await client.delete(session)
+        if operation == "stop-shutdown":
+            await target.shutdown()
+        else:
+            await client.delete(session)
 
     if saving:
         await session.start()
@@ -3762,7 +3862,7 @@ async def test_e2b_delete_waits_for_public_lifecycle_event(
     pending = asyncio.create_task(session.stop() if saving else session.start())
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        deletion = child if child is not None else asyncio.create_task(delete())
+        deletion = child if child is not None else asyncio.create_task(cleanup(session))
         await deleting.wait()
         released_during_notification = sandbox.pause_calls + sandbox.kill_calls
         if cancel:

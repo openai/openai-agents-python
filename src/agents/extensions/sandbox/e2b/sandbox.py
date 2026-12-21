@@ -727,6 +727,9 @@ class _CleanupTarget:
     restore_generation: int
 
 
+_CleanupPhase = Literal["stop", "stop_finish", "shutdown"]
+
+
 class _E2BCloseLock(asyncio.Lock):
     """Serialize cleanup while allowing inline callbacks to share the current close."""
 
@@ -738,7 +741,7 @@ class _E2BCloseLock(asyncio.Lock):
         super().__init__()
         self._lifecycle_lock = lifecycle_lock
         self._reservations: dict[asyncio.Lock, object] = {}
-        self._cleanup_steps: dict[object, Literal["stop", "shutdown"]] = {}
+        self._cleanup_steps: dict[object, _CleanupPhase] = {}
 
     def check_reentry(self, lock: asyncio.Lock | None = None) -> None:
         # Cleanup takes the lifecycle lock before the export lock. A callback holding
@@ -762,7 +765,7 @@ class _E2BCloseLock(asyncio.Lock):
                 _inline_operations.reset(token)
                 del self._reservations[lock]
 
-    def in_cleanup(self, operation: Literal["stop", "shutdown"] | None = None) -> bool:
+    def in_cleanup(self, operation: _CleanupPhase | None = None) -> bool:
         # An inline checkpoint can run inside a shutdown notification.
         return any(
             identity in _inline_operations.get() and (operation is None or operation == step)
@@ -775,7 +778,13 @@ class _E2BCloseLock(asyncio.Lock):
             raise RuntimeError("Cannot make a recursive aclose() call during E2B cleanup.")
 
     def owns_close(self, *, shutdown: bool = False) -> bool:
-        return self.owner is asyncio.current_task() or (shutdown and self.in_cleanup("shutdown"))
+        # A stop callback can share its target with shutdown only after persistence settles.
+        if self.owner is asyncio.current_task():
+            return True
+        return shutdown and (
+            self.in_cleanup("shutdown")
+            or (self.in_cleanup("stop_finish") and not self.in_cleanup("stop"))
+        )
 
     def target(self, *, shutdown: bool = False) -> _CleanupTarget:
         self.check_reentry()
@@ -802,16 +811,19 @@ class _E2BCloseLock(asyncio.Lock):
         super().release()
 
     @asynccontextmanager
-    async def cleanup_scope(self, operation: Literal["stop", "shutdown"]) -> AsyncIterator[None]:
+    async def cleanup_scope(self, operation: Literal["stop", "shutdown"]) -> AsyncIterator[object]:
         async with self if not self.owns_close() else nullcontext():
             identity = object()
             self._cleanup_steps[identity] = operation
             token = _inline_operations.set((*_inline_operations.get(), identity))
             try:
-                yield
+                yield identity
             finally:
                 _inline_operations.reset(token)
                 del self._cleanup_steps[identity]
+
+    def finish_stop(self, identity: object) -> None:
+        self._cleanup_steps[identity] = "stop_finish"
 
 
 class E2BSandboxSession(BaseSandboxSession):
@@ -2121,14 +2133,25 @@ class _E2BSandboxSessionWrapper(SandboxSession):
 
     async def stop(self) -> None:
         lock = cast(E2BSandboxSession, self._inner)._close_lock
-        async with lock.cleanup_scope("stop"):
-            await super().stop()
+        async with lock.cleanup_scope("stop") as step:
+            await self._annotate(op="stop", start_data=None, run=lambda: self._stop_inner(step))
+
+    @redact_mount_error_data
+    async def _stop_inner(self, step: object) -> None:
+        inner = cast(E2BSandboxSession, self._inner)
+        try:
+            await inner.stop()
+        finally:
+            # Both successful and failed stops emit finish events after persistence returns.
+            inner._close_lock.finish_stop(step)
 
     async def shutdown(self) -> None:
         inner = cast(E2BSandboxSession, self._inner)
         lock = inner._close_lock
-        if lock.in_cleanup("shutdown"):
-            # A callback using the wrapper must not emit the same event recursively.
+        if lock.in_cleanup("shutdown") or (
+            not lock.owns_close() and lock.owns_close(shutdown=True)
+        ):
+            # Capture the lending close's target before a nested notification can outlive it.
             await inner.shutdown()
             return
         async with lock.cleanup_scope("shutdown"):
