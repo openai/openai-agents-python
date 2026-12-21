@@ -21,6 +21,7 @@ from openai.types.responses import (
     ResponseToolSearchOutputItem,
 )
 from openai.types.responses.response_reasoning_item import ResponseReasoningItem, Summary
+from openai.types.responses.tool import Mcp
 
 from agents import (
     Agent,
@@ -2890,11 +2891,16 @@ async def test_resumed_handoff_preserves_search_pairing_across_in_place_edits(
         "copy_output",
         "distinct",
         "intact_prefix",
+        "intact_mcp",
         "ambiguous",
         "mixed",
         "same_query_named",
         "same_query_identified",
         "same_query_ambiguous",
+        "intact_empty",
+        "intact_collision",
+        "intact_partial_collision",
+        "intact_explicit_collision",
         "redacted_collision",
         "dropped_collision",
         "rebuilt_collision",
@@ -2910,7 +2916,8 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
         return "confirmed"
 
     same_query = mode.startswith("same_query_")
-    redact_selected = mode in ("redacted_collision", "dropped_collision")
+    intact = mode.startswith("intact_")
+    collision = mode.endswith("_collision")
 
     def select_first(data: HandoffInputData) -> HandoffInputData:
         prefix = []
@@ -2936,23 +2943,27 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
                     payload.pop("id")
                     item.raw_item = payload
                 selected_id = None if mode in ("earlier", "rebuilt_earlier") else output.id
+                if mode == "intact_explicit_collision" and item_id == call.id:
+                    selected.append(item)
+                if intact and item_id == selected_id:
+                    # A model-only selection leaves both original results in the prefix.
+                    prefix.append(item)
                 if isinstance(item, ToolSearchOutputItem) and item_id is not None:
                     if mode == "dropped_collision" and item_id == "excluded_output":
                         # Keep both requests but remove the other result entirely.
                         continue
-                    if mode == "rebuilt_collision" or (redact_selected and item_id == selected_id):
-                        payload["tools"] = []
+                    if collision and (mode == "rebuilt_collision" or item_id == selected_id):
+                        payload["tools"] = payload["tools"][1:]
                         payload.pop("id")
                         item = dataclasses.replace(item, raw_item=payload)
                 if isinstance(item, ToolSearchOutputItem) and (
                     item_id == selected_id or (mode == "multiple" and item_id == "excluded_output")
                 ):
-                    if mode == "intact_prefix":
-                        # The filter can select a rebuilt result without editing the prefix.
-                        prefix.append(item)
                     if mode in (
                         "distinct",
                         "intact_prefix",
+                        "intact_mcp",
+                        "intact_empty",
                         "ambiguous",
                         "mixed",
                         "rebuilt_earlier",
@@ -2969,9 +2980,17 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
     target = Agent(name="target", model=target_model)
     call, output = _completed_search("named" if mode in ("mixed", "same_query_named") else None)
     second_output = output.model_copy(update={"id": "excluded_output", "call_id": None})
-    if redact_selected or mode == "rebuilt_collision":
+    if collision:
         output.tools = [FunctionTool(name="private_tool", type="function")]
-    if mode in ("distinct", "intact_prefix", "rebuilt_earlier"):
+    if mode == "intact_mcp":
+        output.tools = [Mcp(type="mcp", server_label="catalog", defer_loading=True)]
+    if mode == "intact_partial_collision":
+        second_output.tools = [FunctionTool(name="shared", type="function")]
+        output.tools.extend(second_output.tools)
+    if mode in ("distinct", "intact_prefix"):
+        # Retain a tool that the other result cannot supply by redaction.
+        output.tools = [FunctionTool(name="profile", type="function")]
+    if mode in ("distinct", "intact_prefix", "intact_empty", "rebuilt_earlier"):
         second_output.tools = [FunctionTool(name="other", type="function")]
     source = Agent(
         name="source",
@@ -3019,11 +3038,7 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
         model=ScriptedModel([[get_handoff_tool_call(source, call_id="first")]]),
         handoffs=[handoff(source, input_filter=earlier_filter)],
     )
-    session = (
-        SimpleListSession()
-        if redact_selected or mode in ("rebuilt_collision", "intact_prefix")
-        else None
-    )
+    session = SimpleListSession() if intact or collision else None
     state = (await Runner.run(starter, "start", session=session)).to_state()
     if mode == "legacy":
         state = await _restore_legacy_handoff(starter, state)
@@ -3055,6 +3070,9 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
             "ambiguous",
             "mixed",
             "same_query_ambiguous",
+            "intact_empty",
+            "intact_collision",
+            "intact_partial_collision",
             "redacted_collision",
             "dropped_collision",
             "rebuilt_collision",
@@ -3072,12 +3090,18 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
             None,
             None,
             None if mode in ("copy_call", "same_query_named") else call.id,
-            None if mode in ("copy_output", "distinct", "intact_prefix") else output.id,
+            None if mode in ("copy_output", "distinct") or intact else output.id,
         ]
         if mode == "same_query_named":
             assert [item.get("call_id") for item in searches[-2:]] == ["named", "named"]
         assert searches[-2].get("arguments") == {"query": "profile"}
         assert searches[-1].get("type") == "tool_search_output"
+        if mode == "intact_explicit_collision":
+            assert searches[-1].get("tools") == []
+        if mode == "intact_mcp":
+            assert searches[-1].get("tools") == [
+                {"type": "mcp", "server_label": "catalog", "defer_loading": True}
+            ]
 
 
 @pytest.mark.parametrize(

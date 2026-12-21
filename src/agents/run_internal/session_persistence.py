@@ -18,7 +18,11 @@ from typing import Any, cast
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 
 from .. import _debug
-from .._tool_identity import get_hosted_mcp_approval_request_identity
+from .._tool_identity import (
+    get_hosted_mcp_approval_request_identity,
+    get_mapping_or_attr,
+    get_tool_call_name,
+)
 from .._tool_invocation import tool_output_identity
 from ..agent import Agent
 from ..exceptions import UserError
@@ -863,6 +867,22 @@ def _handoff_search_selection(
     by_identity: dict[str, int] = {}
     by_content: dict[tuple[int, str], set[int]] = {}
 
+    def tool_keys(item: ToolSearchOutputItem) -> set[tuple[str, str | None]]:
+        tools = get_mapping_or_attr(item.raw_item, "tools")
+        if not isinstance(tools, (list, tuple)):
+            return set()
+        keys: set[tuple[str, str | None]] = set()
+        for tool in tools:
+            kind = get_mapping_or_attr(tool, "type")
+            # Hosted MCP definitions use a server label instead of a tool name.
+            name = (
+                get_mapping_or_attr(tool, "server_label")
+                if kind == "mcp"
+                else get_tool_call_name(tool)
+            )
+            keys.add((kind, name))
+        return keys
+
     def content(item: _SearchItem) -> tuple[int, str] | None:
         # A rebuilt item can lose both IDs but still carry its originating agent.
         signature = fingerprint_input_item(
@@ -938,6 +958,7 @@ def _handoff_search_selection(
         if (index in rebuilt or index in selected) and len(matches) == 1
         for source in matches
     )
+
     # Match replacements to individual originals before using filtered order.
     # A model-only replacement can also have its original in the unchanged prefix.
     replacements: dict[int, int] = {}
@@ -951,6 +972,19 @@ def _handoff_search_selection(
             if len(missing) > 1 or not missing.issubset(candidates[index]):
                 candidates[index] = set()
                 continue
+            if index in selected and len(candidates[index]) == 1:
+                # A filter can copy a result without removing it from the prefix. An
+                # exact match is ambiguous if another result could lose tools to produce it.
+                keys = tool_keys(item)
+                if any(
+                    other not in candidates[index]
+                    and isinstance(original, ToolSearchOutputItem)
+                    and original.agent is item.agent
+                    and keys.issubset(tool_keys(original))
+                    for other, original in originals.items()
+                ):
+                    candidates[index] = set()
+                    continue
         possible = candidates[index] - accounted
         if not possible and index in selected:
             possible = candidates[index] - selected_sources
