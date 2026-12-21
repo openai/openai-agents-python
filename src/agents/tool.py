@@ -12,6 +12,7 @@ import typing
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from types import FunctionType, UnionType
@@ -989,8 +990,11 @@ class _ResolvedComputer:
 
 _computer_cache: weakref.WeakKeyDictionary[
     ComputerTool[Any],
-    weakref.WeakKeyDictionary[RunContextWrapper[Any], _ResolvedComputer],
+    weakref.WeakKeyDictionary[RunContextWrapper[Any], _ResolvedComputer | asyncio.Event],
 ] = weakref.WeakKeyDictionary()
+_computer_initializations: ContextVar[tuple[asyncio.Event, ...]] = ContextVar(
+    "computer_initializations", default=()
+)
 _computer_initializer_map: weakref.WeakKeyDictionary[ComputerTool[Any], ComputerConfig] = (
     weakref.WeakKeyDictionary()
 )
@@ -1008,7 +1012,11 @@ async def resolve_computer(
         per_context = weakref.WeakKeyDictionary()
         _computer_cache[tool] = per_context
 
-    cached = per_context.get(run_context)
+    while isinstance(cached := per_context.get(run_context), asyncio.Event):
+        if cached in _computer_initializations.get():
+            raise UserError("A computer provider cannot wait on its own initialization.")
+        await cached.wait()
+
     if cached is not None:
         _track_resolved_computer(tool=tool, run_context=run_context, resolved=cached)
         return cached.computer
@@ -1033,12 +1041,21 @@ async def resolve_computer(
 
     if initializer is not None:
         _raise_if_stopped()
-        computer_candidate = initializer(run_context=run_context)
-        computer = (
-            await computer_candidate
-            if inspect.isawaitable(computer_candidate)
-            else computer_candidate
-        )
+        pending = asyncio.Event()
+        per_context[run_context] = pending
+        token = _computer_initializations.set((*_computer_initializations.get(), pending))
+        try:
+            computer_candidate = initializer(run_context=run_context)
+            computer = (
+                await computer_candidate
+                if inspect.isawaitable(computer_candidate)
+                else computer_candidate
+            )
+        finally:
+            _computer_initializations.reset(token)
+            del per_context[run_context]
+            # Waiters recheck the cache after this task publishes the result or exits on failure.
+            pending.set()
     else:
         computer = cast(ComputerLike, tool.computer)
 

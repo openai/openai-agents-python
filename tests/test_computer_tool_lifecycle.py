@@ -21,10 +21,11 @@ from agents import (
     RunContextWrapper,
     RunHooks,
     Runner,
+    UserError,
     dispose_resolved_computers,
     resolve_computer,
 )
-from agents.computer import Button, Computer, Environment
+from agents.computer import AsyncComputer, Button, Computer, Environment
 from agents.models.openai_responses import Converter
 from agents.testing import ScriptedModel
 
@@ -149,6 +150,86 @@ async def test_resolve_computer_per_run_context() -> None:
     assert counter == 3
     await dispose_resolved_computers(run_context=ctx_b)
     await dispose_resolved_computers(run_context=ctx_a)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "cancel_waiter", "cancel_creator", "failure"])
+async def test_concurrent_computer_resolution(outcome: str) -> None:
+    ctx = RunContextWrapper(context=None)
+    creating = asyncio.Event()
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    attempts = 0
+    disposed: list[FakeComputer] = []
+
+    async def create(*, run_context: RunContextWrapper[Any]) -> FakeComputer:
+        nonlocal attempts
+        attempts += 1
+        creating.set()
+        await release.wait()
+        if outcome == "failure" and attempts == 1:
+            raise RuntimeError("creation failed")
+        return FakeComputer()
+
+    def dispose(*, run_context: RunContextWrapper[Any], computer: FakeComputer) -> None:
+        disposed.append(computer)
+
+    tool = ComputerTool(computer=ComputerProvider(create=create, dispose=dispose))
+
+    async def wait_for_computer() -> Computer | AsyncComputer:
+        waiting.set()
+        return await resolve_computer(tool=tool, run_context=ctx)
+
+    creator = asyncio.create_task(resolve_computer(tool=tool, run_context=ctx))
+    await creating.wait()
+    waiter = asyncio.create_task(wait_for_computer())
+    try:
+        await waiting.wait()
+        assert attempts == 1
+        if outcome == "cancel_waiter":
+            waiter.cancel()
+        elif outcome == "cancel_creator":
+            creator.cancel()
+    finally:
+        release.set()
+        await asyncio.gather(creator, waiter, return_exceptions=True)
+
+    if outcome == "failure":
+        with pytest.raises(RuntimeError, match="creation failed"):
+            creator.result()
+    elif outcome == "cancel_creator":
+        assert creator.cancelled()
+    elif outcome == "cancel_waiter":
+        assert waiter.cancelled()
+    else:
+        assert creator.result() is waiter.result()
+
+    computer = creator.result() if waiter.cancelled() else waiter.result()
+    assert await resolve_computer(tool=tool, run_context=ctx) is computer
+    assert attempts == (2 if outcome in ("failure", "cancel_creator") else 1)
+    await dispose_resolved_computers(run_context=ctx)
+    await dispose_resolved_computers(run_context=ctx)
+    assert disposed == [computer]
+
+
+@pytest.mark.asyncio
+async def test_computer_provider_cannot_wait_on_its_own_initialization() -> None:
+    ctx = RunContextWrapper(context=None)
+
+    async def create(*, run_context: RunContextWrapper[Any]) -> FakeComputer:
+        nonlocal called
+        if not called:
+            called = True
+            # A delegated call would otherwise wait for the provider that is awaiting it.
+            await asyncio.create_task(resolve_computer(tool=tool, run_context=run_context))
+        return FakeComputer()
+
+    called = False
+    tool = ComputerTool(computer=create)
+    with pytest.raises(UserError, match="own initialization"):
+        await asyncio.wait_for(resolve_computer(tool=tool, run_context=ctx), timeout=5)
+    assert isinstance(await resolve_computer(tool=tool, run_context=ctx), FakeComputer)
+    await dispose_resolved_computers(run_context=ctx)
 
 
 @pytest.mark.asyncio
