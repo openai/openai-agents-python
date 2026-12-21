@@ -393,6 +393,60 @@ async def test_steer_supersedes_a_scheduled_retry(stream: bool, delay: int) -> N
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_steered_retry_on_a_busy_websocket_uses_one_turn(
+    stream: bool, persistent: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_persistent_reasoning import _NATIVE, _done_frames
+
+    updates = RunInputQueue()
+    final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    ws = DummyWSConnection(_done_frames([], dict(final, status="completed")))
+
+    async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
+        return ws
+
+    async with AsyncOpenAI(api_key="offline") as client:
+        model = OpenAIResponsesWSModel("offline", client)
+        monkeypatch.setattr(model, "_open_websocket_connection", connect)
+        # A shared WebSocket can reject a request before the adapter sends a frame.
+        lock = model._get_ws_request_lock()
+        await lock.acquire()
+
+        def retry(context: RetryPolicyContext) -> RetryDecision:
+            assert "request lock wait" in str(context.error) and not ws.sent_messages
+            lock.release()
+            updates.steer("Use new totals")
+            return RetryDecision(retry=True, delay=0)
+
+        agent = Agent(
+            name="Worker",
+            model=model,
+            model_settings=ModelSettings(
+                reasoning=_NATIVE if persistent else None,
+                extra_args={"timeout": httpx2.Timeout(None, pool=0.0)},
+                retry=ModelRetrySettings(max_retries=1, policy=retry),
+            ),
+        )
+        try:
+            result = await _run(agent, updates, stream, max_turns=1)
+        finally:
+            if lock.locked():
+                lock.release()
+            await model.close()
+
+    assert result.final_output == "Done" and not updates.pending_input
+    assert len(ws.sent_messages) == result.context_wrapper.usage.requests == 1
+    assert ws.sent_messages[0]["input"] == [
+        {"role": "user", "content": "Check"},
+        {"role": "user", "content": "Use new totals"},
+    ]
+    assert not result.to_state().has_remaining_turns
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("delay", [0, 1])
 async def test_steered_retry_of_a_locally_rejected_renewal_keeps_the_last_turn(
     stream: bool, delay: int
@@ -1767,6 +1821,49 @@ async def test_update_follows_handoff_but_stays_out_of_nested_tools() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream_child", [False, True])
+@pytest.mark.parametrize("explicit_queue", [False, True])
+async def test_nested_tool_does_not_inherit_a_queue_added_during_input_setup(
+    stream_child: bool, explicit_queue: bool
+) -> None:
+    config = RunConfig()
+    replacement = RunInputQueue()
+    replacement.add_input("For the next parent")
+    child_queue = RunInputQueue()
+    if explicit_queue:
+        child_queue.add_input("For the child")
+
+    async def build(_: Any) -> str:
+        asyncio.get_running_loop().call_soon(setattr, config, "input_queue", replacement)
+        await asyncio.sleep(0)
+        return "Child task"
+
+    child_model = ScriptedModel([[get_text_message("First")], [get_text_message("Second")]])
+    child = Agent(name="Child", model=child_model).as_tool(
+        "child",
+        "Ask the child",
+        input_builder=build,
+        on_stream=(lambda _: None) if stream_child else None,
+        run_config=RunConfig(input_queue=child_queue) if explicit_queue else None,
+    )
+    parent = Agent(
+        name="Parent",
+        tools=[child],
+        model=ScriptedModel([[get_function_tool_call("child", '{"input":"Check"}', "child")]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    result = await Runner.run(parent, "Start", run_config=config)
+    assert result.final_output == ("Second" if explicit_queue else "First")
+    assert len(child_model.calls) == (2 if explicit_queue else 1)
+    assert [
+        item.get("content") for item in child_model.calls[-1].input if item.get("role") == "user"
+    ] == (["Child task", "For the child"] if explicit_queue else ["Child task"])
+    assert not child_queue.pending_input
+    assert config.input_queue is replacement
+    assert replacement.take_pending_input() == ["For the next parent"]
+
+
+@pytest.mark.asyncio
 async def test_queue_has_one_active_consumer_and_releases_on_cancellation() -> None:
     updates = RunInputQueue()
     started = asyncio.Event()
@@ -2421,7 +2518,10 @@ async def test_steer_abandons_open_websocket_and_resends_only_pending_input(
 
 
 @pytest.mark.asyncio
-async def test_steered_first_request_keeps_initial_input_across_guardrail_retry() -> None:
+@pytest.mark.parametrize("stream", [False, True])
+async def test_steered_first_request_keeps_initial_input_across_guardrail_retry(
+    stream: bool,
+) -> None:
     updates = RunInputQueue()
     allow = False
 
@@ -2449,15 +2549,88 @@ async def test_steered_first_request_keeps_initial_input_across_guardrail_retry(
         async for _ in result.stream_events():
             pass
     assert updates.pending_input == ["Revised"] and not result.raw_responses
+    assert result.to_input_list() == [{"role": "user", "content": "Check"}]
     state = await RunState.from_string(agent, result.to_state().to_string())
     allow = True
-    finished = await _run(agent, updates, False, state)
+    finished = await _run(agent, updates, stream, state)
     assert finished.final_output == "Done" and not updates.pending_input
     assert model.calls[-1].previous_response_id == "resp_parent"
     assert model.calls[-1].input == [
         {"role": "user", "content": "Check"},
         {"role": "user", "content": "Revised"},
     ]
+    assert finished.to_input_list()[:-1] == model.calls[-1].input
+    assert [item.output.tripwire_triggered for item in finished.input_guardrail_results] == [
+        False,
+        True,
+        False,
+    ]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", [False, True], ids=["direct", "filtered-live"])
+async def test_lost_first_reply_does_not_resend_a_hosted_approval(live: bool) -> None:
+    from openai import APITimeoutError
+
+    from agents.run import CallModelData, ModelInputData
+
+    approval: TResponseInputItem = {
+        "type": "mcp_approval_response",
+        "approval_request_id": "req",
+        "approve": True,
+    }
+    sent: list[list[TResponseInputItem]] = []
+    updates = RunInputQueue()
+
+    def forward(data: CallModelData[Any]) -> ModelInputData:
+        if len(data.model_data.input) == 1:
+            return data.model_data
+        return ModelInputData(
+            input=[
+                approval if item.get("content") == "Approve" else item
+                for item in data.model_data.input
+            ],
+            instructions=data.model_data.instructions,
+        )
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        # Count approvals on the wire even when the provider's reply never arrives.
+        sent.append(json.loads(request.content)["input"])
+        if len(sent) <= 2:
+            raise httpx2.ReadTimeout("Lost reply", request=request)
+        response = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+        return httpx2.Response(200, json=dict(response, status="completed"))
+
+    async with AsyncOpenAI(
+        api_key="offline",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)),
+    ) as client:
+        agent = Agent(name="Worker", model=OpenAIResponsesModel("offline", client))
+        config = RunConfig(input_queue=updates, call_model_input_filter=forward) if live else None
+        failed = Runner.run_streamed(
+            agent,
+            "Approve" if live else [approval],
+            previous_response_id="resp_parent",
+            run_config=config,
+        )
+        if live:
+            # Supersede safe input before dispatch. The replacement carries an approval.
+            updates.steer("Then report")
+        with pytest.raises(APITimeoutError):
+            async for _ in failed.stream_events():
+                pass
+        state = await RunState.from_string(agent, failed.to_state().to_string())
+        with pytest.raises(APITimeoutError):
+            await Runner.run(agent, state, run_config=config)
+        result = await Runner.run(
+            agent, await RunState.from_string(agent, state.to_string()), run_config=config
+        )
+
+    assert result.final_output == "Done"
+    pending = [{"role": "user", "content": "Then report"}] if live else []
+    assert sent == [[approval, *pending], pending, pending]
 
 
 @pytest.mark.asyncio

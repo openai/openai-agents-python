@@ -766,6 +766,7 @@ class RunResultStreaming(RunResultBase):
     run_loop_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _input_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _initial_input_guardrails_pending: bool = field(default=False, init=False, repr=False)
+    _steered_initial_input: bool = field(default=False, init=False, repr=False)
     _triggered_input_guardrail_result: InputGuardrailResult | None = field(default=None, repr=False)
     _output_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _live_output_unverified: bool = field(default=False, init=False, repr=False)
@@ -1514,6 +1515,11 @@ class RunResultStreaming(RunResultBase):
         if self._initial_input_guardrails_pending:
             # Resume skips the original input checks. Only close this detached snapshot.
             state._terminal_unrecoverable = True
+        if self._steered_initial_input and state.has_remaining_turns:
+            # Server-backed resumes treat original input as sent. Only an explicit steer
+            # before the next dispatch tells us to stage the task for delivery again.
+            state._pending_input[:0] = ItemHelpers.input_to_new_input_list(state._original_input)
+            state._original_input = []
         if self._live_output_unverified and self._state is not None:
             # The stream can expose a candidate before its guardrails finish. A detached
             # snapshot resumes from the admitted input, not the unverified answer.

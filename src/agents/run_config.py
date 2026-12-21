@@ -425,6 +425,10 @@ class RunInputQueue:
         Use ``updates.add_input(text)`` to queue the replacement and any messages you
         want to keep before resuming with the same queue.
 
+        If steering interrupted the first request in a stored response chain,
+        ``state.pending_input`` may contain the original task. Keep it there when
+        you replace the rejected message.
+
         To transfer messages to a paused ``RunState`` instead, call ``state.add_input(text)``
         for each returned string. Keep the list until you save the state.
         """

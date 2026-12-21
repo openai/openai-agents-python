@@ -1527,6 +1527,7 @@ async def start_streaming(
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
         def _commit_model_turn() -> None:
+            streamed_result._steered_initial_input = False
             streamed_result.current_turn = current_turn
             if run_state is not None and _has_output_guardrails(current_agent, run_config):
                 run_state._current_turn = current_turn
@@ -2452,6 +2453,11 @@ async def start_streaming(
                     if run_state is not None:
                         run_state._current_turn = current_turn
                     await _wait_for_streamed_input_checks(streamed_result)
+                    streamed_result._steered_initial_input = (
+                        server_conversation_tracker is not None
+                        and not is_resumed_state
+                        and not streamed_result.raw_responses
+                    )
                     pending_server_items = None
                     should_run_agent_start_hooks = False
                     if run_state is not None:
@@ -3031,18 +3037,21 @@ def _model_attempt_input(
     items: list[TResponseInputItem],
     settings: ModelSettings,
     on_model_dispatch: Callable[[], None] | None,
+    turn_steering: _TurnSteering | None,
 ) -> list[TResponseInputItem]:
     """Validate the actual request after hooks, including on retries."""
     items = items if isinstance(items, list) else list(items)
     validate_run_settings(settings, items)
+    if turn_steering is not None:
+        on_model_dispatch = turn_steering.dispatch
     if on_model_dispatch is not None:
-        # Only the native adapters validate the fully converted persistent request
-        # before dispatch. A rejected renewal must leave the last turn available.
+        # Native adapters can reject a renewal or wait for a socket before sending.
+        # Charge the turn and any steered attempt only once dispatch starts.
         native = type(model) in (
             openai_responses.OpenAIResponsesModel,
             openai_responses.OpenAIResponsesWSModel,
         )
-        if native and has_persistent_reasoning(settings):
+        if native and (turn_steering is not None or has_persistent_reasoning(settings)):
             defer_model_dispatch(model, on_model_dispatch)
         else:
             on_model_dispatch()
@@ -3359,8 +3368,6 @@ async def run_single_turn_streamed(
     stream_failed_retry_attempts: list[int] = [0]
     reported_usage: dict[int, Usage] = {}
     turn_steering = _TurnSteering(get_steer, on_model_dispatch) if steer is not None else None
-    if turn_steering is not None:
-        on_model_dispatch = turn_steering.dispatch
 
     compaction_input_digests = prepare_compaction_model_input(
         session, context_wrapper, filtered.input, model_settings
@@ -3372,7 +3379,9 @@ async def run_single_turn_streamed(
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
         return model.stream_response(
             filtered.instructions,
-            _model_attempt_input(model, filtered.input, model_settings, on_model_dispatch),
+            _model_attempt_input(
+                model, filtered.input, model_settings, on_model_dispatch, turn_steering
+            ),
             model_settings,
             all_tools,
             output_schema,
@@ -3894,8 +3903,6 @@ async def get_new_response(
     )
     reported_usage: dict[int, Usage] = {}
     turn_steering = _TurnSteering(get_steer, on_model_dispatch) if steer is not None else None
-    if turn_steering is not None:
-        on_model_dispatch = turn_steering.dispatch
     with (
         model_run_context(tool_use_tracker),
         record_failed_attempt_usage_on_error(context_wrapper.usage, reported_usage),
@@ -3905,7 +3912,7 @@ async def get_new_response(
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
                 input=_model_attempt_input(
-                    model, filtered.input, model_settings, on_model_dispatch
+                    model, filtered.input, model_settings, on_model_dispatch, turn_steering
                 ),
                 model_settings=model_settings,
                 tools=all_tools,
