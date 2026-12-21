@@ -261,6 +261,7 @@ class _FakeDaytonaSandbox:
 
     async def stop(self) -> None:
         self.stop_calls += 1
+        self.state = "stopped"
 
     async def delete(self) -> None:
         self.delete_calls += 1
@@ -888,6 +889,7 @@ class TestDaytonaSandbox:
             session.state.workspace_root_ready = True
             state = client.deserialize_session_state(client.serialize_session_state(session.state))
             if restore:
+                state.sandbox_id = "original"
                 _FakeAsyncDaytona.get_error = RuntimeError("unavailable")
             resumed = await client.resume(state)
             # The provider fake has no archive transport. Keep the real startup selection.
@@ -898,6 +900,9 @@ class TestDaytonaSandbox:
                 assert hydrate.await_count == int(restore)
                 backend = _FakeAsyncDaytona.current_sandbox
                 assert backend is not None
+                saved = client.serialize_session_state(resumed.state)
+                assert saved["sandbox_id"] == backend.id
+                assert saved["workspace_root_ready"] is True
                 assert any(data == b"inline" for data, _, _ in backend.fs.upload_file_calls)
                 with pytest.raises(ValueError, match="trusted manifest"):
                     await resumed.apply_manifest()
@@ -929,7 +934,120 @@ class TestDaytonaSandbox:
                 persist.assert_not_awaited()
             backend = _FakeAsyncDaytona.current_sandbox
             assert backend is not None
-            assert backend.delete_calls > 0
+            assert backend.delete_calls == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("create", [False, True], ids=["resume-replacement", "fresh-create"])
+    async def test_failed_root_setup_releases_owned_storage_and_backend(
+        self, monkeypatch: pytest.MonkeyPatch, create: bool
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        storage = AsyncMock()
+        storage.exists.return_value = True
+        storage.aclose.side_effect = RuntimeError("close failed")
+        dependencies = Dependencies().bind_factory("storage", lambda _: storage, owns_result=True)
+        async with daytona.DaytonaSandboxClient(dependencies=dependencies) as client:
+            state = daytona.DaytonaSandboxSessionState(
+                sandbox_id="original",
+                manifest=Manifest(entries={"tree": LocalDir(src=Path("samples"))}),
+                snapshot=RemoteSnapshot(id="snapshot", client_dependency_key="storage"),
+            )
+            saved = client.deserialize_session_state(client.serialize_session_state(state))
+            if create:
+                session = await client.create(
+                    manifest=saved.manifest,
+                    snapshot=saved.snapshot,
+                    options=daytona.DaytonaSandboxClientOptions(),
+                )
+            else:
+                _FakeAsyncDaytona.get_error = RuntimeError("temporarily unavailable")
+                session = await client.resume(saved)
+            backend = _FakeAsyncDaytona.current_sandbox
+            assert backend is not None
+            backend.process.next_result = _FakeExecResult(exit_code=2, result="mkdir failed")
+            with pytest.raises(daytona.WorkspaceStartError, match="mkdir failed"):
+                async with session:
+                    pytest.fail("The workspace root could not be created.")
+            storage.exists.assert_awaited_once_with("snapshot")
+            storage.download.assert_not_awaited()
+            storage.aclose.assert_awaited_once()
+            assert backend.delete_calls == 1
+            await session.aclose()
+            await client.delete(session)
+            storage.aclose.assert_awaited_once()
+            storage.upload.assert_not_awaited()
+            assert backend.delete_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_denied_replacement_preserves_original_for_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        storage = AsyncMock()
+        storage.exists.return_value = False
+        async with daytona.DaytonaSandboxClient(
+            dependencies=Dependencies().bind_value("storage", storage)
+        ) as client:
+            original = _FakeDaytonaSandbox(sandbox_id="original")
+            state = daytona.DaytonaSandboxSessionState(
+                sandbox_id=original.id,
+                workspace_root_ready=True,
+                manifest=Manifest(entries={"input": LocalFile(src=Path("sample.txt"))}),
+                snapshot=RemoteSnapshot(id="snapshot", client_dependency_key="storage"),
+            )
+            saved = client.deserialize_session_state(client.serialize_session_state(state))
+            _FakeAsyncDaytona.get_error = RuntimeError("temporarily unavailable")
+            with patch.object(LocalFile, "apply", return_value=[]) as copy:
+                with pytest.raises(ValueError, match="trusted manifest"):
+                    async with await client.resume(saved):
+                        pytest.fail("The replacement cannot be restored.")
+                replacement = _FakeAsyncDaytona.current_sandbox
+                assert replacement is not None and replacement.id != original.id
+                assert replacement.delete_calls == 1
+                assert saved.sandbox_id == original.id
+                assert saved.workspace_root_ready
+                _FakeAsyncDaytona.current_sandbox = original
+                _FakeAsyncDaytona.get_error = None
+                original.process.require_workspace_root_for_cd = True
+                resumed = await client.resume(saved)
+                await resumed.start()
+                assert _FakeAsyncDaytona.get_calls == [original.id, original.id]
+                assert resumed.state.sandbox_id == original.id
+                assert len(_FakeAsyncDaytona.create_calls) == 1
+                copy.assert_not_awaited()
+                storage.aclose.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("paused", [True, False])
+    async def test_failed_resume_restores_prior_backend_status(
+        self, monkeypatch: pytest.MonkeyPatch, paused: bool
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        async with daytona.DaytonaSandboxClient() as client:
+            session = await client.create(
+                manifest=Manifest(entries={"input": LocalFile(src=Path("sample.txt"))}),
+                options=daytona.DaytonaSandboxClientOptions(pause_on_exit=True),
+            )
+            backend = _FakeAsyncDaytona.current_sandbox
+            assert backend is not None
+            backend.state = "stopped" if paused else "started"
+            backend.process.require_workspace_root_for_cd = True
+            saved = client.deserialize_session_state(client.serialize_session_state(session.state))
+            resumed = await client.resume(saved)
+            with patch.object(LocalFile, "apply", return_value=[]) as copy:
+                with pytest.raises(ValueError, match="trusted manifest"):
+                    async with resumed:
+                        pytest.fail("The workspace cannot be rebuilt.")
+                assert backend.stop_calls == int(paused)
+                assert backend.state == ("stopped" if paused else "started")
+                assert backend.delete_calls == 0
+                backend.process.require_workspace_root_for_cd = False
+                await resumed.start()
+                assert backend.state == "started"
+                assert len(backend.start_calls) == 2 * int(paused)
+                await resumed.shutdown()
+                assert backend.stop_calls == int(paused) + 1
+                copy.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("reconnect", [False, True], ids=["replacement", "reconnected"])
@@ -942,6 +1060,8 @@ class TestDaytonaSandbox:
         def open_storage(_: Dependencies) -> AsyncMock:
             storage = AsyncMock()
             storage.exists.return_value = False
+            if not clients:
+                storage.aclose.side_effect = asyncio.CancelledError
             clients.append(storage)
             return storage
 
@@ -977,6 +1097,64 @@ class TestDaytonaSandbox:
             assert backend.delete_calls == (0 if reconnect else 1)
             for storage in clients:
                 storage.upload.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_repeated_cancellation_during_failed_resume_waits_for_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        # Suspend both releases to verify cancellation cannot interrupt either operation.
+        deleting = asyncio.Event()
+        closing = asyncio.Event()
+        release = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def delete_backend() -> None:
+            deleting.set()
+            await release.wait()
+            await original_delete()
+
+        async def close_storage() -> None:
+            closing.set()
+            await release.wait()
+            closed.set()
+
+        storage = AsyncMock()
+        storage.exists.return_value = False
+        storage.aclose.side_effect = close_storage
+        dependencies = Dependencies().bind_factory("storage", lambda _: storage, owns_result=True)
+        async with daytona.DaytonaSandboxClient(dependencies=dependencies) as client:
+            state = daytona.DaytonaSandboxSessionState(
+                sandbox_id="original",
+                manifest=Manifest(entries={"tree": LocalDir(src=Path("samples"))}),
+                snapshot=RemoteSnapshot(id="snapshot", client_dependency_key="storage"),
+            )
+            saved = client.deserialize_session_state(client.serialize_session_state(state))
+            _FakeAsyncDaytona.get_error = RuntimeError("unavailable")
+            resumed = await client.resume(saved)
+            backend = _FakeAsyncDaytona.current_sandbox
+            assert backend is not None
+            original_delete = backend.delete
+            monkeypatch.setattr(backend, "delete", delete_backend)
+            with patch.object(LocalDir, "apply", return_value=[]) as copy:
+                task = asyncio.create_task(resumed.start())
+                try:
+                    await asyncio.wait_for(closing.wait(), timeout=5)
+                    await asyncio.wait_for(deleting.wait(), timeout=5)
+                    for _ in range(2):
+                        task.cancel()
+                        delivered = asyncio.Event()
+                        asyncio.get_running_loop().call_soon(delivered.set)
+                        await delivered.wait()
+                        assert not task.done()
+                finally:
+                    release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert backend.delete_calls == 1
+                assert closed.is_set()
+                storage.aclose.assert_awaited_once()
+                copy.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("supplied", [False, True], ids=["reconnected", "caller-supplied"])

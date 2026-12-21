@@ -20,7 +20,6 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Iterable
-from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -446,7 +445,8 @@ class DaytonaSandboxSession(BaseSandboxSession):
 
     state: DaytonaSandboxSessionState
     _sandbox: Any
-    _created_for_resume: bool = False
+    _backend_action: Literal["created", "started", "paused"] | None = None
+    _startup_failed: bool = False
     _pty_lock: asyncio.Lock
     _pty_sessions: dict[int, _DaytonaPtySessionEntry]
     _reserved_pty_process_ids: set[int]
@@ -513,7 +513,15 @@ class DaytonaSandboxSession(BaseSandboxSession):
 
     async def _shutdown_backend(self) -> None:
         try:
-            if self.state.pause_on_exit:
+            if self._startup_failed:
+                # Runner cleanup may retry an unsuccessful rollback. Undo only this session's work.
+                if self._backend_action == "created":
+                    await self._sandbox.delete()
+                    self._backend_action = None
+                elif self._backend_action == "started":
+                    await self._sandbox.stop()
+                    self._backend_action = "paused"
+            elif self.state.pause_on_exit:
                 await self._sandbox.stop()
             else:
                 await self._sandbox.delete()
@@ -593,20 +601,44 @@ class DaytonaSandboxSession(BaseSandboxSession):
     ) -> MaterializationResult:
         # Startup can fall back to full application after a failed root probe or missing snapshot.
         if not only_ephemeral and self.state._requires_local_read():
-            # Failed context entry skips __aexit__. A reconnect may still be retried explicitly.
-            discard = self._created_for_resume and not self.state.workspace_root_ready
-            try:
-                if discard:
-                    with suppress(Exception):
-                        await self._sandbox.delete()
-            finally:
-                await self._aclose_dependencies()
-                if not discard:
-                    self.set_dependencies(self.dependencies.clone())
             raise ValueError(_LOCAL_SOURCE_ERROR)
         return await super()._apply_manifest(
             only_ephemeral=only_ephemeral, provision_accounts=provision_accounts
         )
+
+    async def start(self) -> None:
+        if self._backend_action == "paused":
+            await self._sandbox.start(timeout=self.state.start_timeout)
+            self._backend_action = "started"
+        try:
+            await super().start()
+        except BaseException:
+            # Failed context entry skips __aexit__, even if snapshot lookup already opened storage.
+            if self.state._requires_local_read():
+                await self._rollback_failed_start()
+            raise
+        self._backend_action = None
+        self._startup_failed = False
+
+    async def _rollback_failed_start(self) -> None:
+        self._startup_failed = True
+        retained = self._backend_action != "created"
+        rollback = asyncio.gather(
+            self._shutdown_backend(), self._aclose_dependencies(), return_exceptions=True
+        )
+        # Finish both releases even if the caller cancels repeatedly during cleanup.
+        cancellation: asyncio.CancelledError | None = None
+        while not rollback.done():
+            try:
+                await asyncio.shield(rollback)
+            except asyncio.CancelledError as error:
+                if cancellation is None:
+                    cancellation = error
+
+        if retained:
+            self.set_dependencies(self.dependencies.clone())
+        if cancellation is not None:
+            raise cancellation from None
 
     def _needs_snapshot_for_start(self) -> bool:
         return (
@@ -628,7 +660,9 @@ class DaytonaSandboxSession(BaseSandboxSession):
 
     async def _persist_snapshot(self) -> None:
         # Runner cleanup can call stop() even when startup could not restore the workspace.
-        if not self.state.workspace_root_ready and self.state._requires_local_read():
+        if self._startup_failed or (
+            not self.state.workspace_root_ready and self.state._requires_local_read()
+        ):
             return
         await super()._persist_snapshot()
 
@@ -1460,6 +1494,7 @@ class DaytonaSandboxClient(BaseSandboxClient[DaytonaSandboxClientOptions]):
             exposed_port_url_ttl_s=options.exposed_port_url_ttl_s,
         )
         inner = DaytonaSandboxSession.from_state(state, sandbox=daytona_sandbox)
+        inner._backend_action = "created"
         return self._wrap_session(inner, instrumentation=self._instrumentation)
 
     async def close(self) -> None:
@@ -1495,11 +1530,13 @@ class DaytonaSandboxClient(BaseSandboxClient[DaytonaSandboxClientOptions]):
 
         daytona_sandbox = None
         reconnected = False
+        action: Literal["created", "started"] | None = None
         try:
             daytona_sandbox = await self._daytona.get(state.sandbox_id)
             SandboxState = _import_sandbox_state()
             if getattr(daytona_sandbox, "state", None) != SandboxState.STARTED:
                 await daytona_sandbox.start(timeout=state.start_timeout)
+                action = "started"
             reconnected = True
         except Exception as e:
             log_tool_action_debug(logger, "Daytona sandbox lookup failed; recreating", e)
@@ -1517,11 +1554,15 @@ class DaytonaSandboxClient(BaseSandboxClient[DaytonaSandboxClientOptions]):
                 auto_stop_interval=state.auto_stop_interval,
             )
             daytona_sandbox = await self._daytona.create(params, timeout=state.create_timeout)
+            action = "created"
+            if state._requires_local_read():
+                # Keep the caller's retry state pointed at the original backend.
+                state = state.model_copy()
             state.sandbox_id = daytona_sandbox.id
             state.workspace_root_ready = False
 
         inner = DaytonaSandboxSession.from_state(state, sandbox=daytona_sandbox)
-        inner._created_for_resume = not reconnected
+        inner._backend_action = action
         inner._set_start_state_preserved(reconnected, system=reconnected)
         return self._wrap_session(inner, instrumentation=self._instrumentation)
 
