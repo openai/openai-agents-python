@@ -208,6 +208,21 @@ def _populate_state_from_result(
     if interruptions:
         state._current_step = NextStepInterruption(interruptions=interruptions)
 
+    withheld = result._withheld_original
+    if withheld and state.has_remaining_turns and result.final_output is None:
+        # Stored chains treat original input as delivered after restore. Transfer
+        # only known withheld occurrences to the existing pending input batch.
+        initial = ItemHelpers.input_to_new_input_list(state._original_input)
+        if any(index >= len(initial) or initial[index] != item for index, item in withheld.items()):
+            raise UserError("Cannot recover the withheld task after the original input changed.")
+        pending = [item for index, item in enumerate(initial) if index in withheld]
+        if any(item.get("type") == "mcp_approval_response" for item in pending):
+            raise UserError("Cannot recover a task containing a hosted approval. Review it again.")
+        state._pending_input[:0] = pending
+        state._original_input = [
+            item for index, item in enumerate(initial) if index not in withheld
+        ]
+
     trace_state = getattr(result, "_trace_state", None)
     if trace_state is None:
         trace_state = TraceState.from_trace(getattr(result, "trace", None))
@@ -457,6 +472,9 @@ class RunResultBase(abc.ABC):
     """Root agent graph used when converting the result back into RunState."""
     _generated_prompt_cache_key: str | None = field(default=None, init=False, repr=False)
     """SDK-generated prompt cache key captured during the run."""
+    _withheld_original: dict[int, TResponseInputItem] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _pending_input_for_state: list[TResponseInputItem] = field(
         default_factory=list, init=False, repr=False
     )
@@ -767,7 +785,6 @@ class RunResultStreaming(RunResultBase):
     run_loop_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _input_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _initial_input_guardrails_pending: bool = field(default=False, init=False, repr=False)
-    _steered_initial_input: bool = field(default=False, init=False, repr=False)
     _triggered_input_guardrail_result: InputGuardrailResult | None = field(default=None, repr=False)
     _output_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _live_output_unverified: bool = field(default=False, init=False, repr=False)
@@ -1516,16 +1533,6 @@ class RunResultStreaming(RunResultBase):
         if self._initial_input_guardrails_pending:
             # Resume skips the original input checks. Only close this detached snapshot.
             state._terminal_unrecoverable = True
-        if self._steered_initial_input and state.has_remaining_turns:
-            # Server-backed resumes treat original input as sent. Only an explicit steer
-            # before the next dispatch tells us to stage the task for delivery again.
-            initial_input = ItemHelpers.input_to_new_input_list(state._original_input)
-            if any(item.get("type") == "mcp_approval_response" for item in initial_input):
-                raise UserError(
-                    "Cannot recover a task containing a hosted approval. Review it again."
-                )
-            state._pending_input[:0] = initial_input
-            state._original_input = []
         if self._live_output_unverified and self._state is not None:
             # The stream can expose a candidate before its guardrails finish. A detached
             # snapshot resumes from the admitted input, not the unverified answer.

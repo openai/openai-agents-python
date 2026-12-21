@@ -1528,7 +1528,7 @@ async def start_streaming(
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
         def _commit_model_turn() -> None:
-            streamed_result._steered_initial_input = False
+            streamed_result._withheld_original.clear()
             streamed_result.current_turn = current_turn
             if run_state is not None and _has_output_guardrails(current_agent, run_config):
                 run_state._current_turn = current_turn
@@ -1539,6 +1539,7 @@ async def start_streaming(
         ) -> bool:
             if run_state is None or server_conversation_tracker is None:
                 return False
+            streamed_result._withheld_original = server_conversation_tracker.withheld_original()
             accepted = commit_server_response(
                 run_state=run_state,
                 tracker=server_conversation_tracker,
@@ -2454,11 +2455,12 @@ async def start_streaming(
                     if run_state is not None:
                         run_state._current_turn = current_turn
                     await _wait_for_streamed_input_checks(streamed_result)
-                    streamed_result._steered_initial_input = (
-                        server_conversation_tracker is not None
-                        and not is_resumed_state
-                        and not streamed_result.raw_responses
-                    )
+                    if server_conversation_tracker is not None:
+                        if not is_resumed_state and not streamed_result.raw_responses:
+                            server_conversation_tracker.remember_initial_steer()
+                        streamed_result._withheld_original = (
+                            server_conversation_tracker.withheld_original()
+                        )
                     pending_server_items = None
                     should_run_agent_start_hooks = False
                     if run_state is not None:

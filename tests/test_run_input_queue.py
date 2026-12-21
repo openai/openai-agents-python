@@ -2569,6 +2569,52 @@ async def test_steered_first_request_keeps_initial_input_across_guardrail_retry(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("pause", [False, True])
+async def test_a_live_message_cannot_acknowledge_a_withheld_original(
+    stream: bool, pause: bool
+) -> None:
+    updates = RunInputQueue()
+    accepted = (
+        ModelStep(response_id="accepted", checkpoint_reason="pause")
+        if pause
+        else ModelStep(response_id="accepted", end_turn=False)
+    )
+    model = ScriptedModel([accepted, [get_text_message("Done")]])
+    agent = Agent(name="Worker", model=model)
+
+    class DeliverUpdate(RunHooks[None]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[None],
+            agent: Agent[None],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            if model.calls:
+                return
+            if len(input_items) == 1:
+                updates.steer("Check")
+                return
+            # Keep only the live item, whose source text matches the original.
+            input_items[:] = input_items[-1:]
+            cast(dict[str, Any], input_items[0])["content"] = "New detail"
+
+    result = await _run(
+        agent, updates, stream, "Check", hooks=DeliverUpdate(), auto_previous_response_id=True
+    )
+    if pause:
+        state = await RunState.from_string(agent, result.to_state().to_string())
+        assert state.pending_input == [{"role": "user", "content": "Check"}]
+        result = await _run(agent, updates, not stream, state)
+    assert result.final_output == "Done"
+    assert [call.input for call in model.calls] == [
+        [{"role": "user", "content": "New detail"}],
+        [{"role": "user", "content": "Check"}],
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 async def test_a_partial_copy_cannot_change_the_order_of_withheld_messages(stream: bool) -> None:
     updates = RunInputQueue()
     model = ScriptedModel(

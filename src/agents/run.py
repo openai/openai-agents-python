@@ -1036,6 +1036,10 @@ class AgentRunner:
                         server_conversation_tracker=server_conversation_tracker,
                         run_state=run_state,
                     )
+                    if server_conversation_tracker is not None:
+                        finalized_result._withheld_original = (
+                            server_conversation_tracker.withheld_original()
+                        )
                     sandbox_runtime.apply_result_metadata(finalized_result)
                     if run_state is not None:
                         finalized_result._generated_prompt_cache_key = (
@@ -2244,6 +2248,12 @@ class AgentRunner:
                         # A steer before dispatch supersedes the plan, not a model attempt.
                         if not turn_result.dispatched:
                             current_turn -= 1
+                        if (
+                            server_conversation_tracker is not None
+                            and not is_resumed_state
+                            and not model_responses
+                        ):
+                            server_conversation_tracker.remember_initial_steer()
                         pending_input_admission_items = []
                         pending_server_items = None
                         if run_state is not None:

@@ -202,6 +202,7 @@ class OpenAIServerConversationTracker:
     # Only a fresh, unseeded chain can establish that its original input is still available.
     handoff_input_digest: str | None = field(default=None, init=False, repr=False)
     live_queue: bool = field(default=False, kw_only=True)
+    _steered_original: tuple[TResponseInputItem, ...] = field(default=(), init=False, repr=False)
     _approval_sources: dict[str, TResponseInputItem] | None = field(
         default=None, init=False, repr=False
     )
@@ -434,6 +435,19 @@ class OpenAIServerConversationTracker:
         ):
             self.previous_response_id = model_response.response_id
 
+    def remember_initial_steer(self) -> None:
+        """Call only after superseding a fresh chain's first request."""
+        if not self._steered_original:
+            self._steered_original = tuple(self.remaining_initial_input or ())
+
+    def withheld_original(self) -> dict[int, TResponseInputItem]:
+        if not self._steered_original or not self.remaining_initial_input:
+            return {}
+        withheld = {id(item) for item in self.remaining_initial_input}
+        return {
+            index: item for index, item in enumerate(self._steered_original) if id(item) in withheld
+        }
+
     def mark_input_as_sent(self, items: Sequence[TResponseInputItem]) -> None:
         """Mark delivered inputs so we do not send them again after pauses or retries."""
         if not items:
@@ -455,11 +469,12 @@ class OpenAIServerConversationTracker:
             elif index >= len(self.sent_items) or self.sent_items[index] is not source_item:
                 # Repeated delivery in the same order needs no history scan.
                 _track_object_once(self.sent_items, source_item)
-            fp = _fingerprint_for_tracker(source_item)
-            if fp:
-                delivered_by_content.add(fp)
-                if input_id is None:
-                    self.sent_item_fingerprints.add(fp)
+            if input_id is None and (fp := _fingerprint_for_tracker(source_item)):
+                self.sent_item_fingerprints.add(fp)
+                # A bound batch has exact occurrence receipts. Equal text must
+                # not acknowledge another original that the caller withheld.
+                if self._approval_sources is None:
+                    delivered_by_content.add(fp)
 
         if not self.remaining_initial_input:
             return
@@ -494,7 +509,7 @@ class OpenAIServerConversationTracker:
             "The runner cannot safely associate a reconstructed item with pending RunState "
             "input. Preserve the original item in filters and hooks when the order is ambiguous."
         )
-        partial: dict[str, str] = {}
+        partial: dict[tuple[int, str | None], str] = {}
         for fingerprint, indices in copies.items():
             candidates = [
                 source
@@ -506,22 +521,20 @@ class OpenAIServerConversationTracker:
                 input_ids = {input_id for _, input_id in candidates}
                 if None in input_ids and len(input_ids) > 1:
                     raise UserError(error)
-                partial.update((key, fingerprint) for key in input_ids if key is not None)
+                partial.update(((id(item), key), fingerprint) for item, key in candidates)
             for index, source in zip(indices, candidates, strict=False):
                 sources[index] = source
 
-        matched = {source[1] for source in sources if source is not None}
-        pending = [
-            input_id
-            for _, _, input_id in self.prepared_item_sources.values()
-            if input_id is not None
-        ]
-        if any(source is None for source in sources) and any(key not in matched for key in pending):
+        matched = {(id(source[0]), source[1]) for source in sources if source is not None}
+        ordered = [(id(item), key) for _, item, key in self.prepared_item_sources.values()]
+        if any(source is None for source in sources) and any(
+            key[1] is not None and key not in matched for key in ordered
+        ):
             raise UserError(error)
         if partial:
             # In "A, B, A", sending one copy of A could leave either "A, B"
             # or "B, A" pending. Ignore only items we know were included.
-            possible = (partial.get(key) for key in pending if key in partial or key not in matched)
+            possible = (partial.get(key) for key in ordered if key in partial or key not in matched)
             groups = [key for key, _ in groupby(possible) if key is not None]
             if len(groups) != len(set(groups)):
                 raise UserError(error)
