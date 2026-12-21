@@ -417,6 +417,12 @@ def test_apply_diff_pairs_replacement_endings_and_uses_default_for_extra_lines()
     assert apply_diff(original, diff) == "first\r\nsecond\nextra\r\nlast"
 
 
+def test_apply_diff_preserves_mixed_blank_lines_across_separate_edits() -> None:
+    original = "first\n\r\nremove\n\nmiddle\r\n\r\nlast\n"
+    diff = "@@\n first\n \n-remove\n \n middle\n \n-last\n+updated\n"
+    assert apply_diff(original, diff) == "first\n\r\n\nmiddle\r\n\r\nupdated\n"
+
+
 def test_apply_diff_create_mode_preserves_crlf_newlines() -> None:
     diff = "\r\n".join(["+hello", "+world", "+"])
     assert apply_diff("", diff, mode="create") == "hello\r\nworld\r\n"

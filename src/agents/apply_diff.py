@@ -6,6 +6,7 @@ import re
 from bisect import bisect_left
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from io import StringIO
 from typing import Literal
 
 ApplyDiffMode = Literal["default", "create"]
@@ -63,11 +64,13 @@ def apply_diff(input: str, diff: str, mode: ApplyDiffMode = "default") -> str:
     if mode == "create":
         return _parse_create_diff(diff_lines, newline=newline)
 
-    # Match on line contents alone, but retain each separator for the update.
-    parts = re.split(r"(\r?\n)", input)
-    input_lines = parts[::2]
+    input_lines = input.replace("\r\n", "\n").split("\n")
     parsed = _parse_update_diff(diff_lines, input_lines)
-    return _apply_chunks(input_lines, parts[1::2], parsed.chunks, newline=newline)
+    # Only mixed inputs need per-line metadata. Store one byte per separator.
+    crlf = bytearray()
+    if "\r\n" in input and input.count("\r\n") != len(input_lines) - 1:
+        crlf = bytearray(match[0] == "\r\n" for match in re.finditer(r"\r?\n", input))
+    return _apply_chunks(input_lines, crlf, parsed.chunks, newline=newline)
 
 
 def _normalize_diff_lines(diff: str) -> list[str]:
@@ -446,19 +449,19 @@ def _equals_slice(
     return True
 
 
-def _apply_chunks(
-    orig_lines: list[str], endings: list[str], chunks: list[Chunk], newline: str
-) -> str:
-    output: list[str] = []
+def _apply_chunks(orig_lines: list[str], crlf: bytearray, chunks: list[Chunk], newline: str) -> str:
+    output = StringIO()
     cursor = 0
+    separator = ""
 
     def emit(line: str, source_index: int | None) -> None:
-        ending = (
-            endings[source_index]
-            if source_index is not None and source_index < len(endings)
-            else newline
-        )
-        output.extend((line, ending))
+        nonlocal separator
+        # Write a separator only once the next line is known to exist.
+        output.write(separator)
+        output.write(line)
+        separator = newline
+        if source_index is not None and source_index < len(crlf):
+            separator = "\r\n" if crlf[source_index] else "\n"
 
     for chunk in chunks:
         if chunk.orig_index > len(orig_lines):
@@ -479,10 +482,7 @@ def _apply_chunks(
 
     for index in range(cursor, len(orig_lines)):
         emit(orig_lines[index], index)
-    # Separators belong between lines. A trailing newline already has an empty final line.
-    if output:
-        output.pop()
-    return "".join(output)
+    return output.getvalue()
 
 
 __all__ = ["apply_diff"]
