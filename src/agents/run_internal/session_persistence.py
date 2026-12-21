@@ -18,11 +18,7 @@ from typing import Any, cast
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 
 from .. import _debug
-from .._tool_identity import (
-    get_hosted_mcp_approval_request_identity,
-    get_mapping_or_attr,
-    get_tool_call_name,
-)
+from .._tool_identity import get_hosted_mcp_approval_request_identity
 from .._tool_invocation import tool_output_identity
 from ..agent import Agent
 from ..exceptions import UserError
@@ -866,22 +862,7 @@ def _handoff_search_selection(
     original_pairs = _search_pairs(originals)
     by_identity: dict[str, int] = {}
     by_content: dict[tuple[int, str], set[int]] = {}
-
-    def tool_keys(item: ToolSearchOutputItem) -> set[tuple[str, str | None]]:
-        tools = get_mapping_or_attr(item.raw_item, "tools")
-        if not isinstance(tools, (list, tuple)):
-            return set()
-        keys: set[tuple[str, str | None]] = set()
-        for tool in tools:
-            kind = get_mapping_or_attr(tool, "type")
-            # Hosted MCP definitions use a server label instead of a tool name.
-            name = (
-                get_mapping_or_attr(tool, "server_label")
-                if kind == "mcp"
-                else get_tool_call_name(tool)
-            )
-            keys.add((kind, name))
-        return keys
+    outputs_per_agent: Counter[int] = Counter()
 
     def content(item: _SearchItem) -> tuple[int, str] | None:
         # A rebuilt item can lose both IDs but still carry its originating agent.
@@ -891,6 +872,8 @@ def _handoff_search_selection(
         return (id(item.agent), signature) if signature is not None else None
 
     for index, item in originals.items():
+        if isinstance(item, ToolSearchOutputItem):
+            outputs_per_agent[id(item.agent)] += 1
         payload = item.to_input_item()
         # A named result may lose its call ID while retaining the typed provider ID.
         provider = _dedupe_key(
@@ -915,6 +898,15 @@ def _handoff_search_selection(
                 candidates[index] = set()
         else:
             rebuilt.add(index)
+            # A filter can copy any result and rewrite its tools to match another one.
+            # Without identity, only an explicitly selected request can resolve that ambiguity.
+            if (
+                index >= split
+                and isinstance(item, ToolSearchOutputItem)
+                and outputs_per_agent[id(item.agent)] > 1
+            ):
+                candidates[index] = set()
+                continue
             signature = content(item)
             candidates[index] = by_content.get(signature, set()) if signature is not None else set()
 
@@ -972,19 +964,6 @@ def _handoff_search_selection(
             if len(missing) > 1 or not missing.issubset(candidates[index]):
                 candidates[index] = set()
                 continue
-            if index in selected and len(candidates[index]) == 1:
-                # A filter can copy a result without removing it from the prefix. An
-                # exact match is ambiguous if another result could lose tools to produce it.
-                keys = tool_keys(item)
-                if any(
-                    other not in candidates[index]
-                    and isinstance(original, ToolSearchOutputItem)
-                    and original.agent is item.agent
-                    and keys.issubset(tool_keys(original))
-                    for other, original in originals.items()
-                ):
-                    candidates[index] = set()
-                    continue
         possible = candidates[index] - accounted
         if not possible and index in selected:
             possible = candidates[index] - selected_sources

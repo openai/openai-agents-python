@@ -2892,6 +2892,8 @@ async def test_resumed_handoff_preserves_search_pairing_across_in_place_edits(
         "distinct",
         "intact_prefix",
         "intact_mcp",
+        "intact_renamed",
+        "intact_renamed_id",
         "ambiguous",
         "mixed",
         "same_query_named",
@@ -2918,6 +2920,7 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
     same_query = mode.startswith("same_query_")
     intact = mode.startswith("intact_")
     collision = mode.endswith("_collision")
+    rename = mode in ("intact_renamed", "intact_renamed_id")
 
     def select_first(data: HandoffInputData) -> HandoffInputData:
         prefix = []
@@ -2959,10 +2962,21 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
                 if isinstance(item, ToolSearchOutputItem) and (
                     item_id == selected_id or (mode == "multiple" and item_id == "excluded_output")
                 ):
-                    if mode in (
+                    if rename:
+                        tool = dict(payload["tools"][0])
+                        tool["name"] = tool["name"].removeprefix("tenant42_")
+                        payload["tools"] = [tool]
+                        if mode == "intact_renamed":
+                            payload.pop("id")
+                        item = dataclasses.replace(item, raw_item=payload)
+                    elif mode == "intact_mcp":
+                        # A shallow copy retains the original occurrence even without a provider ID.
+                        item = copy(item)
+                        payload.pop("id")
+                        item.raw_item = payload
+                    elif mode in (
                         "distinct",
                         "intact_prefix",
-                        "intact_mcp",
                         "intact_empty",
                         "ambiguous",
                         "mixed",
@@ -2987,8 +3001,11 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
     if mode == "intact_partial_collision":
         second_output.tools = [FunctionTool(name="shared", type="function")]
         output.tools.extend(second_output.tools)
+    if rename:
+        output.tools = [FunctionTool(name="tenant42_profile", type="function")]
+        second_output.tools = [FunctionTool(name="profile", type="function")]
     if mode in ("distinct", "intact_prefix"):
-        # Retain a tool that the other result cannot supply by redaction.
+        # Even an exact match can come from a rewritten copy of the other result.
         output.tools = [FunctionTool(name="profile", type="function")]
     if mode in ("distinct", "intact_prefix", "intact_empty", "rebuilt_earlier"):
         second_output.tools = [FunctionTool(name="other", type="function")]
@@ -3067,6 +3084,9 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
             ]
             continue
         if mode in (
+            "distinct",
+            "intact_prefix",
+            "intact_renamed",
             "ambiguous",
             "mixed",
             "same_query_ambiguous",
@@ -3090,7 +3110,9 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
             None,
             None,
             None if mode in ("copy_call", "same_query_named") else call.id,
-            None if mode in ("copy_output", "distinct") or intact else output.id,
+            None
+            if mode in ("copy_output", "intact_mcp", "intact_explicit_collision")
+            else output.id,
         ]
         if mode == "same_query_named":
             assert [item.get("call_id") for item in searches[-2:]] == ["named", "named"]
@@ -3098,6 +3120,8 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
         assert searches[-1].get("type") == "tool_search_output"
         if mode == "intact_explicit_collision":
             assert searches[-1].get("tools") == []
+        if mode == "intact_renamed_id":
+            assert searches[-1].get("tools") == [{"type": "function", "name": "profile"}]
         if mode == "intact_mcp":
             assert searches[-1].get("tools") == [
                 {"type": "mcp", "server_label": "catalog", "defer_loading": True}
