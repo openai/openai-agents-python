@@ -4,11 +4,13 @@ Use `redact("TICKET-42")` to replace a literal value even when it spans several 
 
 ## Build and test the package
 
-Run these commands from the SDK repository root with Python 3.10 or later and `uv`. Install the SDK from this checkout alongside the plugin wheel. The dependency range alone can't distinguish this branch from other SDK builds with the same version number.
+Run these commands from the SDK repository root with Python 3.10 or later and `uv`. The redactor requires the private SDK wheel built below. Its version pin keeps installers from selecting the published SDK without plugin support.
 
 ```sh
+uv run --no-project python examples/plugins/build_preview.py --out-dir dist/sdk
 uv build examples/plugins/redactor --out-dir dist/redactor
-uv run --no-project --with . --with ./dist/redactor/agents_example_redactor-1.0.0-py3-none-any.whl \
+uv run --no-project --with ./dist/sdk/openai_agents-0.28.1.dev1-py3-none-any.whl \
+    --with ./dist/redactor/agents_example_redactor-1.0.1-py3-none-any.whl \
     python -m unittest discover -s examples/plugins/redactor/tests
 ```
 
@@ -37,7 +39,9 @@ On a streamed turn, the SDK waits for the model iterator to finish and close. If
 
 ## Choose the scope
 
-Use `RunConfig(plugins=[redact("TICKET-42")])` for a rule that follows handoffs. Supply the policy again on resume. Use client-managed history. The plugin matches across parts of the same kind within each response. It handles refusals separately from text. A replacement must leave structured output valid if you use a schema.
+Use `RunConfig(plugins=[redact("TICKET-42")])` for a rule that follows handoffs. Supply the policy again on resume. Use client-managed history. The plugin checks three ways to read a single model response. It checks all parts in order, ordinary text alone and refusals alone. It can match across messages in that response. When text and refusals mix, each affected part gets a marker. This can produce adjacent markers and prevents a client that hides one kind from joining the remaining fragments into a private value.
+
+For example, if a text part ends with `TIC` and a refusal begins with `KET-42`, both parts receive a marker. Each reader keeps the surrounding words. The filter does not cover other ways of selecting or reordering parts, or values assembled across separate model responses. A replacement must leave structured output valid if you use a schema.
 
 The SDK keeps numeric token counts, including values a provider library has converted to integers. Keep sensitive data out of numeric metadata, provider IDs and request headers. The SDK suppresses raw usage, extended usage fields and Responses failure details that can repeat the original. It disables model trace payloads. Protect tool arguments and results, reasoning, prompts, previous history, transport errors, app fallbacks and logs separately. Trusted model wrappers and providers see original content. Custom models must honor the SDK trace setting. Keep private values out of plugin names and error messages.
 

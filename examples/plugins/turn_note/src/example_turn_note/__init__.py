@@ -7,7 +7,7 @@ from typing import Any
 from agents import ModelPatch, Plugin, PluginContext
 from agents.run_config import ModelInputData
 
-__version__ = "1.0.1"
+__version__ = "1.0.1.post1"
 
 
 def turn_note(turn: int, note: str) -> Plugin[Any]:

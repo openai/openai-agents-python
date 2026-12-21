@@ -10,7 +10,16 @@ from importlib.metadata import version
 from example_redactor import redact
 from openai.types.responses import ResponseOutputMessage, ResponseOutputRefusal, ResponseOutputText
 
-from agents import Agent, ModelRefusalError, Plugin, PluginContext, RunConfig, Runner, SQLiteSession
+from agents import (
+    Agent,
+    AssistantTextPart,
+    ModelRefusalError,
+    Plugin,
+    PluginContext,
+    RunConfig,
+    Runner,
+    SQLiteSession,
+)
 from agents.testing import ScriptedModel, assistant_message
 
 
@@ -62,6 +71,61 @@ class RedactorTests(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("TICKET", event.data.model_dump_json())
         self.assertEqual(refusal.exception.refusal, "Cannot show [redacted].")
 
+    async def test_mixed_parts_do_not_reveal_the_secret_in_any_reader(self) -> None:
+        for reverse in (False, True):
+            for texts in (
+                ("Here A", "BC."),
+                ("Here A", "AB", "CBC."),
+                ("Here AB", "A", "CBC."),
+                ("Here AB", "skip", "C."),
+                ("Here AB", "x", "D."),
+            ):
+                with self.subTest(reverse=reverse, texts=texts):
+                    content: list[ResponseOutputText | ResponseOutputRefusal] = []
+                    for index, value in enumerate(texts):
+                        if (index % 2 == 1) != reverse:
+                            content.append(ResponseOutputRefusal(type="refusal", refusal=value))
+                        else:
+                            content.append(
+                                ResponseOutputText(type="output_text", text=value, annotations=[])
+                            )
+                    message = ResponseOutputMessage(
+                        id="mixed",
+                        role="assistant",
+                        status="completed",
+                        type="message",
+                        content=content,
+                    )
+                    agent = Agent(
+                        name="support",
+                        model=ScriptedModel([[message]]),
+                        plugins=[redact("ABC", "#")],
+                    )
+                    result = Runner.run_streamed(
+                        agent,
+                        "Test",
+                        run_config=RunConfig(tracing_disabled=True),
+                        error_handlers={"model_refusal": lambda data: data.error.refusal},
+                    )
+                    deltas = []
+                    async for event in result.stream_events():
+                        if event.type == "raw_response_event" and event.data.type in (
+                            "response.output_text.delta",
+                            "response.refusal.delta",
+                        ):
+                            deltas.append(event.data.delta)
+
+                    self.assertEqual(len(deltas), len(texts))
+                    for view in (deltas, deltas[::2], deltas[1::2]):
+                        self.assertNotIn("ABC", "".join(view))
+                    self.assertNotIn("ABC", result.final_output)
+                    self.assertTrue(deltas[0].startswith("Here "))
+                    self.assertTrue(deltas[-1].endswith("."))
+                    if texts[-1] == "D.":
+                        self.assertEqual(deltas, list(texts))
+                    else:
+                        self.assertIn("#", "".join(deltas))
+
     async def test_installed_plugin_changes_only_client_text(self) -> None:
         plugin = redact("TICKET-42", client_only=True)
         self.assertEqual(plugin.version, version("agents-example-redactor"))
@@ -84,7 +148,7 @@ class RedactorTests(unittest.IsolatedAsyncioTestCase):
             ("xyz", ""),
         ]:
             transform = redact(secret, "<hidden>", client_only=True).transform_text
-            protect = redact(secret, "<hidden>").filter_assistant_text
+            protect = redact(secret, "<hidden>").filter_assistant_parts
             assert transform is not None
             assert protect is not None
             context = PluginContext(None, "support", 1, True, False, {})
@@ -94,7 +158,10 @@ class RedactorTests(unittest.IsolatedAsyncioTestCase):
                     actual = "".join([part async for part in transform(stream)])
                     self.assertEqual(actual, text.replace(secret, "<hidden>"))
                     parts = (text[:split], "", text[split:])
-                    protected = protect(context, "output_text", parts)
+                    protected = protect(
+                        context,
+                        tuple(AssistantTextPart("output_text", text_part) for text_part in parts),
+                    )
                     self.assertEqual(len(protected), len(parts))
                     self.assertEqual("".join(protected), actual)
 

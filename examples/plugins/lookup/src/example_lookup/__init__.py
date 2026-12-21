@@ -19,4 +19,4 @@ def record_lookup(read: Callable[[T, str], Awaitable[str]]) -> Plugin[T]:
         """Read the record identified by key."""
         return await read(ctx.context, key)
 
-    return Plugin(name="example.lookup", version="1.0.0", api_version=1, tools=[lookup])
+    return Plugin(name="example.lookup", version="1.0.0.post1", api_version=1, tools=[lookup])

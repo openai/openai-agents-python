@@ -31,6 +31,7 @@ from openai.types.responses.response_reasoning_item import Content, Summary
 
 from agents import (
     Agent,
+    AssistantTextPart,
     GuardrailFunctionOutput,
     InputGuardrailTripwireTriggered,
     ModelBehaviorError,
@@ -143,6 +144,73 @@ async def test_filter_runs_before_app_session_trace_and_replay(
     assert seen and SAFE in str(seen)
     seen.extend([result.to_input_list(), result.to_state().to_json(), session.saved_items])
     assert SECRET not in json.dumps(seen, default=str)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_ordered_filter_composes_with_per_kind_filters(streamed: bool) -> None:
+    seen = []
+    events = []
+
+    def before(ctx, kind, parts):
+        return tuple(value.replace(SECRET, "reference") for value in parts)
+
+    def ordered(ctx, parts):
+        seen.append(parts)
+        return tuple(f"filtered {part.text}" for part in parts)
+
+    def after(ctx, kind, parts):
+        return tuple(value.upper() for value in parts)
+
+    first = message()
+    first.content.append(ResponseOutputRefusal(type="refusal", refusal=f"Denied {SECRET}."))
+    last = message().model_copy(update={"id": "second"})
+    model = ScriptedModel([[first, last]])
+    session = SimpleListSession()
+    agent = Agent(
+        name="a",
+        model=model,
+        plugins=[
+            Plugin(name="ordered", version="1", filter_assistant_parts=ordered),
+            Plugin(name="after", version="1", filter_assistant_text=after),
+        ],
+    )
+    config = RunConfig(
+        plugins=[Plugin(name="before", version="1", filter_assistant_text=before)],
+        on_plugin_event=events.append,
+    )
+    kwargs: dict[str, Any] = {"session": session, "run_config": config}
+    if streamed:
+        stream = Runner.run_streamed(agent, "go", **kwargs)
+        chunks = [
+            event.data.delta
+            async for event in stream.stream_events()
+            if event.type == "raw_response_event"
+            and event.data.type in ("response.output_text.delta", "response.refusal.delta")
+        ]
+        assert chunks == [
+            "FILTERED TICKET REFERENCE.",
+            "FILTERED DENIED REFERENCE.",
+            "FILTERED TICKET REFERENCE.",
+        ]
+        result = stream
+    else:
+        result = await Runner.run(agent, "go", **kwargs)
+
+    assert seen == [
+        (
+            AssistantTextPart("output_text", "Ticket reference."),
+            AssistantTextPart("refusal", "Denied reference."),
+            AssistantTextPart("output_text", "Ticket reference."),
+        )
+    ]
+    assert result.final_output == "FILTERED TICKET REFERENCE."
+    assert "FILTERED DENIED REFERENCE." in str(session.saved_items)
+    assert SECRET not in str(session.saved_items)
+    assert not model.calls[0].tracing.include_data()
+    assert [event.fields for event in events if event.hook == "filter_assistant_parts"] == [
+        ("output_text", "refusal")
+    ]
+    assert "reference" not in repr(seen) and "reference" not in repr(events)
 
 
 @pytest.mark.parametrize("streamed", [False, True])
@@ -381,8 +449,70 @@ async def test_filter_checks_reasoning_classes_after_wrapping(shape: str) -> Non
     assert SECRET not in str([s.export() for s in fetch_ordered_spans()])
 
 
+@pytest.mark.parametrize(
+    ("hook", "streamed"),
+    [
+        ("filter_assistant_text", False),
+        ("filter_assistant_text", True),
+        ("filter_assistant_parts", False),
+        ("filter_assistant_parts", True),
+        ("wrap_model", False),
+        ("before_model", False),
+    ],
+)
+async def test_plugin_failure_diagnostics_exclude_original_exception(
+    hook: str, streamed: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger = logging.getLogger("test.plugin_observer")
+
+    def record(event):
+        if event.action == "failed":
+            # Logging integrations can capture the active exception without
+            # explicitly reading it from the event.
+            logger.exception("Plugin failed in %s", event.hook)
+
+    async def wrap(ctx, request, call_next):
+        response = await call_next()
+        int(response.output[0].content[0].text)
+        return response
+
+    def by_kind(ctx, kind, parts):
+        int(parts[0])
+        return parts
+
+    def ordered(ctx, parts):
+        int(parts[0].text)
+        return tuple(p.text for p in parts)
+
+    callbacks: dict[str, Any] = {
+        "wrap_model": wrap,
+        "filter_assistant_text": by_kind,
+        "filter_assistant_parts": ordered,
+        "before_model": lambda ctx, request: int(ctx.context),
+    }
+    hooks = {hook: callbacks[hook]}
+    if hook == "wrap_model":
+        hooks["filter_assistant_text"] = protect
+    model = ScriptedModel([[message()]])
+    agent = Agent(name="test", model=model, plugins=[Plugin(name="parser", version="1", **hooks)])
+    config = RunConfig(on_plugin_event=record)
+    with pytest.raises(PluginError, match=hook):
+        if streamed:
+            stream = Runner.run_streamed(agent, "go", context=SECRET, run_config=config)
+            async for event in stream.stream_events():
+                assert event.type == "agent_updated_stream_event"
+        else:
+            await Runner.run(agent, "go", context=SECRET, run_config=config)
+
+    assert f"Plugin failed in {hook}" in caplog.text
+    assert SECRET not in caplog.text
+
+
+@pytest.mark.parametrize("ordered", [False, True])
 @pytest.mark.parametrize("bad", ["error", "empty", "arity", "type"])
-async def test_filter_failure_closes_delivery_without_revealing_a_value(bad: str) -> None:
+async def test_filter_failure_closes_delivery_without_revealing_a_value(
+    bad: str, ordered: bool
+) -> None:
     def broken(ctx, kind, parts):
         if bad == "error":
             raise ValueError(parts[0])
@@ -391,12 +521,20 @@ async def test_filter_failure_closes_delivery_without_revealing_a_value(bad: str
         return () if bad == "arity" else (object(),)
 
     session = SimpleListSession()
-    plugin = Plugin(name="app.broken", version="2", filter_assistant_text=broken)
+    if ordered:
+        plugin = Plugin(
+            name="app.broken",
+            version="2",
+            filter_assistant_parts=lambda ctx, parts: broken(ctx, None, (parts[0].text,)),
+        )
+    else:
+        plugin = Plugin(name="app.broken", version="2", filter_assistant_text=broken)
     model = ScriptedModel([[message(refusal=True)]])
     result = Runner.run_streamed(
         Agent(name="a", plugins=[plugin], model=model), "go", session=session
     )
-    with pytest.raises(PluginError, match="app.broken.*filter_assistant_text") as exc:
+    hook = "filter_assistant_parts" if ordered else "filter_assistant_text"
+    with pytest.raises(PluginError, match=f"app.broken.*{hook}") as exc:
         async for event in result.stream_events():
             assert event.type == "agent_updated_stream_event"
     assert exc.value.__cause__ is None and exc.value.__context__ is None
@@ -490,9 +628,15 @@ async def test_filter_protects_saved_approval_and_resume() -> None:
     assert resumed.final_output == SAFE and SECRET not in str(model.calls[1].input)
 
 
-async def test_assistant_filter_rejects_server_managed_history_before_call() -> None:
+@pytest.mark.parametrize("ordered", [False, True])
+async def test_assistant_filter_rejects_server_managed_history_before_call(ordered: bool) -> None:
     model = ScriptedModel([[message()]])
-    agent = Agent(name="a", model=model, plugins=[private()])
+    policy = (
+        Plugin(name="ordered", version="1", filter_assistant_parts=lambda ctx, parts: ())
+        if ordered
+        else private()
+    )
+    agent = Agent(name="a", model=model, plugins=[policy])
     with pytest.raises(PluginError, match="client-managed"):
         await Runner.run(agent, "go", previous_response_id="resp_old")
     assert not model.calls

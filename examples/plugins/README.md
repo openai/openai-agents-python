@@ -6,14 +6,17 @@ Install a package, call its factory, and pass the resulting `Plugin` to an exist
 
 ## Try the packages
 
-Use Python 3.10 or later, `uv` and a POSIX shell. Start at the SDK repository root. This preview and the published SDK both report 0.28.0. **Install the SDK wheel from this branch.** The published 0.28.0 package has no plugin API. The samples need no API key. Their model traffic stays in memory.
+Use Python 3.10 or later, `uv` and a POSIX shell. Start at the SDK repository root. **Use the private SDK wheel built in step 1.** The plugins require `openai-agents==0.28.1.dev1`. The published 0.28.0 lacks plugin API 1. The samples need no API key. Their model traffic stays in memory.
 
 ### 1. Build the SDK and four independent packages
 
+The [preview builder](build_preview.py) copies the SDK into a temporary directory. It changes only the distribution version there, then runs `uv build`. The SDK's release metadata in the checkout stays at 0.28.0. Running `uv build` directly at the repository root produces a wheel that cannot satisfy the plugins' development pin.
+
 ```sh
+set -eu
 unset OPENAI_API_KEY
 out="$(mktemp -d)"
-uv build --wheel --out-dir "$out/wheels"
+uv run --no-project python examples/plugins/build_preview.py --out-dir "$out/wheels"
 for package in lookup redactor tool_cache turn_note
 do
     uv build "examples/plugins/$package" --out-dir "$out/wheels"
@@ -29,11 +32,13 @@ uv venv "$out/app"
 py="$out/app/bin/python"
 uv pip install --python "$py" "$out"/wheels/openai_agents-*.whl pip pytest pytest-asyncio
 uv run --no-project --python "$py" python -I -m pip install --no-index --find-links "$out/wheels" \
-    openai-agents-tool-cache==0.1.0 agents-example-lookup==1.0.0 \
-    agents-example-turn-note==1.0.1 agents-example-redactor==1.0.0
+    openai-agents-tool-cache==0.1.0.post1 agents-example-lookup==1.0.0.post1 \
+    agents-example-turn-note==1.0.1.post1 agents-example-redactor==1.0.1
 uv run --no-project --python "$py" python -I -m pip check
 uv run --no-project --python "$py" python -I examples/plugins/discover.py
 ```
+
+If your app locks `openai-agents==0.28.0`, the resolver will report a conflict. Test the preview in a copy of the app's environment. Point your app's SDK requirement at the private wheel and refresh the lockfile before adding plugins. Keep the prior lockfile so you can remove the plugins and restore the old SDK. Keep dependency checks enabled. If you have wheels from an earlier preview, use the exact plugin versions above so pip cannot select an older package with a wider SDK range.
 
 [Discovery](discover.py) lists the distribution, version, import path and requirements of each installed package. Check that all four show `api_matches: true`. A matching API major means the package claims support for that contract. Verify the package owner and run its tests before you trust it. The script reads [entry point metadata](https://packaging.python.org/en/latest/guides/creating-and-discovering-plugins/) without loading a factory.
 
@@ -42,7 +47,7 @@ To find more packages, look for the `openai-agents-plugin` keyword in the packag
 ### 3. Run the checks
 
 ```sh
-uv run --no-project --python "$py" python -I -m pytest -q examples/plugins/*/tests
+uv run --no-project --python "$py" python -I -m pytest -q examples/plugins/tests examples/plugins/*/tests
 for example in combine provider delivery
 do
     uv run --no-project --python "$py" python -I "examples/plugins/$example.py"
@@ -52,7 +57,7 @@ done
 | Example | What to check in the JSON |
 | --- | --- |
 | [Combine four packages](combine.py) | The app installs the [first-party cache](tool_cache/README.md) before adding another author's [lookup tool](lookup/README.md). Two approved north reads make one backend call. South makes a second. A rejected call skips the cache. Removing only the cache makes the third call. A conflict names both writers before the provider runs. |
-| [Trace a request change](provider.py) | The mock HTTP endpoint receives `Call price once.` on turn one only. An event identifies `example.turn-note` 1.0.1 and `append_instructions`. Inspect both full JSON request bodies. The example omits headers. |
+| [Trace a request change](provider.py) | The mock HTTP endpoint receives `Call price once.` on turn one only. An event identifies `example.turn-note` 1.0.1.post1 and `append_instructions`. Inspect both full JSON request bodies. The example omits headers. |
 | [Follow a split value](delivery.py) | The provider sends `See TIC`, `KET-` and `42.`. The client, app and SQLite get `See [redacted].`. A second run returns `Cannot share [redacted].` as a refusal. Inspect the completed events, stored items and local trace exports. The model spans contain no input or response. |
 
 ## Extend an existing agent
@@ -116,6 +121,7 @@ The first argument is a `PluginContext` except for `transform_text`, which recei
 | `before_model(ctx, request)` | Inspect a copy, return a `ModelPatch` for this turn, or return `None`. The app's `call_model_input_filter` gets the final edit. |
 | `wrap_model(ctx, request, call_next)` | Await the non-streaming call with its retries. Return a `ModelResponse` to replace output or recover. The SDK keeps its provider's IDs and usage. Skipping the provider adds no usage. |
 | `filter_assistant_text(ctx, kind, parts)` | Return a tuple with one string for each input part. The SDK calls this synchronous hook separately for `output_text` and `refusal` in each model response. Keep nonempty refusal parts nonempty. See [private delivery](#protect-assistant-text). |
+| `filter_assistant_parts(ctx, parts)` | Read an ordered tuple of `AssistantTextPart` objects across all messages in one response. Each has a `kind` and `text`. Return one string per part, in order, from a synchronous function. Keep nonempty refusals nonempty. |
 | `on_model_event(ctx, event)` | Inspect a copy of each model event or raise before delivery. On filtered turns this hook sees only the new events. The SDK handles failure frames directly. Tools wait for the stream to finish. |
 | `require_approval(ctx, call)` | Use `call.matches(tool)` on the `PluginToolCall` to check the exact tool. Return `True` to request review of an automatic call. Returning `False` cannot waive app policy. The app decides with `RunState.approve` or `reject`. |
 | `wrap_tool(ctx, call, call_next)` | Wrap or replace a local function with a `ToolOutcome` after approval and tool input checks. The app's output checks still run. Arguments are untrusted JSON. Use `call.matches(tool)` to check identity. |
@@ -147,7 +153,11 @@ Give agents unique names when saving approvals. For otherwise identical agents, 
 
 ### Protect assistant text
 
-Use [`redact("TICKET-42")`](redactor/README.md) to protect assistant text and refusals. Install it in `RunConfig.plugins` to cover handoffs, or on one agent to cover its own model calls. The SDK applies `filter_assistant_text` after trusted model wrappers and before app hooks, result items, guardrails, output validation and history. Each filter sees the previous filter's output. Keep any later plugin from adding private text again.
+Use [`redact("TICKET-42")`](redactor/README.md) to protect assistant text and refusals. Install it in `RunConfig.plugins` to cover handoffs, or on one agent to cover its own model calls. The SDK applies assistant filters after trusted model wrappers and before app hooks, result items, guardrails, output validation and history.
+
+Choose one filter per plugin. Use `filter_assistant_text` for separate policies on ordinary text and refusals. Use `filter_assistant_parts` when a value can cross from one kind into the other. For instance, a UI might display a text delta ending in `TIC` followed by a refusal starting with `KET-42`. The [redactor](redactor/src/example_redactor/__init__.py) checks the combined reply and both kinds individually.
+
+Each plugin finishes its edits to both kinds before the next plugin sees the response. Keep later plugins from adding private text again.
 
 On these turns the SDK requests model spans without payloads. The built-in Responses and Chat adapters skip the debug log that prints the reply, even when you enable data logging. The SDK waits for the model iterator to finish and close successfully. A failed close blocks delivery and tool execution. Each adapter still handles its own transport cleanup. After a clean finish the runner emits a delta for each filtered text or refusal part and one new completion. This delays the first token. The new completion preserves output items and usage. It omits request details such as tool definitions.
 
@@ -165,7 +175,7 @@ To show text incrementally while retaining the original in the app, use `redact(
 
 ### Check host and history limits
 
-`wrap_model` and `filter_assistant_text` require client-managed history. With server-managed conversations, the SDK also rejects `before_model` when handoff input checks require a complete history. These restrictions include `conversation` and `previous_response_id` in resolved `extra_args` and `extra_body`. Remove non-null selectors from both, even when one would override the other. Setting `store=True` alone does not select a conversation.
+`wrap_model` and both assistant filters require client-managed history. With server-managed conversations, the SDK also rejects `before_model` when handoff input checks require a complete history. These restrictions include `conversation` and `previous_response_id` in resolved `extra_args` and `extra_body`. Remove non-null selectors from both, even when one would override the other. Setting `store=True` alone does not select a conversation.
 
 The local tool wrapper skips nested agent calls, MCP tools, hosted actions and session-bound sandbox capabilities. `SandboxAgent` uses runner plugins for ordinary calls. Realtime and audio hosts have separate event loops. Protect audio and transport events in the host.
 
@@ -216,4 +226,4 @@ uv run --no-project python examples/plugins/turn_note/release_lab.py \
     "$out"/wheels/openai_agents-*.whl "$out"/wheels/agents_example_redactor-*.whl
 ```
 
-The lab builds a faulty 1.0.0 package in a temporary directory. Its note repeats on turn three. The regression test fails, the lab installs 1.0.1, and the same test passes. It checks that every other installed version stayed the same. In an app, pin the fixed wheel in your dependency file, update the lockfile and restart the process. To roll back, restore the previous pin and restart. The lab publishes nothing.
+The lab builds a faulty 1.0.0 package in a temporary directory. Its note repeats on turn three. The regression test fails, the lab installs 1.0.1.post1, and the same test passes. It checks that every other installed version stayed the same. In an app, pin the fixed wheel in your dependency file, update the lockfile and restart the process. To roll back, restore the previous pin and restart. The lab publishes nothing.

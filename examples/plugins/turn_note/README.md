@@ -4,11 +4,13 @@
 
 ## Build and test the wheel
 
-Use Python 3.10 or later and `uv` from the SDK repository root. Install the SDK from this checkout. Other builds with the same version may lack plugin API version 1. The tests use synthetic data and need no API key.
+Use Python 3.10 or later and `uv` from the SDK repository root. Use the private SDK wheel built below. Its version pin keeps installers from selecting the published SDK without plugin support. The tests use synthetic data and need no API key.
 
 ```sh
+uv run --no-project python examples/plugins/build_preview.py --out-dir dist/sdk
 uv build examples/plugins/turn_note --out-dir dist/turn_note
-uv run --no-project --with . --with ./dist/turn_note/agents_example_turn_note-1.0.1-py3-none-any.whl \
+uv run --no-project --with ./dist/sdk/openai_agents-0.28.1.dev1-py3-none-any.whl \
+    --with ./dist/turn_note/agents_example_turn_note-1.0.1.post1-py3-none-any.whl \
     python -m unittest discover -s examples/plugins/turn_note/tests
 ```
 
@@ -26,16 +28,16 @@ Run `shop` in place of `agent`. The [callback](src/example_turn_note/__init__.py
 
 ## Reproduce a bug and install the fix
 
-A sample bug report for version 1.0.0 says, "I set a note for turn two. After the second tool call, the model got the same note on turn three." The old callback used `ctx.turn >= turn`. Version 1.0.1 tests for equality.
+A sample bug report for version 1.0.0 says, "I set a note for turn two. After the second tool call, the model got the same note on turn three." The old callback used `ctx.turn >= turn`. Version 1.0.1 tests for equality. Its packaging update, 1.0.1.post1, requires the private SDK wheel.
 
 ```sh
-uv build --wheel --out-dir dist/sdk
+uv run --no-project python examples/plugins/build_preview.py --out-dir dist/sdk
 uv build examples/plugins/redactor --wheel --out-dir dist/redactor
 uv run --no-project python examples/plugins/turn_note/release_lab.py \
-    dist/sdk/openai_agents-0.28.0-py3-none-any.whl \
-    dist/redactor/agents_example_redactor-1.0.0-py3-none-any.whl
+    dist/sdk/openai_agents-0.28.1.dev1-py3-none-any.whl \
+    dist/redactor/agents_example_redactor-1.0.1-py3-none-any.whl
 ```
 
-The [release script](release_lab.py) builds both versions in a temporary directory. It installs the old wheel with the SDK and redactor in a fresh environment. After it reproduces the failure, it uses `uv pip install --no-index --no-deps` to upgrade only the note plugin. It checks dependencies, compares every installed version and reruns the tests. Look for `Verified agents-example-turn-note 1.0.1. Kept agents-example-redactor 1.0.0.` The script deletes the temporary environment when it exits.
+The [release script](release_lab.py) builds both versions in a temporary directory. It installs the old wheel with the SDK and redactor in a fresh environment. After it reproduces the failure, it uses `uv pip install --no-index` to upgrade only the note plugin. It checks dependencies, compares every installed version and reruns the tests. Look for `Verified agents-example-turn-note 1.0.1.post1. Kept agents-example-redactor 1.0.1.` The script deletes the temporary environment when it exits.
 
 For your own release, set `__version__` in the module. Hatchling uses it for the wheel and the plugin reports the same version. Before you publish, change the SDK range in [pyproject.toml](pyproject.toml) to the released versions you tested with plugin API version 1.

@@ -31,7 +31,7 @@ from ..exceptions import (
 )
 from ..items import ModelResponse, TResponseOutputItem, TResponseStreamEvent
 from ..models._response_terminal import RESPONSE_OUTPUT_CLASSES, raise_invalid_response
-from ..plugins import Plugin, PluginContext
+from ..plugins import AssistantTextPart, Plugin, PluginContext
 from ..run_context import RunContextWrapper
 from .plugins import _active, _check_stop, _error, _report
 
@@ -41,43 +41,63 @@ _Kind = Literal["output_text", "refusal"]
 
 def assistant_text_filters(agent: Agent[Any], context: RunContextWrapper[Any]) -> list[_Filter]:
     """Use the same installation for the model's trace policy and response delivery."""
-    return [(p, ctx) for p, ctx in _active(agent, context) if p.filter_assistant_text is not None]
+    return [(p, ctx) for p, ctx in _active(agent, context) if p._filters_assistant_text]
 
 
-def _apply(filters: Sequence[_Filter], kind: _Kind, parts: tuple[str, ...]) -> Iterator[str]:
+def _apply(
+    plugin: Plugin[Any],
+    ctx: PluginContext[Any],
+    parts: Sequence[ResponseOutputText | ResponseOutputRefusal],
+    kind: _Kind | None = None,
+) -> None:
     if not parts:
-        return iter(())
-    hook = "filter_assistant_text"
-    for plugin, ctx in filters:
-        callback = plugin.filter_assistant_text
-        assert callback is not None
+        return
+    hook = "filter_assistant_parts" if kind is None else "filter_assistant_text"
+    _check_stop()
+    try:
+        values = tuple(
+            part.text if isinstance(part, ResponseOutputText) else part.refusal for part in parts
+        )
+        if kind is None:
+            assert plugin.filter_assistant_parts is not None
+            ordered = tuple(
+                AssistantTextPart(part.type, value)
+                for part, value in zip(parts, values, strict=True)
+            )
+            edited = plugin.filter_assistant_parts(ctx, ordered)
+        else:
+            assert plugin.filter_assistant_text is not None
+            edited = plugin.filter_assistant_text(ctx, kind, values)
+        if inspect.iscoroutine(edited):
+            edited.close()
+        if (
+            type(edited) is not tuple
+            or len(edited) != len(parts)
+            or any(type(value) is not str for value in edited)
+            or any(
+                isinstance(part, ResponseOutputRefusal) and part.refusal and not value
+                for part, value in zip(parts, edited, strict=True)
+            )
+        ):
+            raise ValueError
+    except asyncio.CancelledError as error:
+        _raise_data_redacted_error(_prepare_data_redacted_error(error))
+    except Exception:
+        # Exit the handler before app diagnostics can log the original exception.
+        failure = _error(plugin, hook, "Return one string per part and preserve refusals.")
+        _mark_error_data_redacted(failure)
+    else:
         _check_stop()
-        try:
-            edited = callback(ctx, kind, parts)
-            if inspect.iscoroutine(edited):
-                edited.close()
-            if (
-                type(edited) is not tuple
-                or len(edited) != len(parts)
-                or any(type(value) is not str for value in edited)
-                or (
-                    kind == "refusal"
-                    and any(a and not b for a, b in zip(parts, edited, strict=True))
-                )
-            ):
-                raise ValueError
-        except asyncio.CancelledError as error:
-            _raise_data_redacted_error(_prepare_data_redacted_error(error))
-        except Exception:
-            # A callback exception or its traceback can hold the entire original message.
-            _report(plugin, ctx, hook, "failed")
-            failure = _error(plugin, hook, "Return one string per part and preserve refusals.")
-            _mark_error_data_redacted(failure)
-            _raise_data_redacted_error(failure)
-        _check_stop()
-        _report(plugin, ctx, hook, "filtered", (kind,))
-        parts = edited
-    return iter(parts)
+        _report(plugin, ctx, hook, "filtered", tuple(dict.fromkeys(part.type for part in parts)))
+        for part, value in zip(parts, edited, strict=True):
+            if isinstance(part, ResponseOutputText):
+                part.text = value
+            else:
+                part.refusal = value
+        return
+
+    _report(plugin, ctx, hook, "failed")
+    _raise_data_redacted_error(failure)
 
 
 def _project_message(item: ResponseOutputMessage) -> ResponseOutputMessage:
@@ -183,17 +203,15 @@ def filter_assistant_text(
     parts = [
         part for item in output if isinstance(item, ResponseOutputMessage) for part in item.content
     ]
-    texts = _apply(
-        filters, "output_text", tuple(p.text for p in parts if isinstance(p, ResponseOutputText))
-    )
-    refusals = _apply(
-        filters, "refusal", tuple(p.refusal for p in parts if isinstance(p, ResponseOutputRefusal))
-    )
-    for part in parts:
-        if isinstance(part, ResponseOutputText):
-            part.text = next(texts)
+    texts = [p for p in parts if isinstance(p, ResponseOutputText)]
+    refusals = [p for p in parts if isinstance(p, ResponseOutputRefusal)]
+    # Complete each installation's edits before exposing either kind to the next one.
+    for plugin, ctx in filters:
+        if plugin.filter_assistant_parts is not None:
+            _apply(plugin, ctx, parts)
         else:
-            part.refusal = next(refusals)
+            _apply(plugin, ctx, texts, "output_text")
+            _apply(plugin, ctx, refusals, "refusal")
     return output
 
 

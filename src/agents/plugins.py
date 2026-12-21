@@ -108,6 +108,14 @@ class PluginEvent:
     fields: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class AssistantTextPart:
+    """One message part in response order. Refusal parts carry their refusal in text."""
+
+    kind: Literal["output_text", "refusal"]
+    text: str = field(repr=False)
+
+
 @dataclass(frozen=True, kw_only=True)
 class Plugin(Generic[TContext]):
     """A versioned set of callbacks installed on an Agent or in RunConfig.
@@ -154,6 +162,7 @@ class Plugin(Generic[TContext]):
     ) = None
     """Filter complete assistant parts before delivery, history, hooks and output validation.
 
+    Called separately for text and refusals. Use filter_assistant_parts to see both together.
     Return one string per part of the given kind, in order. Preserve nonempty refusals.
     On these turns the runner requests model traces without payloads. It withholds the
     provider stream, then emits filtered deltas and completion after the model iterator closes.
@@ -190,6 +199,21 @@ class Plugin(Generic[TContext]):
     transform_text: Callable[[AsyncIterator[str]], AsyncIterator[str]] | None = None
     """Transform client text deltas from stream_text(). Raw events and storage are unchanged."""
 
+    filter_assistant_parts: (
+        Callable[[PluginContext[TContext], tuple[AssistantTextPart, ...]], tuple[str, ...]] | None
+    ) = None
+    """Filter text and refusals together in model order, across all messages in a response.
+
+    Use this instead of filter_assistant_text when a policy depends on the order of
+    different kinds of parts. Return one string per part. The SDK preserves the kinds,
+    requires nonempty refusals to stay nonempty and applies the same delivery, trace
+    and client-managed history rules as filter_assistant_text.
+    """
+
+    @property
+    def _filters_assistant_text(self) -> bool:
+        return self.filter_assistant_text is not None or self.filter_assistant_parts is not None
+
     def __post_init__(self) -> None:
         if not self.name.strip() or not self.version.strip():
             raise PluginError("Plugin name and version must be non-empty.")
@@ -197,6 +221,11 @@ class Plugin(Generic[TContext]):
             raise PluginError(
                 f"{self.name} {self.version} requires plugin API {self.api_version}. "
                 f"This SDK supports API {PLUGIN_API_VERSION}."
+            )
+        if self.filter_assistant_text is not None and self.filter_assistant_parts is not None:
+            raise PluginError(
+                f"{self.name} {self.version} must choose filter_assistant_text or "
+                "filter_assistant_parts, not both."
             )
         object.__setattr__(self, "tools", tuple(self.tools))
         if self.tools:

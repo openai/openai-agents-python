@@ -105,4 +105,6 @@ def cache_reads(
                 done = pending.pop(key)
             done.set_result(None)
 
-    return Plugin(name="openai.tool-cache", version="0.1.0", api_version=1, wrap_tool=wrap_tool)
+    return Plugin(
+        name="openai.tool-cache", version="0.1.0.post1", api_version=1, wrap_tool=wrap_tool
+    )

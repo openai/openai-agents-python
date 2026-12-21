@@ -1128,8 +1128,9 @@ class RunResultStreaming(RunResultBase):
         first, then the starting agent's filters, across the entire stream including
         handoffs. No raw events, completed items, exceptions or fallback final outputs
         are yielded. Handle raised exceptions in the app. Client transforms alone leave
-        history, tracing and final_output unchanged. Use Plugin.filter_assistant_text
-        for model output. Neither hook waits for final output guardrails before delivery.
+        history, tracing and final_output unchanged. Use Plugin.filter_assistant_parts
+        for model output that can mix text and refusals, or Plugin.filter_assistant_text
+        to filter each kind separately. Delivery does not wait for final output guardrails.
         """
         try:
             async with aclosing(self._stream_text()) as chunks:

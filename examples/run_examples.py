@@ -61,6 +61,7 @@ COMMON_PATH_HINTS = (
 DISCOVERY_EXCLUDE = {
     "examples/run_examples.py",
     # The release lab takes two wheel paths instead of a prompt.
+    "examples/plugins/build_preview.py",
     "examples/plugins/turn_note/release_lab.py",
     "examples/sandbox/tutorials/data/dataroom/setup.py",
 }

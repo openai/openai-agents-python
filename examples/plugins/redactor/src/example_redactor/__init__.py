@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from typing import Any, Literal
+from typing import Any
 
-from agents import Plugin, PluginContext
+from agents import AssistantTextPart, Plugin, PluginContext
 
 
 def redact(
@@ -23,31 +23,51 @@ def redact(
     ):
         raise ValueError("Choose a marker without the value and with delimiters absent from it.")
 
-    def protect(
-        ctx: PluginContext[Any],
-        kind: Literal["output_text", "refusal"],
-        parts: tuple[str, ...],
-    ) -> tuple[str, ...]:
-        # A match can also cross two parts or messages. Put its marker where it starts.
-        text = "".join(parts)
-        match = text.find(secret)
-        if match < 0:
-            return parts
-        cursor = end = 0
+    def protect(ctx: PluginContext[Any], parts: tuple[AssistantTextPart, ...]) -> tuple[str, ...]:
+        # Clients can display all parts, just text, or just refusals. Find matches
+        # in the original views before any replacement can hide another match.
+        spans: list[list[tuple[int, int]]] = [[] for _ in parts]
+        views = [list(range(len(parts)))]
+        mixed = len({part.kind for part in parts}) > 1
+        if mixed:
+            for kind in ("output_text", "refusal"):
+                views.append([i for i, part in enumerate(parts) if part.kind == kind])
+
+        for indices in views:
+            text = "".join(parts[i].text for i in indices)
+            match = text.find(secret)
+            offset = 0
+            for i in indices:
+                end = offset + len(parts[i].text)
+                while 0 <= match < end:
+                    stop = match + len(secret)
+                    if end > offset:
+                        # A negative start continues a match from an earlier part.
+                        # For mixed output, mark each affected part so that skipping
+                        # the other kind cannot join text into a new secret.
+                        start = match - offset
+                        if mixed:
+                            start = max(0, start)
+                        spans[i].append((start, min(stop, end) - offset))
+                    if stop > end:
+                        break
+                    match = text.find(secret, stop)
+                offset = end
+
         output = []
-        for part in parts:
-            end += len(part)
+        for part, matches in zip(parts, spans, strict=True):
+            cursor = 0
             pieces: list[str] = []
-            while 0 <= match < end:
-                pieces.extend((text[cursor:match], replacement))
-                cursor = match + len(secret)
-                match = text.find(secret, cursor)
-            if cursor < end:
-                pieces.append(text[cursor:end])
-                cursor = end
+            for start, end in sorted(matches):
+                if start >= cursor:
+                    pieces.extend((part.text[cursor:start], replacement))
+                cursor = max(cursor, end)
+            pieces.append(part.text[cursor:])
             value = "".join(pieces)
-            # A refusal must stay a refusal even if a match spans the whole part.
-            output.append(replacement if kind == "refusal" and part and not value else value)
+            # Keep refusal decisions intact even when a whole part was consumed.
+            if part.kind == "refusal" and part.text and not value:
+                value = replacement
+            output.append(value)
         return tuple(output)
 
     async def transform(chunks: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -69,8 +89,8 @@ def redact(
 
     return Plugin(
         name="example.redactor",
-        version="1.0.0",
+        version="1.0.1",
         api_version=1,
-        filter_assistant_text=None if client_only else protect,
+        filter_assistant_parts=None if client_only else protect,
         transform_text=transform if client_only else None,
     )

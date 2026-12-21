@@ -257,15 +257,16 @@ async def _callback(
         _check_stop()
         if _is_error_data_redacted(error):
             raise
-        _report(
-            plugin,
-            ctx,
-            hook,
-            "failed" if hook in ("before_model", "require_approval") else "blocked",
-        )
-        raise _error(plugin, hook, "Callback failed.") from error
-    _check_stop()
-    return result
+        failure = error
+    else:
+        _check_stop()
+        return result
+
+    # Invoke diagnostics after leaving the handler. A logger can read the
+    # active exception even when the event itself contains only metadata.
+    action = "failed" if hook in ("before_model", "require_approval") else "blocked"
+    _report(plugin, ctx, hook, action)
+    raise _error(plugin, hook, "Callback failed.") from failure
 
 
 def validate_server_history(agent: Agent[Any], *, guarded_handoffs: bool) -> None:
@@ -277,7 +278,7 @@ def validate_server_history(agent: Agent[Any], *, guarded_handoffs: bool) -> Non
         plugin = binding.plugin
         if (
             (not run.streamed and plugin.wrap_model is not None)
-            or plugin.filter_assistant_text is not None
+            or plugin._filters_assistant_text
             or (guarded_handoffs and plugin.before_model is not None)
         ):
             raise _error(plugin, "model", "Use client-managed history for this hook.")
@@ -445,6 +446,7 @@ async def _around(
                         run.stream._redact_plugin_cancellation = True
                 raise
 
+        failure: Exception | None = None
         try:
             result = await callback(ctx, describe(), call_next)
         except (Exception, asyncio.CancelledError) as error:
@@ -458,10 +460,12 @@ async def _around(
                 error
             ):
                 raise
-            _report(plugin, ctx, hook, "failed")
-            raise _error(plugin, hook, "Callback failed.") from error
+            failure = error
         finally:
             closed = True
+        if failure is not None:
+            _report(plugin, ctx, hook, "failed")
+            raise _error(plugin, hook, "Callback failed.") from failure
         check_downstream(failed=False)
         if not isinstance(result, expected):
             raise _error(plugin, hook, f"Return a {expected.__name__}.")

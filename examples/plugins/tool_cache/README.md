@@ -4,12 +4,15 @@ Use `openai-agents-tool-cache` for read-only functions that return plain strings
 
 ## Install and test
 
-Use Python 3.10 or later and `uv`. Run these commands from the SDK repository root on this branch. Both SDK builds report version 0.28.0. The PyPI release lacks the plugin API, so install the local SDK alongside the plugin. Before publishing, require the first SDK release that supports plugin API 1.
+Use Python 3.10 or later and `uv`. Run these commands from the SDK repository root on this branch. The cache requires the private 0.28.1.dev1 SDK wheel. The PyPI release at 0.28.0 lacks the plugin API. Before publishing, require the first SDK release that supports plugin API 1.
 
 ```sh
+uv run --no-project python examples/plugins/build_preview.py --out-dir .tmp/cache-dist
 uv build examples/plugins/tool_cache --out-dir .tmp/cache-dist
 uv venv .tmp/cache-test
-uv pip install --python .tmp/cache-test/bin/python . .tmp/cache-dist/openai_agents_tool_cache-0.1.0-py3-none-any.whl pytest pytest-asyncio
+uv pip install --python .tmp/cache-test/bin/python \
+    .tmp/cache-dist/openai_agents-0.28.1.dev1-py3-none-any.whl \
+    .tmp/cache-dist/openai_agents_tool_cache-0.1.0.post1-py3-none-any.whl pytest pytest-asyncio
 uv run --no-project --python .tmp/cache-test/bin/python python -m pytest -q examples/plugins/tool_cache/tests
 ```
 

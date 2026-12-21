@@ -97,6 +97,7 @@ from .models.openai_responses import (
 )
 from .plugins import (
     PLUGIN_API_VERSION,
+    AssistantTextPart,
     ModelPatch,
     Plugin,
     PluginConflictError,
@@ -499,6 +500,7 @@ __all__ = [
     "ResponsesWebSocketSession",
     "RunConfig",
     "PLUGIN_API_VERSION",
+    "AssistantTextPart",
     "ModelPatch",
     "Plugin",
     "PluginConflictError",

@@ -34,7 +34,7 @@ def run(work: Path, sdk: Path, redactor: Path) -> None:
         shutil.copy(HERE / name, old)
     module = old / "src/example_turn_note/__init__.py"
     source = module.read_text(encoding="utf-8")
-    source = source.replace('__version__ = "1.0.1"', '__version__ = "1.0.0"')
+    source = source.replace('__version__ = "1.0.1.post1"', '__version__ = "1.0.0"')
     module.write_text(source.replace("ctx.turn == turn", "ctx.turn >= turn"), encoding="utf-8")
     broken = build(old, work / "before")
     fixed = build(HERE, work / "after")
@@ -51,13 +51,15 @@ def run(work: Path, sdk: Path, redactor: Path) -> None:
         raise SystemExit(f"Could not reproduce the reported failure.\n{failure.stderr}")
     print("Reproduced the extra note on turn three in 1.0.0.", flush=True)
 
-    subprocess.run([*install, "--no-index", "--no-deps", fixed], check=True)
+    subprocess.run([*install, "--no-index", fixed], check=True)
     subprocess.run(["uv", "pip", "check", "--python", python], check=True)
     after = versions(python)
-    if before[PACKAGE] != "1.0.0" or after != {**before, PACKAGE: "1.0.1"}:
-        raise SystemExit("Expected only agents-example-turn-note to change from 1.0.0 to 1.0.1.")
+    if before[PACKAGE] != "1.0.0" or after != {**before, PACKAGE: "1.0.1.post1"}:
+        raise SystemExit(
+            "Expected only agents-example-turn-note to change from 1.0.0 to 1.0.1.post1."
+        )
     subprocess.run(tests, check=True)
-    print(f"Verified {PACKAGE} 1.0.1. Kept {REDACTOR} {after[REDACTOR]}.")
+    print(f"Verified {PACKAGE} 1.0.1.post1. Kept {REDACTOR} {after[REDACTOR]}.")
 
 
 if __name__ == "__main__":

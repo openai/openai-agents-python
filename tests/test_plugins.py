@@ -91,6 +91,7 @@ def test_plugin_exports() -> None:
         "PluginContext",
         "PluginEvent",
         "PluginToolCall",
+        "AssistantTextPart",
         "ModelPatch",
         "ToolOutcome",
         "PluginError",
@@ -131,6 +132,14 @@ def test_plugin_fields_follow_released_agent_fields() -> None:
 def test_plugin_api_and_installation_errors() -> None:
     with pytest.raises(PluginError, match="reader.*API 2"):
         Plugin(name="reader", version="0.2", api_version=PLUGIN_API_VERSION + 1)
+
+    with pytest.raises(PluginError, match="reader.*filter_assistant_text.*filter_assistant_parts"):
+        Plugin(
+            name="reader",
+            version="0.2",
+            filter_assistant_text=lambda ctx, kind, parts: parts,
+            filter_assistant_parts=lambda ctx, parts: tuple(part.text for part in parts),
+        )
 
     plugin = Plugin(name="reader", version="0.2")
     with pytest.raises(PluginConflictError, match="reader"):

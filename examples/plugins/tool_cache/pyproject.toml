@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openai-agents-tool-cache"
-version = "0.1.0"
+version = "0.1.0.post1"
 description = "Cache selected read-only function tools in the OpenAI Agents SDK"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 keywords = ["openai-agents-plugin"]
-dependencies = ["openai-agents>=0.28.0,<0.29.0"]
+dependencies = ["openai-agents==0.28.1.dev1"]
 
 [project.entry-points."openai_agents.plugins.v1"]
 "openai.tool-cache" = "agents_tool_cache:cache_reads"
