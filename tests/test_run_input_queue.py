@@ -2568,6 +2568,49 @@ async def test_steered_first_request_keeps_initial_input_across_guardrail_retry(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_a_partial_copy_cannot_change_the_order_of_withheld_messages(stream: bool) -> None:
+    updates = RunInputQueue()
+    model = ScriptedModel(
+        [
+            ModelStep(checkpoint_reason="pause", response_id="start"),
+            ModelStep(checkpoint_reason="pause", response_id="accepted"),
+            [get_text_message("Done")],
+        ]
+    )
+    agent = Agent(name="Worker", model=model)
+    state = (await Runner.run(agent, "Task", auto_previous_response_id=True)).to_state()
+    for text in ("Report", "Hold", "Report"):
+        updates.add_input(text)
+
+    class Last(RunHooks[None]):
+        copy_item = True
+
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[None],
+            agent: Agent[None],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            item = input_items[-1]
+            input_items[:] = [item.copy() if self.copy_item else item]
+
+    hooks = Last()
+    with pytest.raises(UserError, match="cannot safely associate"):
+        await _run(agent, updates, stream, state, hooks=hooks)
+    assert len(model.calls) == 1
+    state = await RunState.from_string(agent, state.to_string())
+    hooks.copy_item = False
+    result = await _run(agent, updates, stream, state, hooks=hooks)
+    saved = await RunState.from_string(agent, result.to_state().to_string())
+    expected = [{"role": "user", "content": text} for text in ("Report", "Hold")]
+    assert saved.pending_input == expected
+    assert (await _run(agent, updates, stream, saved)).final_output == "Done"
+    assert model.calls[2].input == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("stream", "auto"), [(False, False), (True, False), (False, True)])
 async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool, auto: bool) -> None:
     from openai.types.responses.response_output_item import McpApprovalRequest

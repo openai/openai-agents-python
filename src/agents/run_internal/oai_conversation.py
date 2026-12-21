@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any, cast
 
 from ..exceptions import UserError
@@ -491,8 +492,9 @@ class OpenAIServerConversationTracker:
 
         error = (
             "The runner cannot safely associate a reconstructed item with pending RunState "
-            "input. Preserve the item in filters and hooks, return an unchanged copy, or omit it."
+            "input. Preserve the original item in filters and hooks when the order is ambiguous."
         )
+        partial: dict[str, str] = {}
         for fingerprint, indices in copies.items():
             candidates = [
                 source
@@ -500,22 +502,29 @@ class OpenAIServerConversationTracker:
                 if (id(source[0]), source[1]) not in retained
             ]
             if len(indices) < len(candidates):
-                # Identical pending messages are interchangeable, but an original
-                # item and a pending message have different receipt semantics.
+                # An original and a pending item receive different receipts.
                 input_ids = {input_id for _, input_id in candidates}
                 if None in input_ids and len(input_ids) > 1:
                     raise UserError(error)
+                partial.update((key, fingerprint) for key in input_ids if key is not None)
             for index, source in zip(indices, candidates, strict=False):
                 sources[index] = source
 
-        pending_ids = {
+        matched = {source[1] for source in sources if source is not None}
+        pending = [
             input_id
             for _, _, input_id in self.prepared_item_sources.values()
             if input_id is not None
-        }
-        matched = {source[1] for source in sources if source is not None}
-        if pending_ids - matched and any(source is None for source in sources):
+        ]
+        if any(source is None for source in sources) and any(key not in matched for key in pending):
             raise UserError(error)
+        if partial:
+            # In "A, B, A", sending one copy of A could leave either "A, B"
+            # or "B, A" pending. Ignore only items we know were included.
+            possible = (partial.get(key) for key in pending if key in partial or key not in matched)
+            groups = [key for key, _ in groupby(possible) if key is not None]
+            if len(groups) != len(set(groups)):
+                raise UserError(error)
         return sources
 
     def snapshot_delivery(
