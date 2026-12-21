@@ -1865,6 +1865,8 @@ async def start_streaming(
                     run_state._session_items = list(streamed_result.new_items)
 
             current_turn += 1
+            if run_config._plugin_run is not None:
+                run_config._plugin_run.turn = current_turn
             streamed_result.current_turn = current_turn
             streamed_result._current_turn_persisted_item_count = 0
             if run_state is not None:
@@ -2477,9 +2479,14 @@ async def start_streaming(
     except BaseException as error:
         if _is_error_data_redacted(error):
             _detach_data_redacted_error_traceback(error)
-        if _is_tool_local_cancellation(error) and streamed_result._tool_error_selected:
-            # Task.exception() cannot report cancellation. Keep the selected
-            # tool failure observable instead of ending the stream successfully.
+        if (_is_tool_local_cancellation(error) and streamed_result._tool_error_selected) or (
+            isinstance(error, asyncio.CancelledError)
+            and run_config._plugin_run is not None
+            and streamed_result._cancel_mode != "immediate"
+            and streamed_result._stored_exception is None
+        ):
+            # Task.exception() cannot report cancellation. A cancelled dependency
+            # in a plugin or tool must not appear to have completed the run.
             streamed_result._stored_exception = error
             streamed_result._stored_failure_stage = None
         raise
@@ -2665,6 +2672,7 @@ async def _prepare_turn_tools(
     context_wrapper: RunContextWrapper[TContext],
     original_input: str | list[TResponseInputItem],
     *,
+    run_config: RunConfig,
     should_run_agent_start_hooks: bool,
 ) -> list[Tool]:
     public_agent = bindings.public_agent
@@ -2677,6 +2685,8 @@ async def _prepare_turn_tools(
 
     with guard_agent_tool_configuration(public_agent):
         if should_run_agent_start_hooks:
+            if run_config._plugin_run is not None:
+                await run_config._plugin_run.emit(public_agent, context_wrapper, "agent_start")
             agent_hook_context = AgentHookContext(
                 context=context_wrapper.context,
                 usage=context_wrapper.usage,
@@ -2746,28 +2756,12 @@ async def run_single_turn_streamed(
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
 
-    async def raise_if_input_guardrail_tripwire_known() -> None:
-        tripwire_result = streamed_result._triggered_input_guardrail_result
-        if tripwire_result is not None:
-            raise streamed_result._input_guardrail_tripwire(tripwire_result)
-
-        task = streamed_result._input_guardrails_task
-        if task is None or not task.done():
-            return
-
-        guardrail_exception = task.exception()
-        if guardrail_exception is not None:
-            raise guardrail_exception
-
-        tripwire_result = streamed_result._triggered_input_guardrail_result
-        if tripwire_result is not None:
-            raise streamed_result._input_guardrail_tripwire(tripwire_result)
-
     all_tools = await _prepare_turn_tools(
         bindings,
         hooks,
         context_wrapper,
         streamed_result.input,
+        run_config=run_config,
         should_run_agent_start_hooks=should_run_agent_start_hooks,
     )
 
@@ -2852,6 +2846,10 @@ async def run_single_turn_streamed(
         run_items=streamed_result.new_items,
         reasoning_item_id_policy=reasoning_item_id_policy,
     )
+    if run_config._plugin_run is not None:
+        filtered, model_settings = await run_config._plugin_run.prepare_model(
+            public_agent, context_wrapper, run_config, filtered, model_settings
+        )
     filtered.input = _prepare_request_input(
         filtered.input,
         model_settings,
@@ -3104,10 +3102,12 @@ async def run_single_turn_streamed(
             ),
             hooks.on_llm_end(context_wrapper, public_agent, final_response),
         )
+        if run_config._plugin_run is not None:
+            await run_config._plugin_run.emit(public_agent, context_wrapper, "model_end")
         return response_accepted
 
     async def check_input_guardrails_before_side_effects() -> None:
-        await raise_if_input_guardrail_tripwire_known()
+        streamed_result._raise_if_input_guardrail_tripwire_known()
 
     single_step_result = await get_single_step_result_from_response(
         bindings=bindings,
@@ -3176,6 +3176,7 @@ async def run_single_turn(
         hooks,
         context_wrapper,
         original_input,
+        run_config=run_config,
         should_run_agent_start_hooks=should_run_agent_start_hooks,
     )
 
@@ -3256,6 +3257,8 @@ async def run_single_turn(
             ),
             hooks.on_llm_end(context_wrapper, public_agent, new_response),
         )
+        if run_config._plugin_run is not None:
+            await run_config._plugin_run.emit(public_agent, context_wrapper, "model_end")
         return response_accepted
 
     return await get_single_step_result_from_response(
@@ -3321,6 +3324,10 @@ async def get_new_response(
     )
     model_settings = maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
 
+    if run_config._plugin_run is not None:
+        filtered, model_settings = await run_config._plugin_run.prepare_model(
+            public_agent, context_wrapper, run_config, filtered, model_settings
+        )
     filtered.input = _prepare_request_input(
         filtered.input,
         model_settings,

@@ -4,10 +4,12 @@ import abc
 import asyncio
 import copy
 import weakref
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import InitVar, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
+from openai.types.responses import ResponseTextDeltaEvent
 from pydantic import GetCoreSchemaHandler
 from pydantic_core import core_schema
 
@@ -34,6 +36,7 @@ from .items import (
     TResponseInputItem,
 )
 from .logger import log_tool_action_warning, logger
+from .plugins import Plugin, PluginError
 from .run_context import RunContextWrapper
 from .run_internal.items import (
     NestedHistoryOwnedItemRef,
@@ -799,6 +802,7 @@ class RunResultStreaming(RunResultBase):
         init=False,
         repr=False,
     )
+    _text_plugins: tuple[Plugin, ...] = field(default=(), init=False, repr=False)
 
     def __post_init__(self, _run_impl_task: asyncio.Task[Any] | None) -> None:
         # Keep transient diagnostics outside the public dataclass shape.
@@ -973,6 +977,23 @@ class RunResultStreaming(RunResultBase):
         # Selection precedes draining sibling tasks and reporting the stream outcome.
         self._tool_error_selected = True
 
+    def _raise_if_input_guardrail_tripwire_known(self) -> None:
+        tripwire_result = self._triggered_input_guardrail_result
+        if tripwire_result is not None:
+            raise self._input_guardrail_tripwire(tripwire_result)
+
+        task = self._input_guardrails_task
+        if task is None or not task.done():
+            return
+
+        guardrail_exception = task.exception()
+        if guardrail_exception is not None:
+            raise guardrail_exception
+
+        tripwire_result = self._triggered_input_guardrail_result
+        if tripwire_result is not None:
+            raise self._input_guardrail_tripwire(tripwire_result)
+
     def _input_guardrail_tripwire(
         self, result: InputGuardrailResult
     ) -> InputGuardrailTripwireTriggered:
@@ -1109,6 +1130,107 @@ class RunResultStreaming(RunResultBase):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    def stream_text(self) -> _TextStream:
+        """Yield output text deltas through the run's text transforms in registration order.
+
+        Choose one reader per result. Use this iterator for client text and close it with
+        `aclose()` if the client disconnects. The transforms can buffer text across deltas
+        and turns. Without transforms, text passes through unchanged.
+
+        This projection never forwards terminal payloads or tool events. It leaves
+        `stream_events()`, `final_output`, session history and tracing unchanged. Keep
+        those channels and exceptions on the application side. Text can arrive before
+        output guardrails finish.
+        """
+        return _TextStream(self)
+
+    async def _read_text(self) -> AsyncGenerator[str, None]:
+        try:
+            async with aclosing(self._stream_text()) as text:
+                async for chunk in text:
+                    yield chunk
+        except BaseException as error:
+            if not _is_error_data_redacted(error):
+                raise
+            # Discard transform frames and the previous chunk just as stream_events does.
+            _detach_data_redacted_error_traceback(error)
+            self = cast(Any, None)
+            chunk = cast(Any, None)
+            _raise_data_redacted_error(error)
+
+    async def _stream_text(self) -> AsyncGenerator[str, None]:
+        events = self.stream_events()
+        failure: BaseException | None = None
+
+        stack = AsyncExitStack()
+
+        async def deltas() -> AsyncGenerator[str, None]:
+            async for event in events:
+                if event.type == "raw_response_event" and isinstance(
+                    event.data, ResponseTextDeltaEvent
+                ):
+                    yield event.data.delta
+
+        async def finish_events() -> None:
+            # Even a transform that never reads its input must settle the runner.
+            async for _ in events:
+                pass
+
+        def stop(error: BaseException) -> None:
+            nonlocal failure
+            if failure is None:
+                failure = error
+                # A later filter may swallow this error. Stop the producer now
+                # so cleanup never waits for it to finish an abandoned request.
+                if not self.is_complete:
+                    self.cancel()
+
+        async def cleanup(close: Callable[[], Awaitable[None]]) -> None:
+            try:
+                await close()
+            except BaseException as error:
+                stop(error)
+
+        async def observe(source: AsyncIterator[str]) -> AsyncGenerator[str, None]:
+            # A later filter can catch a failure and try to emit a fallback.
+            # Observe every stage so the first failure still reaches the app.
+            try:
+                async for chunk in source:
+                    if failure is not None:
+                        raise failure
+                    if self._cancel_mode == "immediate":
+                        return
+                    if not isinstance(chunk, str):
+                        raise PluginError("A transform_text plugin yielded a non-text value")
+                    yield chunk
+            except (Exception, asyncio.CancelledError) as error:
+                stop(error)
+                raise
+
+        def register(source: AsyncIterator[str]) -> AsyncIterator[str]:
+            close = getattr(source, "aclose", None)
+            if callable(close):
+                stack.push_async_callback(cleanup, close)
+            reader = observe(source)
+            stack.push_async_callback(cleanup, reader.aclose)
+            return reader
+
+        stack.push_async_callback(cleanup, finish_events)
+        chunks = register(deltas())
+        try:
+            for plugin in self._text_plugins:
+                if plugin.transform_text is not None:
+                    chunks = register(plugin.transform_text(chunks))
+
+            async for chunk in chunks:
+                yield chunk
+        except BaseException as error:
+            stop(error)
+
+        await stack.aclose()
+        if failure is not None:
+            raise failure
 
     async def stream_events(self) -> AsyncIterator[StreamEvent]:
         """Stream deltas for new items as they are generated. We're using the types from the
@@ -1483,3 +1605,25 @@ class RunResultStreaming(RunResultBase):
                 )
         _copy_pending_nested_agent_tool_states(state, self)
         return state
+
+
+class _TextStream(AsyncIterator[str]):
+    def __init__(self, result: RunResultStreaming) -> None:
+        self._pending: RunResultStreaming | None = result
+        self._reader = result._read_text()
+
+    async def __anext__(self) -> str:
+        # A redacted error's traceback must not retain the raw result.
+        self._pending = None
+        return await self._reader.__anext__()
+
+    async def aclose(self) -> None:
+        await self._reader.aclose()
+        if self._pending is not None:
+            # Closing an unstarted async generator skips its entire body, but
+            # run_streamed has already scheduled the producer.
+            self._pending.cancel()
+            events = self._pending.stream_events()
+            self._pending = None
+            async for _ in events:
+                pass

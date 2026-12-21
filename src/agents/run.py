@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import warnings
+import weakref
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -845,6 +846,8 @@ class AgentRunner:
             if is_resumed_state and run_state is not None:
                 run_state.set_trace(get_current_trace())
                 current_turn = run_state._current_turn
+                if run_config._plugin_run is not None:
+                    run_config._plugin_run.turn = current_turn
                 raw_original_input = run_state._original_input
                 original_input = normalize_resumed_input(raw_original_input)
                 (
@@ -1621,6 +1624,8 @@ class AgentRunner:
                             if not run_state._pending_input:
                                 run_state._retain_history(list(generated_items), session_items)
                     current_turn += 1
+                    if run_config._plugin_run is not None:
+                        run_config._plugin_run.turn = current_turn
                     if max_turns is not None and current_turn > max_turns:
                         _error_tracing.attach_error_to_span(
                             current_span,
@@ -2967,6 +2972,10 @@ class AgentRunner:
                 ),
             )
             # A stream can be cancelled before its background task starts.
+            if run_config._plugin_run is not None:
+                run_config._plugin_run.stream = weakref.ref(streamed_result)
+                streamed_result._text_plugins = run_config._plugin_run.plugins
+                run_config._plugin_run.turn = streamed_result.current_turn
             streamed_result._initial_input_guardrails_pending = not is_resumed_state and bool(
                 starting_agent.input_guardrails or run_config.input_guardrails
             )

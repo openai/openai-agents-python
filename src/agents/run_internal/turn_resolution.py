@@ -626,6 +626,10 @@ async def execute_handoffs(
     actual_handoff = run_handoffs[0]
     with handoff_span(from_agent=public_agent.name) as span_handoff:
         handoff = actual_handoff.handoff
+        if run_config._plugin_run is not None:
+            await run_config._plugin_run.emit(
+                public_agent, context_wrapper, "before_handoff", handoff.tool_name
+            )
         if handoff._agent_ref is not None:
             target_agent = handoff._agent_ref()
             if target_agent is not None:

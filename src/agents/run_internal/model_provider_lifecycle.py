@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from typing import Any
 
 from ..logger import log_model_action_warning, logger
 from ..models.interface import ModelProvider
 from ..run_config import RunConfig, _coerce_run_config
+from .plugins import PluginRun
 
 
 def _normalize_run_config_for_runner(
@@ -16,6 +18,11 @@ def _normalize_run_config_for_runner(
         isinstance(value, dict) and "model_provider" not in value
     )
     run_config = RunConfig() if value is None else _coerce_run_config(value)
+    if run_config.plugins or run_config._plugin_run is not None:
+        # An app can copy ToolContext.run_config and remove every plugin for a child run.
+        run_config = copy.copy(run_config)
+        run_config.plugins = tuple(run_config.plugins)
+        run_config._plugin_run = PluginRun(run_config.plugins) if run_config.plugins else None
     return run_config, owns_model_provider
 
 
