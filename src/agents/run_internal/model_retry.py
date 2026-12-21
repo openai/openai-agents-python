@@ -21,6 +21,7 @@ from ..models._retry_runtime import (
     get_status_code as _get_status_code,
     iter_error_chain as _iter_error_chain,
     provider_managed_retries_disabled,
+    retry_error_chain,
     websocket_pre_event_retries_disabled,
 )
 from ..retry import (
@@ -106,14 +107,15 @@ def _is_abort_like_error(error: Exception) -> bool:
     return False
 
 
-def _is_network_like_error(error: Exception) -> bool:
+def _is_network_like_error(errors: tuple[Exception, ...]) -> bool:
+    error = errors[0]
     if isinstance(error, APIConnectionError | APITimeoutError | TimeoutError):
         return True
 
     if isinstance(error, _NETWORK_ERROR_TYPES):
         return True
 
-    for candidate in _iter_error_chain(error):
+    for candidate in errors:
         if isinstance(candidate, _NETWORK_ERROR_TYPES):
             return True
         if is_legacy_httpx_instance(candidate, *_LEGACY_NETWORK_ERROR_TYPE_NAMES):
@@ -135,18 +137,22 @@ def _is_network_like_error(error: Exception) -> bool:
 def _normalize_retry_error(
     error: Exception,
     provider_advice: ModelRetryAdvice | None,
+    *,
+    has_hosted_mcp: bool,
 ) -> ModelRetryNormalizedError:
+    errors = retry_error_chain(error, has_hosted_mcp=has_hosted_mcp)
     normalized = ModelRetryNormalizedError(
-        status_code=_get_status_code(error),
-        error_code=_get_error_code(error),
+        status_code=_get_status_code(errors),
+        error_code=_get_error_code(errors),
         message=str(error),
-        request_id=_get_request_id(error),
-        retry_after=_get_retry_after(error),
+        request_id=_get_request_id(errors),
+        retry_after=_get_retry_after(errors),
+        # Abort evidence remains a veto even when retry metadata excludes implicit context.
         is_abort=_is_abort_like_error(error),
-        is_network_error=_is_network_like_error(error),
+        is_network_error=_is_network_like_error(errors),
         is_timeout=any(
             isinstance(candidate, APITimeoutError | TimeoutError | ModelTimeoutError)
-            for candidate in _iter_error_chain(error)
+            for candidate in errors
         ),
     )
 
@@ -431,7 +437,7 @@ async def _evaluate_retry(
     if attempt > max_retries:
         return RetryDecision(retry=False)
 
-    normalized = _normalize_retry_error(error, provider_advice)
+    normalized = _normalize_retry_error(error, provider_advice, has_hosted_mcp=has_hosted_mcp)
     context = RetryPolicyContext(
         error=error,
         attempt=attempt,
