@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import warnings
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
@@ -43,6 +44,7 @@ from agents._tool_invocation import (
     tool_invocation_call_id,
     tool_invocation_identity,
     tool_invocation_identity_and_scope,
+    tool_output_identity,
 )
 from agents.decorators import tool
 from agents.editor import ApplyPatchOperation, ApplyPatchResult
@@ -2836,6 +2838,64 @@ async def test_serialized_completed_approval_skips_exact_replay(
         ]
         assert len(calls) == 1
         assert len(outputs) == 1
+
+
+@pytest.mark.asyncio
+async def test_legacy_output_matching_limits_call_id_comparisons(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    comparisons = 0
+
+    # Counting extraction alone misses repeated scans over already extracted IDs.
+    class CountedId(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__eq__(other)
+
+    def counted_identity(raw_item: Any) -> tuple[str, str] | None:
+        identity = tool_output_identity(raw_item)
+        return (identity[0], CountedId(identity[1])) if identity is not None else None
+
+    monkeypatch.setattr("agents.run_state.tool_output_identity", counted_identity)
+    fixture = Path(__file__).parent / "fixtures/run_state/minimal/v1_13.json"
+    payload = json.loads(fixture.read_text())
+    call_ids = [f"call_{i}" for i in range(32)]
+    history: list[dict[str, Any]] = []
+    for call_id in call_ids:
+        call = function_call("lookup", {}, call_id=call_id)
+        history.append(call.model_dump(exclude_none=True))
+        history.append({"type": "function_call_output", "call_id": call_id, "output": "ok"})
+    payload["original_input"] = history
+    agent = Agent(name="compat-agent")
+    restored = await RunState.from_string(agent, json.dumps(payload))
+
+    # Allow several lookups per output while rejecting a full scan for each call.
+    assert 0 < comparisons <= 8 * len(call_ids)
+    records = restored.to_json()["context"]["tool_invocations"]
+    assert set(records) == set(call_ids)
+    assert all(record["completed"] for record in records.values())
+
+
+@pytest.mark.asyncio
+async def test_legacy_output_matching_distinguishes_missing_and_wrong_kind() -> None:
+    fixture = Path(__file__).parent / "fixtures/run_state/minimal/v1_13.json"
+    payload = json.loads(fixture.read_text())
+    payload["original_input"] = [
+        function_call("lookup", {}, call_id=key).model_dump(exclude_none=True)
+        for key in ("missing", "wrong", "both")
+    ] + [
+        {"type": "custom_tool_call_output", "call_id": "wrong", "output": "other"},
+        {"type": "function_call_output", "call_id": "both", "output": "ok"},
+        {"type": "custom_tool_call_output", "call_id": "both", "output": "other"},
+    ]
+    restored = await RunState.from_json(Agent(name="compat-agent"), payload)
+    records = restored.to_json()["context"]["tool_invocations"]
+    assert "missing" not in records
+    assert records["wrong"]["executed"] and not records["wrong"]["completed"]
+    assert records["both"]["completed"]
 
 
 async def _restore_as_schema_1_13(
