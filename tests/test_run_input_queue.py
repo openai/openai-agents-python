@@ -3132,8 +3132,9 @@ async def test_busy_socket_keeps_the_checked_input(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["restore", "retry", "stream_retry"])
 async def test_busy_socket_keeps_a_noninterruptible_replacement(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     from agents.run import CallModelData, ModelInputData
     from tests.test_persistent_reasoning import _done_frames
@@ -3145,43 +3146,70 @@ async def test_busy_socket_keeps_a_noninterruptible_replacement(
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
         return ws
 
+    approval: TResponseInputItem = {
+        "type": "mcp_approval_response",
+        "approval_request_id": "req",
+        "approve": True,
+    }
+
     def forward(data: CallModelData[Any]) -> ModelInputData:
-        if len(data.model_data.input) == 2:
-            data.model_data.input[0] = {
-                "type": "mcp_approval_response",
-                "approval_request_id": "req",
-                "approve": True,
-            }
+        if len(data.model_data.input) == 1:
+            updates.steer("Update")
+        else:
+            data.model_data.input[0] = approval
         return data.model_data
 
     async with AsyncOpenAI(api_key="offline") as client:
         model = OpenAIResponsesWSModel("offline", client)
         monkeypatch.setattr(model, "_open_websocket_connection", connect)
+        lock = model._get_ws_request_lock()
+
+        def retry(context: RetryPolicyContext) -> RetryDecision:
+            assert not ws.sent_messages and context.replay_safety == "safe"
+            lock.release()
+            return RetryDecision(retry=True, delay=0)
+
         agent = Agent(
             name="Worker",
             model=model,
             model_settings=ModelSettings(extra_args={"timeout": httpx2.Timeout(None, pool=0)}),
         )
+        config = RunConfig(input_queue=updates, call_model_input_filter=forward)
+        await lock.acquire()
         try:
-            async with model._get_ws_request_lock():
-                result = Runner.run_streamed(
-                    agent,
-                    "Task",
-                    run_config=RunConfig(input_queue=updates, call_model_input_filter=forward),
-                    previous_response_id="parent",
-                    max_turns=1,
+            first: TResponseInputItem = approval
+            if mode != "restore":
+                agent.model_settings.retry = ModelRetrySettings(max_retries=1, policy=retry)
+            if mode == "retry":
+                result: RunResult | RunResultStreaming = await Runner.run(
+                    agent, "Task", run_config=config, previous_response_id="parent", max_turns=1
                 )
-                updates.steer("Update")
-                with pytest.raises(TimeoutError, match="request lock wait"):
-                    async for _ in result.stream_events():
+            else:
+                stream = Runner.run_streamed(
+                    agent, "Task", run_config=config, previous_response_id="parent", max_turns=1
+                )
+                if mode == "restore":
+                    with pytest.raises(TimeoutError, match="request lock wait"):
+                        async for _ in stream.stream_events():
+                            pass
+                    state = await RunState.from_string(agent, stream.to_state().to_string())
+                    assert not ws.sent_messages and state.has_remaining_turns
+                    lock.release()
+                    first = {"role": "user", "content": "Task"}
+                    result = await Runner.run(agent, state)
+                else:
+                    async for _ in stream.stream_events():
                         pass
-            state = await RunState.from_string(agent, result.to_state().to_string())
-            assert not ws.sent_messages and state.has_remaining_turns
-            assert (await Runner.run(agent, state)).final_output == "Done"
+                    result = stream
+            assert result.final_output == "Done"
+            assert result.context_wrapper.usage.requests == 1
+            assert result.to_state().to_json()["context"]["usage"]["requests"] == 1
             assert [frame["input"] for frame in ws.sent_messages] == [
-                [{"role": "user", "content": text} for text in ("Task", "Update")]
+                [first, {"role": "user", "content": "Update"}]
             ]
         finally:
+            if lock.locked():
+                lock.release()
             await model.close()
 
 

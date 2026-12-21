@@ -92,10 +92,16 @@ class _ModelSteered(Exception):
 class _TurnSteering:
     """Count requests at the runner's dispatch boundary across retries of one turn."""
 
-    def __init__(self, get_signal: _GetSteer, on_dispatch: Callable[[], None] | None) -> None:
+    def __init__(
+        self, get_signal: _GetSteer | None, on_dispatch: Callable[[], None] | None
+    ) -> None:
         self.get_signal = get_signal
         self._on_dispatch = on_dispatch
         self.requests = 0
+
+    def attempt(self) -> _AttemptSteering | None:
+        # When interruption is unsafe, count sends without starting a steering task.
+        return _AttemptSteering(self.get_signal) if self.get_signal is not None else None
 
     def dispatch(self) -> None:
         if self._on_dispatch is not None:
@@ -281,7 +287,7 @@ async def _sleep_for_retry(
     if delay <= 0:
         return
     _raise_if_stopped()
-    if steer is None or turn_steering is None:
+    if steer is None or turn_steering is None or turn_steering.get_signal is None:
         await asyncio.sleep(delay)
         return
 
@@ -777,7 +783,7 @@ async def get_response_with_retry(
     while True:
         attempt = policy_attempt + compatibility_retries_taken
         request_attempt = turn_steering.requests + 1 if turn_steering is not None else attempt
-        steering = _AttemptSteering(turn_steering.get_signal) if turn_steering is not None else None
+        steering = turn_steering.attempt() if turn_steering is not None else None
         try:
             with (
                 provider_managed_retries_disabled(
@@ -959,9 +965,7 @@ async def stream_response_with_retry(
                 stateful_request=stateful_request,
                 requires_explicit_retry=requires_explicit_retry,
             )
-            steering = (
-                _AttemptSteering(turn_steering.get_signal) if turn_steering is not None else None
-            )
+            steering = turn_steering.attempt() if turn_steering is not None else None
             if timeout is None and steering is None:
                 # Pull stream events under the retry-disable context, but yield them outside it
                 # so unrelated model calls made by the consumer do not inherit this setting.

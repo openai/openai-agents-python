@@ -3108,11 +3108,7 @@ def _prepare_model_attempt(
             openai_responses.OpenAIResponsesModel,
             openai_responses.OpenAIResponsesWSModel,
         )
-        # A protected batch still needs a send receipt when a tool decision
-        # prevents steering this particular request.
-        if native and (
-            turn_steering is not None or protected_input or has_persistent_reasoning(settings)
-        ):
+        if native and (turn_steering is not None or has_persistent_reasoning(settings)):
             defer_model_dispatch(model, on_model_dispatch)
         else:
             on_model_dispatch()
@@ -3430,7 +3426,11 @@ async def run_single_turn_streamed(
 
     stream_failed_retry_attempts: list[int] = [0]
     reported_usage: dict[int, Usage] = {}
-    turn_steering = _TurnSteering(get_steer, on_model_dispatch) if steer is not None else None
+    turn_steering = (
+        _TurnSteering(get_steer if steer is not None else None, on_model_dispatch)
+        if steer is not None or protected_input
+        else None
+    )
 
     compaction_input_digests = prepare_compaction_model_input(
         session, context_wrapper, filtered.input, model_settings
@@ -3971,7 +3971,11 @@ async def get_new_response(
         session, context_wrapper, filtered.input, model_settings
     )
     reported_usage: dict[int, Usage] = {}
-    turn_steering = _TurnSteering(get_steer, on_model_dispatch) if steer is not None else None
+    turn_steering = (
+        _TurnSteering(get_steer if steer is not None else None, on_model_dispatch)
+        if steer is not None or protected_input
+        else None
+    )
 
     def get_model_response() -> Awaitable[ModelResponse]:
         items, settings = _prepare_model_attempt(
