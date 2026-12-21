@@ -19,6 +19,7 @@ from examples.agent_patterns.scheduled_wait import (
     prepare_resume,
     schedule_wait,
 )
+from tests.utils.simple_session import SimpleListSession
 
 START = 1_700_000_000
 KEY = ("user-1", "wait-1")
@@ -117,8 +118,11 @@ async def test_worker_applies_its_guardrail_to_an_early_message_after_a_stream()
         return GuardrailFunctionOutput(output_info=None, tripwire_triggered=blocked)
 
     config = RunConfig(input_guardrails=[check], tracing_disabled=True)
+    session = SimpleListSession()
     first = ScriptedModel([[function_call("wait_for", {"seconds": 60}, call_id="reminder")]])
-    stream = Runner.run_streamed(make_agent(first), "Wait.", max_turns=2, run_config=config)
+    stream = Runner.run_streamed(
+        make_agent(first), "Wait.", max_turns=2, run_config=config, session=session
+    )
     async for _ in stream.stream_events():
         pass
     pending = schedule_wait(stream.to_state(), now=START)
@@ -133,8 +137,11 @@ async def test_worker_applies_its_guardrail_to_an_early_message_after_a_stream()
     agent = make_agent(model)
     state = await prepare_resume(agent, claimed, now=START, message="Blocked")
     with pytest.raises(InputGuardrailTripwireTriggered):
-        await Runner.run(agent, state, run_config=config)
+        await Runner.run(agent, state, run_config=config, session=session)
     assert not model.calls
+    saved = [item for item in await session.get_items() if item.get("call_id") == "reminder"]
+    assert saved[-1]["type"] == "function_call_output"
+    assert saved[-1].get("output") == "A new user message interrupted the wait."
 
 
 @pytest.mark.parametrize(
@@ -156,48 +163,29 @@ async def test_a_deadline_cannot_approve_a_different_wait() -> None:
     assert not model.calls
 
 
-async def test_same_named_tool_cannot_take_the_wait_approval() -> None:
-    actions: list[int] = []
+@pytest.mark.parametrize("name", ["wait_for", "send_report"])
+async def test_another_tool_cannot_take_the_wait_approval(name: str) -> None:
+    @tool(name_override=name, needs_approval=True)
+    async def other(seconds: int) -> str:
+        pytest.fail("The timer must never authorize this tool")
 
-    @tool(needs_approval=True)
-    async def wait_for(seconds: int) -> str:
-        actions.append(seconds)
-        return "Different action."
-
-    pending = await start_wait()
-    agent = make_agent(
-        ScriptedModel([[function_call("wait_for", {"seconds": 60}, call_id="other")]])
-    )
-    agent.tools.append(wait_for)
+    agent = make_agent(ScriptedModel([[function_call(name, {"seconds": 60}, call_id="reminder")]]))
+    agent.tools = [other]
     result = await Runner.run(agent, "Wait.", run_config=RunConfig(tracing_disabled=True))
     with pytest.raises(ValueError, match="single pending wait_for"):
         schedule_wait(result.to_state(), now=START)
-    with pytest.raises(ValueError, match="single pending wait_for"):
-        await prepare_resume(agent, pending, now=START + 21_600)
-    assert not actions
-
-
-@pytest.mark.parametrize("with_wait", [False, True], ids=["other-tool", "mixed-approvals"])
-async def test_unrelated_approvals_are_not_timer_actions(with_wait: bool) -> None:
-    sent: list[bool] = []
-
-    @tool(needs_approval=True)
-    async def send_report() -> str:
-        sent.append(True)
-        return "Sent."
-
-    calls = [function_call("send_report", {}, call_id="send")]
-    if with_wait:
-        calls.insert(0, function_call("wait_for", {"seconds": 60}, call_id="wait"))
-    agent = make_agent(ScriptedModel([calls]))
-    agent.tools.append(send_report)
-    result = await Runner.run(
-        agent, "Send the report.", run_config=RunConfig(tracing_disabled=True)
+    pending = (
+        await start_wait()
+        if name == "wait_for"
+        else ScheduledWait(wake_at=START, call_id="reminder", state=result.to_state().to_string())
     )
+    with pytest.raises(ValueError, match="single pending wait_for"):
+        await prepare_resume(agent, pending, now=pending.wake_at)
 
+
+async def test_multiple_waits_cannot_share_a_timer() -> None:
+    calls = [function_call("wait_for", {"seconds": 60}, call_id=key) for key in ("one", "two")]
+    agent = make_agent(ScriptedModel([calls]))
+    result = await Runner.run(agent, "Wait.", run_config=RunConfig(tracing_disabled=True))
     with pytest.raises(ValueError, match="single pending wait_for"):
         schedule_wait(result.to_state(), now=START)
-    pending = ScheduledWait(wake_at=START, call_id="send", state=result.to_state().to_string())
-    with pytest.raises(ValueError, match="single pending wait_for"):
-        await prepare_resume(agent, pending, now=START)
-    assert not sent

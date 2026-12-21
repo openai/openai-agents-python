@@ -1,14 +1,19 @@
-"""Pause between turns without keeping a worker running. Try it without an API key:
+"""Pause a run without keeping a worker online. Run the demo without an API key.
 
     uv run python examples/agent_patterns/scheduled_wait.py
 
-For a real run, replace ScriptedModel with a model that supports function tools. Keep wait_for as this agent's only tool.
+Use a model that supports function tools. Keep wait_for as the agent's only tool.
 
-Your application owns the clock and scheduler. Store each ScheduledWait on the server and set a timer for wake_at (Unix seconds). Never accept saved state from a client.
+Store ScheduledWait on the server. Never trust state from a client. Set a timer for
+wake_at (Unix seconds). When a timer or user message arrives, check ownership and
+claim the wait in one transaction. If the timer fires early, set it again for wake_at.
 
-When a timer fires or a user sends a message, check the owner and claim the wait in one transaction. An early timer leaves the record in place and sets a new timer for the original deadline.
+Only the worker that claims the wait should call prepare_resume. Run the state with
+the original guardrails, hooks and session. Keep the record until you save the result.
 
-Only the worker that claims the wait should call prepare_resume. Run the returned state with the original guardrails, hooks and session. In production, keep the wait recoverable until you save the resumed result. If a guardrail rejects an early message, release the claim and re-arm the original timer.
+If a guardrail blocks an early message, the session may already contain a rejection
+of the wait. Check what the worker saved before retrying. Never approve a call that
+already has a result.
 """
 
 import asyncio
@@ -91,7 +96,8 @@ def claim_wait(
 ) -> ScheduledWait | None:
     """Claim a wait by authenticated owner and unique wait ID only when due or interrupted.
 
-    This in-memory demo removes the record when it claims the wait. Across workers, use an atomic claim in shared, durable storage and keep the record until you save the resumed result.
+    The demo deletes the record on claim. Production workers need an atomic,
+    recoverable claim in shared storage.
     """
     saved = records.get(key)
     if saved is None:
