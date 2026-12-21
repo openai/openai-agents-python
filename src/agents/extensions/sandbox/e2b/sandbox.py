@@ -728,9 +728,10 @@ class _CleanupTarget:
 
 
 class _E2BCloseLock(asyncio.Lock):
-    """Let the task running aclose call shutdown without waiting on its own close."""
+    """Serialize cleanup while allowing inline callbacks to share the current close."""
 
     owner: asyncio.Task[object] | None = None
+    _shutdown_id: object | None = None
     requested_start = 0
     restore_generation = 0
 
@@ -761,10 +762,16 @@ class _E2BCloseLock(asyncio.Lock):
                 _inline_operations.reset(token)
                 del self._reservations[lock]
 
-    def target(self) -> _CleanupTarget:
+    def in_shutdown(self) -> bool:
+        return self._shutdown_id is not None and self._shutdown_id in _inline_operations.get()
+
+    def owns_close(self, *, shutdown: bool = False) -> bool:
+        return self.owner is asyncio.current_task() or (shutdown and self.in_shutdown())
+
+    def target(self, *, shutdown: bool = False) -> _CleanupTarget:
         self.check_reentry()
         # Stop and shutdown inside aclose belong to the original close request.
-        if self.owner is asyncio.current_task():
+        if self.owns_close(shutdown=shutdown):
             return self._owner_target
         return _CleanupTarget(self.requested_start, self.restore_generation)
 
@@ -784,6 +791,17 @@ class _E2BCloseLock(asyncio.Lock):
     def release(self) -> None:
         self.owner = None
         super().release()
+
+    @asynccontextmanager
+    async def shutdown_scope(self) -> AsyncIterator[None]:
+        # Only shutdown callbacks can share a release. Stop must finish saving first.
+        self._shutdown_id = object()
+        token = _inline_operations.set((*_inline_operations.get(), self._shutdown_id))
+        try:
+            yield
+        finally:
+            _inline_operations.reset(token)
+            self._shutdown_id = None
 
 
 class E2BSandboxSession(BaseSandboxSession):
@@ -1038,15 +1056,12 @@ class E2BSandboxSession(BaseSandboxSession):
 
     @redact_mount_error_data
     async def _shutdown(self, *, deleting: bool) -> None:
-        target = self._close_lock.target()
         close_lock = self._close_lock
+        target = close_lock.target(shutdown=not deleting)
         instrumentation = self._instrumentation
         while True:
-            active_close = (
-                close_lock
-                if close_lock.locked() and close_lock.owner is not asyncio.current_task()
-                else None
-            )
+            owns_close = close_lock.owns_close(shutdown=not deleting)
+            active_close = close_lock if close_lock.locked() and not owns_close else None
             async with (
                 active_close or nullcontext(),
                 self._lifecycle_lock,
@@ -2090,16 +2105,22 @@ class _E2BSandboxSessionWrapper(SandboxSession):
             await self._instrumentation.flush()
 
     async def stop(self) -> None:
-        await self._run_cleanup(super().stop)
+        lock = cast(E2BSandboxSession, self._inner)._close_lock
+        async with lock if not lock.owns_close() else nullcontext():
+            await super().stop()
 
     async def shutdown(self) -> None:
-        await self._run_cleanup(super().shutdown)
-
-    async def _run_cleanup(self, operation: Callable[[], Awaitable[None]]) -> None:
-        # Serialize before emitting start so both events belong to the same cleanup target.
-        lock = cast(E2BSandboxSession, self._inner)._close_lock
-        async with lock if lock.owner is not asyncio.current_task() else nullcontext():
-            await operation()
+        inner = cast(E2BSandboxSession, self._inner)
+        lock = inner._close_lock
+        if lock.in_shutdown():
+            # A callback using the wrapper must not emit the same event recursively.
+            await inner.shutdown()
+            return
+        async with (
+            lock if not lock.owns_close() else nullcontext(),
+            lock.shutdown_scope(),
+        ):
+            await super().shutdown()
 
 
 class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
