@@ -7,6 +7,97 @@ import pytest
 from agents import apply_diff
 
 
+def _apply_counting_tail_reads(source: str, diff: str, tail: str) -> tuple[str, int]:
+    # Instrument the original text to measure search work independently of elapsed time.
+    position = source.split("\n").index(tail)
+    reads = 0
+
+    class Lines(list[str]):
+        def __getitem__(self, key):
+            nonlocal reads
+            if key == position or (
+                isinstance(key, slice) and position in range(*key.indices(len(self)))
+            ):
+                reads += 1
+            return super().__getitem__(key)
+
+        def __iter__(self):
+            for i in range(len(self)):
+                yield self[i]
+
+    class Text(str):
+        def replace(self, old: str, new: str, count: int = -1, /) -> str:
+            return Text(super().replace(old, new, count))
+
+        def split(self, sep: str | None = None, maxsplit: int = -1) -> list[str]:
+            return Lines(super().split(sep, maxsplit))
+
+    result = apply_diff(Text(source), diff)
+    return result, reads
+
+
+def test_reused_anchor_insertions_do_not_rescan_the_tail() -> None:
+    result, reads = _apply_counting_tail_reads("root\ntail\n", "@@ root\n+x\n" * 32, "tail")
+    assert result == "root\n" + "x\n" * 32 + "tail\n"
+    assert 0 < reads <= 3
+
+
+def test_reused_anchor_with_distinct_contexts_does_not_rescan_later_blocks() -> None:
+    rows = ["a", "a", "b", "c", "d", "e", "f", "g"]
+    tail = "  child\nbegin\nother\nend\n"
+    source = "  child\n" + "".join(f"begin\n{row}\nend\n" for row in rows) + tail
+    diff = "".join(f"@@ child\n begin\n-{row}\n+updated\n end\n" for row in rows)
+    result, reads = _apply_counting_tail_reads(source, diff, "other")
+    assert result == "  child\n" + "begin\nupdated\nend\n" * len(rows) + tail
+    assert 0 < reads <= 5
+
+
+def test_competing_anchor_checks_full_context_and_respects_eof() -> None:
+    diff = "@@ group\n-a\n+A\n@@ group\n begin\n-b\n+B\n end"
+    prefix = "group\na\nbegin\nb\nend\ngroup\nbegin\nc\nend\nbegin\nb\nother\n"
+    assert (
+        apply_diff(prefix, diff)
+        == "group\nA\nbegin\nB\nend\ngroup\nbegin\nc\nend\nbegin\nb\nother\n"
+    )
+    source = prefix + "begin\nb\nend\n"
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, diff)
+    assert apply_diff(source, diff + "\n*** End of File") == (
+        "group\nA\nbegin\nb\nend\ngroup\nbegin\nc\nend\nbegin\nb\nother\nbegin\nB\nend\n"
+    )
+
+
+def test_named_child_narrows_a_repeated_parent_anchor() -> None:
+    source = "group\na\nchild\nb\ngroup\nb\n"
+    diff = "@@ group\n-a\n+A\n@@ group\n@@ child\n-b\n+B"
+    assert apply_diff(source, diff) == "group\nA\nchild\nB\ngroup\nb\n"
+
+
+def test_ambiguous_eof_fallback_precedes_invalid_later_section() -> None:
+    source = "group\nbegin\na\na\ngroup\nbegin\na\nend\n"
+    diff = "@@ group\n begin\n-a\n+A\n@@ group\n-a \n+B\n*** End of File\n@@\ninvalid"
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, diff)
+
+
+def test_exact_anchor_precedes_trimmed_competitors() -> None:
+    source = "  group\na\nb\ngroup\nb\n"
+    first = "@@\n-a\n+A\n"
+    assert apply_diff(source, first + "@@ group\n-b\n+B") == "  group\nA\nb\ngroup\nB\n"
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, first + "@@  group\n-b\n+B")
+
+
+def test_competing_anchors_use_their_own_search_ranges() -> None:
+    source = "first\nsecond\nsetup\na\nb\nc\nfirst\nc\nsecond\nend"
+    first = "@@ setup\n-a\n+A\n"
+    assert apply_diff(source, first + "@@ first\n-b\n+B\n@@ second\n-c\n+C") == (
+        "first\nsecond\nsetup\nA\nB\nC\nfirst\nc\nsecond\nend"
+    )
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, first + "@@ second\n-b\n+B\n@@ first\n-c\n+C")
+
+
 def test_apply_diff_with_floating_hunk_adds_lines() -> None:
     diff = "\n".join(["@@", "+hello", "+world"])  # no trailing newline
     assert apply_diff("", diff) == "hello\nworld\n"
