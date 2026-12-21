@@ -1059,8 +1059,12 @@ def test_single_all_of_preserves_recursive_definition(defs_key: str) -> None:
         ensure_strict_json_schema(original, _reject_open_objects=True)
 
 
-@pytest.mark.parametrize("target", ["Branch", "Tree"])
-def test_single_all_of_inlines_recursive_definition_independently(target: str) -> None:
+@pytest.mark.parametrize(
+    ("target", "expected"), [("Branch", "Branch"), ("Alias", "Branch"), ("Tree", "Tree")]
+)
+def test_single_all_of_inlines_recursive_definition_independently(
+    target: str, expected: str
+) -> None:
     from jsonschema import Draft202012Validator
 
     branch = {"allOf": [{"$ref": "#/$defs/Alias"}], "description": "branch"}
@@ -1077,10 +1081,10 @@ def test_single_all_of_inlines_recursive_definition_independently(target: str) -
     result = ensure_strict_json_schema(schema)
     inlined = result["$defs"]["Tree"]["properties"]["branch"]
     assert inlined["description"] == "branch"
-    assert inlined["items"] == {"$ref": f"#/$defs/{target}"}
+    assert inlined["items"] == {"$ref": f"#/$defs/{expected}"}
     assert inlined["items"] is not result["$defs"]["Branch"]["items"]
     validator = Draft202012Validator(json.loads(json.dumps(result)))
-    child: object = [] if target == "Branch" else {"branch": []}
+    child: object = [] if expected == "Branch" else {"branch": []}
     validator.validate({"root": {"branch": [child]}})
     assert not validator.is_valid({"root": {"branch": [None]}})
 
@@ -1094,6 +1098,19 @@ def test_bare_recursive_all_of_rejects_pointer_into_removed_entry() -> None:
     }
     with pytest.raises(UserError, match="cannot verify a retained reference"):
         _tree_tool(schema)
+
+
+def test_missing_retained_ref_reports_strict_conversion_error() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "children": {"type": "array", "items": {"allOf": [{"$ref": "#"}]}},
+            "missing": {"$ref": "#/$defs/Missing"},
+        },
+    }
+    with pytest.raises(UserError, match="cannot verify a retained reference") as exc:
+        _tree_tool(schema)
+    assert exc.value.__context__ is None
 
 
 def test_single_all_of_root_ref_checks_retained_pointers() -> None:
