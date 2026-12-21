@@ -2568,10 +2568,11 @@ async def test_steered_first_request_keeps_initial_input_across_guardrail_retry(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool) -> None:
+@pytest.mark.parametrize(("stream", "auto"), [(False, False), (True, False), (False, True)])
+async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool, auto: bool) -> None:
     from openai.types.responses.response_output_item import McpApprovalRequest
 
+    from agents import MCPToolApprovalFunctionResult, MCPToolApprovalRequest
     from agents.run import CallModelData, ModelInputData
     from tests.models.test_model_retry import _hosted_mcp_tool
     from tests.test_persistent_reasoning import _run as run
@@ -2590,13 +2591,13 @@ async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool) -> None:
             [get_text_message("Done")],
         ]
     )
-    agent = Agent(name="Worker", model=model, tools=[_hosted_mcp_tool("always")])
-    state = (await Runner.run(agent, "Start", auto_previous_response_id=True)).to_state()
-    state.approve(state.get_interruptions()[0])
+    tool = _hosted_mcp_tool("always")
+    agent = Agent(name="Worker", model=model, tools=[tool])
     updates = RunInputQueue()
-    updates.add_input("Then report")
 
     def swap(data: CallModelData[Any]) -> ModelInputData:
+        if len(data.model_data.input) == 1:
+            return data.model_data
         issued, pending = data.model_data.input
         message = cast(dict[str, Any], pending)
         message.clear()
@@ -2605,6 +2606,21 @@ async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool) -> None:
         return data.model_data
 
     config = RunConfig(input_queue=updates, call_model_input_filter=swap)
+    if auto:
+
+        def approve(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
+            updates.add_input("Then report")
+            return {"approve": True}
+
+        tool.on_approval_request = approve
+        with pytest.raises(UserError, match="hosted approval"):
+            await Runner.run(agent, "Start", auto_previous_response_id=True, run_config=config)
+        assert len(model.calls) == 1 and updates.pending_input == ["Then report"]
+        return
+
+    state = (await Runner.run(agent, "Start", auto_previous_response_id=True)).to_state()
+    state.approve(state.get_interruptions()[0])
+    updates.add_input("Then report")
     with pytest.raises(UserError, match="hosted approval"):
         await run(agent, state, stream, run_config=config)
     assert len(model.calls) == 1
@@ -2628,8 +2644,9 @@ async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool) -> None:
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_busy_socket_keeps_the_input_checked_on_resume(
-    stream: bool, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("fresh", [False, True])
+async def test_busy_socket_keeps_the_checked_input(
+    stream: bool, fresh: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.test_persistent_reasoning import _done_frames
 
@@ -2637,10 +2654,22 @@ async def test_busy_socket_keeps_the_input_checked_on_resume(
         name="Worker",
         model=ScriptedModel([ModelStep(checkpoint_reason="pause", response_id="old")]),
     )
-    state = (await Runner.run(agent, "Task", auto_previous_response_id=True)).to_state()
-    state.add_input("More")
+    updates = RunInputQueue()
+    if not fresh:
+        state = (await Runner.run(agent, "Task", auto_previous_response_id=True)).to_state()
+        state.add_input("More")
     final = get_response_obj([get_text_message("Done")], "done").model_dump()
-    ws = DummyWSConnection(_done_frames([], dict(final, status="completed")))
+    frames = _done_frames([], dict(final, status="completed"))
+    ws = DummyWSConnection(frames * 2)
+    recv = ws.recv
+
+    async def steer_once() -> Any:
+        monkeypatch.setattr(ws, "recv", recv)
+        updates.steer("More")
+        return await recv()
+
+    if fresh:
+        monkeypatch.setattr(ws, "recv", steer_once)
 
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
         return ws
@@ -2668,19 +2697,51 @@ async def test_busy_socket_keeps_the_input_checked_on_resume(
         hooks = Observe()
 
         def edit_and_release() -> None:
-            hooks.items.clear()
+            if not fresh:
+                hooks.items.clear()
             body["input"] = [
                 {"type": "mcp_approval_response", "approval_request_id": "order", "approve": True}
             ]
             lock.release()
 
         async def wait_for_socket() -> bool:
+            monkeypatch.setattr(lock, "acquire", acquire)
             asyncio.get_running_loop().call_soon(edit_and_release)
             return await acquire()
 
         monkeypatch.setattr(lock, "acquire", wait_for_socket)
         try:
-            result = await _run(agent, RunInputQueue(), stream, state, hooks=hooks)
+            if fresh:
+                # A raw override on the next attempt must not replace the correction.
+                with pytest.raises(UserError, match="input override"):
+                    if stream:
+                        result = Runner.run_streamed(
+                            agent,
+                            "Task",
+                            run_config=RunConfig(input_queue=updates),
+                            previous_response_id="old",
+                            max_turns=2,
+                        )
+                        async for _ in result.stream_events():
+                            pass
+                    else:
+                        await _run(
+                            agent, updates, False, "Task", previous_response_id="old", max_turns=2
+                        )
+                assert [m["input"] for m in ws.sent_messages] == [
+                    [{"role": "user", "content": "Task"}]
+                ]
+                if stream:
+                    saved = await RunState.from_string(agent, result.to_state().to_string())
+                    assert saved.has_remaining_turns
+                    assert saved.pending_input == [
+                        {"role": "user", "content": "Task"},
+                        {"role": "user", "content": "More"},
+                    ]
+                else:
+                    assert updates.pending_input == ["More"]
+                return
+            result = await _run(agent, updates, stream, state, hooks=hooks)
         finally:
             monkeypatch.setattr(lock, "acquire", acquire)
             if lock.locked():

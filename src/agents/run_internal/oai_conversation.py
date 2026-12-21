@@ -200,7 +200,7 @@ class OpenAIServerConversationTracker:
 
     # Only a fresh, unseeded chain can establish that its original input is still available.
     handoff_input_digest: str | None = field(default=None, init=False, repr=False)
-    _recovered_approvals: dict[str, TResponseInputItem] | None = field(
+    _pending_approvals: dict[str, TResponseInputItem] | None = field(
         default=None, init=False, repr=False
     )
 
@@ -539,10 +539,10 @@ class OpenAIServerConversationTracker:
                 "copy, or omit the pending item."
             )
 
-    def snapshot_recovered_input(
+    def snapshot_pending_input(
         self, items: Sequence[TResponseInputItem]
     ) -> list[TResponseInputItem] | None:
-        if self._recovered_approvals is None:
+        if self._pending_approvals is None:
             return None
         # Hooks can retain the request. Keep each item paired with the source
         # that will receive its receipt, even while the adapter waits to send.
@@ -554,16 +554,15 @@ class OpenAIServerConversationTracker:
             snapshot.append(detached)
         return snapshot
 
-    def validate_recovered_approvals(
-        self, items: Sequence[TResponseInputItem], *, input_override: bool
-    ) -> None:
-        if self._recovered_approvals is None:
+    def validate_pending_approvals(self, items: Sequence[TResponseInputItem]) -> None:
+        if self._pending_approvals is None:
             return
-        if input_override:
-            raise UserError("Cannot verify an input override while recovering pending messages.")
-        # Pending tasks survive a lost reply. Only an independent tool result
-        # can authorize remote work, even if a filter rewrites a task in place.
-        allowed = self._recovered_approvals.copy()
+        if not self.primed_from_state and not self.prepared_tool_results:
+            # A fresh request can supply an initial approval through its filter.
+            return
+        # A saved task cannot grant permission again after a lost reply. An
+        # issued approval must also receive its own receipt on a fresh run.
+        allowed = self._pending_approvals.copy()
         for item in items:
             if item.get("type") != "mcp_approval_response":
                 continue
@@ -576,7 +575,7 @@ class OpenAIServerConversationTracker:
                 or digest_input_item(source) != digest
             ):
                 raise UserError(
-                    "Cannot turn a recovered message into a hosted approval. Review it again."
+                    "Cannot use a pending message as a hosted approval. Review it again."
                 )
 
     def rewind_input(self, items: Sequence[TResponseInputItem]) -> None:
@@ -731,12 +730,10 @@ class OpenAIServerConversationTracker:
                 source_item, input_id = prepared_source
                 self._register_prepared_item_source(item, source_item, input_id=input_id)
 
-        self._recovered_approvals = None
-        if self.primed_from_state and any(
-            input_id is not None for _, _, input_id in self.prepared_item_sources.values()
-        ):
+        self._pending_approvals = None
+        if any(input_id is not None for _, _, input_id in self.prepared_item_sources.values()):
             # Capture the issued approvals before a hook can edit them in place.
-            self._recovered_approvals = {
+            self._pending_approvals = {
                 digest: item
                 for (kind, _), item in self.prepared_tool_results.items()
                 if kind == "mcp_approval_response"

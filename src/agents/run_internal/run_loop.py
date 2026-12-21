@@ -633,6 +633,7 @@ class _PreparedTurn:
     prompt_config: ResponsePromptParam | None
     output_schema: AgentOutputSchemaBase | None
     model: Model | None = None
+    live_input: bool = False
 
 
 async def _prepare_turn(
@@ -781,6 +782,8 @@ async def check_pending_input(
         )
     if queue is not None and messages:
         _raise_if_stopped()
+        assert turn is not None
+        turn.live_input = True
         if require_live_input:
             run_state._current_step = NextStepRunAgain()
         for text in messages:
@@ -3036,42 +3039,48 @@ def _prepare_request_input(
     return prepared
 
 
-def _snapshot_recovered_request(
+def _snapshot_pending_input(
     filtered: ModelInputData,
-    settings: ModelSettings,
     tracker: OpenAIServerConversationTracker | None,
-) -> tuple[ModelInputData, ModelSettings]:
-    if tracker is None or (items := tracker.snapshot_recovered_input(filtered.input)) is None:
-        return filtered, settings
+    live_input: bool,
+) -> tuple[ModelInputData, bool]:
+    if tracker is None or (items := tracker.snapshot_pending_input(filtered.input)) is None:
+        return filtered, live_input
+    return _dc.replace(filtered, input=items), True
+
+
+def _snapshot_request_settings(settings: ModelSettings) -> ModelSettings:
     # A shared WebSocket can wait to merge these overrides until it holds the lock.
     # Detach the mappings that can replace the checked input. Keep unrelated options.
     extra = dict(settings.extra_args) if settings.extra_args is not None else None
     if extra is not None and isinstance(body := extra.get("extra_body"), Mapping):
         extra["extra_body"] = dict(body)
     body = settings.extra_body
-    settings = _dc.replace(
+    return _dc.replace(
         settings, extra_args=extra, extra_body=dict(body) if isinstance(body, Mapping) else body
     )
-    return _dc.replace(filtered, input=items), settings
 
 
-def _model_attempt_input(
+def _prepare_model_attempt(
     model: Model,
     items: list[TResponseInputItem],
     settings: ModelSettings,
     on_model_dispatch: Callable[[], None] | None,
     turn_steering: _TurnSteering | None,
     tracker: OpenAIServerConversationTracker | None,
-) -> list[TResponseInputItem]:
+    pending_input: bool,
+) -> tuple[list[TResponseInputItem], ModelSettings]:
     """Validate the actual request after hooks, including on retries."""
     items = items if isinstance(items, list) else list(items)
+    if (turn_steering is not None or pending_input) and isinstance(
+        model, openai_responses.OpenAIResponsesModel
+    ):
+        settings = _snapshot_request_settings(settings)
+        if pending_input and _has_request_override(settings, {"input"}):
+            raise UserError("Remove the Responses input override before sending pending messages.")
     validate_run_settings(settings, items)
     if tracker is not None:
-        tracker.validate_recovered_approvals(
-            items,
-            input_override=isinstance(model, openai_responses.OpenAIResponsesModel)
-            and _has_request_override(settings, {"input"}),
-        )
+        tracker.validate_pending_approvals(items)
     if turn_steering is not None:
         on_model_dispatch = turn_steering.dispatch
     if on_model_dispatch is not None:
@@ -3085,7 +3094,7 @@ def _model_attempt_input(
             defer_model_dispatch(model, on_model_dispatch)
         else:
             on_model_dispatch()
-    return items
+    return items, settings
 
 
 def handoff_input_check(
@@ -3390,8 +3399,8 @@ async def run_single_turn_streamed(
         else None
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
-    filtered, model_settings = _snapshot_recovered_request(
-        filtered, model_settings, server_conversation_tracker
+    filtered, pending_input = _snapshot_pending_input(
+        filtered, server_conversation_tracker, turn.live_input
     )
 
     async def rewind_model_request() -> None:
@@ -3410,17 +3419,19 @@ async def run_single_turn_streamed(
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
+        items, settings = _prepare_model_attempt(
+            model,
+            filtered.input,
+            model_settings,
+            on_model_dispatch,
+            turn_steering,
+            server_conversation_tracker,
+            pending_input,
+        )
         return model.stream_response(
             filtered.instructions,
-            _model_attempt_input(
-                model,
-                filtered.input,
-                model_settings,
-                on_model_dispatch,
-                turn_steering,
-                server_conversation_tracker,
-            ),
-            model_settings,
+            items,
+            settings,
             all_tools,
             output_schema,
             handoffs,
@@ -3754,6 +3765,7 @@ async def run_single_turn(
             prompt_cache_key_resolver=prompt_cache_key_resolver,
             steer=steer,
             model=turn.model,
+            live_input=turn.live_input,
             defer_llm_end_hooks=True,
             on_model_dispatch=on_model_dispatch,
             check_input=check_input,
@@ -3835,6 +3847,7 @@ async def get_new_response(
     on_model_dispatch: Callable[[], None] | None = None,
     steer: asyncio.Future[None] | None = None,
     model: Model | None = None,
+    live_input: bool = False,
 ) -> ModelResponse:
     """Call the model and return the raw response, handling retries and hooks."""
     public_agent = bindings.public_agent
@@ -3924,8 +3937,8 @@ async def get_new_response(
         else None
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
-    filtered, model_settings = _snapshot_recovered_request(
-        filtered, model_settings, server_conversation_tracker
+    filtered, pending_input = _snapshot_pending_input(
+        filtered, server_conversation_tracker, live_input
     )
 
     async def rewind_model_request() -> None:
@@ -3944,33 +3957,39 @@ async def get_new_response(
     )
     reported_usage: dict[int, Usage] = {}
     turn_steering = _TurnSteering(get_steer, on_model_dispatch) if steer is not None else None
+
+    def get_model_response() -> Awaitable[ModelResponse]:
+        items, settings = _prepare_model_attempt(
+            model,
+            filtered.input,
+            model_settings,
+            on_model_dispatch,
+            turn_steering,
+            server_conversation_tracker,
+            pending_input,
+        )
+        return model.get_response(
+            system_instructions=filtered.instructions,
+            input=items,
+            model_settings=settings,
+            tools=all_tools,
+            output_schema=output_schema,
+            handoffs=handoffs,
+            tracing=get_model_tracing_impl(
+                run_config.tracing_disabled, run_config.trace_include_sensitive_data
+            ),
+            previous_response_id=previous_response_id,
+            conversation_id=conversation_id,
+            prompt=prompt_config,
+        )
+
     with (
         model_run_context(tool_use_tracker),
         record_failed_attempt_usage_on_error(context_wrapper.usage, reported_usage),
     ):
         new_response = await get_response_with_retry(
             turn_steering=turn_steering,
-            get_response=lambda: model.get_response(
-                system_instructions=filtered.instructions,
-                input=_model_attempt_input(
-                    model,
-                    filtered.input,
-                    model_settings,
-                    on_model_dispatch,
-                    turn_steering,
-                    server_conversation_tracker,
-                ),
-                model_settings=model_settings,
-                tools=all_tools,
-                output_schema=output_schema,
-                handoffs=handoffs,
-                tracing=get_model_tracing_impl(
-                    run_config.tracing_disabled, run_config.trace_include_sensitive_data
-                ),
-                previous_response_id=previous_response_id,
-                conversation_id=conversation_id,
-                prompt=prompt_config,
-            ),
+            get_response=get_model_response,
             rewind=rewind_model_request,
             retry_settings=model_settings.retry,
             reported_usage=reported_usage,

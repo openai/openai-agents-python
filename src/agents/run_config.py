@@ -379,6 +379,9 @@ class RunInputQueue:
     in this queue. Pass it again on resume or call ``updates.take_pending_input()``
     after the run stops to recover the messages. The queue is local to this process.
     ``RunState`` does not save it, and nested agent tools do not inherit it.
+
+    The runner raises ``UserError`` if a raw Responses ``input`` override would
+    replace a queued message. Remove the override before you retry.
     """
 
     def __init__(self) -> None:
