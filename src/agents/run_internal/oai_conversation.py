@@ -199,7 +199,7 @@ class OpenAIServerConversationTracker:
 
     # Only a fresh, unseeded chain can establish that its original input is still available.
     handoff_input_digest: str | None = field(default=None, init=False, repr=False)
-    _recovering_pending_task: bool = field(default=False, init=False, repr=False)
+    _recovered_approvals: set[str] | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         """Log initial tracker state to make conversation resume behavior debuggable."""
@@ -536,19 +536,25 @@ class OpenAIServerConversationTracker:
                 "copy, or omit the pending item."
             )
 
-    def validate_recovered_approvals(self, items: Sequence[TResponseInputItem]) -> None:
-        if not self._recovering_pending_task:
+    def validate_recovered_approvals(
+        self, items: Sequence[TResponseInputItem], *, input_override: bool
+    ) -> None:
+        if self._recovered_approvals is None:
             return
+        if input_override:
+            raise UserError("Cannot verify an input override while recovering pending messages.")
         # Pending tasks survive a lost reply. Only an independent tool result
         # can authorize remote work, even if a filter rewrites a task in place.
+        allowed = self._recovered_approvals.copy()
         for item in items:
             if item.get("type") != "mcp_approval_response":
                 continue
-            key = _tool_result_key(item)
-            if key is None or self.prepared_tool_results.get(key) != item:
+            digest = digest_input_item(item)
+            if digest is None or digest not in allowed:
                 raise UserError(
-                    "Cannot turn a recovered task into a hosted approval. Review it again."
+                    "Cannot turn a recovered message into a hosted approval. Review it again."
                 )
+            allowed.remove(digest)
 
     def rewind_input(self, items: Sequence[TResponseInputItem]) -> None:
         """Rewind previously marked inputs so they can be resent."""
@@ -702,11 +708,18 @@ class OpenAIServerConversationTracker:
                 source_item, input_id = prepared_source
                 self._register_prepared_item_source(item, source_item, input_id=input_id)
 
-        self._recovering_pending_task = (
-            self.primed_from_state
-            and original_input == []
-            and any(source[2] is not None for source in self.prepared_item_sources.values())
-        )
+        self._recovered_approvals = None
+        if self.primed_from_state and any(
+            input_id is not None for _, _, input_id in self.prepared_item_sources.values()
+        ):
+            # Capture the issued approvals before a hook can edit them in place.
+            self._recovered_approvals = {
+                digest
+                for (kind, _), item in self.prepared_tool_results.items()
+                if kind == "mcp_approval_response"
+                and item is not None
+                and (digest := digest_input_item(item)) is not None
+            }
         return prepared_initial_items + filtered_generated_items
 
     def _register_prepared_item_source(

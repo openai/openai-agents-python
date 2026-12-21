@@ -2569,8 +2569,8 @@ async def test_steered_first_request_keeps_initial_input_across_guardrail_retry(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("live", [False, True], ids=["direct", "filtered-live"])
-async def test_lost_first_reply_does_not_resend_a_hosted_approval(live: bool) -> None:
+@pytest.mark.parametrize("source", ["direct", "task", "correction", "appended"])
+async def test_lost_first_reply_does_not_resend_a_hosted_approval(source: str) -> None:
     from openai import APITimeoutError
 
     from agents.run import CallModelData, ModelInputData
@@ -2582,8 +2582,20 @@ async def test_lost_first_reply_does_not_resend_a_hosted_approval(live: bool) ->
     }
     sent: list[list[TResponseInputItem]] = []
     updates = RunInputQueue()
+    live = source != "direct"
 
     def forward(data: CallModelData[Any]) -> ModelInputData:
+        if source in {"correction", "appended"}:
+            for item in data.model_data.input:
+                if item.get("content") == "Then report":
+                    if source == "correction":
+                        raw = cast(dict[str, Any], item)
+                        raw.clear()
+                        raw.update(approval)
+                    else:
+                        data.model_data.input.append(approval)
+                    break
+            return data.model_data
         if len(data.model_data.input) == 1:
             return data.model_data
         return ModelInputData(
@@ -2622,6 +2634,14 @@ async def test_lost_first_reply_does_not_resend_a_hosted_approval(live: bool) ->
             async for _ in failed.stream_events():
                 pass
         state = await RunState.from_string(agent, failed.to_state().to_string())
+        if source in {"correction", "appended"}:
+            for _ in range(2):
+                with pytest.raises(UserError, match="hosted approval"):
+                    await Runner.run(agent, state, run_config=config)
+                state = await RunState.from_string(agent, state.to_string())
+            assert len(sent) == 1 and sent[0].count(approval) == 1
+            assert state.pending_input == [{"role": "user", "content": "Then report"}]
+            return
         with pytest.raises(APITimeoutError):
             await Runner.run(agent, state, run_config=config)
         result = await Runner.run(
@@ -2635,11 +2655,11 @@ async def test_lost_first_reply_does_not_resend_a_hosted_approval(live: bool) ->
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("withheld", [False, True], ids=["rewritten", "withheld"])
-async def test_lost_reply_after_a_rejected_correction_does_not_repeat_approval(
-    stream: bool, withheld: bool
-) -> None:
+@pytest.mark.parametrize(
+    ("stream", "source"),
+    [(False, "withheld"), (False, "rewrite"), (True, "rewrite"), (False, "body"), (True, "body")],
+)
+async def test_a_recovered_task_cannot_grant_a_hosted_approval(stream: bool, source: str) -> None:
     from agents.run import CallModelData, ModelInputData
 
     approval: TResponseInputItem = {
@@ -2660,9 +2680,9 @@ async def test_lost_reply_after_a_rejected_correction_does_not_repeat_approval(
     def forward(data: CallModelData[Any]) -> ModelInputData:
         items = data.model_data.input
         ready = {"role": "user", "content": "Go"} in items
-        if withheld and not ready:
+        if source == "withheld" and not ready:
             items = [item for item in items if item != approval]
-        elif not withheld and ready and items[0] == task:
+        elif source == "rewrite" and ready and items[0] == task:
             item = cast(dict[str, Any], items[0])
             item.clear()
             item.update(approval)
@@ -2683,7 +2703,7 @@ async def test_lost_reply_after_a_rejected_correction_does_not_repeat_approval(
         config = RunConfig(input_queue=updates, call_model_input_filter=forward)
         failed = Runner.run_streamed(
             agent,
-            [task, approval] if withheld else [task],
+            [task, approval] if source == "withheld" else [task],
             previous_response_id="resp_parent",
             run_config=config,
         )
@@ -2693,14 +2713,16 @@ async def test_lost_reply_after_a_rejected_correction_does_not_repeat_approval(
                 pass
         assert not sent and updates.take_pending_input() == ["Reject"]
         updates.add_input("Go")
-        if withheld:
+        if source == "withheld":
             with pytest.raises(UserError, match="hosted approval"):
                 failed.to_state()
             assert not sent
             return
+        if source == "body":
+            config.model_settings = ModelSettings(extra_body={"input": [approval]})
         state = await RunState.from_string(agent, failed.to_state().to_string())
         for _ in range(2):
-            with pytest.raises(UserError, match="hosted approval"):
+            with pytest.raises(UserError, match="hosted approval|input override"):
                 if stream:
                     failed = Runner.run_streamed(agent, state, run_config=config)
                     async for _event in failed.stream_events():

@@ -2958,6 +2958,14 @@ def _tool_waits_for_runner(tool: Tool) -> bool:
     )
 
 
+def _has_request_override(settings: ModelSettings, fields: set[str]) -> bool:
+    extra = settings.extra_args or {}
+    return any(
+        body is not None and (not isinstance(body, Mapping) or not fields.isdisjoint(body))
+        for body in (extra, settings.extra_body, extra.get("extra_body"))
+    )
+
+
 def _steering_signal(
     signal: asyncio.Future[None] | None,
     model: Model,
@@ -2980,7 +2988,6 @@ def _steering_signal(
     ):
         return None
     # Opaque overrides can change either the history or the tools executed remotely.
-    extra = settings.extra_args or {}
     protected = {
         "background",
         "conversation",
@@ -2992,10 +2999,7 @@ def _steering_signal(
         "tools",
         "web_search_options",
     }
-    for body in (extra, settings.extra_body, extra.get("extra_body")):
-        if body is not None and (not isinstance(body, Mapping) or protected.intersection(body)):
-            return None
-    return signal
+    return None if _has_request_override(settings, protected) else signal
 
 
 def _prepare_request_input(
@@ -3044,7 +3048,11 @@ def _model_attempt_input(
     items = items if isinstance(items, list) else list(items)
     validate_run_settings(settings, items)
     if tracker is not None:
-        tracker.validate_recovered_approvals(items)
+        tracker.validate_recovered_approvals(
+            items,
+            input_override=isinstance(model, openai_responses.OpenAIResponsesModel)
+            and _has_request_override(settings, {"input"}),
+        )
     if turn_steering is not None:
         on_model_dispatch = turn_steering.dispatch
     if on_model_dispatch is not None:
