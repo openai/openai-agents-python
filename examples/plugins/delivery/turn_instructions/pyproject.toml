@@ -1,0 +1,14 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "example-turn-instructions"
+version = "1.0.0"
+description = "Replace instructions on selected runner turns using Agents plugin API v1."
+authors = [{ name = "Aster (example author)" }]
+requires-python = ">=3.10"
+dependencies = ["openai-agents==0.28.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/turn_instructions"]

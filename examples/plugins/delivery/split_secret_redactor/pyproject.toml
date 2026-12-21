@@ -1,0 +1,14 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "example-split-secret-redactor"
+version = "1.0.0"
+description = "Mask a synthetic literal across text deltas using Agents plugin API v1."
+authors = [{ name = "Birch (example author)" }]
+requires-python = ">=3.10"
+dependencies = ["openai-agents==0.28.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/split_secret_redactor"]
