@@ -1117,37 +1117,26 @@ def _bind_handoff_search_occurrences(
 ) -> None:
     """Identify searches before a resumed handoff filter can copy or redact them."""
     current: dict[str, str] = {}
-    anonymous_types: set[str] = set()
     ambiguous_types: set[str] = set()
     for item in response_items:
         if not isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem)):
             continue
         payload = item.to_input_item()
-        if isinstance(payload.get("call_id"), str):
-            continue
-        anonymous_types.add(item.type)
         if (identity := _dedupe_key(payload)) is not None:
             current[identity] = ensure_nested_history_run_item_occurrence_key(item)
         else:
             ambiguous_types.add(item.type)
 
-    if not anonymous_types:
-        return
     for index, item in enumerate(generated_items):
-        if (
-            not isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem))
-            or item.type not in anonymous_types
-        ):
+        if not isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem)):
             continue
         if generated_start is not None:
             if index < generated_start:
                 ensure_nested_history_run_item_occurrence_key(item)
             continue
         # Older checkpoints restore separate wrappers without a response offset.
-        # Link by provider ID and mark earlier history only when it is distinguishable.
+        # Use typed call or provider IDs to distinguish earlier history.
         payload = item.to_input_item()
-        if isinstance(payload.get("call_id"), str):
-            continue
         identity = _dedupe_key(payload)
         if identity is not None and identity in current:
             setattr(item, _NESTED_HISTORY_RUN_ITEM_OCCURRENCE_KEY, current[identity])

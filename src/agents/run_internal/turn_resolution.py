@@ -588,6 +588,7 @@ async def execute_handoffs(
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
     tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None = None,
     handoff_output_committer: Callable[[HandoffOutputItem, Agent[Any]], None] | None = None,
+    is_resumed: bool = False,
     run_state: RunState[Any] | None = None,
 ) -> SingleStepResult:
     """Execute a handoff and prepare the next turn for the new agent."""
@@ -744,6 +745,14 @@ async def execute_handoffs(
         nested_history_owned_items: list[NestedHistoryOwnedItem] | None = None
         if input_filter is not None or should_nest_history:
             _raise_if_stopped()
+            if is_resumed and input_filter is not None:
+                # Isolate checkpointed searches only when the transfer reaches the filter.
+                # A handled invocation failure needs the original items to order tool outputs.
+                for index, item in enumerate(pre_step_items):
+                    if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem)):
+                        filtered_item = copy(item)
+                        filtered_item.raw_item = deepcopy(item.raw_item)
+                        pre_step_items[index] = filtered_item
             handoff_input_data = HandoffInputData(
                 input_history=tuple(original_input)
                 if isinstance(original_input, list)
@@ -3454,6 +3463,7 @@ async def resolve_interrupted_turn(
                 tool_input_guardrail_results=tool_input_guardrail_results,
                 tool_output_guardrail_results=tool_output_guardrail_results,
                 handoff_output_committer=_commit_handoff_output,
+                is_resumed=True,
                 run_state=run_state,
             )
         )
