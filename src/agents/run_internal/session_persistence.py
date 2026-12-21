@@ -268,7 +268,6 @@ def commit_server_response(
     processed_response: ProcessedResponse | None,
     current_turn: int,
     resuming: bool,
-    live_queue: bool = False,
 ) -> bool:
     """Save confirmed input or protected results before local hooks or tools can fail."""
     accepted_ids: set[str] = set()
@@ -286,7 +285,7 @@ def commit_server_response(
     # A live message can arrive during the request or a filter can omit it.
     # Save any confirmed approval or patch result before running local hooks.
     delivered = bool(model_response._accepted_tool_result_digests)
-    if not accepted_ids and not (delivered and (admission_items or live_queue)):
+    if not accepted_ids and not (delivered and (admission_items or tracker.live_queue)):
         if not resuming:
             return False
         # Keep an ordinary step open so tools can stage input.

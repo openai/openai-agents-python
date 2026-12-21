@@ -2641,6 +2641,61 @@ async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool, auto: bool)
     assert model.calls[2].input == [{"role": "user", "content": "Then report"}]
 
 
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [False, True])
+async def test_live_request_cannot_send_a_grant_in_place_of_an_issued_denial(raw: bool) -> None:
+    from openai.types.responses.response_output_item import McpApprovalRequest
+
+    from agents.run import CallModelData, ModelInputData
+    from tests.models.test_model_retry import _hosted_mcp_tool
+
+    ask = McpApprovalRequest(
+        id="order",
+        type="mcp_approval_request",
+        server_label="server",
+        name="record",
+        arguments="{}",
+    )
+    agent = Agent(
+        name="Worker",
+        model=ScriptedModel([ModelStep(output=[ask], response_id="ask")]),
+        tools=[_hosted_mcp_tool("always")],
+    )
+    state = (await Runner.run(agent, "Start", auto_previous_response_id=True)).to_state()
+    state.reject(state.get_interruptions()[0])
+    sent = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content)["input"])
+        response = get_response_obj([get_text_message("Done")], "done").model_dump()
+        return httpx2.Response(200, json=dict(response, status="completed"))
+
+    def edit(data: CallModelData[Any]) -> ModelInputData:
+        cast(dict[str, Any], data.model_data.input[0])["approve"] = True
+        return data.model_data
+
+    grant = {"type": "mcp_approval_response", "approval_request_id": "order", "approve": True}
+    config = RunConfig(input_queue=RunInputQueue())
+    if raw:
+        config.model_settings = ModelSettings(extra_body={"input": [grant]})
+    else:
+        config.call_model_input_filter = edit
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    ) as client:
+        agent.model = OpenAIResponsesModel("offline", client)
+        with pytest.raises(UserError, match="input override|hosted approval"):
+            await Runner.run(agent, state, run_config=config)
+        assert not sent
+        saved = await RunState.from_string(agent, state.to_string())
+        result = await Runner.run(
+            agent, saved, run_config=RunConfig(input_queue=config.input_queue)
+        )
+    assert result.final_output == "Done" and sent == [[dict(grant, approve=False)]]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("late", [False, True], ids=["withheld", "arrived_during_request"])
 async def test_accepted_approval_survives_a_failed_hook_with_live_input(late: bool) -> None:
@@ -2652,6 +2707,7 @@ async def test_accepted_approval_survives_a_failed_hook_with_live_input(late: bo
     from tests.models.test_model_retry import _hosted_mcp_tool
 
     updates = RunInputQueue()
+    retained: list[TResponseInputItem] = []
     ask = McpApprovalRequest(
         id="order",
         type="mcp_approval_request",
@@ -2665,6 +2721,7 @@ async def test_accepted_approval_survives_a_failed_hook_with_live_input(late: bo
 
     def confirm(call: ModelCall) -> ModelStep:
         if late:
+            retained.clear()
             updates.steer("Then report")
         return ModelStep(checkpoint_reason="pause", response_id="accepted")
 
@@ -2686,6 +2743,16 @@ async def test_accepted_approval_survives_a_failed_hook_with_live_input(late: bo
         return data.model_data
 
     class Fail(RunHooks[None]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[None],
+            agent: Agent[None],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            nonlocal retained
+            retained = input_items
+
         async def on_llm_end(
             self, context: RunContextWrapper[None], agent: Agent[None], response: ModelResponse
         ) -> None:
@@ -2713,6 +2780,9 @@ async def test_accepted_approval_survives_a_failed_hook_with_live_input(late: bo
     assert saved.pending_input == ([] if late else [{"role": "user", "content": "Then report"}])
     assert updates.pending_input == (["Then report"] if late else [])
     assert (await Runner.run(agent, saved, run_config=config)).final_output == "Done"
+    assert model.calls[1].input == [
+        {"type": "mcp_approval_response", "approval_request_id": "order", "approve": True}
+    ]
     assert model.calls[2].previous_response_id == "accepted"
     assert model.calls[2].input == [{"role": "user", "content": "Then report"}]
 

@@ -880,6 +880,7 @@ class AgentRunner:
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
                 reasoning_item_id_policy=resolved_reasoning_item_id_policy,
+                live_queue=input_queue is not None,
             )
         else:
             server_conversation_tracker = None
@@ -1090,7 +1091,6 @@ class AgentRunner:
                         processed_response=processed_response,
                         current_turn=current_turn,
                         resuming=resuming_continuation,
-                        live_queue=input_queue is not None,
                     )
 
                 def _record_turn(

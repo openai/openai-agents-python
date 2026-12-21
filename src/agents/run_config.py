@@ -381,8 +381,8 @@ class RunInputQueue:
     ``RunState`` does not save it, and nested agent tools do not inherit it.
 
     The runner raises ``UserError`` if a raw request would replace a queued
-    message. Remove the ``input`` override for Responses or the ``messages``
-    override for Chat Completions before you retry.
+    message or a tool decision. Remove the ``input`` override for Responses
+    or the ``messages`` override for Chat Completions before you retry.
     """
 
     def __init__(self) -> None:

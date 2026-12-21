@@ -1437,6 +1437,7 @@ async def start_streaming(
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
                 reasoning_item_id_policy=resolved_reasoning_item_id_policy,
+                live_queue=input_queue is not None,
             )
         else:
             server_conversation_tracker = None
@@ -1548,7 +1549,6 @@ async def start_streaming(
                 processed_response=processed_response,
                 current_turn=current_turn,
                 resuming=resuming_continuation,
-                live_queue=input_queue is not None,
             )
             if accepted:
                 # A prior turn can separate the lists. Publish this receipt before end hooks run.
@@ -3037,7 +3037,7 @@ def _prepare_request_input(
     return prepared
 
 
-def _snapshot_pending_input(
+def _snapshot_delivery(
     filtered: ModelInputData,
     tracker: OpenAIServerConversationTracker | None,
     history: list[RunItem] | None,
@@ -3046,7 +3046,8 @@ def _snapshot_pending_input(
         # A local write moves the batch to the end of history before dispatch.
         # It can still be there when a different worker resumes the run.
         return filtered, bool(history and isinstance(history[-1], InputItem))
-    if (items := tracker.snapshot_pending_input(filtered.input)) is None:
+    items = tracker.snapshot_delivery(filtered.input)
+    if items is None:
         return filtered, False
     return _dc.replace(filtered, input=items), True
 
@@ -3070,21 +3071,23 @@ def _prepare_model_attempt(
     on_model_dispatch: Callable[[], None] | None,
     turn_steering: _TurnSteering | None,
     tracker: OpenAIServerConversationTracker | None,
-    pending_input: bool,
+    protected_input: bool,
 ) -> tuple[list[TResponseInputItem], ModelSettings]:
     """Validate the actual request after hooks, including on retries."""
     items = items if isinstance(items, list) else list(items)
-    if (turn_steering is not None or pending_input) and isinstance(
+    if (turn_steering is not None or protected_input) and isinstance(
         model,
         (openai_responses.OpenAIResponsesModel, openai_chatcompletions.OpenAIChatCompletionsModel),
     ):
         settings = _snapshot_request_settings(settings)
         field = "input" if isinstance(model, openai_responses.OpenAIResponsesModel) else "messages"
-        if pending_input and _has_request_override(settings, {field}):
-            raise UserError(f"Remove the {field} override before sending pending messages.")
+        if protected_input and _has_request_override(settings, {field}):
+            raise UserError(
+                f"Remove the {field} override before sending pending messages or tool results."
+            )
     validate_run_settings(settings, items)
     if tracker is not None:
-        tracker.validate_pending_approvals(items)
+        tracker.validate_approval_sources(items)
     if turn_steering is not None:
         on_model_dispatch = turn_steering.dispatch
     if on_model_dispatch is not None:
@@ -3403,7 +3406,7 @@ async def run_single_turn_streamed(
         else None
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
-    filtered, pending_input = _snapshot_pending_input(
+    filtered, protected_input = _snapshot_delivery(
         filtered, server_conversation_tracker, streamed_result._model_input_items
     )
 
@@ -3430,7 +3433,7 @@ async def run_single_turn_streamed(
             on_model_dispatch,
             turn_steering,
             server_conversation_tracker,
-            pending_input,
+            protected_input,
         )
         return model.stream_response(
             filtered.instructions,
@@ -3941,7 +3944,7 @@ async def get_new_response(
         else None
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
-    filtered, pending_input = _snapshot_pending_input(
+    filtered, protected_input = _snapshot_delivery(
         filtered, server_conversation_tracker, input_history
     )
 
@@ -3970,7 +3973,7 @@ async def get_new_response(
             on_model_dispatch,
             turn_steering,
             server_conversation_tracker,
-            pending_input,
+            protected_input,
         )
         return model.get_response(
             system_instructions=filtered.instructions,

@@ -200,7 +200,8 @@ class OpenAIServerConversationTracker:
 
     # Only a fresh, unseeded chain can establish that its original input is still available.
     handoff_input_digest: str | None = field(default=None, init=False, repr=False)
-    _pending_approvals: dict[str, TResponseInputItem] | None = field(
+    live_queue: bool = field(default=False, kw_only=True)
+    _approval_sources: dict[str, TResponseInputItem] | None = field(
         default=None, init=False, repr=False
     )
 
@@ -539,10 +540,10 @@ class OpenAIServerConversationTracker:
                 "copy, or omit the pending item."
             )
 
-    def snapshot_pending_input(
+    def snapshot_delivery(
         self, items: Sequence[TResponseInputItem]
     ) -> list[TResponseInputItem] | None:
-        if self._pending_approvals is None:
+        if self._approval_sources is None:
             return None
         # Hooks can retain the request. Keep each item paired with the source
         # that will receive its receipt, even while the adapter waits to send.
@@ -554,20 +555,22 @@ class OpenAIServerConversationTracker:
             snapshot.append(detached)
         return snapshot
 
-    def validate_pending_approvals(self, items: Sequence[TResponseInputItem]) -> None:
-        if self._pending_approvals is None:
+    def validate_approval_sources(self, items: Sequence[TResponseInputItem]) -> None:
+        if self._approval_sources is None:
             return
         if not self.primed_from_state and not self.prepared_tool_results:
             # A fresh request can supply an initial approval through its filter.
             return
         # A saved task cannot grant permission again after a lost reply. An
         # issued approval must also receive its own receipt on a fresh run.
-        allowed = self._pending_approvals.copy()
+        allowed = self._approval_sources.copy()
         for item in items:
-            if item.get("type") != "mcp_approval_response":
+            source, input_id = self._delivery_source(item)
+            if item.get("type") != "mcp_approval_response" and not (
+                isinstance(source, dict) and source.get("type") == "mcp_approval_response"
+            ):
                 continue
             digest = digest_input_item(item)
-            source, input_id = self._delivery_source(item)
             if (
                 input_id is not None
                 or digest is None
@@ -575,7 +578,7 @@ class OpenAIServerConversationTracker:
                 or digest_input_item(source) != digest
             ):
                 raise UserError(
-                    "Cannot use a pending message as a hosted approval. Review it again."
+                    "Cannot match the hosted approval to its issued decision. Review it again."
                 )
 
     def rewind_input(self, items: Sequence[TResponseInputItem]) -> None:
@@ -730,10 +733,14 @@ class OpenAIServerConversationTracker:
                 source_item, input_id = prepared_source
                 self._register_prepared_item_source(item, source_item, input_id=input_id)
 
-        self._pending_approvals = None
-        if any(input_id is not None for _, _, input_id in self.prepared_item_sources.values()):
-            # Capture the issued approvals before a hook can edit them in place.
-            self._pending_approvals = {
+        self._approval_sources = None
+        pending = any(
+            input_id is not None for _, _, input_id in self.prepared_item_sources.values()
+        )
+        if pending or (self.live_queue and self.prepared_tool_results):
+            # A message can arrive after dispatch. Bind issued decisions before
+            # hooks can edit them, even when the queue is still empty.
+            self._approval_sources = {
                 digest: item
                 for (kind, _), item in self.prepared_tool_results.items()
                 if kind == "mcp_approval_response"
