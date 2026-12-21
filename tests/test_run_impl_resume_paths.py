@@ -951,6 +951,56 @@ async def test_redacted_callback_preserves_private_failed_stream_checkpoint(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["before", "after"], ids=["atomic-failure", "lost-ack"])
+async def test_failed_initial_streamed_session_append_blocks_resume(failure: str) -> None:
+    model = ScriptedModel([[get_text_message("unexpected")]])
+    agent = Agent(name="agent", model=model)
+    session = _FailingResumeSession()
+    session.failure = failure
+    result = Runner.run_streamed(
+        agent, "hello", session=session, run_config=RunConfig(tracing_disabled=True)
+    )
+    with pytest.raises(RuntimeError) as error:
+        async for _ in result.stream_events():
+            pass
+    assert error.value is session.error
+    expected = [] if failure == "before" else [{"role": "user", "content": "hello"}]
+    assert await session.get_items() == expected
+
+    state = result.to_state()
+    restored = await RunState.from_string(agent, state.to_string())
+    with pytest.raises(UserError, match="cannot be resumed"):
+        await _run_session_resume(agent, state, session, streamed=False)
+    with pytest.raises(UserError, match="cannot be resumed"):
+        await _run_session_resume(agent, restored, session, streamed=True)
+    assert not model.calls
+    assert await session.get_items() == expected
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_initial_streamed_session_append_blocks_resume() -> None:
+    model = ScriptedModel([[get_text_message("unexpected")]])
+    agent = Agent(name="agent", model=model)
+    session = _FailingResumeSession()
+    session.block_next_add = True
+    result = Runner.run_streamed(
+        agent, "hello", session=session, run_config=RunConfig(tracing_disabled=True)
+    )
+    try:
+        await asyncio.wait_for(session.add_started.wait(), timeout=5)
+        result.cancel()
+        async for _ in result.stream_events():
+            pass
+    finally:
+        session.release_add.set()
+
+    with pytest.raises(UserError, match="cannot be resumed"):
+        await _run_session_resume(agent, result.to_state(), session, streamed=False)
+    assert not model.calls
+    assert await session.get_items() == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["cancel", "exception", "pass"])
 async def test_initial_input_checkpoint_at_tool_approval(outcome: str) -> None:
     verdict: asyncio.Future[GuardrailFunctionOutput] = asyncio.get_running_loop().create_future()

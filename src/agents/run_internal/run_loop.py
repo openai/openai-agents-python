@@ -996,13 +996,20 @@ async def _persist_stream_input_if_needed(
     ]
     if input_items_to_save:
         _raise_if_stopped()
+        # Resume skips the initial input. Until the append returns, we cannot tell
+        # whether the Session committed it, even if the write raises or is cancelled.
+        state = streamed_result._state
+        if state is not None:
+            state._terminal_unrecoverable = True
         await save_result_to_session(
             session,
             input_items_to_save,
             [],
-            streamed_result._state,
+            state,
             wrapper=context_wrapper,
         )
+        if state is not None:
+            state._terminal_unrecoverable = False
     streamed_result._stream_input_persisted = True
 
 
