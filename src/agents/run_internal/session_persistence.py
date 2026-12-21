@@ -34,6 +34,8 @@ from ..items import (
     RunItem,
     ToolCallItem,
     ToolCallOutputItem,
+    ToolSearchCallItem,
+    ToolSearchOutputItem,
     TResponseInputItem,
 )
 from ..logger import (
@@ -74,6 +76,7 @@ from .items import (
     NestedHistoryOwnedItem,
     NestedHistoryOwnedItemRef,
     ReasoningItemIdPolicy,
+    _anonymous_tool_search_pairs,
     _dedupe_key,
     apply_reasoning_item_id_policy,
     copy_input_items,
@@ -755,6 +758,39 @@ def resumed_failure_items(
     return public_items + boundary.pending_items(run_state._generated_items, public_items)
 
 
+def _selected_anonymous_search_calls(
+    response_items: Sequence[RunItem], selected: Sequence[RunItem]
+) -> set[str]:
+    """Resolve selected results against the search order in the original response."""
+    searches = [
+        item
+        for item in response_items
+        if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem))
+    ]
+    pairs = _anonymous_tool_search_pairs(run_items_to_input_items(searches))
+    if not pairs:
+        return set()
+
+    # Copies may keep only the occurrence key and rebuilt items only the provider ID.
+    def identities(item: ToolSearchCallItem | ToolSearchOutputItem) -> set[str]:
+        keys = (nested_history_run_item_occurrence_key(item), _dedupe_key(item.to_input_item()))
+        return {key for key in keys if key is not None}
+
+    chosen = {
+        nested_history_run_item_occurrence_key(item) or _dedupe_key(item.to_input_item())
+        for item in selected
+        if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem))
+    } - {None}
+    required: set[str] = set()
+    for call, output in pairs.items():
+        if chosen.isdisjoint(identities(searches[output])):
+            continue
+        call_keys = identities(searches[call])
+        if chosen.isdisjoint(call_keys):
+            required.update(call_keys)
+    return required
+
+
 def _handoff_model_prefix(
     turn_result: SingleStepResult, response_items: Sequence[RunItem]
 ) -> list[RunItem]:
@@ -779,6 +815,13 @@ def _handoff_model_prefix(
     selected = run_items_to_input_items(turn_result.new_step_items)
     selected_ids = {_dedupe_key(item) for item in selected} - {None}
     selected_outputs = {tool_output_identity(item) for item in selected} - {None}
+    anonymous_calls = _selected_anonymous_search_calls(response_items, turn_result.new_step_items)
+    anonymous_types = {
+        item.get("type")
+        for item in current
+        if item.get("type") in ("tool_search_call", "tool_search_output")
+        and not isinstance(item.get("call_id"), str)
+    }
     excluded: set[int] = set()
     requests: dict[int, TResponseInputItem] = {}
     for index, item in enumerate(turn_result.pre_step_items):
@@ -795,10 +838,17 @@ def _handoff_model_prefix(
             and response_identity(payload) not in current_ids
             and tool_output_identity(payload) not in current_requests
         ):
+            # Never promote a rebuilt, unidentifiable search to earlier history.
+            kind = payload.get("type")
+            if kind not in anonymous_types or _dedupe_key(payload) is not None:
+                continue
+
+        if isinstance(item, ToolSearchCallItem) and not isinstance(payload.get("call_id"), str):
+            if (key or _dedupe_key(payload)) not in anonymous_calls:
+                excluded.add(index)
             continue
 
-        # Keep local requests only for selected outputs. Let replay resolve active
-        # parent programs and server searches, which may have no call ID.
+        # Replay can resolve named searches, local outputs and active parent programs.
         excluded.add(index)
         if _dedupe_key(payload) not in selected_ids and (
             _held_pair_identity(payload) in selected_outputs

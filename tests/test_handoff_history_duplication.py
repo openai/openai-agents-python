@@ -7,7 +7,7 @@ in the input sent to the next agent.
 
 import dataclasses
 import json
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Any, cast
 
 import pytest
@@ -54,6 +54,7 @@ from agents.items import (
     ToolApprovalItem,
     ToolCallItem,
     ToolCallOutputItem,
+    ToolSearchCallItem,
     ToolSearchOutputItem,
     TResponseInputItem,
 )
@@ -2494,6 +2495,22 @@ def _completed_search(
     )
 
 
+async def _restore_legacy_handoff(
+    agent: Agent[Any], state: RunState[Any, Agent[Any]]
+) -> RunState[Any, Agent[Any]]:
+    # Schema 1.16 stored processed calls separately from the generated tool outputs.
+    payload = json.loads(state.to_string())
+    payload["$schemaVersion"] = "1.16"
+    payload["context"].pop("function_tool_approvals", None)
+    for key in (
+        "generated_session_item_indexes",
+        "current_response_generated_item_ownership",
+        "pending_session_write",
+    ):
+        payload.pop(key, None)
+    return await RunState.from_json(agent, payload)
+
+
 @pytest.mark.parametrize(
     "streamed, resume, selected",
     [
@@ -2502,6 +2519,7 @@ def _completed_search(
         pytest.param(False, "legacy", None, id="legacy-later-turn"),
         pytest.param(True, "json", None, id="streamed-round-trip"),
         pytest.param(False, "memory", "confirm", id="selected-local-output"),
+        pytest.param(False, "memory", "redacted", id="redacted-anonymous-search"),
         pytest.param(False, "memory", "search", id="selected-search-output"),
         pytest.param(False, "memory", "anonymous", id="anonymous-search-output"),
     ],
@@ -2534,7 +2552,7 @@ async def test_handoff_current_turn_filter(
                     if isinstance(item, ToolSearchOutputItem)
                 ),
             )
-        if selected == "confirm":
+        if selected in ("confirm", "redacted"):
             # A filter can rebuild a search result without its optional provider ID.
             def redact_search(item: ToolSearchOutputItem) -> ToolSearchOutputItem:
                 payload = dict(item.to_input_item())
@@ -2568,7 +2586,7 @@ async def test_handoff_current_turn_filter(
         handoffs=[handoff(target, input_filter=select_input)],
     )
     # Preserve the completed server search items verbatim in the scripted stream.
-    search_id = None if selected == "anonymous" else "search"
+    search_id = None if selected in ("anonymous", "redacted") else "search"
     handoff_turn = [
         get_text_message("forward me"),
         get_function_tool_call("confirm", "{}", call_id="confirm"),
@@ -2598,17 +2616,7 @@ async def test_handoff_current_turn_filter(
     if resume:
         state = result.to_state()
         if resume == "legacy":
-            # Schema 1.16 stored processed calls separately from the generated tool outputs.
-            payload = json.loads(state.to_string())
-            payload["$schemaVersion"] = "1.16"
-            payload["context"].pop("function_tool_approvals", None)
-            for key in (
-                "generated_session_item_indexes",
-                "current_response_generated_item_ownership",
-                "pending_session_write",
-            ):
-                payload.pop(key, None)
-            state = await RunState.from_json(source, payload)
+            state = await _restore_legacy_handoff(source, state)
         elif resume == "json":
             state = await RunState.from_string(source, state.to_string())
         state.approve(state.get_interruptions()[0])
@@ -2619,7 +2627,7 @@ async def test_handoff_current_turn_filter(
     assert isinstance(received, list)
     expected_ids = [None, "earlier", "earlier", None]
     if selected:
-        output_id = selected if selected == "confirm" else search_id
+        output_id = "confirm" if selected in ("confirm", "redacted") else search_id
         expected_ids.extend([output_id, output_id])
     assert [item.get("call_id") for item in received] == expected_ids
     assert _input_item_text(received[3]) == "forward me"
@@ -2647,6 +2655,96 @@ async def test_handoff_current_turn_filter(
         "tool_search_call",
         "tool_search_output",
     ]
+
+
+@pytest.mark.parametrize("mode", ["original", "legacy", "copy_call", "copy_output"])
+@pytest.mark.asyncio
+async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: str) -> None:
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "confirmed"
+
+    def select_first(data: HandoffInputData) -> HandoffInputData:
+        prefix = []
+        selected = []
+        for item in data.pre_handoff_items:
+            if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem)):
+                payload = dict(item.to_input_item())
+                item_id = payload.get("id")
+                if mode == "legacy" and item_id == "excluded_output":
+                    # A filter can also redact a detached result in place.
+                    payload.pop("id")
+                    item.raw_item = payload
+                if (mode == "copy_call" and item_id == call.id) or (
+                    mode == "copy_output" and item_id == output.id
+                ):
+                    # A filter can redact an optional provider ID without replacing the occurrence.
+                    item = copy(item)
+                    payload.pop("id")
+                    item.raw_item = payload
+                if item_id == output.id:
+                    selected.append(item)
+                    continue
+            prefix.append(item)
+        return data.clone(pre_handoff_items=tuple(prefix), input_items=tuple(selected))
+
+    target_model = ScriptedModel([[get_text_message("done")]])
+    target = Agent(name="target", model=target_model)
+    call, output = _completed_search(None)
+    source = Agent(
+        name="source",
+        tools=[confirm],
+        handoffs=[handoff(target, input_filter=select_first)],
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call("confirm", "{}", call_id="confirm"),
+                    call,
+                    output,
+                    call.model_copy(
+                        update={"id": "excluded_call", "arguments": {"query": "excluded"}}
+                    ),
+                    output.model_copy(update={"id": "excluded_output"}),
+                    get_handoff_tool_call(target),
+                ]
+            ]
+        ),
+    )
+
+    def earlier_filter(data: HandoffInputData) -> HandoffInputData:
+        # An earlier agent can forward a search without its optional provider IDs.
+        return data.clone(
+            input_items=(
+                ToolSearchCallItem(agent=starter, raw_item=call.model_dump(exclude={"id"})),
+                ToolSearchOutputItem(agent=starter, raw_item=output.model_dump(exclude={"id"})),
+            )
+        )
+
+    starter = Agent(
+        name="starter",
+        model=ScriptedModel([[get_handoff_tool_call(source, call_id="first")]]),
+        handoffs=[handoff(source, input_filter=earlier_filter)],
+    )
+    state = (await Runner.run(starter, "start")).to_state()
+    if mode == "legacy":
+        state = await _restore_legacy_handoff(starter, state)
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(starter, state)
+
+    received = target_model.calls[0].input
+    assert isinstance(received, list)
+    for items in (received, result.to_input_list(mode="normalized")):
+        searches = [
+            item for item in items if item.get("type") in ("tool_search_call", "tool_search_output")
+        ]
+        assert [item.get("id") for item in searches] == [
+            None,
+            None,
+            None if mode == "copy_call" else call.id,
+            None if mode == "copy_output" else output.id,
+        ]
+        assert searches[-2].get("arguments") == {"query": "profile"}
+        assert searches[-1].get("type") == "tool_search_output"
 
 
 @pytest.mark.parametrize("mode", ["run", "stream", "stream_after_cancel", "guarded_request"])

@@ -155,6 +155,7 @@ from .guardrails import input_guardrail_rejection
 from .items import (
     REJECTION_MESSAGE,
     NestedHistoryOwnedItem,
+    _bind_handoff_search_occurrences,
     apply_patch_rejection_item,
     drop_orphan_function_calls,
     extract_mcp_request_id_from_run,
@@ -3424,6 +3425,9 @@ async def resolve_interrupted_turn(
     ]
 
     if pending_handoffs:
+        _bind_handoff_search_occurrences(
+            response_boundary.items, original_pre_step_items, response_boundary.generated_start
+        )
 
         def _commit_handoff_output(
             _handoff_output: HandoffOutputItem,
