@@ -108,7 +108,7 @@ from ..tool_guardrails import (
     ToolOutputGuardrailData,
     ToolOutputGuardrailResult,
 )
-from ..tracing import Span, SpanError, function_span, get_current_trace
+from ..tracing import Span, SpanError, function_span, get_current_trace, guardrail_span
 from ..tracing.provider import _function_tool_id_callback
 from ..util import _coro, _error_tracing
 from ..util._approvals import evaluate_function_tool_approval
@@ -3004,12 +3004,14 @@ async def _execute_tool_input_guardrails(
 
     for guardrail in func_tool.tool_input_guardrails:
         _raise_if_stopped()
-        gr_out = await guardrail.run(
-            ToolInputGuardrailData(
-                context=tool_context,
-                agent=agent,
+        with guardrail_span(f"Tool input ({guardrail.get_name()})") as span:
+            gr_out = await guardrail.run(
+                ToolInputGuardrailData(
+                    context=tool_context,
+                    agent=agent,
+                )
             )
-        )
+            span.span_data.triggered = gr_out.behavior["type"] != "allow"
 
         tool_input_guardrail_results.append(
             ToolInputGuardrailResult(
@@ -3040,7 +3042,10 @@ async def _execute_tool_output_guardrails(
 
     final_result = real_result
     for output_guardrail in func_tool.tool_output_guardrails:
-        with _ToolResultCallback("validating"):
+        with (
+            _ToolResultCallback("validating"),
+            guardrail_span(f"Tool output ({output_guardrail.get_name()})") as span,
+        ):
             gr_out = await output_guardrail.run(
                 ToolOutputGuardrailData(
                     context=tool_context,
@@ -3048,6 +3053,7 @@ async def _execute_tool_output_guardrails(
                     output=real_result,
                 )
             )
+            span.span_data.triggered = gr_out.behavior["type"] != "allow"
 
         tool_output_guardrail_results.append(
             ToolOutputGuardrailResult(
