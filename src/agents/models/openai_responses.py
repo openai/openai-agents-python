@@ -112,7 +112,7 @@ from ._persistent_reasoning import (
 )
 from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
 from ._retry_runtime import (
-    iter_error_chain,
+    retry_error_chain,
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
 )
@@ -1299,7 +1299,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         return super()._supports_default_prompt_cache_key()
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
-        errors = tuple(iter_error_chain(request.error, include_context=not request.has_hosted_mcp))
+        errors = retry_error_chain(request.error, has_hosted_mcp=request.has_hosted_mcp)
         if _did_websocket_close_invalidate(errors):
             return ModelRetryAdvice(
                 suggested=False,

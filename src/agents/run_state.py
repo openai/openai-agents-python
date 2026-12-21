@@ -3170,6 +3170,8 @@ def _serialize_tool_actions(
     include_params_schema: bool = False,
 ) -> list[dict[str, Any]]:
     """Serialize tool action runs that share the same structure."""
+    from .run_internal.run_steps import ToolRunApplyPatchCall, ToolRunShellCall
+
     serialized_actions = []
     for action in actions:
         tool = getattr(action, tool_attr)
@@ -3178,6 +3180,9 @@ def _serialize_tool_actions(
             include_description=include_description,
             include_params_schema=include_params_schema,
         )
+        if isinstance(action, (ToolRunShellCall, ToolRunApplyPatchCall)):
+            # Restore by the name captured for approval even if the application renamed the tool.
+            tool_dict["name"] = action._binding.name
         serialized_actions.append(
             {
                 "tool_call": _serialize_tool_call_data(action.tool_call),

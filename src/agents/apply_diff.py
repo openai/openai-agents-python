@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from bisect import bisect_left
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from io import StringIO
 from typing import Literal
 
 ApplyDiffMode = Literal["default", "create"]
@@ -62,9 +64,13 @@ def apply_diff(input: str, diff: str, mode: ApplyDiffMode = "default") -> str:
     if mode == "create":
         return _parse_create_diff(diff_lines, newline=newline)
 
-    normalized_input = _normalize_text_newlines(input)
-    parsed = _parse_update_diff(diff_lines, normalized_input)
-    return _apply_chunks(normalized_input, parsed.chunks, newline=newline)
+    input_lines = input.replace("\r\n", "\n").split("\n")
+    parsed = _parse_update_diff(diff_lines, input_lines)
+    # Only mixed inputs need per-line metadata. Store one byte per separator.
+    crlf = bytearray()
+    if "\r\n" in input and input.count("\r\n") != len(input_lines) - 1:
+        crlf = bytearray(match[0] == "\r\n" for match in re.finditer(r"\r?\n", input))
+    return _apply_chunks(input_lines, crlf, parsed.chunks, newline=newline)
 
 
 def _normalize_diff_lines(diff: str) -> list[str]:
@@ -84,11 +90,6 @@ def _detect_newline(input: str, diff: str, mode: ApplyDiffMode) -> str:
     if mode != "create" and "\n" in input:
         return _detect_newline_from_text(input)
     return _detect_newline_from_text(diff)
-
-
-def _normalize_text_newlines(text: str) -> str:
-    # Normalize CRLF to LF for parsing/matching. Newline style is restored when emitting.
-    return text.replace("\r\n", "\n")
 
 
 def _is_done(state: ParserState, prefixes: Sequence[str]) -> bool:
@@ -125,9 +126,11 @@ def _parse_create_diff(lines: list[str], newline: str) -> str:
     return newline.join(output)
 
 
-def _parse_update_diff(lines: list[str], input: str) -> ParsedUpdateDiff:
+def _parse_update_diff(lines: list[str], input_lines: list[str]) -> ParsedUpdateDiff:
     parser = ParserState(lines=[*lines, END_PATCH])
-    input_lines = input.split("\n")
+    indexes = {
+        normalize: _LineIndex(input_lines, lines, normalize) for _, normalize in _CONTEXT_STRENGTHS
+    }
     chunks: list[Chunk] = []
     cursor = 0
 
@@ -140,11 +143,12 @@ def _parse_update_diff(lines: list[str], input: str) -> ParsedUpdateDiff:
 
         require_anchor_match = anchor_count > 1
         # Only a subsequent named anchor narrows the search and replaces the alternate cursor.
-        alternate_cursor = None
+        prior = None
         for index, anchor in enumerate(anchors):
-            cursor, alternate_cursor = _advance_cursor_to_anchor(
+            cursor, prior = _advance_cursor_to_anchor(
                 anchor,
-                input_lines,
+                indexes[_identity],
+                indexes[str.strip],
                 cursor,
                 parser,
                 require_match=require_anchor_match,
@@ -159,17 +163,12 @@ def _parse_update_diff(lines: list[str], input: str) -> ParsedUpdateDiff:
                 raise ValueError(f"Invalid EOF Context {cursor}:\n{ctx_text}")
             raise ValueError(f"Invalid Context {cursor}:\n{ctx_text}")
 
-        # Reusing an earlier header and jumping to its next occurrence can select
-        # different edits. Do not guess between equally good context matches.
-        if (
-            alternate_cursor is not None
-            and section.next_context
-            and find_result.new_index < alternate_cursor
-        ):
-            alternate = _find_context(
-                input_lines, section.next_context, alternate_cursor, section.eof
-            )
-            if alternate.new_index > find_result.new_index and alternate.fuzz == find_result.fuzz:
+        # The later search is a subset of the primary one, so only a tie can compete.
+        if prior is not None and find_result.normalize is not None:
+            next_anchor = prior.find(anchors[-1], cursor)
+            if find_result.new_index <= next_anchor and indexes[find_result.normalize].matches(
+                section.next_context, next_anchor + 1, section.eof
+            ):
                 raise ValueError(
                     "Ambiguous anchor. Include enough context to identify a single match."
                 )
@@ -223,34 +222,95 @@ def _read_anchors(parser: ParserState) -> tuple[list[str], int]:
     return anchors, anchor_count
 
 
+def _identity(line: str) -> str:
+    return line
+
+
+_CONTEXT_STRENGTHS: tuple[tuple[int, Callable[[str], str]], ...] = (
+    (0, _identity),
+    (1, str.rstrip),
+    (100, str.strip),
+)
+
+
+class _LineIndex:
+    """Index original lines incrementally so short searches only visit the prefix they need."""
+
+    # Bound storage per distinct diff line so frequent lines cannot crowd out rare keys.
+    _MAX_POSITIONS_PER_LINE = 16
+
+    def __init__(self, lines: list[str], diff: list[str], normalize: Callable[[str], str]) -> None:
+        self.lines = lines
+        self.diff = diff
+        self.normalize = normalize
+        self.positions: dict[str, list[int]] = {}
+        self.scanned = 0
+
+    def _scan(self, target: str | None = None, start: int = 0) -> int:
+        if not self.positions:
+            # Keep only possible headers and context lines. Leave validation to the parser.
+            for raw in self.diff:
+                if raw.startswith("@@ "):
+                    self.positions[self.normalize(raw[3:])] = []
+                elif not raw or raw.startswith((" ", "-")):
+                    self.positions[self.normalize(raw[1:])] = []
+        while self.scanned < len(self.lines):
+            i = self.scanned
+            self.scanned += 1
+            key = self.normalize(self.lines[i])
+            if key in self.positions and len(self.positions[key]) < self._MAX_POSITIONS_PER_LINE:
+                self.positions[key].append(i)
+            if i >= start and key == target:
+                return i
+        return -1
+
+    def _occurrences(self, target: str, start: int) -> Iterator[int]:
+        """Yield matches in the scanned prefix, streaming any uncached occurrences."""
+        positions = self.positions.get(target, [])
+        yield from positions[bisect_left(positions, start) :]
+        if len(positions) == self._MAX_POSITIONS_PER_LINE:
+            for i in range(max(start, positions[-1] + 1), self.scanned):
+                if self.normalize(self.lines[i]) == target:
+                    yield i
+
+    def find(self, line: str, start: int) -> int:
+        target = self.normalize(line)
+        match = next(self._occurrences(target, start), None)
+        return self._scan(target, start) if match is None else match
+
+    def matches(self, context: list[str], start: int, eof: bool) -> bool:
+        self._scan()
+        # Use the rarest line to filter candidate starts, even when blocks share delimiters.
+        candidates = map(self.normalize, context)
+        offset, target = min(enumerate(candidates), key=lambda pair: len(self.positions[pair[1]]))
+        lines = _eof_search_lines(self.lines) if eof else self.lines
+        for i in self._occurrences(target, start + offset):
+            if _equals_slice(lines, context, i - offset, self.normalize):
+                return True
+        return False
+
+
 def _advance_cursor_to_anchor(
     anchor: str,
-    input_lines: list[str],
+    exact: _LineIndex,
+    stripped: _LineIndex,
     cursor: int,
     parser: ParserState,
     *,
     require_match: bool = False,
     force_forward_search: bool = False,
-) -> tuple[int, int | None]:
-    """Return the search start and any competing start for a single header."""
-    for trimmed in (False, True):
-        target = anchor.strip() if trimmed else anchor
-        start = cursor if force_forward_search else 0
-        prior = False
-        for i in range(start, len(input_lines)):
-            line = input_lines[i]
-            if (line.strip() if trimmed else line) != target:
-                continue
-            if i < cursor:
-                prior = True
-            elif prior:
-                return cursor, i + 1
-            else:
-                if trimmed:
-                    parser.fuzz += 1
-                return i + 1, None
-        if prior:
-            return cursor, None
+) -> tuple[int, _LineIndex | None]:
+    """Return the search start and the matching index for a reused header."""
+    start = cursor if force_forward_search else 0
+    for index in (exact, stripped):
+        match = index.find(anchor, start)
+        if match == -1:
+            continue
+        if match < cursor:
+            return cursor, index
+        if index is stripped:
+            parser.fuzz += 1
+        return match + 1, None
 
     if require_match:
         raise ValueError(f"Invalid Anchor {cursor}:\n{anchor}")
@@ -340,6 +400,7 @@ def _read_section(lines: list[str], start_index: int) -> ReadSectionResult:
 class ContextMatch:
     new_index: int
     fuzz: int
+    normalize: Callable[[str], str] | None = None
 
 
 def _find_context(lines: list[str], context: list[str], start: int, eof: bool) -> ContextMatch:
@@ -351,10 +412,11 @@ def _find_context(lines: list[str], context: list[str], start: int, eof: bool) -
         end_start = max(0, len(search_lines) - len(context))
         end_match = _find_context_core(search_lines, context, end_start)
         if end_match.new_index != -1:
-            return end_match
+            # An EOF match is independent of the anchor and cannot have a competitor.
+            return ContextMatch(end_match.new_index, end_match.fuzz)
         fallback_start = min(start, len(search_lines))
         fallback = _find_context_core(search_lines, context, fallback_start)
-        return ContextMatch(new_index=fallback.new_index, fuzz=fallback.fuzz + 10000)
+        return ContextMatch(fallback.new_index, fallback.fuzz + 10000, fallback.normalize)
     return _find_context_core(lines, context, start)
 
 
@@ -368,15 +430,10 @@ def _find_context_core(lines: list[str], context: list[str], start: int) -> Cont
     if not context:
         return ContextMatch(new_index=start, fuzz=0)
 
-    for i in range(start, len(lines)):
-        if _equals_slice(lines, context, i, lambda value: value):
-            return ContextMatch(new_index=i, fuzz=0)
-    for i in range(start, len(lines)):
-        if _equals_slice(lines, context, i, lambda value: value.rstrip()):
-            return ContextMatch(new_index=i, fuzz=1)
-    for i in range(start, len(lines)):
-        if _equals_slice(lines, context, i, lambda value: value.strip()):
-            return ContextMatch(new_index=i, fuzz=100)
+    for fuzz, normalize in _CONTEXT_STRENGTHS:
+        for i in range(start, len(lines)):
+            if _equals_slice(lines, context, i, normalize):
+                return ContextMatch(i, fuzz, normalize)
 
     return ContextMatch(new_index=-1, fuzz=0)
 
@@ -392,10 +449,19 @@ def _equals_slice(
     return True
 
 
-def _apply_chunks(input: str, chunks: list[Chunk], newline: str) -> str:
-    orig_lines = input.split("\n")
-    dest_lines: list[str] = []
+def _apply_chunks(orig_lines: list[str], crlf: bytearray, chunks: list[Chunk], newline: str) -> str:
+    output = StringIO()
     cursor = 0
+    separator = ""
+
+    def emit(line: str, source_index: int | None) -> None:
+        nonlocal separator
+        # Write a separator only once the next line is known to exist.
+        output.write(separator)
+        output.write(line)
+        separator = newline
+        if source_index is not None and source_index < len(crlf):
+            separator = "\r\n" if crlf[source_index] else "\n"
 
     for chunk in chunks:
         if chunk.orig_index > len(orig_lines):
@@ -407,16 +473,16 @@ def _apply_chunks(input: str, chunks: list[Chunk], newline: str) -> str:
                 f"applyDiff: overlapping chunk at {chunk.orig_index} (cursor {cursor})"
             )
 
-        dest_lines.extend(orig_lines[cursor : chunk.orig_index])
-        cursor = chunk.orig_index
+        for index in range(cursor, chunk.orig_index):
+            emit(orig_lines[index], index)
+        for offset, line in enumerate(chunk.ins_lines):
+            replaced = chunk.orig_index + offset if offset < len(chunk.del_lines) else None
+            emit(line, replaced)
+        cursor = chunk.orig_index + len(chunk.del_lines)
 
-        if chunk.ins_lines:
-            dest_lines.extend(chunk.ins_lines)
-
-        cursor += len(chunk.del_lines)
-
-    dest_lines.extend(orig_lines[cursor:])
-    return newline.join(dest_lines)
+    for index in range(cursor, len(orig_lines)):
+        emit(orig_lines[index], index)
+    return output.getvalue()
 
 
 __all__ = ["apply_diff"]

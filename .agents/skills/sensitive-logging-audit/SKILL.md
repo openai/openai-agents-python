@@ -11,6 +11,14 @@ Find candidate output sinks, trace their values manually, fix demonstrated leaks
 
 The collector is only a syntax-based search aid. It does not resolve Python aliases or control flow, certify policy guards, or prove that an absent candidate is safe.
 
+## Focused diagnostic review
+
+For implementation review, use this section only. Follow a changed value or newly reachable failure through its callers to diagnostics, even when the logging call is unchanged. Distinguish intentional output from diagnostic copies. Inspect aliases and wrappers along that path. For model or tool data, check the applicable flags in `src/agents/_debug.py` and helpers in `src/agents/logger.py`. Mixed data must be redacted when either flag requires it. Verify that redaction happens before formatting or inspecting sensitive values.
+
+Check what a handler or exporter actually receives. A fixed message can still carry a payload in `args`, `extra`, `exc_info`, a chained exception, traceback or URL. Check the owning policy separately for exceptions, warnings and telemetry. Use the applicable [validation cases](references/redaction-validation.md#required-validation-matrix) to assess caller tests, including diagnostic mode and fallback or cleanup. Report supported exposure paths and material uncertainty using the existing review format.
+
+This read-only check requires no collector, global scan or additional report. The full workflow below applies to a dedicated audit.
+
 ## Workflow
 
 ### 1. Establish the review surface
