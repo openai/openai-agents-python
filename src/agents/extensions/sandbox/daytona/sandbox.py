@@ -1581,9 +1581,10 @@ class DaytonaSandboxClient(BaseSandboxClient[DaytonaSandboxClientOptions]):
             )
             daytona_sandbox = await self._daytona.create(params, timeout=state.create_timeout)
             action = "created"
-            if state._requires_local_read():
-                # Keep the caller's retry state pointed at the original backend.
+            if state._requires_local_read() or state.mount_authority_rebound:
+                # Keep the original backend and its credential guard intact for retries.
                 state = state.model_copy()
+                state._mount_authority_rebound = False
             state.sandbox_id = daytona_sandbox.id
             state.workspace_root_ready = False
 

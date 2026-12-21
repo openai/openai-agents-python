@@ -1876,6 +1876,10 @@ class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
                 lifecycle=_e2b_lifecycle(state.on_timeout, auto_resume=state.auto_resume),
                 mcp=state.mcp,
             )
+            if state.mount_authority_rebound:
+                # Only the original backend can retain a helper with the previous credentials.
+                state = state.model_copy()
+                state._mount_authority_rebound = False
             state.sandbox_id = str(_sandbox_id(sandbox))
             state.workspace_root_ready = False
 

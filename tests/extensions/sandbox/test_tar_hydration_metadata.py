@@ -122,6 +122,8 @@ async def test_resume_rejects_retained_mount_with_rebound_credentials(
         ).with_in_container_mount_credential_exposure_acknowledged("tmp/data")
 
     client, state = reconnect_backend
+    state.sandbox_id = "sb-original"
+    state.pause_on_exit = True
     state.manifest = manifest("broad")
     state.snapshot = NoopSnapshot(id="snapshot")
     payload = client.serialize_session_state(state)
@@ -135,10 +137,9 @@ async def test_resume_rejects_retained_mount_with_rebound_credentials(
         import test_e2b as e2b
 
         # E2B connect wakes a paused sandbox, even if the caller later rejects the handle.
-        rebound.pause_on_exit = True
         factory = AsyncMock(
             get_info=AsyncMock(return_value=SimpleNamespace(state="paused")),
-            connect=AsyncMock(return_value=e2b._FakeE2BSandbox()),
+            connect=AsyncMock(),
             create=AsyncMock(return_value=e2b._FakeE2BSandbox()),
         )
         monkeypatch.setattr(e2b.e2b_module, "_import_sandbox_class", lambda _: factory)
@@ -152,16 +153,6 @@ async def test_resume_rejects_retained_mount_with_rebound_credentials(
     assert "test-secret" not in str(error.value)
     assert error.value.__context__ is None
 
-    # If lookup fails, a replacement has no previous helper and can use the trusted key.
-    if factory is not None:
-        factory.connect.assert_not_awaited()
-        factory.create.assert_not_awaited()
-        factory.get_info.side_effect = LookupError("gone")
-    else:
-        import test_daytona as daytona
-
-        monkeypatch.setattr(daytona._FakeAsyncDaytona, "get_error", RuntimeError("gone"))
-
     activated: list[Path] = []
 
     async def activate(self: S3Mount, session: Any, dest: Path, base_dir: Path) -> list[Any]:
@@ -170,9 +161,57 @@ async def test_resume_rejects_retained_mount_with_rebound_credentials(
         return []
 
     monkeypatch.setattr(S3Mount, "apply", activate)
-    replacement = await client.resume(rebound)
+    # Simulate losing the original backend before retrying with the same state.
+    with monkeypatch.context() as missing:
+        if factory is not None:
+            factory.connect.assert_not_awaited()
+            factory.create.assert_not_awaited()
+            missing.setattr(factory.get_info, "side_effect", LookupError("gone"))
+            factory.connect.return_value = factory.create.return_value
+        else:
+            import test_daytona as daytona
+
+            missing.setattr(daytona._FakeAsyncDaytona, "get_error", RuntimeError("gone"))
+
+        replacement = await client.resume(rebound)
+
     await replacement.start()
     assert activated == [Path("/workspace/tmp/data")]
+    await replacement.shutdown()
+    backend = replacement._inner._sandbox
+    if factory is not None:
+        assert backend.pause_calls == 1
+    else:
+        assert backend.state == "stopped"
+
+    resumed = await client.resume(replacement.state)
+    await resumed.start()
+    assert resumed._inner._sandbox is backend
+    assert rebound.sandbox_id == "sb-original"
+    assert rebound.mount_authority_rebound
+    assert resumed.state.sandbox_id != rebound.sandbox_id
+    assert activated == [Path("/workspace/tmp/data")]
+    await resumed.shutdown()
+
+    # A new serialized handoff must protect the replacement's live helper again.
+    saved = client.serialize_session_state(resumed.state)
+    assert "test-secret" not in repr(saved)
+    next_state = client.deserialize_session_state(saved).rebind_persisted_mount_authority(
+        manifest("rotated"), provider_backend_id=client.backend_id
+    )
+    with pytest.raises(MountConfigError, match="fresh session"):
+        await client.resume(next_state)
+    if factory is not None:
+        factory.connect.assert_awaited_once_with(
+            sandbox_id=backend.sandbox_id, timeout=replacement.state.sandbox_timeout
+        )
+        factory.create.assert_awaited_once()
+    else:
+        import test_daytona as daytona
+
+        assert daytona._FakeAsyncDaytona.get_calls[-2:] == [backend.id, backend.id]
+        assert len(backend.start_calls) == 1
+        assert backend.state == "stopped"
 
 
 @pytest.mark.asyncio
