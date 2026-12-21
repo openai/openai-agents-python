@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from fastapi import HTTPException, Request
-from openai import APIStatusError
+from openai import APIStatusError, AsyncOpenAI, InvalidWebhookSignatureError
 from websockets.exceptions import ConnectionClosedError
 
 from agents.realtime.events import RealtimeError, RealtimeEventInfo, RealtimeHistoryAdded
@@ -40,6 +40,9 @@ def twilio_server(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return module
 
 
+_WEBHOOK_HEADERS = {"webhook-id": "test", "webhook-timestamp": "1", "webhook-signature": "test"}
+
+
 def _webhook_request(*chunks: bytes) -> Request:
     receive = AsyncMock(
         side_effect=[
@@ -47,7 +50,54 @@ def _webhook_request(*chunks: bytes) -> Request:
             for i, chunk in enumerate(chunks, 1)
         ]
     )
-    return Request({"type": "http", "headers": [(b"x-test", b"kept")]}, receive)
+    return Request({"type": "http", "headers": httpx.Headers(_WEBHOOK_HEADERS).raw}, receive)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header", "value"),
+    [
+        ("webhook-id", None),
+        ("webhook-timestamp", None),
+        ("webhook-signature", None),
+        ("webhook-id", ""),
+    ],
+)
+async def test_webhook_rejects_incomplete_headers_before_verification(
+    twilio_server: ModuleType, header: str, value: str | None
+) -> None:
+    headers = _WEBHOOK_HEADERS.copy()
+    if value is None:
+        del headers[header]
+    else:
+        headers[header] = value
+
+    # Exercise local SDK verification without replacing the mocked call acceptance client.
+    async with AsyncOpenAI(api_key="test", webhook_secret="secret") as sdk:
+        unwrap = Mock(wraps=sdk.webhooks.unwrap)
+        twilio_server.client.webhooks.unwrap = unwrap
+        transport = httpx.ASGITransport(app=twilio_server.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post("/openai/webhook", headers=headers, json={})
+
+    assert response.status_code == 400
+    twilio_server.client.webhooks.unwrap.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_webhook_rejects_invalid_signature(twilio_server: ModuleType) -> None:
+    twilio_server.client.webhooks.unwrap = Mock(side_effect=InvalidWebhookSignatureError("invalid"))
+    with pytest.raises(HTTPException) as exc:
+        await twilio_server.openai_webhook(_webhook_request(b"{}"))
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Invalid webhook signature"
+
+
+@pytest.mark.asyncio
+async def test_webhook_propagates_configuration_errors(twilio_server: ModuleType) -> None:
+    twilio_server.client.webhooks.unwrap = Mock(side_effect=ValueError("missing secret"))
+    with pytest.raises(ValueError, match="missing secret"):
+        await twilio_server.openai_webhook(_webhook_request(b"{}"))
 
 
 @pytest.mark.asyncio
