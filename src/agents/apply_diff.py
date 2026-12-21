@@ -54,6 +54,8 @@ def apply_diff(input: str, diff: str, mode: ApplyDiffMode = "default") -> str:
 
     This parser understands both the create-file syntax (only "+" prefixed
     lines) and the default update syntax that includes context hunks.
+
+    A repeated header with equally strong competing context matches can raise `ValueError`.
     """
     newline = _detect_newline(input, diff, mode)
     diff_lines = _normalize_diff_lines(diff)
@@ -137,8 +139,10 @@ def _parse_update_diff(lines: list[str], input: str) -> ParsedUpdateDiff:
             raise ValueError(f"Invalid Line:\n{current_line}")
 
         require_anchor_match = anchor_count > 1
+        # Only a subsequent named anchor narrows the search and replaces the alternate cursor.
+        alternate_cursor = None
         for index, anchor in enumerate(anchors):
-            cursor = _advance_cursor_to_anchor(
+            cursor, alternate_cursor = _advance_cursor_to_anchor(
                 anchor,
                 input_lines,
                 cursor,
@@ -154,6 +158,21 @@ def _parse_update_diff(lines: list[str], input: str) -> ParsedUpdateDiff:
             if section.eof:
                 raise ValueError(f"Invalid EOF Context {cursor}:\n{ctx_text}")
             raise ValueError(f"Invalid Context {cursor}:\n{ctx_text}")
+
+        # Reusing an earlier header and jumping to its next occurrence can select
+        # different edits. Do not guess between equally good context matches.
+        if (
+            alternate_cursor is not None
+            and section.next_context
+            and find_result.new_index < alternate_cursor
+        ):
+            alternate = _find_context(
+                input_lines, section.next_context, alternate_cursor, section.eof
+            )
+            if alternate.new_index > find_result.new_index and alternate.fuzz == find_result.fuzz:
+                raise ValueError(
+                    "Ambiguous anchor. Include enough context to identify a single match."
+                )
 
         cursor = find_result.new_index + len(section.next_context)
         parser.fuzz += find_result.fuzz
@@ -212,39 +231,31 @@ def _advance_cursor_to_anchor(
     *,
     require_match: bool = False,
     force_forward_search: bool = False,
-) -> int:
-    found = False
-
-    has_exact_match_before_cursor = not force_forward_search and any(
-        line == anchor for line in input_lines[:cursor]
-    )
-    if has_exact_match_before_cursor:
-        found = True
-    else:
-        for i in range(cursor, len(input_lines)):
-            if input_lines[i] == anchor:
-                cursor = i + 1
-                found = True
-                break
-
-    if not found:
-        has_trimmed_match_before_cursor = not force_forward_search and any(
-            line.strip() == anchor.strip() for line in input_lines[:cursor]
-        )
-        if has_trimmed_match_before_cursor:
-            found = True
-        else:
-            for i in range(cursor, len(input_lines)):
-                if input_lines[i].strip() == anchor.strip():
-                    cursor = i + 1
+) -> tuple[int, int | None]:
+    """Return the search start and any competing start for a single header."""
+    for trimmed in (False, True):
+        target = anchor.strip() if trimmed else anchor
+        start = cursor if force_forward_search else 0
+        prior = False
+        for i in range(start, len(input_lines)):
+            line = input_lines[i]
+            if (line.strip() if trimmed else line) != target:
+                continue
+            if i < cursor:
+                prior = True
+            elif prior:
+                return cursor, i + 1
+            else:
+                if trimmed:
                     parser.fuzz += 1
-                    found = True
-                    break
+                return i + 1, None
+        if prior:
+            return cursor, None
 
-    if require_match and not found:
+    if require_match:
         raise ValueError(f"Invalid Anchor {cursor}:\n{anchor}")
 
-    return cursor
+    return cursor, None
 
 
 def _read_section(lines: list[str], start_index: int) -> ReadSectionResult:
