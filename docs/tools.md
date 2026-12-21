@@ -261,6 +261,19 @@ Persistent decisions for local `ShellTool` and `ApplyPatchTool` can carry across
 
 Keep `needs_approval=False` when your application intentionally authorizes automatic execution, for example through an executor that enforces your sandbox policy. Hosted shell environments do not support the SDK's local `needs_approval` or `on_approval` settings.
 
+### Preview file edits with `apply_diff`
+
+If your `ApplyPatchEditor` uses [`apply_diff`][agents.apply_diff.apply_diff], compare the returned text with the original file before saving the changes. `apply_diff` uses `@@` headers to search for text. When the same header matches several lines in the file, a patch can succeed and still change the wrong function.
+
+Include enough consecutive lines in one patch hunk to match only once in the original file. For example, if several functions contain `return 5`, include the intended function's declaration and any intervening lines as unchanged text below `@@`. Prefix each unchanged line with one space and copy the original text exactly, including indentation.
+
+```diff
+@@
+ def read_timeout():
+-    return 5
++    return 10
+```
+
 ### ComputerTool and the Responses computer tool
 
 `ComputerTool` is still a local harness: you provide a [`Computer`][agents.computer.Computer] or [`AsyncComputer`][agents.computer.AsyncComputer] implementation, and the SDK maps that harness onto the OpenAI Responses API computer surface.
