@@ -768,9 +768,8 @@ class OpenAIResponsesModel(Model):
                     and not tracing.is_disabled()
                     and self._uses_official_openai_endpoint()
                 )
-                streamed_output = (
-                    StreamedOutput() if has_persistent_reasoning(model_settings) else None
-                )
+                persistent = has_persistent_reasoning(model_settings)
+                streamed_output = StreamedOutput(persistent=persistent)
                 stream = await self._fetch_response(
                     system_instructions,
                     input,
@@ -791,22 +790,16 @@ class OpenAIResponsesModel(Model):
                 try:
                     async for chunk in stream:
                         chunk_type = getattr(chunk, "type", None)
-                        if streamed_output is not None and isinstance(
-                            chunk, ResponseOutputItemDoneEvent
-                        ):
+                        if isinstance(chunk, ResponseOutputItemDoneEvent):
                             streamed_output.add(chunk)
                         checkpoint = (
                             checkpoint_reason(chunk.response, streamed_output=streamed_output)
-                            if streamed_output is not None
-                            and isinstance(chunk, ResponseIncompleteEvent)
+                            if persistent and isinstance(chunk, ResponseIncompleteEvent)
                             else None
                         )
                         if (
                             isinstance(chunk, ResponseCompletedEvent)
-                            and (
-                                streamed_output is None
-                                or streamed_output.accept_completion(chunk.response)
-                            )
+                            and streamed_output.accept_completion(chunk.response)
                         ) or (isinstance(chunk, ResponseIncompleteEvent) and checkpoint):
                             if checkpoint:
                                 _mark_transport_request_without_usage(chunk.response)
@@ -1461,19 +1454,19 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
 
         final_response: Response | None = None
         terminal_event_type: str | None = None
-        streamed_output = StreamedOutput() if persistent else None
+        streamed_output = StreamedOutput(persistent=persistent)
         async for event in events:
             event_type = getattr(event, "type", None)
-            if streamed_output is not None and isinstance(event, ResponseOutputItemDoneEvent):
+            if isinstance(event, ResponseOutputItemDoneEvent):
                 streamed_output.add(event)
-            elif isinstance(event, ResponseCompletedEvent) and (
-                streamed_output is None or streamed_output.accept_completion(event.response)
+            elif isinstance(event, ResponseCompletedEvent) and streamed_output.accept_completion(
+                event.response
             ):
                 final_response = event.response
                 terminal_event_type = event.type
             elif (
                 isinstance(event, ResponseIncompleteEvent)
-                and streamed_output is not None
+                and persistent
                 and checkpoint_reason(event.response, streamed_output=streamed_output)
             ):
                 final_response = event.response

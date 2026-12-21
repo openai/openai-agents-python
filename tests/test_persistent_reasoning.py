@@ -1551,10 +1551,14 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "stream,split",
+    [(False, False), (True, False), (True, True)],
+    ids=["complete", "stream", "split"],
+)
 @pytest.mark.parametrize("parked", [False, True], ids=["fresh", "saved-approval"])
 async def test_agent_tool_rejects_a_returned_deadline_before_running_a_tool(
-    stream: bool, parked: bool, monkeypatch: pytest.MonkeyPatch
+    stream: bool, split: bool, parked: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     actions: list[str] = []
 
@@ -1580,7 +1584,7 @@ async def test_agent_tool_rejects_a_returned_deadline_before_running_a_tool(
     )
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        return _reply(request, dict(next(responses), status="completed"))
+        return _reply(request, dict(next(responses), status="completed"), split_update=split)
 
     async with AsyncOpenAI(
         api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
@@ -1895,9 +1899,19 @@ async def test_native_setting_does_not_raise_turn_limit(stream: bool) -> None:
     assert all(not call.tools for call in model.calls)
 
 
-def _reply(request: httpx2.Request, payload: dict[str, Any]) -> httpx2.Response:
+def _reply(
+    request: httpx2.Request, payload: dict[str, Any], *, split_update: bool = False
+) -> httpx2.Response:
     if not json.loads(request.content).get("stream"):
         return httpx2.Response(200, json=payload)
+    if split_update and payload["output"][-1]["type"] == "configuration_update":
+        *terminal, update = payload["output"]
+        frames = _done_frames([(len(terminal), update)], dict(payload, output=terminal))
+        return httpx2.Response(
+            200,
+            content="".join(f"data: {frame}\n\n" for frame in frames),
+            headers={"content-type": "text/event-stream"},
+        )
     event = {"type": f"response.{payload['status']}", "response": payload, "sequence_number": 0}
     return httpx2.Response(
         200,
@@ -2140,10 +2154,14 @@ async def test_resume_does_not_resend_an_accepted_patch_result(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "stream,split",
+    [(False, False), (True, False), (True, True)],
+    ids=["complete", "stream", "split"],
+)
 @pytest.mark.parametrize("hosted", [False, True], ids=["patch", "hosted-mcp"])
 async def test_format_update_preserves_tool_result_delivery_after_hook_failure(
-    stream: bool, hosted: bool
+    stream: bool, split: bool, hosted: bool
 ) -> None:
     editor = _StatusOnlyEditor()
     call = get_response_obj([], "resp_call").model_dump(exclude_none=True)
@@ -2184,7 +2202,7 @@ async def test_format_update_preserves_tool_result_delivery_after_hook_failure(
     def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(json.loads(request.content))
         payload = call if len(requests) == 1 else done
-        return _reply(request, dict(payload, status="completed"))
+        return _reply(request, dict(payload, status="completed"), split_update=split)
 
     async with AsyncOpenAI(
         api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
@@ -3107,6 +3125,9 @@ async def test_failed_stream_keeps_later_server_acceptance(decision: str) -> Non
 @pytest.mark.parametrize(
     "case",
     [
+        "unrequested_update",
+        "conflicting_update",
+        "terminal_update_conflict",
         "encrypted",
         "partial",
         "no_id",
@@ -3145,7 +3166,16 @@ async def test_persistent_tool_turn_replays_completed_items(
     first = get_response_obj([], "resp_work").model_dump()
     first.update(status="completed", output=[call])
     first["usage"].update(input_tokens=12, output_tokens=16, total_tokens=28)
-    if case == "encrypted":
+    unrequested = case in {"unrequested_update", "conflicting_update", "terminal_update_conflict"}
+    if unrequested:
+        update = {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
+        items = [update, call]
+        if case == "conflicting_update":
+            first["output"] = [dict(_update(), id="cu"), call]
+        elif case == "terminal_update_conflict":
+            items = [dict(call, arguments='{"unexpected":true}')]
+            first["output"] = [call, update]
+    elif case == "encrypted":
         first["output"] = [*_expired()["output"], call]
         first["output"][2].pop("encrypted_content")
     elif case == "no_id":
@@ -3184,7 +3214,8 @@ async def test_persistent_tool_turn_replays_completed_items(
         ]
     last = get_response_obj([get_text_message("Done")], "resp_final").model_dump()
     last["status"] = "completed"
-    frames = _done_frames(list(enumerate(items)), first)
+    # In the unrequested cases only one of the two items has a done event.
+    frames = _done_frames(list(enumerate(items[:1] if unrequested else items)), first)
     if case == "cancelled":
         # Only the event envelope claims success, not the embedded response.
         frames[-1] = json.dumps(dict(json.loads(frames[-1]), type="response.completed"))
@@ -3218,13 +3249,17 @@ async def test_persistent_tool_turn_replays_completed_items(
             name="Worker",
             model=model,
             tools=[lookup],
-            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False),
+            model_settings=ModelSettings(
+                reasoning=None if unrequested else Reasoning.model_validate(_NATIVE), store=False
+            ),
         )
         try:
             if case in {
                 "in_progress",
                 "incomplete",
                 "unconfirmed",
+                "conflicting_update",
+                "terminal_update_conflict",
                 "conflict",
                 "trailing",
                 "duplicate",

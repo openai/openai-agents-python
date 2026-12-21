@@ -241,7 +241,8 @@ def configure_request(
 class StreamedOutput:
     """Keep one completed item per output slot, independent of event arrival order."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, persistent: bool) -> None:
+        self._reconcile_completion = persistent
         self._items: dict[int, ResponseOutputItem] = {}
         self._indices: dict[str | tuple[str, str], int] = {}
         self._conflict = False
@@ -259,6 +260,9 @@ class StreamedOutput:
         return None
 
     def add(self, event: responses.ResponseOutputItemDoneEvent) -> None:
+        # A provider can return replay data even when the request didn't set a deadline.
+        if event.item.type in _REPLAY_CLASSES:
+            self._reconcile_completion = True
         if self._conflict:
             return
         index = getattr(event, "output_index", None)
@@ -273,6 +277,10 @@ class StreamedOutput:
             self._conflict = True
 
     def accept_completion(self, response: Response) -> bool:
+        if not self._reconcile_completion and not any(
+            item.type in _REPLAY_CLASSES for item in response.output
+        ):
+            return True
         if not is_completion(response):
             return False
         # A tool call continues the run even without an explicit end_turn override.
@@ -313,7 +321,15 @@ class StreamedOutput:
             key = self._identity(item)
             if key is None:
                 return None
-            index = self._indices.setdefault(key, previous + 1)
+            index = self._indices.get(key)
+            if index is None:
+                index = previous + 1
+                # A completed response can omit a leading replay record even
+                # when the following confirmed item had no done event.
+                if completed and item.type not in _REPLAY_CLASSES:
+                    while index in output and output[index].type in _REPLAY_CLASSES:
+                        index += 1
+                self._indices[key] = index
             if index <= previous:
                 return None
             previous = index
