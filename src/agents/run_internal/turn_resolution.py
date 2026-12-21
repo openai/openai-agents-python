@@ -153,7 +153,7 @@ from .error_handlers import (
     resolve_run_error_handler_result,
     validate_handler_final_output,
 )
-from .guardrails import input_guardrail_rejection
+from .guardrails import input_guardrail_rejection, validate_run_settings
 from .items import (
     REJECTION_MESSAGE,
     NestedHistoryOwnedItem,
@@ -1643,6 +1643,11 @@ async def resolve_interrupted_turn(
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     """Continue an approval or finish processing a response accepted by the server."""
+    # A saved approval can resume without reclassifying the original response.
+    for item in processed_response.new_items:
+        if isinstance(item, ProviderItem):
+            validate_run_settings(items=[cast(TResponseInputItem, item.raw_item)])
+
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
     output_index = _build_tool_output_index(original_pre_step_items)
@@ -4011,6 +4016,9 @@ def _classify_model_response(
             tools_used.append("web_search")
         elif _persistent_reasoning.is_replay_output(output):
             replay_item = output.model_dump(exclude_unset=True, by_alias=True)
+            # A replayed update can enable a deadline on the next request.
+            # Reject it in an agent tool before any call from this response runs.
+            validate_run_settings(items=[cast(TResponseInputItem, replay_item)])
             items.append(ProviderItem(agent=agent, raw_item=replay_item))
         elif isinstance(output, ResponseReasoningItem):
             items.append(ReasoningItem(raw_item=output, agent=agent))

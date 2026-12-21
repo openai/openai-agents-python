@@ -1548,6 +1548,82 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
     assert not child_model.calls and len(parent_model.calls) == 1
 
 
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("parked", [False, True], ids=["fresh", "saved-approval"])
+async def test_agent_tool_rejects_a_returned_deadline_before_running_a_tool(
+    stream: bool, parked: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    actions: list[str] = []
+
+    @function_tool(needs_approval=parked)
+    def record() -> str:
+        actions.append("record")
+        return "ok"
+
+    call = get_response_obj([get_function_tool_call("record", "{}", "work")]).model_dump(
+        exclude_none=True
+    )
+    # The update follows the call. Validate the whole response before acting on either item.
+    deadline = dict(call, output=[*call["output"], dict(_update(), id="cu")])
+    format_update = {
+        "type": "configuration_update",
+        "id": "cu",
+        "text": {"format": {"type": "text"}},
+    }
+    ordinary = dict(call, output=[*call["output"], format_update])
+    final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    responses = iter(
+        [deadline, ordinary, final] if parked else [deadline, deadline, ordinary, final]
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return _reply(request, dict(next(responses), status="completed"))
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        child = Agent(name="Child", model=OpenAIResponsesModel("offline", client), tools=[record])
+        parent = Agent(
+            name="Parent",
+            model=ScriptedModel(
+                [[get_function_tool_call("child", '{"input":"Check"}')], [get_text_message("Done")]]
+            ),
+            tools=[
+                child.as_tool(
+                    "child",
+                    "Check",
+                    needs_approval=True,
+                    on_stream=(lambda _: None) if stream else None,
+                )
+            ],
+        )
+
+        async def approve(task: str | RunState[Any]) -> str:
+            state = (await _run(parent, task, stream)).to_state()
+            state.approve(state.get_interruptions()[0])
+            return state.to_string()
+
+        outer = saved = await approve("Start")
+        if parked:
+            # An earlier worker could save this update with an approval for the child's tool.
+            with monkeypatch.context() as earlier:
+                earlier.setattr(
+                    "agents.run_internal.turn_resolution.validate_run_settings", lambda **_: None
+                )
+                saved = await approve(await RunState.from_string(parent, outer))
+        for _ in range(2):
+            with pytest.raises(UserError, match="top-level agent"):
+                await _run(parent, await RunState.from_string(parent, saved), stream)
+        assert not actions
+
+        if parked:
+            outer = await approve(await RunState.from_string(parent, outer))
+        done = await _run(parent, await RunState.from_string(parent, outer), stream)
+        assert done.final_output == "Done" and actions == ["record"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("dynamic", [False, True], ids=["known", "dynamic"])
