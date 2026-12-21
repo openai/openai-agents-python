@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 from typing_extensions import NotRequired, TypedDict
 
@@ -13,6 +16,29 @@ from .config import (
 )
 from .model_events import RealtimeModelEvent
 from .model_inputs import RealtimeModelSendEvent
+
+
+@dataclass
+class _DeliveryScope:
+    model: RealtimeModel | None
+
+
+_DELIVERY_SCOPES: ContextVar[tuple[_DeliveryScope, ...]] = ContextVar(
+    "realtime_delivery_scopes", default=()
+)
+
+
+@contextmanager
+def _blocking_delivery(model: RealtimeModel) -> Iterator[None]:
+    """Mark work that a model send can be waiting for, including listener callbacks."""
+    scope = _DeliveryScope(model)
+    token = _DELIVERY_SCOPES.set((*_DELIVERY_SCOPES.get(), scope))
+    try:
+        yield
+    finally:
+        # Tasks can inherit the context and outlive the callback.
+        scope.model = None
+        _DELIVERY_SCOPES.reset(token)
 
 
 class RealtimePlaybackState(TypedDict):
