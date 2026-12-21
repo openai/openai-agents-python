@@ -104,6 +104,10 @@ class _TurnSteering:
         return _AttemptSteering(self.get_signal) if self.get_signal is not None else None
 
     def dispatch(self) -> None:
+        # The socket may have become writable in the same tick as a correction.
+        signal = self.get_signal() if self.get_signal is not None else None
+        if signal is not None and signal.done():
+            raise _ModelSteered
         if self._on_dispatch is not None:
             self._on_dispatch()
         self.requests += 1
@@ -128,18 +132,12 @@ class _AttemptSteering:
     def start(self) -> None:
         # A hook or retry may have enabled remote work. A correction may also have
         # arrived between scheduling this task and its first chance to run.
-        if self.ready.cancelled():
-            raise asyncio.CancelledError
         try:
             self.signal = self._get_steer()
         finally:
             self.ready.set_result(None)
         if self.signal is not None and self.signal.done():
             raise _ModelSteered
-
-    async def run(self, get_response: GetResponseCallable) -> ModelResponse:
-        self.start()
-        return await get_response()
 
 
 class _StreamAttemptSkipped(Exception):
@@ -443,7 +441,7 @@ async def _await_model_attempt(
     async def attempt(callback: GetResponseCallable = get_response) -> ModelResponse:
         _raise_if_stopped()
         if steering is not None:
-            return await steering.run(callback)
+            steering.start()
         return await callback()
 
     task = _create_callback_task(attempt())

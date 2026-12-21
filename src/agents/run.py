@@ -161,7 +161,6 @@ from .run_internal.run_loop import (
     finalize_max_turns_handler_output,
     get_output_schema,
     handoff_input_check,
-    prepare_live_followup,
     preserve_tool_task_cancellation,
     resolve_interrupted_turn,
     run_input_guardrails,
@@ -1199,25 +1198,28 @@ class AgentRunner:
                     current_task_span.finish(reset_current=True)
                 raise
 
-            async def _prepare_followup() -> _PreparedTurn | None:
+            async def _prepare_next_input(*, after_answer: bool = True) -> _PreparedTurn | None:
                 nonlocal steer
+                if run_state is None:
+                    return None
                 # A steer during admission can still supersede this prepared turn.
-                if input_queue is not None:
+                if after_answer and input_queue is not None:
                     steer = input_queue._steering
-                return await prepare_live_followup(
+                return await check_pending_input(
+                    current_bindings,
+                    run_config,
                     run_state,
-                    current_turn,
-                    input_queue,
-                    output_guardrail_results,
-                    bindings=current_bindings,
-                    run_config=run_config,
-                    context_wrapper=context_wrapper,
-                    guardrail_sink=input_guardrail_results,
-                    tool_use_tracker=tool_use_tracker,
-                    current_span=current_span,
+                    context_wrapper,
+                    input_guardrail_results,
+                    input_queue if after_answer or not initial_request else None,
+                    tool_use_tracker,
+                    current_span,
                     original_input=original_input,
                     hooks=hooks,
                     should_run_agent_start_hooks=should_run_agent_start_hooks,
+                    completed_turn=(current_turn, output_guardrail_results)
+                    if after_answer
+                    else None,
                 )
 
             prepared_followup: _PreparedTurn | None = None
@@ -1697,7 +1699,7 @@ class AgentRunner:
                                 if run_state is not None:
                                     run_state._terminal_unrecoverable = False
                                 if turn_result.next_step.accepts_followup:
-                                    prepared_followup = await _prepare_followup()
+                                    prepared_followup = await _prepare_next_input(after_answer=True)
                                     if prepared_followup is not None:
                                         continue
                                 if session is None:
@@ -1756,19 +1758,7 @@ class AgentRunner:
                         if run_state._current_step is None:
                             run_state._current_step = NextStepRunAgain()
                         if prepared_turn is None:
-                            prepared_turn = await check_pending_input(
-                                current_bindings,
-                                run_config,
-                                run_state,
-                                context_wrapper,
-                                input_guardrail_results,
-                                None if initial_request else input_queue,
-                                tool_use_tracker,
-                                current_span,
-                                original_input=original_input,
-                                hooks=hooks,
-                                should_run_agent_start_hooks=should_run_agent_start_hooks,
-                            )
+                            prepared_turn = await _prepare_next_input(after_answer=False)
                         if run_state.checkpoint_reason and (
                             max_turns is None or current_turn < max_turns
                         ):
@@ -2547,7 +2537,7 @@ class AgentRunner:
                             if publish_history:
                                 _record_turn(turn_result)
                             if turn_result.next_step.accepts_followup:
-                                prepared_followup = await _prepare_followup()
+                                prepared_followup = await _prepare_next_input(after_answer=True)
                                 if prepared_followup is not None:
                                     continue
 

@@ -394,8 +394,9 @@ async def test_steer_supersedes_a_scheduled_retry(stream: bool, delay: int) -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("at_connect", [False, True])
 async def test_steered_retry_on_a_busy_websocket_uses_one_turn(
-    stream: bool, persistent: bool, monkeypatch: pytest.MonkeyPatch
+    stream: bool, persistent: bool, at_connect: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.test_persistent_reasoning import _NATIVE, _done_frames
 
@@ -403,8 +404,15 @@ async def test_steered_retry_on_a_busy_websocket_uses_one_turn(
     final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
     ws = DummyWSConnection(_done_frames([], dict(final, status="completed")))
 
+    waiting = DummyWSConnection([])
+    connections = iter([waiting, ws] if at_connect else [ws])
+
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
-        return ws
+        connection = next(connections)
+        if connection is waiting:
+            # The correction arrives in the same tick that the socket becomes writable.
+            updates.steer("Use new totals")
+        return connection
 
     async with AsyncOpenAI(api_key="offline") as client:
         model = OpenAIResponsesWSModel("offline", client)
@@ -416,7 +424,8 @@ async def test_steered_retry_on_a_busy_websocket_uses_one_turn(
         def retry(context: RetryPolicyContext) -> RetryDecision:
             assert "request lock wait" in str(context.error) and not ws.sent_messages
             lock.release()
-            updates.steer("Use new totals")
+            if not at_connect:
+                updates.steer("Use new totals")
             return RetryDecision(retry=True, delay=0)
 
         agent = Agent(
@@ -435,6 +444,7 @@ async def test_steered_retry_on_a_busy_websocket_uses_one_turn(
                 lock.release()
             await model.close()
 
+    assert not waiting.sent_messages
     assert result.final_output == "Done" and not updates.pending_input
     assert len(ws.sent_messages) == result.context_wrapper.usage.requests == 1
     assert ws.sent_messages[0]["input"] == [
@@ -1587,23 +1597,41 @@ async def test_live_input_respects_terminal_policies(stream: bool, stop: str) ->
     assert updates.pending_input == ["Later"]
 
 
+class _DeferredModel(ScriptedModel):
+    deferred = True
+
+    def get_live_input_mode(self) -> Literal["defer", "queue"]:
+        return "defer" if self.deferred else "queue"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("during_guardrail", [False, True])
 async def test_deferred_live_input_leaves_the_final_answer_and_pending_message(
     stream: bool,
+    during_guardrail: bool,
 ) -> None:
     updates = RunInputQueue()
-
-    class DeferredModel(ScriptedModel):
-        def get_live_input_mode(self) -> Literal["defer"]:
-            return "defer"
 
     def answer(_call: ModelCall) -> ModelStep:
         updates.add_input("Correction")
         return ModelStep(output=[get_text_message("Original answer")])
 
-    model = DeferredModel([ModelStep.respond(answer), [get_text_message("Unsolicited answer")]])
-    result = await _run(Agent(name="Worker", model=model), updates, stream, max_turns=2)
+    model = _DeferredModel([ModelStep.respond(answer), [get_text_message("Unsolicited answer")]])
+    model.deferred = not during_guardrail
+
+    @input_guardrail(run_in_parallel=False)
+    def check(
+        ctx: RunContextWrapper[None], agent: Agent[None], value: Any
+    ) -> GuardrailFunctionOutput:
+        if value == [{"role": "user", "content": "Correction"}]:
+            model.deferred = True
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    agent = Agent(name="Worker", model=model, input_guardrails=[check])
+    session = SimpleListSession()
+    result = await _run(agent, updates, stream, max_turns=2, session=session)
+    assert model.deferred and "Correction" not in str(await session.get_items())
 
     assert result.final_output == "Original answer"
     assert len(model.calls) == 1
@@ -1618,12 +1646,8 @@ async def test_live_followup_uses_the_model_selected_by_the_end_hook(
 ) -> None:
     updates = RunInputQueue()
 
-    class DeferredModel(ScriptedModel):
-        def get_live_input_mode(self) -> Literal["defer"]:
-            return "defer"
-
-    starting_model_type = ScriptedModel if defer else DeferredModel
-    next_model_type = DeferredModel if defer else ScriptedModel
+    starting_model_type = ScriptedModel if defer else _DeferredModel
+    next_model_type = _DeferredModel if defer else ScriptedModel
     starting_model = starting_model_type([[get_text_message("Original answer")]])
     correction = {"role": "user", "content": "Correction"}
 
@@ -1656,10 +1680,6 @@ async def test_live_followup_uses_the_model_selected_by_the_end_hook(
 async def test_deferred_live_followup_skips_turn_setup(stream: bool) -> None:
     updates = RunInputQueue()
 
-    class DeferredModel(ScriptedModel):
-        def get_live_input_mode(self) -> Literal["defer"]:
-            return "defer"
-
     def unexpected_setup(context: RunContextWrapper[None], agent: Agent[None]) -> str:
         raise AssertionError("A deferred follow-up should not run turn setup")
 
@@ -1670,7 +1690,7 @@ async def test_deferred_live_followup_skips_turn_setup(stream: bool) -> None:
             agent.instructions = unexpected_setup
             updates.add_input("Correction")
 
-    model = DeferredModel([[get_text_message("Original answer")]])
+    model = _DeferredModel([[get_text_message("Original answer")]])
     result = await _run(Agent(name="Worker", model=model), updates, stream, hooks=Hooks())
 
     assert result.final_output == "Original answer"
@@ -1683,11 +1703,7 @@ async def test_deferred_live_followup_skips_turn_setup(stream: bool) -> None:
 async def test_live_followup_uses_the_model_selected_during_turn_setup(stream: bool) -> None:
     updates = RunInputQueue()
 
-    class DeferredModel(ScriptedModel):
-        def get_live_input_mode(self) -> Literal["defer"]:
-            return "defer"
-
-    deferred_model = DeferredModel([])
+    deferred_model = _DeferredModel([])
 
     def select_model(context: RunContextWrapper[None], agent: Agent[None]) -> str:
         agent.model = deferred_model
@@ -2814,8 +2830,13 @@ async def test_a_hosted_decision_keeps_its_own_receipt(stream: bool, auto: bool)
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("raw", [False, True])
-async def test_live_request_cannot_send_a_grant_in_place_of_an_issued_denial(raw: bool) -> None:
+@pytest.mark.parametrize("via", ["filter", "raw", "staged"])
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("transferred", [False, True])
+async def test_live_request_cannot_send_a_grant_in_place_of_an_issued_denial(
+    via: str, stored: bool, stream: bool, transferred: bool
+) -> None:
     from openai.types.responses.response_output_item import McpApprovalRequest
 
     from agents.run import CallModelData, ModelInputData
@@ -2833,7 +2854,7 @@ async def test_live_request_cannot_send_a_grant_in_place_of_an_issued_denial(raw
         model=ScriptedModel([ModelStep(output=[ask], response_id="ask")]),
         tools=[_hosted_mcp_tool("always")],
     )
-    state = (await Runner.run(agent, "Start", auto_previous_response_id=True)).to_state()
+    state = (await Runner.run(agent, "Start", auto_previous_response_id=stored)).to_state()
     state.reject(state.get_interruptions()[0])
     sent = []
 
@@ -2843,14 +2864,23 @@ async def test_live_request_cannot_send_a_grant_in_place_of_an_issued_denial(raw
         return httpx2.Response(200, json=dict(response, status="completed"))
 
     def edit(data: CallModelData[Any]) -> ModelInputData:
-        cast(dict[str, Any], data.model_data.input[0])["approve"] = True
+        decision = next(
+            item for item in data.model_data.input if item.get("type") == "mcp_approval_response"
+        )
+        cast(dict[str, Any], decision)["approve"] = True
         return data.model_data
 
     grant = {"type": "mcp_approval_response", "approval_request_id": "order", "approve": True}
-    config = RunConfig(input_queue=RunInputQueue())
-    if raw:
+    if via == "staged":
+        state.add_input([cast(TResponseInputItem, grant)])
+    elif transferred:
+        state.add_input("Update")
+    if transferred:
+        state = await RunState.from_string(agent, state.to_string())
+    config = RunConfig(input_queue=None if transferred else RunInputQueue())
+    if via == "raw":
         config.model_settings = ModelSettings(extra_body={"input": [grant]})
-    else:
+    elif via == "filter":
         config.call_model_input_filter = edit
 
     async with AsyncOpenAI(
@@ -2858,13 +2888,24 @@ async def test_live_request_cannot_send_a_grant_in_place_of_an_issued_denial(raw
     ) as client:
         agent.model = OpenAIResponsesModel("offline", client)
         with pytest.raises(UserError, match="input override|hosted approval"):
-            await Runner.run(agent, state, run_config=config)
+            if stream:
+                result_stream = Runner.run_streamed(agent, state, run_config=config)
+                async for _ in result_stream.stream_events():
+                    pass
+            else:
+                await Runner.run(agent, state, run_config=config)
         assert not sent
         saved = await RunState.from_string(agent, state.to_string())
+        if via == "staged":
+            assert saved.pending_input == [grant]
+            saved.clear_pending_input()
         result = await Runner.run(
             agent, saved, run_config=RunConfig(input_queue=config.input_queue)
         )
-    assert result.final_output == "Done" and sent == [[dict(grant, approve=False)]]
+    assert result.final_output == "Done" and len(sent) == 1
+    assert [item for item in sent[0] if item.get("type") == "mcp_approval_response"] == [
+        dict(grant, approve=False)
+    ]
 
 
 @pytest.mark.asyncio

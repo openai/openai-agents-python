@@ -212,6 +212,17 @@ async def admit_pending_input(
         return []
 
     _raise_if_stopped()
+    # History keeps the last response for an approval ID. Check before saving a batch.
+    staged = {
+        item.get("approval_request_id")
+        for item in pending_input
+        if item.get("type") == "mcp_approval_response"
+    }
+    if staged and any(
+        isinstance(item, MCPApprovalResponseItem) and item.raw_item["approval_request_id"] in staged
+        for item in chain(generated_items, session_items)
+    ):
+        raise UserError("Pending input cannot replace an issued hosted approval.")
     admission_items = [InputItem(agent=agent, raw_item=item) for item in pending_input]
     local_session = session if server_conversation_tracker is None else None
 

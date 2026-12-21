@@ -1049,10 +1049,6 @@ class RunResultStreaming(RunResultBase):
         ):
             self._stored_exception = error
             self._stored_failure_stage = None
-        if isinstance(error, Exception) and not self.is_complete:
-            # Input queue acquisition can fail before the loop wakes the consumer.
-            self.is_complete = True
-            self._event_queue.put_nowait(QueueCompleteSentinel())
         failure = self._run_loop_failure
         self._run_loop_failure_stage = (
             failure[1] if failure is not None and failure[0] is error else None
