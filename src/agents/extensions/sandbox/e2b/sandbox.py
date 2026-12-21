@@ -777,14 +777,13 @@ class _E2BCloseLock(asyncio.Lock):
         if self.owns_close() or self.in_cleanup():
             raise RuntimeError("Cannot make a recursive aclose() call during E2B cleanup.")
 
+    def check_shutdown(self) -> None:
+        # Waiting here can deadlock the callback, and releasing now would skip persistence.
+        if self.in_cleanup("stop"):
+            raise RuntimeError("Cannot shut down the E2B session from a stop start callback.")
+
     def owns_close(self, *, shutdown: bool = False) -> bool:
-        # A stop callback can share its target with shutdown only after persistence settles.
-        if self.owner is asyncio.current_task():
-            return True
-        return shutdown and (
-            self.in_cleanup("shutdown")
-            or (self.in_cleanup("stop_finish") and not self.in_cleanup("stop"))
-        )
+        return self.owner is asyncio.current_task() or (shutdown and self.in_cleanup())
 
     def target(self, *, shutdown: bool = False) -> _CleanupTarget:
         self.check_reentry()
@@ -1078,6 +1077,7 @@ class E2BSandboxSession(BaseSandboxSession):
             await super()._persist_snapshot()
 
     async def shutdown(self) -> None:
+        self._close_lock.check_shutdown()
         await self._shutdown(deleting=False)
 
     @redact_mount_error_data
@@ -2148,6 +2148,7 @@ class _E2BSandboxSessionWrapper(SandboxSession):
     async def shutdown(self) -> None:
         inner = cast(E2BSandboxSession, self._inner)
         lock = inner._close_lock
+        lock.check_shutdown()
         if lock.in_cleanup("shutdown") or (
             not lock.owns_close() and lock.owns_close(shutdown=True)
         ):
