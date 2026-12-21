@@ -73,6 +73,7 @@ from ..tool import (
     Tool,
     ToolSearchTool,
     WebSearchTool,
+    _computer_for_serialization,
     has_required_tool_search_surface,
     validate_responses_programmatic_tool_calling_configuration,
     validate_responses_tool_search_configuration,
@@ -2189,7 +2190,7 @@ class Converter:
     def _has_unresolved_computer_tool(cls, tools: Sequence[Tool] | None) -> bool:
         return any(
             isinstance(tool, ComputerTool)
-            and not isinstance(tool.computer, Computer | AsyncComputer)
+            and not isinstance(_computer_for_serialization(tool), Computer | AsyncComputer)
             for tool in tools or ()
         )
 
@@ -2387,7 +2388,7 @@ class Converter:
 
     @classmethod
     def _convert_preview_computer_tool(cls, tool: ComputerTool[Any]) -> ResponsesToolParam:
-        computer = tool.computer
+        computer = _computer_for_serialization(tool)
         if not isinstance(computer, Computer | AsyncComputer):
             raise UserError(
                 "Computer tool is not initialized for serialization. Call "

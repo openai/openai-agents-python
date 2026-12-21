@@ -31,8 +31,7 @@ from ..tracing.traces import TraceState
 from ..usage import (
     Usage,
     _cache_write_tokens,
-    _cached_tokens,
-    _make_input_tokens_details,
+    _copy_input_tokens_details,
     _span_usage_scopes,
     _usage_delta as usage_delta,
     task_usage_to_span_data,
@@ -98,10 +97,7 @@ def snapshot_usage(usage: Usage) -> Usage:
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
         total_tokens=usage.total_tokens,
-        input_tokens_details=_make_input_tokens_details(
-            cached_tokens=_cached_tokens(usage.input_tokens_details),
-            cache_write_tokens=_cache_write_tokens(usage.input_tokens_details),
-        ),
+        input_tokens_details=_copy_input_tokens_details(usage.input_tokens_details),
         output_tokens_details=OutputTokensDetails(
             reasoning_tokens=(
                 usage.output_tokens_details.reasoning_tokens
