@@ -547,26 +547,20 @@ class OpenAIServerConversationTracker:
             groups = [key for key, _ in groupby(possible) if key is not None]
             if len(groups) != len(set(groups)):
                 raise UserError(error)
-        if not self.tracking_steered_task:
-            return sources
-        decisions = [
-            index
-            for index, item in enumerate(items)
-            if sources[index] is None and item.get("type") == "mcp_approval_response"
-        ]
-        if decisions:
-            omitted = [
-                item
-                for item in self.withheld_original().values()
-                if (id(item), None) not in matched
-            ]
-            if omitted:
-                if len(omitted) != 1 or len(decisions) != 1:
-                    raise UserError(error)
-                # A filter may replace a task with a new approval object. Retire
-                # that source on send so continuation cannot issue the grant again.
-                # validate_approval_sources still checks permission independently.
-                sources[decisions[0]] = (omitted[0], None)
+        if (
+            self.tracking_steered_task
+            and any(
+                source is None and item.get("type") == "mcp_approval_response"
+                for item, source in zip(items, sources, strict=True)
+            )
+            and any((id(item), None) not in matched for item in self.withheld_original().values())
+        ):
+            # Even one missing task and one new approval can be unrelated.
+            raise UserError(
+                "The runner cannot safely associate a hosted approval with an omitted task. "
+                "Edit the original item in place if the approval replaces it, "
+                "or include all task messages."
+            )
         return sources
 
     def snapshot_delivery(

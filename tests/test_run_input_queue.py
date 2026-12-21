@@ -3156,7 +3156,9 @@ async def test_busy_socket_keeps_a_noninterruptible_replacement(
         if len(data.model_data.input) == 1:
             updates.steer("Update")
         else:
-            data.model_data.input[0] = approval
+            item = cast(dict[str, Any], data.model_data.input[0])
+            item.clear()
+            item.update(approval)
         return data.model_data
 
     async with AsyncOpenAI(api_key="offline") as client:
@@ -3215,11 +3217,12 @@ async def test_busy_socket_keeps_a_noninterruptible_replacement(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("send_approval", [False, True])
-async def test_replacement_timeout_keeps_only_omitted_originals(send_approval: bool) -> None:
+@pytest.mark.parametrize("decision", ["none", "replace", "append"])
+async def test_replacement_timeout_keeps_only_omitted_originals(decision: str) -> None:
     from openai import APITimeoutError
 
     task: TResponseInputItem = {"role": "user", "content": "Summarize"}
+    review: TResponseInputItem = {"role": "user", "content": "Approve"}
     correction: TResponseInputItem = {"role": "user", "content": "Use June"}
     approval: TResponseInputItem = {
         "type": "mcp_approval_response",
@@ -3238,14 +3241,16 @@ async def test_replacement_timeout_keeps_only_omitted_originals(send_approval: b
             input_items: list[TResponseInputItem],
         ) -> None:
             del input_items[0]
-            if send_approval:
-                decision = cast(dict[str, Any], input_items[0])
-                decision.clear()
-                decision.update(approval)
+            if decision == "append":
+                input_items.append(approval)
+            elif decision == "replace":
+                item = cast(dict[str, Any], input_items[0])
+                item.clear()
+                item.update(approval)
 
     def handle(request: httpx2.Request) -> httpx2.Response:
         sent.append(json.loads(request.content))
-        if len(sent) == 1:
+        if len(sent) == 1 and decision != "append":
             raise httpx2.ReadTimeout("Lost reply", request=request)
         response = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
         return httpx2.Response(200, json=dict(response, status="completed"))
@@ -3258,27 +3263,37 @@ async def test_replacement_timeout_keeps_only_omitted_originals(send_approval: b
         agent = Agent(name="Worker", model=OpenAIResponsesModel("offline", client))
         result = Runner.run_streamed(
             agent,
-            [task, {"role": "user", "content": "Approve"}] if send_approval else [task],
+            [task] if decision == "none" else [task, review],
             hooks=OmitTask(),
             run_config=RunConfig(input_queue=updates),
             previous_response_id="parent",
-            max_turns=2,
+            max_turns=1 if decision == "append" else 2,
         )
         updates.steer("Use June")
-        with pytest.raises(APITimeoutError):
-            async for _ in result.stream_events():
-                pass
-        assert sent[0]["input"] == ([approval, correction] if send_approval else [correction])
+        if decision == "append":
+            with pytest.raises(UserError, match="cannot safely associate"):
+                async for _ in result.stream_events():
+                    pass
+            assert not sent
+            pending = [task, review, correction]
+        else:
+            with pytest.raises(APITimeoutError):
+                async for _ in result.stream_events():
+                    pass
+            assert sent[0]["input"] == (
+                [approval, correction] if decision == "replace" else [correction]
+            )
+            pending = [task, correction]
         state = await RunState.from_string(agent, result.to_state().to_string())
-        assert state.pending_input == [task, correction]
+        assert state.has_remaining_turns and state.pending_input == pending
         assert (await Runner.run(agent, state)).final_output == "Done"
-    assert len(sent) == 2
-    assert sent[1]["previous_response_id"] == "parent"
-    assert sent[1]["input"] == [task, correction]
+    assert len(sent) == (1 if decision == "append" else 2)
+    assert sent[-1]["previous_response_id"] == "parent"
+    assert sent[-1]["input"] == pending
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["progress", "pause", "ambiguous"])
+@pytest.mark.parametrize("mode", ["progress", "pause", "ambiguous", "copy"])
 async def test_confirmed_replacement_cannot_forward_the_same_approval_again(mode: str) -> None:
     updates = RunInputQueue()
     pause = mode == "pause"
@@ -3305,16 +3320,17 @@ async def test_confirmed_replacement_cannot_forward_the_same_approval_again(mode
         ) -> None:
             if not model.calls and input_items[-1].get("content") == "Approve":
                 updates.steer("Report")
-            elif mode == "ambiguous":
+            elif mode in {"ambiguous", "copy"}:
                 input_items[:] = [approval.copy(), input_items[-1]]
             elif input_items and input_items[0].get("content") == "Approve":
-                input_items[0] = approval.copy()
+                item = cast(dict[str, Any], input_items[0])
+                item.clear()
+                item.update(approval)
 
     hooks = Forward()
-    if mode == "ambiguous":
-        task: list[TResponseInputItem] = [
-            {"role": "user", "content": text} for text in ("Check", "Approve")
-        ]
+    if mode in {"ambiguous", "copy"}:
+        texts = ["Approve"] if mode == "copy" else ["Check", "Approve"]
+        task: list[TResponseInputItem] = [{"role": "user", "content": text} for text in texts]
         failed = Runner.run_streamed(
             agent,
             task,
@@ -3361,26 +3377,20 @@ async def test_lost_first_reply_does_not_resend_a_hosted_approval(source: str) -
     live = source != "direct"
 
     def forward(data: CallModelData[Any]) -> ModelInputData:
-        if source in {"correction", "appended"}:
-            for item in data.model_data.input:
-                if item.get("content") == "Then report":
-                    if source == "correction":
-                        raw = cast(dict[str, Any], item)
-                        raw.clear()
-                        raw.update(approval)
-                    else:
-                        data.model_data.input.append(approval)
+        items = data.model_data.input
+        if not any(item.get("content") == "Then report" for item in items):
+            return data.model_data
+        if source == "appended":
+            items.append(approval)
+        else:
+            target = "Then report" if source == "correction" else "Approve"
+            for item in items:
+                if item.get("content") == target:
+                    raw = cast(dict[str, Any], item)
+                    raw.clear()
+                    raw.update(approval)
                     break
-            return data.model_data
-        if len(data.model_data.input) == 1:
-            return data.model_data
-        return ModelInputData(
-            input=[
-                approval if item.get("content") == "Approve" else item
-                for item in data.model_data.input
-            ],
-            instructions=data.model_data.instructions,
-        )
+        return data.model_data
 
     def handle(request: httpx2.Request) -> httpx2.Response:
         # Count approvals on the wire even when the provider's reply never arrives.
