@@ -275,7 +275,7 @@ def commit_server_response(
                 model_response._accepted_tool_result_digests
                 and (
                     has_provider_history(run_state._original_input, generated_items)
-                    or any(is_replay_output(item) for item in model_response.output)
+                    or any(is_replay_output(item) for item in model_response._ordered_output())
                 )
             )
         ):

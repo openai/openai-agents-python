@@ -27,6 +27,7 @@ from agents import (
     CustomTool,
     GuardrailFunctionOutput,
     Handoff,
+    HostedMCPTool,
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
     Model,
@@ -2083,6 +2084,12 @@ async def test_checkpoint_keeps_strict_mcp_omissions_after_a_configuration_updat
         assert server.tool_results == ["result_read_{}"]
 
 
+class _StatusOnlyEditor(RecordingEditor):
+    def update_file(self, operation: ApplyPatchOperation) -> ApplyPatchResult:
+        self.operations.append(operation)
+        return ApplyPatchResult(status="completed")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("checkpoint", [False, True], ids=["hook-failure", "deadline"])
@@ -2091,12 +2098,7 @@ async def test_resume_does_not_resend_an_accepted_patch_result(
 ) -> None:
     from openai.types.responses import ResponseReasoningDeadline
 
-    class Editor(RecordingEditor):
-        def update_file(self, operation: ApplyPatchOperation) -> ApplyPatchResult:
-            self.operations.append(operation)
-            return ApplyPatchResult(status="completed")
-
-    editor = Editor()
+    editor = _StatusOnlyEditor()
     patch = ResponseApplyPatchToolCall.model_validate(
         dict(make_apply_patch_dict("edit"), id="patch", status="completed")
     )
@@ -2134,6 +2136,79 @@ async def test_resume_does_not_resend_an_accepted_patch_result(
         assert model.calls[-1].previous_response_id == "resp_pause"
         assert model.calls[-1].input == [_update()]
     assert len(editor.operations) == 1
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("hosted", [False, True], ids=["patch", "hosted-mcp"])
+async def test_format_update_preserves_tool_result_delivery_after_hook_failure(
+    stream: bool, hosted: bool
+) -> None:
+    editor = _StatusOnlyEditor()
+    call = get_response_obj([], "resp_call").model_dump(exclude_none=True)
+    tool: ApplyPatchTool | HostedMCPTool
+    expected: dict[str, object]
+    if hosted:
+        tool = HostedMCPTool(
+            tool_config={
+                "type": "mcp",
+                "server_label": "orders",
+                "server_url": "https://orders.test/mcp",
+            }
+        )
+        call["output"] = [
+            {
+                "type": "mcp_approval_request",
+                "id": "order",
+                "server_label": "orders",
+                "name": "place_order",
+                "arguments": "{}",
+            }
+        ]
+        expected = {
+            "type": "mcp_approval_response",
+            "approval_request_id": "order",
+            "approve": True,
+        }
+    else:
+        tool = ApplyPatchTool(editor=editor, needs_approval=True)
+        call["output"] = [dict(make_apply_patch_dict("edit"), id="patch", status="completed")]
+        expected = {"type": "apply_patch_call_output", "call_id": "edit", "status": "completed"}
+    done = get_response_obj([get_text_message("Done")], "resp_done").model_dump(exclude_none=True)
+    done["output"].append(
+        {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
+    )
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        payload = call if len(requests) == 1 else done
+        return _reply(request, dict(payload, status="completed"))
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            tools=[tool],
+            model_settings=ModelSettings(store=True),
+        )
+        approval = await Runner.run(agent, "Start", auto_previous_response_id=True)
+        state = approval.to_state()
+        state.approve(state.get_interruptions()[0])
+        with pytest.raises(RuntimeError, match="after response"):
+            await _run(agent, state, stream, hooks=_FailAfterAcceptance())
+
+        saved = state.to_string()
+        restored = await RunState.from_string(agent, saved)
+        result = await _run(agent, restored, stream)
+        assert [request["input"] for request in requests[1:]] == [[expected]]
+        assert json.loads(saved)["previous_response_id"] == result.last_response_id == "resp_done"
+        assert result.final_output == "Done"
+        if not hosted:
+            assert len(editor.operations) == 1
 
 
 @pytest.mark.allow_call_model_methods
