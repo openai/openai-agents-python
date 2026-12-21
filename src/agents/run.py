@@ -194,7 +194,7 @@ from .run_internal.tool_use_tracker import (
 from .run_state import RunState
 from .sandbox.memory.rollouts import terminal_metadata_for_exception
 from .sandbox.runtime import SandboxRuntime
-from .tool import _computer_run_scope, dispose_resolved_computers
+from .tool import _computer_run_scope, _dispose_run_computers
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import (
     Span,
@@ -2587,7 +2587,7 @@ class AgentRunner:
                             try:
                                 await _run_cleanup(
                                     "protected",
-                                    dispose_resolved_computers,
+                                    _dispose_run_computers,
                                     run_context=context_wrapper,
                                 )
                             except Exception as error:

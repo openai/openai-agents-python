@@ -554,7 +554,10 @@ def _preview_width(tool: ComputerTool[Any]) -> int:
 
 
 @pytest.mark.asyncio
-async def test_manual_preview_uses_the_computer_selected_by_the_function_tool() -> None:
+@pytest.mark.parametrize("run_owned", [True, False])
+async def test_manual_preview_uses_the_computer_selected_by_the_function_tool(
+    run_owned: bool,
+) -> None:
     parent = RunContextWrapper(context=None)
     owned = FakeComputer(dimensions=(1024, 768))
     manual = FakeComputer(dimensions=(800, 600))
@@ -562,23 +565,34 @@ async def test_manual_preview_uses_the_computer_selected_by_the_function_tool() 
     dispose = AsyncMock()
     screen = ComputerTool(
         computer=ComputerProvider[FakeComputer](
-            create=AsyncMock(side_effect=[owned, manual, replacement]), dispose=dispose
+            create=AsyncMock(
+                side_effect=[owned, manual, replacement] if run_owned else [manual, replacement]
+            ),
+            dispose=dispose,
         )
     )
+
+    def check_fallback() -> None:
+        if run_owned:
+            assert _preview_width(screen) == 1024
+        else:
+            with pytest.raises(UserError, match="not initialized"):
+                _preview_width(screen)
 
     @agent_tool(failure_error_function=None)
     async def inspect_screen(ctx: ToolContext[Any]) -> str:
         assert await resolve_computer(tool=screen, run_context=ctx) is manual
         try:
             assert _preview_width(screen) == 800
-            assert await resolve_computer(tool=screen, run_context=parent) is owned
-            assert _preview_width(screen) == 1024
-            assert await resolve_computer(tool=screen, run_context=ctx) is manual
-            assert _preview_width(screen) == 800
+            if run_owned:
+                assert await resolve_computer(tool=screen, run_context=parent) is owned
+                assert _preview_width(screen) == 1024
+                assert await resolve_computer(tool=screen, run_context=ctx) is manual
+                assert _preview_width(screen) == 800
         finally:
             await dispose_resolved_computers(run_context=ctx)
         dispose.assert_awaited_once_with(run_context=ctx, computer=manual)
-        assert _preview_width(screen) == 1024
+        check_fallback()
 
         async def reacquire() -> None:
             assert await resolve_computer(tool=screen, run_context=ctx) is replacement
@@ -587,7 +601,7 @@ async def test_manual_preview_uses_the_computer_selected_by_the_function_tool() 
         # A sibling can reuse the wrapper without reviving this task's released selection.
         try:
             await asyncio.create_task(reacquire())
-            assert _preview_width(screen) == 1024
+            check_fallback()
         finally:
             await dispose_resolved_computers(run_context=ctx)
         dispose.assert_awaited_with(run_context=ctx, computer=replacement)
@@ -596,11 +610,76 @@ async def test_manual_preview_uses_the_computer_selected_by_the_function_tool() 
     model = ScriptedModel(
         [[function_call("inspect_screen", {}, call_id="inspect")], [_make_message("done")]]
     )
-    agent = Agent(name="browser", model=model, tools=[screen, inspect_screen])
+    agent = Agent(
+        name="browser",
+        model=model,
+        tools=[screen, inspect_screen] if run_owned else [inspect_screen],
+    )
     result = await Runner.run(agent, "go", context=parent)
     assert result.final_output == "done"
-    assert dispose.await_count == 3
-    dispose.assert_awaited_with(run_context=parent, computer=owned)
+    assert dispose.await_count == (3 if run_owned else 2)
+    if run_owned:
+        dispose.assert_awaited_with(run_context=parent, computer=owned)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start_before_cleanup,competing_caller", [(False, False), (True, False), (True, True)]
+)
+async def test_hook_task_resolving_after_run_is_released_by_caller(
+    start_before_cleanup: bool,
+    competing_caller: bool,
+) -> None:
+    wrapper = RunContextWrapper(context=None)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    device = FakeComputer()
+    standalone = FakeComputer()
+    dispose = AsyncMock()
+
+    async def create(*, run_context: RunContextWrapper[Any]) -> FakeComputer:
+        if started.is_set():
+            return standalone
+        started.set()
+        await finish.wait()
+        return device
+
+    tool = ComputerTool(computer=ComputerProvider(create=create, dispose=dispose))
+
+    class BackgroundHooks(RunHooks[Any]):
+        task: asyncio.Task[Computer | AsyncComputer]
+
+        async def on_llm_end(
+            self, context: RunContextWrapper[Any], agent: Agent[Any], response: Any
+        ) -> None:
+            assert context is wrapper
+
+            async def acquire() -> Computer | AsyncComputer:
+                if not start_before_cleanup:
+                    await finish.wait()
+                return await resolve_computer(tool=tool, run_context=context)
+
+            self.task = asyncio.create_task(acquire())
+            if start_before_cleanup:
+                await started.wait()
+
+    hooks = BackgroundHooks()
+    agent = Agent(name="browser", model=ScriptedModel([[_make_message("done")]]))
+    await Runner.run(agent, "go", context=wrapper, hooks=hooks)
+    if competing_caller:
+        assert await resolve_computer(tool=tool, run_context=wrapper) is standalone
+    finish.set()
+    expected = standalone if competing_caller else device
+    assert await hooks.task is expected
+    if competing_caller:
+        dispose.assert_awaited_once_with(run_context=wrapper, computer=device)
+    else:
+        dispose.assert_not_awaited()
+    assert await resolve_computer(tool=tool, run_context=wrapper) is expected
+    await dispose_resolved_computers(run_context=wrapper)
+    await dispose_resolved_computers(run_context=wrapper)
+    assert dispose.await_count == (2 if competing_caller else 1)
+    dispose.assert_awaited_with(run_context=wrapper, computer=expected)
 
 
 @pytest.mark.asyncio
