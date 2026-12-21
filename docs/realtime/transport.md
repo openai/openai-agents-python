@@ -33,6 +33,17 @@ This is the topology used by the core demo app, the CLI example, and the Twilio 
 
 Use this path when your server owns the audio pipeline, tool execution, approval flow, and history handling.
 
+### Complete tool calls in a custom model
+
+If your custom model uses `OpenAIRealtimeWebSocketModel` to send tool outputs, set both IDs when you emit a [`RealtimeModelToolCallEvent`][agents.realtime.model_events.RealtimeModelToolCallEvent].
+
+-   Set `id` to the `item_id` of the `in_progress` tool call you previously emitted in a `RealtimeModelItemUpdatedEvent`. `RealtimeSession` uses this item ID to replace the pending item with the completed item and its output. You can see the result in the `history_updated` event.
+-   Set `call_id` to the function call ID. The WebSocket model sends this value as `call_id` in the `function_call_output` item.
+
+If your gateway uses one ID for both purposes, set both fields to that value. Omitting `id` can leave the original item `in_progress` even after the model sends the output. This applies to both automatic and manually approved calls.
+
+A custom `RealtimeModel` that manages its own history updates can omit `id` if it tracks the pending item separately. To update the session history, emit the completed item with the same `item_id`.
+
 ### Low-level WebSocket tuning
 
 Pass `transport_config` to `OpenAIRealtimeWebSocketModel` when you need to tune the underlying server-side WebSocket connection:

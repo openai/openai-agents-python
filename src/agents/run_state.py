@@ -232,6 +232,8 @@ class _PendingSessionWrite(TypedDict):
     held: NotRequired[bool]
     # Once acknowledged, only compaction remains; its replacement can change the history.
     append_acknowledged: NotRequired[bool]
+    # Pin the predecessor until acknowledgement, then the appended row across all branches.
+    compaction_tail_id: NotRequired[int]
     compaction_model_exchange: NotRequired[_SessionCompactionModelExchange]
     # Compaction inputs for the batch this checkpoint is settling, so a later, separate
     # resume_pending_session_write() call (not the original save_result_to_session() call)
@@ -337,7 +339,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
-    "1.28": "Records strict MCP argument omissions and accepted server tool results.",
+    "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
     "1.29": "Preserves provider timing items, active checkpoints and response turn decisions.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
@@ -897,11 +899,11 @@ class RunState(Generic[TContext, TAgent]):
     items, approval state, and optional server-managed conversation identifiers.
 
     Saves use schema 1.26 by default. Local MCP approval policies require at least 1.27.
-    Strict MCP argument omissions and delivery records for hosted MCP approvals or
-    status-only patch results require at least 1.28. Older snapshots without delivery
-    records can replay those results. Provider timing items, checkpoints and response
-    turn decisions require 1.29. Use a worker that supports the highest version
-    needed by this run or any nested run.
+    Strict MCP argument omissions, tool delivery records and pending compaction row IDs
+    require at least 1.28. Without delivery records, older snapshots can resend hosted
+    MCP approvals or status-only patch results. Provider timing items, checkpoints and
+    response turn decisions require 1.29. Use a worker that supports the highest
+    version needed by this run or any nested run.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
     This SDK also reads schemas 1.0 through 1.22 and 1.25. It does not read the preview
@@ -2278,9 +2280,9 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        Saves use 1.26 unless a feature needs a newer reader. Local MCP approvals need
-        1.27, strict MCP omissions and tool delivery records need 1.28, and provider
-        items, checkpoints and turn decisions need 1.29.
+        Saves use 1.26 unless a feature needs a newer reader. Local MCP approval policies
+        need 1.27. Strict MCP omissions, tool delivery records and pending compaction
+        row IDs need 1.28. Provider items, checkpoints and turn decisions need 1.29.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -2454,11 +2456,11 @@ class RunState(Generic[TContext, TAgent]):
                 PROVIDER_ITEMS_SCHEMA_VERSION if has_provider_items else MCP_APPROVAL_SCHEMA_VERSION
             )
             result["mcp_approval_agents"] = policy_agents
-        if not has_provider_items and _has_response_metadata(result):
-            result["$schemaVersion"] = RESPONSE_METADATA_SCHEMA_VERSION
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
+        if not has_provider_items and _has_response_metadata(result):
+            result["$schemaVersion"] = RESPONSE_METADATA_SCHEMA_VERSION
         if self._requires_handoff_input_guardrails:
             result["requires_handoff_input_guardrails"] = True
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
@@ -4636,6 +4638,9 @@ def _deserialize_tool_output_guardrail_results(
 
 
 def _has_response_metadata(saved: Mapping[str, Any]) -> bool:
+    pending = saved.get("pending_session_write")
+    if isinstance(pending, Mapping) and "compaction_tail_id" in pending:
+        return True
     responses = saved.get("model_responses")
     return (
         isinstance(responses, list)
@@ -5380,6 +5385,7 @@ async def _build_run_state_from_json(
                 "store",
                 "has_local_tool_outputs",
                 "append_acknowledged",
+                "compaction_tail_id",
                 "compaction_model_exchange",
             }
             if _at_least(_PENDING_WRITE_COMPACTION_MIN_SCHEMA_VERSION)
@@ -5460,6 +5466,17 @@ async def _build_run_state_from_json(
             )
             or (
                 pending_write.get("append_acknowledged") is True and pending_write["before"] is None
+            )
+            or (
+                "compaction_tail_id" in pending_write
+                and (
+                    type(pending_write["compaction_tail_id"]) is not int
+                    or pending_write["compaction_tail_id"] < 0
+                    or (
+                        pending_write.get("append_acknowledged")
+                        and not pending_write["compaction_tail_id"]
+                    )
+                )
             )
             or (
                 "compaction_model_exchange" in pending_write

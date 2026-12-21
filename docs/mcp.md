@@ -213,6 +213,30 @@ Fully working hosted tool samples—including streaming, approvals, and connecto
 
 When you want to manage the network connection yourself, use [`MCPServerStreamableHttp`][agents.mcp.server.MCPServerStreamableHttp]. Streamable HTTP servers are ideal when you control the transport or want to run the server inside your own infrastructure while keeping latency low.
 
+To try Streamable HTTP without starting a local server, connect to a remote server you trust. The following example sends no MCP token, so check that the server accepts anonymous requests. The script prints tool names without calling a tool or a model.
+
+```python
+import asyncio
+
+from agents.mcp import MCPServerStreamableHttp
+
+
+async def main() -> None:
+    async with MCPServerStreamableHttp(
+        name="DeepWiki",
+        params={"url": "https://mcp.deepwiki.com/mcp", "timeout": 15},
+        client_session_timeout_seconds=15,
+    ) as server:
+        print([tool.name for tool in await server.list_tools()])
+
+
+asyncio.run(main())
+```
+
+You can call `await server.list_tools()` without an OpenAI API key. The [full DeepWiki example](https://github.com/openai/openai-agents-python/tree/main/examples/mcp/streamable_http_remote_example) runs an agent and requires `OPENAI_API_KEY`.
+
+To run an agent with a local server that requires a bearer token, set both `OPENAI_API_KEY` and `MCP_SERVER_TOKEN`. Pass the MCP token in the `Authorization` header.
+
 ```python
 import asyncio
 import os

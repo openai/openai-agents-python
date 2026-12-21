@@ -998,6 +998,16 @@ class RunContextWrapper(Generic[TContext]):
             return None
         return status
 
+    def _has_per_call_approval(self, item: ToolApprovalItem, call_id: str) -> bool:
+        """Distinguish a grant for this invocation from the agent's standing default."""
+        records = self._approval_records_for_key(
+            self._resolve_approval_key(item), item, call_id=call_id
+        )
+        return any(
+            self._get_per_call_approval_status_for_record(record, call_id) is True
+            for record in records
+        )
+
     def _get_per_call_approval_status_for_key(
         self,
         approval_key: str,

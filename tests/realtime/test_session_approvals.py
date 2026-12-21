@@ -8,6 +8,7 @@ import pytest
 
 import agents._debug as _debug
 from agents._tool_identity import get_function_tool_lookup_key_for_tool
+from agents.decorators import tool
 from agents.exceptions import ModelBehaviorError
 from agents.realtime.agent import RealtimeAgent
 from agents.realtime.events import (
@@ -16,6 +17,8 @@ from agents.realtime.events import (
     RealtimeToolStart,
 )
 from agents.realtime.model_events import (
+    RealtimeModelConnectionStatusEvent,
+    RealtimeModelEndOfStreamEvent,
     RealtimeModelToolCallEvent,
 )
 from agents.realtime.model_inputs import (
@@ -25,6 +28,7 @@ from agents.realtime.session import (
     REJECTION_MESSAGE,
     RealtimeSession,
 )
+from agents.realtime.testing import ScriptedRealtimeModel
 from agents.tool import FunctionTool, function_tool, tool_namespace
 from agents.tool_context import ToolContext
 from agents.tool_guardrails import (
@@ -44,6 +48,11 @@ from .session_test_support import (
 mock_agent = session_test_support.mock_agent
 mock_function_tool = session_test_support.mock_function_tool
 mock_model = session_test_support.mock_model
+
+
+async def _next_approval(session: RealtimeSession) -> RealtimeToolApprovalRequired:
+    requests = (event async for event in session if isinstance(event, RealtimeToolApprovalRequired))
+    return await asyncio.wait_for(anext(requests), timeout=1)
 
 
 class TestToolCallExecution:
@@ -455,6 +464,154 @@ class TestToolCallExecution:
 
         mock_function_tool.on_invoke_tool.assert_called_once()
         assert len(mock_model.sent_tool_outputs) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ended", [True, False], ids=["stream-ended", "reconnected"])
+    async def test_queued_approval_after_disconnect(self, ended: bool):
+        calls = 0
+
+        @tool(needs_approval=True)
+        async def confirm() -> str:
+            nonlocal calls
+            calls += 1
+            return "confirmed"
+
+        model = ScriptedRealtimeModel(strict=False)
+        agent = RealtimeAgent(name="agent", tools=[confirm])
+        async with RealtimeSession(
+            model, agent, None, run_config={"async_tool_calls": False}
+        ) as session:
+            await model.emit(
+                RealtimeModelToolCallEvent(name="confirm", call_id="call", arguments="{}"),
+                RealtimeModelConnectionStatusEvent(status="disconnected"),
+                RealtimeModelEndOfStreamEvent()
+                if ended
+                else RealtimeModelConnectionStatusEvent(status="connected"),
+            )
+            request = await _next_approval(session)
+            await session.approve_tool_call(request.call_id, always=True)
+            if not ended:
+                await model.emit(RealtimeModelEndOfStreamEvent())
+
+            remaining = [event async for event in session]
+            assert [event.data.type for event in remaining if event.type == "raw_model_event"] == (
+                ["connection_status", "end_of_stream"]
+                if ended
+                else ["connection_status", "connection_status", "end_of_stream"]
+            )
+            assert calls == (0 if ended else 1)
+            assert sum(event.type == "tool_start" for event in remaining) == calls
+            assert len(model.sent_events) == calls
+            assert request.info.context.is_tool_approved("confirm", "another") is (
+                None if ended else True
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "scenario", ["input-guardrail", "revoked", "revoked-redelivery", "tool-body"]
+    )
+    async def test_stream_end_during_approval_resume(self, scenario: str):
+        running = scenario == "tool-body"
+        cancel_filter = False
+        paused = asyncio.Event()
+        resume = asyncio.Event()
+        calls: list[str] = []
+
+        def enabled(*_args: Any) -> bool:
+            if cancel_filter:
+                raise asyncio.CancelledError
+            return True
+
+        @tool_input_guardrail
+        async def check(_data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:
+            if not running:
+                paused.set()
+                await resume.wait()
+            return ToolGuardrailFunctionOutput.allow()
+
+        @tool(needs_approval=True, is_enabled=enabled, tool_input_guardrails=[check])
+        async def confirm() -> str:
+            calls.append("started")
+            if running:
+                paused.set()
+                await resume.wait()
+            calls.append("finished")
+            return "confirmed"
+
+        model = ScriptedRealtimeModel(strict=False)
+        agent = RealtimeAgent(name="agent", tools=[confirm])
+        async with RealtimeSession(model, agent, None) as session:
+            call = RealtimeModelToolCallEvent(name="confirm", call_id="call", arguments="{}")
+            await model.emit(call)
+            request = await _next_approval(session)
+            # Use the SDK-issued item for the shared context decision.
+            item = session._pending_tool_calls[request.call_id].approval_item
+            cancel_filter = scenario == "revoked-redelivery"
+            await session.approve_tool_call(request.call_id)
+            if cancel_filter:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.gather(*session._tool_call_tasks)
+                cancel_filter = False
+                await model.emit(call)
+            try:
+                await asyncio.wait_for(paused.wait(), timeout=1)
+                if scenario in ("revoked", "revoked-redelivery"):
+                    request.info.context.reject_tool(item)
+                    assert request.info.context.is_tool_approved(call.name, call.call_id) is False
+                # Resume the approved task ahead of the duplicate task, after both events arrive.
+                asyncio.get_running_loop().call_soon(resume.set)
+                await model.emit(call, RealtimeModelEndOfStreamEvent())
+            finally:
+                resume.set()
+            # Event iteration can end before the background task settles.
+            await asyncio.gather(*session._tool_call_tasks)
+            remaining = [event async for event in session]
+            expected_calls = [call, call] if scenario == "revoked-redelivery" else [call]
+            assert [event.data for event in remaining if event.type == "raw_model_event"] == [
+                *expected_calls,
+                RealtimeModelEndOfStreamEvent(),
+            ]
+            starts = [event.call_id for event in remaining if event.type == "tool_start"]
+            assert (starts, calls, len(model.sent_events)) == (
+                ([call.call_id], ["started", "finished"], 1) if running else ([], [], 0)
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ended", [False, True], ids=["live", "stream-ended"])
+    async def test_approved_redelivery_after_cancelled_filter(self, ended: bool):
+        cancel_filter = False
+        calls: list[str] = []
+
+        def enabled(*_args: Any) -> bool:
+            if cancel_filter:
+                raise asyncio.CancelledError
+            return True
+
+        @tool(needs_approval=True, is_enabled=enabled)
+        async def confirm(ctx: ToolContext[Any]) -> str:
+            calls.append(ctx.tool_call_id)
+            return "confirmed"
+
+        model = ScriptedRealtimeModel(strict=False)
+        agent = RealtimeAgent(name="agent", tools=[confirm])
+        async with RealtimeSession(model, agent, None) as session:
+            call = RealtimeModelToolCallEvent(name="confirm", call_id="first", arguments="{}")
+            await model.emit(call)
+            request = await _next_approval(session)
+            cancel_filter = True
+            await session.approve_tool_call(request.call_id, always=True)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.gather(*session._tool_call_tasks)
+
+            cancel_filter = False
+            # Only the original call consumed an explicit approval.
+            other = RealtimeModelToolCallEvent(name="confirm", call_id="other", arguments="{}")
+            if ended:
+                await model.emit(call, other, RealtimeModelEndOfStreamEvent())
+            else:
+                await model.emit(call, other)
+            await asyncio.gather(*session._tool_call_tasks)
+            assert sorted(calls) == (["other"] if ended else ["first", "other"])
 
     @pytest.mark.asyncio
     async def test_approve_pending_tool_call_runs_tool(

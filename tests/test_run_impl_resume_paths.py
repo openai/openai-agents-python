@@ -31,6 +31,7 @@ from agents.exceptions import (
     UserError,
     _is_error_data_redacted,
 )
+from agents.extensions.memory.advanced_sqlite_session import AdvancedSQLiteSession
 from agents.guardrail import GuardrailFunctionOutput, input_guardrail
 from agents.handoffs import HandoffInputData
 from agents.items import (
@@ -59,7 +60,7 @@ from agents.run_internal.run_loop import (
 )
 from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
 from agents.sandbox.runtime import SandboxRuntime
-from agents.testing import ScriptedModel
+from agents.testing import ModelStep, ScriptedModel
 from agents.tool import Tool
 from agents.tool_guardrails import (
     ToolGuardrailFunctionOutput,
@@ -3844,3 +3845,128 @@ async def test_legacy_later_turn_callback_failure_rejects_incomplete_retry(
     assert effects == ["charged"]
     assert charged_decisions == (["charge"] if failure == "tool_use_behavior" else [])
     assert len(model.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["live", "json", "legacy", "append-failure", "during-delegate"])
+@pytest.mark.parametrize("duplicate", [False, True], ids=["unchanged", "another-writer"])
+async def test_handoff_compaction_retry_requires_original_sqlite_tail(
+    tmp_path: Path, mode: str, duplicate: bool
+) -> None:
+    path = tmp_path / "handoff.db"
+    backend = AdvancedSQLiteSession(
+        session_id="rollback-compaction", db_path=path, create_tables=True
+    )
+    fail_append = mode == "append-failure"
+    if fail_append:
+        # Roll back the handoff message after the initial user input was saved.
+        with sqlite3.connect(path) as db:
+            db.execute("""CREATE TRIGGER reject_reply BEFORE INSERT ON message_structure
+                          WHEN NEW.sequence_number = 2
+                          BEGIN SELECT RAISE(ABORT, 'append failed'); END""")
+    compacted: list[TResponseInputItem] = [
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": "summary"},
+    ]
+    compact_calls: list[list[TResponseInputItem]] = []
+
+    async def compact(**kwargs: Any) -> SimpleNamespace:
+        compact_calls.append(copy.deepcopy(kwargs["input"]))
+        if not fail_append and len(compact_calls) == 1:
+            raise RuntimeError("compaction failed")
+        return SimpleNamespace(output=compacted, usage=None)
+
+    session = OpenAIResponsesCompactionSession(
+        "rollback-compaction",
+        backend,
+        client=cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact))),
+        compaction_mode="input",
+        should_trigger_compaction=lambda context: context["response_id"] == "resp-handoff",
+    )
+    handoff_calls: list[str] = []
+
+    def retain_message(data: HandoffInputData) -> HandoffInputData:
+        return data.clone(
+            new_items=tuple(item for item in data.new_items if isinstance(item, MessageOutputItem))
+        )
+
+    async def delegate_response(_: Any) -> Any:
+        # A writer can advance the branch after successful replacement but before the reply.
+        if mode == "during-delegate":
+            await backend.add_items([{"role": "user", "content": "later"}])
+        return [get_text_message("done")]
+
+    model = ScriptedModel(
+        [
+            {
+                "output": [
+                    get_text_message("delegating"),
+                    get_function_tool_call("transfer_to_delegate", "{}", call_id="handoff-1"),
+                ],
+                "response_id": "resp-handoff",
+            },
+            ModelStep.respond(delegate_response),
+        ]
+    )
+    delegate = Agent(name="delegate", model=model)
+    triage = Agent(
+        name="triage",
+        model=model,
+        handoffs=[
+            handoff(
+                delegate,
+                input_filter=retain_message,
+                on_handoff=lambda _: handoff_calls.append("handoff"),
+            )
+        ],
+    )
+    failed = Runner.run_streamed(
+        triage, "hello", session=session, run_config=RunConfig(tracing_disabled=True)
+    )
+    with pytest.raises(sqlite3.IntegrityError if fail_append else RuntimeError, match="failed"):
+        async for _ in failed.stream_events():
+            pass
+    restored_history = await session.get_items()
+    assert len(model.calls) == 1
+    state = failed.to_state()
+    assert len(restored_history) == (1 if fail_append else 2)
+    if fail_append:
+        with sqlite3.connect(path) as db:
+            db.execute("DROP TRIGGER reject_reply")
+    if mode != "live":
+        saved = json.loads(state.to_string())
+        assert saved["$schemaVersion"] == "1.28"
+        if mode == "legacy":
+            saved["$schemaVersion"] = "1.26"
+            with pytest.raises(UserError):
+                await RunState.from_json(triage, saved)
+            del saved["pending_session_write"]["compaction_tail_id"]
+        state = await RunState.from_json(triage, saved)
+    if duplicate:
+        await backend.add_items(restored_history)
+    try:
+        resumed = await _run_session_resume(triage, state, session, False)
+        assert resumed.final_output == "done"
+        assert handoff_calls == ["handoff"]
+        assert len(model.calls) == 2
+        should_retry = not duplicate and mode != "legacy"
+        expected = compacted if should_retry else restored_history * (2 if duplicate else 1)
+        if mode == "during-delegate":
+            expected = expected + [{"role": "user", "content": "later"}]
+        history = await session.get_items()
+        if fail_append and duplicate:
+            assert history[:2] == restored_history * 2
+            assert len(history) == 4
+        else:
+            assert history == expected + [resumed.new_items[-1].to_input_item()]
+        assert len(compact_calls) == int(not fail_append) + int(should_retry)
+        assert "pending_session_write" not in resumed.to_state().to_json()
+        await backend.store_run_usage(resumed)
+        turns = await backend.get_turn_usage()
+        assert isinstance(turns, list)
+        if should_retry and mode != "during-delegate":
+            assert [(t["user_turn_number"], t["requests"]) for t in turns] == [(1, 2)]
+        else:
+            assert turns == []
+    finally:
+        backend.close()
