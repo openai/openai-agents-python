@@ -72,6 +72,7 @@ if TYPE_CHECKING:
     from .lifecycle import AgentHooks, RunHooks
     from .mcp import MCPServer
     from .memory.session import Session
+    from .plugins import _PluginChain
     from .result import RunResult, RunResultStreaming
     from .run import RunConfig
     from .run_config import RunOptions
@@ -447,6 +448,8 @@ class Agent(AgentBase, Generic[TContext]):
     reset_tool_choice: bool = True
     """Whether to reset the tool choice to the default value after a tool has been called. Defaults
     to True. This ensures that the agent doesn't enter an infinite loop of tool usage."""
+
+    _plugins: _PluginChain | None = field(default=None, kw_only=True, repr=False)
 
     if TYPE_CHECKING:
 

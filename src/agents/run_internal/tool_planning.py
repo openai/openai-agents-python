@@ -46,6 +46,7 @@ from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResul
 from ..util._asyncio_tasks import gather_with_cancel
 from . import tool_execution
 from .agent_bindings import AgentBindings
+from .guardrails import wait_for_plugin_work
 from .run_cancellation import _issued_approval, _raise_if_stopped, _stop_task
 from .run_steps import (
     ProcessedResponse,
@@ -1174,6 +1175,7 @@ async def _execute_tool_plan(
                 )
             ),
             on_child_failure=on_category_failure,
+            wait_for_completion=wait_for_plugin_work if public_agent._plugins else None,
             cancelled_children=cancelled_native_tasks,
             # Preserve both the finalization wait and its cancellation-cleanup window.
             cancelled_children_timeout=2 * tool_execution._FUNCTION_TOOL_POST_INVOKE_WAIT_SECONDS,

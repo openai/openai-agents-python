@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -25,6 +26,7 @@ from .run_cancellation import (
     _close_tool_results,
     _create_callback_task,
     _current_owner,
+    _raise_if_stopped,
     _start_if_active,
     _stop_task,
 )
@@ -42,6 +44,8 @@ __all__ = [
 
 @dataclass
 class _InputGuardrailToolGate:
+    stream: weakref.ReferenceType[RunResultStreaming] | None = None
+    plugin_waiters: set[asyncio.Future[None]] = field(default_factory=set)
     should_cancel: Callable[[], bool] | None = None
     rejection: InputGuardrailResult | None = None
     task: asyncio.Task[Any] | None = None
@@ -89,10 +93,13 @@ def input_guardrail_tool_gate_scope(
     should_cancel: Callable[[], bool] | None = None,
     *,
     checking: bool = False,
+    stream: RunResultStreaming | None = None,
 ) -> Iterator[None]:
     """Own the current verdict and tool cancellations without losing an enclosing veto."""
     gate = _InputGuardrailToolGate(
-        should_cancel=should_cancel, awaited_parent=_agent_tool_parent.get()
+        stream=weakref.ref(stream) if stream is not None else None,
+        should_cancel=should_cancel,
+        awaited_parent=_agent_tool_parent.get(),
     )
     current = _input_guardrail_tool_gate.get()
     if checking:
@@ -133,6 +140,48 @@ def input_guardrail_rejection(*, enclosing_only: bool = False) -> InputGuardrail
 def raise_if_input_guardrail_rejected(*, enclosing_only: bool = False) -> None:
     if (rejection := input_guardrail_rejection(enclosing_only=enclosing_only)) is not None:
         raise InputGuardrailTripwireTriggered(rejection)
+
+
+async def wait_for_plugin_work(work: asyncio.Future[Any]) -> None:
+    """Wait for completion without forwarding a parent cancellation to the children.
+
+    Like asyncio.wait, leave the outcome to the caller. Keep the actual waiter visible
+    to suspended plugins so they see a stop before the caller starts draining tasks.
+    """
+    gate = _input_guardrail_tool_gate.get()
+    if gate is None:
+        await asyncio.wait((work,))
+        return
+    waiter = asyncio.get_running_loop().create_future()
+    gate.plugin_waiters.add(waiter)
+
+    def completed(_: asyncio.Future[Any]) -> None:
+        if not waiter.done():
+            waiter.set_result(None)
+
+    work.add_done_callback(completed)
+    try:
+        await waiter
+    finally:
+        work.remove_done_callback(completed)
+        if not waiter.cancelled():
+            gate.plugin_waiters.discard(waiter)
+
+
+def raise_if_plugin_stopped() -> None:
+    """Check the run's decision before a suspended plugin can start more work."""
+    raise_if_input_guardrail_rejected()
+    _raise_if_stopped()
+    # Ordinary streams can stop before cancellation reaches the tool batch.
+    gate = _input_guardrail_tool_gate.get()
+    if gate is None:
+        return
+    if any(waiter.cancelled() for waiter in gate.plugin_waiters):
+        raise asyncio.CancelledError
+    if gate.stream is not None:
+        stream = gate.stream()
+        if stream is None or stream._cancel_mode == "immediate":
+            raise asyncio.CancelledError
 
 
 @contextmanager

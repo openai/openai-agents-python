@@ -14,12 +14,14 @@ from ..lifecycle import AgentHooksBase, RunHooks, RunHooksBase
 from ..model_settings import ModelSettings
 from ..models.default_models import get_default_model_settings
 from ..models.interface import Model
-from ..run_config import CallModelData, ModelInputData, RunConfig
+from ..plugins import ModelRequest, PluginChange
+from ..run_config import CallModelData, ModelInputData, RunConfig, ToolNameCollisionPolicy
 from ..run_context import RunContextWrapper, TContext
 from ..tool import Tool
 from ..tracing import SpanError
 from ..util import _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
+from .guardrails import raise_if_plugin_stopped
 from .run_cancellation import _raise_if_stopped
 
 __all__ = [
@@ -49,6 +51,44 @@ def validate_run_hooks(
     if not isinstance(hooks, RunHooksBase):
         raise TypeError(f"Run hooks must be instances of RunHooks. Received {input_hook_type}.")
     return hooks
+
+
+async def resolve_plugin_instructions(
+    agent: Agent[TContext],
+    turn: int,
+    context_wrapper: RunContextWrapper[TContext],
+    instructions: str | None,
+) -> str | None:
+    """Resolve the single instruction writer before provider lookup on both runner paths."""
+    chain = agent._plugins
+    if chain is None:
+        return instructions
+    writer = None
+    for plugin in chain.plugins:
+        if plugin.before_model is None:
+            continue
+        raise_if_plugin_stopped()
+        # Keep the turn's cancellation even if a plugin catches it and returns a fallback.
+        request = ModelRequest(turn, instructions, context_wrapper.context, agent.name)
+        (replacement,) = await gather_with_cancel(plugin.before_model(request))
+        raise_if_plugin_stopped()
+        if replacement is None:
+            continue
+        if not isinstance(replacement, str):
+            raise UserError(
+                f"Plugin {plugin.name!r} must return a string or None from before_model"
+            )
+        if writer is not None:
+            raise UserError(
+                f"Plugins {writer.name!r} and {plugin.name!r} both wrote instructions "
+                f"on turn {turn}"
+            )
+        writer = plugin
+        instructions = replacement
+    if writer is not None and chain.on_change is not None:
+        chain.on_change(PluginChange(writer.name, writer.version, turn))
+        raise_if_plugin_stopped()
+    return instructions
 
 
 async def maybe_filter_model_input(
@@ -95,6 +135,15 @@ async def maybe_filter_model_input(
             )
         )
         raise
+
+
+def tool_collision_policy(agent: Agent[Any], run_config: RunConfig) -> ToolNameCollisionPolicy:
+    # Discovery and start hooks can introduce collisions after plugin installation.
+    if agent._plugins is not None and any(
+        plugin.tools or plugin.handoffs for plugin in agent._plugins.plugins
+    ):
+        return "error"
+    return run_config.tool_name_collision_policy
 
 
 async def get_handoffs(agent: Agent[Any], context_wrapper: RunContextWrapper[Any]) -> list[Handoff]:

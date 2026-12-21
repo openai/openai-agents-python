@@ -251,6 +251,8 @@ from .turn_preparation import (
     get_model_settings,
     get_output_schema,
     maybe_filter_model_input,
+    resolve_plugin_instructions,
+    tool_collision_policy,
     validate_run_hooks,
 )
 from .turn_resolution import (
@@ -2785,7 +2787,7 @@ async def run_single_turn_streamed(
     all_tools, handoffs = resolve_tool_name_collisions(
         all_tools,
         handoffs,
-        collision_policy=run_config.tool_name_collision_policy,
+        collision_policy=tool_collision_policy(public_agent, run_config),
     )
     if agent_span is not None:
         agent_span.span_data.handoffs = [handoff.agent_name for handoff in handoffs]
@@ -2795,6 +2797,9 @@ async def run_single_turn_streamed(
             if (tool_name := get_tool_trace_name_for_tool(tool)) is not None
         ]
 
+    system_prompt = await resolve_plugin_instructions(
+        public_agent, streamed_result.current_turn, context_wrapper, system_prompt
+    )
     model = get_model(execution_agent, run_config)
     tool_use_tracker.record_model(model)
     model_settings = get_model_settings(
@@ -3146,6 +3151,7 @@ async def run_single_turn_streamed(
 async def run_single_turn(
     *,
     bindings: AgentBindings[TContext],
+    turn: int,
     original_input: str | list[TResponseInputItem],
     generated_items: list[RunItem],
     hooks: RunHooks[TContext],
@@ -3188,7 +3194,7 @@ async def run_single_turn(
     all_tools, handoffs = resolve_tool_name_collisions(
         all_tools,
         handoffs,
-        collision_policy=run_config.tool_name_collision_policy,
+        collision_policy=tool_collision_policy(public_agent, run_config),
     )
     if agent_span is not None:
         agent_span.span_data.handoffs = [handoff.agent_name for handoff in handoffs]
@@ -3198,6 +3204,9 @@ async def run_single_turn(
             if (tool_name := get_tool_trace_name_for_tool(tool)) is not None
         ]
 
+    system_prompt = await resolve_plugin_instructions(
+        public_agent, turn, context_wrapper, system_prompt
+    )
     output_schema = get_output_schema(execution_agent)
     if server_conversation_tracker is not None:
         input = server_conversation_tracker.prepare_input(

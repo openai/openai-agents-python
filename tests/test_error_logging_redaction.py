@@ -1710,8 +1710,10 @@ def test_run_sync_preserves_diagnostic_wrapper_traceback_locals(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("text_only", [False, True])
 async def test_streamed_run_surfaces_redacted_output_validation_error(
     monkeypatch: pytest.MonkeyPatch,
+    text_only: bool,
 ) -> None:
     monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
     monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", False)
@@ -1721,7 +1723,7 @@ async def test_streamed_run_surfaces_redacted_output_validation_error(
     result = Runner.run_streamed(agent, "go")
 
     with pytest.raises(ModelBehaviorError) as exc_info:
-        async for _ in result.stream_events():
+        async for _ in result.stream_text() if text_only else result.stream_events():
             pass
 
     error = exc_info.value

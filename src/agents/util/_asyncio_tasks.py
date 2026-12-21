@@ -192,6 +192,7 @@ async def gather_with_cancel(
     awaitable_6: Awaitable[T6],
     /,
     *,
+    wait_for_completion: Callable[[asyncio.Future[Any]], Awaitable[None]] | None = None,
     on_child_failure: Callable[[BaseException], None] | None = None,
     cancelled_children: set[asyncio.Task[Any]] | None = None,
     cancelled_children_timeout: float = 0.0,
@@ -209,6 +210,7 @@ async def gather_with_cancel(
 
 async def gather_with_cancel(
     *awaitables: Awaitable[Any],
+    wait_for_completion: Callable[[asyncio.Future[Any]], Awaitable[None]] | None = None,
     on_child_failure: Callable[[BaseException], None] | None = None,
     cancelled_children: set[asyncio.Task[Any]] | None = None,
     cancelled_children_timeout: float = 0.0,
@@ -225,7 +227,10 @@ async def gather_with_cancel(
     gather_future.add_done_callback(_consume_future_exception)
     child_failed = False
     try:
-        await asyncio.wait((gather_future,))
+        if wait_for_completion is None:
+            await asyncio.wait((gather_future,))
+        else:
+            await wait_for_completion(gather_future)
         try:
             return tuple(gather_future.result())
         except BaseException as error:

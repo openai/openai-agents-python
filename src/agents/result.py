@@ -4,7 +4,8 @@ import abc
 import asyncio
 import copy
 import weakref
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
+from contextlib import AsyncExitStack, aclosing, suppress
 from dataclasses import InitVar, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
@@ -43,6 +44,7 @@ from .run_internal.items import (
     resolve_nested_history_owned_item_indexes,
     run_items_to_input_items,
 )
+from .run_internal.model_retry import _close_async_iterator
 from .run_internal.run_steps import (
     NextStepInterruption,
     ProcessedResponse,
@@ -1109,6 +1111,80 @@ class RunResultStreaming(RunResultBase):
                 if not task.done():
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def stream_text(self) -> AsyncGenerator[str, None]:
+        """Consume output text deltas through the starting agent's client transforms.
+
+        Use this instead of stream_events() for one run. Transforms leave final_output,
+        run items and session history unchanged. Close the iterator if you stop early.
+        """
+        try:
+            async with aclosing(self._text_stream()) as text:
+                async for chunk in text:
+                    yield chunk
+        except BaseException as error:
+            if not _is_error_data_redacted(error):
+                raise
+            # A redacted event error must not retain the result, transforms or last delta.
+            _detach_data_redacted_error_traceback(error)
+            self = text = chunk = cast(Any, None)
+            _raise_data_redacted_error(error)
+
+    async def _text_stream(self) -> AsyncGenerator[str, None]:
+        events = self.stream_events()
+        source_error: BaseException | None = None
+
+        def delivery_stopped() -> bool:
+            return source_error is not None or self._cancel_mode == "immediate"
+
+        async def deltas() -> AsyncIterator[str]:
+            nonlocal source_error
+            try:
+                async for event in events:
+                    if (
+                        event.type == "raw_response_event"
+                        and event.data.type == "response.output_text.delta"
+                    ):
+                        yield event.data.delta
+            except (Exception, asyncio.CancelledError) as error:
+                # A transform may catch this, but only the runner owns the terminal verdict.
+                source_error = error
+                raise
+
+        async def finish() -> None:
+            if not self.is_complete:
+                self.cancel()
+            # Even a transform that never read its input must drive stream_events cleanup.
+            async for _ in events:
+                pass
+
+        async with AsyncExitStack() as layers:
+            layers.push_async_callback(finish)
+            text = deltas()
+            layers.push_async_callback(_close_async_iterator, text)
+            try:
+                chain = _starting_agent_for_state(self)._plugins
+                if chain is not None:
+                    for plugin in chain.plugins:
+                        if plugin.transform_text is not None:
+                            transformed = plugin.transform_text(text)
+                            if transformed is not text:
+                                layers.push_async_callback(_close_async_iterator, transformed)
+                            text = transformed
+                while not delivery_stopped():
+                    chunk = await anext(text, None)
+                    if chunk is None or delivery_stopped():
+                        break
+                    yield chunk
+                if source_error is not None:
+                    raise source_error
+            except (Exception, asyncio.CancelledError) as error:
+                # Preserve the primary failure if another layer also fails during cleanup.
+                with suppress(Exception, asyncio.CancelledError):
+                    await layers.aclose()
+                if source_error is not None and source_error is not error:
+                    raise source_error from None
+                raise
 
     async def stream_events(self) -> AsyncIterator[StreamEvent]:
         """Stream deltas for new items as they are generated. We're using the types from the

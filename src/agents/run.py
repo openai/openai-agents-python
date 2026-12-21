@@ -108,7 +108,11 @@ from .run_internal.error_handlers import (
     build_run_error_data,
     resolve_run_error_handler_result,
 )
-from .run_internal.guardrails import input_guardrail_tool_gate_scope, track_input_guardrail_task
+from .run_internal.guardrails import (
+    input_guardrail_tool_gate_scope,
+    track_input_guardrail_task,
+    wait_for_plugin_work,
+)
 from .run_internal.items import (
     copy_input_items,
     ensure_nested_history_run_item_occurrence_key,
@@ -1839,6 +1843,7 @@ class AgentRunner:
                                 preserve_tool_task_cancellation(
                                     run_single_turn(
                                         bindings=current_bindings,
+                                        turn=current_turn,
                                         original_input=original_input,
                                         generated_items=items_for_model,
                                         hooks=hooks,
@@ -1885,7 +1890,10 @@ class AgentRunner:
                                     try:
                                         # Waiting on the future separates cancellation of this
                                         # runner from a cancelled child reported by result().
-                                        await asyncio.wait((guardrail_model_future,))
+                                        if current_agent._plugins is None:
+                                            await asyncio.wait((guardrail_model_future,))
+                                        else:
+                                            await wait_for_plugin_work(guardrail_model_future)
                                     except asyncio.CancelledError:
                                         parent_cancelled = True
                                         raise
@@ -1958,6 +1966,7 @@ class AgentRunner:
                         else:
                             turn_result = await run_single_turn(
                                 bindings=current_bindings,
+                                turn=current_turn,
                                 original_input=original_input,
                                 generated_items=items_for_model,
                                 hooks=hooks,
@@ -3007,7 +3016,7 @@ class AgentRunner:
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
                 agent_tool_configuration_run(configuration_agent),
-                input_guardrail_tool_gate_scope(),
+                input_guardrail_tool_gate_scope(stream=streamed_result),
                 track_span_usage(),
             ):
                 await start_streaming(

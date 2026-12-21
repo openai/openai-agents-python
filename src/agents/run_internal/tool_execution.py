@@ -76,6 +76,7 @@ from ..items import (
 )
 from ..logger import log_tool_action_error as _log_tool_action_error, logger
 from ..model_settings import ModelSettings
+from ..plugins import Plugin, ToolCall, ToolResult, _is_local_function
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import RunContextWrapper
 from ..tool import (
@@ -93,6 +94,7 @@ from ..tool import (
     ToolOrigin,
     _computer_tool_uses_run_scoped_initializer,
     _consume_function_tool_default_failure,
+    _FunctionToolInvocationResult,
     _invoke_function_tool_with_metadata,
     _is_programmatic_tool_call,
     default_tool_error_function,
@@ -123,6 +125,7 @@ from .guardrails import (
     cancel_tools_on_input_guardrail_rejection,
     input_guardrail_rejection,
     raise_if_input_guardrail_rejected,
+    raise_if_plugin_stopped,
 )
 from .items import (
     REJECTION_MESSAGE,
@@ -2307,6 +2310,58 @@ class _FunctionToolBatchExecutor:
         if self.tool_output_committer is not None:
             self.tool_output_committer(item)
 
+    async def _invoke_with_tool_plugins(
+        self,
+        outer_task: asyncio.Task[Any] | None,
+        plugins: tuple[Plugin, ...],
+        call: ToolCall,
+        invoke: Callable[[], Awaitable[_FunctionToolInvocationResult]],
+    ) -> _FunctionToolInvocationResult:
+        """Run one chain per authorized call, with the first wrapper outermost."""
+        wrappers = (plugin for plugin in plugins if plugin.wrap_tool is not None)
+        owner = asyncio.current_task()
+        original: ToolResult | None = None
+
+        async def dispatch() -> ToolResult:
+            nonlocal original
+            # A wrapper may return after catching cancellation. The batch still owns the stop.
+            raise_if_plugin_stopped()
+            if outer_task in self.teardown_cancelled_tasks:
+                raise asyncio.CancelledError
+            plugin = next(wrappers, None)
+            if plugin is None:
+                invocation = await invoke()
+                original = ToolResult(invocation.output, invocation.is_sdk_generated_error)
+                return original
+
+            available = True
+
+            async def call_next() -> ToolResult:
+                nonlocal available
+                if not available or asyncio.current_task() is not owner:
+                    raise UserError(
+                        f"Plugin {plugin.name!r} can await call_next once in its own task"
+                    )
+                available = False
+                return await dispatch()
+
+            try:
+                assert plugin.wrap_tool is not None
+                result = await plugin.wrap_tool(call, call_next)
+                if not isinstance(result, ToolResult):
+                    raise UserError(
+                        f"Plugin {plugin.name!r} must return a ToolResult from wrap_tool"
+                    )
+                return result
+            finally:
+                available = False
+
+        result = await dispatch()
+        # Only the original SDK error can bypass the tool's output schema.
+        return _FunctionToolInvocationResult(
+            result.value, is_sdk_generated_error=result is original and result.is_error
+        )
+
     async def _invoke_tool_and_run_post_invoke(
         self,
         *,
@@ -2332,19 +2387,38 @@ class _FunctionToolBatchExecutor:
                 )
                 task_state.in_post_invoke_phase = not _questions_to_offer(nested)
 
-        try:
-            invocation_result = await _invoke_function_tool_with_metadata(
+        def invoke() -> Awaitable[_FunctionToolInvocationResult]:
+            return _invoke_function_tool_with_metadata(
                 function_tool=func_tool,
                 context=tool_context,
                 arguments=tool_call.arguments,
                 producer=_tool_producer(),
                 on_timed_return=begin_settlement,
             )
+
+        try:
+            chain = self.public_agent._plugins
+            if chain is not None and _is_local_function(func_tool):
+                call = ToolCall(
+                    name=func_tool.name,
+                    arguments=tool_call.arguments,
+                    context=tool_context.context,
+                    agent_name=self.public_agent.name,
+                    call_id=tool_call.call_id,
+                    namespace=tool_context.tool_namespace,
+                )
+                invocation_result = await self._invoke_with_tool_plugins(
+                    outer_task, chain.plugins, call, invoke
+                )
+            else:
+                invocation_result = await invoke()
             real_result = invocation_result.output
             bypass_output_schema = invocation_result.is_sdk_generated_error
         except asyncio.CancelledError as e:
             if outer_task in self.teardown_cancelled_tasks or _recovery_stopped():
                 raise
+            if chain is not None and _is_local_function(func_tool):
+                raise_if_plugin_stopped()
 
             with _tool_producer():
                 result = await maybe_invoke_function_tool_failure_error_function(

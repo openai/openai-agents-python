@@ -383,6 +383,10 @@
         "VercelSandboxSessionState": "vercel"
       }
     },
+    "agents.plugins": {
+      "optional_bindings": {},
+      "optional_exports": {}
+    },
     "agents.realtime.testing": {
       "optional_bindings": {},
       "optional_exports": {}

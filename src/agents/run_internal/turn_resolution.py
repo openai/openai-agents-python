@@ -225,7 +225,7 @@ from .tool_planning import (
     _select_function_tool_runs_for_resume,
     _validate_unresolved_function_calls,
 )
-from .turn_preparation import get_all_tools, get_handoffs, get_output_schema
+from .turn_preparation import get_all_tools, get_handoffs, get_output_schema, tool_collision_policy
 
 _DEFAULT_NEST_HANDOFF_HISTORY = nest_handoff_history
 
@@ -2511,7 +2511,7 @@ async def resolve_interrupted_turn(
     resolved_tools, resolved_handoffs = resolve_tool_name_collisions(
         current_tool_inventory,
         available_handoffs,
-        collision_policy=run_config.tool_name_collision_policy,
+        collision_policy=tool_collision_policy(public_agent, run_config),
     )
     configured_native_tools = tuple(
         tool
