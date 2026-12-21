@@ -1987,7 +1987,7 @@
 </span><span id="__span-0-76"><a id="__codelineno-0-76" name="__codelineno-0-76"></a><span class="sd">            use_responses_websocket: Whether to use websocket transport for the OpenAI responses</span>
 </span><span id="__span-0-77"><a id="__codelineno-0-77" name="__codelineno-0-77"></a><span class="sd">                API.</span>
 </span><span id="__span-0-78"><a id="__codelineno-0-78" name="__codelineno-0-78"></a><span class="sd">            strict_feature_validation: Whether Chat Completions models should raise a UserError</span>
-</span><span id="__span-0-79"><a id="__codelineno-0-79" name="__codelineno-0-79"></a><span class="sd">                when callers pass Responses-only features such as previous_response_id,</span>
+</span><span id="__span-0-79"><a id="__codelineno-0-79" name="__codelineno-0-79"></a><span class="sd">                when callers pass unsupported features such as previous_response_id,</span>
 </span><span id="__span-0-80"><a id="__codelineno-0-80" name="__codelineno-0-80"></a><span class="sd">                conversation_id, prompt, or non-text-only tool outputs. Defaults to False, which</span>
 </span><span id="__span-0-81"><a id="__codelineno-0-81" name="__codelineno-0-81"></a><span class="sd">                preserves the default compatibility behavior.</span>
 </span><span id="__span-0-82"><a id="__codelineno-0-82" name="__codelineno-0-82"></a><span class="sd">            agent_registration: Optional agent registration configuration.</span>
@@ -2420,7 +2420,7 @@ API.</p>
             <td>
               <div class="doc-md-description">
                 <p>Whether Chat Completions models should raise a UserError
-when callers pass Responses-only features such as previous_response_id,
+when callers pass unsupported features such as previous_response_id,
 conversation_id, prompt, or non-text-only tool outputs. Defaults to False, which
 preserves the default compatibility behavior.</p>
               </div>
@@ -2604,7 +2604,7 @@ chunk semantics are not reliable enough for incremental processing.</p>
 </span><span id="__span-0-76"><a id="__codelineno-0-76" name="__codelineno-0-76"></a><span class="sd">        use_responses_websocket: Whether to use websocket transport for the OpenAI responses</span>
 </span><span id="__span-0-77"><a id="__codelineno-0-77" name="__codelineno-0-77"></a><span class="sd">            API.</span>
 </span><span id="__span-0-78"><a id="__codelineno-0-78" name="__codelineno-0-78"></a><span class="sd">        strict_feature_validation: Whether Chat Completions models should raise a UserError</span>
-</span><span id="__span-0-79"><a id="__codelineno-0-79" name="__codelineno-0-79"></a><span class="sd">            when callers pass Responses-only features such as previous_response_id,</span>
+</span><span id="__span-0-79"><a id="__codelineno-0-79" name="__codelineno-0-79"></a><span class="sd">            when callers pass unsupported features such as previous_response_id,</span>
 </span><span id="__span-0-80"><a id="__codelineno-0-80" name="__codelineno-0-80"></a><span class="sd">            conversation_id, prompt, or non-text-only tool outputs. Defaults to False, which</span>
 </span><span id="__span-0-81"><a id="__codelineno-0-81" name="__codelineno-0-81"></a><span class="sd">            preserves the default compatibility behavior.</span>
 </span><span id="__span-0-82"><a id="__codelineno-0-82" name="__codelineno-0-82"></a><span class="sd">        agent_registration: Optional agent registration configuration.</span>

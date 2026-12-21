@@ -798,6 +798,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#complete-tool-calls-in-a-custom-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Complete tool calls in a custom model
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#low-level-websocket-tuning" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5021,6 +5032,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#complete-tool-calls-in-a-custom-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Complete tool calls in a custom model
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#low-level-websocket-tuning" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5204,6 +5226,19 @@
 <li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio"><code>examples/realtime/twilio</code></a></li>
 </ul>
 <p>Use this path when your server owns the audio pipeline, tool execution, approval flow, and history handling.</p>
+<h3 id="complete-tool-calls-in-a-custom-model">Complete tool calls in a custom model</h3>
+<p>If your custom model uses <code>OpenAIRealtimeWebSocketModel</code> to send tool outputs, set both IDs when you emit a <a class="autorefs autorefs-internal" title="RealtimeModelToolCallEvent
+
+
+  
+      dataclass
+  " href="../../ref/realtime/model_events/#agents.realtime.model_events.RealtimeModelToolCallEvent"><code>RealtimeModelToolCallEvent</code></a>.</p>
+<ul>
+<li>Set <code>id</code> to the <code>item_id</code> of the <code>in_progress</code> tool call you previously emitted in a <code>RealtimeModelItemUpdatedEvent</code>. <code>RealtimeSession</code> uses this item ID to replace the pending item with the completed item and its output. You can see the result in the <code>history_updated</code> event.</li>
+<li>Set <code>call_id</code> to the function call ID. The WebSocket model sends this value as <code>call_id</code> in the <code>function_call_output</code> item.</li>
+</ul>
+<p>If your gateway uses one ID for both purposes, set both fields to that value. Omitting <code>id</code> can leave the original item <code>in_progress</code> even after the model sends the output. This applies to both automatic and manually approved calls.</p>
+<p>A custom <code>RealtimeModel</code> that manages its own history updates can omit <code>id</code> if it tracks the pending item separately. To update the session history, emit the completed item with the same <code>item_id</code>.</p>
 <h3 id="low-level-websocket-tuning">Low-level WebSocket tuning</h3>
 <p>Pass <code>transport_config</code> to <code>OpenAIRealtimeWebSocketModel</code> when you need to tune the underlying server-side WebSocket connection:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.realtime</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
