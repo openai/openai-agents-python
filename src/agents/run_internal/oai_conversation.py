@@ -450,13 +450,9 @@ class OpenAIServerConversationTracker:
         withheld = {id(item) for item in self.remaining_initial_input}
         if in_flight:
             # Until a reply arrives, recover only occurrences absent from this request.
-            prepared = {id(source) for _, source, _ in self.prepared_item_sources.values()}
-            for item, source, _ in self.delivered_item_sources.values():
-                if id(source) not in prepared and item.get("type") == "mcp_approval_response":
-                    # A hook created an approval without a source. Any omitted task
-                    # item could have authorized it, so do not replay the task.
-                    return {}
-                withheld.discard(id(source))
+            withheld.difference_update(
+                id(source) for _, source, _ in self.delivered_item_sources.values()
+            )
         return {
             index: item for index, item in enumerate(self._steered_original) if id(item) in withheld
         }
@@ -551,6 +547,26 @@ class OpenAIServerConversationTracker:
             groups = [key for key, _ in groupby(possible) if key is not None]
             if len(groups) != len(set(groups)):
                 raise UserError(error)
+        if not self.tracking_steered_task:
+            return sources
+        decisions = [
+            index
+            for index, item in enumerate(items)
+            if sources[index] is None and item.get("type") == "mcp_approval_response"
+        ]
+        if decisions:
+            omitted = [
+                item
+                for item in self.withheld_original().values()
+                if (id(item), None) not in matched
+            ]
+            if omitted:
+                if len(omitted) != 1 or len(decisions) != 1:
+                    raise UserError(error)
+                # A filter may replace a task with a new approval object. Retire
+                # that source on send so continuation cannot issue the grant again.
+                # validate_approval_sources still checks permission independently.
+                sources[decisions[0]] = (omitted[0], None)
         return sources
 
     def snapshot_delivery(

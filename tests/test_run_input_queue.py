@@ -3277,6 +3277,72 @@ async def test_replacement_timeout_keeps_only_omitted_originals(send_approval: b
     assert sent[1]["input"] == [task, correction]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["progress", "pause", "ambiguous"])
+async def test_confirmed_replacement_cannot_forward_the_same_approval_again(mode: str) -> None:
+    updates = RunInputQueue()
+    pause = mode == "pause"
+    approval: TResponseInputItem = {
+        "type": "mcp_approval_response",
+        "approval_request_id": "req",
+        "approve": True,
+    }
+    accepted = (
+        ModelStep(response_id="accepted", checkpoint_reason="pause")
+        if pause
+        else ModelStep(response_id="accepted", end_turn=False)
+    )
+    model = ScriptedModel([accepted, [get_text_message("Done")]])
+    agent = Agent(name="Worker", model=model)
+
+    class Forward(RunHooks[None]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[None],
+            agent: Agent[None],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            if not model.calls and input_items[-1].get("content") == "Approve":
+                updates.steer("Report")
+            elif mode == "ambiguous":
+                input_items[:] = [approval.copy(), input_items[-1]]
+            elif input_items and input_items[0].get("content") == "Approve":
+                input_items[0] = approval.copy()
+
+    hooks = Forward()
+    if mode == "ambiguous":
+        task: list[TResponseInputItem] = [
+            {"role": "user", "content": text} for text in ("Check", "Approve")
+        ]
+        failed = Runner.run_streamed(
+            agent,
+            task,
+            hooks=hooks,
+            previous_response_id="seed",
+            run_config=RunConfig(input_queue=updates),
+            max_turns=1,
+        )
+        with pytest.raises(UserError, match="cannot safely associate"):
+            async for _ in failed.stream_events():
+                pass
+        assert not model.calls
+        saved = await RunState.from_string(agent, failed.to_state().to_string())
+        assert saved.has_remaining_turns
+        assert saved.pending_input == [*task, {"role": "user", "content": "Report"}]
+        return
+    result = await _run(agent, updates, pause, "Approve", hooks=hooks, previous_response_id="seed")
+    if pause:
+        state = await RunState.from_string(agent, result.to_state().to_string())
+        assert not state.pending_input
+        result = await _run(agent, updates, False, state, hooks=hooks)
+    assert result.final_output == "Done"
+    assert [call.input for call in model.calls] == [
+        [approval, {"role": "user", "content": "Report"}],
+        [],
+    ]
+
+
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["direct", "task", "correction", "appended"])
