@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Coroutine
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from unittest.mock import Mock
 
 import httpx2
@@ -2631,6 +2631,86 @@ async def test_lost_first_reply_does_not_resend_a_hosted_approval(live: bool) ->
     assert result.final_output == "Done"
     pending = [{"role": "user", "content": "Then report"}] if live else []
     assert sent == [[approval, *pending], pending, pending]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("withheld", [False, True], ids=["rewritten", "withheld"])
+async def test_lost_reply_after_a_rejected_correction_does_not_repeat_approval(
+    stream: bool, withheld: bool
+) -> None:
+    from agents.run import CallModelData, ModelInputData
+
+    approval: TResponseInputItem = {
+        "type": "mcp_approval_response",
+        "approval_request_id": "req",
+        "approve": True,
+    }
+    task: TResponseInputItem = {"role": "user", "content": "Task"}
+    updates = RunInputQueue()
+    sent: list[list[TResponseInputItem]] = []
+
+    @input_guardrail(run_in_parallel=False)
+    def guard(
+        context: RunContextWrapper[Any], agent: Agent[Any], data: str | list[TResponseInputItem]
+    ) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered="Reject" in str(data))
+
+    def forward(data: CallModelData[Any]) -> ModelInputData:
+        items = data.model_data.input
+        ready = {"role": "user", "content": "Go"} in items
+        if withheld and not ready:
+            items = [item for item in items if item != approval]
+        elif not withheld and ready and items[0] == task:
+            item = cast(dict[str, Any], items[0])
+            item.clear()
+            item.update(approval)
+        return ModelInputData(input=items, instructions=data.model_data.instructions)
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content)["input"])
+        raise httpx2.ReadTimeout("Lost reply", request=request)
+
+    async with AsyncOpenAI(
+        api_key="offline",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle)),
+    ) as client:
+        agent = Agent(
+            name="Worker", model=OpenAIResponsesModel("offline", client), input_guardrails=[guard]
+        )
+        config = RunConfig(input_queue=updates, call_model_input_filter=forward)
+        failed = Runner.run_streamed(
+            agent,
+            [task, approval] if withheld else [task],
+            previous_response_id="resp_parent",
+            run_config=config,
+        )
+        updates.steer("Reject")
+        with pytest.raises(InputGuardrailTripwireTriggered):
+            async for _ in failed.stream_events():
+                pass
+        assert not sent and updates.take_pending_input() == ["Reject"]
+        updates.add_input("Go")
+        if withheld:
+            with pytest.raises(UserError, match="hosted approval"):
+                failed.to_state()
+            assert not sent
+            return
+        state = await RunState.from_string(agent, failed.to_state().to_string())
+        for _ in range(2):
+            with pytest.raises(UserError, match="hosted approval"):
+                if stream:
+                    failed = Runner.run_streamed(agent, state, run_config=config)
+                    async for _event in failed.stream_events():
+                        pass
+                else:
+                    await Runner.run(agent, state, run_config=config)
+            state = await RunState.from_string(
+                agent, (failed.to_state() if stream else state).to_string()
+            )
+        assert not sent
 
 
 @pytest.mark.asyncio

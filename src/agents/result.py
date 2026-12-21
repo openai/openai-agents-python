@@ -19,6 +19,7 @@ from .exceptions import (
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
     RunErrorDetails,
+    UserError,
     _await_data_redacted_error_boundary,
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
@@ -1518,7 +1519,12 @@ class RunResultStreaming(RunResultBase):
         if self._steered_initial_input and state.has_remaining_turns:
             # Server-backed resumes treat original input as sent. Only an explicit steer
             # before the next dispatch tells us to stage the task for delivery again.
-            state._pending_input[:0] = ItemHelpers.input_to_new_input_list(state._original_input)
+            initial_input = ItemHelpers.input_to_new_input_list(state._original_input)
+            if any(item.get("type") == "mcp_approval_response" for item in initial_input):
+                raise UserError(
+                    "Cannot recover a task containing a hosted approval. Review it again."
+                )
+            state._pending_input[:0] = initial_input
             state._original_input = []
         if self._live_output_unverified and self._state is not None:
             # The stream can expose a candidate before its guardrails finish. A detached

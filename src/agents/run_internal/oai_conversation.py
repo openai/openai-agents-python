@@ -199,6 +199,7 @@ class OpenAIServerConversationTracker:
 
     # Only a fresh, unseeded chain can establish that its original input is still available.
     handoff_input_digest: str | None = field(default=None, init=False, repr=False)
+    _recovering_pending_task: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         """Log initial tracker state to make conversation resume behavior debuggable."""
@@ -535,6 +536,20 @@ class OpenAIServerConversationTracker:
                 "copy, or omit the pending item."
             )
 
+    def validate_recovered_approvals(self, items: Sequence[TResponseInputItem]) -> None:
+        if not self._recovering_pending_task:
+            return
+        # Pending tasks survive a lost reply. Only an independent tool result
+        # can authorize remote work, even if a filter rewrites a task in place.
+        for item in items:
+            if item.get("type") != "mcp_approval_response":
+                continue
+            key = _tool_result_key(item)
+            if key is None or self.prepared_tool_results.get(key) != item:
+                raise UserError(
+                    "Cannot turn a recovered task into a hosted approval. Review it again."
+                )
+
     def rewind_input(self, items: Sequence[TResponseInputItem]) -> None:
         """Rewind previously marked inputs so they can be resent."""
         if not items:
@@ -687,6 +702,11 @@ class OpenAIServerConversationTracker:
                 source_item, input_id = prepared_source
                 self._register_prepared_item_source(item, source_item, input_id=input_id)
 
+        self._recovering_pending_task = (
+            self.primed_from_state
+            and original_input == []
+            and any(source[2] is not None for source in self.prepared_item_sources.values())
+        )
         return prepared_initial_items + filtered_generated_items
 
     def _register_prepared_item_source(

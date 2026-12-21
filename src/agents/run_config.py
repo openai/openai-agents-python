@@ -427,7 +427,8 @@ class RunInputQueue:
 
         If steering interrupted the first request in a stored response chain,
         ``state.pending_input`` may contain the original task. Keep it there when
-        you replace the rejected message.
+        you replace the rejected message. The runner can't restore a hosted tool
+        approval this way. Review the action again before you authorize it.
 
         To transfer messages to a paused ``RunState`` instead, call ``state.add_input(text)``
         for each returned string. Keep the list until you save the state.

@@ -3038,10 +3038,13 @@ def _model_attempt_input(
     settings: ModelSettings,
     on_model_dispatch: Callable[[], None] | None,
     turn_steering: _TurnSteering | None,
+    tracker: OpenAIServerConversationTracker | None,
 ) -> list[TResponseInputItem]:
     """Validate the actual request after hooks, including on retries."""
     items = items if isinstance(items, list) else list(items)
     validate_run_settings(settings, items)
+    if tracker is not None:
+        tracker.validate_recovered_approvals(items)
     if turn_steering is not None:
         on_model_dispatch = turn_steering.dispatch
     if on_model_dispatch is not None:
@@ -3380,7 +3383,12 @@ async def run_single_turn_streamed(
         return model.stream_response(
             filtered.instructions,
             _model_attempt_input(
-                model, filtered.input, model_settings, on_model_dispatch, turn_steering
+                model,
+                filtered.input,
+                model_settings,
+                on_model_dispatch,
+                turn_steering,
+                server_conversation_tracker,
             ),
             model_settings,
             all_tools,
@@ -3912,7 +3920,12 @@ async def get_new_response(
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
                 input=_model_attempt_input(
-                    model, filtered.input, model_settings, on_model_dispatch, turn_steering
+                    model,
+                    filtered.input,
+                    model_settings,
+                    on_model_dispatch,
+                    turn_steering,
+                    server_conversation_tracker,
                 ),
                 model_settings=model_settings,
                 tools=all_tools,
