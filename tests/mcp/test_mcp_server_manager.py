@@ -1739,6 +1739,7 @@ async def test_worker_emergency_cleanup_uses_the_cleanup_timeout() -> None:
     assert worker._task.cancelled()
     assert server.cleanup_started.is_set()
     assert server.cleanup_cancelled is True
+    assert isinstance(worker.cleanup_error, asyncio.TimeoutError)
 
 
 @pytest.mark.asyncio
