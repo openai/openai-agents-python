@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import re
+import shlex
 import uuid
 from pathlib import Path
 
@@ -1237,6 +1239,57 @@ async def test_rclone_nfs_server_honors_read_only_runtime_config() -> None:
             " --config /workspace/.sandbox-rclone-config/session/remote.conf --read-only &",
         ],
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [False, True])
+async def test_rclone_cleanup_targets_only_the_current_attachment(local: bool) -> None:
+    owner = _GeneratedConfigApplySession(session_id=uuid.uuid4())
+    peer = _GeneratedConfigApplySession(session_id=uuid.uuid4())
+    if local:
+        import sys
+
+        if sys.platform == "win32":
+            pytest.skip("UnixLocal requires a POSIX host.")
+        from agents.sandbox.sandboxes.unix_local import (
+            UnixLocalSandboxSession,
+            UnixLocalSandboxSessionState,
+        )
+
+        owner.state = UnixLocalSandboxSessionState(
+            manifest=owner.state.manifest,
+            snapshot=owner.state.snapshot,
+        )
+    pattern = RcloneMountPattern(remote_name="shared")
+    config = RcloneMountConfig(
+        remote_name="shared",
+        remote_path="bucket",
+        remote_kind="s3",
+        mount_type="s3_mount",
+        config_text="[shared]\ntype = s3\n",
+    )
+    path = Path("/workspace/data")
+    await pattern.apply(owner, path, config)
+    await pattern.apply(peer, path, config)
+
+    def launched_command(session: _GeneratedConfigApplySession) -> str:
+        command = session.exec_calls[-1]
+        if local:
+            command = UnixLocalSandboxSession._workspace_relative_command_parts(
+                command, Path("/workspace")
+            )
+        return " ".join(command)
+
+    owner_command = launched_command(owner)
+    peer_command = launched_command(peer)
+    await pattern.apply(owner, Path("/workspace/data-other"), config)
+    sibling_command = launched_command(owner)
+    await pattern.unapply(owner, path, config)
+    # Match the recorded process arguments without signalling any host process.
+    matcher = shlex.split(owner.exec_calls[-1][-1])[3]
+    assert re.search(matcher, owner_command)
+    assert not re.search(matcher, peer_command)
+    assert not re.search(matcher, sibling_command)
 
 
 @pytest.mark.asyncio
