@@ -46,12 +46,19 @@ def make_agent(model: Model | str, *, compact: bool = False) -> Agent[None]:
 
 
 def latest_deadline(result: RunResult | RunResultStreaming) -> ResponseReasoningDeadline | None:
-    # The service can acknowledge an update several turns before the next pause.
+    """Return the current deadline's update if compaction later reactivates it."""
+    latest = None
     for response in reversed(result.raw_responses):
         for item in reversed(response.output):
-            if isinstance(item, ResponseReasoningDeadline):
+            if not isinstance(item, ResponseReasoningDeadline):
+                continue
+            if latest is None:
+                latest = item
+            elif item.deadline != latest.deadline:
+                return latest
+            if item.reason == "updated":
                 return item
-    return None
+    return latest
 
 
 def stage_renewal(

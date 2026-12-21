@@ -1,7 +1,7 @@
 from typing import Any
 
 import pytest
-from openai.types.responses import ResponseReasoningDeadline
+from openai.types.responses import ResponseCompactionItem, ResponseReasoningDeadline
 
 from agents import (
     Agent,
@@ -170,6 +170,38 @@ async def test_renewals_respect_both_budgets(
     assert not state.pending_input
     assert len(model.calls) == 4
     assert [call.input.count(UPDATE) for call in model.calls[1:]] == [1, 1, 2]
+
+
+async def test_compaction_can_reactivate_a_confirmed_deadline_before_the_next_renewal() -> None:
+    confirmed = renewed(2)
+    reactivated = ResponseReasoningDeadline(
+        type="reasoning_deadline",
+        id="reactivated",
+        reason="activated",
+        deadline=confirmed.deadline,
+    )
+    model = ScriptedModel(
+        [
+            ModelStep(checkpoint_reason=EXPIRY),
+            ModelStep(output=[confirmed], end_turn=False),
+            ModelStep(
+                output=[
+                    ResponseCompactionItem(
+                        type="compaction", id="compact", encrypted_content="synthetic"
+                    ),
+                    reactivated,
+                ],
+                end_turn=False,
+            ),
+            ModelStep(checkpoint_reason=EXPIRY),
+            [renewed(3), assistant_message("Shortfall: 30.")],
+        ]
+    )
+    result = await main(make_agent(model, compact=True), max_turns=5, max_renewals=2)
+
+    assert result.final_output == "Shortfall: 30."
+    assert result.checkpoint_reason is None
+    assert model.calls[1].input[-1] == model.calls[4].input[-1] == UPDATE
 
 
 async def test_progress_on_the_last_turn_after_renewal_raises_max_turns_exceeded() -> None:
