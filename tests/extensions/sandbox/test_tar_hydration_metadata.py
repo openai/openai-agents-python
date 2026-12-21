@@ -20,8 +20,9 @@ from tests.test_responses import get_final_output_message
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend", ["e2b", "daytona"])
-async def test_resume_activates_capability_added_mount_once(
-    backend: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("change", ["add", "source", "access"])
+async def test_resume_capability_mount_changes(
+    backend: str, change: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Use the provider reconnect doubles and observe activation without starting a FUSE process.
     activated: list[Path] = []
@@ -39,6 +40,12 @@ async def test_resume_activates_capability_added_mount_once(
 
     class Update(Capability):
         def process_manifest(self, manifest: Manifest) -> Manifest:
+            existing = manifest.entries["existing"]
+            assert isinstance(existing, S3Mount)
+            if change == "source":
+                existing.bucket = "other"
+            elif change == "access":
+                existing.read_only = False
             tmp = manifest.entries["tmp"]
             assert isinstance(tmp, Dir)
             tmp.children["new"] = mount.model_copy(deep=True)
@@ -53,6 +60,14 @@ async def test_resume_activates_capability_added_mount_once(
             model=ScriptedModel([[get_final_output_message("done")]]),
         )
         config = RunConfig(sandbox=SandboxRunConfig(client=client, session_state=state))
+        if change != "add":
+            resume = AsyncMock(wraps=client.resume)
+            monkeypatch.setattr(client, "resume", resume)
+            with pytest.raises(ValueError, match="existing mount"):
+                await Runner.run(agent, "go", run_config=config)
+            resume.assert_not_awaited()
+            assert not activated
+            return
         await Runner.run(agent, "go", run_config=config)
         assert activated == [Path("/workspace/tmp/new")]
 

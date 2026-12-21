@@ -1786,6 +1786,41 @@ async def test_e2b_image_replacing_connected_backend_reapplies_mount(
 
 
 @pytest.mark.asyncio
+async def test_e2b_direct_image_hydration_reconnect_activates_missing_mount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Reconnect to the actual replacement double with an existing root and no live FUSE helper.
+    events: list[tuple[str, str]] = []
+    session, _ = _session(workspace_root_ready=True)
+    session.state.manifest = Manifest(
+        entries={"data": _RecordingMount(ephemeral=False).bind_events(events)}
+    )
+    replacement = _FakeE2BSandbox()
+    replacement.sandbox_id = "sb-replacement"
+    replacement.commands.exec_root_ready = True
+
+    class Factory:
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            return replacement
+
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            assert sandbox_id == replacement.sandbox_id
+            return replacement
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    await session.hydrate_workspace(
+        io.BytesIO(e2b_module._encode_e2b_snapshot_ref(snapshot_id="snap-123"))
+    )
+    assert not session.state.workspace_root_ready
+    resumed = await E2BSandboxClient().resume(session.state)
+    await resumed.start()
+    assert events == [("mount", "/workspace/data")]
+    assert resumed.state.workspace_root_ready
+
+
+@pytest.mark.asyncio
 async def test_e2b_hydrate_workspace_native_snapshot_recreates_from_snapshot_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

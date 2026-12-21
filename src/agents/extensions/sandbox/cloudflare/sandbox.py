@@ -1482,13 +1482,28 @@ class CloudflareSandboxSession(BaseSandboxSession):
                         },
                         retryable=_cloudflare_retryability_for_status(resp.status),
                     )
-                return io.BytesIO(self._decode_streamed_payload(await resp.read()))
+                payload = self._decode_streamed_payload(await resp.read())
+                protected = self._mount_relpaths_within_workspace()
+                if protected:
+                    # Detaching a bucket may expose older files hidden under its mountpoint.
+                    payload, _ = self._prepare_workspace_archive(payload, protected)
+                return io.BytesIO(payload)
         except WorkspaceArchiveReadError:
             raise
         except aiohttp.ClientError as e:
             raise WorkspaceArchiveReadError(path=root, cause=e) from e
         except Exception as e:
             raise WorkspaceArchiveReadError(path=root, cause=e) from e
+
+    @staticmethod
+    def _prepare_workspace_archive(payload: bytes, protected: set[Path]) -> tuple[bytes, bool]:
+        validate_tar_bytes(payload, allow_external_symlink_targets=False)
+        # A detached bucket can leave a directory header, but never accept files beneath it.
+        prepared = prepare_tar_bytes_for_hydration(payload, omit_directories=protected)
+        extract = not protected or validate_workspace_tar_for_extraction(
+            prepared, protected=protected
+        )
+        return prepared, extract
 
     async def _hydrate_workspace_via_http(
         self, data: io.IOBase, *, clear_before_post: bool = False
@@ -1500,16 +1515,10 @@ class CloudflareSandboxSession(BaseSandboxSession):
         if not isinstance(raw, bytes | bytearray):
             raise WorkspaceArchiveWriteError(path=root, context={"reason": "non_bytes_payload"})
 
-        payload = bytes(raw)
         try:
-            validate_tar_bytes(payload, allow_external_symlink_targets=False)
-            # A detached bucket may leave an empty mountpoint in the worker archive.
-            # Strip only its directory header and validate the exact bytes sent on every retry.
             protected = self._mount_relpaths_within_workspace()
-            payload = prepare_tar_bytes_for_hydration(payload, omit_directories=protected)
-            if protected and not validate_workspace_tar_for_extraction(
-                payload, protected=protected
-            ):
+            payload, extract = self._prepare_workspace_archive(bytes(raw), protected)
+            if not extract:
                 return
         except UnsafeTarMemberError as e:
             raise WorkspaceArchiveWriteError(

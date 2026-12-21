@@ -1635,7 +1635,9 @@ class E2BSandboxSession(BaseSandboxSession):
                 )
                 self._sandbox = _as_sandbox_api(sandbox)
                 self.state.sandbox_id = str(_sandbox_id(sandbox))
-                # The image replaced the connected backend and its live mount helpers.
+                # The image has a usable root, but a reconnect must rebuild its live helpers.
+                if self.state.manifest.mount_targets():
+                    self.state.workspace_root_ready = False
                 self._set_start_state_preserved(
                     False, system=self._system_state_preserved_on_start()
                 )

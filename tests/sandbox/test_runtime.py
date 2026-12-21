@@ -4742,7 +4742,8 @@ async def test_session_manager_rebinds_persisted_path_grants_from_current_manife
 
 
 @pytest.mark.asyncio
-async def test_session_manager_rebinds_redacted_external_mount_authority() -> None:
+@pytest.mark.parametrize("update", ["none", "reinstall", "replace"])
+async def test_session_manager_rebinds_redacted_external_mount_authority(update: str) -> None:
     trusted_manifest = Manifest(
         entries={
             "data": S3Mount(
@@ -4794,10 +4795,31 @@ async def test_session_manager_rebinds_redacted_external_mount_authority() -> No
         run_state=run_state,
     )
 
+    class RestoreVolume(Capability):
+        def process_manifest(self, manifest: Manifest) -> Manifest:
+            source = trusted_manifest.entries["data"]
+            assert isinstance(source, S3Mount)
+            volume = source.model_copy(deep=True)
+            if update == "replace":
+                volume.bucket = "different-bucket"
+            manifest.entries["data"] = volume
+            return manifest
+
+    capabilities: list[Capability] = (
+        [] if update == "none" else [RestoreVolume(type="restore-volume")]
+    )
     manager.acquire_agent(agent)
+    if update == "replace":
+        with pytest.raises(RuntimeError, match="protected mount configuration"):
+            await manager.ensure_session(
+                agent=agent, capabilities=capabilities, is_resumed_state=True
+            )
+        assert client.resume_state is None
+        return
+
     await manager.ensure_session(
         agent=agent,
-        capabilities=[],
+        capabilities=capabilities,
         is_resumed_state=True,
     )
 

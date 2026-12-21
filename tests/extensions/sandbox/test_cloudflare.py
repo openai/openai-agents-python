@@ -44,7 +44,7 @@ from agents.sandbox.errors import (
 from agents.sandbox.manifest import Environment, Manifest
 from agents.sandbox.session.dependencies import Dependencies
 from agents.sandbox.session.pty_types import PTY_PROCESSES_MAX, allocate_pty_process_id
-from agents.sandbox.snapshot import NoopSnapshot, SnapshotBase
+from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot, SnapshotBase
 from agents.sandbox.types import ExecResult
 from agents.sandbox.workspace_paths import SandboxPathGrant, WorkspacePathPolicy
 
@@ -1190,11 +1190,12 @@ async def test_cloudflare_persist_does_not_retry_documented_fail_fast_500() -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("key", ["data", "data,logs"])
 async def test_cloudflare_persist_unmounts_and_remounts_ephemeral_bucket_mounts(key: str) -> None:
+    archive = _valid_tar_bytes()
     fake_http = _FakeHttp(
         {
             "POST /mount": _FakeResponse(status=200, json_body={"ok": True}),
             "POST /unmount": _FakeResponse(status=200, json_body={"ok": True}),
-            "POST /persist": _FakeResponse(status=200, raw_body=b"fake-tar"),
+            "POST /persist": _FakeResponse(status=200, raw_body=archive),
         }
     )
     manifest = Manifest(
@@ -1214,7 +1215,7 @@ async def test_cloudflare_persist_unmounts_and_remounts_ephemeral_bucket_mounts(
     if key == "data,logs":
         assert fake_http.calls[1]["params"]["excludes"] == "scratch"
 
-    assert persisted.read() == b"fake-tar"
+    assert persisted.read() == archive
     assert [call["url"].split("/")[-1] for call in fake_http.calls] == [
         "unmount",
         "persist",
@@ -1260,6 +1261,43 @@ async def test_cloudflare_round_trip_omits_empty_detached_mountpoint() -> None:
         assert sent.getmember("./local").mode == 0o755
         content = sent.extractfile("./local")
         assert content is not None and content.read() == b"keep"
+
+
+@pytest.mark.asyncio
+async def test_cloudflare_capture_preserves_last_good_snapshot_on_mount_overlap(
+    tmp_path: Path,
+) -> None:
+    # The worker can reveal an old file while a comma-named mount is detached.
+    http = _FakeHttp(
+        {
+            "POST /mount": _FakeResponse(status=200, json_body={"ok": True}),
+            "POST /unmount": _FakeResponse(status=200, json_body={"ok": True}),
+            "POST /persist": _FakeResponse(status=200, raw_body=_valid_tar_bytes("data,logs/old")),
+        }
+    )
+    manifest = Manifest(
+        entries={
+            "data,logs": S3Mount(
+                bucket="bucket", ephemeral=False, mount_strategy=CloudflareBucketMountStrategy()
+            )
+        }
+    )
+    session = _make_session(state=_make_state(manifest=manifest), fake_http=http)
+    snapshot = LocalSnapshot(id="previous", base_path=tmp_path)
+    session.state.snapshot = snapshot
+    previous = _valid_tar_bytes("keep")
+    await snapshot.persist(io.BytesIO(previous))
+
+    with pytest.raises(WorkspaceArchiveReadError):
+        await session.stop()
+
+    with await snapshot.restore() as archive:
+        assert archive.read() == previous
+    assert [call["url"].split("/")[-1] for call in http.calls][-3:] == [
+        "unmount",
+        "persist",
+        "mount",
+    ]
 
 
 @pytest.mark.asyncio
@@ -1709,7 +1747,7 @@ async def test_cloudflare_direct_persistence_redacts_protected_remount_failure(
     fake_http = _FakeHttp(
         {
             "POST /unmount": _FakeResponse(status=200, json_body={"ok": True}),
-            "POST /persist": _FakeResponse(status=200, raw_body=b"fake-tar"),
+            "POST /persist": _FakeResponse(status=200, raw_body=_valid_tar_bytes()),
             "POST /hydrate": _FakeResponse(status=200, json_body={"ok": True}),
             "POST /mount": _FakeResponse(
                 status=500,

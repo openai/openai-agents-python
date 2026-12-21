@@ -1449,6 +1449,45 @@ async def test_modal_resume_creates_fresh_sandbox_for_rebound_mount_authority(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["tar", "snapshot_directory", "snapshot_filesystem"])
+async def test_modal_resume_validates_tar_before_cleanup(
+    mode: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    modal_module, _, _ = _load_modal_module(monkeypatch)
+    snapshot = LocalSnapshot(id="modal-snapshot", base_path=tmp_path)
+    await snapshot.persist(_hydration_tar_bytes(_hydration_member("data/old")))
+    state = modal_module.ModalSandboxSessionState(
+        manifest=Manifest(root="/workspace", entries={"data": _RecordingMount(ephemeral=False)}),
+        snapshot=snapshot,
+        app_name="sandbox-tests",
+        sandbox_id="sb-existing",
+        workspace_root_ready=True,
+        workspace_persistence=mode,
+    )
+    session = await modal_module.ModalSandboxClient().resume(state)
+    # Model the existing file at the provider boundary so real resume pruning is observable.
+    files = {"/workspace/keep"}
+
+    async def ls(path: Path) -> list[object]:
+        return [types.SimpleNamespace(path=name, kind=EntryKind.FILE) for name in files]
+
+    async def rm(path: Path, *, recursive: bool) -> None:
+        files.remove(str(path))
+
+    monkeypatch.setattr(session._inner, "ls", ls)
+    monkeypatch.setattr(session._inner, "rm", rm)
+    with pytest.raises(modal_module.WorkspaceStartError) as error:
+        await session.start()
+    assert isinstance(error.value.cause, WorkspaceArchiveWriteError)
+    assert error.value.cause.context["member"] == "data/old"
+    assert files == {"/workspace/keep"}
+
+    await snapshot.persist(_hydration_tar_bytes(_hydration_member("local")))
+    await session.start()
+    assert not files
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "snapshot_kind", ["absent", "matching", "replacement", "directory_tar", "timeout"]
 )

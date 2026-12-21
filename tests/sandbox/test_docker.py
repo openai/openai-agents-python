@@ -24,11 +24,12 @@ import pytest
 from pydantic import Field, PrivateAttr
 
 import agents.sandbox.sandboxes.docker as docker_sandbox
-from agents import Agent
+from agents import Agent, RunConfig, Runner
 from agents.run_context import RunContextWrapper
 from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
-from agents.sandbox import SandboxPathGrant
+from agents.sandbox import SandboxAgent, SandboxPathGrant, SandboxRunConfig
 from agents.sandbox._mount_security import REDACTED_MOUNT_AUTHORITY_KEY
+from agents.sandbox.capabilities import Capability
 from agents.sandbox.config import DEFAULT_PYTHON_SANDBOX_IMAGE
 from agents.sandbox.entries import (
     AzureBlobMount,
@@ -72,6 +73,7 @@ from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_COMMAND
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
 from agents.sandbox.types import ExecResult, Permissions
+from agents.testing import ScriptedModel
 
 
 class _FakeDockerContainer:
@@ -1898,6 +1900,52 @@ async def test_docker_hydrate_workspace_rejects_unsafe_tar_members(
         "reason": reason,
         "member": member_name,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["remove", "move"])
+async def test_docker_resume_rejects_displaced_volume_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    # Back the reconnected volume with a real sentinel to expose recursive workspace cleanup.
+    host_root = tmp_path / "container"
+    sentinel = host_root / "workspace" / "data" / "report"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_bytes(b"external")
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        read_only=False,
+        mount_strategy=DockerVolumeMountStrategy(driver="rclone"),
+    )
+    session = _HostBackedDockerSession(
+        host_root=host_root, manifest=Manifest(root="/workspace", entries={"data": mount})
+    )
+    session.state.workspace_root_ready = True
+    snapshot = LocalSnapshot(id="docker-snapshot", base_path=tmp_path / "snapshots")
+    await snapshot.persist(io.BytesIO(_tar_bytes("restored")))
+    session.state.snapshot = snapshot
+
+    class Update(Capability):
+        def process_manifest(self, manifest: Manifest) -> Manifest:
+            old = manifest.entries.pop("data")
+            if change == "move":
+                manifest.entries["moved"] = old
+            return manifest
+
+    async def resume(state: DockerSandboxSessionState) -> DockerSandboxSession:
+        session.state.manifest = state.manifest
+        return session
+
+    client = DockerSandboxClient(docker_client=object())
+    monkeypatch.setattr(client, "resume", resume)
+    agent = SandboxAgent(
+        name="worker", capabilities=[Update(type="change-volume")], model=ScriptedModel([])
+    )
+    config = RunConfig(sandbox=SandboxRunConfig(client=client, session_state=session.state))
+    with pytest.raises(ValueError, match="existing mount"):
+        await Runner.run(agent, "go", run_config=config)
+    assert sentinel.read_bytes() == b"external"
 
 
 @pytest.mark.asyncio

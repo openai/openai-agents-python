@@ -6,7 +6,7 @@ import threading
 from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Generic, cast
 
 from .._run_state_agent_identity import (
@@ -30,6 +30,8 @@ from ._mount_security import (
     _replace_protected_mount_error,
     _validate_manifest_mount_provenance,
     redact_mount_error_data,
+    redact_mount_validation_error_data_sync,
+    sanitize_manifest_mount_authority,
     validate_manifest_mount_credential_boundaries,
 )
 from .capabilities import Capability
@@ -839,6 +841,34 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             )
         return False
 
+    @staticmethod
+    @redact_mount_validation_error_data_sync
+    def _resume_mount_paths(
+        original: Manifest, processed: Manifest, *, authority_redacted: bool
+    ) -> frozenset[PurePosixPath]:
+        # A reused backend may still have every original attachment, even before startup completes.
+        # Check the full mount configuration before the client can reconnect.
+        def by_target(manifest: Manifest) -> dict[PurePosixPath, list[Mount]]:
+            targets: dict[PurePosixPath, list[Mount]] = {}
+            for mount, path in manifest.mount_targets():
+                targets.setdefault(linux_mount_path_identity(path), []).append(mount)
+            return targets
+
+        if authority_redacted:
+            # Compare the same credential-free configuration used by the mandatory trusted rebind.
+            original, _ = sanitize_manifest_mount_authority(original)
+            processed, _ = sanitize_manifest_mount_authority(processed)
+        else:
+            _validate_manifest_mount_provenance(processed)
+        previous = by_target(original)
+        current = by_target(processed)
+        if any(current.get(path) != mounts for path, mounts in previous.items()):
+            raise ValueError(
+                "Sandbox resume cannot remove or change an existing mount. "
+                "Use a fresh session for a different mount configuration."
+            )
+        return frozenset(previous)
+
     @classmethod
     def _process_resumed_state_manifest(
         cls,
@@ -868,10 +898,10 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         processed_state = session_state.model_copy(update={"manifest": processed_manifest})
         processed_state = processed_state.rebind_persisted_path_grants(processed_manifest)
         if capabilities:
-            processed_state._resume_mount_paths = frozenset(
-                linux_mount_path_identity(path)
-                for mount, path in resume_manifest.mount_targets()
-                if not mount.ephemeral
+            processed_state._resume_mount_paths = cls._resume_mount_paths(
+                resume_manifest,
+                processed_manifest,
+                authority_redacted=processed_state.mount_authority_redacted,
             )
         if not processed_state.mount_authority_redacted:
             return processed_state
