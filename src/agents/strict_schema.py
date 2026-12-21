@@ -44,6 +44,7 @@ _NESTED_RESOURCE_REF_ERROR = (
     "JSON schema contains a reference owned by or crossing a nested `$id` resource that cannot "
     "be resolved against the document root."
 )
+_ROOT_REF_ERROR = "A recursive reference to the root must descend into a property or array item."
 
 _SCHEMA_DEPTH_ERROR = (
     "JSON schema is too deeply nested to process safely. Simplify or flatten the schema."
@@ -180,8 +181,6 @@ def _ensure_strict_json_schema(
 
 def _check_retained_ref(root: dict[str, object], ref: str) -> None:
     """Allow only paths whose targets the normalizer visits without moving them."""
-    if ref == "#":
-        return
     try:
         keys = iter(_parse_ref_path(ref))
         for key in keys:
@@ -392,6 +391,11 @@ def _normalize_schema(
                     schema=entry,
                     budget=budget,
                 )
+                if strict_entry.get("$ref") == "#":
+                    if () not in ancestors:
+                        raise UserError(_ROOT_REF_ERROR)
+                    # Flattening removes a possible reference target even without annotations.
+                    budget.has_recursive_ref = True
             else:
                 strict_entry = _normalize_schema(
                     entry,
@@ -447,7 +451,11 @@ def _normalize_schema(
     # so we unravel the ref
     # `{"type": "string", "description": "my description"}`
     ref = json_schema.get("$ref")
-    if ref and has_more_than_n_keys(json_schema, 1):
+    has_siblings = ref and has_more_than_n_keys(json_schema, 1)
+    # A bare reference in a definition can still be used from a child.
+    if ref == "#" and () not in ancestors and (json_schema is root or has_siblings):
+        raise UserError(_ROOT_REF_ERROR)
+    if has_siblings:
         assert isinstance(ref, str), f"Received non-string $ref - {ref}"
 
         resolved = resolve_ref(root=root, ref=ref)
@@ -489,6 +497,8 @@ def _normalize_schema(
 
 def _parse_ref_path(ref: str) -> tuple[str, ...]:
     """Split a `$ref` into the JSON Pointer keys it names, decoded and unescaped."""
+    if ref == "#":
+        return ()
     if not ref.startswith("#/"):
         raise ValueError(f"Unexpected $ref format {ref!r}; Does not start with #/")
 
@@ -535,6 +545,9 @@ def _resolve_non_constraining_ref_chain(
 
         ref = resolved["$ref"]
         assert isinstance(ref, str), f"Received non-string $ref - {ref}"
+        if ref == "#":
+            # Preserve the root pointer so the normalizer can check recursion and merge annotations.
+            break
         if ref in seen_refs:
             raise UserError("JSON schema contains a circular `$ref` chain.")
         seen_refs.add(ref)

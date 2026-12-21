@@ -441,7 +441,7 @@ class AnyLLMModel(Model):
                 prompt=prompt,
             )
 
-            if getattr(response, "status", None) in {"failed", "incomplete"}:
+            if getattr(response, "status", None) in {"failed", "incomplete", "cancelled"}:
                 raise response_terminal_failure_error(f"response.{response.status}", response)
 
             if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:

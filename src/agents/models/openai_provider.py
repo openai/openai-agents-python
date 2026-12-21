@@ -76,7 +76,7 @@ class OpenAIProvider(ModelProvider):
             use_responses_websocket: Whether to use websocket transport for the OpenAI responses
                 API.
             strict_feature_validation: Whether Chat Completions models should raise a UserError
-                when callers pass Responses-only features such as previous_response_id,
+                when callers pass unsupported features such as previous_response_id,
                 conversation_id, prompt, or non-text-only tool outputs. Defaults to False, which
                 preserves the default compatibility behavior.
             agent_registration: Optional agent registration configuration.

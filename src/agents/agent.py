@@ -374,9 +374,13 @@ class Agent(AgentBase, Generic[TContext]):
     """
 
     prompt: Prompt | DynamicPromptFunction | None = None
-    """A prompt object (or a function that returns a Prompt). Prompts allow you to dynamically
-    configure the instructions, tools and other config for an agent outside of your code. Only
-    usable with OpenAI models, using the Responses API.
+    """A saved prompt reference or a function that returns one, for providers that support it.
+
+    OpenAI's Responses API rejects `prompt` with `saved_prompts_deprecated`.
+    To [migrate](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object),
+    remove `prompt` and fill in the template variables in code. Set trusted `instructions`,
+    `model`, `tools` and `model_settings` on the agent. Pass the input to `Runner.run()`,
+    preserving message roles and order.
     """
 
     handoffs: list[Agent[Any] | Handoff[TContext, Any]] = field(default_factory=list)

@@ -9,7 +9,11 @@ from typing import Annotated, Any, cast
 from weakref import WeakValueDictionary
 
 from openai.types.completion_usage import CompletionTokensDetails, PromptTokensDetails
-from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
+from openai.types.responses.response_usage import (
+    InputTokensDetails,
+    InputTokensDetailsCacheWriteTokensDetails,
+    OutputTokensDetails,
+)
 from pydantic import BeforeValidator, JsonValue, TypeAdapter, ValidationError
 from pydantic.dataclasses import dataclass
 
@@ -74,14 +78,15 @@ def _make_input_tokens_details(
     *,
     cached_tokens: int | None = 0,
     cache_write_tokens: int | None = 0,
+    cache_write_tokens_details: InputTokensDetailsCacheWriteTokensDetails | None = None,
 ) -> InputTokensDetails:
-    """Build input-token details accepted by OpenAI Python 2.44 and 2.45+."""
-    return InputTokensDetails.model_validate(
-        {
-            "cached_tokens": cached_tokens or 0,
-            "cache_write_tokens": cache_write_tokens or 0,
-        }
+    details = InputTokensDetails(
+        cached_tokens=cached_tokens or 0,
+        cache_write_tokens=cache_write_tokens or 0,
     )
+    if cache_write_tokens_details is not None:
+        details.cache_write_tokens_details = cache_write_tokens_details
+    return details
 
 
 def _cached_tokens(details: Any | None) -> int:
@@ -92,6 +97,51 @@ def _cached_tokens(details: Any | None) -> int:
 def _cache_write_tokens(details: Any | None) -> int:
     """Read cache-write tokens across OpenAI Python versions."""
     return getattr(details, "cache_write_tokens", 0) or 0
+
+
+def _cache_write_split(
+    details: InputTokensDetails | None,
+) -> InputTokensDetailsCacheWriteTokensDetails | None:
+    """Read a complete split even when the client bypassed provider response validation."""
+    split = getattr(details, "cache_write_tokens_details", None)
+    if not isinstance(split, InputTokensDetailsCacheWriteTokensDetails):
+        return None
+    short = getattr(split, "ttl_30m_tokens", None)
+    long = getattr(split, "ttl_12h_tokens", None)
+    if not isinstance(short, int) or not isinstance(long, int):
+        return None
+    return split if short + long == _cache_write_tokens(details) else None
+
+
+def _copy_input_tokens_details(details: InputTokensDetails | None) -> InputTokensDetails:
+    return _make_input_tokens_details(
+        cached_tokens=_cached_tokens(details),
+        cache_write_tokens=_cache_write_tokens(details),
+        cache_write_tokens_details=copy.deepcopy(_cache_write_split(details)),
+    )
+
+
+def _combine_cache_write_details(
+    left: InputTokensDetails | None,
+    right: InputTokensDetails | None,
+    *,
+    subtract: bool = False,
+) -> InputTokensDetailsCacheWriteTokensDetails | None:
+    """Report a lifetime split only when it accounts for every cache write."""
+    ttl_30m = ttl_12h = 0
+    reported = False
+    for details, sign in ((left, 1), (right, -1 if subtract else 1)):
+        split = _cache_write_split(details)
+        if split is None:
+            if _cache_write_tokens(details):
+                return None
+            continue
+        reported = True
+        ttl_30m += sign * split.ttl_30m_tokens
+        ttl_12h += sign * split.ttl_12h_tokens
+    if not reported:
+        return None
+    return InputTokensDetailsCacheWriteTokensDetails(ttl_30m_tokens=ttl_30m, ttl_12h_tokens=ttl_12h)
 
 
 def _reasoning_tokens(details: OutputTokensDetails | None) -> int:
@@ -248,11 +298,12 @@ class Usage:
             not input_details_none
             and getattr(self.input_tokens_details, "cache_write_tokens", 0) is None
         )
-        if input_details_none or input_cached_none or input_cache_write_none:
-            self.input_tokens_details = _make_input_tokens_details(
-                cached_tokens=_cached_tokens(self.input_tokens_details),
-                cache_write_tokens=_cache_write_tokens(self.input_tokens_details),
-            )
+        incomplete_split = (
+            getattr(self.input_tokens_details, "cache_write_tokens_details", None) is not None
+            and _cache_write_split(self.input_tokens_details) is None
+        )
+        if input_details_none or input_cached_none or input_cache_write_none or incomplete_split:
+            self.input_tokens_details = _copy_input_tokens_details(self.input_tokens_details)
 
         output_details_none = self.output_tokens_details is None
         output_reasoning_none = (
@@ -278,6 +329,9 @@ class Usage:
         self.input_tokens_details = _make_input_tokens_details(
             cached_tokens=self_cached + other_cached,
             cache_write_tokens=self_cache_write + other_cache_write,
+            cache_write_tokens_details=_combine_cache_write_details(
+                self.input_tokens_details, other.input_tokens_details
+            ),
         )
 
         self.output_tokens_details = OutputTokensDetails(
@@ -346,6 +400,9 @@ def _usage_delta(start: Usage, end: Usage) -> Usage:
         output_tokens=end.output_tokens - start.output_tokens,
         total_tokens=end.total_tokens - start.total_tokens,
         input_tokens_details=_make_input_tokens_details(
+            cache_write_tokens_details=_combine_cache_write_details(
+                end.input_tokens_details, start.input_tokens_details, subtract=True
+            ),
             cached_tokens=(
                 _cached_tokens(end.input_tokens_details)
                 - _cached_tokens(start.input_tokens_details)

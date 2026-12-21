@@ -3014,7 +3014,51 @@ async def test_websocket_terminal_failure_cleanup_preserves_primary_outcome(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["incomplete", "failed"])
+@pytest.mark.parametrize("call_status", ["completed", "incomplete"])
+async def test_runner_rejects_cancelled_response_before_tool_execution(call_status: str) -> None:
+    # Mock HTTP to exercise the provider status check before conversion to ModelResponse.
+    payload = _response_with_terminal_status("cancelled").model_dump()
+    payload["tool_choice"] = "auto"
+    payload["output"] = [
+        {
+            "type": "function_call",
+            "id": "fc_lookup",
+            "call_id": "call_lookup",
+            "name": "lookup",
+            "arguments": "{}",
+            "status": call_status,
+        }
+    ]
+    requests = 0
+    execute = AsyncMock(return_value="done")
+
+    @function_tool
+    async def lookup() -> str:
+        await execute()
+        return "done"
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal requests
+        requests += 1
+        return httpx2.Response(200, json=payload)
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://provider.example/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        model = OpenAIResponsesModel(model="fake", openai_client=client)
+        agent = Agent(name="test", model=model, tools=[lookup])
+        with pytest.raises(ModelBehaviorError, match=r"response\.cancelled"):
+            await Runner.run(agent, "lookup", max_turns=2)
+
+    execute.assert_not_called()
+    assert requests == 1
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["incomplete", "failed", "cancelled"])
 async def test_get_response_rejects_failed_terminal_response_status(status: str) -> None:
     class Responses:
         async def create(self, **kwargs: Any) -> Response:
@@ -3044,6 +3088,7 @@ async def test_get_response_rejects_failed_terminal_response_status(status: str)
     ("transport", "stream", "status", "has_usage"),
     [
         pytest.param("http", False, "incomplete", True, id="http-incomplete"),
+        pytest.param("http", False, "cancelled", True, id="http-cancelled"),
         pytest.param("http", True, "incomplete", True, id="http-stream-incomplete"),
         pytest.param("websocket", False, "failed", True, id="websocket-failed"),
         pytest.param("websocket", True, "incomplete", True, id="websocket-stream-incomplete"),

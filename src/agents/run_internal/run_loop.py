@@ -70,11 +70,13 @@ from ..logger import (
 )
 from ..memory import Session
 from ..model_settings import ModelSettings
+from ..models import openai_responses
+from ..models._persistent_reasoning import has_persistent_reasoning
 from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
-from ..models._run_context import model_run_context, model_run_context_stream
+from ..models._run_context import defer_model_dispatch, model_run_context, model_run_context_stream
 from ..models.fake_id import normalize_response_id
 from ..models.interface import Model
 from ..result import RunResultStreaming, _BufferedModelEvent
@@ -97,7 +99,7 @@ from ..tool import (
     ProgrammaticToolCallingTool,
     ShellTool,
     Tool,
-    dispose_resolved_computers,
+    _dispose_run_computers,
 )
 from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from ..tracing import Span, SpanError, agent_span, get_current_trace, task_span, turn_span
@@ -1288,13 +1290,20 @@ async def _persist_stream_input_if_needed(
     ]
     if input_items_to_save:
         _raise_if_stopped()
+        # Resume skips the initial input. Until the append returns, we cannot tell
+        # whether the Session committed it, even if the write raises or is cancelled.
+        state = streamed_result._state
+        if state is not None:
+            state._terminal_unrecoverable = True
         await save_result_to_session(
             session,
             input_items_to_save,
             [],
-            streamed_result._state,
+            state,
             wrapper=context_wrapper,
         )
+        if state is not None:
+            state._terminal_unrecoverable = False
     streamed_result._stream_input_persisted = True
 
 
@@ -2903,9 +2912,7 @@ async def start_streaming(
         finally:
             try:
                 await streamed_result._await_stream_release(
-                    _run_cleanup(
-                        "protected", dispose_resolved_computers, run_context=context_wrapper
-                    )
+                    _run_cleanup("protected", _dispose_run_computers, run_context=context_wrapper)
                 )
             except Exception as error:
                 log_tool_action_warning(
@@ -3019,6 +3026,7 @@ def _prepare_request_input(
 
 
 def _model_attempt_input(
+    model: Model,
     items: list[TResponseInputItem],
     settings: ModelSettings,
     on_model_dispatch: Callable[[], None] | None,
@@ -3027,7 +3035,16 @@ def _model_attempt_input(
     items = items if isinstance(items, list) else list(items)
     validate_run_settings(settings, items)
     if on_model_dispatch is not None:
-        on_model_dispatch()
+        # Only the native adapters validate the fully converted persistent request
+        # before dispatch. A rejected renewal must leave the last turn available.
+        native = type(model) in (
+            openai_responses.OpenAIResponsesModel,
+            openai_responses.OpenAIResponsesWSModel,
+        )
+        if native and has_persistent_reasoning(settings):
+            defer_model_dispatch(model, on_model_dispatch)
+        else:
+            on_model_dispatch()
     return items
 
 
@@ -3351,7 +3368,7 @@ async def run_single_turn_streamed(
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
         return model.stream_response(
             filtered.instructions,
-            _model_attempt_input(filtered.input, model_settings, on_model_dispatch),
+            _model_attempt_input(model, filtered.input, model_settings, on_model_dispatch),
             model_settings,
             all_tools,
             output_schema,
@@ -3541,7 +3558,7 @@ async def run_single_turn_streamed(
         # Streaming uses the same rewind helper, so a successful retry must restore delivered
         # input tracking before the next turn computes server-managed deltas.
         server_conversation_tracker.mark_input_as_sent(filtered.input)
-        server_conversation_tracker.mark_input_as_accepted(filtered.input)
+        server_conversation_tracker.mark_input_as_accepted(filtered.input, final_response)
         server_conversation_tracker.track_server_items(final_response)
     if run_state is not None:
         run_state._handoff_guardrails_pending = False
@@ -3880,7 +3897,9 @@ async def get_new_response(
             get_steer=get_steer if steer is not None else None,
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
-                input=_model_attempt_input(filtered.input, model_settings, on_model_dispatch),
+                input=_model_attempt_input(
+                    model, filtered.input, model_settings, on_model_dispatch
+                ),
                 model_settings=model_settings,
                 tools=all_tools,
                 output_schema=output_schema,
@@ -3909,7 +3928,7 @@ async def get_new_response(
         # filtered input as delivered again once a retry succeeds so subsequent turns only send
         # new deltas.
         server_conversation_tracker.mark_input_as_sent(filtered.input)
-        server_conversation_tracker.mark_input_as_accepted(filtered.input)
+        server_conversation_tracker.mark_input_as_accepted(filtered.input, new_response)
         server_conversation_tracker.track_server_items(new_response)
 
     record_compaction_model_response(

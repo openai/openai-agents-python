@@ -12,6 +12,7 @@ import inspect
 import json
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
+from itertools import chain
 from typing import Any, cast
 
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
@@ -50,11 +51,14 @@ from ..memory.openai_conversations_session import (
 )
 from ..memory.session import (
     _call_session_method,
+    _compaction_tail,
+    _CompactionTail,
     _current_history_window,
     _get_session_wrapper,
     _HistoryWindow,
 )
 from ..model_settings import ModelSettings
+from ..models._persistent_reasoning import has_provider_history, is_replay_output
 from ..models.fake_id import FAKE_RESPONSES_ID
 from ..run_config import RunConfig
 from ..run_context import RunContextWrapper
@@ -266,20 +270,7 @@ def commit_server_response(
     resuming: bool,
 ) -> bool:
     """Save a server response before local hooks or tools can fail on a resumed turn."""
-    if not admission_items:
-        # A resumed provider continuation needs to preserve a newly accepted
-        # response even without a pending input batch. On an ordinary resumed
-        # turn, keep the working step open so a local tool can stage new input.
-        if not resuming or not (
-            model_response.checkpoint_reason is not None
-            or model_response.end_turn is not None
-            or any(
-                response.checkpoint_reason is not None or response.end_turn is not None
-                for response in run_state._model_responses
-            )
-        ):
-            return False
-
+    accepted_ids: set[str] = set()
     if admission_items:
         accepted_ids = discard_unaccepted_input(
             tracker=tracker,
@@ -291,8 +282,23 @@ def commit_server_response(
             [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
         )
 
-        # A resumed turn can accept a response even when a filter omitted every input.
-        if not accepted_ids and not resuming:
+    if not accepted_ids:
+        if not resuming:
+            return False
+        # Keep an ordinary step open so tools can stage input. A deferred batch
+        # can still deliver an approval or patch result that must not be resent.
+        delivered = bool(model_response._accepted_tool_result_digests)
+        protected = delivered and (
+            bool(admission_items)
+            or has_provider_history(run_state._original_input, generated_items)
+        )
+        # Provider control or replay records may precede the confirming response.
+        if not protected and not any(
+            response.checkpoint_reason is not None
+            or response.end_turn is not None
+            or (delivered and any(is_replay_output(item) for item in response._ordered_output()))
+            for response in chain((model_response,), reversed(run_state._model_responses))
+        ):
             return False
 
     if not run_state._model_responses or run_state._model_responses[-1] is not model_response:
@@ -363,8 +369,8 @@ async def _session_add_items(
     items: list[TResponseInputItem],
     *,
     wrapper: RunContextWrapper[Any] | None = None,
-) -> None:
-    """Append session items while preserving the legacy method call shape."""
+) -> int | None:
+    """Append session items and return the verified branch tail, when available."""
     session_wrapper = _get_session_wrapper(session, wrapper)
 
     async def write_items() -> None:
@@ -373,14 +379,26 @@ async def _session_add_items(
     add_with_generation = getattr(session, "_add_items_with_generation", None)
     if wrapper is not None and callable(add_with_generation):
         expected_generation = getattr(wrapper, "_session_compaction_generation", None)
-        generation = await _call_session_method(
-            add_with_generation,
-            write_items,
-            expected_generation=expected_generation,
-        )
+        # Carry the backend's append result through adapters without exposing the run context.
+        scoped = isinstance(getattr(session, "_compaction_scope", None), tuple)
+        tail = _CompactionTail() if scoped else None
+        token = _compaction_tail.set(tail)
+        try:
+            generation = await _call_session_method(
+                add_with_generation,
+                write_items,
+                expected_generation=expected_generation,
+            )
+        finally:
+            _compaction_tail.reset(token)
+        if tail is not None:
+            wrapper._session_compaction_usage_target = (  # type: ignore[attr-defined]
+                tail.usage_target if generation is not None else None
+            )
         wrapper._session_compaction_generation = generation  # type: ignore[attr-defined]
-        return
+        return tail.row_id if tail is not None and generation is not None else None
     await write_items()
+    return None
 
 
 async def _session_pop_item(
@@ -510,6 +528,14 @@ async def prepare_input_with_session(
     content frequency, so retries and custom merge strategies do not accidentally re-persist
     old history as fresh input.
     """
+
+    if wrapper is not None:
+        # Fresh runs can reuse a context and its cumulative usage, but never the
+        # previous run's compaction ownership. Resumed runs bypass input preparation.
+        state = vars(wrapper)
+        state.pop("_session_compaction_generation", None)
+        state.pop("_session_compaction_completed", None)
+        state.pop("_session_compaction_usage_target", None)
 
     if session is None:
         return input, []
@@ -851,11 +877,19 @@ async def _apply_post_write_compaction(
     if has_local_tool_outputs:
         defer_compaction = getattr(session, "_defer_compaction", None)
         if callable(defer_compaction):
+            # Carry the originating read through the deferred decision without exposing
+            # the run context to a backend that does not accept it.
+            ownership = {}
+            if isinstance(getattr(session, "_compaction_scope", None), tuple):
+                ownership["expected_generation"] = getattr(
+                    wrapper, "_session_compaction_generation", None
+                )
             await _call_session_method(
                 defer_compaction,
                 response_id,
                 store=store,
                 wrapper=_get_session_wrapper(session, wrapper),
+                **ownership,
             )
         logger.debug(
             "skip: deferring compaction for response %s due to local tool outputs",
@@ -1041,6 +1075,16 @@ async def save_result_to_session(
             "store": store,
             "has_local_tool_outputs": has_local_tool_outputs,
         }
+        # A failed append must retry against the original predecessor, even when
+        # a newer writer supplied an identical message before reconciliation.
+        if isinstance(getattr(session, "_compaction_scope", None), tuple):
+            read_tail = getattr(session, "_compaction_tail_for_generation", None)
+            if callable(read_tail):
+                predecessor = read_tail(
+                    getattr(compaction_wrapper, "_session_compaction_generation", None)
+                )
+                if predecessor is not None:
+                    resumed_write_state._pending_session_write["compaction_tail_id"] = predecessor
         model_exchange = getattr(compaction_wrapper, "_session_compaction_model_exchange", None)
         if model_exchange is not None:
             resumed_write_state._pending_session_write["compaction_model_exchange"] = {
@@ -1720,10 +1764,29 @@ async def resume_pending_session_write(
                 and wrapper is not None
                 and (not acknowledged or committed)
             ):
+                # Content reconciliation decides whether to append the batch again.
+                # Only the original row can authorize replacing a branch suffix.
+                if isinstance(getattr(session, "_compaction_scope", None), tuple):
+                    original_tail = pending.get("compaction_tail_id")
+                    read_tail = getattr(session, "_compaction_tail_for_generation", None)
+                    if (
+                        original_tail is None
+                        or not callable(read_tail)
+                        or original_tail != read_tail(observed_generation)
+                    ):
+                        observed_generation = None
+                        wrapper._session_compaction_usage_target = None  # type: ignore[attr-defined]
                 wrapper._session_compaction_generation = observed_generation  # type: ignore[attr-defined]
         if append:
             # Keep the checkpoint detached from backend input retention or transformation.
-            await _session_add_items(session, copy.deepcopy(pending["items"]), wrapper=wrapper)
+            tail_id = await _session_add_items(
+                session, copy.deepcopy(pending["items"]), wrapper=wrapper
+            )
+            # Once acknowledged, the appended row replaces the predecessor as proof.
+            if tail_id is None:
+                pending.pop("compaction_tail_id", None)
+            else:
+                pending["compaction_tail_id"] = tail_id
         # Restore evidence from the successful exchange, never from all stored history.
         # A changed history after replacement must not regain compaction ownership.
         model_exchange = pending.get("compaction_model_exchange")

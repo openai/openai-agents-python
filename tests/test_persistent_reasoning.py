@@ -10,12 +10,14 @@ import httpx2
 import pytest
 from openai import AsyncOpenAI, BadRequestError, InternalServerError
 from openai.types.responses import (
+    ResponseApplyPatchToolCall,
     ResponseCompletedEvent,
     ResponseCustomToolCall,
     ResponseIncompleteEvent,
     ResponseOutputItemDoneEvent,
     ResponseReasoningItem,
 )
+from openai.types.responses.response_output_item import McpApprovalRequest
 from openai.types.shared import Reasoning
 
 from agents import (
@@ -26,12 +28,16 @@ from agents import (
     CustomTool,
     GuardrailFunctionOutput,
     Handoff,
+    HostedMCPTool,
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
+    MCPToolApprovalFunctionResult,
+    MCPToolApprovalRequest,
     Model,
     ModelBehaviorError,
     ModelProvider,
     ModelResponse,
+    ModelRetrySettings,
     ModelSettings,
     OpenAIConversationsSession,
     OpenAIResponsesCompactionSession,
@@ -39,6 +45,7 @@ from agents import (
     OpenAIResponsesWSModel,
     OutputGuardrailTripwireTriggered,
     RawResponsesStreamEvent,
+    RetryPolicyContext,
     RunConfig,
     RunContextWrapper,
     RunErrorHandlers,
@@ -61,12 +68,13 @@ from agents import (
     tool_input_guardrail,
     tool_output_guardrail,
 )
+from agents.editor import ApplyPatchOperation, ApplyPatchResult
 from agents.models.interface import ModelTracing
 from agents.sandbox.memory.rollouts import terminal_metadata_for_result
 from agents.testing import ModelStep, ScriptedModel
 from agents.tool_context import ToolContext
 from tests.mcp.helpers import FakeMCPServer
-from tests.model_test_helpers import get_response_obj
+from tests.model_test_helpers import get_exact_output_stream_step, get_response_obj
 from tests.models.test_openai_responses import DummyWSConnection
 from tests.test_responses import get_function_tool_call, get_text_message
 from tests.utils.hitl import RecordingEditor, make_apply_patch_dict, make_shell_call
@@ -1544,10 +1552,202 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
     assert not child_model.calls and len(parent_model.calls) == 1
 
 
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stream,split",
+    [(False, False), (True, False), (True, True)],
+    ids=["complete", "stream", "split"],
+)
+@pytest.mark.parametrize("parked", [False, True], ids=["fresh", "saved-approval"])
+async def test_agent_tool_rejects_a_returned_deadline_before_running_a_tool(
+    stream: bool, split: bool, parked: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    actions: list[str] = []
+
+    @function_tool(needs_approval=parked)
+    def record() -> str:
+        actions.append("record")
+        return "ok"
+
+    call = get_response_obj([get_function_tool_call("record", "{}", "work")]).model_dump(
+        exclude_none=True
+    )
+    # The update follows the call. Validate the whole response before acting on either item.
+    deadline = dict(call, output=[*call["output"], dict(_update(), id="cu")])
+    format_update = {
+        "type": "configuration_update",
+        "id": "cu",
+        "text": {"format": {"type": "text"}},
+    }
+    ordinary = dict(call, output=[*call["output"], format_update])
+    final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    responses = iter(
+        [deadline, ordinary, final] if parked else [deadline, deadline, ordinary, final]
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return _reply(request, dict(next(responses), status="completed"), split_update=split)
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        child = Agent(name="Child", model=OpenAIResponsesModel("offline", client), tools=[record])
+        parent = Agent(
+            name="Parent",
+            model=ScriptedModel(
+                [[get_function_tool_call("child", '{"input":"Check"}')], [get_text_message("Done")]]
+            ),
+            tools=[
+                child.as_tool(
+                    "child",
+                    "Check",
+                    needs_approval=True,
+                    on_stream=(lambda _: None) if stream else None,
+                )
+            ],
+        )
+
+        async def approve(task: str | RunState[Any]) -> str:
+            state = (await _run(parent, task, stream)).to_state()
+            state.approve(state.get_interruptions()[0])
+            return state.to_string()
+
+        outer = saved = await approve("Start")
+        if parked:
+            # An earlier worker could save this update with an approval for the child's tool.
+            with monkeypatch.context() as earlier:
+                earlier.setattr(
+                    "agents.run_internal.turn_resolution.validate_run_settings", lambda **_: None
+                )
+                saved = await approve(await RunState.from_string(parent, outer))
+        for _ in range(2):
+            with pytest.raises(UserError, match="top-level agent"):
+                await _run(parent, await RunState.from_string(parent, saved), stream)
+        assert not actions
+
+        if parked:
+            outer = await approve(await RunState.from_string(parent, outer))
+        done = await _run(parent, await RunState.from_string(parent, outer), stream)
+        assert done.final_output == "Done" and actions == ["record"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("dynamic", [False, True], ids=["known", "dynamic"])
-async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, dynamic: bool) -> None:
+@pytest.mark.parametrize("kind", ["mcp", "shell", "custom", "patch", "shell_policy"])
+async def test_agent_tool_checks_settings_before_approval_callback(stream: bool, kind: str) -> None:
+    approvals: list[str] = []
+    policy_calls: list[str] = []
+    actions: list[str] = []
+    editor = RecordingEditor()
+    persistent = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
+
+    def approve(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
+        approvals.append(request.data.id)
+        return {"approve": True}
+
+    def approve_local(*_: Any) -> Any:
+        approvals.append("order")
+        return {"approve": True}
+
+    def run_local(*_: Any) -> str:
+        actions.append("execute")
+        return "placed"
+
+    def needs_approval(*_: Any) -> bool:
+        policy_calls.append("check")
+        if kind == "shell_policy":
+            child.model_settings = persistent
+        return True
+
+    class Hooks(AgentHooks[Any]):
+        async def on_llm_end(
+            self, context: RunContextWrapper[Any], agent: Agent[Any], response: ModelResponse
+        ) -> None:
+            if kind != "shell_policy":
+                agent.model_settings = persistent
+
+    tool: Any
+    request: Any
+    if kind == "mcp":
+        tool = HostedMCPTool(
+            tool_config={
+                "type": "mcp",
+                "server_label": "orders",
+                "server_url": "https://orders.test/mcp",
+            },
+            on_approval_request=approve,
+        )
+        request = McpApprovalRequest(
+            type="mcp_approval_request",
+            id="order",
+            name="place_order",
+            arguments="{}",
+            server_label="orders",
+        )
+    elif kind == "custom":
+        tool = CustomTool(
+            name="order",
+            description="Place order",
+            on_invoke_tool=run_local,
+            needs_approval=True,
+            on_approval=approve_local,
+        )
+        request = ResponseCustomToolCall(
+            type="custom_tool_call", name="order", call_id="order", input="check"
+        )
+    elif kind == "patch":
+        tool = ApplyPatchTool(editor=editor, needs_approval=True, on_approval=approve_local)
+        request = dict(make_apply_patch_dict("order"), id="patch", status="completed")
+    else:
+        tool = ShellTool(
+            executor=run_local, needs_approval=needs_approval, on_approval=approve_local
+        )
+        request = make_shell_call("order", status="completed")
+    step = get_exact_output_stream_step([request]) if stream else ModelStep(output=[request])
+    model = ScriptedModel([step, step, step, [get_text_message("Placed")]])
+    child = Agent(name="Child", model=model, tools=[tool], hooks=Hooks())
+    config = RunConfig()
+    parent = Agent(
+        name="Parent",
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("child", '{"input":"Place order"}')],
+                [get_text_message("Done")],
+            ]
+        ),
+        tools=[
+            child.as_tool(
+                "child",
+                "Place order",
+                needs_approval=True,
+                run_config=config,
+                on_stream=(lambda _: None) if stream else None,
+            )
+        ],
+    )
+    state = (await _run(parent, "Start", stream)).to_state()
+    state.approve(state.get_interruptions()[0])
+    saved = state.to_string()
+    for _ in range(2):
+        child.model_settings = ModelSettings()
+        with pytest.raises(UserError, match="top-level agent"):
+            await _run(parent, await RunState.from_string(parent, saved), stream)
+    assert len(model.calls) == 2 and not approvals and not actions and not editor.operations
+    assert len(policy_calls) == (2 if kind == "shell_policy" else 0)
+
+    config.model_settings = ModelSettings(reasoning={})
+    result = await _run(parent, await RunState.from_string(parent, saved), stream)
+    assert result.final_output == "Done" and approvals == ["order"]
+    assert len(actions) + len(editor.operations) == (0 if kind == "mcp" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("destination", ["known", "saved", "dynamic"])
+async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, destination: str) -> None:
+    dynamic = destination == "dynamic"
+    actions: list[str] = []
     callbacks: list[str] = []
     transfers: list[str] = []
 
@@ -1576,9 +1776,19 @@ async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, dynamic: 
         else handoff(target, on_handoff=on_handoff)
     )
     transfer.failure_error_function = lambda ctx, err: "retry"
+
+    @function_tool(needs_approval=destination == "saved")
+    def record() -> str:
+        actions.append("record")
+        return "ok"
+
+    calls = [get_function_tool_call(transfer.tool_name, "{}")]
+    if not dynamic:
+        calls.append(get_function_tool_call("record", "{}", "work"))
     child = Agent(
         name="Child",
-        model=ScriptedModel([[get_function_tool_call(transfer.tool_name, "{}")]] * 3),
+        model=ScriptedModel([calls] * 3),
+        tools=[record],
         hooks=Hooks(),
         handoffs=[transfer],
     )
@@ -1597,19 +1807,27 @@ async def test_agent_tool_checks_handoff_target_on_retry(stream: bool, dynamic: 
     first = await _run(parent, "Check", stream)
     saved = first.to_state()
     saved.approve(first.interruptions[0])
+    if destination == "saved":
+        # The destination changes while the sibling tool awaits approval.
+        target.model_settings = ModelSettings()
+        pending = await _run(parent, saved, stream)
+        saved = pending.to_state()
+        saved.approve(pending.interruptions[0])
+        target.model_settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
     snapshot = saved.to_string()
     for _ in range(2):
         state = await RunState.from_string(parent, snapshot)
         with pytest.raises(UserError, match="top-level agent"):
             await _run(parent, state, stream)
     assert callbacks == (["resolved"] * 2 if dynamic else [])
-    assert not transfers and not target_model.calls
+    assert not actions and not transfers and not target_model.calls
 
     config.model_settings = ModelSettings(reasoning={})
     state = await RunState.from_string(parent, snapshot)
     assert (await _run(parent, state, stream)).final_output == "Done"
     assert callbacks == (["resolved"] * 3 if dynamic else ["called"])
     assert transfers == ["Target"] and len(target_model.calls) == 1
+    assert actions == ([] if dynamic else ["record"])
 
 
 @pytest.mark.asyncio
@@ -1814,9 +2032,24 @@ async def test_native_setting_does_not_raise_turn_limit(stream: bool) -> None:
     assert all(not call.tools for call in model.calls)
 
 
-def _reply(request: httpx2.Request, payload: dict[str, Any]) -> httpx2.Response:
+def _reply(
+    request: httpx2.Request, payload: dict[str, Any], *, split_update: bool = False
+) -> httpx2.Response:
     if not json.loads(request.content).get("stream"):
         return httpx2.Response(200, json=payload)
+    if split_update:
+        done, terminal = [], []
+        for index, item in enumerate(payload["output"]):
+            if item["type"] in {"compaction", "configuration_update"}:
+                done.append((index, item))
+            else:
+                terminal.append(item)
+        frames = _done_frames(done, dict(payload, output=terminal))
+        return httpx2.Response(
+            200,
+            content="".join(f"data: {frame}\n\n" for frame in frames),
+            headers={"content-type": "text/event-stream"},
+        )
     event = {"type": f"response.{payload['status']}", "response": payload, "sequence_number": 0}
     return httpx2.Response(
         200,
@@ -1843,6 +2076,125 @@ def _expired() -> dict[str, Any]:
         ],
     )
     return payload
+
+
+@output_guardrail
+def _allow_output(
+    context: RunContextWrapper[Any], agent: Agent[Any], output: Any
+) -> GuardrailFunctionOutput:
+    return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream, snapshot", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "guarded, conflict", [(False, "truncation"), (True, "truncation"), (True, "clock")]
+)
+async def test_locally_rejected_responses_renewal_keeps_the_last_turn(
+    stream: bool, snapshot: bool, guarded: bool, conflict: str
+) -> None:
+    requests: list[dict[str, Any]] = []
+
+    @function_tool
+    def clock() -> str:
+        pytest.fail("The hosted clock cannot run as a local tool.")
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return _reply(request, _expired())
+        if guarded:
+            assert not retry.has_remaining_turns
+        final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+        return _reply(request, dict(final, status="completed"))
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+            output_guardrails=[_allow_output] if guarded else [],
+        )
+        pause = await Runner.run(agent, "Continue", max_turns=2)
+        assert pause.checkpoint_reason == _EXPIRY
+        state = await RunState.from_string(agent, pause.to_state().to_string())
+        state.add_input([_update()])
+        config = RunConfig()
+        if conflict == "truncation":
+            config.model_settings = ModelSettings(truncation="auto")
+        else:
+            agent.tools = [clock]
+        retry = state
+        if stream:
+            failed = Runner.run_streamed(agent, state, run_config=config)
+            with pytest.raises(UserError, match=conflict):
+                async for _ in failed.stream_events():
+                    pass
+            if snapshot:
+                retry = await RunState.from_string(agent, failed.to_state().to_string())
+        else:
+            with pytest.raises(UserError, match=conflict):
+                await Runner.run(agent, state, run_config=config)
+
+        assert len(requests) == 1
+        assert retry.has_remaining_turns
+        agent.tools = []
+        done = await _run(agent, retry, stream)
+        assert done.final_output == "Done"
+        assert len(requests) == 2
+        assert requests[-1]["input"].count(_update()) == 1
+        assert done.to_input_list().count(_update()) == 1
+        assert not done.to_state().has_remaining_turns
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_timed_retry_policy_cannot_spend_a_rejected_renewals_turn() -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return _reply(request, _expired())
+        final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+        return _reply(request, dict(final, status="completed"))
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        model = OpenAIResponsesModel("offline", client)
+        agent = Agent(
+            name="Worker",
+            model=model,
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+            output_guardrails=[_allow_output],
+        )
+
+        async def decline_retry(context: RetryPolicyContext) -> bool:
+            await model.get_response(
+                None, "Separate request", ModelSettings(), [], None, [], ModelTracing.DISABLED
+            )
+            return False
+
+        state = (await Runner.run(agent, "Continue", max_turns=2)).to_state()
+        state.add_input([_update()])
+        config = RunConfig(
+            model_settings=ModelSettings(
+                truncation="auto",
+                timeout=10,
+                retry=ModelRetrySettings(max_retries=1, policy=decline_retry),
+            )
+        )
+        with pytest.raises(UserError, match="truncation"):
+            await Runner.run(agent, state, run_config=config)
+        assert len(requests) == 2 and _update() not in requests[-1]["input"]
+        restored = await RunState.from_string(agent, state.to_string())
+        assert restored.has_remaining_turns
+        assert (await Runner.run(agent, restored)).final_output == "Done"
+        assert len(requests) == 3 and requests[-1]["input"].count(_update()) == 1
 
 
 @pytest.mark.allow_call_model_methods
@@ -1882,6 +2234,165 @@ async def test_checkpoint_keeps_strict_mcp_omissions_after_a_configuration_updat
         state.add_input([_update()])
         assert (await Runner.run(agent, state)).final_output == "Done"
         assert server.tool_results == ["result_read_{}"]
+
+
+class _StatusOnlyEditor(RecordingEditor):
+    def update_file(self, operation: ApplyPatchOperation) -> ApplyPatchResult:
+        self.operations.append(operation)
+        return ApplyPatchResult(status="completed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("checkpoint", [False, True], ids=["hook-failure", "deadline"])
+async def test_resume_does_not_resend_an_accepted_patch_result(
+    stream: bool, checkpoint: bool
+) -> None:
+    from openai.types.responses import ResponseReasoningDeadline
+
+    editor = _StatusOnlyEditor()
+    patch = ResponseApplyPatchToolCall.model_validate(
+        dict(make_apply_patch_dict("edit"), id="patch", status="completed")
+    )
+    deadline = ResponseReasoningDeadline.model_validate(_expired()["output"][0])
+    done = ModelStep(output=[get_text_message("Done")], response_id="resp_done")
+    steps = [ModelStep(output=[deadline, patch], response_id="resp_call")]
+    if checkpoint:
+        steps.append(ModelStep(checkpoint_reason=_EXPIRY, response_id="resp_pause"))
+    model = ScriptedModel([*steps, done])
+    agent = Agent(
+        name="Worker",
+        model=model,
+        tools=[ApplyPatchTool(editor=editor, needs_approval=True)],
+        model_settings=ModelSettings(store=True, reasoning=Reasoning.model_validate(_NATIVE)),
+    )
+    approval = await Runner.run(agent, "Edit the file", auto_previous_response_id=True)
+    state = approval.to_state()
+    state.approve(state.get_interruptions()[0])
+    if checkpoint:
+        paused = await _run(agent, state, stream)
+        assert paused.checkpoint_reason == _EXPIRY
+        state = paused.to_state()
+        state.add_input([_update()])
+    else:
+        with pytest.raises(RuntimeError, match="after response"):
+            await _run(agent, state, stream, hooks=_FailAfterAcceptance())
+
+    assert model.calls[-1].input == [
+        {"type": "apply_patch_call_output", "call_id": "edit", "status": "completed"}
+    ]
+    restored = await RunState.from_string(agent, state.to_string())
+    assert (await _run(agent, restored, stream)).final_output == "Done"
+    assert len(model.calls) == (3 if checkpoint else 2)
+    if checkpoint:
+        assert model.calls[-1].previous_response_id == "resp_pause"
+        assert model.calls[-1].input == [_update()]
+    assert len(editor.operations) == 1
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "stream"),
+    [
+        ("complete", False),
+        ("stream", True),
+        ("split", True),
+        ("compacted", True),
+        ("earlier", False),
+        ("earlier", True),
+        ("earlier_withheld", False),
+        ("earlier_withheld", True),
+        ("withheld", False),
+        ("withheld", True),
+    ],
+)
+@pytest.mark.parametrize("hosted", [False, True], ids=["patch", "hosted-mcp"])
+async def test_format_update_preserves_tool_result_delivery_after_hook_failure(
+    mode: str, hosted: bool, stream: bool
+) -> None:
+    from agents.run import CallModelData, ModelInputData
+
+    withheld = "withheld" in mode
+    split = mode in {"split", "compacted"}
+    editor = _StatusOnlyEditor()
+    call = get_response_obj([], "resp_call").model_dump(exclude_none=True)
+    tool: ApplyPatchTool | HostedMCPTool
+    expected: dict[str, object]
+    if hosted:
+        tool = HostedMCPTool(
+            tool_config={
+                "type": "mcp",
+                "server_label": "orders",
+                "server_url": "https://orders.test/mcp",
+            }
+        )
+        call["output"] = [
+            {
+                "type": "mcp_approval_request",
+                "id": "order",
+                "server_label": "orders",
+                "name": "place_order",
+                "arguments": "{}",
+            }
+        ]
+        expected = {
+            "type": "mcp_approval_response",
+            "approval_request_id": "order",
+            "approve": True,
+        }
+    else:
+        tool = ApplyPatchTool(editor=editor, needs_approval=True)
+        call["output"] = [dict(make_apply_patch_dict("edit"), id="patch", status="completed")]
+        expected = {"type": "apply_patch_call_output", "call_id": "edit", "status": "completed"}
+    done = get_response_obj([get_text_message("Done")], "resp_done").model_dump(exclude_none=True)
+    update = {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
+    if mode.startswith("earlier") or mode == "compacted":
+        compacted = {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
+        target = done if mode == "compacted" else call
+        target["output"][:0] = [compacted, update]
+    elif not withheld:
+        done["output"].append(update)
+    requests: list[dict[str, Any]] = []
+
+    def defer(data: CallModelData[Any]) -> ModelInputData:
+        return ModelInputData(
+            input=[item for item in data.model_data.input if item.get("role") != "user"],
+            instructions=data.model_data.instructions,
+        )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        payload = call if len(requests) == 1 else done
+        return _reply(request, dict(payload, status="completed"), split_update=split)
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            tools=[tool],
+            model_settings=ModelSettings(store=True),
+        )
+        approval = await Runner.run(agent, "Start", auto_previous_response_id=True)
+        state = approval.to_state()
+        state.approve(state.get_interruptions()[0])
+        if withheld:
+            state.add_input("Later")
+        pending = state.pending_input
+        config = RunConfig(call_model_input_filter=defer if withheld else None)
+        with pytest.raises(RuntimeError, match="after response"):
+            await _run(agent, state, stream, hooks=_FailAfterAcceptance(), run_config=config)
+
+        saved = state.to_string()
+        restored = await RunState.from_string(agent, saved)
+        result = await _run(agent, restored, stream)
+        assert [request["input"] for request in requests[1:]] == [[expected]]
+        assert json.loads(saved)["previous_response_id"] == result.last_response_id == "resp_done"
+        assert result.final_output == "Done" and result.to_state().pending_input == pending
+        if not hosted:
+            assert len(editor.operations) == 1
 
 
 @pytest.mark.allow_call_model_methods
@@ -2515,8 +3026,67 @@ def _done_frames(items: list[tuple[int, dict[str, Any]]], *responses: dict[str, 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_status", [True, False])
+async def test_completed_stream_keeps_terminal_reasoning_after_tool_approval(
+    include_status: bool,
+) -> None:
+    actions: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def submit() -> str:
+        actions.append("submitted")
+        return "Submitted."
+
+    call = get_response_obj([get_function_tool_call("submit", "{}")], "resp_call").model_dump()
+    call["status"] = "completed"
+    reasoning = {"type": "reasoning", "id": "rs", "summary": [], "encrypted_content": "final"}
+    answer = get_response_obj([get_text_message("Done")], "resp_done").model_dump(
+        exclude={"status"}
+    )
+    if include_status:
+        answer["status"] = "completed"
+    answer["output"].insert(0, reasoning)
+    frames = _done_frames([(0, dict(reasoning, encrypted_content="earlier"))])
+    frames.append(
+        json.dumps({"type": "response.completed", "sequence_number": 1, "response": answer})
+    )
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        if not actions:
+            return _reply(request, call)
+        assert json.loads(request.content)["input"][-1] == _update()
+        return httpx2.Response(
+            200,
+            content="".join(f"data: {frame}\n\n" for frame in frames),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            tools=[submit],
+            model_settings=ModelSettings(store=True, reasoning=Reasoning.model_validate(_NATIVE)),
+        )
+        paused = await _run(agent, "Submit", True)
+        assert not actions
+        state = await RunState.from_string(agent, paused.to_state().to_string())
+        state.approve(state.get_interruptions()[0])
+        state.add_input([_update()])
+        result = await _run(agent, state, True)
+
+    assert actions == ["submitted"]
+    assert result.final_output == "Done"
+    item = result.raw_responses[-1].output[0]
+    assert isinstance(item, ResponseReasoningItem) and item.encrypted_content == "final"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("missing", ["all", "encrypted", "partial"])
+@pytest.mark.parametrize("missing", ["all", "encrypted", "partial", "clock_pair"])
 async def test_ws_continuation_uses_done_items_when_completion_omits_output(
     stream: bool, missing: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2530,7 +3100,12 @@ async def test_ws_continuation_uses_done_items_when_completion_omits_output(
         first["output"] = items[1::2]
     last = get_response_obj([get_text_message("Done")], "resp_final").model_dump()
     last["status"] = "completed"
-    ws = DummyWSConnection(_done_frames(list(enumerate(items)), first, last))
+    done = items
+    if missing == "clock_pair":
+        # Only the terminal carries the clock pair after a completed progress message.
+        done = items[:-2]
+        first["output"] = items[-2:]
+    ws = DummyWSConnection(_done_frames(list(enumerate(done)), first, last))
 
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
         return ws
@@ -2562,7 +3137,18 @@ async def test_ws_continuation_uses_done_items_when_completion_omits_output(
 @pytest.mark.parametrize("transport", ["sse", "ws", "ws_stream"])
 @pytest.mark.parametrize(
     "case",
-    ["encrypted", "subset", "pending", "unconfirmed", "identity", "conflict", "duplicate", "gap"],
+    [
+        "encrypted",
+        "subset",
+        "commentary",
+        "final_answer",
+        "pending",
+        "unconfirmed",
+        "identity",
+        "conflict",
+        "duplicate",
+        "gap",
+    ],
 )
 async def test_deadline_with_partial_terminal_output(
     transport: str, case: str, monkeypatch: pytest.MonkeyPatch
@@ -2577,6 +3163,12 @@ async def test_deadline_with_partial_terminal_output(
         # Items can finish out of order. Retain each exactly once in output order.
         payload["output"] = payload["output"][1::2]
         done = [*reversed(done), done[2]]
+    elif case in {"commentary", "final_answer"}:
+        # Only the message has a done event. The clock pair follows in the terminal frame.
+        message = payload["output"].pop(3)
+        if case == "final_answer":
+            message["phase"] = "final_answer"
+        done = [(3, message)]
     elif case in {"pending", "unconfirmed"}:
         done.append((len(items), get_function_tool_call("lookup", "{}", "pending").model_dump()))
         if case == "unconfirmed":
@@ -2616,12 +3208,15 @@ async def test_deadline_with_partial_terminal_output(
             model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False),
         )
         try:
-            if case in {"encrypted", "subset"}:
+            if case in {"encrypted", "subset", "commentary"}:
                 result = await _run(agent, "Check", transport != "ws")
                 assert result.checkpoint_reason == _EXPIRY
                 assert result.to_input_list()[1:] == items
                 state = await RunState.from_string(agent, result.to_state().to_string())
                 assert state.checkpoint_reason == _EXPIRY
+                assert [
+                    entry["raw_item"]["id"] for entry in state.to_json()["generated_items"]
+                ] == [item["id"] for item in items]
             else:
                 with pytest.raises(ModelBehaviorError):
                     await _run(agent, "Check", transport != "ws")
@@ -2721,8 +3316,20 @@ async def test_failed_stream_keeps_later_server_acceptance(decision: str) -> Non
 @pytest.mark.parametrize(
     "case",
     [
+        "unrequested_update",
+        "compaction_update",
+        "conflicting_update",
+        "terminal_update_conflict",
         "encrypted",
         "partial",
+        "continuation",
+        "implicit_continuation",
+        "shell",
+        "shell_done",
+        "hosted_shell",
+        "hosted_shell_done",
+        "final_prefix",
+        "anchored_final",
         "no_id",
         "partial_no_id",
         "done_only",
@@ -2751,17 +3358,51 @@ async def test_persistent_tool_turn_replays_completed_items(
         return "found"
 
     call = get_function_tool_call("lookup", "{}", "call_1").model_dump(exclude_none=True)
-    if case in {"encrypted", "partial"}:
+    prefix_only = case in {"continuation", "implicit_continuation", "final_prefix"}
+    if prefix_only or case in {"encrypted", "partial"}:
         call.update(id="fc_1", status="completed")
     else:
         call.pop("id")
+    shell = None
+    if case in {"shell", "shell_done", "hosted_shell", "hosted_shell_done"}:
+        shell = (
+            ShellTool(environment={"type": "container_auto"})
+            if case.startswith("hosted")
+            else ShellTool(
+                executor=lambda _: pytest.fail("Shell needs approval"), needs_approval=True
+            )
+        )
+        call = cast(dict[str, Any], make_shell_call("shell_1", status="completed"))
+        # The registered tool determines who runs the command, even if the response says local.
+        call["environment"] = {"type": "local"}
     items = [*_expired()["output"], call]
     first = get_response_obj([], "resp_work").model_dump()
     first.update(status="completed", output=[call])
     first["usage"].update(input_tokens=12, output_tokens=16, total_tokens=28)
-    if case == "encrypted":
+    unrequested = case in {
+        "unrequested_update",
+        "compaction_update",
+        "conflicting_update",
+        "terminal_update_conflict",
+    }
+    if unrequested:
+        update = {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
+        items = [update, call]
+        if case == "compaction_update":
+            items.insert(0, {"type": "compaction", "id": "cmp", "encrypted_content": "summary"})
+        elif case == "conflicting_update":
+            first["output"] = [dict(_update(), id="cu"), call]
+        elif case == "terminal_update_conflict":
+            items = [dict(call, arguments='{"unexpected":true}')]
+            first["output"] = [call, update]
+    elif case == "encrypted":
         first["output"] = [*_expired()["output"], call]
         first["output"][2].pop("encrypted_content")
+    elif prefix_only or case == "anchored_final":
+        if case != "implicit_continuation":
+            first["end_turn"] = False
+        if case in {"final_prefix", "anchored_final"}:
+            items[3]["phase"] = "final_answer"
     elif case == "no_id":
         first.update(end_turn=False, output=items)
     elif case == "done_status":
@@ -2798,7 +3439,14 @@ async def test_persistent_tool_turn_replays_completed_items(
         ]
     last = get_response_obj([get_text_message("Done")], "resp_final").model_dump()
     last["status"] = "completed"
-    frames = _done_frames(list(enumerate(items)), first)
+    # A populated terminal may confirm a call without a done event for that slot.
+    omit_call = (
+        prefix_only
+        or case in {"shell", "hosted_shell"}
+        or (unrequested and case != "terminal_update_conflict")
+    )
+    done_items = items[:-1] if omit_call else items
+    frames = _done_frames(list(enumerate(done_items)), first)
     if case == "cancelled":
         # Only the event envelope claims success, not the embedded response.
         frames[-1] = json.dumps(dict(json.loads(frames[-1]), type="response.completed"))
@@ -2831,14 +3479,22 @@ async def test_persistent_tool_turn_replays_completed_items(
         agent = Agent(
             name="Worker",
             model=model,
-            tools=[lookup],
-            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False),
+            tools=[shell or lookup],
+            model_settings=ModelSettings(
+                reasoning=None if unrequested else Reasoning.model_validate(_NATIVE), store=False
+            ),
         )
         try:
             if case in {
                 "in_progress",
                 "incomplete",
                 "unconfirmed",
+                "conflicting_update",
+                "terminal_update_conflict",
+                "final_prefix",
+                "anchored_final",
+                "hosted_shell",
+                "hosted_shell_done",
                 "conflict",
                 "trailing",
                 "duplicate",
@@ -2876,6 +3532,11 @@ async def test_persistent_tool_turn_replays_completed_items(
             if isinstance(model, OpenAIResponsesWSModel):
                 await model.close()
 
+    if shell is not None:
+        assert len(result.interruptions) == len(requests) == 1
+        assert result.final_output is None and not actions
+        assert result.to_input_list()[1:-1] == items[:-1]
+        return
     assert result.final_output == "Done" and actions == ["lookup"]
     assert len(requests) == 2
     replay = requests[1]["input"]
@@ -3250,9 +3911,9 @@ async def test_retry_after_continued_tool_turn_keeps_its_output(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("transport", ["response", "stream", "split"])
 @pytest.mark.parametrize("mode", ["continue", "memory", "restored", "plain"])
-async def test_compaction_format_echo_preserves_wire_keys(stream: bool, mode: str) -> None:
+async def test_compaction_format_echo_preserves_wire_keys(transport: str, mode: str) -> None:
     from pydantic import BaseModel
 
     class Answer(BaseModel):
@@ -3263,6 +3924,7 @@ async def test_compaction_format_echo_preserves_wire_keys(stream: bool, mode: st
     echo: dict[str, Any] = {"type": "configuration_update", "id": "cu"}
     compacted = {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
     plain = mode == "plain"
+    stream = transport != "response"
 
     async def handle(request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
@@ -3273,7 +3935,7 @@ async def test_compaction_format_echo_preserves_wire_keys(stream: bool, mode: st
             first["output"][:0] = [compacted, echo]
             if mode == "continue":
                 first.update(status="completed", incomplete_details=None, end_turn=False)
-            return _reply(request, first)
+            return _reply(request, first, split_update=transport == "split")
         message = get_text_message("Done" if plain else '{"schema_":"Done"}')
         final = get_response_obj([message], "resp_done").model_dump()
         return _reply(request, dict(final, status="completed"))

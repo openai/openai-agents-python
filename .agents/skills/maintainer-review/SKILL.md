@@ -7,20 +7,7 @@ description: Assess a GitHub issue or PR for demonstrated need, supported altern
 
 ## Objective
 
-Make a maintainer decision, not a generic code-review summary. Separate these questions:
-
-1. Is the claimed behavior real?
-2. What user outcome or constraint exists independently of the reporter's proposed API or fix?
-3. Can supported functionality already achieve that outcome with reasonable composition or configuration?
-4. If a gap remains, is the proposed solution the best design and implementation layer?
-5. Can normal users plausibly reach the gap, and what happens when they do?
-6. Is it important enough to act on now?
-7. If this PR did not already exist, would maintainers choose to open and implement the same work?
-8. For a PR, is this solution worth merging and maintaining?
-9. Can overlapping or stale operations corrupt shared state or clean up resources owned by surviving work?
-10. If competing PRs exist, which single implementation path should maintainers pursue?
-11. Which ambiguous scope or semantic choices are maintainer-owned product/API decisions, and what concrete direction should the contributor implement?
-12. What concise maintainer message should communicate a closure or change request clearly and politely?
+Decide whether a demonstrated need justifies maintainer action, which implementation is worth maintaining and what to communicate under the contribution policy. Separate technical merit, impact and submission eligibility.
 
 Treat an issue's requested field, callback, flag, class, or implementation strategy as a proposed mechanism, not as the accepted requirement. Do not begin by asking how to implement it. First prove that a concrete user outcome is not already supported and that the proposed mechanism is better than the available alternatives.
 
@@ -37,6 +24,8 @@ Lead with the current review state. Use `Preliminary assessment` while decision-
 - Identify the released behavior boundary when compatibility or regression claims matter.
 - When a proposed change removes, reorders, or reinterprets an established observable or an explicit existing test expectation, inspect the introducing commit, blame, and original tests before any positive assessment. Intentional released coverage is compatibility-risk evidence even when it is not by itself a permanent public contract.
 - Verify whether linked evidence matches the PR's exact runtime variant, provider or tool type, triggering condition, and user outcome. A generic issue title, conceptual similarity, or wording such as `Related to` does not transfer evidence of need to an adjacent extension. If the reported scenario has already been fixed, treat additional variants as new needs requiring their own evidence.
+
+Apply the [contribution policy](../../../CONTRIBUTING.md#contribution-policy) separately from technical merit. Only repository collaborators can submit PRs here, including docs and examples. Use the [comment rules](references/evaluation-framework.md#maintainer-comment-drafts) for every draft, including issue replies, competing PRs and follow-ups. For external or unknown authors, keep implementation with maintainers. A sound patch can inform a maintainer fix without being eligible to merge.
 
 Respect repository instructions for remote access and mutation. A review does not authorize comments, labels, branch changes, pushes, or other remote writes.
 
@@ -139,18 +128,7 @@ Use this evidence order:
 
 Produce the result from static evidence:
 
-##### Mandatory unmet-need and design pass
-
-Before a positive assessment, complete the pass in step 2 and be able to state all of the following from concrete evidence:
-
-1. The user outcome and the concrete gap in current support, including any demonstrated cost or risk of composing it correctly.
-2. The closest existing API or composition path and the exact reason it is insufficient.
-3. Why the proposed behavior belongs at the chosen abstraction layer instead of a caller, adapter, validation, documentation, or existing extension point.
-4. Why the proposed permanent contract is better than no code change and the strongest narrower alternative.
-5. What real scenario, compatibility requirement, or repeated demand justifies the new maintenance surface.
-6. Whether maintainers would choose to pursue the same work if no contributor had already supplied a patch.
-
-If any answer is missing and could change whether code should exist at all, do not call the issue actionable or the PR merge-worthy. Request only the evidence needed to distinguish a genuine capability gap from a usage, discoverability, or solution-design problem. This is a product and architecture evidence gap, not a runtime-probe trigger by itself.
+Reuse the need and design assessment from step 2. Before a positive assessment, ask whether maintainers would pursue this work without a submitted patch. If missing product evidence could change that answer, withhold a positive assessment and request only that evidence. A product decision alone does not call for a runtime investigation.
 
 ##### Mandatory changed-behavior coverage pass
 
@@ -213,7 +191,7 @@ Use one code recommendation:
 
 `Merge-worthy as-is` and `Merge-worthy after focused changes` are invalid unless `Need status` is `Demonstrated`. A bounded set of implementation fixes cannot promote a `Plausible but unproven` need into a merge-worthy recommendation.
 
-For `Merge-worthy as-is` and `Merge-worthy after focused changes`, use one repository-readiness status when it helps communicate the integration state:
+Treat code recommendations as technical judgments. For a known non-collaborator, recommend closing the submission and assess the underlying issue separately. If eligibility is unknown, avoid claiming readiness or recommending a merge. For eligible PRs rated `Merge-worthy as-is` or `Merge-worthy after focused changes`, use one repository-readiness status when it helps communicate the integration state:
 
 - **Ready**: current head is reviewable and required checks are green.
 - **CI or review pending**: code recommendation is stable, but required external gates are incomplete.
@@ -226,9 +204,7 @@ Do not downgrade an otherwise sound code recommendation solely because CI is pen
 
 When multiple open PRs address the same issue, make one portfolio-level recommendation: select the strongest PR, request focused changes in one candidate, combine specific ideas into one PR, supersede all candidates with a simpler approach, or close duplicates. Explain why the recommended path is better than each alternative without turning the report into line-by-line review.
 
-Always compare the proposed patch with the strongest existing supported approach and at least one alternative: no code change, validation or documentation, a narrower fix, reuse of an existing helper, or a different layer that enforces the invariant consistently. A review is incomplete if it establishes only that the patch works without establishing why the current product cannot meet the underlying need and why this design is preferable.
-
-When multiple plausible semantic scopes, compatibility boundaries, or public API contracts remain, do not ask the contributor to choose among maintainer-owned options. Decide the preferred scope from the evidence, compatibility contract, and product/API design principles, then request that specific change. If the evidence is insufficient to choose, mark the review preliminary or request maintainer input; do not present an open-ended implementation fork as the contributor's decision.
+When multiple plausible semantic scopes, compatibility boundaries, or public API contracts remain, do not ask the contributor to choose among maintainer-owned options. Decide the preferred scope from the evidence, compatibility contract, and product/API design principles, then specify the maintainer action under the contribution policy. If the evidence is insufficient to choose, mark the review preliminary or request maintainer input; do not present an open-ended implementation fork as the contributor's decision.
 
 ### 7. Report findings and maintainer action
 
@@ -247,13 +223,7 @@ For PRs, put `Need status` before code recommendation. When the need is not `Dem
 
 When existing functionality or a better alternative materially affects the decision, state it explicitly in the evidence and recommendation. Name the exact supported path, what it does and does not cover, and why it is preferable. Do not bury a `Not worth completing` or `Supersede with a simpler alternative` conclusion beneath praise for implementation quality.
 
-When recommending closure, requesting more evidence, requesting code changes, or superseding a PR, append the English, copy-paste-ready maintainer comment defined by the framework. If multiple PRs need different actions, label one draft for each affected PR. Include only merge-blocking requests in the main action paragraph; keep optional documentation or polish clearly non-blocking or omit it.
-
-Before returning any maintainer comment draft, perform a GitHub paste-readiness pass using the repository-wide rule in `AGENTS.md` and the detailed guidance in `references/evaluation-framework.md`. In the draft, use `#123` for same-repository issues or PRs and `owner/repo#123` for cross-repository references. Remove Markdown-linked issue or PR labels, Codex navigation links, local file links, Codex-only citation markers or footnotes, and app directives from the copy-ready draft. Preserve ordinary descriptive links to API docs, design notes, and other targets without native GitHub issue or pull-request syntax.
-
-Also perform an action-delta pass. Every imperative sentence must correspond to a concrete difference between the current remote head and the desired state. Remove requests to "keep", "preserve", document, test, or change behavior that the current head already satisfies or that is not merge-blocking. A `Merge-worthy as-is` result must not contain change-request language. Keep portfolio comparisons out of a contributor-facing draft unless duplicate or supersession handling is the action for that target.
-
-For request-changes comments, phrase maintainer-owned semantic decisions as a directive, not as a menu. It is fine to mention the rejected alternative briefly in the rationale, but the requested action must identify the chosen behavior, scope, or compatibility boundary. Use "please do X because..." instead of "either do X or Y" when X versus Y changes the SDK contract or user-visible semantics.
+For closure, evidence requests, focused changes or supersession, append the English copy-ready draft from [Maintainer comment drafts](references/evaluation-framework.md#maintainer-comment-drafts). Label one draft per affected target and check each audience and action separately. Use the GitHub-ready output rules in AGENTS.md.
 
 Do not produce a line-by-line review unless requested. Do not equate passing tests with merge-worthiness, or a logically correct patch with practical value.
 

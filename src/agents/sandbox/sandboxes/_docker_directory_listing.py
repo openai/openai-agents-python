@@ -8,7 +8,8 @@ from ..util.parse_utils import parse_ls_la
 LIST_DIRECTORY_SCRIPT = r"""
 set -eu
 LC_ALL=C
-export LC_ALL
+TIME_STYLE=locale
+export LC_ALL TIME_STYLE
 
 # Keep control characters in displayed names and link targets off separate
 # lines. Never use the displayed name to determine a path.

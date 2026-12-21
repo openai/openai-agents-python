@@ -711,6 +711,43 @@ async def test_server_filter_omission_remains_pending_for_later_nonstream_turn()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_server_tool_can_stage_input_when_filter_defers_all_pending_input(
+    streamed: bool,
+) -> None:
+    model, agent, state, _ = await _make_after_turn_state(auto_previous_response_id=True)
+    state.add_input("Use my work address")
+
+    @function_tool(failure_error_function=None)
+    def book() -> str:
+        state.add_input("Email the ticket")
+        return "ticket"
+
+    def defer(data: CallModelData[Any]) -> ModelInputData:
+        items = data.model_data.input
+        if len(model.calls) == 1:
+            items = [item for item in items if _message_text(item) != "Use my work address"]
+        return ModelInputData(input=items, instructions=data.model_data.instructions)
+
+    agent.tools.append(book)
+    model.extend([[get_function_tool_call("book", "{}", "book")], [get_text_message("Done")]])
+    config = RunConfig(call_model_input_filter=defer)
+    if streamed:
+        stream = Runner.run_streamed(agent, state, run_config=config)
+        async for _ in stream.stream_events():
+            pass
+        assert stream.final_output == "Done"
+    else:
+        assert (await Runner.run(agent, state, run_config=config)).final_output == "Done"
+    assert model.calls[-1].input == [
+        {"type": "function_call_output", "call_id": "book", "output": "ticket"},
+        {"role": "user", "content": "Use my work address"},
+        {"role": "user", "content": "Email the ticket"},
+    ]
+    assert not state.pending_input
+
+
+@pytest.mark.asyncio
 async def test_server_filter_omission_survives_streamed_state_round_trip() -> None:
     model, agent, state, calls = await _make_after_turn_state(auto_previous_response_id=True)
     state.add_input("Late input")

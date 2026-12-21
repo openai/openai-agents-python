@@ -39,6 +39,7 @@ from agents.run_config import ModelInputData
 from agents.run_internal.model_retry import get_response_with_retry, stream_response_with_retry
 from agents.testing import ModelCall, ModelStep, ScriptedModel
 from agents.usage import Usage
+from agents.util._types import MaybeAwaitable
 from tests.model_test_helpers import get_response_obj
 from tests.test_responses import get_text_message
 
@@ -646,18 +647,33 @@ async def test_hosted_mcp_approval_resume_does_not_replay_on_conversation_locked
 
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
-@pytest.mark.parametrize("current_header,expected_sends", [(False, 1), (True, 2)])
-async def test_hosted_mcp_resume_uses_only_current_retry_header(
-    current_header: bool, expected_sends: int
+@pytest.mark.parametrize(
+    "status,current_header,expected_sends",
+    [(500, False, 1), (500, True, 2), (400, False, 1)],
+)
+async def test_hosted_mcp_resume_uses_only_current_retry_metadata(
+    status: int, current_header: bool, expected_sends: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Exercise real HTTP exception chaining when the application resumes inside an except block.
     approvals: list[list[dict[str, Any]]] = []
+    contexts: list[RetryPolicyContext] = []
+    delays: list[float] = []
+    provider_policy = retry_policies.provider_suggested()
+
+    def policy(context: RetryPolicyContext) -> MaybeAwaitable[bool | RetryDecision]:
+        contexts.append(context)
+        return provider_policy(context)
+
+    async def record_delay(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr("agents.run_internal.model_retry._sleep_for_retry", record_delay)
 
     def handle(request: httpx2.Request) -> httpx2.Response:
         items = json.loads(request.content)["input"]
         approvals.append([i for i in items if i.get("type") == "mcp_approval_response"])
         headers = {"x-should-retry": "true"} if current_header else {}
-        return httpx2.Response(500, headers=headers, json={"error": {"message": "failed"}})
+        return httpx2.Response(status, headers=headers, json={"error": {"message": "failed"}})
 
     request = McpApprovalRequest(
         id="req", type="mcp_approval_request", server_label="server", name="record", arguments="{}"
@@ -669,8 +685,8 @@ async def test_hosted_mcp_resume_uses_only_current_retry_header(
         model_settings=ModelSettings(
             retry=ModelRetrySettings(
                 max_retries=1,
-                policy=retry_policies.provider_suggested(),
-                backoff={"initial_delay": 0},
+                policy=policy,
+                backoff={"initial_delay": 0.01, "jitter": False},
             )
         ),
     )
@@ -680,8 +696,19 @@ async def test_hosted_mcp_resume_uses_only_current_retry_header(
     async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http_client:
         client = AsyncOpenAI(api_key="test", http_client=http_client)
         config = RunConfig(model=OpenAIResponsesModel("test-model", openai_client=client))
-        unrelated = _status_error(503)
-        unrelated.response.headers["x-should-retry"] = "false" if current_header else "true"
+        unrelated = APIStatusError(
+            "unrelated",
+            response=httpx2.Response(
+                429,
+                request=httpx2.Request("POST", "https://example.invalid"),
+                headers={
+                    "retry-after": "45",
+                    "x-request-id": "req_other",
+                    "x-should-retry": "false" if current_header else "true",
+                },
+            ),
+            body={"code": "rate_limit_exceeded"},
+        )
         try:
             raise unrelated
         except APIStatusError:
@@ -692,6 +719,35 @@ async def test_hosted_mcp_resume_uses_only_current_retry_header(
         == [[{"type": "mcp_approval_response", "approval_request_id": "req", "approve": True}]]
         * expected_sends
     )
+    assert delays == ([0.01] if current_header else [])
+    (context,) = contexts
+    assert context.normalized.status_code == status
+    assert context.normalized.retry_after is None
+    assert context.normalized.error_code is None
+    assert context.normalized.request_id is None
+    if status == 400:
+        # The runner must also isolate metadata when the provider gives no advice.
+        assert context.provider_advice is None
+
+
+@pytest.mark.parametrize("hosted,explicit", [(True, False), (True, True), (False, False)])
+def test_retry_advice_for_wrapped_timeout(hosted: bool, explicit: bool) -> None:
+    timeout = APITimeoutError(request=httpx2.Request("POST", "https://example.invalid"))
+    with pytest.raises(RuntimeError) as exc:
+        try:
+            raise timeout
+        except APITimeoutError:
+            if explicit:
+                raise RuntimeError("wrapped") from timeout
+            raise RuntimeError("unrelated") from None
+    advice = get_openai_retry_advice(
+        ModelRetryAdviceRequest(error=exc.value, attempt=1, stream=False, has_hosted_mcp=hosted)
+    )
+    if hosted and not explicit:
+        assert advice is None
+    else:
+        assert advice is not None and advice.suggested
+        assert advice.normalized is not None and advice.normalized.is_timeout
 
 
 @pytest.mark.asyncio

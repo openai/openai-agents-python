@@ -4,6 +4,7 @@ from collections import OrderedDict
 
 import pytest
 
+from agents import FunctionTool
 from agents.exceptions import UserError
 from agents.strict_schema import ensure_strict_json_schema, resolve_ref
 
@@ -991,6 +992,91 @@ def test_ref_with_anchor_is_still_expanded():
         "$anchor": "value",
         "type": "string",
     }
+
+
+def _tree_tool(schema: dict[str, object]) -> FunctionTool:
+    async def store_tree(ctx: object, args: str) -> None:
+        pass
+
+    return FunctionTool(
+        name="store_tree",
+        description="Store a tree",
+        params_json_schema=schema,
+        on_invoke_tool=store_tree,
+    )
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"$ref": "#", "description": "child"},
+        {"allOf": [{"$ref": "#"}], "description": "child"},
+    ],
+    ids=["direct", "singleton-allOf"],
+)
+def test_function_tool_preserves_annotated_root_ref(item: dict[str, object]) -> None:
+    from jsonschema import Draft202012Validator
+
+    schema = {"type": "object", "properties": {"children": {"type": "array", "items": item}}}
+    original = copy.deepcopy(schema)
+    result = _tree_tool(schema).params_json_schema
+
+    assert schema == original
+    assert result["properties"]["children"]["items"] == {
+        "description": "child",
+        "anyOf": [{"$ref": "#"}],
+    }
+    assert ensure_strict_json_schema(copy.deepcopy(result)) == result
+    validator = Draft202012Validator(result)
+    validator.validate({"children": [{"children": []}]})
+    assert not validator.is_valid({"children": [{}]})
+    assert not validator.is_valid({"children": [{"children": [], "extra": True}]})
+    with pytest.raises(UserError, match="reference whose target was not validated"):
+        ensure_strict_json_schema(original, _reject_open_objects=True)
+
+
+def test_single_all_of_root_ref_checks_retained_pointers() -> None:
+    from jsonschema import Draft202012Validator
+
+    other_item = {"$ref": "#/properties/children/items/allOf/0"}
+    schema = {
+        "type": "object",
+        "properties": {
+            "children": {"type": "array", "items": {"allOf": [{"$ref": "#"}]}},
+            "others": {"type": "array", "items": other_item},
+        },
+    }
+    tree = {"children": [], "others": [{"children": [], "others": []}]}
+    Draft202012Validator(schema).validate(tree)
+    with pytest.raises(UserError, match="cannot verify a retained reference"):
+        _tree_tool(schema)
+
+    # Flattening removes the allOf entry but preserves the items schema.
+    other_item["$ref"] = "#/properties/children/items"
+    result = _tree_tool(schema).params_json_schema
+    Draft202012Validator(result).validate(tree)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"$ref": "#"},
+        {"$ref": "#", "description": "loop"},
+        {"allOf": [{"$ref": "#"}], "description": "loop"},
+        {"allOf": [{"allOf": [{"$ref": "#"}]}, {"type": "object"}]},
+        {"$defs": {"alias": {"$ref": "#"}}, "$ref": "#/$defs/alias"},
+    ],
+    ids=["bare", "annotated", "singleton-allOf", "nested-allOf", "alias"],
+)
+def test_self_only_root_ref_is_rejected(schema: dict[str, object]) -> None:
+    with pytest.raises(UserError, match="root"):
+        ensure_strict_json_schema(schema)
+
+
+def test_single_all_of_root_ref_rejects_parent_constraint() -> None:
+    child = {"allOf": [{"$ref": "#"}], "minProperties": 2}
+    with pytest.raises(UserError, match="incompatible sibling.*minProperties"):
+        ensure_strict_json_schema({"type": "object", "properties": {"child": child}})
 
 
 def test_annotated_recursive_ref_survives_output_and_function_schemas() -> None:

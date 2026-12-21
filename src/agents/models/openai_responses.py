@@ -73,6 +73,7 @@ from ..tool import (
     Tool,
     ToolSearchTool,
     WebSearchTool,
+    _computer_for_serialization,
     has_required_tool_search_surface,
     validate_responses_programmatic_tool_calling_configuration,
     validate_responses_tool_search_configuration,
@@ -112,10 +113,11 @@ from ._persistent_reasoning import (
 )
 from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
 from ._retry_runtime import (
-    iter_error_chain,
+    retry_error_chain,
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
 )
+from ._run_context import take_model_dispatch
 from .default_models import _omit_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
@@ -767,9 +769,8 @@ class OpenAIResponsesModel(Model):
                     and not tracing.is_disabled()
                     and self._uses_official_openai_endpoint()
                 )
-                streamed_output = (
-                    StreamedOutput() if has_persistent_reasoning(model_settings) else None
-                )
+                persistent = has_persistent_reasoning(model_settings)
+                streamed_output = StreamedOutput(persistent=persistent, tools=tools)
                 stream = await self._fetch_response(
                     system_instructions,
                     input,
@@ -790,22 +791,16 @@ class OpenAIResponsesModel(Model):
                 try:
                     async for chunk in stream:
                         chunk_type = getattr(chunk, "type", None)
-                        if streamed_output is not None and isinstance(
-                            chunk, ResponseOutputItemDoneEvent
-                        ):
+                        if isinstance(chunk, ResponseOutputItemDoneEvent):
                             streamed_output.add(chunk)
                         checkpoint = (
                             checkpoint_reason(chunk.response, streamed_output=streamed_output)
-                            if streamed_output is not None
-                            and isinstance(chunk, ResponseIncompleteEvent)
+                            if persistent and isinstance(chunk, ResponseIncompleteEvent)
                             else None
                         )
                         if (
                             isinstance(chunk, ResponseCompletedEvent)
-                            and (
-                                streamed_output is None
-                                or streamed_output.accept_completion(chunk.response)
-                            )
+                            and streamed_output.accept_completion(chunk.response)
                         ) or (isinstance(chunk, ResponseIncompleteEvent) and checkpoint):
                             if checkpoint:
                                 _mark_transport_request_without_usage(chunk.response)
@@ -994,7 +989,7 @@ class OpenAIResponsesModel(Model):
             if has_persistent_reasoning(model_settings):
                 failed = not is_completion(response) and checkpoint_reason(response) is None
             else:
-                failed = getattr(response, "status", None) in {"failed", "incomplete"}
+                failed = getattr(response, "status", None) in {"failed", "incomplete", "cancelled"}
             if failed:
                 raise response_terminal_failure_error(f"response.{response.status}", response)
             _mark_transport_request_without_usage(response)
@@ -1042,6 +1037,7 @@ class OpenAIResponsesModel(Model):
         stream: bool = False,
         prompt: ResponsePromptParam | None = None,
     ) -> dict[str, Any]:
+        on_dispatch = take_model_dispatch(self)
         list_input = ItemHelpers.input_to_new_input_list(input)
         list_input = _to_dump_compatible(list_input)
         list_input = self._remove_openai_responses_api_incompatible_fields(list_input)
@@ -1175,6 +1171,8 @@ class OpenAIResponsesModel(Model):
             keys = ", ".join(repr(key) for key in duplicate_extra_arg_keys)
             raise TypeError(f"responses.create() got multiple values for keyword arguments {keys}")
         create_kwargs.update(extra_args)
+        if on_dispatch is not None:
+            on_dispatch()
         return create_kwargs
 
     def _remove_openai_responses_api_incompatible_fields(self, list_input: list[Any]) -> list[Any]:
@@ -1302,7 +1300,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         return super()._supports_default_prompt_cache_key()
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
-        errors = tuple(iter_error_chain(request.error, include_context=not request.has_hosted_mcp))
+        errors = retry_error_chain(request.error, has_hosted_mcp=request.has_hosted_mcp)
         if _did_websocket_close_invalidate(errors):
             return ModelRetryAdvice(
                 suggested=False,
@@ -1457,19 +1455,19 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
 
         final_response: Response | None = None
         terminal_event_type: str | None = None
-        streamed_output = StreamedOutput() if persistent else None
+        streamed_output = StreamedOutput(persistent=persistent, tools=tools)
         async for event in events:
             event_type = getattr(event, "type", None)
-            if streamed_output is not None and isinstance(event, ResponseOutputItemDoneEvent):
+            if isinstance(event, ResponseOutputItemDoneEvent):
                 streamed_output.add(event)
-            elif isinstance(event, ResponseCompletedEvent) and (
-                streamed_output is None or streamed_output.accept_completion(event.response)
+            elif isinstance(event, ResponseCompletedEvent) and streamed_output.accept_completion(
+                event.response
             ):
                 final_response = event.response
                 terminal_event_type = event.type
             elif (
                 isinstance(event, ResponseIncompleteEvent)
-                and streamed_output is not None
+                and persistent
                 and checkpoint_reason(event.response, streamed_output=streamed_output)
             ):
                 final_response = event.response
@@ -2192,7 +2190,7 @@ class Converter:
     def _has_unresolved_computer_tool(cls, tools: Sequence[Tool] | None) -> bool:
         return any(
             isinstance(tool, ComputerTool)
-            and not isinstance(tool.computer, Computer | AsyncComputer)
+            and not isinstance(_computer_for_serialization(tool), Computer | AsyncComputer)
             for tool in tools or ()
         )
 
@@ -2390,7 +2388,7 @@ class Converter:
 
     @classmethod
     def _convert_preview_computer_tool(cls, tool: ComputerTool[Any]) -> ResponsesToolParam:
-        computer = tool.computer
+        computer = _computer_for_serialization(tool)
         if not isinstance(computer, Computer | AsyncComputer):
             raise UserError(
                 "Computer tool is not initialized for serialization. Call "

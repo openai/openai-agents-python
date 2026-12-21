@@ -5,6 +5,121 @@ from __future__ import annotations
 import pytest
 
 from agents import apply_diff
+from agents.apply_diff import _LineIndex
+
+
+def _apply_counting_tail_reads(source: str, diff: str, tail: str) -> tuple[str, int]:
+    # Instrument the original text to measure search work independently of elapsed time.
+    position = source.split("\n").index(tail)
+    reads = 0
+
+    class Lines(list[str]):
+        def __getitem__(self, key):
+            nonlocal reads
+            if key == position or (
+                isinstance(key, slice) and position in range(*key.indices(len(self)))
+            ):
+                reads += 1
+            return super().__getitem__(key)
+
+        def __iter__(self):
+            for i in range(len(self)):
+                yield self[i]
+
+    class Text(str):
+        def replace(self, old: str, new: str, count: int = -1, /) -> str:
+            return Text(super().replace(old, new, count))
+
+        def split(self, sep: str | None = None, maxsplit: int = -1) -> list[str]:
+            return Lines(super().split(sep, maxsplit))
+
+    result = apply_diff(Text(source), diff)
+    return result, reads
+
+
+def test_reused_anchor_insertions_do_not_rescan_the_tail() -> None:
+    result, reads = _apply_counting_tail_reads("root\ntail\n", "@@ root\n+x\n" * 32, "tail")
+    assert result == "root\n" + "x\n" * 32 + "tail\n"
+    assert 0 < reads <= 3
+
+
+def test_reused_anchor_bounds_cached_positions_in_a_blank_suffix() -> None:
+    diff = "@@ root\n-a\n+A\n@@ root\n \n+x"
+    source = "root\na\n" + "\n" * 8192
+    assert apply_diff(source, diff) == "root\nA\n\nx\n" + "\n" * 8191
+
+    # The returned text cannot expose how many offsets the unsuccessful header search retained.
+    index = _LineIndex(source.split("\n"), diff.split("\n"), str.strip)
+    assert index.find("root", 2) == -1
+    assert len(index.positions[""]) <= 16
+
+    # A blank context beyond the cached prefix still competes with the first match.
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source + "root\n\n", diff)
+
+
+def test_repeated_anchor_beyond_cached_positions_still_competes() -> None:
+    # The advisory header makes the parser search the entire file before editing setup.
+    source = "group\n" * 128 + "setup\nb\ngroup\nb\n"
+    diff = "@@ missing\n-setup\n+SETUP\n@@ group\n-b\n+B"
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, diff)
+
+
+def test_reused_anchor_with_distinct_contexts_does_not_rescan_later_blocks() -> None:
+    rows = ["a", "a", "b", "c", "d", "e", "f", "g"]
+    tail = "  child\nbegin\nother\nend\n"
+    source = "  child\n" + "".join(f"begin\n{row}\nend\n" for row in rows) + tail
+    diff = "".join(f"@@ child\n begin\n-{row}\n+updated\n end\n" for row in rows)
+    result, reads = _apply_counting_tail_reads(source, diff, "other")
+    assert result == "  child\n" + "begin\nupdated\nend\n" * len(rows) + tail
+    assert 0 < reads <= 5
+
+
+def test_competing_anchor_checks_full_context_and_respects_eof() -> None:
+    diff = "@@ group\n-a\n+A\n@@ group\n begin\n-b\n+B\n end"
+    prefix = "group\na\nbegin\nb\nend\ngroup\nbegin\nc\nend\nbegin\nb\nother\n"
+    assert (
+        apply_diff(prefix, diff)
+        == "group\nA\nbegin\nB\nend\ngroup\nbegin\nc\nend\nbegin\nb\nother\n"
+    )
+    source = prefix + "begin\nb\nend\n"
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, diff)
+    assert apply_diff(source, diff + "\n*** End of File") == (
+        "group\nA\nbegin\nb\nend\ngroup\nbegin\nc\nend\nbegin\nb\nother\nbegin\nB\nend\n"
+    )
+
+
+def test_named_child_narrows_a_repeated_parent_anchor() -> None:
+    source = "group\na\nchild\nb\ngroup\nb\n"
+    diff = "@@ group\n-a\n+A\n@@ group\n@@ child\n-b\n+B"
+    assert apply_diff(source, diff) == "group\nA\nchild\nB\ngroup\nb\n"
+
+
+def test_ambiguous_eof_fallback_precedes_invalid_later_section() -> None:
+    source = "group\nbegin\na\na\ngroup\nbegin\na\nend\n"
+    diff = "@@ group\n begin\n-a\n+A\n@@ group\n-a \n+B\n*** End of File\n@@\ninvalid"
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, diff)
+
+
+def test_exact_anchor_precedes_trimmed_competitors() -> None:
+    source = "  group\na\nb\ngroup\nb\n"
+    first = "@@\n-a\n+A\n"
+    assert apply_diff(source, first + "@@ group\n-b\n+B") == "  group\nA\nb\ngroup\nB\n"
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, first + "@@  group\n-b\n+B")
+
+
+def test_competing_anchors_use_their_own_search_ranges() -> None:
+    source = "first\nsecond\nsetup\na\nb\nc\nfirst\nc\nsecond\nend"
+    first = "@@ setup\n-a\n+A\n"
+    assert apply_diff(source, first + "@@ first\n-b\n+B\n@@ second\n-c\n+C") == (
+        "first\nsecond\nsetup\nA\nB\nC\nfirst\nc\nsecond\nend"
+    )
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, first + "@@ second\n-b\n+B\n@@ first\n-c\n+C")
 
 
 def test_apply_diff_with_floating_hunk_adds_lines() -> None:
@@ -171,6 +286,35 @@ def test_apply_diff_stacked_anchors_narrow_to_the_named_block() -> None:
     )
 
 
+def test_apply_diff_rejects_ambiguous_repeated_anchor_between_hunks() -> None:
+    source = (
+        "def run():\n    return 1\n"
+        "def setup():\n    return 2\n"
+        "def other():\n    return 1\n"
+        "def run():\n    return 1\n"
+    )
+    first = "@@ def setup():\n-    return 2\n+    return 3\n"
+    change = "-    return 1\n+    return 4"
+
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, first + "@@ def run():\n" + change)
+
+    # Including the declaration in the context identifies the intended function.
+    assert apply_diff(source, first + "@@\n def run():\n" + change) == (
+        "def run():\n    return 1\n"
+        "def setup():\n    return 3\n"
+        "def other():\n    return 1\n"
+        "def run():\n    return 4\n"
+    )
+
+
+@pytest.mark.parametrize("later", ["c", "  b"], ids=["no-match", "weaker-match"])
+def test_apply_diff_reuses_prior_anchor_when_its_context_is_stronger(later: str) -> None:
+    source = f"group\na\nb\ngroup\n{later}"
+    diff = "@@ group\n-a\n+A\n@@ group\n-b\n+B"
+    assert apply_diff(source, diff) == f"group\nA\nB\ngroup\n{later}"
+
+
 def test_apply_diff_single_anchor_stays_advisory_when_unmatched() -> None:
     """A single unmatched anchor keeps its established context fallback."""
     input_text = "a\nb\n"
@@ -259,6 +403,24 @@ def test_apply_diff_with_crlf_input_and_crlf_diff_preserves_crlf() -> None:
     input_text = "line1\r\nline2\r\nline3\r\n"
     diff = "\r\n".join(["@@ line1", "-line2", "+updated", " line3"])
     assert apply_diff(input_text, diff) == "line1\r\nupdated\r\nline3\r\n"
+
+
+def test_apply_diff_preserves_mixed_line_endings_on_update() -> None:
+    original = "header\r\ncontext\nold\nfooter\r\n"
+    diff = "@@ header\n context\n-old\n+new\n footer\n"
+    assert apply_diff(original, diff) == "header\r\ncontext\nnew\nfooter\r\n"
+
+
+def test_apply_diff_pairs_replacement_endings_and_uses_default_for_extra_lines() -> None:
+    original = "one\r\ntwo\nlast"
+    diff = "@@\n-one\n-two\n+first\n+second\n+extra\n last"
+    assert apply_diff(original, diff) == "first\r\nsecond\nextra\r\nlast"
+
+
+def test_apply_diff_preserves_mixed_blank_lines_across_separate_edits() -> None:
+    original = "first\n\r\nremove\n\nmiddle\r\n\r\nlast\n"
+    diff = "@@\n first\n \n-remove\n \n middle\n \n-last\n+updated\n"
+    assert apply_diff(original, diff) == "first\n\r\n\nmiddle\r\n\r\nupdated\n"
 
 
 def test_apply_diff_create_mode_preserves_crlf_newlines() -> None:

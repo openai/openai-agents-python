@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import pytest
 from openai import omit
+from openai.types.beta.beta_response_usage import BetaResponseUsage
 from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseOutputItemDoneEvent,
@@ -48,21 +49,33 @@ def _response(response_id: str, output: Sequence[object]) -> SimpleNamespace:
 
 def _usage(
     *,
+    usage_kind: str,
     input_tokens: int,
     cached_tokens: int,
     cache_write_tokens: int,
     output_tokens: int,
     reasoning_tokens: int,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        input_tokens=input_tokens,
-        input_tokens_details=SimpleNamespace(
-            cached_tokens=cached_tokens,
-            cache_write_tokens=cache_write_tokens,
-        ),
-        output_tokens=output_tokens,
-        output_tokens_details=SimpleNamespace(reasoning_tokens=reasoning_tokens),
-        total_tokens=input_tokens + output_tokens,
+) -> BetaResponseUsage:
+    # The beta client distinguishes omitted fields from explicit nulls on its typed models.
+    details: dict[str, Any] = {
+        "cached_tokens": cached_tokens,
+        "cache_write_tokens": cache_write_tokens,
+    }
+    if usage_kind == "lifetimes":
+        details["cache_write_tokens_details"] = {
+            "ttl_30m_tokens": 1,
+            "ttl_12h_tokens": cache_write_tokens - 1,
+        }
+    elif usage_kind == "null":
+        details["cache_write_tokens_details"] = None
+    return BetaResponseUsage.model_validate(
+        {
+            "input_tokens": input_tokens,
+            "input_tokens_details": details,
+            "output_tokens": output_tokens,
+            "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
+            "total_tokens": input_tokens + output_tokens,
+        }
     )
 
 
@@ -600,11 +613,12 @@ async def test_runner_injects_two_subagent_calls_into_one_active_response() -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize("reports_usage", [False, True])
+@pytest.mark.parametrize("usage_kind", ["none", "totals", "null", "lifetimes"])
 async def test_injection_failure_after_completion_starts_continuation_response(
     streamed: bool,
-    reports_usage: bool,
+    usage_kind: str,
 ) -> None:
+    reports_usage = usage_kind != "none"
     function_call = {
         "id": "fc_fallback",
         "type": "function_call",
@@ -622,6 +636,7 @@ async def test_injection_failure_after_completion_starts_continuation_response(
     completed_first_response = _response("resp_old", [function_call])
     if reports_usage:
         completed_first_response.usage = _usage(
+            usage_kind=usage_kind,
             input_tokens=12,
             cached_tokens=3,
             cache_write_tokens=1,
@@ -651,6 +666,7 @@ async def test_injection_failure_after_completion_starts_continuation_response(
     completed_second_response = _response("resp_new", [final_message])
     if reports_usage:
         completed_second_response.usage = _usage(
+            usage_kind=usage_kind,
             input_tokens=7,
             cached_tokens=2,
             cache_write_tokens=4,
@@ -675,7 +691,7 @@ async def test_injection_failure_after_completion_starts_continuation_response(
     agent = Agent(
         name="SDK root",
         model=model,
-        model_settings=ModelSettings(store=False),
+        model_settings=ModelSettings(store=False, preserve_raw_usage=True),
         tools=[lookup_document],
     )
     result: Any
@@ -685,7 +701,17 @@ async def test_injection_failure_after_completion_starts_continuation_response(
             "Inspect alpha.",
             run_config=RunConfig(tracing_disabled=True),
         )
-        _ = [event async for event in result.stream_events()]
+        terminal_usage = None
+        async for event in result.stream_events():
+            if event.type == "raw_response_event" and isinstance(
+                event.data, ResponseCompletedEvent
+            ):
+                terminal_usage = event.data.response.usage
+        if usage_kind == "lifetimes":
+            assert terminal_usage is not None
+            split = terminal_usage.input_tokens_details.cache_write_tokens_details
+            assert split is not None
+            assert (split.ttl_30m_tokens, split.ttl_12h_tokens) == (2, 3)
     else:
         result = await Runner.run(
             agent,
@@ -696,6 +722,19 @@ async def test_injection_failure_after_completion_starts_continuation_response(
     assert result.final_output == "continued"
     if reports_usage:
         assert result.context_wrapper.usage.input_tokens == 19
+        raw_details = result.raw_responses[-1].raw_usage["input_tokens_details"]
+        if usage_kind == "lifetimes":
+            split = result.context_wrapper.usage.input_tokens_details.cache_write_tokens_details
+            assert split is not None
+            assert (split.ttl_30m_tokens, split.ttl_12h_tokens) == (2, 3)
+            assert raw_details["cache_write_tokens_details"] == {
+                "ttl_30m_tokens": 2,
+                "ttl_12h_tokens": 3,
+            }
+        elif usage_kind == "null":
+            assert raw_details["cache_write_tokens_details"] is None
+        else:
+            assert "cache_write_tokens_details" not in raw_details
         assert result.context_wrapper.usage.input_tokens_details.cached_tokens == 5
         assert (
             getattr(

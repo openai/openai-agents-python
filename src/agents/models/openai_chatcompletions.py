@@ -121,9 +121,10 @@ class OpenAIChatCompletionsModel(Model):
             return
 
         message = (
-            "Reusable prompts are only supported by the Responses API. "
-            "OpenAIChatCompletionsModel does not support `prompt`; use a Responses model "
-            "instead."
+            "Reusable prompts are not supported by OpenAIChatCompletionsModel. "
+            "OpenAI's Responses API also rejects `prompt` (`saved_prompts_deprecated`). "
+            "Remove `prompt` and render the instructions and input in code. "
+            "Preserve the message roles, model, tools and settings."
         )
         if self._strict_feature_validation:
             raise UserError(message)
