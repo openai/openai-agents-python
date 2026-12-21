@@ -3325,14 +3325,19 @@ class TestUpdateAgentFunctionality:
         assert calls == ["original", "original", "original" if fail else "replacement"]
 
     @pytest.mark.asyncio
-    async def test_handoff_received_during_update_submits_after_sender_returns(self, mock_model):
+    @pytest.mark.parametrize("outer_handoff", [False, True])
+    async def test_handoff_received_during_update_submits_after_sender_returns(
+        self, mock_model, outer_handoff
+    ):
+        first = RealtimeAgent(name="first", instructions="first")
+        outer = realtime_handoff(first)
         target = RealtimeAgent(name="target", instructions="target")
         route = realtime_handoff(target)
         callback = AsyncMock(return_value=target)
         route.on_invoke_handoff = callback
         session = RealtimeSession(
             mock_model,
-            RealtimeAgent(name="source", handoffs=[route]),
+            RealtimeAgent(name="source", handoffs=[outer, route]),
             None,
             run_config={"async_tool_calls": False},
         )
@@ -3349,9 +3354,16 @@ class TestUpdateAgentFunctionality:
             await send(message)
 
         with patch.object(mock_model, "send_event", emit_before_return):
-            await asyncio.wait_for(
-                session.update_agent(RealtimeAgent(name="first", instructions="first")), timeout=2
+            operation = (
+                session.on_event(
+                    RealtimeModelToolCallEvent(
+                        name=outer.tool_name, call_id="outer", arguments="{}"
+                    )
+                )
+                if outer_handoff
+                else session.update_agent(first)
             )
+            await asyncio.wait_for(operation, timeout=2)
         callback.assert_awaited_once()
         assert [
             item.session_settings["instructions"]
@@ -3359,7 +3371,13 @@ class TestUpdateAgentFunctionality:
             if isinstance(item, RealtimeModelSendSessionUpdate)
         ] == ["first", "target"]
         assert session._current_agent is target
-        assert len(mock_model.sent_tool_outputs) == 1
+        outputs = [
+            (call.call_id, output, start) for call, output, start in mock_model.sent_tool_outputs
+        ]
+        expected = [("during", '{"assistant": "target"}', True)]
+        if outer_handoff:
+            expected.append(("outer", "Handoff superseded by a newer agent update.", False))
+        assert outputs == expected
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("handoff", [True, False])
@@ -3517,6 +3535,106 @@ class TestUpdateAgentFunctionality:
             ] == ["first", "last"]
 
     @pytest.mark.asyncio
+    async def test_custom_worker_marks_blocking_listener_delivery(self):
+        # Use a pre-existing queue worker with no inherited send context.
+        class QueuedModel(_DummyModel):
+            async def send_event(self, event):
+                await queue.put(event)
+                await delivered.wait()
+
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        ready, delivered = asyncio.Event(), asyncio.Event()
+        model = QueuedModel()
+        session = RealtimeSession(model, RealtimeAgent(name="source"), None)
+        target = RealtimeAgent(name="target")
+        errors = []
+
+        class Listener(RealtimeModelListener):
+            async def on_event(self, event):
+                try:
+                    await session.update_agent(RealtimeAgent(name="nested"))
+                except UserError as exc:
+                    errors.append(str(exc))
+
+        async def worker():
+            ready.set()
+            await queue.get()
+            try:
+                with model.blocking_delivery():
+                    await Listener().on_event(RealtimeModelTurnStartedEvent(response_id="one"))
+            finally:
+                delivered.set()
+
+        delivery = asyncio.create_task(worker())
+        try:
+            await ready.wait()
+            await asyncio.wait_for(
+                asyncio.gather(session.update_agent(target), delivery), timeout=2
+            )
+        finally:
+            delivery.cancel()
+            await asyncio.gather(delivery, return_exceptions=True)
+        assert len(errors) == 1 and "listener" in errors[0]
+        assert session._current_agent is target
+
+    @pytest.mark.asyncio
+    async def test_independent_inline_tool_update_waits_for_send(self, mock_model):
+        started, sending, prepared, release = (asyncio.Event() for _ in range(4))
+        send = mock_model.send_event
+
+        async def instructions(ctx, agent):
+            prepared.set()
+            return "last"
+
+        last = RealtimeAgent(name="last", instructions=instructions)
+
+        @function_tool(failure_error_function=None)
+        async def switch() -> str:
+            started.set()
+            await sending.wait()
+            try:
+                await session.update_agent(last)
+            finally:
+                prepared.set()
+            return "switched"
+
+        async def gated_send(event):
+            if isinstance(event, RealtimeModelSendSessionUpdate) and not sending.is_set():
+                sending.set()
+                await release.wait()
+            await send(event)
+
+        session = RealtimeSession(
+            mock_model,
+            RealtimeAgent(name="source", tools=[switch]),
+            None,
+            run_config={"async_tool_calls": False},
+        )
+        with patch.object(mock_model, "send_event", gated_send):
+            delivery = asyncio.create_task(
+                session.on_event(
+                    RealtimeModelToolCallEvent(name="switch", call_id="one", arguments="{}")
+                )
+            )
+            await started.wait()
+            update = asyncio.create_task(
+                session.update_agent(RealtimeAgent(name="first", instructions="first"))
+            )
+            try:
+                await asyncio.wait_for(prepared.wait(), timeout=2)
+                assert not delivery.done()
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.gather(update, delivery), timeout=2)
+        assert session._current_agent is last
+        assert [
+            item.session_settings["instructions"]
+            for item in mock_model.sent_events
+            if isinstance(item, RealtimeModelSendSessionUpdate)
+        ] == ["first", "last"]
+        assert mock_model.sent_tool_outputs[0][1] == "switched"
+
+    @pytest.mark.asyncio
     async def test_scripted_update_error_preserves_agent(self):
         model = ScriptedRealtimeModel(
             [RealtimeStep(expect=RealtimeModelSendSessionUpdate, error=RuntimeError("send failed"))]
@@ -3631,7 +3749,7 @@ class TestUpdateAgentFunctionality:
         assert session._current_agent.name == updates[-1]
         assert len(handoffs) == (0 if failure == "settings_superseded" else 1)
         assert len(mock_model.sent_tool_outputs) == 1
-        assert mock_model.sent_tool_outputs[0][2] is (failure != "settings_superseded")
+        assert mock_model.sent_tool_outputs[0][2] is (failure == "settings")
 
     @pytest.mark.asyncio
     async def test_suspended_handoff_cannot_replace_newer_agent(self, mock_model):

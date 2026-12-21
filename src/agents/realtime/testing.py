@@ -18,7 +18,6 @@ from .model import (
     RealtimeModelConfig,
     RealtimeModelListener,
     RealtimePlaybackTracker,
-    _blocking_delivery,
 )
 from .model_events import RealtimeModelErrorEvent, RealtimeModelEvent, RealtimeModelExceptionEvent
 from .model_inputs import RealtimeModelSendEvent, RealtimeModelSendSessionUpdate
@@ -216,7 +215,7 @@ class ScriptedRealtimeModel(RealtimeModel):
                 if self.closed or self.close_calls != committed_close_calls:
                     return
                 # A send can wait on this worker even when it predates the sender.
-                with _blocking_delivery(self):
+                with self.blocking_delivery():
                     await listener.on_event(event)
 
     async def close(self) -> None:

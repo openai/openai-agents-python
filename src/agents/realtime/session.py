@@ -182,6 +182,7 @@ class _PendingToolOutput:
     start_response: bool
     tool_end_event: RealtimeToolEnd | None = None
     handoff: tuple[RealtimeAgent[Any], _AgentUpdate] | None = None
+    handoff_order: int | None = None
     sending: bool = False
 
 
@@ -509,8 +510,8 @@ class RealtimeSession(RealtimeModelListener):
         """Switch the active agent after the model accepts the settings submission.
 
         Calls received during submission use the previously committed agent.
-        A reentrant update from an inline tool or a listener blocking the submission
-        raises UserError. Independent updates wait for their turn.
+        An inline tool or listener that blocks the submission cannot update this session
+        reentrantly. Such calls raise UserError. Independent updates wait for their turn.
         """
         self._check_reentrant_agent_update()
         update = await self._prepare_agent_update(agent, next(self._agent_update_order))
@@ -518,10 +519,13 @@ class RealtimeSession(RealtimeModelListener):
         self._check_reentrant_agent_update()
         await self._submit_agent_update(update)
 
-    def _check_reentrant_agent_update(self) -> None:
-        if self._agent_update_slot.locked() and any(
+    def _blocks_agent_update(self) -> bool:
+        return self._agent_update_slot.locked() and any(
             scope.model is self._model for scope in _DELIVERY_SCOPES.get()
-        ):
+        )
+
+    def _check_reentrant_agent_update(self) -> None:
+        if self._blocks_agent_update():
             raise UserError(
                 "Cannot await update_agent() from an inline tool or listener during an agent "
                 "update on this session. Request the update after the callback returns."
@@ -546,10 +550,6 @@ class RealtimeSession(RealtimeModelListener):
             if self._closing or self._closed:
                 return
             if update.order <= self._committed_agent_update:
-                if output is not None:
-                    output.handoff = None
-                    output.output = "Handoff superseded by a newer agent update."
-                    output.start_response = False
                 return
             self._deferred_handoffs = deferred
             try:
@@ -608,8 +608,7 @@ class RealtimeSession(RealtimeModelListener):
                     handle_kwargs["dispatch_snapshot"] = dispatch_snapshot
                 redacted_error: ModelBehaviorError | None = None
                 try:
-                    with _blocking_delivery(self._model):
-                        await self._handle_tool_call(event, **handle_kwargs)
+                    await self._handle_tool_call(event, **handle_kwargs)
                 except ModelBehaviorError as error:
                     if not _is_error_data_redacted(error):
                         raise
@@ -1108,7 +1107,7 @@ class RealtimeSession(RealtimeModelListener):
         if (
             pending_output.handoff is not None
             and not self._async_tool_calls
-            and self._agent_update_slot.locked()
+            and self._blocks_agent_update()
         ):
             # The sender may be awaiting this listener. Only defer the competing send.
             task = asyncio.create_task(self._complete_pending_output(pending_output))
@@ -1144,7 +1143,17 @@ class RealtimeSession(RealtimeModelListener):
         if self._closing or self._closed:
             return False
         if pending_output.handoff is not None:
-            await self._submit_agent_update(pending_output.handoff[1], pending_output)
+            update = pending_output.handoff[1]
+            pending_output.handoff_order = update.order
+            await self._submit_agent_update(update, pending_output)
+        # A nested handoff or an intervening update before replay can supersede this output.
+        if (
+            pending_output.handoff_order is not None
+            and pending_output.handoff_order < self._committed_agent_update
+        ):
+            pending_output.handoff = None
+            pending_output.output = "Handoff superseded by a newer agent update."
+            pending_output.start_response = False
         if self._closing or self._closed:
             return False
         await self._model.send_event(

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -196,6 +196,22 @@ class RealtimeModel(abc.ABC):
     async def send_event(self, event: RealtimeModelSendEvent) -> None:
         """Send an event to the model."""
         pass
+
+    def blocking_delivery(self) -> AbstractContextManager[None]:
+        """Mark listener delivery that can block a send on this model.
+
+        If send_event waits for a separate worker to finish delivering events, wrap
+        each listener callback on that worker, including callbacks already in progress
+        when a send begins::
+
+            with self.blocking_delivery():
+                await listener.on_event(event)
+
+        This lets the session reject reentrant agent updates instead of waiting for
+        the blocked sender. Direct callbacks awaited within send_event inherit its
+        scope automatically. Leave independent receive loops unmarked.
+        """
+        return _blocking_delivery(self)
 
     async def send_event_if(
         self, event: RealtimeModelSendEvent, send_if: Callable[[], bool]
