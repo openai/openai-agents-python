@@ -3755,9 +3755,9 @@ async def test_retry_after_continued_tool_turn_keeps_its_output(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("transport", ["response", "stream", "split"])
 @pytest.mark.parametrize("mode", ["continue", "memory", "restored", "plain"])
-async def test_compaction_format_echo_preserves_wire_keys(stream: bool, mode: str) -> None:
+async def test_compaction_format_echo_preserves_wire_keys(transport: str, mode: str) -> None:
     from pydantic import BaseModel
 
     class Answer(BaseModel):
@@ -3768,6 +3768,7 @@ async def test_compaction_format_echo_preserves_wire_keys(stream: bool, mode: st
     echo: dict[str, Any] = {"type": "configuration_update", "id": "cu"}
     compacted = {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
     plain = mode == "plain"
+    stream = transport != "response"
 
     async def handle(request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
@@ -3778,7 +3779,7 @@ async def test_compaction_format_echo_preserves_wire_keys(stream: bool, mode: st
             first["output"][:0] = [compacted, echo]
             if mode == "continue":
                 first.update(status="completed", incomplete_details=None, end_turn=False)
-            return _reply(request, first)
+            return _reply(request, first, split_update=transport == "split")
         message = get_text_message("Done" if plain else '{"schema_":"Done"}')
         final = get_response_obj([message], "resp_done").model_dump()
         return _reply(request, dict(final, status="completed"))

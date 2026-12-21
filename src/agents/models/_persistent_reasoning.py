@@ -328,8 +328,7 @@ class StreamedOutput:
                 # terminal-only item. Never skip an action, answer or a
                 # different ID of the same type to make room for it.
                 while (
-                    completed
-                    and (prefix := output.get(index)) is not None
+                    (prefix := output.get(index)) is not None
                     and prefix.type in _CHECKPOINT_CLASSES
                     and prefix.type not in ("message", item.type)
                 ):
