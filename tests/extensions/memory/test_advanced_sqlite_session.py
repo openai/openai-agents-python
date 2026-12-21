@@ -2647,7 +2647,11 @@ async def test_usage_tracking_storage(agent: Agent, usage_data: Usage):
         output_tokens=45,
         total_tokens=120,
         input_tokens_details=InputTokensDetails.model_validate(
-            {"cache_write_tokens": 0, "cached_tokens": 20}
+            {
+                "cache_write_tokens": 7,
+                "cached_tokens": 20,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 2, "ttl_12h_tokens": 5},
+            }
         ),
         output_tokens_details=OutputTokensDetails(reasoning_tokens=15),
     )
@@ -2678,7 +2682,11 @@ async def test_usage_tracking_storage(agent: Agent, usage_data: Usage):
     assert isinstance(turn_2_usage, dict)
     assert turn_2_usage["requests"] == 2
     assert turn_2_usage["total_tokens"] == 120
-    assert turn_2_usage["input_tokens_details"]["cached_tokens"] == 20
+    assert turn_2_usage["input_tokens_details"] == {
+        "cached_tokens": 20,
+        "cache_write_tokens": 7,
+        "cache_write_tokens_details": {"ttl_30m_tokens": 2, "ttl_12h_tokens": 5},
+    }
     assert turn_2_usage["output_tokens_details"]["reasoning_tokens"] == 15
 
     # Test getting all turn usage
