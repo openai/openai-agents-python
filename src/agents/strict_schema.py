@@ -179,19 +179,24 @@ def _ensure_strict_json_schema(
     return result
 
 
+def _is_stable_schema_path(path: tuple[str, ...]) -> bool:
+    """Return whether the normalizer visits this target without moving it."""
+    keys = iter(path)
+    for key in keys:
+        if key in ("$defs", "definitions", "properties"):
+            if next(keys, None) is None:
+                return False
+        elif key != "items":
+            return False
+    return True
+
+
 def _check_retained_ref(root: dict[str, object], ref: str) -> None:
-    """Allow only paths whose targets the normalizer visits without moving them."""
     try:
-        keys = iter(_parse_ref_path(ref))
-        for key in keys:
-            if key in ("$defs", "definitions", "properties"):
-                next(keys)
-            elif key != "items":
-                break
-        else:
+        if _is_stable_schema_path(_parse_ref_path(ref)):
             resolve_ref(root=root, ref=ref)
             return
-    except (AssertionError, KeyError, StopIteration, ValueError):
+    except (AssertionError, KeyError, ValueError):
         pass
     raise UserError(
         "Strict conversion cannot verify a retained reference in this recursive schema. "
@@ -386,16 +391,14 @@ def _normalize_schema(
                 if inside_nested_resource:
                     raise UserError(_NESTED_RESOURCE_REF_ERROR)
                 budget.spend()
-                strict_entry = _resolve_non_constraining_ref_chain(
+                strict_entry, inlined_paths = _resolve_non_constraining_ref_chain(
                     root=root,
                     schema=entry,
                     budget=budget,
+                    ancestors=ancestors,
                 )
-                if strict_entry.get("$ref") == "#":
-                    if () not in ancestors:
-                        raise UserError(_ROOT_REF_ERROR)
-                    # Flattening removes a possible reference target even without annotations.
-                    budget.has_recursive_ref = True
+                # Inlined definitions describe this same value until a property or item descent.
+                pending = pending | inlined_paths
             else:
                 strict_entry = _normalize_schema(
                     entry,
@@ -533,9 +536,11 @@ def _resolve_non_constraining_ref_chain(
     root: dict[str, object],
     schema: dict[str, Any],
     budget: _NodeBudget,
-) -> dict[str, Any]:
+    ancestors: frozenset[tuple[str, ...]],
+) -> tuple[dict[str, Any], set[tuple[str, ...]]]:
     resolved = schema
-    seen_refs: set[str] = set()
+    target_path = None
+    inlined_paths: set[tuple[str, ...]] = set()
     carried_siblings: dict[str, Any] = {}
     while True:
         if "$ref" not in resolved:
@@ -545,12 +550,16 @@ def _resolve_non_constraining_ref_chain(
 
         ref = resolved["$ref"]
         assert isinstance(ref, str), f"Received non-string $ref - {ref}"
-        if ref == "#":
-            # Preserve the root pointer so the normalizer can check recursion and merge annotations.
+        if ref == "#" and () not in ancestors:
+            raise UserError(_ROOT_REF_ERROR)
+        ref_path = _parse_ref_path(ref)
+        if ref_path in ancestors:
+            # Flattening removes a possible reference target even without annotations.
+            budget.has_recursive_ref = True
             break
-        if ref in seen_refs:
+        if ref_path in inlined_paths:
             raise UserError("JSON schema contains a circular `$ref` chain.")
-        seen_refs.add(ref)
+        inlined_paths.add(ref_path)
 
         carried_siblings = {
             **{key: value for key, value in resolved.items() if key != "$ref"},
@@ -561,7 +570,13 @@ def _resolve_non_constraining_ref_chain(
         if not is_dict(target):
             raise ValueError(f"Expected `$ref: {ref}` to resolve to a dictionary but got {target}")
         resolved = target
-    return {**resolved, **carried_siblings}
+        target_path = ref_path
+    entry = {**resolved, **carried_siblings}
+    if target_path and _is_stable_schema_path(target_path):
+        # Keep independently normalized definitions separate. Other targets (e.g. OpenAPI
+        # components) rely on this walk to normalize their children for other references.
+        entry = _copy_json_schema(entry)
+    return entry, inlined_paths
 
 
 def _merge_single_all_of(
