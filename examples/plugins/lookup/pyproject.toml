@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agents-example-lookup"
+version = "1.0.0"
+description = "Add an approval-gated record lookup to an existing agent"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["openai-agents>=0.28.0,<0.29.0"]
+keywords = ["openai-agents-plugin"]
+
+[project.entry-points."openai_agents.plugins.v1"]
+"example.lookup" = "example_lookup:record_lookup"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/example_lookup"]

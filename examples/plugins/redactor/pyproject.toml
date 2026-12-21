@@ -1,0 +1,18 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agents-example-redactor"
+version = "1.0.0"
+description = "Redact private values in assistant replies, including streamed text and refusals"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["openai-agents>=0.28.0,<0.29.0"]
+keywords = ["openai-agents-plugin"]
+
+[project.entry-points."openai_agents.plugins.v1"]
+"example.redactor" = "example_redactor:redact"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/example_redactor"]

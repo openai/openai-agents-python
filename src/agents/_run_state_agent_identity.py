@@ -93,7 +93,11 @@ def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
                 queue.append(cast(Agent[Any], handoff_agent))
 
         # Include agent-as-tool instances so nested approvals can be restored.
-        tools = getattr(current, "tools", None)
+        tools = (
+            current._configured_tools()
+            if isinstance(current, Agent)
+            else getattr(current, "tools", None)
+        )
         if tools:
             for tool in tools:
                 if not getattr(tool, "_is_agent_tool", False):
@@ -406,7 +410,7 @@ def _agent_identity_signature(agent: Agent[Any]) -> str:
         "reset_tool_choice": getattr(agent, "reset_tool_choice", None),
         "tools": sorted(
             _stable_identity_text(_tool_identity_signature(tool))
-            for tool in getattr(agent, "tools", [])
+            for tool in agent._configured_tools()
         ),
         "handoffs": sorted(
             _stable_identity_text(_handoff_identity_signature(handoff_item))
@@ -440,10 +444,12 @@ def _agent_identity_sort_key(
     *,
     root_agent: Agent[Any],
     original_index: int,
-) -> tuple[int, str, int]:
+) -> tuple[int, str, tuple[str, ...], int]:
     return (
         0 if agent is root_agent else 1,
         _agent_identity_signature(agent),
+        # Break existing ties without making an upgrade or callback state change the owner.
+        tuple(plugin.name for plugin in agent.plugins),
         original_index,
     )
 
@@ -457,12 +463,12 @@ def _iter_agents_with_duplicate_names(initial_agent: Agent[Any]) -> Iterator[Age
 
 def _get_ambiguous_agent_ids(initial_agent: Agent[Any]) -> set[int]:
     """Find owners distinguishable only by graph traversal order."""
-    groups: dict[tuple[str, int, str], list[int]] = {}
+    groups: dict[tuple[str, int, str, tuple[str, ...]], list[int]] = {}
     for agent in _iter_agents_with_duplicate_names(initial_agent):
-        priority, signature, _ = _agent_identity_sort_key(
+        priority, signature, plugins, _ = _agent_identity_sort_key(
             agent, root_agent=initial_agent, original_index=0
         )
-        groups.setdefault((agent.name, priority, signature), []).append(id(agent))
+        groups.setdefault((agent.name, priority, signature, plugins), []).append(id(agent))
     return {agent_id for group in groups.values() if len(group) > 1 for agent_id in group}
 
 
@@ -487,13 +493,27 @@ def _has_legacy_hook_identity_ambiguity(initial_agent: Agent[Any]) -> bool:
     return False
 
 
-def _has_ambiguous_hook_identities(initial_agent: Agent[Any]) -> bool:
-    """Whether removing hook state leaves an owner dependent on traversal order."""
+_AMBIGUOUS_HOOK_AGENTS = (
+    "RunState cannot distinguish same-name agents without hook instance state. "
+    "Use unique agent names before starting a persistable run."
+)
+_AMBIGUOUS_PLUGIN_AGENTS = (
+    "RunState cannot distinguish same-name agents with the same plugins. "
+    "Use unique agent names before starting a persistable run."
+)
+
+
+def _ambiguous_agent_error(initial_agent: Agent[Any]) -> str | None:
+    """Reject callback owners that depend on traversal order or mutable state."""
     ambiguous = _get_ambiguous_agent_ids(initial_agent)
-    return any(
-        id(agent) in ambiguous and agent.hooks is not None and not callable(agent.hooks)
-        for agent in _iter_agent_graph(initial_agent)
-    )
+    for agent in _iter_agent_graph(initial_agent):
+        if id(agent) not in ambiguous:
+            continue
+        if agent.plugins:
+            return _AMBIGUOUS_PLUGIN_AGENTS
+        if agent.hooks is not None and not callable(agent.hooks):
+            return _AMBIGUOUS_HOOK_AGENTS
+    return None
 
 
 def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]]:

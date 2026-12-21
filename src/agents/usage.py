@@ -8,7 +8,11 @@ from dataclasses import field
 from typing import Annotated, Any, cast
 from weakref import WeakValueDictionary
 
-from openai.types.completion_usage import CompletionTokensDetails, PromptTokensDetails
+from openai.types.completion_usage import (
+    CompletionTokensDetails,
+    CompletionUsage,
+    PromptTokensDetails,
+)
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 from pydantic import BeforeValidator, JsonValue, TypeAdapter, ValidationError
 from pydantic.dataclasses import dataclass
@@ -389,37 +393,121 @@ def _requests_for_response_without_usage(response: Any) -> int:
     Defaults to zero so adapters must explicitly opt in for both singular responses and
     responses that aggregate several physical provider requests.
     """
-    requests = getattr(response, _REQUEST_WITHOUT_USAGE_ATTR, 0)
+    from .models._run_context import adapter_marker
+
+    requests = adapter_marker(response, _REQUEST_WITHOUT_USAGE_ATTR, 0)
     if requests is True:
         return 1
     return requests if type(requests) is int and requests > 0 else 0
 
 
+def _counter(value: Any, *, default: int = 0) -> int:
+    # A compatible endpoint can bypass validation during wire decoding.
+    return value if type(value) is int and value >= 0 else default
+
+
+def _token_counts(source: Any, *, chat: bool = False) -> dict[str, Any]:
+    """Read only known counters, before validation, serialization or trace capture."""
+
+    def read(obj: Any, name: str) -> Any:
+        return obj.get(name) if isinstance(obj, Mapping) else getattr(obj, name, None)
+
+    input_key = "prompt_tokens" if chat else "input_tokens"
+    output_key = "completion_tokens" if chat else "output_tokens"
+    inputs = read(source, f"{input_key}_details")
+    outputs = read(source, f"{output_key}_details")
+    details: dict[str, Any] = {
+        "cached_tokens": _counter(read(inputs, "cached_tokens")),
+        "cache_write_tokens": _counter(read(inputs, "cache_write_tokens")),
+    }
+    if (lifetime := read(inputs, "cache_write_tokens_details")) is not None:
+        details["cache_write_tokens_details"] = {
+            name: _counter(read(lifetime, name)) for name in ("ttl_12h_tokens", "ttl_30m_tokens")
+        }
+    return {
+        input_key: _counter(read(source, input_key)),
+        output_key: _counter(read(source, output_key)),
+        "total_tokens": _counter(read(source, "total_tokens")),
+        f"{input_key}_details": details,
+        f"{output_key}_details": {"reasoning_tokens": _counter(read(outputs, "reasoning_tokens"))},
+    }
+
+
+def _usage_token_counts(usage: Usage) -> Usage:
+    """Rebuild both levels. A subclass can carry text outside the token details."""
+    return Usage(
+        requests=_counter(usage.requests),
+        **_token_counts(usage),
+        request_usage_entries=[
+            RequestUsage(**_token_counts(entry)) for entry in usage.request_usage_entries
+        ],
+    )
+
+
+def _chat_usage_fields(usage: CompletionUsage) -> dict[str, Any]:
+    """Convert Chat counters for a single request or a synthesized Responses event."""
+    from .models._run_context import model_text_is_filtered
+
+    if model_text_is_filtered():
+        usage = CompletionUsage.model_validate(_token_counts(usage, chat=True))
+    return {
+        "input_tokens": usage.prompt_tokens or 0,
+        "output_tokens": usage.completion_tokens or 0,
+        "total_tokens": usage.total_tokens or 0,
+        "input_tokens_details": _make_input_tokens_details(
+            cached_tokens=_cached_tokens(usage.prompt_tokens_details),
+            cache_write_tokens=_cache_write_tokens(usage.prompt_tokens_details),
+        ),
+        "output_tokens_details": OutputTokensDetails(
+            reasoning_tokens=getattr(usage.completion_tokens_details, "reasoning_tokens", 0) or 0
+        ),
+    }
+
+
 def _response_usage_to_usage(response_usage: Any) -> Usage:
     """Convert Responses API usage, including adapter-supplied per-request details."""
-    normalized_usage = getattr(response_usage, _NORMALIZED_USAGE_ATTRIBUTE, None)
-    if isinstance(normalized_usage, Usage):
-        return copy.deepcopy(normalized_usage)
+    from .models._run_context import adapter_marker, model_text_is_filtered
 
-    request_usages = getattr(response_usage, "_agents_sdk_request_usages", None)
-    request_count = getattr(response_usage, "_agents_sdk_request_count", 1)
+    filtered = model_text_is_filtered()
+    normalized_usage = adapter_marker(response_usage, _NORMALIZED_USAGE_ATTRIBUTE)
+    if isinstance(normalized_usage, Usage):
+        return (
+            _usage_token_counts(normalized_usage) if filtered else copy.deepcopy(normalized_usage)
+        )
+
+    request_usages = adapter_marker(response_usage, "_agents_sdk_request_usages")
+    request_count = adapter_marker(response_usage, "_agents_sdk_request_count", 1)
+    if filtered:
+        request_count = _counter(request_count, default=1)
 
     if isinstance(request_usages, list):
         usage = Usage()
         for request_usage in request_usages:
-            usage.add(
-                Usage(
-                    requests=1,
-                    input_tokens=request_usage.input_tokens,
-                    output_tokens=request_usage.output_tokens,
-                    total_tokens=request_usage.total_tokens,
-                    input_tokens_details=request_usage.input_tokens_details,
-                    output_tokens_details=request_usage.output_tokens_details,
+            if filtered:
+                usage.add(Usage(requests=1, **_token_counts(request_usage)))
+            else:
+                usage.add(
+                    Usage(
+                        requests=1,
+                        input_tokens=request_usage.input_tokens,
+                        output_tokens=request_usage.output_tokens,
+                        total_tokens=request_usage.total_tokens,
+                        input_tokens_details=request_usage.input_tokens_details,
+                        output_tokens_details=request_usage.output_tokens_details,
+                    )
                 )
-            )
         usage.requests = max(usage.requests, request_count)
         return usage
 
+    return _single_response_usage(response_usage, request_count)
+
+
+def _single_response_usage(response_usage: Any, request_count: int = 1) -> Usage:
+    """Convert the reported counters without interpreting aggregation markers."""
+    from .models._run_context import model_text_is_filtered
+
+    if model_text_is_filtered():
+        return Usage(requests=request_count, **_token_counts(response_usage))
     return Usage(
         requests=request_count,
         input_tokens=response_usage.input_tokens or 0,

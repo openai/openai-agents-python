@@ -16,6 +16,7 @@ from agents import (
     GuardrailFunctionOutput,
     InputGuardrailTripwireTriggered,
     ModelSettings,
+    Plugin,
     RunHooks,
     Runner,
     RunResultStreaming,
@@ -164,9 +165,19 @@ async def test_notification_cancellation_preserves_an_earlier_input_verdict(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("paused", ["producer", "delegate", "judge"])
+@pytest.mark.parametrize(
+    ("paused", "wrapped", "streamed"),
+    [
+        ("producer", False, False),
+        ("delegate", False, False),
+        ("judge", False, False),
+        ("producer", True, False),
+        ("producer", False, True),
+        ("producer", True, True),
+    ],
+)
 async def test_approved_write_can_resume_after_sibling_failure(
-    paused: str, monkeypatch: pytest.MonkeyPatch
+    paused: str, wrapped: bool, streamed: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     busy, selected = asyncio.Event(), asyncio.Event()
     notified, collected = asyncio.Event(), asyncio.Event()
@@ -219,7 +230,8 @@ async def test_approved_write_can_resume_after_sibling_failure(
         )
         call = function_call(writer.name, {"input": "save"}, call_id="delegate")
     writer.needs_approval = True
-    writer.timeout_seconds = 123
+    if not streamed:
+        writer.timeout_seconds = 123
     writer.tool_output_guardrails = [check]
 
     @tool(needs_approval=True)
@@ -254,20 +266,29 @@ async def test_approved_write_can_resume_after_sibling_failure(
         calls.append(function_call(notify.name, {}, call_id="notify"))
         tools.append(notify)
 
+    async def forward(ctx, call, call_next):
+        return await call_next()
+
     agent = Agent(
         name="parent",
         tools=list(tools),
         model=ScriptedModel([calls]),
         tool_use_behavior="stop_on_first_tool",
+        plugins=[Plugin(name="pass", version="1", wrap_tool=forward)] if wrapped else (),
     )
     result = await Runner.run(agent, "go")
     state = result.to_state()
     for request in result.interruptions:
         state.approve(request)
 
-    run = asyncio.create_task(
-        _run_with_cancellation(lambda: Runner.run(agent, state, hooks=Hooks()))
-    )
+    async def resume() -> None:
+        if streamed:
+            async for _ in Runner.run_streamed(agent, state, hooks=Hooks()).stream_events():
+                pass
+        else:
+            await _run_with_cancellation(lambda: Runner.run(agent, state, hooks=Hooks()))
+
+    run = asyncio.create_task(resume())
     try:
         with pytest.raises(UserError) as exc:
             await asyncio.wait_for(asyncio.shield(run), 3)
@@ -276,7 +297,10 @@ async def test_approved_write_can_resume_after_sibling_failure(
             event.set()
         await asyncio.wait_for(asyncio.gather(run, return_exceptions=True), 3)
     assert exc.value is failure
-    assert_requires_live_state(state)
+    if streamed:
+        state.to_json()
+    else:
+        assert_requires_live_state(state)
     assert (await Runner.run(agent, state)).final_output == "filtered"
     assert effects == ["saved", "audited"]
 

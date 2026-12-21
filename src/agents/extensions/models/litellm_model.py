@@ -5,11 +5,10 @@ import inspect
 import json
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import ExitStack
 from copy import copy
 from typing import Any, Literal, cast, overload
-
-from openai.types.responses.response_usage import OutputTokensDetails
 
 from agents.exceptions import ModelBehaviorError
 
@@ -45,7 +44,13 @@ from ...items import ModelResponse, TResponseInputItem, TResponseStreamEvent
 from ...logger import log_model_action_debug, logger
 from ...model_settings import ModelSettings
 from ...models._openai_retry import get_openai_retry_advice
+from ...models._response_terminal import (
+    close_model_stream,
+    protect_model_output,
+    validate_chat_reply,
+)
 from ...models._retry_runtime import should_disable_provider_managed_retries
+from ...models._run_context import model_text_is_filtered
 from ...models._trace import (
     model_config_for_trace,
     populate_generation_span,
@@ -65,8 +70,7 @@ from ...tracing.span_data import GenerationSpanData
 from ...tracing.spans import Span
 from ...usage import (
     Usage,
-    _cache_write_tokens,
-    _make_input_tokens_details,
+    _chat_usage_fields,
 )
 from ...util._error_tracing import model_span_errors
 from ...util._json import _to_dump_compatible
@@ -262,6 +266,7 @@ class LitellmModel(Model):
                 message="Error getting response",
                 trace_include_sensitive_data=tracing.include_data(),
             ),
+            ExitStack() as output,
         ):
             response = await self._fetch_response(
                 system_instructions,
@@ -275,6 +280,11 @@ class LitellmModel(Model):
                 stream=False,
                 prompt=prompt,
             )
+            if model_text_is_filtered():
+                output.enter_context(
+                    protect_model_output(getattr(response, "usage", None), chat=True)
+                )
+                validate_chat_reply(response)
 
             message: litellm.types.utils.Message | None = None
             first_choice: litellm.types.utils.Choices | None = None
@@ -284,7 +294,7 @@ class LitellmModel(Model):
                     first_choice = choice
                     message = choice.message
 
-            if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
+            if model_text_is_filtered() or _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                 logger.debug("Received model response")
             else:
                 if message is not None:
@@ -299,27 +309,7 @@ class LitellmModel(Model):
             if hasattr(response, "usage"):
                 response_usage = response.usage
                 usage = (
-                    Usage(
-                        requests=1,
-                        input_tokens=response_usage.prompt_tokens or 0,
-                        output_tokens=response_usage.completion_tokens or 0,
-                        total_tokens=response_usage.total_tokens or 0,
-                        input_tokens_details=_make_input_tokens_details(
-                            cached_tokens=getattr(
-                                response_usage.prompt_tokens_details, "cached_tokens", 0
-                            )
-                            or 0,
-                            cache_write_tokens=_cache_write_tokens(
-                                response_usage.prompt_tokens_details
-                            ),
-                        ),
-                        output_tokens_details=OutputTokensDetails(
-                            reasoning_tokens=getattr(
-                                response_usage.completion_tokens_details, "reasoning_tokens", 0
-                            )
-                            or 0
-                        ),
-                    )
+                    Usage(requests=1, **_chat_usage_fields(response_usage))
                     if response_usage is not None
                     # The request completed, so it counts even when the provider omits usage.
                     else Usage(requests=1)
@@ -453,10 +443,15 @@ class LitellmModel(Model):
             final_response: Response | None = None
             close_stream_in_background = False
             yielded_terminal_event = False
+            failure: Exception | None = None
+
+            def convert(
+                source: AsyncIterator[ChatCompletionChunk],
+            ) -> AsyncGenerator[TResponseStreamEvent, None]:
+                return ChatCmplStreamHandler.handle_stream(response, source, model=self.model)
+
             try:
-                async for chunk in ChatCmplStreamHandler.handle_stream(
-                    response, stream, model=self.model
-                ):
+                async for chunk in ChatCmplStreamHandler.process_stream(stream, convert):
                     if chunk.type == "response.completed":
                         final_response = chunk.response
                         yielded_terminal_event = True
@@ -468,23 +463,21 @@ class LitellmModel(Model):
                         )
 
                     yield chunk
+            except Exception as error:
+                failure = error
+                raise
             except asyncio.CancelledError:
                 close_stream_in_background = True
                 self._schedule_async_iterator_close(stream)
                 raise
             finally:
                 if not close_stream_in_background:
-                    try:
-                        await self._close_stream_allowing_background_completion(stream)
-                    except Exception as exc:
-                        if yielded_terminal_event:
-                            log_model_action_debug(
-                                logger,
-                                "Ignoring stream cleanup error after terminal event",
-                                exc,
-                            )
-                        else:
-                            raise
+                    await close_model_stream(
+                        self._maybe_aclose(stream),
+                        self._detach_stream_close,
+                        completed=yielded_terminal_event,
+                        failure=failure,
+                    )
 
     @staticmethod
     def _populate_stream_generation_span(
@@ -588,7 +581,7 @@ class LitellmModel(Model):
         record_generation_tools(span, tracing, converted_tools)
         parallel_tool_calls = model_settings.parallel_tool_calls if converted_tools else None
 
-        if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
+        if model_text_is_filtered() or _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
             logger.debug("Calling LLM")
         else:
             messages_json = json.dumps(
@@ -904,21 +897,6 @@ class LitellmModel(Model):
 
     def _schedule_async_iterator_close(self, iterator: Any) -> None:
         self._detach_stream_close(asyncio.ensure_future(self._maybe_aclose(iterator)))
-
-    async def _close_stream_allowing_background_completion(self, iterator: Any) -> None:
-        """Close the provider stream, letting an in-flight close finish in the background.
-
-        Cancellation can arrive while `aclose()` is already awaiting the provider. Shielding the
-        close and detaching that exact task keeps it running instead of abandoning it half-done,
-        and avoids starting a second close: re-closing a provider stream is not guaranteed to be
-        safe or idempotent.
-        """
-        close_task = asyncio.ensure_future(self._maybe_aclose(iterator))
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError:
-            self._detach_stream_close(close_task)
-            raise
 
     def _detach_stream_close(self, close_task: asyncio.Future[None]) -> None:
         if close_task.done():

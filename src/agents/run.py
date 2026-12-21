@@ -108,7 +108,11 @@ from .run_internal.error_handlers import (
     build_run_error_data,
     resolve_run_error_handler_result,
 )
-from .run_internal.guardrails import input_guardrail_tool_gate_scope, track_input_guardrail_task
+from .run_internal.guardrails import (
+    input_guardrail_failure,
+    input_guardrail_tool_gate_scope,
+    track_input_guardrail_task,
+)
 from .run_internal.items import (
     copy_input_items,
     ensure_nested_history_run_item_occurrence_key,
@@ -120,6 +124,7 @@ from .run_internal.model_provider_lifecycle import (
     _normalize_run_config_for_runner,
 )
 from .run_internal.oai_conversation import OpenAIServerConversationTracker
+from .run_internal.plugins import PluginRun, start_turn
 from .run_internal.prompt_cache_key import PromptCacheKeyResolver
 from .run_internal.resume_progress import (
     _begin_ordinary_turn,
@@ -622,6 +627,14 @@ class AgentRunner:
                         else starting_agent
                     )
                     with (
+                        PluginRun(
+                            run_config,
+                            configuration_agent,
+                            streamed=False,
+                            resume_turn=input._current_turn
+                            if isinstance(input, RunState)
+                            else None,
+                        ).activate(),
                         agent_tool_configuration_run(configuration_agent),
                         input_guardrail_tool_gate_scope(
                             should_cancel_parallel_model_task_on_input_guardrail_trip
@@ -1730,6 +1743,7 @@ class AgentRunner:
                         result._original_input = copy_input_items(original_input)
                         return _finalize_result(result)
 
+                    start_turn(current_turn)
                     if run_state is not None and (
                         not resuming_turn or isinstance(run_state._current_step, NextStepRunAgain)
                     ):
@@ -1925,6 +1939,13 @@ class AgentRunner:
                                     raise
                                 except BaseException as error:
                                     try:
+                                        if (
+                                            not guardrail_task.done()
+                                            and error is input_guardrail_failure()
+                                        ):
+                                            # A plugin observed the verdict before the coordinator
+                                            # finished. Let it drain siblings without a second stop.
+                                            await asyncio.wait((guardrail_task,))
                                         if tool_error_selected and not parent_cancelled:
                                             # Finish the selected failure's cleanup first so
                                             # publication has collected any completed outputs.
@@ -2528,7 +2549,12 @@ class AgentRunner:
                 with _preserve_run_failure(run_exception is not None):
                     try:
                         await _join_owned_work(completed_result, state=run_state)
-                        await _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
+                        await _run_cleanup(
+                            "protected",
+                            cleanup_models_after_run,
+                            tool_use_tracker,
+                            context_wrapper.usage,
+                        )
 
                         async def enqueue_memory() -> None:
                             if _owner_cancelled():
@@ -2738,6 +2764,14 @@ class AgentRunner:
 
         if isinstance(input, RunState):
             input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
+        plugin_run = PluginRun(
+            run_config,
+            starting_agent,
+            streamed=True,
+            resume_turn=input._current_turn if isinstance(input, RunState) else None,
+        )
+        if isinstance(input, RunState) and input._current_agent is not None:
+            plugin_run.bind(input._current_agent)
 
         # Synchronous setup can invoke application providers before the task starts.
         # Restore caller context before creating the independently masked background task.
@@ -3006,6 +3040,7 @@ class AgentRunner:
                 custom_span(name="Agent run", disabled=True)
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
+                plugin_run.activate(streamed_result),
                 agent_tool_configuration_run(configuration_agent),
                 input_guardrail_tool_gate_scope(),
                 track_span_usage(),
@@ -3028,6 +3063,12 @@ class AgentRunner:
                     is_resumed_state=is_resumed_state,
                     sandbox_runtime=sandbox_runtime,
                 )
+
+        streamed_result._text_plugins = tuple(
+            binding.plugin
+            for binding in plugin_run.bind(starting_agent)
+            if binding.plugin.transform_text is not None
+        )
 
         async def run_loop() -> None:
             try:

@@ -44,6 +44,7 @@ __all__ = [
 class _InputGuardrailToolGate:
     should_cancel: Callable[[], bool] | None = None
     rejection: InputGuardrailResult | None = None
+    failure: BaseException | None = None
     task: asyncio.Task[Any] | None = None
     awaited_parent: _InputGuardrailToolGate | None = None
     enclosing: _InputGuardrailToolGate | None = None
@@ -133,6 +134,21 @@ def input_guardrail_rejection(*, enclosing_only: bool = False) -> InputGuardrail
 def raise_if_input_guardrail_rejected(*, enclosing_only: bool = False) -> None:
     if (rejection := input_guardrail_rejection(enclosing_only=enclosing_only)) is not None:
         raise InputGuardrailTripwireTriggered(rejection)
+
+
+def _record_input_guardrail_failure(error: BaseException) -> None:
+    # The coordinator can spend time draining siblings after it knows the verdict.
+    gate = _input_guardrail_tool_gate.get()
+    if gate is not None and gate.rejection is None:
+        gate.failure = error
+
+
+def input_guardrail_failure() -> BaseException | None:
+    """Return a failed check, distinct from a tripwire, including in enclosing runs."""
+    gate = _input_guardrail_tool_gate.get()
+    while gate is not None and gate.failure is None:
+        gate = gate.enclosing
+    return gate.failure if gate is not None else None
 
 
 @contextmanager
@@ -268,6 +284,7 @@ async def run_input_guardrails_with_queue(
             if completes_initial_input:
                 streamed_result._initial_input_guardrails_pending = False
     except BaseException as error:
+        _record_input_guardrail_failure(error)
         await _cancel_and_drain_turn_tasks(*guardrail_tasks)
         if (
             isinstance(error, Exception)
@@ -278,7 +295,7 @@ async def run_input_guardrails_with_queue(
             isinstance(error, Exception)
             and asyncio.current_task() is streamed_result._input_guardrails_task
             and not streamed_result.is_complete
-            and not streamed_result._tool_error_selected
+            and streamed_result._selected_failure is None
         ):
             if streamed_result.run_loop_task and not streamed_result.run_loop_task.done():
                 streamed_result._request_stop(streamed_result.run_loop_task)
@@ -333,7 +350,8 @@ async def run_input_guardrails(
                 )
                 raise InputGuardrailTripwireTriggered(result)
             record(result)
-    except BaseException:
+    except BaseException as error:
+        _record_input_guardrail_failure(error)
         # On any error (including a guardrail raising or the caller being cancelled),
         # cancel and await siblings so they don't leak past this function's return.
         await _cancel_and_drain_turn_tasks(*guardrail_tasks)

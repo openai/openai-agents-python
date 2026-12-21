@@ -49,7 +49,12 @@ from .._tool_identity import (
 )
 from ..agent_output import AgentOutputSchemaBase
 from ..computer import AsyncComputer, Computer
-from ..exceptions import ModelBehaviorError, UserError
+from ..exceptions import (
+    ModelBehaviorError,
+    UserError,
+    _is_error_data_redacted,
+    _mark_error_data_redacted,
+)
 from ..handoffs import Handoff
 from ..items import ItemHelpers, ModelResponse, TResponseInputItem
 from ..logger import log_model_action_debug, log_model_and_tool_action_error, logger
@@ -100,12 +105,23 @@ from ._openai_websocket import (
     prepare_openai_client_websocket_base_url,
     refresh_openai_client_api_key_if_supported,
 )
-from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
+from ._response_terminal import (
+    check_response_status,
+    close_model_stream,
+    model_failure_usage,
+    protect_model_output,
+    record_provider_usage,
+    response_error_event_failure_error,
+    response_terminal_failure_error,
+    response_usage,
+    validate_response_event,
+)
 from ._retry_runtime import (
     iter_error_chain,
     should_disable_provider_managed_retries,
     should_disable_websocket_pre_event_retries,
 )
+from ._run_context import adapter_marker, current_model_attempt, model_text_is_filtered
 from .default_models import _omit_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
@@ -217,10 +233,17 @@ def _construct_response_stream_event_from_payload(
             "does not expose the expected internal type constructor. Please upgrade this SDK "
             "version pair or switch Responses transport back to HTTP."
         ) from exc
-    return cast(
-        ResponseStreamEvent,
-        construct_type(type_=ResponseStreamEvent, value=dict(payload)),
-    )
+    data = dict(payload)
+    if (
+        data.get("type") == "response.output_item.done"
+        and model_text_is_filtered()
+        and type(data.get("output_index")) is not int
+    ):
+        # construct_type can turn False or a float into a valid position.
+        # Preserve an invalid position until an empty terminal selects this
+        # fallback. A populated terminal supersedes the provisional item.
+        data["output_index"] = -1
+    return cast(ResponseStreamEvent, construct_type(type_=ResponseStreamEvent, value=data))
 
 
 @dataclass(frozen=True)
@@ -320,6 +343,7 @@ class _ResponseStreamWithRequestId:
             await self._cleanup_after_exhaustion()
             raise
 
+        validate_response_event(event, source="transport")
         self._attach_request_id(event)
         event_type = getattr(event, "type", None)
         if event_type in self._TERMINAL_EVENT_TYPES:
@@ -582,21 +606,6 @@ class OpenAIResponsesModel(Model):
             asyncio.ensure_future(self._maybe_aclose_async_iterator(iterator))
         )
 
-    async def _close_stream_allowing_background_completion(self, iterator: Any) -> None:
-        """Close the provider stream, letting an in-flight close finish in the background.
-
-        Cancellation can arrive while `aclose()` is already awaiting the provider. Shielding the
-        close and detaching that exact task keeps it running instead of abandoning it half-done,
-        and avoids starting a second close: re-closing a provider stream is not guaranteed to be
-        safe or idempotent.
-        """
-        close_task = asyncio.ensure_future(self._maybe_aclose_async_iterator(iterator))
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError:
-            self._detach_stream_close(close_task)
-            raise
-
     def _detach_stream_close(self, close_task: asyncio.Future[None]) -> None:
         if close_task.done():
             self._consume_background_cleanup_task_result(close_task)
@@ -647,30 +656,48 @@ class OpenAIResponsesModel(Model):
                     prompt=prompt,
                 )
 
-                if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
-                    logger.debug("LLM responded")
-                else:
-                    logger.debug(
-                        "LLM resp:\n%s\n",
-                        json.dumps(
-                            [x.model_dump() for x in response.output],
-                            indent=2,
-                            ensure_ascii=False,
+                with protect_model_output(
+                    response_usage(response) if model_text_is_filtered() else None
+                ):
+                    if (
+                        model_text_is_filtered()
+                        or _debug.DONT_LOG_MODEL_DATA
+                        or _debug.DONT_LOG_TOOL_DATA
+                    ):
+                        logger.debug("LLM responded")
+                    else:
+                        logger.debug(
+                            "LLM resp:\n%s\n",
+                            json.dumps(
+                                [x.model_dump() for x in response.output],
+                                indent=2,
+                                ensure_ascii=False,
+                            ),
+                        )
+
+                    usage = _usage_from_response(response)
+                    if response.usage is not None or usage.requests:
+                        span_response.span_data.usage = model_usage_to_span_usage(usage)
+
+                    if tracing.include_data():
+                        span_response.span_data.response = response
+                        span_response.span_data.input = input
+                    elif (
+                        redacted_response_id_endpoint_is_trusted
+                        and self._uses_official_openai_endpoint()
+                    ):
+                        span_response.span_data._response_id = response.id
+                    return ModelResponse(
+                        output=response.output,
+                        usage=usage,
+                        response_id=response.id,
+                        request_id=adapter_marker(response, "_request_id"),
+                        raw_usage=(
+                            _raw_usage_snapshot(response.usage)
+                            if model_settings.preserve_raw_usage is True
+                            else None
                         ),
                     )
-
-                usage = _usage_from_response(response)
-                if response.usage is not None or usage.requests:
-                    span_response.span_data.usage = model_usage_to_span_usage(usage)
-
-                if tracing.include_data():
-                    span_response.span_data.response = response
-                    span_response.span_data.input = input
-                elif (
-                    redacted_response_id_endpoint_is_trusted
-                    and self._uses_official_openai_endpoint()
-                ):
-                    span_response.span_data._response_id = response.id
             except asyncio.CancelledError:
                 # WebSocket settings can contain handshake credentials; drop our local reference.
                 if isinstance(self, OpenAIResponsesWSModel):
@@ -684,8 +711,8 @@ class OpenAIResponsesModel(Model):
             except Exception as e:
                 if isinstance(self, OpenAIResponsesWSModel):
                     del model_settings
-                if isinstance(e, ModelBehaviorError) and e._terminal_usage is not None:
-                    span_response.span_data.usage = model_usage_to_span_usage(e._terminal_usage)
+                if (failure_usage := model_failure_usage(e)) is not None:
+                    span_response.span_data.usage = model_usage_to_span_usage(failure_usage)
                 span_response.set_error(
                     SpanError(
                         message="Error getting response",
@@ -698,22 +725,13 @@ class OpenAIResponsesModel(Model):
                 )
                 with contextlib.suppress(Exception):
                     message = "Error getting response"
-                    if not (_debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA):
-                        message = f"{message} (request_id: {getattr(e, 'request_id', None)})"
-                    log_model_and_tool_action_error(logger, message, e)
+                    if model_text_is_filtered():
+                        logger.error(message)
+                    else:
+                        if not (_debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA):
+                            message = f"{message} (request_id: {getattr(e, 'request_id', None)})"
+                        log_model_and_tool_action_error(logger, message, e)
                 raise
-
-        return ModelResponse(
-            output=response.output,
-            usage=usage,
-            response_id=response.id,
-            request_id=getattr(response, "_request_id", None),
-            raw_usage=(
-                _raw_usage_snapshot(response.usage)
-                if model_settings.preserve_raw_usage is True
-                else None
-            ),
-        )
 
     async def stream_response(
         self,
@@ -752,7 +770,7 @@ class OpenAIResponsesModel(Model):
                 )
 
                 final_response: Response | None = None
-                terminal_failure_error: ModelBehaviorError | None = None
+                terminal_failure_error: Exception | None = None
                 yielded_terminal_event = False
                 close_stream_in_background = False
                 try:
@@ -822,23 +840,24 @@ class OpenAIResponsesModel(Model):
                             # Close explicitly rather than advancing a failed stream: transport
                             # teardown during iteration must not replace the provider's error.
                             break
+                except Exception as error:
+                    terminal_failure_error = error
+                    raise
                 except asyncio.CancelledError:
                     close_stream_in_background = True
                     self._schedule_async_iterator_close(stream)
                     raise
                 finally:
+                    # A rejected event can update usage before the runner closes this generator.
+                    if (latest := model_failure_usage()) is not None:
+                        span_response.span_data.usage = model_usage_to_span_usage(latest)
                     if not close_stream_in_background:
-                        try:
-                            await self._close_stream_allowing_background_completion(stream)
-                        except Exception as exc:
-                            if yielded_terminal_event:
-                                log_model_action_debug(
-                                    logger,
-                                    "Ignoring stream cleanup error after terminal event",
-                                    exc,
-                                )
-                            else:
-                                raise
+                        await close_model_stream(
+                            self._maybe_aclose_async_iterator(stream),
+                            self._detach_stream_close,
+                            completed=yielded_terminal_event,
+                            failure=terminal_failure_error,
+                        )
                 if terminal_failure_error is not None:
                     raise terminal_failure_error
 
@@ -857,6 +876,11 @@ class OpenAIResponsesModel(Model):
             except Exception as e:
                 if isinstance(self, OpenAIResponsesWSModel):
                     del model_settings
+                if (
+                    model_text_is_filtered()
+                    and (failure_usage := model_failure_usage(e)) is not None
+                ):
+                    span_response.span_data.usage = model_usage_to_span_usage(failure_usage)
                 span_response.set_error(
                     SpanError(
                         message="Error streaming response",
@@ -868,7 +892,12 @@ class OpenAIResponsesModel(Model):
                     )
                 )
                 with contextlib.suppress(Exception):
-                    log_model_and_tool_action_error(logger, "Error streaming response", e)
+                    if model_text_is_filtered():
+                        # SSE readers can raise an APIError containing the private frame
+                        # before model retry classifies it as an in-band error.
+                        logger.error("Error streaming response")
+                    else:
+                        log_model_and_tool_action_error(logger, "Error streaming response", e)
                 raise
 
     @overload
@@ -930,8 +959,9 @@ class OpenAIResponsesModel(Model):
 
         if not stream:
             response = await client.responses.create(**create_kwargs)
-            if getattr(response, "status", None) in {"failed", "incomplete"}:
-                raise response_terminal_failure_error(f"response.{response.status}", response)
+            if model_text_is_filtered():
+                record_provider_usage(response_usage(response))
+            check_response_status(response)
             _mark_transport_request_without_usage(response)
             return cast(Response, response)
 
@@ -1031,7 +1061,7 @@ class OpenAIResponsesModel(Model):
             include_set.add("message.output_text.logprobs")
         include: list[ResponseIncludable] = list(include_set)
 
-        if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
+        if model_text_is_filtered() or _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
             logger.debug("Calling LLM")
         else:
             input_json = json.dumps(
@@ -1404,12 +1434,12 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 )
 
                 # Close the owned iterator without advancing past a failed terminal event.
-                try:
-                    await self._close_stream_allowing_background_completion(events)
-                except Exception as exc:
-                    log_model_action_debug(
-                        logger, "Ignoring stream cleanup error after terminal event", exc
-                    )
+                await close_model_stream(
+                    self._maybe_aclose_async_iterator(events),
+                    self._detach_stream_close,
+                    completed=True,
+                    failure=terminal_failure_error,
+                )
                 raise terminal_failure_error
 
         if final_response is None:
@@ -1504,22 +1534,31 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                                 "response event."
                             )
 
-                        if isinstance(frame, bytes):
-                            frame = frame.decode("utf-8")
+                        with protect_model_output():
+                            if isinstance(frame, bytes):
+                                frame = frame.decode("utf-8")
+                            payload = json.loads(frame)
+                            validate_response_event(payload, source="websocket")
+                            event_type = payload.get("type")
 
-                        payload = json.loads(frame)
-                        event_type = payload.get("type")
-
-                        if event_type == "error":
-                            raise ResponsesWebSocketError(payload)
-                        if event_type == "response.error":
-                            received_any_event = True
+                        if event_type in {"error", "response.error"}:
+                            if event_type == "response.error":
+                                received_any_event = True
+                            # These frames bypass the normal response iterator. Preserve
+                            # pre-response transport errors and the response's replay policy.
+                            if received_any_event and model_text_is_filtered():
+                                raise ResponsesWebSocketError({"type": event_type})
                             raise ResponsesWebSocketError(payload)
 
                         # Successful websocket frames currently expose no per-request ID.
                         # Unlike the HTTP transport, the websocket upgrade response does not
                         # include `x-request-id`, and success events carry no equivalent field.
-                        event = _construct_response_stream_event_from_payload(payload)
+                        with protect_model_output(
+                            response_usage(payload.get("response"))
+                            if model_text_is_filtered()
+                            else None
+                        ):
+                            event = _construct_response_stream_event_from_payload(payload)
                         received_any_event = True
                         is_terminal_event = event_type in {
                             "response.completed",
@@ -1539,16 +1578,14 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                     is_non_terminal_generator_exit = (
                         isinstance(exc, GeneratorExit) and not yielded_terminal_event
                     )
-                    if connection is not None:
-                        if (
-                            isinstance(exc, asyncio.CancelledError)
-                            or is_non_terminal_generator_exit
-                        ):
-                            self._force_abort_websocket_connection(connection)
-                            self._clear_websocket_connection_state()
-                        elif not (yielded_terminal_event and isinstance(exc, GeneratorExit)):
-                            await self._drop_websocket_connection()
-
+                    # A rejected first frame also proves the server started execution.
+                    # Decide replay and privacy before waiting for transport cleanup.
+                    if isinstance(exc, ModelBehaviorError) and _is_error_data_redacted(exc):
+                        received_any_event = True
+                    if received_any_event and model_text_is_filtered():
+                        # Even an ordinary disconnect can retain earlier assistant deltas
+                        # in the traceback seen by the app's retry policy.
+                        _mark_error_data_redacted(exc)
                     if (
                         isinstance(exc, Exception)
                         and received_any_event
@@ -1556,6 +1593,26 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                     ):
                         setattr(exc, "_openai_agents_ws_replay_safety", "unsafe")  # noqa: B010
                         setattr(exc, "_openai_agents_ws_response_started", True)  # noqa: B010
+
+                    if connection is not None:
+                        if (
+                            isinstance(exc, asyncio.CancelledError)
+                            or is_non_terminal_generator_exit
+                        ):
+                            self._force_abort_websocket_connection(connection)
+                            self._clear_websocket_connection_state()
+                        elif yielded_terminal_event and isinstance(exc, GeneratorExit):
+                            pass
+                        elif model_text_is_filtered() and isinstance(exc, Exception):
+                            if self._ws_connection is connection:
+                                self._clear_websocket_connection_state()
+                            await close_model_stream(
+                                self._close_failed_websocket(connection),
+                                self._detach_stream_close,
+                                failure=exc,
+                            )
+                        else:
+                            await self._drop_websocket_connection()
 
                     is_pre_event_disconnect = (
                         not received_any_event
@@ -1574,7 +1631,12 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                         _mark_websocket_close_invalidation(exc)
                         if is_pre_event_disconnect:
                             raise
-                    if retry_pre_event_disconnect and is_retryable_pre_event_disconnect:
+                    attempt = current_model_attempt()
+                    if (
+                        retry_pre_event_disconnect
+                        and is_retryable_pre_event_disconnect
+                        and not (attempt and attempt.close_failed)
+                    ):
                         retry_pre_event_disconnect = False
                         continue
                     if is_pre_event_disconnect:
@@ -1852,6 +1914,13 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         self._ws_connection = None
         self._ws_connection_identity = None
         self._ws_connection_loop_ref = None
+
+    async def _close_failed_websocket(self, connection: Any) -> None:
+        try:
+            await connection.close()
+        except (Exception, asyncio.CancelledError):
+            self._force_abort_websocket_connection(connection)
+            raise
 
     async def _drop_websocket_connection(self) -> None:
         if self._ws_connection is None:

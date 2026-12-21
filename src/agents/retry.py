@@ -9,7 +9,7 @@ from typing import Any, TypeAlias
 from pydantic import Field
 from pydantic.dataclasses import dataclass as pydantic_dataclass
 
-from .run_internal.run_cancellation import _recovery_stopped
+from .run_internal.run_cancellation import _callback_admission, _recovery_stopped
 from .util._types import MaybeAwaitable
 
 
@@ -245,10 +245,14 @@ async def _evaluate_policy(
 ) -> RetryDecision:
     if _recovery_stopped():
         return _with_hard_veto(RetryDecision(retry=False))
-    value = policy(context)
-    if isawaitable(value):
-        value = await value
-    return _coerce_decision(value)
+    from .models._run_context import model_dispatch_check
+
+    # Composite policies call this helper for each predicate.
+    with _callback_admission(model_dispatch_check()):
+        value = policy(context)
+        if isawaitable(value):
+            value = await value
+        return _coerce_decision(value)
 
 
 def _with_hard_veto(decision: RetryDecision) -> RetryDecision:

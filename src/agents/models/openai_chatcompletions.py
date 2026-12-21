@@ -5,7 +5,8 @@ import inspect
 import json
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 from openai import AsyncOpenAI, AsyncStream, Omit, omit
@@ -23,7 +24,7 @@ from openai.types.responses.response_prompt_param import ResponsePromptParam
 
 from .. import _debug
 from ..agent_output import AgentOutputSchemaBase
-from ..exceptions import ModelBehaviorError, UserError
+from ..exceptions import ModelBehaviorError, UserError, _mark_error_data_redacted
 from ..handoffs import Handoff
 from ..items import ModelResponse, TResponseInputItem, TResponseStreamEvent
 from ..logger import log_model_action_debug, logger
@@ -34,12 +35,15 @@ from ..tracing.span_data import GenerationSpanData
 from ..tracing.spans import Span
 from ..usage import (
     Usage,
+    _chat_usage_fields,
     _raw_usage_snapshot,
 )
 from ..util._error_tracing import model_span_errors
 from ..util._json import _to_dump_compatible
 from ._openai_retry import get_openai_retry_advice
+from ._response_terminal import close_model_stream, protect_model_output, validate_chat_reply
 from ._retry_runtime import should_disable_provider_managed_retries
+from ._run_context import adapter_marker, model_text_is_filtered
 from ._trace import model_config_for_trace, populate_generation_span, record_generation_tools
 from .chatcmpl_converter import Converter
 from .chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
@@ -183,23 +187,6 @@ class OpenAIChatCompletionsModel(Model):
             asyncio.ensure_future(self._maybe_aclose_async_iterator(iterator))
         )
 
-    async def _close_stream_allowing_background_completion(self, iterator: Any) -> None:
-        """Close the provider stream, letting an in-flight close finish in the background.
-
-        Cancellation can arrive while `aclose()` is already awaiting the provider. Shielding the
-        close and detaching that exact task keeps it running instead of abandoning it half-done,
-        and avoids starting a second close: re-closing a provider stream is not guaranteed to be
-        safe or idempotent.
-        """
-        close_task = asyncio.ensure_future(self._maybe_aclose_async_iterator(iterator))
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError:
-            self._detach_stream_close(close_task)
-            # The detached task owns the stream. Do not retain either in the cancellation traceback.
-            del iterator, close_task
-            raise
-
     def _detach_stream_close(self, close_task: asyncio.Future[None]) -> None:
         if close_task.done():
             self._consume_background_cleanup_task_result(close_task)
@@ -283,6 +270,7 @@ class OpenAIChatCompletionsModel(Model):
                 message="Error getting response",
                 trace_include_sensitive_data=tracing.include_data(),
             ),
+            ExitStack() as output,
         ):
             response = await self._fetch_response(
                 system_instructions,
@@ -296,6 +284,13 @@ class OpenAIChatCompletionsModel(Model):
                 stream=False,
                 prompt=None,
             )
+            if model_text_is_filtered():
+                output.enter_context(
+                    protect_model_output(getattr(response, "usage", None), chat=True)
+                )
+                validate_chat_reply(
+                    response, require_finish_reason=ChatCmplHelpers.is_openai(self._client)
+                )
 
             if not response.choices:
                 provider_error = getattr(response, "error", None)
@@ -311,7 +306,7 @@ class OpenAIChatCompletionsModel(Model):
                 first_choice = response.choices[0]
                 message = first_choice.message
 
-            if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
+            if model_text_is_filtered() or _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                 logger.debug("Received model response")
             else:
                 if message is not None:
@@ -324,15 +319,7 @@ class OpenAIChatCompletionsModel(Model):
                     logger.debug("LLM resp had no message. finish_reason: %s", finish_reason)
 
             usage = (
-                Usage(
-                    requests=1,
-                    input_tokens=response.usage.prompt_tokens or 0,
-                    output_tokens=response.usage.completion_tokens or 0,
-                    total_tokens=response.usage.total_tokens or 0,
-                    # BeforeValidator in Usage normalizes these from Chat Completions types
-                    input_tokens_details=response.usage.prompt_tokens_details,  # type: ignore[arg-type]
-                    output_tokens_details=response.usage.completion_tokens_details,  # type: ignore[arg-type]
-                )
+                Usage(requests=1, **_chat_usage_fields(response.usage))
                 if response.usage is not None
                 # The request completed, so it counts even when the provider omits usage.
                 else Usage(requests=1)
@@ -388,6 +375,8 @@ class OpenAIChatCompletionsModel(Model):
                 )
                 if response.usage is not None:
                     error._terminal_usage = usage
+                if model_text_is_filtered():
+                    _mark_error_data_redacted(error)
                 raise error
 
             if tracing.include_data():
@@ -429,7 +418,7 @@ class OpenAIChatCompletionsModel(Model):
                 response_id=None,
                 # The OpenAI SDK records the `x-request-id` header on every parsed response,
                 # so callers can inspect the same debugging handle as on the Responses path.
-                request_id=getattr(response, "_request_id", None),
+                request_id=adapter_marker(response, "_request_id"),
                 raw_usage=(
                     _raw_usage_snapshot(response.usage)
                     if model_settings.preserve_raw_usage is True
@@ -524,28 +513,31 @@ class OpenAIChatCompletionsModel(Model):
             self._attach_stream_request_id(response, stream)
 
             final_response: Response | None = None
-            stream_for_handler: AsyncIterator[ChatCompletionChunk]
-            if self._buffer_streamed_tool_calls:
-                stream_for_handler = ChatCmplStreamHandler.buffer_tool_call_stream(stream)
-            else:
-                stream_for_handler = stream
-
             raw_usage_options: dict[str, Any] = (
                 {"preserve_raw_usage": True} if model_settings.preserve_raw_usage is True else {}
             )
             close_stream_in_background = False
             yielded_terminal_event = False
-            try:
-                async for chunk in ChatCmplStreamHandler.handle_stream(
+            failure: Exception | None = None
+
+            def convert(
+                source: AsyncIterator[ChatCompletionChunk],
+            ) -> AsyncGenerator[TResponseStreamEvent, None]:
+                return ChatCmplStreamHandler.handle_stream(
                     response,
-                    cast(AsyncStream[ChatCompletionChunk], stream_for_handler),
+                    ChatCmplStreamHandler.buffer_tool_call_stream(source)
+                    if self._buffer_streamed_tool_calls
+                    else source,
                     model=self.model,
                     strict_feature_validation=self._strict_feature_validation,
                     raise_on_length_truncation=True,
                     recognize_extended_content_filter=self._recognize_extended_content_filter,
                     require_finish_reason=ChatCmplHelpers.is_openai(self._client),
                     **raw_usage_options,
-                ):
+                )
+
+            try:
+                async for chunk in ChatCmplStreamHandler.process_stream(stream, convert):
                     if chunk.type == "response.completed":
                         final_response = chunk.response
                         yielded_terminal_event = True
@@ -557,11 +549,13 @@ class OpenAIChatCompletionsModel(Model):
                         )
 
                     yield chunk
-            except ModelBehaviorError:
+            except Exception as error:
+                failure = error
                 # The handler preserves the request and any reported token usage on the
                 # base response before raising (e.g. a token-budget-exhausted empty
                 # completion). Attach it to the span before the error surfaces.
-                self._populate_stream_generation_span(span_generation, response, tracing)
+                if isinstance(error, ModelBehaviorError):
+                    self._populate_stream_generation_span(span_generation, response, tracing)
                 raise
             except asyncio.CancelledError:
                 close_stream_in_background = True
@@ -569,17 +563,12 @@ class OpenAIChatCompletionsModel(Model):
                 raise
             finally:
                 if not close_stream_in_background:
-                    try:
-                        await self._close_stream_allowing_background_completion(stream)
-                    except Exception as exc:
-                        if yielded_terminal_event:
-                            log_model_action_debug(
-                                logger,
-                                "Ignoring stream cleanup error after terminal event",
-                                exc,
-                            )
-                        else:
-                            raise
+                    await close_model_stream(
+                        self._maybe_aclose_async_iterator(stream),
+                        self._detach_stream_close,
+                        completed=yielded_terminal_event,
+                        failure=failure,
+                    )
 
     @staticmethod
     def _populate_stream_generation_span(
@@ -705,7 +694,7 @@ class OpenAIChatCompletionsModel(Model):
             self._non_null_or_omit(model_settings.parallel_tool_calls) if converted_tools else omit
         )
 
-        if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
+        if model_text_is_filtered() or _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
             logger.debug("Calling LLM")
         else:
             messages_json = json.dumps(
@@ -816,7 +805,9 @@ class OpenAIChatCompletionsModel(Model):
         if not stream:
             try:
                 if callable(getattr(ret, "aclose", None)) or callable(getattr(ret, "close", None)):
-                    await self._close_stream_allowing_background_completion(ret)
+                    await close_model_stream(
+                        self._maybe_aclose_async_iterator(ret), self._detach_stream_close
+                    )
             except Exception:
                 # Keep the provider response error primary even if closing the stream fails.
                 pass

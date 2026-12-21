@@ -553,6 +553,43 @@ def _deliver_stop(recipient: _Owner | _Callback) -> NoReturn:
     raise asyncio.CancelledError
 
 
+@contextmanager
+def _callback_admission(
+    check: Callable[[], None] | None, *, check_return: bool = True
+) -> Iterator[None]:
+    """Respect a live stop or guardrail verdict while a callback is suspended."""
+    if check is None:
+        yield
+        return
+    check()
+    failure: Exception | None = None
+    try:
+        yield
+    except Exception as error:
+        failure = error
+    # Leave the handler first. A late policy error must not become the context
+    # of the original input failure. Caller cancellation propagates directly.
+    if check_return or failure is not None:
+        check()
+    if failure is not None:
+        raise failure
+
+
+def _guarded_callback(
+    check: Callable[[], None] | None,
+    callback: Callable[_P, Coroutine[Any, Any, _T]],
+) -> Callable[_P, Coroutine[Any, Any, _T]]:
+    """Recheck inside the scheduled task, before sibling cleanup can change the verdict."""
+    if check is None:
+        return callback
+
+    async def invoke(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        with _callback_admission(check):
+            return await callback(*args, **kwargs)
+
+    return invoke
+
+
 async def _invoke_if_active(
     callback: Callable[_P, Awaitable[_T]], /, *args: _P.args, **kwargs: _P.kwargs
 ) -> _T:

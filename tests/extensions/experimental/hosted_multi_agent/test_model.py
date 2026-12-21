@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import deque
 from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ from typing import Any, cast
 
 import pytest
 from openai import omit
+from openai.resources.beta.responses.responses import AsyncResponsesConnection
 from openai.types.responses import (
     ResponseCompletedEvent,
     ResponseOutputItemDoneEvent,
@@ -18,9 +20,12 @@ from openai.types.shared.reasoning import Reasoning
 from agents import (
     Agent,
     MaxTurnsExceeded,
+    ModelBehaviorError,
     ModelProvider,
     ModelSettings,
+    ModelTimeoutError,
     ModelTracing,
+    Plugin,
     RunConfig,
     RunContextWrapper,
     Runner,
@@ -33,7 +38,13 @@ from agents.extensions.experimental.hosted_multi_agent import (
     OpenAIHostedMultiAgentModel,
     get_hosted_agent_metadata,
 )
+from agents.retry import ModelRetrySettings, RetryDecision, RetryPolicyContext
 from agents.tool_context import ToolContext
+from tests.test_error_logging_redaction import (
+    _assert_detached_model_error,
+    _assert_secret_absent_from_agents_traceback,
+)
+from tests.testing_processor import fetch_ordered_spans
 
 pytestmark = pytest.mark.allow_call_model_methods
 
@@ -510,10 +521,22 @@ async def test_runner_injects_two_subagent_calls_into_one_active_response() -> N
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize("reports_usage", [False, True])
+@pytest.mark.parametrize(
+    ("filtered", "reports_usage", "invalid_report"),
+    [
+        (False, False, 0),
+        (False, True, 0),
+        (True, False, 0),
+        (True, True, 0),
+        (True, True, 1),
+        (True, True, 2),
+    ],
+)
 async def test_injection_failure_after_completion_starts_continuation_response(
     streamed: bool,
+    filtered: bool,
     reports_usage: bool,
+    invalid_report: int,
 ) -> None:
     function_call = {
         "id": "fc_fallback",
@@ -567,6 +590,9 @@ async def test_injection_failure_after_completion_starts_continuation_response(
             output_tokens=3,
             reasoning_tokens=1,
         )
+    if invalid_report:
+        bad = completed_first_response if invalid_report == 1 else completed_second_response
+        bad.usage.output_tokens_details.reasoning_tokens = "invalid"
     second_events = [
         _created("resp_new"),
         _done(final_message, sequence_number=2, output_index=0),
@@ -587,6 +613,15 @@ async def test_injection_failure_after_completion_starts_continuation_response(
         model=model,
         model_settings=ModelSettings(store=False),
         tools=[lookup_document],
+        plugins=[
+            Plugin(
+                name="test.policy",
+                version="1",
+                filter_assistant_text=lambda ctx, kind, parts: tuple(t.upper() for t in parts),
+            )
+        ]
+        if filtered
+        else [],
     )
     result: Any
     if streamed:
@@ -603,7 +638,7 @@ async def test_injection_failure_after_completion_starts_continuation_response(
             run_config=RunConfig(tracing_disabled=True),
         )
 
-    assert result.final_output == "continued"
+    assert result.final_output == ("CONTINUED" if filtered else "continued")
     if reports_usage:
         assert result.context_wrapper.usage.input_tokens == 19
         assert result.context_wrapper.usage.input_tokens_details.cached_tokens == 5
@@ -616,7 +651,11 @@ async def test_injection_failure_after_completion_starts_continuation_response(
             == 5
         )
         assert result.context_wrapper.usage.output_tokens == 7
-        assert result.context_wrapper.usage.output_tokens_details.reasoning_tokens == 3
+        expected_reasoning = {0: 3, 1: 1, 2: 2}[invalid_report]
+        assert (
+            result.context_wrapper.usage.output_tokens_details.reasoning_tokens
+            == expected_reasoning
+        )
         assert result.context_wrapper.usage.total_tokens == 26
         assert len(result.context_wrapper.usage.request_usage_entries) == 2
         assert [
@@ -1026,6 +1065,668 @@ async def test_non_root_and_unknown_items_are_filtered_from_model_response() -> 
     assert len(response.output) == 1
     assert isinstance(response.output[0], ResponseOutputMessage)
     assert get_hosted_agent_metadata(response.output[0]) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("scope", ["agent", "run", "package", "disabled"])
+async def test_hosted_plugin_approval_preflight(scope: str, streamed: bool) -> None:
+    """Check resolved provider overrides and enabled functions before opening a socket."""
+    model, client = _model(
+        [
+            _created("resp"),
+            _completed("resp", [_root_final_message("ok")], sequence_number=2),
+        ]
+    )
+
+    @function_tool(is_enabled=scope != "disabled")
+    async def lookup() -> str:
+        pytest.fail("The automatic function cannot run during preflight.")
+
+    def policy(ctx, call):
+        pytest.fail("Preflight must never make an approval decision.")
+
+    plugin = Plugin[Any](name="demo.review", version="1", require_approval=policy)
+    agent = Agent(
+        name="a",
+        model="hosted",
+        model_settings=ModelSettings(store=False),
+        plugins=[plugin]
+        if scope == "agent"
+        else [Plugin(name="demo.tools", version="1", tools=[lookup])]
+        if scope == "package"
+        else [],
+        tools=[] if scope == "package" else [lookup],
+    )
+    config = RunConfig(
+        model_provider=_StaticModelProvider(model),
+        plugins=[] if scope == "agent" else [plugin],
+    )
+
+    async def run():
+        if streamed:
+            result = Runner.run_streamed(agent, "go", run_config=config)
+            async for _ in result.stream_events():
+                pass
+            return result.final_output
+        return (await Runner.run(agent, "go", run_config=config)).final_output
+
+    if scope == "disabled":
+        assert await run() == "ok"
+        assert len(client.beta.responses.connect_calls) == 1
+        return
+    with pytest.raises(UserError, match="demo.review.*require_approval"):
+        await run()
+    assert client.beta.responses.connect_calls == []
+    assert client.beta.responses.connections[0].sent == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    "broken",
+    [
+        "message",
+        "citation",
+        "early_item",
+        "missing_call",
+        "missing_response",
+        "bad_ack",
+        "refusal",
+        "failed",
+        "incomplete",
+    ],
+)
+async def test_filtered_hosted_invalid_reply(streamed: bool, broken: str) -> None:
+    secret = "demo private value"
+    message = _root_final_message(secret)
+    if broken == "citation":
+        message["content"][0]["annotations"] = [{"type": "url_citation", "title": secret}]
+    else:
+        del message["id"]
+        if broken == "refusal":
+            message["content"] = [{"type": "refusal", "refusal": secret}]
+    status = broken if broken in {"failed", "incomplete"} else "completed"
+    payload = {
+        "id": "resp",
+        "object": "response",
+        "model": "demo",
+        "created_at": 1,
+        "status": status,
+        "output": [message],
+        "usage": {"input_tokens": 7, "output_tokens": 4, "total_tokens": 11},
+    }
+    decoder = AsyncResponsesConnection(cast(Any, _DummyConnection([])))
+    terminal = decoder.parse_event(
+        json.dumps(
+            {
+                "type": "response." + status,
+                "sequence_number": 3,
+                "response": payload,
+            }
+        )
+    )
+    events: list[object] = [_created("resp")]
+    if broken == "early_item":
+        events.append(_done(message, sequence_number=2, output_index=0))
+    elif broken in {"missing_call", "missing_response", "bad_ack"}:
+        # Protocol errors can retain the preceding valid message in the adapter.
+        events.append(_done(_root_final_message(secret), sequence_number=2, output_index=0))
+        if broken == "missing_call":
+            call = {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "",
+                "name": "lookup",
+                "arguments": "{}",
+                "status": "completed",
+            }
+            events.append(_done(call, sequence_number=3, output_index=1))
+        elif broken == "missing_response":
+            events.append(SimpleNamespace(type="response.completed", sequence_number=3))
+        else:
+            events.append(SimpleNamespace(type="response.inject.created", sequence_number=3))
+    events.append(terminal)
+    model, client = _model(events)
+    seen = []
+
+    def retry(ctx: RetryPolicyContext) -> RetryDecision:
+        assert ctx.error.__cause__ is None and ctx.error.__context__ is None
+        _assert_secret_absent_from_agents_traceback(ctx.error, secret, require_agents_frames=False)
+        seen.append(ctx.error)
+        return RetryDecision(retry=False)
+
+    agent = Agent(
+        name="a",
+        model=model,
+        model_settings=ModelSettings(
+            store=False, retry=ModelRetrySettings(max_retries=1, policy=retry)
+        ),
+        plugins=[
+            Plugin(
+                name="app.private",
+                version="1",
+                filter_assistant_text=lambda c, k, p: ("safe",) * len(p),
+            )
+        ],
+    )
+    context = RunContextWrapper(None)
+    with pytest.raises(ModelBehaviorError) as caught:
+        if streamed:
+            result = Runner.run_streamed(agent, "go", context=context)
+            async for event in result.stream_events():
+                assert event.type != "raw_response_event"
+        else:
+            await Runner.run(agent, "go", context=context)
+    if status != "completed":
+        assert f"response.{status}" in str(caught.value)
+    if not streamed or broken in {"message", "refusal", "early_item", "citation"}:
+        assert seen and all(isinstance(error, ModelBehaviorError) for error in seen)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    _assert_secret_absent_from_agents_traceback(caught.value, secret)
+    (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    assert secret not in str((caught.value, seen, span.export()))
+    if broken not in {"early_item", "missing_call", "missing_response", "bad_ack"}:
+        assert context.usage.requests == 1 and context.usage.total_tokens == 11
+        assert span.span_data.usage is not None and span.span_data.usage["total_tokens"] == 11
+    assert client.beta.responses.connections[0].closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+async def test_filtered_hosted_beta_usage(streamed: bool, empty: bool) -> None:
+    # The wire decoder can return partial BetaResponseUsage objects.
+    payload = {
+        "id": "resp_demo",
+        "object": "response",
+        "model": "demo",
+        "created_at": 1,
+        "status": "completed",
+        "output": [_root_final_message("private value")],
+        "usage": {}
+        if empty
+        else {
+            "input_tokens": 7,
+            "input_tokens_details": {"cached_tokens": "private value", "cache_write_tokens": 2},
+            "output_tokens": 4,
+            "output_tokens_details": {"reasoning_tokens": 2},
+            "total_tokens": 11,
+        },
+    }
+    decoder = AsyncResponsesConnection(cast(Any, _DummyConnection([])))
+    event = decoder.parse_event(
+        json.dumps(
+            {
+                "type": "response.completed",
+                "sequence_number": 2,
+                "response": payload,
+            }
+        )
+    )
+    model, _ = _model([_created("resp_demo"), event])
+    agent = Agent(
+        name="SDK root",
+        model=model,
+        model_settings=ModelSettings(store=False),
+        plugins=[
+            Plugin(
+                name="test.policy",
+                version="1",
+                filter_assistant_text=lambda c, k, p: ("safe",) * len(p),
+            )
+        ],
+    )
+    if streamed:
+        result = Runner.run_streamed(agent, "go")
+        assert "".join([p async for p in result.stream_text()]) == "safe"
+    else:
+        result = await Runner.run(agent, "go")
+    assert result.final_output == "safe"
+    usage = result.context_wrapper.usage
+    assert usage.requests == 1 and usage.total_tokens == (0 if empty else 11)
+    assert usage.input_tokens_details.cached_tokens == 0
+    assert usage.output_tokens_details.reasoning_tokens == (0 if empty else 2)
+    assert "private value" not in str(result.raw_responses)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", ["disconnect", "reported", "silent"])
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_filtered_hosted_progress(terminal: str, streamed: bool) -> None:
+    progress = _created("r1", sequence_number=2)
+    progress.type = "response.in_progress"
+    progress.response.usage = _usage(
+        input_tokens=4, cached_tokens=1, cache_write_tokens=0, output_tokens=3, reasoning_tokens=2
+    )
+    events = [_created("r1"), progress]
+    if terminal != "disconnect":
+        final = _completed("r1", [_root_final_message("reply")], sequence_number=3)
+        if terminal == "reported":
+            final.response.usage = _usage(
+                input_tokens=4,
+                cached_tokens=1,
+                cache_write_tokens=0,
+                output_tokens=4,
+                reasoning_tokens=2,
+            )
+        events.append(final)
+    model, _ = _model(events)
+    context = RunContextWrapper(None)
+    agent = Agent(
+        name="a",
+        model=model,
+        model_settings=ModelSettings(store=False),
+        plugins=[Plugin(name="app.filter", version="1", filter_assistant_text=lambda c, k, p: p)],
+    )
+
+    async def go() -> Any:
+        if streamed:
+            result = Runner.run_streamed(agent, "go", context=context)
+            return "".join([s async for s in result.stream_text()])
+        return (await Runner.run(agent, "go", context=context)).final_output
+
+    if terminal == "disconnect":
+        with pytest.raises(RuntimeError):
+            await go()
+    else:
+        assert await go() == "reply"
+    assert context.usage.requests == 1
+    assert context.usage.total_tokens == (8 if terminal == "reported" else 7)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("terminal", ["invalid", "failed", "incomplete", "completed"])
+@pytest.mark.parametrize("stop", ["dependency", "error", "timeout", "caller"])
+async def test_filtered_hosted_terminal_close(
+    monkeypatch: pytest.MonkeyPatch, streamed: bool, terminal: str, stop: str
+) -> None:
+    secret = "private reply"
+    message = _root_final_message(secret)
+    final = _completed("r1", [message], sequence_number=2)
+    if terminal == "invalid":
+        del message["id"]
+    else:
+        final.type = "response." + terminal
+    final.response.usage = _usage(
+        input_tokens=4, cached_tokens=1, cache_write_tokens=0, output_tokens=3, reasoning_tokens=2
+    )
+    model, client = _model([_created("r1"), final])
+    connection = client.beta.responses.connections[0]
+    closing: list[str] = []
+    started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def close() -> None:
+        closing.append("close")
+        try:
+            started.set()
+            if stop in {"caller", "timeout"}:
+                await release.wait()
+            elif stop == "dependency":
+                cancelled: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+                cancelled.cancel()
+                await cancelled
+            else:
+                raise RuntimeError(secret)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(connection, "close", close)
+    retries: list[Exception] = []
+
+    def retry(ctx: RetryPolicyContext) -> RetryDecision:
+        retries.append(ctx.error)
+        return RetryDecision(retry=False)
+
+    agent = Agent(
+        name="a",
+        model=model,
+        model_settings=ModelSettings(
+            store=False,
+            timeout=0.15 if stop == "timeout" else None,
+            retry=ModelRetrySettings(max_retries=1, policy=retry),
+        ),
+        plugins=[
+            Plugin(name="app.policy", version="1", filter_assistant_text=lambda c, k, p: ("safe",))
+        ],
+    )
+    context = RunContextWrapper(None)
+    if stop == "caller" and streamed:
+        result = Runner.run_streamed(agent, "go", context=context)
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            result.cancel()
+            async for event in result.stream_events():
+                assert event.type != "raw_response_event"
+            assert not result.raw_responses and result.failure_stage is None
+        finally:
+            release.set()
+            await asyncio.wait_for(finished.wait(), 3)
+        assert closing == ["close"] and not retries
+        assert context.usage.requests == 1 and context.usage.total_tokens == 7
+        assert secret not in str([s.export() for s in fetch_ordered_spans()])
+        return
+    error_type = {"timeout": ModelTimeoutError, "caller": asyncio.CancelledError}.get(
+        stop, ModelBehaviorError
+    )
+    try:
+        with pytest.raises(error_type) as caught:
+            if stop == "caller":
+                run = asyncio.create_task(Runner.run(agent, "go", context=context))
+                await asyncio.wait_for(started.wait(), 3)
+                run.cancel()
+                await run
+            elif streamed:
+                result = Runner.run_streamed(agent, "go", context=context)
+                async for event in result.stream_events():
+                    assert event.type != "raw_response_event"
+            else:
+                await Runner.run(agent, "go", context=context)
+    finally:
+        release.set()
+        if closing:
+            await asyncio.wait_for(finished.wait(), 3)
+    assert closing == ["close"] and not retries
+    if stop not in {"caller", "timeout"} and terminal in {"failed", "incomplete"}:
+        assert f"response.{terminal}" in str(caught.value)
+    _assert_detached_model_error(caught.value, secret)
+    assert context.usage.requests == 1 and context.usage.total_tokens == 7
+    (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    assert span.span_data.usage is not None and span.span_data.usage["total_tokens"] == 7
+    assert secret not in str(span.export())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize(
+    ("last", "reports"),
+    [
+        (case, usage)
+        for case in ("item", "denied", "frame", "decoder")
+        for usage in ((7, 9), (None, 9), (7, None), (None, None))
+    ]
+    + [
+        (case, (7, 9))
+        for case in ("disconnect", "restart", "missing_id", "limit", "success", "late_call")
+    ],
+)
+async def test_filtered_hosted_keeps_completed_requests(
+    monkeypatch: pytest.MonkeyPatch,
+    streamed: bool,
+    reports: tuple[int | None, int | None],
+    last: str,
+) -> None:
+    events: list[object] = []
+    for i, tokens in enumerate(reports):
+        resp = f"resp_{i}"
+        call = {
+            "id": f"fc_{i}",
+            "type": "function_call",
+            "call_id": f"call_{i}",
+            "name": "lookup",
+            "arguments": "{}",
+            "status": "completed",
+            "agent": {"agent_name": "/root/researcher"},
+        }
+        completed = _completed(resp, [call], sequence_number=3)
+        if tokens is not None:
+            completed.response.usage = _usage(
+                input_tokens=tokens - 1,
+                cached_tokens=0,
+                cache_write_tokens=0,
+                output_tokens=1,
+                reasoning_tokens=0,
+            )
+        events.extend(
+            [
+                _created(resp),
+                _done(call, sequence_number=2, output_index=0),
+                completed,
+                SimpleNamespace(
+                    type="response.inject.failed",
+                    sequence_number=4,
+                    error=SimpleNamespace(code="response_already_completed"),
+                ),
+            ]
+        )
+    expected = [n for n in reports if n is not None]
+    requests = len(reports)
+    if last == "success":
+        completed = _completed(
+            "resp_last", [_root_final_message("private value")], sequence_number=2
+        )
+        completed.response.usage = _usage(
+            input_tokens=10,
+            cached_tokens=0,
+            cache_write_tokens=0,
+            output_tokens=1,
+            reasoning_tokens=0,
+        )
+        events.extend([_created("resp_last"), completed])
+        expected.append(11)
+        requests += 1
+    elif last == "limit":
+        # After the second tool pause we have received only the first physical bill.
+        requests = 1
+        expected = expected[:1]
+    elif last == "late_call":
+        # Waiting for an acknowledgment must not authorize another logical tool pause.
+        late = {**call, "id": "late", "call_id": "late"}
+        events.insert(-1, _done(late, sequence_number=4, output_index=1))
+    elif last == "denied":
+        # Fail the injection after the provider already issued its last bill.
+        cast(SimpleNamespace, events[-1]).error.code = "denied"
+    elif last == "frame":
+        broken = _completed("resp_last", [_root_final_message("private value")], sequence_number=2)
+        broken.type = []
+        broken.response.usage = _usage(
+            input_tokens=10,
+            cached_tokens=0,
+            cache_write_tokens=0,
+            output_tokens=1,
+            reasoning_tokens=0,
+        )
+        events.extend([_created("resp_last"), broken])
+        expected.append(11)
+        requests += 1
+    else:
+        # A bad item can arrive before a usage report for this physical request.
+        malformed = _root_final_message("private value")
+        del malformed["id"]
+        events.extend([_created("resp_last"), _done(malformed, sequence_number=2, output_index=0)])
+    if last == "missing_id":
+        cast(SimpleNamespace, events[-4]).response.id = None
+    model, client = _model(events)
+
+    if last in {"decoder", "disconnect", "restart"}:
+        connection = client.beta.responses.connections[0]
+        receive = connection.recv
+
+        async def recv() -> object:
+            if (last == "disconnect" and len(connection.events) == 3) or (
+                last == "restart" and len(connection.events) == 2
+            ):
+                raise ConnectionError("disconnected")
+            if len(connection.events) == 1:
+                raise json.JSONDecodeError("invalid event", "private value", 0)
+            return await receive()
+
+        monkeypatch.setattr(connection, "recv", recv)
+
+    calls = 0
+
+    @function_tool
+    async def lookup() -> str:
+        nonlocal calls
+        calls += 1
+        return "ok"
+
+    agent = Agent(
+        name="a",
+        model=model,
+        tools=[lookup],
+        model_settings=ModelSettings(store=False),
+        plugins=[
+            Plugin(
+                name="app.private",
+                version="1",
+                filter_assistant_text=lambda c, k, p: ("safe",) * len(p),
+            )
+        ],
+    )
+    context = RunContextWrapper(None)
+    max_turns = 2 if last == "limit" else 4
+
+    async def run() -> Any:
+        if streamed:
+            result = Runner.run_streamed(agent, "go", context=context, max_turns=max_turns)
+            async for _ in result.stream_events():
+                pass
+            return result
+        return await Runner.run(agent, "go", context=context, max_turns=max_turns)
+
+    expected_error = ConnectionError if last in {"disconnect", "restart"} else ModelBehaviorError
+    # A streamed restart has already yielded a protected response. Preserve
+    # the existing generic error after progress, including when usage is known.
+    after_progress = streamed and last == "restart"
+    if last == "success":
+        assert (await run()).final_output == "safe"
+    elif last == "limit":
+        with pytest.raises(MaxTurnsExceeded):
+            await run()
+    else:
+        with pytest.raises(RuntimeError if after_progress else expected_error) as caught:
+            await run()
+        if after_progress:
+            assert str(caught.value) == "Error details are redacted."
+    assert client.beta.responses.connections[0].closed
+    assert calls == len(reports)
+    assert context.usage.requests == requests
+    assert context.usage.total_tokens == sum(expected)
+    assert [e.total_tokens for e in context.usage.request_usage_entries] == expected
+    spans = [s.span_data.usage for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    if last == "limit":
+        # Logical pauses cost nothing. A completed request awaiting continuation
+        # belongs in run totals, not on an already exported pause span.
+        assert spans == [None, None]
+    else:
+        assert spans[-1]["requests"] == requests and spans[-1]["total_tokens"] == sum(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("timeout", [None, 2])
+async def test_filtered_hosted_rejects_a_second_charge_at_invalid_pause(
+    restart: bool, timeout: float | None
+) -> None:
+    call = {
+        "type": "function_call",
+        "id": "f",
+        "name": "lookup",
+        "arguments": "{}",
+        "call_id": "c",
+        "status": "completed",
+    }
+    usage = _usage(
+        input_tokens=6, cached_tokens=1, cache_write_tokens=1, output_tokens=1, reasoning_tokens=0
+    )
+    progress = _created("s")
+    events: list[object] = []
+    if restart:
+        done = _completed("r", [call], sequence_number=3)
+        done.response.usage = usage
+        ack = SimpleNamespace(
+            type="response.inject.failed",
+            sequence_number=4,
+            error=SimpleNamespace(code="response_already_completed"),
+        )
+        events.extend([_created("r"), _done(call, sequence_number=2, output_index=0), done, ack])
+    else:
+        progress.response.usage = usage
+    invalid = {**call, "id": "g", "call_id": "d", "status": "incomplete"}
+    events.extend([progress, _done(invalid, sequence_number=2, output_index=0)])
+    model, client = _model(events)
+
+    calls: list[int] = []
+
+    @function_tool
+    async def lookup() -> str:
+        calls.append(1)
+        return "ok"
+
+    agent = Agent(
+        name="a",
+        model=model,
+        model_settings=ModelSettings(store=False, timeout=timeout),
+        plugins=[Plugin(name="test", version="1", filter_assistant_text=lambda c, k, p: p)],
+        tools=[lookup],
+    )
+    result = Runner.run_streamed(agent, "go", max_turns=2)
+    with pytest.raises(ModelBehaviorError):
+        async for _ in result.stream_events():
+            pass
+    assert len(calls) == int(restart)
+    assert client.beta.responses.connections[0].closed
+    charges = result.context_wrapper.usage
+    assert (charges.requests, charges.total_tokens) == (1, 7)
+    assert [entry.total_tokens for entry in charges.request_usage_entries] == [7]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("conflict", ["owner", "before_pause", "after_pause"])
+async def test_filtered_hosted_rejects_an_ambiguous_pause(streamed: bool, conflict: str) -> None:
+    call = {
+        "id": "first",
+        "type": "function_call",
+        "call_id": "c1",
+        "name": "lookup",
+        "arguments": "{}",
+        "status": "completed",
+        "agent": {"agent_name": "/root/researcher"},
+    }
+    events: list[object] = [_created("r")]
+    if conflict == "before_pause":
+        events.append(_done(_root_final_message("private"), sequence_number=1, output_index=0))
+    if conflict == "owner":
+        events.append(_created("other"))
+    events.append(_done(call, sequence_number=2, output_index=0))
+    if conflict == "after_pause":
+        events.append(
+            _done({**call, "id": "second", "call_id": "c2"}, sequence_number=3, output_index=0)
+        )
+    events.append(_completed("r", [call], sequence_number=4))
+    events.append(SimpleNamespace(type="response.inject.created", sequence_number=5))
+    model, client = _model(events)
+    actions: list[str] = []
+
+    @function_tool
+    async def lookup() -> str:
+        actions.append("lookup")
+        return "ok"
+
+    agent = Agent(
+        name="a",
+        model=model,
+        tools=[lookup],
+        model_settings=ModelSettings(store=False),
+        plugins=[
+            Plugin(
+                name="app.private",
+                version="1",
+                filter_assistant_text=lambda c, k, p: ("safe",) * len(p),
+            )
+        ],
+    )
+    with pytest.raises(ModelBehaviorError):
+        if streamed:
+            async for _ in Runner.run_streamed(agent, "go").stream_events():
+                pass
+        else:
+            await Runner.run(agent, "go")
+    assert actions == (["lookup"] if conflict == "after_pause" else [])
+    assert client.beta.responses.connections[0].closed
 
 
 @pytest.mark.asyncio

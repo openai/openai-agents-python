@@ -163,8 +163,11 @@ from .items import (
     run_item_to_input_item,
     shell_rejection_item,
 )
+from .plugins import active_plugin_check, bind_plugins, notify_plugins
 from .run_cancellation import (
+    _callback_admission,
     _close_tool_results,
+    _guarded_callback,
     _in_run_scope,
     _raise_if_stopped,
     _recovery_stopped,
@@ -225,7 +228,7 @@ from .tool_planning import (
     _select_function_tool_runs_for_resume,
     _validate_unresolved_function_calls,
 )
-from .turn_preparation import get_all_tools, get_handoffs, get_output_schema
+from .turn_preparation import get_all_tools, get_handoffs, get_output_schema, run_llm_end_hooks
 
 _DEFAULT_NEST_HANDOFF_HISTORY = nest_handoff_history
 
@@ -379,6 +382,7 @@ async def run_final_output_hooks(
     context_wrapper: RunContextWrapper[TContext],
     final_output: Any,
 ) -> None:
+    await notify_plugins(agent, context_wrapper, "before_output", final_output)
     agent_hook_context = AgentHookContext(
         context=context_wrapper.context,
         usage=context_wrapper.usage,
@@ -387,9 +391,10 @@ async def run_final_output_hooks(
     )
     context_wrapper._share_tool_state_with(agent_hook_context)
 
+    check = active_plugin_check(agent)
     await gather_with_cancel(
-        hooks.on_agent_end(agent_hook_context, agent, final_output),
-        agent.hooks.on_end(agent_hook_context, agent, final_output)
+        _guarded_callback(check, hooks.on_agent_end)(agent_hook_context, agent, final_output),
+        _guarded_callback(check, agent.hooks.on_end)(agent_hook_context, agent, final_output)
         if agent.hooks is not None
         else _coro.noop_coroutine(),
     )
@@ -629,23 +634,31 @@ async def execute_handoffs(
         if handoff._agent_ref is not None:
             target_agent = handoff._agent_ref()
             if target_agent is not None:
+                if isinstance(target_agent, Agent):
+                    bind_plugins(target_agent)
                 register_agent_tool_configuration(target_agent)
+        await notify_plugins(public_agent, context_wrapper, "before_handoff", handoff.agent_name)
+        check = active_plugin_check(public_agent)
+        _raise_if_stopped()
         with context_wrapper._mark_tool_invocation_executed(
             actual_handoff.tool_call,
             invocation_role="handoff",
         ):
             try:
-                new_agent: Agent[Any] = await handoff.on_invoke_handoff(
-                    context_wrapper, actual_handoff.tool_call.arguments
-                )
+                # Accept a completed transfer before rechecking its notifications.
+                with _callback_admission(check, check_return=False):
+                    new_agent: Agent[Any] = await handoff.on_invoke_handoff(
+                        context_wrapper, actual_handoff.tool_call.arguments
+                    )
             except Exception as error:
                 if handoff.failure_error_function is None or _recovery_stopped():
                     raise
                 # A failed invocation is not a transfer. Do not run transfer hooks or filters.
-                span_handoff.set_error(SpanError(message="Handoff invocation failed", data={}))
-                error_output = handoff.failure_error_function(context_wrapper, error)
-                if inspect.isawaitable(error_output):
-                    error_output = await error_output
+                with _callback_admission(check):
+                    span_handoff.set_error(SpanError(message="Handoff invocation failed", data={}))
+                    error_output = handoff.failure_error_function(context_wrapper, error)
+                    if inspect.isawaitable(error_output):
+                        error_output = await error_output
                 output_item = ToolCallOutputItem(
                     agent=public_agent,
                     output=error_output,
@@ -696,14 +709,14 @@ async def execute_handoffs(
         try:
             await gather_with_cancel(
                 _start_if_active(
-                    hooks.on_handoff,
+                    _guarded_callback(check, hooks.on_handoff),
                     context=context_wrapper,
                     from_agent=public_agent,
                     to_agent=new_agent,
                 ),
                 (
                     _start_if_active(
-                        public_agent.hooks.on_handoff,
+                        _guarded_callback(check, public_agent.hooks.on_handoff),
                         context_wrapper,
                         agent=new_agent,
                         source=public_agent,
@@ -771,9 +784,10 @@ async def execute_handoffs(
                     ),
                 )
                 raise UserError(f"Invalid input filter: {input_filter}")
-            filtered = input_filter(handoff_input_data)
-            if inspect.isawaitable(filtered):
-                filtered = await filtered
+            with _callback_admission(check):
+                filtered = input_filter(handoff_input_data)
+                if inspect.isawaitable(filtered):
+                    filtered = await filtered
             if not isinstance(filtered, HandoffInputData):
                 _error_tracing.attach_error_to_span(
                     span_handoff,
@@ -866,9 +880,10 @@ async def check_for_final_output_from_tools(
         return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
     elif callable(agent.tool_use_behavior):
         _raise_if_stopped()
-        result = agent.tool_use_behavior(context_wrapper, tool_results)
-        if inspect.isawaitable(result):
-            result = await result
+        with _callback_admission(active_plugin_check(agent)):
+            result = agent.tool_use_behavior(context_wrapper, tool_results)
+            if inspect.isawaitable(result):
+                result = await result
         if not isinstance(result, ToolsToFinalOutputResult):
             raise UserError(
                 "Agent tool_use_behavior callable must return ToolsToFinalOutputResult."
@@ -1651,14 +1666,7 @@ async def resolve_interrupted_turn(
         and not current_step.llm_end_hooks_started
     ):
         current_step.llm_end_hooks_started = True
-        await gather_with_cancel(
-            (
-                public_agent.hooks.on_llm_end(context_wrapper, public_agent, new_response)
-                if public_agent.hooks is not None
-                else _coro.noop_coroutine()
-            ),
-            hooks.on_llm_end(context_wrapper, public_agent, new_response),
-        )
+        await run_llm_end_hooks(public_agent, hooks, context_wrapper, new_response)
 
     if (
         isinstance(current_step, NextStepInterruption)
@@ -1781,6 +1789,7 @@ async def resolve_interrupted_turn(
                 run.function_tool,
                 context_wrapper,
                 run.tool_call,
+                agent=public_agent,
             )
         except UserError:
             raise
@@ -2576,7 +2585,7 @@ async def resolve_interrupted_turn(
         ]
     resolved_function_tools = [tool for tool in resolved_tools if isinstance(tool, FunctionTool)]
     local_function_tool_ids = {
-        id(tool) for tool in execution_agent.tools if isinstance(tool, FunctionTool)
+        id(tool) for tool in execution_agent._configured_tools() if isinstance(tool, FunctionTool)
     }
     available_function_tools = [
         tool for tool in resolved_function_tools if id(tool) in local_function_tool_ids

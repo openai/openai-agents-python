@@ -9,11 +9,12 @@ import asyncio
 import copy
 import dataclasses as _dc
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import Any, TypeVar, cast
 from uuid import uuid4
 
+from openai import NotGiven, Omit
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
@@ -21,6 +22,7 @@ from openai.types.responses import (
 )
 from openai.types.responses.response_output_item import ResponseOutputItem
 from openai.types.responses.response_prompt_param import ResponsePromptParam
+from pydantic import ValidationError
 
 from .._tool_identity import (
     get_tool_trace_name_for_tool,
@@ -35,6 +37,7 @@ from ..exceptions import (
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
     ModelBehaviorError,
+    ModelTimeoutError,
     OutputGuardrailTripwireTriggered,
     RunErrorDetails,
     UserError,
@@ -47,6 +50,8 @@ from ..exceptions import (
     _is_tool_local_cancellation,
     _mark_error_data_redacted,
     _mark_error_to_drain_stream_events,
+    _prepare_data_redacted_error,
+    _raise_data_redacted_error,
 )
 from ..guardrail import InputGuardrailResult, OutputGuardrailResult
 from ..handoffs import Handoff
@@ -70,12 +75,23 @@ from ..logger import (
 from ..memory import Session
 from ..model_settings import ModelSettings
 from ..models._response_terminal import (
+    ResponseOutputFallback,
+    model_failure_usage,
+    protect_model_output,
+    raise_invalid_response,
     response_error_event_failure_error,
+    response_event_fields,
     response_terminal_failure_error,
 )
-from ..models._run_context import model_run_context, model_run_context_stream
+from ..models._run_context import (
+    adapter_marker,
+    get_model_run_owner,
+    model_run_context,
+    model_run_context_stream,
+)
 from ..models.fake_id import normalize_response_id
 from ..models.interface import Model
+from ..plugins import PluginError
 from ..result import RunResultStreaming
 from ..run_config import ModelInputData, ReasoningItemIdPolicy, RunConfig
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
@@ -140,6 +156,7 @@ from .error_handlers import (
 )
 from .guardrails import (
     cancel_tools_on_input_guardrail_rejection,
+    input_guardrail_failure,
     input_guardrail_tripwire_triggered_for_stream,
     run_input_guardrails,
     run_input_guardrails_with_queue,
@@ -161,19 +178,36 @@ from .items import (
     run_items_to_input_items,
 )
 from .model_retry import (
-    _StreamAttemptSkipped,
+    _ModelAttemptSkipped,
     apply_retry_attempt_usage,
     get_response_with_retry,
     record_failed_attempt_usage_on_error,
     stream_response_with_retry,
 )
 from .oai_conversation import OpenAIServerConversationTracker
+from .plugin_output import (
+    assistant_text_filters,
+    filter_assistant_text,
+    filtered_events,
+    project_model_output,
+)
+from .plugins import (
+    active_plugin_check,
+    check_plugin_dispatch,
+    invoke_model,
+    notify_plugins,
+    start_turn,
+    validate_model_plugins,
+    validate_server_history,
+)
 from .prompt_cache_key import PromptCacheKeyResolver, model_settings_with_prompt_cache_key
 from .resume_progress import _begin_ordinary_turn, _join_owned_work, _ResumeProgress
 from .run_cancellation import (
     _await_callback,
+    _callback_admission,
     _create_callback_task,
     _current_owner,
+    _guarded_callback,
     _in_run_scope,
     _raise_if_stopped,
     _release_all,
@@ -181,6 +215,7 @@ from .run_cancellation import (
     _resume_plan_for,
     _run_cleanup,
     _start_if_active,
+    _stop_requested,
     _stop_task,
 )
 from .run_steps import (
@@ -251,6 +286,7 @@ from .turn_preparation import (
     get_model_settings,
     get_output_schema,
     maybe_filter_model_input,
+    run_llm_end_hooks,
     validate_run_hooks,
 )
 from .turn_resolution import (
@@ -345,8 +381,13 @@ def _ensure_stream_event_item_occurrence_key(item: RunItem) -> str:
     return key
 
 
-async def cleanup_models_after_run(tool_use_tracker: AgentToolUseTracker) -> None:
-    """Notify every model resolved during the run that its owning run has ended."""
+async def cleanup_models_after_run(tool_use_tracker: AgentToolUseTracker, run_usage: Usage) -> None:
+    """Account for abandoned continuations, then release the run's models."""
+    # Commit before the first await. Neither an explicit close nor a failure
+    # closing the socket can discard an already reported physical request.
+    for pending in tool_use_tracker.deferred_model_usage.values():
+        run_usage.add(pending)
+    tool_use_tracker.deferred_model_usage.clear()
 
     async def release(model: Model) -> None:
         try:
@@ -1991,6 +2032,7 @@ async def start_streaming(
                     run_state._current_step = None
                 break
 
+            start_turn(current_turn)
             if current_turn == 1:
                 if sequential_guardrails:
                     await run_input_guardrails_with_queue(
@@ -2477,7 +2519,7 @@ async def start_streaming(
     except BaseException as error:
         if _is_error_data_redacted(error):
             _detach_data_redacted_error_traceback(error)
-        if _is_tool_local_cancellation(error) and streamed_result._tool_error_selected:
+        if _is_tool_local_cancellation(error) and streamed_result._selected_failure == "tool":
             # Task.exception() cannot report cancellation. Keep the selected
             # tool failure observable instead of ending the stream successfully.
             streamed_result._stored_exception = error
@@ -2491,7 +2533,9 @@ async def start_streaming(
         try:
             await _join_owned_work(delivered, state=run_state)
             await streamed_result._await_stream_release(
-                _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
+                _run_cleanup(
+                    "protected", cleanup_models_after_run, tool_use_tracker, context_wrapper.usage
+                )
             )
             _sync_conversation_tracking_from_tracker()
             if streamed_result._input_guardrails_task:
@@ -2546,15 +2590,24 @@ async def start_streaming(
 
 
 @asynccontextmanager
-async def _record_stream_usage_on_error(
-    run_usage: Usage, failed_attempts: list[int], reported_usage: dict[int, Usage]
+async def _settle_stream_failure(
+    run_usage: Usage,
+    failed_attempts: list[int],
+    reported_usage: dict[int, Usage],
+    on_model_failure: Callable[[ModelBehaviorError], None],
+    protected_owner: AgentToolUseTracker | None,
 ) -> AsyncIterator[None]:
-    """Count reported attempts when a stream raises instead of returning a response."""
+    """Count reported attempts before selecting a model error and closing the stream."""
     try:
         yield
-    except BaseException:
+    except BaseException as error:
         retries = failed_attempts[0]
         terminal = reported_usage.pop(retries + 1, None)
+        # Rejection while consuming an event leaves the retry generator
+        # suspended. Its latest report is still live until we close it. Once
+        # exhausted, the stream restores the enclosing (possibly nested) run.
+        if protected_owner is not None and get_model_run_owner() is protected_owner:
+            terminal = model_failure_usage(error)
         if terminal is not None:
             # Usage.add can fail partway through a malformed report. Keep the original
             # stream error and avoid partially updating the run's totals.
@@ -2568,7 +2621,48 @@ async def _record_stream_usage_on_error(
         else:
             for usage in reported_usage.values():
                 run_usage.add(usage)
+        if isinstance(error, ModelBehaviorError):
+            on_model_failure(error)
         raise
+
+
+def _raise_filtered_model_error(
+    error: BaseException,
+    *,
+    received_response: bool = False,
+    stream: RunResultStreaming | None = None,
+) -> None:
+    """Protect the failure seen by the app, including before the first model event."""
+    if isinstance(error, InputGuardrailTripwireTriggered) or error is input_guardrail_failure():
+        # Python can link the provider error to this same exception during retry or cleanup.
+        # Preserve the verdict the guardrail task owns, without any model frames or links.
+        _mark_error_data_redacted(error)
+        _detach_data_redacted_error_traceback(error)
+        safe_error = error
+    elif isinstance(error, asyncio.CancelledError):
+        # The caller may stop during cleanup, before even the first model event
+        # reaches the runner. Cancellation frames can still hold a decoded reply.
+        safe_error = _prepare_data_redacted_error(error)
+    elif not received_response or _is_error_data_redacted(error):
+        # Preserve ordinary pre-response transport errors and already protected failures.
+        return
+    elif isinstance(error, (ModelTimeoutError, PluginError)):
+        _mark_error_data_redacted(error)
+        safe_error = error
+    else:
+        safe_error = _prepare_data_redacted_error(error)
+    if stream is not None and (failure := stream._run_loop_failure) is not None:
+        if failure[0] is error:
+            stream._record_run_loop_failure(safe_error, failure[1])
+    _raise_data_redacted_error(safe_error)
+
+
+def _check_model_dispatch(agent: Agent[Any]) -> None:
+    try:
+        check_plugin_dispatch(agent)
+    except Exception as error:
+        # A stopped turn does not count as a provider failure or consume a retry.
+        raise _ModelAttemptSkipped(error) from error
 
 
 def _has_hosted_mcp(tools: list[Tool], items: list[TResponseInputItem]) -> bool:
@@ -2583,6 +2677,7 @@ def _prepare_request_input(
     settings: ModelSettings,
     tracker: OpenAIServerConversationTracker | None,
     *,
+    agent: Agent[Any],
     check_handoffs: bool,
     guarded_handoff: bool,
 ) -> list[TResponseInputItem]:
@@ -2590,7 +2685,23 @@ def _prepare_request_input(
     prepared = (
         deduplicate_input_items_preferring_latest(items) if isinstance(items, list) else items
     )
-    if not check_handoffs or (tracker is None and not guarded_handoff):
+    check_history = check_handoffs and (tracker is not None or guarded_handoff)
+    check_plugins = tracker is None and active_plugin_check(agent) is not None
+    if not check_history and not check_plugins:
+        return prepared
+
+    # Model defaults and app overrides can select server history without
+    # a runner tracker. Inspect the resolved settings before model middleware.
+    extra_args = settings.extra_args or {}
+    overrides = (extra_args, settings.extra_body, extra_args.get("extra_body"))
+    if check_plugins and any(
+        not isinstance(body.get(key), (type(None), Omit, NotGiven))
+        for body in overrides
+        if isinstance(body, Mapping)
+        for key in ("conversation", "previous_response_id")
+    ):
+        validate_server_history(agent, guarded_handoffs=check_handoffs)
+    if not check_history:
         return prepared
 
     if tracker is None:
@@ -2598,8 +2709,6 @@ def _prepare_request_input(
         prepared = ItemHelpers.input_to_new_input_list(prepared)
 
     # Request overrides can supply a different conversation or replace the checked input.
-    extra_args = settings.extra_args or {}
-    overrides = (extra_args, settings.extra_body, extra_args.get("extra_body"))
     history_keys = {"conversation", "previous_response_id", "input", "messages"}
     opaque = any(
         isinstance(body, Mapping) and not history_keys.isdisjoint(body) for body in overrides
@@ -2675,6 +2784,7 @@ async def _prepare_turn_tools(
         turn_input = []
     context_wrapper.turn_input = list(turn_input)
 
+    check = active_plugin_check(public_agent)
     with guard_agent_tool_configuration(public_agent):
         if should_run_agent_start_hooks:
             agent_hook_context = AgentHookContext(
@@ -2685,16 +2795,37 @@ async def _prepare_turn_tools(
             )
             context_wrapper._share_tool_state_with(agent_hook_context)
             await gather_with_cancel(
-                _start_if_active(hooks.on_agent_start, agent_hook_context, public_agent),
+                _start_if_active(
+                    _guarded_callback(check, hooks.on_agent_start), agent_hook_context, public_agent
+                ),
                 (
-                    _start_if_active(public_agent.hooks.on_start, agent_hook_context, public_agent)
+                    _start_if_active(
+                        _guarded_callback(check, public_agent.hooks.on_start),
+                        agent_hook_context,
+                        public_agent,
+                    )
                     if public_agent.hooks is not None
                     else _coro.noop_coroutine()
                 ),
             )
 
+            await notify_plugins(public_agent, context_wrapper, "on_agent_start", turn_input)
+
+        check_plugin_dispatch(public_agent)
         all_tools = await get_all_tools(execution_agent, context_wrapper)
-    return await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
+    with _callback_admission(check):
+        return await initialize_computer_tools(tools=all_tools, context_wrapper=context_wrapper)
+
+
+async def _get_prompts(
+    agent: Agent[TContext], context_wrapper: RunContextWrapper[TContext]
+) -> tuple[str | None, ResponsePromptParam | None]:
+    check = active_plugin_check(agent)
+    instructions, prompt = await gather_with_cancel(
+        _start_if_active(_guarded_callback(check, agent.get_system_prompt), context_wrapper),
+        _start_if_active(_guarded_callback(check, agent.get_prompt), context_wrapper),
+    )
+    return instructions, prompt
 
 
 async def _run_llm_start_hooks(
@@ -2703,13 +2834,18 @@ async def _run_llm_start_hooks(
     context_wrapper: RunContextWrapper[TContext],
     filtered: ModelInputData,
 ) -> None:
+    check = active_plugin_check(public_agent)
     await gather_with_cancel(
         _start_if_active(
-            hooks.on_llm_start, context_wrapper, public_agent, filtered.instructions, filtered.input
+            _guarded_callback(check, hooks.on_llm_start),
+            context_wrapper,
+            public_agent,
+            filtered.instructions,
+            filtered.input,
         ),
         (
             _start_if_active(
-                public_agent.hooks.on_llm_start,
+                _guarded_callback(check, public_agent.hooks.on_llm_start),
                 context_wrapper,
                 public_agent,
                 filtered.instructions,
@@ -2776,10 +2912,7 @@ async def run_single_turn_streamed(
     streamed_result.current_agent = public_agent
     streamed_result._current_agent_output_schema = get_output_schema(public_agent)
 
-    system_prompt, prompt_config = await gather_with_cancel(
-        _start_if_active(execution_agent.get_system_prompt, context_wrapper),
-        _start_if_active(execution_agent.get_prompt, context_wrapper),
-    )
+    system_prompt, prompt_config = await _get_prompts(execution_agent, context_wrapper)
 
     handoffs = await get_handoffs(execution_agent, context_wrapper)
     all_tools, handoffs = resolve_tool_name_collisions(
@@ -2796,6 +2929,7 @@ async def run_single_turn_streamed(
         ]
 
     model = get_model(execution_agent, run_config)
+    validate_model_plugins(public_agent, model, all_tools)
     tool_use_tracker.record_model(model)
     model_settings = get_model_settings(
         public_agent,
@@ -2807,8 +2941,6 @@ async def run_single_turn_streamed(
     )
     model_settings = maybe_reset_tool_choice(public_agent, tool_use_tracker, model_settings)
 
-    final_response: ModelResponse | None = None
-    streamed_response_output: list[ResponseOutputItem] = []
     emitted_model_item_occurrence_keys: set[str] = set()
 
     if server_conversation_tracker is not None:
@@ -2840,6 +2972,7 @@ async def run_single_turn_streamed(
         context_wrapper=context_wrapper,
         input_items=input,
         system_instructions=system_prompt,
+        server_managed=server_conversation_tracker is not None,
     )
     _raise_if_stopped()
     check_input = handoff_input_check(
@@ -2856,6 +2989,7 @@ async def run_single_turn_streamed(
         filtered.input,
         model_settings,
         server_conversation_tracker,
+        agent=public_agent,
         check_handoffs=run_config.run_handoff_input_guardrails,
         guarded_handoff=check_input is not None,
     )
@@ -2927,6 +3061,9 @@ async def run_single_turn_streamed(
 
     stream_failed_retry_attempts: list[int] = [0]
     reported_usage: dict[int, Usage] = {}
+    filters = assistant_text_filters(public_agent, context_wrapper)
+    if filters and model_settings.preserve_raw_usage:
+        model_settings = _dc.replace(model_settings, preserve_raw_usage=False)
 
     compaction_input_digests = prepare_compaction_model_input(
         session, context_wrapper, filtered.input
@@ -2935,7 +3072,8 @@ async def run_single_turn_streamed(
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
-            raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
+            raise _ModelAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
+        _check_model_dispatch(public_agent)
         return model.stream_response(
             filtered.instructions,
             filtered.input,
@@ -2944,12 +3082,30 @@ async def run_single_turn_streamed(
             output_schema,
             handoffs,
             get_model_tracing_impl(
-                run_config.tracing_disabled, run_config.trace_include_sensitive_data
+                run_config.tracing_disabled, run_config.trace_include_sensitive_data and not filters
             ),
             previous_response_id=previous_response_id,
             conversation_id=conversation_id,
             prompt=prompt_config,
         )
+
+    check = active_plugin_check(public_agent)
+
+    def record_model_failure(error: Exception) -> None:
+        # A provider can raise or send a terminal event. In either case account
+        # for the attempt first, then honor an earlier input verdict.
+        if streamed_result._selected_failure is not None:
+            # The retry loop can select a failure before the collector unwinds.
+            return
+        if check is not None:
+            try:
+                check()
+            except Exception:
+                # The guardrail already won. Do not let its own cleanup cancel the producer.
+                streamed_result._selected_failure = "input_guardrail"
+                raise
+            streamed_result._selected_failure = "model"
+        streamed_result._record_run_loop_failure(error, "model")
 
     retry_stream = stream_response_with_retry(
         get_stream=get_model_stream,
@@ -2961,114 +3117,236 @@ async def run_single_turn_streamed(
         timeout=model_settings.timeout,
         failed_retry_attempts_out=stream_failed_retry_attempts,
         reported_usage=reported_usage,
-        on_failure=lambda error: streamed_result._record_run_loop_failure(error, "model"),
+        on_failure=record_model_failure,
         has_hosted_mcp=_has_hosted_mcp(all_tools, filtered.input),
         replay_unsafe_request=any(
             isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
         ),
     )
 
+    observe_events = any(
+        p.on_model_event is not None for p in (*run_config.plugins, *public_agent.plugins)
+    )
     stream_event_count = 0
-    last_stream_event_type: str | None = None
-    stream_response_id: str | None = None
-    stream_request_id: str | None = None
 
-    # Raising out of this loop leaves the model stream suspended at its yield, so close it
-    # explicitly instead of waiting for garbage collection to finalize the generator chain.
-    async with (
-        aclosing(model_run_context_stream(retry_stream, tool_use_tracker)) as model_events,
-        _record_stream_usage_on_error(
-            context_wrapper.usage, stream_failed_retry_attempts, reported_usage
-        ),
-    ):
-        async for event in model_events:
-            stream_event_count += 1
-            last_stream_event_type = getattr(event, "type", None)
-            event_response = getattr(event, "response", None)
-            if isinstance(event_response, Response):
-                stream_response_id = event_response.id
-                stream_request_id = getattr(event_response, "_request_id", None)
-            streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=event))
+    async def collect_response(
+        model_events: AsyncIterator[TResponseStreamEvent],
+    ) -> tuple[ModelResponse, tuple[TResponseStreamEvent, ...]]:
+        # The provider envelope, final frame and item.done fallback live only in this
+        # scope. Downstream hook and refusal tracebacks must not retain them.
+        nonlocal stream_event_count
+        final_response: ModelResponse | None = None
+        completed: Response | None = None
+        streamed_response_output: list[ResponseOutputItem] = []
+        fallback = ResponseOutputFallback() if filters else None
+        attempt = stream_failed_retry_attempts[0]
+        last_stream_event_type: str | None = None
+        stream_response_id: str | None = None
+        stream_request_id: str | None = None
 
-            terminal_response: Response | None = None
-            is_completed_event = False
-            if isinstance(event, ResponseCompletedEvent):
-                is_completed_event = True
-                terminal_response = event.response
-            elif getattr(event, "type", None) in {"response.incomplete", "response.failed"}:
-                event_type = cast(str, event.type)
-                maybe_response = getattr(event, "response", None)
-                terminal_error = response_terminal_failure_error(
-                    event_type,
-                    maybe_response if isinstance(maybe_response, Response) else None,
+        async with _settle_stream_failure(
+            context_wrapper.usage,
+            stream_failed_retry_attempts,
+            reported_usage,
+            record_model_failure,
+            tool_use_tracker if filters else None,
+        ):
+            async for event in model_events:
+                stream_event_count += 1
+                last_stream_event_type, event_response = response_event_fields(event)
+                if fallback is not None:
+                    # A retry after a created/progress event starts a fresh response.
+                    if attempt != stream_failed_retry_attempts[0]:
+                        attempt = stream_failed_retry_attempts[0]
+                        fallback = ResponseOutputFallback()
+                    fallback.observe(event)
+                if isinstance(event_response, Response):
+                    stream_response_id = event_response.id
+                    stream_request_id = adapter_marker(event_response, "_request_id")
+                # Failure frames retain the runner's original error and usage handling.
+                hold_event = observe_events and last_stream_event_type not in {
+                    "response.failed",
+                    "response.incomplete",
+                    "error",
+                    "response.error",
+                }
+                if not filters and not hold_event:
+                    streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=event))
+
+                terminal_response: Response | None = None
+                if isinstance(event, ResponseCompletedEvent):
+                    terminal_response = event.response
+                    completed = event.response
+                elif last_stream_event_type in {
+                    "response.incomplete",
+                    "response.failed",
+                    "error",
+                    "response.error",
+                }:
+                    if last_stream_event_type in {"error", "response.error"}:
+                        terminal_error = response_error_event_failure_error(
+                            last_stream_event_type, event
+                        )
+                    else:
+                        terminal_error = response_terminal_failure_error(
+                            last_stream_event_type,
+                            event_response if isinstance(event_response, Response) else None,
+                        )
+                    if filters:
+                        # The shared failure path settles the live attempt once.
+                        raise terminal_error
+                    terminal_usage = model_failure_usage(terminal_error)
+                    if terminal_usage is not None or (
+                        last_stream_event_type in {"response.failed", "response.incomplete"}
+                        and stream_failed_retry_attempts[0]
+                    ):
+                        # Keep the existing failed-event accounting semantics. In
+                        # particular, malformed unfiltered usage fails during add,
+                        # before raising the provider error could chain it.
+                        usage = apply_retry_attempt_usage(
+                            _dc.replace(terminal_usage) if terminal_usage is not None else Usage(),
+                            stream_failed_retry_attempts[0],
+                            reported_usage,
+                        )
+                        reported_usage.clear()
+                        context_wrapper.usage.add(usage)
+                    raise terminal_error
+
+                # Preserve explicit failures above, but never let a later frame
+                # replace a protected completion or revive an earlier tool call.
+                if filters and final_response is not None:
+                    raise_invalid_response()
+
+                if terminal_response is not None:
+                    reported = terminal_response.usage
+                    if filters:
+                        # Protected usage lives on the attempt until clean
+                        # exhaustion. A later frame may still replace it.
+                        usage = Usage()
+                    else:
+                        usage = (
+                            _response_usage_to_usage(reported)
+                            if reported
+                            else Usage(
+                                requests=_requests_for_response_without_usage(terminal_response)
+                            )
+                        )
+                        if reported is not None or usage.requests:
+                            reported_usage[stream_failed_retry_attempts[0] + 1] = usage
+                    with protect_model_output(reported):
+                        # Some providers send complete items before an empty
+                        # terminal list. Settle usage before resolving those items.
+                        if not terminal_response.output:
+                            if fallback is not None:
+                                if not adapter_marker(terminal_response, "_agents_output_resolved"):
+                                    terminal_response.output = fallback.take()
+                            elif streamed_response_output:
+                                terminal_response.output = list(streamed_response_output)
+                        final_response = ModelResponse(
+                            output=terminal_response.output,
+                            usage=usage,
+                            response_id=normalize_response_id(terminal_response.id),
+                            request_id=adapter_marker(terminal_response, "_request_id"),
+                            raw_usage=(
+                                _extract_raw_usage_snapshot(terminal_response)
+                                if model_settings.preserve_raw_usage is True and not filters
+                                else None
+                            ),
+                        )
+
+                if fallback is None and isinstance(event, ResponseOutputItemDoneEvent):
+                    streamed_response_output.append(event.item)
+
+                if not filters and hold_event:
+                    await notify_plugins(public_agent, context_wrapper, "on_model_event", event)
+                    streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=event))
+
+            if filters and check is not None:
+                # The provider may have swallowed a stop while closing. Check here so the
+                # timed producer never sends a shared guard exception with private frames.
+                check()
+
+            if final_response is None:
+                if filters:
+                    # Preserve public identifiers, never unexpected JSON or unknown event names.
+                    last_stream_event_type = None
+                    if not isinstance(stream_response_id, str):
+                        stream_response_id = None
+                    if not isinstance(stream_request_id, str):
+                        stream_request_id = None
+                terminal_error = ModelBehaviorError(
+                    "Model did not produce a final response! The stream ended before a "
+                    "response.completed event was received. "
+                    f"event_count={stream_event_count}, "
+                    f"last_event_type={last_stream_event_type!r}, "
+                    f"response_id={stream_response_id!r}, request_id={stream_request_id!r}. "
+                    "Share these IDs when reporting this issue; None means no value was observed."
                 )
-                terminal_usage = terminal_error._terminal_usage
-                if terminal_usage is not None or stream_failed_retry_attempts[0]:
-                    # Record usage before raising so a usage error cannot chain the provider error.
-                    usage = apply_retry_attempt_usage(
-                        _dc.replace(terminal_usage) if terminal_usage is not None else Usage(),
-                        stream_failed_retry_attempts[0],
-                        reported_usage,
-                    )
-                    reported_usage.clear()
-                    context_wrapper.usage.add(usage)
-                streamed_result._record_run_loop_failure(terminal_error, "model")
+                if filters:
+                    _mark_error_data_redacted(terminal_error)
                 raise terminal_error
-            elif getattr(event, "type", None) in {"error", "response.error"}:
-                terminal_error = response_error_event_failure_error(cast(str, event.type), event)
-                streamed_result._record_run_loop_failure(terminal_error, "model")
-                raise terminal_error
 
-            if terminal_response is not None:
-                if is_completed_event and not terminal_response.output and streamed_response_output:
-                    # Some streaming backends emit output items during item.done events while
-                    # leaving the terminal response output empty. Preserve those items so the
-                    # runner can resolve the completed step correctly.
-                    terminal_response.output = list(streamed_response_output)
-                usage = (
-                    _response_usage_to_usage(terminal_response.usage)
-                    if terminal_response.usage
-                    else Usage(requests=_requests_for_response_without_usage(terminal_response))
-                )
-                # Keep known request counts even if the provider omits token usage.
-                # Only a clean stream exit permits acting on output, including tool calls.
-                if terminal_response.usage is not None or usage.requests:
-                    reported_usage[stream_failed_retry_attempts[0] + 1] = usage
-                final_response = ModelResponse(
-                    output=terminal_response.output,
-                    usage=usage,
-                    response_id=normalize_response_id(terminal_response.id),
-                    request_id=getattr(terminal_response, "_request_id", None),
-                    raw_usage=(
-                        _extract_raw_usage_snapshot(terminal_response)
-                        if model_settings.preserve_raw_usage is True
-                        else None
-                    ),
-                )
+            # Check the final items as part of model delivery. A malformed
+            # completion and a malformed item share the same failure stage.
+            # Keep the original response for the compaction comparison below.
+            projected_output = project_model_output(final_response) if filters else None
 
-            if isinstance(event, ResponseOutputItemDoneEvent):
-                streamed_response_output.append(event.item)
+        # Fold in earlier attempts once, after the stream has finished successfully.
+        retries = stream_failed_retry_attempts[0]
+        # Clean exhaustion publishes an explicit report or physical request marker.
+        # A silent synthetic completion adds no request, even after a retry.
+        final_usage = reported_usage.pop(retries + 1, None) if filters else final_response.usage
+        final_response.usage = apply_retry_attempt_usage(final_usage, retries, reported_usage)
+        record_compaction_model_response(
+            session,
+            context_wrapper,
+            compaction_input_digests,
+            final_response,
+            reasoning_item_id_policy,
+        )
+        context_wrapper.usage.add(final_response.usage)
 
-        if final_response is None:
-            terminal_error = ModelBehaviorError(
-                "Model did not produce a final response! The stream ended before a "
-                "response.completed event was received. "
-                f"event_count={stream_event_count}, last_event_type={last_stream_event_type!r}, "
-                f"response_id={stream_response_id!r}, request_id={stream_request_id!r}. "
-                "Share these IDs when reporting this issue; None means no value was observed."
+        if projected_output is not None:
+            # A callback failure belongs to the plugin, outside model failure selection.
+            assert completed is not None
+            final_response.output = filter_assistant_text(projected_output, filters)
+            return final_response, tuple(filtered_events(final_response, completed))
+        return final_response, ()
+
+    events = model_run_context_stream(
+        retry_stream,
+        tool_use_tracker,
+        filter_assistant_text=bool(filters),
+        check_dispatch=check,
+    )
+    try:
+        try:
+            final_response, projected = await collect_response(events)
+        except Exception as error:
+            # The app can inspect the guard task's own exception while the provider
+            # closes. Detach its collector frame before that wait can be interrupted.
+            if filters:
+                _detach_data_redacted_error_traceback(error)
+                _raise_filtered_model_error(error)
+            raise
+        finally:
+            try:
+                await events.aclose()
+            except asyncio.CancelledError:
+                # A cancelled cleanup dependency cannot replace a selected model or
+                # guard failure. Actual caller stops still interrupt the run.
+                if (
+                    streamed_result._selected_failure is None
+                    or streamed_result._cancel_mode == "immediate"
+                    or _stop_requested()
+                ):
+                    raise
+    except (Exception, asyncio.CancelledError) as error:
+        if filters:
+            _raise_filtered_model_error(
+                error, received_response=stream_event_count > 0, stream=streamed_result
             )
-            streamed_result._record_run_loop_failure(terminal_error, "model")
-            raise terminal_error
-
-    # Fold in earlier attempts once, after the stream has finished successfully.
-    final_response.usage = apply_retry_attempt_usage(
-        final_response.usage, stream_failed_retry_attempts[0], reported_usage
-    )
-    record_compaction_model_response(
-        session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy
-    )
-    context_wrapper.usage.add(final_response.usage)
-
+        raise
     if server_conversation_tracker is not None:
         # Streaming uses the same rewind helper, so a successful retry must restore delivered
         # input tracking before the next turn computes server-managed deltas.
@@ -3091,19 +3369,18 @@ async def run_single_turn_streamed(
         if response_accepted and on_response_hooks_started is not None:
             on_response_hooks_started()
         if processed_response is not None:
+            # The invocation planner validates IDs and coalesces duplicate
+            # calls. Only publish a protected reply once it has accepted it.
+            for event in projected:
+                if observe_events:
+                    await notify_plugins(public_agent, context_wrapper, "on_model_event", event)
+                streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=event))
             model_items = processed_response.new_items
             emitted_model_item_occurrence_keys.update(
                 _ensure_stream_event_item_occurrence_key(item) for item in model_items
             )
             stream_step_items_to_queue(model_items, streamed_result._event_queue)
-        await gather_with_cancel(
-            (
-                public_agent.hooks.on_llm_end(context_wrapper, public_agent, final_response)
-                if public_agent.hooks is not None
-                else _coro.noop_coroutine()
-            ),
-            hooks.on_llm_end(context_wrapper, public_agent, final_response),
-        )
+        await run_llm_end_hooks(public_agent, hooks, context_wrapper, final_response)
         return response_accepted
 
     async def check_input_guardrails_before_side_effects() -> None:
@@ -3179,10 +3456,7 @@ async def run_single_turn(
         should_run_agent_start_hooks=should_run_agent_start_hooks,
     )
 
-    system_prompt, prompt_config = await gather_with_cancel(
-        _start_if_active(execution_agent.get_system_prompt, context_wrapper),
-        _start_if_active(execution_agent.get_prompt, context_wrapper),
-    )
+    system_prompt, prompt_config = await _get_prompts(execution_agent, context_wrapper)
 
     handoffs = await get_handoffs(execution_agent, context_wrapper)
     all_tools, handoffs = resolve_tool_name_collisions(
@@ -3248,14 +3522,7 @@ async def run_single_turn(
                 plan.retain_server_items(skipped_raw_item_ids)
         if response_accepted and on_response_hooks_started is not None:
             on_response_hooks_started()
-        await gather_with_cancel(
-            (
-                public_agent.hooks.on_llm_end(context_wrapper, public_agent, new_response)
-                if public_agent.hooks is not None
-                else _coro.noop_coroutine()
-            ),
-            hooks.on_llm_end(context_wrapper, public_agent, new_response),
-        )
+        await run_llm_end_hooks(public_agent, hooks, context_wrapper, new_response)
         return response_accepted
 
     return await get_single_step_result_from_response(
@@ -3308,8 +3575,10 @@ async def get_new_response(
         context_wrapper=context_wrapper,
         input_items=input,
         system_instructions=system_prompt,
+        server_managed=server_conversation_tracker is not None,
     )
     model = get_model(execution_agent, run_config)
+    validate_model_plugins(public_agent, model, all_tools)
     tool_use_tracker.record_model(model)
     model_settings = get_model_settings(
         public_agent,
@@ -3325,6 +3594,7 @@ async def get_new_response(
         filtered.input,
         model_settings,
         server_conversation_tracker,
+        agent=public_agent,
         check_handoffs=run_config.run_handoff_input_guardrails,
         guarded_handoff=check_input is not None,
     )
@@ -3380,62 +3650,102 @@ async def get_new_response(
     compaction_input_digests = prepare_compaction_model_input(
         session, context_wrapper, filtered.input
     )
-    with (
-        model_run_context(tool_use_tracker),
-        record_failed_attempt_usage_on_error(context_wrapper.usage) as reported_usage,
-    ):
-        new_response = await get_response_with_retry(
-            get_response=lambda: model.get_response(
-                system_instructions=filtered.instructions,
-                input=filtered.input,
-                model_settings=model_settings,
-                tools=all_tools,
-                output_schema=output_schema,
-                handoffs=handoffs,
-                tracing=get_model_tracing_impl(
-                    run_config.tracing_disabled, run_config.trace_include_sensitive_data
-                ),
-                previous_response_id=previous_response_id,
-                conversation_id=conversation_id,
-                prompt=prompt_config,
+
+    filters = assistant_text_filters(public_agent, context_wrapper)
+    if filters and model_settings.preserve_raw_usage:
+        model_settings = _dc.replace(model_settings, preserve_raw_usage=False)
+
+    async def get_model_response() -> ModelResponse:
+        _check_model_dispatch(public_agent)
+        return await model.get_response(
+            system_instructions=filtered.instructions,
+            input=filtered.input,
+            model_settings=model_settings,
+            tools=all_tools,
+            output_schema=output_schema,
+            handoffs=handoffs,
+            tracing=get_model_tracing_impl(
+                run_config.tracing_disabled,
+                run_config.trace_include_sensitive_data and not filters,
             ),
-            rewind=rewind_model_request,
-            retry_settings=model_settings.retry,
-            reported_usage=reported_usage,
-            get_retry_advice=model.get_retry_advice,
             previous_response_id=previous_response_id,
             conversation_id=conversation_id,
-            timeout=model_settings.timeout,
-            has_hosted_mcp=_has_hosted_mcp(all_tools, filtered.input),
-            replay_unsafe_request=any(
-                isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
-            ),
+            prompt=prompt_config,
         )
-    if server_conversation_tracker is not None:
-        # Retry helpers rewind sent-input tracking before replaying a failed request. Mark the
-        # filtered input as delivered again once a retry succeeds so subsequent turns only send
-        # new deltas.
-        server_conversation_tracker.mark_input_as_sent(filtered.input)
-        server_conversation_tracker.mark_input_as_accepted(filtered.input)
-        server_conversation_tracker.track_server_items(new_response)
 
-    record_compaction_model_response(
-        session,
-        context_wrapper,
-        compaction_input_digests,
-        new_response,
-        reasoning_item_id_policy,
-    )
-    context_wrapper.usage.add(new_response.usage)
+    received_response = False
 
+    async def call_model() -> ModelResponse:
+        nonlocal received_response
+        with (
+            model_run_context(
+                tool_use_tracker,
+                filter_assistant_text=bool(filters),
+                check_dispatch=active_plugin_check(public_agent),
+            ),
+            record_failed_attempt_usage_on_error(context_wrapper.usage) as reported_usage,
+        ):
+            try:
+                response = await get_response_with_retry(
+                    get_response=get_model_response,
+                    rewind=rewind_model_request,
+                    retry_settings=model_settings.retry,
+                    reported_usage=reported_usage,
+                    get_retry_advice=model.get_retry_advice,
+                    previous_response_id=previous_response_id,
+                    conversation_id=conversation_id,
+                    timeout=model_settings.timeout,
+                    has_hosted_mcp=_has_hosted_mcp(all_tools, filtered.input),
+                    replay_unsafe_request=any(
+                        isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
+                    ),
+                )
+            except (Exception, asyncio.CancelledError) as error:
+                # A model wrapper can pause in cleanup while the guardrail task settles.
+                # Clean a shared verdict before returning control to that wrapper.
+                if filters:
+                    _raise_filtered_model_error(error)
+                raise
+
+        if server_conversation_tracker is not None:
+            # A retry rewinds the tracker. Mark the input again after a successful call.
+            server_conversation_tracker.mark_input_as_sent(filtered.input)
+            server_conversation_tracker.mark_input_as_accepted(filtered.input)
+            server_conversation_tracker.track_server_items(response)
+
+        received_response = True
+        if filters:
+            # The provider already answered. Settle its sanitized usage before
+            # validating a custom adapter's output or allowing wrapper recovery.
+            context_wrapper.usage.add(response.usage)
+            try:
+                response = ModelResponse(
+                    output=response.output,
+                    usage=response.usage,
+                    response_id=response.response_id,
+                    request_id=response.request_id,
+                )
+            except (AttributeError, ValidationError):
+                raise_invalid_response()
+        # Only the original provider exchange can authorize compaction.
+        record_compaction_model_response(
+            session, context_wrapper, compaction_input_digests, response, reasoning_item_id_policy
+        )
+        if not filters:
+            context_wrapper.usage.add(response.usage)
+        return response
+
+    try:
+        new_response = await invoke_model(public_agent, context_wrapper, filtered, call_model)
+        if filters:
+            # A wrapper can also supply its own response without calling the provider.
+            received_response = True
+            new_response.output = filter_assistant_text(project_model_output(new_response), filters)
+    except (Exception, asyncio.CancelledError) as error:
+        if filters:
+            _raise_filtered_model_error(error, received_response=received_response)
+        raise
     if not defer_llm_end_hooks:
-        await gather_with_cancel(
-            (
-                public_agent.hooks.on_llm_end(context_wrapper, public_agent, new_response)
-                if public_agent.hooks is not None
-                else _coro.noop_coroutine()
-            ),
-            hooks.on_llm_end(context_wrapper, public_agent, new_response),
-        )
+        await run_llm_end_hooks(public_agent, hooks, context_wrapper, new_response)
 
     return new_response

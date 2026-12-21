@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Generic, Literal
@@ -27,6 +27,7 @@ from .memory.session_settings import (
 from .model_settings import ModelSettings, _coerce_model_settings, _declared_model_settings_type
 from .models.interface import Model, ModelProvider
 from .models.multi_provider import MultiProvider
+from .plugins import Plugin, PluginEvent, _validate_plugins
 from .run_context import TContext
 from .run_error_handlers import RunErrorHandlers
 from .tracing import TracingConfig
@@ -550,6 +551,14 @@ class RunConfig:
     be resumed.
     """
 
+    plugins: Sequence[Plugin[Any]] = field(default=(), kw_only=True, repr=False)
+    """Run-wide plugins, in order, before each active agent's plugins. Reinstall on resume."""
+
+    on_plugin_event: Callable[[PluginEvent], None] | None = field(
+        default=None, kw_only=True, repr=False
+    )
+    """Observe plugin attribution without model inputs, arguments or results."""
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -582,9 +591,13 @@ class RunConfig:
                 str | OutputGuardrailBlockedMessageFormatter | None
             ) = None,
             run_handoff_input_guardrails: bool = False,
+            *,
+            plugins: Sequence[Plugin[Any]] = (),
+            on_plugin_event: Callable[[PluginEvent], None] | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
+        self.plugins = _validate_plugins(self.plugins, run_level=True)
         if not isinstance(self.run_handoff_input_guardrails, bool):
             raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):

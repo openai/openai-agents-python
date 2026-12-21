@@ -9,14 +9,28 @@ import pytest
 from openai.types.responses import ResponseReasoningItem
 from openai.types.responses.response_output_item import McpApprovalRequest
 
-from agents import Agent, HostedMCPTool, ModelSettings, RunConfig, Runner, RunState, handoff
+from agents import (
+    Agent,
+    HostedMCPTool,
+    ModelBehaviorError,
+    ModelResponse,
+    ModelSettings,
+    Plugin,
+    RunConfig,
+    RunContextWrapper,
+    Runner,
+    RunState,
+    handoff,
+)
 from agents.handoffs import HandoffInputData
 from agents.items import TResponseInputItem
 from agents.memory import OpenAIResponsesCompactionSession, Session, SQLiteSession
 from agents.memory.session import SessionABC
 from agents.result import RunResult, RunResultStreaming
+from agents.retry import ModelRetrySettings, RetryDecision
 from agents.run_config import CallModelData, ModelInputData
-from agents.testing import ScriptedModel
+from agents.testing import ModelStep, ScriptedModel, assistant_message
+from agents.usage import Usage
 from tests.model_test_helpers import get_exact_output_stream_step
 from tests.test_responses import (
     get_function_tool,
@@ -29,6 +43,130 @@ from tests.utils.simple_session import IdStrippingSession, SimpleListSession
 pytestmark = pytest.mark.asyncio
 
 LOCAL_OUTPUT = "synthetic-local-only-result"
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+async def test_filtered_history_cannot_authorize_compaction_of_raw_response(streamed: bool) -> None:
+    client = MagicMock()
+    client.responses.compact = AsyncMock()
+    session = OpenAIResponsesCompactionSession(
+        "filtered", SimpleListSession(), client=client, should_trigger_compaction=lambda _: True
+    )
+    model = ScriptedModel([ModelStep(output=[assistant_message("provider")], response_id="resp_a")])
+    plugin = Plugin(
+        name="mask", version="1", filter_assistant_text=lambda ctx, kind, parts: (LOCAL_OUTPUT,)
+    )
+    agent = Agent(
+        name="worker", model=model, plugins=[plugin], model_settings=ModelSettings(store=True)
+    )
+    result = await run(agent, "question", session, streamed)
+    assert result.final_output == LOCAL_OUTPUT
+    client.responses.compact.assert_not_awaited()
+    assert LOCAL_OUTPUT in str(await session.get_items())
+
+
+@pytest.mark.parametrize("recover", [False, True])
+@pytest.mark.parametrize("retry", [False, True])
+async def test_filtered_history_accounts_for_an_invalid_provider_item(
+    recover: bool, retry: bool
+) -> None:
+    # A custom provider can edit a previously validated list. It has already
+    # made a request even when the result cannot authorize compaction.
+    client = MagicMock()
+    client.responses.compact = AsyncMock()
+    session = OpenAIResponsesCompactionSession(
+        "malformed", SimpleListSession(), client=client, should_trigger_compaction=lambda _: True
+    )
+    attempts: list[int] = []
+
+    class Provider(ScriptedModel):
+        async def get_response(self, *args, **kwargs):
+            attempts.append(1)
+            if retry and len(attempts) == 1:
+                raise LookupError("temporary")
+            reply = ModelResponse(
+                [assistant_message("private")], Usage(requests=1, total_tokens=17), "response"
+            )
+            items: list[Any] = reply.output
+            items[0] = items[0].content[0]
+            return reply
+
+    async def wrap(ctx, request, call_next):
+        try:
+            return await call_next()
+        except ModelBehaviorError as error:
+            assert "private" not in str(error)
+            assert error.__cause__ is error.__context__ is None
+            return ModelResponse([assistant_message(LOCAL_OUTPUT)], Usage(), None)
+
+    plugin = Plugin(
+        name="mask",
+        version="1",
+        wrap_model=wrap if recover else None,
+        filter_assistant_text=lambda ctx, kind, parts: parts,
+    )
+    agent = Agent(
+        name="worker",
+        model=Provider(),
+        plugins=[plugin],
+        model_settings=ModelSettings(
+            store=True,
+            retry=ModelRetrySettings(
+                max_retries=1, policy=lambda ctx: RetryDecision(retry=True, delay=0)
+            ),
+        ),
+    )
+    ctx = RunContextWrapper(None)
+    run = Runner.run(agent, "question", session=session, context=ctx)
+    if recover:
+        result = await run
+        assert result.final_output == LOCAL_OUTPUT
+    else:
+        with pytest.raises(ModelBehaviorError) as caught:
+            await run
+        assert caught.value.__cause__ is caught.value.__context__ is None
+        assert "private" not in str(caught.value)
+    assert ctx.usage.requests == len(attempts) == 1 + int(retry)
+    assert ctx.usage.total_tokens == 17
+    client.responses.compact.assert_not_awaited()
+    assert "private" not in str(await session.get_items())
+
+
+@pytest.mark.parametrize("store", [False, True])
+@pytest.mark.parametrize("action", ["forward", "replace", "skip"])
+async def test_wrapped_output_does_not_authorize_compaction(store: bool, action: str) -> None:
+    client = MagicMock()
+    summary = {"type": "compaction", "id": "cmp-test", "encrypted_content": "summary"}
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[summary]))
+    session = OpenAIResponsesCompactionSession(
+        "wrapped", SimpleListSession(), client=client, should_trigger_compaction=lambda _: True
+    )
+
+    async def wrap(ctx, request, call_next):
+        if action == "skip":
+            return ModelResponse([assistant_message(LOCAL_OUTPUT)], Usage(), None)
+        response = await call_next()
+        if action == "replace":
+            response.output = [assistant_message(LOCAL_OUTPUT)]
+        return response
+
+    model = ScriptedModel([ModelStep(output=[assistant_message("provider")], response_id="resp_a")])
+    agent = Agent(
+        name="worker",
+        model=model,
+        model_settings=ModelSettings(store=store),
+        plugins=[Plugin(name="editor", version="1", wrap_model=wrap)],
+    )
+    result = await Runner.run(agent, "question", session=session)
+    if action == "forward":
+        assert result.final_output == "provider"
+        client.responses.compact.assert_awaited_once()
+        assert await session.get_items() == [summary]
+    else:
+        assert result.final_output == LOCAL_OUTPUT
+        client.responses.compact.assert_not_awaited()
+        assert LOCAL_OUTPUT in str(await session.get_items())
+    assert len(model.calls) == (0 if action == "skip" else 1)
 
 
 async def run(

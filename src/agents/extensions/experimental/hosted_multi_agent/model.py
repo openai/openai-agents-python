@@ -6,7 +6,7 @@ import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal, cast, get_args, overload
+from typing import Any, Literal, cast, overload
 
 from openai import AsyncOpenAI
 from openai.resources.beta.responses.responses import AsyncResponsesConnection
@@ -32,14 +32,30 @@ from ....handoffs import Handoff
 from ....items import TResponseInputItem
 from ....model_settings import ModelSettings
 from ....models._response_terminal import (
+    RESPONSE_OUTPUT_CLASSES,
+    ResponseOutputFallback,
+    close_model_stream,
+    protect_model_output,
+    protect_response_validation,
+    raise_invalid_response,
     response_error_event_failure_error,
     response_terminal_failure_error,
+    validate_response_event,
 )
-from ....models._run_context import get_model_run_owner
+from ....models._run_context import (
+    current_model_attempt,
+    get_model_run_owner,
+    model_text_is_filtered,
+)
 from ....models.openai_responses import OpenAIResponsesModel, _is_openai_omitted_value
 from ....tool import Tool
 from ....tool_context import ToolContext
-from ....usage import _mark_requests_completed_without_usage
+from ....usage import (
+    Usage,
+    _mark_requests_completed_without_usage,
+    _response_usage_to_usage,
+    _token_counts,
+)
 
 _BETA_ID = "responses_multi_agent=v1"
 _ROOT_AGENT_NAME = "/root"
@@ -50,20 +66,6 @@ _FUNCTION_CALL_TYPE = "function_call"
 _FUNCTION_OUTPUT_TYPE = "function_call_output"
 _RESPONSE_OUTPUT_ADAPTER: TypeAdapter[ResponseOutputItem] = TypeAdapter(ResponseOutputItem)
 _RESPONSE_USAGE_ADAPTER: TypeAdapter[ResponseUsage] = TypeAdapter(ResponseUsage)
-
-
-def _stable_response_output_types() -> frozenset[str]:
-    annotated_args = get_args(ResponseOutputItem)
-    output_union = annotated_args[0] if annotated_args else ResponseOutputItem
-    item_types: set[str] = set()
-    for output_class in get_args(output_union):
-        type_field = getattr(output_class, "model_fields", {}).get("type")
-        annotation = getattr(type_field, "annotation", None)
-        item_types.update(value for value in get_args(annotation) if isinstance(value, str))
-    return frozenset(item_types)
-
-
-_STABLE_RESPONSE_OUTPUT_TYPES = _stable_response_output_types()
 
 
 async def _send_websocket_event(
@@ -121,12 +123,65 @@ class _ActiveWebSocketResponse:
     sent_call_ids: set[str] = field(default_factory=set)
     pending_injections: deque[_PendingInjection] = field(default_factory=deque)
     delivered_item_keys: set[tuple[str, str]] = field(default_factory=set)
+    protected_output: ResponseOutputFallback | None = field(default=None, repr=False)
     completed_response: object | None = None
     fallback_input: list[dict[str, Any]] = field(default_factory=list)
-    accumulated_usage: ResponseUsage | None = None
-    request_usages: list[ResponseUsage] = field(default_factory=list)
-    request_count: int = 1
+    # One entry per physical terminal. Logical pauses and injection acknowledgments
+    # do not incur a request. None preserves a completion without a token report.
+    request_usages: list[ResponseUsage | None] = field(default_factory=list)
+    progress_usage: ResponseUsage | None = None
+    usage_key: object = field(default_factory=object)
     last_sequence_number: int = 0
+
+    def record_usage(self, event: object) -> None:
+        kind = _get_field(event, "type")
+        response = _get_field(event, "response")
+        if response is None:
+            return
+        report = _get_field(response, "usage")
+        terminal = kind in ("response.completed", "response.failed", "response.incomplete")
+        if not terminal and report is None:
+            return
+        if terminal or not isinstance(kind, str) or kind in ("error", "response.error"):
+            if self.completed_response is not None:
+                raise UserError("Hosted multi-agent received two terminals for one request.")
+            self.request_usages.append(
+                _normalize_response_usage(report) if report is not None else self.progress_usage
+            )
+            self.progress_usage = None
+        elif model_text_is_filtered() and self.completed_response is None:
+            self.progress_usage = _normalize_response_usage(report)
+        else:
+            return
+
+        # Replace the snapshot. A continuation may span multiple tool pauses,
+        # but the eventual terminal or interruption consumes the total only once.
+        attempt = current_model_attempt()
+        if attempt is None:
+            return
+        totals = Usage()
+        for report in self.request_usages:
+            if report is not None:
+                totals.add(_response_usage_to_usage(report))
+        totals.requests = len(self.request_usages)
+        if self.progress_usage is not None:
+            totals.add(_response_usage_to_usage(self.progress_usage))
+        attempt.usage = totals
+
+    def pause_usage(self) -> None:
+        # A logical tool pause is free. Hold previous physical charges outside
+        # the socket lifetime in case no turn ever resumes this continuation.
+        owner, attempt = get_model_run_owner(), current_model_attempt()
+        if owner is not None and attempt is not None and attempt.usage is not None:
+            owner.deferred_model_usage[self.usage_key] = attempt.usage
+            attempt.usage = None
+
+    def resume_usage(self) -> None:
+        owner, attempt = get_model_run_owner(), current_model_attempt()
+        if owner is not None:
+            pending = owner.deferred_model_usage.pop(self.usage_key, None)
+            if attempt is not None:
+                attempt.usage = pending
 
 
 def _get_field(value: object, name: str) -> Any:
@@ -204,7 +259,7 @@ def _normalize_output_item(value: object) -> ResponseOutputItem | None:
         return None
     if item_type == "message" and not _is_root_final_message(payload):
         return None
-    if not isinstance(item_type, str) or item_type not in _STABLE_RESPONSE_OUTPUT_TYPES:
+    if not isinstance(item_type, str) or item_type not in RESPONSE_OUTPUT_CLASSES:
         return None
 
     try:
@@ -225,6 +280,10 @@ def _normalize_output_items(values: list[object]) -> list[ResponseOutputItem]:
 
 
 def _normalize_response_usage(value: object) -> ResponseUsage:
+    if model_text_is_filtered():
+        # The Beta wire decoder can leave invalid details in an otherwise usable report.
+        # Project each physical request before combining continuation counters.
+        return _RESPONSE_USAGE_ADAPTER.validate_python(_token_counts(value))
     normalized = _RESPONSE_USAGE_ADAPTER.validate_python(value, from_attributes=True)
     input_details = _get_field(value, "input_tokens_details")
     cache_write_tokens = _get_field(input_details, "cache_write_tokens")
@@ -289,47 +348,35 @@ def _normalize_response(
     *,
     exclude_item_keys: set[tuple[str, str]] | None = None,
     fallback_output: list[object] | None = None,
-    accumulated_usage: ResponseUsage | None = None,
-    request_usages: list[ResponseUsage] | None = None,
-    request_count: int = 1,
+    request_usages: list[ResponseUsage | None],
 ) -> Response:
     payload = _model_dump(value)
-    output = _get_field(value, "output")
-    if not isinstance(output, list):
-        raise UserError("Hosted multi-agent response did not contain an output list.")
-
-    if not output and fallback_output:
-        output = fallback_output
-    if exclude_item_keys:
-        output = [item for item in output if _output_item_key(item) not in exclude_item_keys]
-
-    # Preserve typed nested response fields such as usage while replacing only the output union.
-    normalized_usage = accumulated_usage
-    current_usage: ResponseUsage | None = None
+    # Preserve typed nested response fields while replacing the output union and
+    # aggregating the same physical reports used to account for interrupted turns.
     for field_name in Response.model_fields:
         field_value = _get_field(value, field_name)
         if field_value is not None:
-            if field_name == "usage":
-                current_usage = _normalize_response_usage(field_value)
-                normalized_usage = _merge_response_usage(
-                    normalized_usage,
-                    current_usage,
-                )
-            else:
-                payload[field_name] = field_value
-    if normalized_usage is not None and request_count > 1:
-        individual_usages = list(request_usages or [])
-        if current_usage is not None:
-            individual_usages.append(current_usage)
-        object.__setattr__(
-            normalized_usage,
-            "_agents_sdk_request_usages",
-            individual_usages,
-        )
-        object.__setattr__(normalized_usage, "_agents_sdk_request_count", request_count)
+            payload[field_name] = field_value
+    reports = [report for report in request_usages if report is not None]
+    normalized_usage: ResponseUsage | None = None
+    for report in reports:
+        normalized_usage = _merge_response_usage(normalized_usage, report)
+    if normalized_usage is not None and len(request_usages) > 1:
+        normalized_usage = normalized_usage.model_copy()
+        object.__setattr__(normalized_usage, "_agents_sdk_request_usages", reports)
+        object.__setattr__(normalized_usage, "_agents_sdk_request_count", len(request_usages))
     payload["usage"] = normalized_usage
-    payload["output"] = _normalize_output_items(output)
-    return Response.model_construct(**payload)
+    with protect_model_output(normalized_usage):
+        output = _get_field(value, "output")
+        if not isinstance(output, list):
+            raise UserError("Hosted multi-agent response did not contain an output list.")
+
+        if not output and fallback_output:
+            output = fallback_output
+        if exclude_item_keys:
+            output = [item for item in output if _output_item_key(item) not in exclude_item_keys]
+        payload["output"] = _normalize_output_items(output)
+        return Response.model_construct(**payload)
 
 
 def _logical_pause_response(
@@ -556,12 +603,15 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
     async def _close_active_response(
         self,
         active: _ActiveWebSocketResponse | None = None,
+        *,
+        failure: BaseException | None = None,
     ) -> None:
         target = active if active is not None else self._active_response
-        if target is None:
+        if target is None or self._active_response is not target:
             return
-        if self._active_response is target:
-            self._active_response = None
+        # Release ownership here. A cancelled caller may leave close running in
+        # the background, but that task must never touch a later connection.
+        self._active_response = None
         if target.loop is not asyncio.get_running_loop():
             connection = getattr(target.connection, "_connection", target.connection)
             transport = getattr(connection, "transport", None)
@@ -569,7 +619,15 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
             if callable(abort):
                 abort()
             return
-        await target.connection.close()
+        if model_text_is_filtered() and (failure is not None or target.request_usages):
+            await close_model_stream(
+                target.connection.close(),
+                self._detach_stream_close,
+                failure=failure,
+                require_clean_close=True,
+            )
+        else:
+            await target.connection.close()
 
     async def close(self) -> None:
         await self._close_active_response()
@@ -694,18 +752,11 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         completed_event = active.completed_response
         response = _get_field(completed_event, "response") if completed_event is not None else None
         response_id = _get_field(response, "id") if response is not None else None
-        if not isinstance(response_id, str) or not response_id:
-            raise UserError(
-                "Hosted multi-agent could not continue after a completed response injection."
-            )
-        completed_usage = _get_field(response, "usage")
-        if completed_usage is not None:
-            normalized_completed_usage = _normalize_response_usage(completed_usage)
-            active.request_usages.append(normalized_completed_usage)
-            active.accumulated_usage = _merge_response_usage(
-                active.accumulated_usage,
-                normalized_completed_usage,
-            )
+        with protect_model_output():
+            if not isinstance(response_id, str) or not response_id:
+                raise UserError(
+                    "Hosted multi-agent could not continue after a completed response injection."
+                )
         fallback_input = list(active.fallback_input)
 
         continuation_kwargs = dict(create_kwargs)
@@ -723,9 +774,9 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         active.sent_call_ids.clear()
         active.pending_injections.clear()
         active.delivered_item_keys.clear()
+        active.protected_output = None
         active.completed_response = None
         active.fallback_input.clear()
-        active.request_count += 1
         active.last_sequence_number = 0
         await _send_websocket_event(active.connection, frame)
         return active
@@ -735,7 +786,7 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         create_kwargs: dict[str, Any],
     ) -> AsyncIterator[ResponseStreamEvent]:
         reached_boundary = False
-        owner = get_model_run_owner()
+        owner: object | None = get_model_run_owner()
         if owner is None:
             owner = asyncio.current_task()
         if owner is None:
@@ -759,6 +810,7 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
                             "An active hosted multi-agent WebSocket response cannot be resumed "
                             "from a different event loop."
                         )
+                    active.resume_usage()
                     await self._inject_function_outputs(active, create_kwargs)
 
                 current_output: list[object] = []
@@ -771,115 +823,152 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
                             current_output = []
                             continue
 
-                        completed_event = active.completed_response
-                        response = _get_field(completed_event, "response")
-                        if response is None:
-                            raise UserError(
-                                "Hosted multi-agent response.completed did not contain a response."
+                        with protect_model_output():
+                            completed_event = active.completed_response
+                            response = _get_field(completed_event, "response")
+                            if response is None:
+                                raise UserError(
+                                    "Hosted multi-agent response.completed "
+                                    "did not contain a response."
+                                )
+                            if active.protected_output is not None and not _get_field(
+                                response, "output"
+                            ):
+                                current_output = active.protected_output.take()
+                            normalized_response = _normalize_response(
+                                response,
+                                exclude_item_keys=active.delivered_item_keys,
+                                fallback_output=current_output,
+                                request_usages=active.request_usages,
                             )
-                        normalized_response = _normalize_response(
-                            response,
-                            exclude_item_keys=active.delivered_item_keys,
-                            fallback_output=current_output,
-                            accumulated_usage=active.accumulated_usage,
-                            request_usages=active.request_usages,
-                            request_count=active.request_count,
-                        )
-                        if normalized_response.usage is None:
-                            _mark_requests_completed_without_usage(
-                                normalized_response,
-                                active.request_count,
-                            )
-                        payload = _model_dump(completed_event)
-                        payload["response"] = normalized_response
-                        normalized_event = _construct_event("response.completed", payload)
-                        if normalized_event is None:
-                            raise UserError(
-                                "Hosted multi-agent could not normalize response.completed."
-                            )
+                            if active.protected_output is not None:
+                                # An empty result after excluding already delivered
+                                # items must stay empty in the runner.
+                                object.__setattr__(
+                                    normalized_response, "_agents_output_resolved", True
+                                )
+                            if normalized_response.usage is None:
+                                _mark_requests_completed_without_usage(
+                                    normalized_response,
+                                    len(active.request_usages),
+                                )
+                            payload = _model_dump(completed_event)
+                            payload["response"] = normalized_response
+                            normalized_event = _construct_event("response.completed", payload)
+                            if normalized_event is None:
+                                raise UserError(
+                                    "Hosted multi-agent could not normalize response.completed."
+                                )
                         await self._close_active_response(active)
                         reached_boundary = True
                         yield normalized_event
                         return
 
-                    event = await active.connection.recv()
-                    event_type = _get_field(event, "type")
-                    sequence_number = _get_field(event, "sequence_number")
-                    if isinstance(sequence_number, int):
-                        active.last_sequence_number = sequence_number
+                    with protect_response_validation():
+                        event = await active.connection.recv()
+                    with protect_model_output():
+                        active.record_usage(event)
+                        validate_response_event(event, source="hosted")
+                        event_type = _get_field(event, "type")
+                        sequence_number = _get_field(event, "sequence_number")
+                        if isinstance(sequence_number, int):
+                            active.last_sequence_number = sequence_number
 
-                    if event_type == "response.created":
-                        self._record_created_event(active, event)
-                    elif event_type == "response.inject.created":
-                        self._record_injection_ack(active)
-                    elif event_type == "response.inject.failed":
-                        self._record_injection_failure(active, event)
-                    elif event_type == "response.completed":
-                        active.completed_response = event
-                        continue
-                    elif event_type in {
-                        "response.failed",
-                        "response.incomplete",
-                        "error",
-                        "response.error",
-                    }:
+                        terminal = event_type in {
+                            "response.failed",
+                            "response.incomplete",
+                            "error",
+                            "response.error",
+                        }
+                        if terminal and model_text_is_filtered():
+                            # Choose the failure before parsing any partial answer or closing.
+                            if event_type in {"response.failed", "response.incomplete"}:
+                                raise response_terminal_failure_error(cast(str, event_type), None)
+                            raise response_error_event_failure_error(cast(str, event_type), None)
+                        # A completed physical response stays open only for
+                        # outstanding injection acknowledgments. A new item
+                        # here could otherwise start another logical tool pause.
+                        if (
+                            model_text_is_filtered()
+                            and active.completed_response is not None
+                            and event_type
+                            not in ("response.inject.created", "response.inject.failed")
+                        ):
+                            raise_invalid_response()
+                        if model_text_is_filtered():
+                            if active.protected_output is None:
+                                active.protected_output = ResponseOutputFallback()
+                            active.protected_output.observe(event)
+                            active.protected_output.check_owner()
+                        if event_type == "response.created":
+                            self._record_created_event(active, event)
+                        elif event_type == "response.inject.created":
+                            self._record_injection_ack(active)
+                        elif event_type == "response.inject.failed":
+                            self._record_injection_failure(active, event)
+                        elif event_type == "response.completed":
+                            active.completed_response = event
+                            continue
                         payload = _model_dump(event)
-                        response = _get_field(event, "response")
-                        if response is not None:
-                            payload["response"] = _normalize_response(
-                                response,
-                                accumulated_usage=active.accumulated_usage,
-                                request_usages=active.request_usages,
-                                request_count=active.request_count,
+                        if terminal:
+                            response = _get_field(event, "response")
+                            if response is not None:
+                                payload["response"] = _normalize_response(
+                                    response,
+                                    request_usages=active.request_usages,
+                                )
+                            normalized = _construct_event(cast(str, event_type), payload)
+                        else:
+                            normalized_item: ResponseOutputItem | None = None
+                            if event_type in {
+                                "response.output_item.added",
+                                "response.output_item.done",
+                            }:
+                                item = _get_field(event, "item")
+                                if item is not None:
+                                    normalized_item = _normalize_output_item(item)
+                                    if normalized_item is not None:
+                                        payload["item"] = normalized_item
+                            should_normalize = normalized_item is not None or event_type not in {
+                                "response.output_item.added",
+                                "response.output_item.done",
+                            }
+                            normalized = (
+                                _construct_event(event_type, payload)
+                                if isinstance(event_type, str) and should_normalize
+                                else None
                             )
-                        normalized = _construct_event(cast(str, event_type), payload)
+                    if terminal:
                         await self._close_active_response(active)
                         reached_boundary = True
-                        yield (
-                            normalized
-                            if normalized is not None
-                            else cast(ResponseStreamEvent, event)
-                        )
+                    yield normalized if normalized is not None else cast(ResponseStreamEvent, event)
+                    if terminal:
                         return
 
-                    payload = _model_dump(event)
-                    normalized_item: ResponseOutputItem | None = None
-                    if event_type in {"response.output_item.added", "response.output_item.done"}:
+                    with protect_model_output():
+                        if event_type != "response.output_item.done":
+                            continue
                         item = _get_field(event, "item")
-                        if item is not None:
-                            normalized_item = _normalize_output_item(item)
-                            if normalized_item is not None:
-                                payload["item"] = normalized_item
-                    should_normalize = normalized_item is not None or event_type not in {
-                        "response.output_item.added",
-                        "response.output_item.done",
-                    }
-                    normalized = (
-                        _construct_event(event_type, payload)
-                        if isinstance(event_type, str) and should_normalize
-                        else None
-                    )
-                    yield normalized if normalized is not None else cast(ResponseStreamEvent, event)
-
-                    if event_type != "response.output_item.done":
-                        continue
-                    item = _get_field(event, "item")
-                    if item is None:
-                        continue
-                    current_output.append(item)
-                    if _get_field(item, "type") != _FUNCTION_CALL_TYPE:
-                        continue
-                    call_id = _get_field(item, "call_id")
-                    if not isinstance(call_id, str) or not call_id:
-                        raise UserError(
-                            "Hosted multi-agent function call did not contain a call ID."
-                        )
-                    active.pending_call_ids.add(call_id)
-                    for output_item in current_output:
-                        key = _output_item_key(output_item)
-                        if key is not None:
-                            active.delivered_item_keys.add(key)
-                    logical_response = _logical_pause_response(active, current_output)
+                        if item is None:
+                            continue
+                        if active.protected_output is None:
+                            current_output.append(item)
+                        if _get_field(item, "type") != _FUNCTION_CALL_TYPE:
+                            continue
+                        if active.protected_output is not None:
+                            current_output = active.protected_output.take()
+                        call_id = _get_field(item, "call_id")
+                        if not isinstance(call_id, str) or not call_id:
+                            raise UserError(
+                                "Hosted multi-agent function call did not contain a call ID."
+                            )
+                        active.pending_call_ids.add(call_id)
+                        for output_item in current_output:
+                            key = _output_item_key(output_item)
+                            if key is not None:
+                                active.delivered_item_keys.add(key)
+                        logical_response = _logical_pause_response(active, current_output)
+                    active.pause_usage()
                     reached_boundary = True
                     yield ResponseCompletedEvent.model_construct(
                         type="response.completed",
@@ -888,10 +977,10 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
                         hosted_multi_agent_pause=True,
                     )
                     return
-            except BaseException:
-                if owns_active and not reached_boundary:
+            except BaseException as error:
+                if owns_active and active is not None and not reached_boundary:
                     with contextlib.suppress(Exception):
-                        await self._close_active_response(active)
+                        await self._close_active_response(active, failure=error)
                 raise
 
     @overload

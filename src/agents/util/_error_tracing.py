@@ -4,9 +4,10 @@ from collections.abc import Iterator
 from typing import Any
 
 from .. import _debug
-from ..exceptions import ModelTimeoutError
+from ..exceptions import ModelTimeoutError, _is_error_data_redacted
 from ..logger import log_model_action_warning, logger
 from ..tracing import Span, SpanError, get_current_span
+from ..usage import model_usage_to_span_usage
 
 REDACTED_TRACE_ERROR_MESSAGE = "Error details are redacted."
 _MODEL_TIMEOUT_ERROR_ATTR = "_openai_agents_model_timeout_error"
@@ -33,6 +34,13 @@ def record_current_task_model_timeout_on_span(
     """Record a marked timeout cancellation on the current model span."""
     timeout_error = get_current_task_model_timeout_error()
     if timeout_error is None:
+        # A caller can also interrupt close after the provider has reported
+        # usage. Record the charge without labelling the stop as a timeout.
+        from ..models._run_context import current_model_attempt
+
+        attempt = current_model_attempt()
+        if attempt is not None and attempt.usage is not None:
+            span.span_data.usage = model_usage_to_span_usage(attempt.usage)
         return False
     record_model_error_on_span(
         span,
@@ -114,6 +122,12 @@ def record_model_error_on_span(
                 },
             ),
         )
+        # The provider may have charged a request before the transport failed.
+        from ..models._response_terminal import model_failure_usage
+
+        usage = model_failure_usage(error if _is_error_data_redacted(error) else None)
+        if usage is not None:
+            span.span_data.usage = model_usage_to_span_usage(usage)
     except Exception as tracing_error:
         log_model_action_warning(
             logger,

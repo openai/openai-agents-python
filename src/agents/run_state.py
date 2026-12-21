@@ -40,11 +40,13 @@ from pydantic import BaseModel, StringConstraints, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, TypedDict, TypeVar
 
 from ._run_state_agent_identity import (
+    _AMBIGUOUS_HOOK_AGENTS,
+    _AMBIGUOUS_PLUGIN_AGENTS,
+    _ambiguous_agent_error,
     _build_agent_identity_keys_by_id,
     _build_agent_identity_map,
     _build_agent_map,
     _get_ambiguous_agent_ids,
-    _has_ambiguous_hook_identities,
     _has_legacy_hook_identity_ambiguity,
     _iter_agent_graph,
 )
@@ -254,7 +256,7 @@ def _default_run_state_validation_error(
 def _uses_local_mcp_approval(agent: Agent[Any]) -> bool:
     return _get_tool_approval_policy(agent) is not False or any(
         isinstance(tool, FunctionTool) and has_mcp_approval_policy(tool._mcp_tool_binding)
-        for tool in agent.tools
+        for tool in agent._configured_tools()
     )
 
 
@@ -2253,7 +2255,7 @@ class RunState(Generic[TContext, TAgent]):
 
         Raises:
             UserError: If required state (agent, context) is missing, same-name agents
-                cannot be distinguished without hook instance attributes, or saving
+                cannot be distinguished without hook or plugin state, or saving
                 would lose information needed to finish an interrupted response. For
                 indistinguishable agents, use unique names before starting the run.
         """
@@ -2269,13 +2271,9 @@ class RunState(Generic[TContext, TAgent]):
         if self._context is None:
             raise UserError("Cannot serialize RunState: No context")
 
-        if self._starting_agent is not None and _has_ambiguous_hook_identities(
-            self._starting_agent
-        ):
-            raise UserError(
-                "RunState cannot distinguish same-name agents without hook instance state. "
-                "Use unique agent names before starting a persistable run."
-            )
+        if self._starting_agent is not None:
+            if ambiguity := _ambiguous_agent_error(self._starting_agent):
+                raise UserError(ambiguity)
 
         approvals_dict = self._serialize_approvals()
         tool_invocations = self._serialize_tool_invocations()
@@ -3269,7 +3267,7 @@ def _checkpoint_invocations(response: ProcessedResponse, agent: Agent[Any]) -> I
 
     # Restore resolves actions before a sandbox supplies its tools. Discovery and
     # conditional enablement can also omit a tool on that one lookup.
-    tools = agent.tools
+    tools = agent._configured_tools()
     fixed_functions = {
         get_function_tool_lookup_key_for_tool(tool)
         for tool in tools
@@ -4775,12 +4773,8 @@ async def _build_run_state_from_json(
             UserError,
         )
 
-    if _has_ambiguous_hook_identities(initial_agent):
-        raise validation_error_factory(
-            "RunState cannot distinguish same-name agents without hook instance state. "
-            "Use unique agent names before starting a persistable run.",
-            UserError,
-        )
+    if ambiguity := _ambiguous_agent_error(initial_agent):
+        raise validation_error_factory(ambiguity, UserError)
 
     agent_identity_map = _build_agent_identity_map(initial_agent)
     agent_map = _build_agent_map(initial_agent)
@@ -6271,10 +6265,8 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
             f"The latest supported version is {MCP_OMISSION_SCHEMA_VERSION}."
         ),
         "Run state agent not found in agent map",
-        (
-            "RunState cannot distinguish same-name agents without hook instance state. "
-            "Use unique agent names before starting a persistable run."
-        ),
+        _AMBIGUOUS_HOOK_AGENTS,
+        _AMBIGUOUS_PLUGIN_AGENTS,
         (
             "Cannot safely restore legacy duplicate-agent identities with hooks. "
             "Start a new run with unique agent names; the saved hook ordering is unavailable."

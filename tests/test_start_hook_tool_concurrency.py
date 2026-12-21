@@ -578,12 +578,20 @@ async def test_agent_is_registered_before_sequential_input_guardrail(streamed: b
 @pytest.mark.parametrize("resumed", [False, True])
 @pytest.mark.parametrize(
     "streamed,boundary",
-    [(False, "callback"), (True, "callback"), (False, "hook"), (True, "hook"), (True, "event")],
+    [
+        (False, "callback"),
+        (True, "callback"),
+        (False, "hook"),
+        (True, "hook"),
+        (True, "event"),
+        (False, "plugin"),
+        (True, "plugin"),
+    ],
 )
 async def test_handoff_target_is_registered_before_transition_awaits(
     resumed: bool, streamed: bool, boundary: str
 ) -> None:
-    from agents import handoff
+    from agents import Plugin, handoff
 
     effects: list[str] = []
     competing_errors: list[UserError | None] = []
@@ -635,6 +643,13 @@ async def test_handoff_target_is_registered_before_transition_awaits(
             await compete()
 
     source.handoffs = [handoff(target, on_handoff=on_handoff)]
+    if boundary == "plugin":
+
+        async def wait(context, name: str) -> None:
+            assert name == "target"
+            await compete()
+
+        source = source.clone(plugins=[Plugin(name="pause", version="1", before_handoff=wait)])
 
     class Hooks(RunHooks):
         async def on_handoff(self, context, from_agent, to_agent) -> None:

@@ -4,7 +4,8 @@ from unittest.mock import Mock, PropertyMock
 import graphviz  # type: ignore
 import pytest
 
-from agents import Agent, handoff
+from agents import Agent, Plugin, handoff
+from agents.decorators import tool
 from agents.extensions.visualization import (
     draw_graph,
     get_all_edges,
@@ -26,15 +27,22 @@ def mock_agent():
     handoff1 = Mock(spec=Handoff)
     handoff1.agent_name = "Handoff1"
 
-    agent = Mock(spec=Agent)
-    agent.name = "Agent1"
-    agent.tools = [tool1, tool2]
-    agent.handoffs = [handoff1]
-    agent.mcp_servers = []
+    return Agent(
+        name="Agent1",
+        tools=[tool1, tool2],
+        handoffs=[handoff1],
+        mcp_servers=[FakeMCPServer(server_name="MCPServer1")],
+    )
 
-    agent.mcp_servers = [FakeMCPServer(server_name="MCPServer1")]
 
-    return agent
+def test_graph_shows_installed_tools_without_modifying_the_agent_catalog() -> None:
+    @tool
+    def read() -> str:
+        return "row"
+
+    agent = Agent(name="Records", plugins=[Plugin(name="catalog", version="1", tools=[read])])
+    assert '"Records" -> "read"' in get_main_graph(agent)
+    assert '"read"' not in get_main_graph(agent.clone(plugins=[]))
 
 
 def test_get_main_graph(mock_agent):
@@ -192,11 +200,12 @@ def test_graph_keeps_different_node_types_with_the_same_name_distinct():
     shared_tool.name = "shared"
     shared_handoff = Mock(spec=Handoff)
     shared_handoff.agent_name = "shared"
-    agent = Mock(spec=Agent)
-    agent.name = "shared"
-    agent.tools = [shared_tool]
-    agent.mcp_servers = [FakeMCPServer(server_name="shared")]
-    agent.handoffs = [shared_handoff]
+    agent = Agent(
+        name="shared",
+        tools=[shared_tool],
+        mcp_servers=[FakeMCPServer(server_name="shared")],
+        handoffs=[shared_handoff],
+    )
 
     source = get_main_graph(agent)
 
@@ -216,11 +225,7 @@ def test_graph_keeps_names_that_escape_to_the_same_id_distinct():
     shared_handoff = Mock(spec=Handoff)
     shared_handoff.agent_name = "shared\r\n"
     shared_handoff._agent_ref = None
-    agent = Mock(spec=Agent)
-    agent.name = "shared\n"
-    agent.tools = [shared_tool]
-    agent.mcp_servers = []
-    agent.handoffs = [shared_handoff]
+    agent = Agent(name="shared\n", tools=[shared_tool], handoffs=[shared_handoff])
 
     source = get_main_graph(agent)
 

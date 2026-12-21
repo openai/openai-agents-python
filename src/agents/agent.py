@@ -43,9 +43,15 @@ from .models.default_models import (
     get_default_model_settings,
 )
 from .models.interface import Model
+from .plugins import Plugin, _check_plugin_tools, _validate_plugins
 from .prompts import DynamicPromptFunction, Prompt, PromptUtil
 from .run_context import RunContextWrapper, TContext
-from .run_internal.run_cancellation import _agent_tool_run, _raise_if_stopped, _require_tool_output
+from .run_internal.run_cancellation import (
+    _agent_tool_run,
+    _callback_admission,
+    _raise_if_stopped,
+    _require_tool_output,
+)
 from .strict_schema import ensure_strict_json_schema
 from .tool import (
     FunctionTool,
@@ -233,6 +239,10 @@ class AgentBase(Generic[TContext]):
     mcp_config: MCPConfig = field(default_factory=lambda: MCPConfig())
     """Configuration for MCP servers."""
 
+    def _configured_tools(self) -> Sequence[Tool]:
+        """Return the fixed tool catalog before MCP discovery and enablement checks."""
+        return self.tools
+
     def __setattr__(self, name: str, value: Any) -> None:
         if name == "tools":
             from .run_internal.agent_tool_configuration import assign_agent_tools
@@ -244,26 +254,22 @@ class AgentBase(Generic[TContext]):
     async def _get_mcp_tool_reserved_names(
         self, run_context: RunContextWrapper[TContext]
     ) -> set[str]:
-        reserved_tool_names = {tool.name for tool in self.tools if isinstance(tool, FunctionTool)}
+        reserved_tool_names = {
+            tool.name for tool in self._configured_tools() if isinstance(tool, FunctionTool)
+        }
 
         snapshot = _mcp_handoff_snapshot.get()
         if snapshot is not None and snapshot[0] is self:
             reserved_tool_names.update(handoff.tool_name for handoff in snapshot[1])
             return reserved_tool_names
 
-        async def _check_handoff_enabled(handoff_obj: Handoff[Any, Any]) -> bool:
-            attr = handoff_obj.is_enabled
-            if isinstance(attr, bool):
-                return attr
-            _raise_if_stopped()
-            res = attr(run_context, self)
-            if inspect.isawaitable(res):
-                return bool(await res)
-            return bool(res)
+        from .run_internal.agent_tool_configuration import check_tool_enabled
+        from .run_internal.plugins import active_plugin_check
 
+        check = active_plugin_check(self)
         for handoff_item in getattr(self, "handoffs", ()):
             if isinstance(handoff_item, Handoff):
-                if await _check_handoff_enabled(handoff_item):
+                if await check_tool_enabled(handoff_item, run_context, self, check):
                     reserved_tool_names.add(handoff_item.tool_name)
             elif isinstance(handoff_item, AgentBase):
                 reserved_tool_names.add(Handoff.default_tool_name(handoff_item))
@@ -309,37 +315,33 @@ class AgentBase(Generic[TContext]):
         """All agent tools, including MCP tools and function tools."""
         from ._public_agent import get_public_agent
         from .run_internal.agent_tool_configuration import (
+            check_tool_enabled,
             register_agent_tool_configuration,
             snapshot_agent_tools,
         )
+        from .run_internal.plugins import active_plugin_check
 
         _raise_if_stopped()
-        register_agent_tool_configuration(get_public_agent(self))
+        public_agent = get_public_agent(self)
+        register_agent_tool_configuration(public_agent)
         tools = snapshot_agent_tools(self)
-        mcp_tools = await self.get_mcp_tools(run_context)
+        check = active_plugin_check(public_agent)
+        with _callback_admission(check):
+            mcp_tools = await self.get_mcp_tools(run_context)
+        if isinstance(self, Agent) and self.plugins:
+            _check_plugin_tools(self.plugins, [*self.tools, *mcp_tools])
 
-        async def _check_tool_enabled(tool: Tool) -> bool:
-            if not isinstance(tool, FunctionTool):
-                return True
-
-            attr = tool.is_enabled
-            if isinstance(attr, bool):
-                return attr
-            _raise_if_stopped()
-            res = attr(run_context, get_public_agent(self))
-            if inspect.isawaitable(res):
-                return bool(await res)
-            return bool(res)
-
-        results = await gather_with_cancel(*(_check_tool_enabled(t) for t in tools))
+        results = await gather_with_cancel(
+            *(check_tool_enabled(t, run_context, public_agent, check) for t in tools)
+        )
         enabled: list[Tool] = [
-            MCPUtil._apply_agent_approval_policy(t, get_public_agent(self))
+            MCPUtil._apply_agent_approval_policy(t, public_agent)
             for t, ok in zip(tools, results, strict=False)
             if ok
         ]
         all_tools: list[Tool] = prune_orphaned_tool_search_tools([*mcp_tools, *enabled])
         _validate_codex_tool_name_collisions(all_tools)
-        snapshot_agent_tools(get_public_agent(self))
+        snapshot_agent_tools(public_agent)
         return all_tools
 
 
@@ -448,6 +450,14 @@ class Agent(AgentBase, Generic[TContext]):
     """Whether to reset the tool choice to the default value after a tool has been called. Defaults
     to True. This ensures that the agent doesn't enter an infinite loop of tool usage."""
 
+    plugins: Sequence[Plugin[TContext]] = field(default=(), kw_only=True, repr=False)
+    """Ordered extensions for this agent. Use clone(plugins=...) to replace or remove them."""
+
+    def _configured_tools(self) -> Sequence[Tool]:
+        if not self.plugins:
+            return self.tools
+        return [*self.tools, *(tool for plugin in self.plugins for tool in plugin.tools)]
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -479,6 +489,8 @@ class Agent(AgentBase, Generic[TContext]):
                 | ToolsToFinalOutputFunction
             ) = "run_llm_again",
             reset_tool_choice: bool = True,
+            *,
+            plugins: Sequence[Plugin[TContext]] = (),
         ) -> None: ...
 
     def __post_init__(self):
@@ -495,6 +507,9 @@ class Agent(AgentBase, Generic[TContext]):
 
         if not isinstance(self.tools, list):
             raise TypeError(f"Agent tools must be a list, got {type(self.tools).__name__}")
+
+        self.plugins = _validate_plugins(self.plugins)
+        _check_plugin_tools(self.plugins, self.tools)
 
         if not isinstance(self.mcp_servers, list):
             raise TypeError(

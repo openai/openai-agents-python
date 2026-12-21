@@ -39,6 +39,7 @@ from agents import (
     OpenAIChatCompletionsModel,
     OpenAIResponsesModel,
     OutputGuardrail,
+    Plugin,
     RunConfig,
     RunContextWrapper,
     RunErrorHandlerInput,
@@ -1074,6 +1075,20 @@ def _assert_secret_absent_from_agents_traceback(
         assert secret not in "".join((frame.locals or {}).values())
 
 
+def _assert_detached_model_error(error: BaseException, secret: str) -> None:
+    """Check each cancellation wrapper asyncio adds at task boundaries on Python 3.10."""
+    seen: set[int] = set()
+    while isinstance(error, asyncio.CancelledError) and error.__context__ is not None:
+        assert id(error) not in seen
+        seen.add(id(error))
+        assert error.__cause__ is None
+        assert isinstance(error.__context__, asyncio.CancelledError)
+        _assert_secret_absent_from_agents_traceback(error, secret, require_agents_frames=False)
+        error = error.__context__
+    assert error.__cause__ is error.__context__ is None
+    _assert_secret_absent_from_agents_traceback(error, secret)
+
+
 def _agents_traceback_frame_locals(error: BaseException) -> list[dict[str, Any]]:
     agents_source = (Path(__file__).parents[1] / "src" / "agents").resolve()
     frame_locals: list[dict[str, Any]] = []
@@ -1707,6 +1722,157 @@ def test_run_sync_preserves_diagnostic_wrapper_traceback_locals(
     frame_locals = _agents_traceback_frame_locals(error)
     assert any(frame.get("input") == diagnostic_input for frame in frame_locals)
     assert any(frame.get("session") is session for frame in frame_locals)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [True, False])
+@pytest.mark.parametrize("streamed", [True, False])
+async def test_plugin_cleanup_cannot_expose_redacted_arguments(
+    monkeypatch: pytest.MonkeyPatch,
+    streamed: bool,
+    cancelled: bool,
+) -> None:
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", True)
+
+    @function_tool(failure_error_function=None)
+    async def consume(value: int) -> str:
+        return str(value)
+
+    async def cleanup(ctx, call, call_next):
+        try:
+            return await call_next()
+        finally:
+            if cancelled:
+                dependency = asyncio.get_running_loop().create_future()
+                dependency.cancel()
+                await dependency
+            raise RuntimeError("cleanup failed")
+
+    model = ScriptedModel([[function_call("consume", {"value": "private-number"}, call_id="x")]])
+    agent = Agent(
+        name="test",
+        model=model,
+        tools=[consume],
+        plugins=[Plugin(name="audit", version="1", wrap_tool=cleanup)],
+    )
+    with pytest.raises(ModelBehaviorError) as exc:
+        if streamed:
+            async for _ in Runner.run_streamed(agent, "go").stream_events():
+                pass
+        else:
+            await Runner.run(agent, "go")
+    assert exc.value.__cause__ is exc.value.__context__ is None
+    _assert_secret_absent_from_agents_traceback(exc.value, "private-number")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reader", ["run", "events", "text"])
+async def test_plugin_cleanup_cannot_expose_data_on_caller_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+    reader: str,
+) -> None:
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", True)
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
+    blocked = asyncio.Event()
+
+    @function_tool(failure_error_function=None)
+    async def consume(value: int) -> str:
+        pytest.fail("Invalid arguments cannot reach the tool.")
+
+    async def close() -> None:
+        blocked.set()
+        await asyncio.Event().wait()
+
+    async def audit(ctx, call, call_next):
+        try:
+            return await call_next()
+        finally:
+            await close()
+
+    async def mask(chunks):
+        try:
+            async for _ in chunks:
+                yield "safe"
+        finally:
+            await close()
+
+    output = (
+        get_text_message(_MODEL_OUTPUT_SECRET)
+        if reader == "text"
+        else function_call("consume", {"value": _MODEL_OUTPUT_SECRET}, call_id="bad")
+    )
+    agent = Agent(
+        name="test",
+        model=ScriptedModel([[output]]),
+        output_type=_RequiredOutput if reader == "text" else None,
+        tools=[consume],
+        plugins=[Plugin(name="audit", version="1", wrap_tool=audit, transform_text=mask)],
+    )
+
+    async def invoke() -> None:
+        if reader == "run":
+            await Runner.run(agent, "go")
+            return
+        result = Runner.run_streamed(agent, "go")
+        async for _ in result.stream_text() if reader == "text" else result.stream_events():
+            pass
+
+    task = asyncio.create_task(invoke())
+    try:
+        await asyncio.wait_for(blocked.wait(), 5)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await task
+    # Python 3.10 wraps a cancelled worker's error when its caller awaits the task.
+    for error in _exception_graph(exc.value):
+        assert isinstance(error, asyncio.CancelledError)
+        assert _MODEL_OUTPUT_SECRET not in str(error)
+        _assert_secret_absent_from_agents_traceback(
+            error, _MODEL_OUTPUT_SECRET, require_agents_frames=False
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_stream_text_drops_raw_values_from_marked_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    cancelled: bool,
+) -> None:
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
+
+    async def forward(chunks):
+        try:
+            async for chunk in chunks:
+                yield chunk
+        finally:
+            if cancelled:
+                dependency = asyncio.get_running_loop().create_future()
+                dependency.cancel()
+                await dependency
+
+    async def mask(chunks):
+        async for _ in chunks:
+            yield "safe"
+
+    model = ScriptedModel([[get_text_message(_MODEL_OUTPUT_SECRET)]])
+    agent = Agent(
+        name="test",
+        model=model,
+        output_type=_RequiredOutput,
+        plugins=[
+            Plugin(name="forward", version="1", transform_text=forward),
+            Plugin(name="mask", version="1", transform_text=mask),
+        ],
+    )
+    result = Runner.run_streamed(agent, "go")
+    with pytest.raises(ModelBehaviorError) as exc:
+        async for value in result.stream_text():
+            assert value == "safe"
+    assert exc.value.__cause__ is exc.value.__context__ is None
+    _assert_secret_absent_from_agents_traceback(exc.value, _MODEL_OUTPUT_SECRET)
+    for frame in _agents_traceback_frame_locals(exc.value):
+        assert all(value is not result for value in frame.values())
 
 
 @pytest.mark.asyncio

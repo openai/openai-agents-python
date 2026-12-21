@@ -27,6 +27,7 @@ from openai.types.completion_usage import (
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
+    ResponseInProgressEvent,
     ResponseOutputMessage,
     ResponseOutputRefusal,
     ToolChoiceFunction,
@@ -51,7 +52,9 @@ from agents import (
     ModelBehaviorError,
     ModelSettings,
     ModelTracing,
+    Plugin,
     RunConfig,
+    RunContextWrapper,
     Runner,
     Tool,
     TResponseInputItem,
@@ -63,7 +66,9 @@ from agents import (
 from agents.exceptions import UserError
 from agents.models.chatcmpl_helpers import HEADERS_OVERRIDE
 from agents.models.fake_id import FAKE_RESPONSES_ID
+from agents.retry import ModelRetrySettings, RetryDecision, RetryPolicyContext
 from agents.tracing.processors import BackendSpanExporter
+from tests.test_error_logging_redaction import _assert_secret_absent_from_agents_traceback
 from tests.testing_processor import fetch_ordered_spans
 
 
@@ -404,6 +409,669 @@ async def test_any_llm_runner_normalizes_nullable_usage(
         assert (entry.input_tokens, entry.output_tokens, entry.total_tokens) == expected
         assert entry.input_tokens_details.cached_tokens == 3
         assert entry.output_tokens_details.reasoning_tokens == 2
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api", ["responses", "chat_completions"])
+@pytest.mark.parametrize("missing_id", [False, True])
+async def test_filtered_any_llm_dictionary_response(
+    monkeypatch: pytest.MonkeyPatch, api: Literal["responses", "chat_completions"], missing_id: bool
+) -> None:
+    """Protect dictionary payloads even before the adapter builds its typed response."""
+    secret = "private assistant reply"
+    responses = api == "responses"
+    payload = (_response(secret) if responses else _chat_completion(secret)).model_dump()
+    if missing_id:
+        # A validation error for this field retains the entire provider mapping.
+        del payload["id"]
+    else:
+        key = "output_tokens_details" if responses else "completion_tokens_details"
+        payload["usage"][key] = {"reasoning_tokens": "invalid"}
+    provider = FakeAnyLLMProvider(
+        supports_responses=responses, responses_response=payload, chat_response=payload
+    )
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    policy: Plugin[Any] = Plugin(
+        name="app.private",
+        version="1",
+        filter_assistant_text=lambda ctx, kind, parts: ("safe reply",) * len(parts),
+    )
+    seen: list[Exception] = []
+
+    def retry(ctx: RetryPolicyContext) -> RetryDecision:
+        _assert_secret_absent_from_agents_traceback(ctx.error, secret, require_agents_frames=False)
+        seen.append(ctx.error)
+        return RetryDecision(retry=False)
+
+    agent = Agent(
+        name="agent",
+        model=module.AnyLLMModel(model="openai/fake", api=api),
+        plugins=[policy],
+        model_settings=ModelSettings(retry=ModelRetrySettings(max_retries=1, policy=retry)),
+    )
+    if missing_id:
+        context = RunContextWrapper(None)
+        with pytest.raises(ModelBehaviorError) as caught:
+            await Runner.run(agent, "go", context=context)
+        expected = 24 if responses else 12
+        assert context.usage.requests == 1 and context.usage.total_tokens == expected
+        (span,) = [
+            s for s in fetch_ordered_spans() if s.span_data.type in ("response", "generation")
+        ]
+        assert span.span_data.usage is not None and span.span_data.usage["total_tokens"] == expected
+        assert seen == [caught.value]
+        assert secret not in str(caught.value)
+        assert caught.value.__context__ is None and caught.value.__cause__ is None
+        _assert_secret_absent_from_agents_traceback(caught.value, secret)
+    else:
+        result = await Runner.run(agent, "go")
+        assert result.final_output == "safe reply"
+        assert result.context_wrapper.usage.total_tokens == (24 if responses else 12)
+        assert result.context_wrapper.usage.output_tokens_details.reasoning_tokens == 0
+        assert not seen
+    assert secret not in str([s.export() for s in fetch_ordered_spans()])
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "typed",
+        "missing_id",
+        "normalized_role",
+        "finish",
+        "delta",
+        "progress",
+        "other_choice",
+        "boolean_index",
+        "float_index",
+    ],
+)
+@pytest.mark.parametrize("retry_once", [False, True])
+async def test_filtered_any_llm_chat_stream_normalization(
+    monkeypatch: pytest.MonkeyPatch, invalid: str, retry_once: bool
+) -> None:
+    secret = "private assistant reply"
+    usage = {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+    attempts = []
+
+    async def chunks():
+        attempts.append(True)
+        chunk = _chat_chunk(secret)
+        chunk.choices[0].finish_reason = "stop"
+        if len(attempts) > 1:
+            yield {**chunk.model_dump(), "usage": usage}
+        elif invalid in ("boolean_index", "float_index"):
+            payload = chunk.model_dump()
+            payload["choices"][0]["index"] = False if invalid == "boolean_index" else 0.0
+            yield {**payload, "usage": usage}
+        elif invalid == "normalized_role":
+            payload = chunk.model_dump()
+            # The converter coerces a string index before selecting choice zero.
+            payload["choices"][0]["index"] = "0"
+            payload["choices"][0]["delta"]["role"] = "user"
+            yield {**payload, "usage": usage}
+        elif invalid == "typed":
+            # A typed OpenAI-compatible chunk can still contain an unvalidated choice.
+            yield chunk.model_copy(update={"choices": [None, *chunk.choices], "usage": usage})
+        else:
+            payload = chunk.model_dump()
+            if invalid == "missing_id":
+                yield {**payload, "choices": [], "usage": usage}
+            if invalid == "delta":
+                payload["choices"][0]["delta"] = False
+            else:
+                del payload["id"]
+                if invalid == "progress":
+                    payload["choices"][0]["finish_reason"] = None
+                elif invalid == "other_choice":
+                    payload["choices"][0]["index"] = 1
+            yield payload
+
+    provider = FakeAnyLLMProvider(supports_responses=False, chat_response=chunks())
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    seen = []
+
+    def retry(ctx: RetryPolicyContext) -> RetryDecision:
+        _assert_secret_absent_from_agents_traceback(ctx.error, secret, require_agents_frames=False)
+        assert ctx.error.__context__ is ctx.error.__cause__ is None
+        seen.append(ctx.error)
+        if retry_once:
+            provider.chat_response = chunks()
+        return RetryDecision(retry=retry_once, delay=0)
+
+    agent = Agent(
+        name="agent",
+        model=module.AnyLLMModel(model="openai/fake", api="chat_completions"),
+        plugins=[
+            Plugin(
+                name="app.policy",
+                version="1",
+                filter_assistant_text=lambda c, k, p: ("safe",) * len(p),
+            )
+        ],
+        model_settings=ModelSettings(retry=ModelRetrySettings(max_retries=1, policy=retry)),
+    )
+    result = Runner.run_streamed(agent, "go")
+    if retry_once:
+        assert "".join([delta async for delta in result.stream_text()]) == "safe"
+    else:
+        with pytest.raises(ModelBehaviorError, match="could not be processed") as caught:
+            async for event in result.stream_events():
+                assert event.type != "raw_response_event"
+        assert seen == [caught.value]
+        _assert_secret_absent_from_agents_traceback(caught.value, secret)
+    assert len(seen) == 1
+    assert len(attempts) == (2 if retry_once else 1)
+    # A selected finish counts as one response even if normalization failed.
+    # Neither unfinished progress nor an unselected choice carries that evidence.
+    finished = invalid not in ("progress", "other_choice")
+    tokens = (
+        7
+        if invalid in ("typed", "missing_id", "normalized_role", "boolean_index", "float_index")
+        else 0
+    )
+    # A successful retry counts every attempt, even one without a report.
+    assert result.context_wrapper.usage.requests == (2 if retry_once else int(finished))
+    assert result.context_wrapper.usage.total_tokens == tokens + (7 if retry_once else 0)
+    spans = [s for s in fetch_ordered_spans() if s.span_data.type == "generation"]
+    assert [(s.span_data.usage or {}).get("total_tokens") for s in spans] == [
+        tokens if finished else None,
+        *([7] if retry_once else []),
+    ]
+    assert secret not in str([s.export() for s in spans])
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"_agents_sdk_request_count": 93},
+        {"_agents_sdk_request_usages": []},
+        {"_agents_sdk_request_usages": [{"total_tokens": 902}]},
+    ],
+)
+async def test_any_llm_single_response_keeps_one_request(
+    monkeypatch: pytest.MonkeyPatch, protected: bool, extra: dict[str, Any]
+) -> None:
+    payload = _response("ok").model_dump()
+    payload["usage"].update(extra)
+    payload["_request_id"] = "body-only"
+    provider = FakeAnyLLMProvider(supports_responses=True, responses_response=payload)
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    policy = Plugin[Any](name="app.policy", version="1", filter_assistant_text=lambda c, k, p: p)
+    agent = Agent(
+        name="a",
+        model=module.AnyLLMModel(model="openai/fake", api="responses"),
+        plugins=[policy] if protected else [],
+    )
+    result = await Runner.run(agent, "go")
+    assert result.final_output == "ok"
+    assert result.raw_responses[0].request_id == (None if protected else "body-only")
+    assert result.context_wrapper.usage.requests == 1
+    assert result.context_wrapper.usage.total_tokens == 24
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "primary,other,accepted",
+    [
+        (0, 0, False),
+        (0, "0", False),
+        (0, 1, True),
+        ("0", None, True),
+        (False, None, False),
+        (0.0, None, False),
+        (True, None, False),
+        (1.0, None, False),
+    ],
+)
+async def test_filtered_any_llm_normalized_batch_choice(
+    monkeypatch: pytest.MonkeyPatch, primary: Any, other: int | str | None, accepted: bool
+) -> None:
+    actions: list[str] = []
+
+    @function_tool
+    def write() -> str:
+        actions.append("write")
+        return "receipt"
+
+    payload = _chat_completion("private").model_dump()
+    selected = payload["choices"][0]
+    selected["finish_reason"] = "tool_calls"
+    selected["message"]["tool_calls"] = [
+        {"id": "c", "type": "function", "function": {"name": "write", "arguments": "{}"}}
+    ]
+    selected["index"] = primary
+    if other is not None:
+        payload["choices"].append({**selected, "index": other})
+    provider = FakeAnyLLMProvider(supports_responses=False, chat_response=payload)
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(
+        name="agent",
+        model=module.AnyLLMModel(model="openai/fake", api="chat_completions"),
+        tools=[write],
+        plugins=[
+            Plugin(
+                name="app.policy",
+                version="1",
+                filter_assistant_text=lambda c, k, p: ("safe",) * len(p),
+            )
+        ],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    context = RunContextWrapper(None)
+    if accepted:
+        assert (await Runner.run(agent, "go", context=context)).final_output == "receipt"
+        assert actions == ["write"]
+    else:
+        with pytest.raises(ModelBehaviorError):
+            await Runner.run(agent, "go", context=context)
+        assert not actions
+    assert (context.usage.requests, context.usage.total_tokens) == (1, 12)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("last", [0, "0", False, 0.0, True, 1.0])
+@pytest.mark.parametrize("report", [False, True])
+async def test_filtered_any_llm_chat_stream_normalization_of_tool_index(
+    monkeypatch: pytest.MonkeyPatch, last: Any, report: bool
+) -> None:
+    actions: list[int] = []
+    slot = int(last)
+
+    @function_tool
+    def write(value: int) -> str:
+        actions.append(value)
+        return "receipt"
+
+    async def chunks():
+        for first in (True, False):
+            payload = _chat_chunk("").model_dump()
+            choice = payload["choices"][0]
+            # This provider sends the choice index as a string. The converter
+            # must check the nested slot before it can become an integer, too.
+            choice["index"] = "0"
+            call = {
+                "index": slot if first else last,
+                "function": {"arguments": '{"value":' if first else "3}"},
+            }
+            if first:
+                call.update(id="c", type="function")
+                call["function"]["name"] = "write"
+            else:
+                choice["finish_reason"] = "tool_calls"
+            choice["delta"] = {"tool_calls": [call]}
+            if report:
+                payload["usage"] = {"prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7}
+            yield payload
+
+    provider = FakeAnyLLMProvider(supports_responses=False, chat_response=chunks())
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(
+        name="agent",
+        model=module.AnyLLMModel(model="openai/fake", api="chat_completions"),
+        tools=[write],
+        tool_use_behavior="stop_on_first_tool",
+        plugins=[Plugin(name="test", version="1", filter_assistant_text=lambda c, k, p: p)],
+    )
+    stream = Runner.run_streamed(agent, "go")
+    if type(last) in (str, int):
+        async for _ in stream.stream_events():
+            pass
+        assert actions == [3]
+    else:
+        with pytest.raises(ModelBehaviorError):
+            async for event in stream.stream_events():
+                assert event.type != "raw_response_event"
+        assert not actions
+    assert (stream.context_wrapper.usage.requests, stream.context_wrapper.usage.total_tokens) == (
+        1,
+        7 if report else 0,
+    )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_usage", [False, True])
+async def test_filtered_any_llm_terminal_usage_before_chat_conversion(
+    monkeypatch: pytest.MonkeyPatch,
+    with_usage: bool,
+) -> None:
+    payload = _chat_completion("private reply").model_dump()
+    del payload["id"]
+    if not with_usage:
+        del payload["usage"]
+    provider = FakeAnyLLMProvider(supports_responses=False, chat_response=payload)
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(
+        name="a",
+        model=module.AnyLLMModel(model="openai/fake", api="chat_completions"),
+        plugins=[Plugin(name="app.policy", version="1", filter_assistant_text=lambda c, k, p: p)],
+    )
+    context = RunContextWrapper(None)
+    with pytest.raises(ModelBehaviorError):
+        await Runner.run(agent, "go", context=context)
+    assert context.usage.requests == 1 and context.usage.total_tokens == (12 if with_usage else 0)
+    (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "generation"]
+    assert span.span_data.usage is not None and span.span_data.usage["requests"] == 1
+    assert span.span_data.usage["total_tokens"] == context.usage.total_tokens
+    assert "private reply" not in str(span.export())
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("diagnostic", [False, True])
+async def test_filtered_any_llm_terminal_usage_after_invalid_output(
+    monkeypatch: pytest.MonkeyPatch, diagnostic: bool
+) -> None:
+    from agents import _debug
+
+    secret = "private reply"
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", not diagnostic)
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", not diagnostic)
+    response = _response(secret)
+    response.output.append([secret])  # type: ignore[arg-type]
+    provider = FakeAnyLLMProvider(supports_responses=True, responses_response=response)
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(
+        name="a",
+        model=module.AnyLLMModel(model="openai/fake", api="responses"),
+        plugins=[Plugin(name="app.policy", version="1", filter_assistant_text=lambda c, k, p: p)],
+    )
+    context = RunContextWrapper(None)
+    with pytest.raises(ModelBehaviorError) as caught:
+        await Runner.run(agent, "go", context=context)
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    assert context.usage.requests == 1 and context.usage.total_tokens == 24
+    (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    assert span.span_data.usage is not None and span.span_data.usage["total_tokens"] == 24
+    assert secret not in str(span.export())
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind",
+    ["response.failed", "response.incomplete", "response.error", "error", "response.completed"],
+)
+@pytest.mark.parametrize("later_write", [True, False])
+async def test_filtered_any_llm_terminal_usage_mapping(
+    monkeypatch: pytest.MonkeyPatch, kind: str, later_write: bool
+) -> None:
+    from agents.testing import function_call
+
+    writes: list[int] = []
+    observed: list[str] = []
+
+    @function_tool
+    def write() -> str:
+        writes.append(1)
+        return "receipt"
+
+    async def chunks() -> AsyncIterator[Any]:
+        response = _response("private")
+        response.status = "completed"
+        yield {
+            "type": kind,
+            "response": response.model_dump(),
+            "message": "private",
+            "sequence_number": 1,
+        }
+        if later_write:
+            response.output = [function_call("write", {}, call_id="call")]
+            yield ResponseCompletedEvent(
+                type="response.completed", sequence_number=2, response=response
+            )
+
+    provider = FakeAnyLLMProvider(supports_responses=True, responses_response=chunks())
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(
+        name="a",
+        model=module.AnyLLMModel(model="openai/fake", api="responses"),
+        tools=[write],
+        tool_use_behavior="stop_on_first_tool",
+        plugins=[
+            Plugin(
+                name="test",
+                version="1",
+                filter_assistant_text=lambda c, k, p: p,
+                on_model_event=lambda c, e: observed.append(e.type),
+            )
+        ],
+    )
+    result = Runner.run_streamed(agent, "go")
+    with pytest.raises(ModelBehaviorError) as caught:
+        async for event in result.stream_events():
+            assert event.type != "raw_response_event"
+    assert not writes and not observed
+    assert "private" not in str(caught.value)
+    assert ("could not be validated" if kind == "response.completed" else f"`{kind}`") in str(
+        caught.value
+    )
+    usage = result.context_wrapper.usage
+    assert (usage.requests, usage.total_tokens) == (1, 24)
+    (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    assert span.error and (span.span_data.usage or {}).get("total_tokens") == 24
+    assert "private" not in str(span.export())
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [None, 5])
+async def test_filtered_any_llm_terminal_usage_late_progress(
+    monkeypatch: pytest.MonkeyPatch, timeout: int | None
+) -> None:
+    # Simulate an adapter receiving a later report after it published its terminal span usage.
+    async def chunks() -> AsyncIterator[ResponseCompletedEvent | ResponseInProgressEvent]:
+        done = _response("private")
+        done.status = "completed"
+        yield ResponseCompletedEvent(type="response.completed", response=done, sequence_number=0)
+        late = _response("private")
+        late.status = "in_progress"
+        assert late.usage is not None
+        late.usage.total_tokens = 31
+        yield ResponseInProgressEvent(type="response.in_progress", response=late, sequence_number=1)
+
+    provider = FakeAnyLLMProvider(supports_responses=True, responses_response=chunks())
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(
+        name="a",
+        model=module.AnyLLMModel(model="openai/fake", api="responses"),
+        model_settings=ModelSettings(timeout=timeout),
+        plugins=[Plugin(name="test", version="1", filter_assistant_text=lambda c, k, p: p)],
+    )
+    result = Runner.run_streamed(agent, "go")
+    with pytest.raises(ModelBehaviorError):
+        async for event in result.stream_events():
+            assert event.type != "raw_response_event"
+    usage = result.context_wrapper.usage
+    assert (usage.requests, usage.total_tokens) == (1, 31)
+    (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    assert (span.span_data.usage or {}).get("total_tokens") == 31
+    assert "private" not in str(span.export())
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [None, 5])
+async def test_filtered_any_llm_terminal_usage_nested_mapping(
+    monkeypatch: pytest.MonkeyPatch, timeout: int | None
+) -> None:
+    secret = "private completion"
+    attempts: list[Exception] = []
+
+    def policy(ctx: RetryPolicyContext) -> RetryDecision:
+        attempts.append(ctx.error)
+        return RetryDecision(retry=False)
+
+    async def chunks() -> AsyncIterator[ResponseCompletedEvent]:
+        response = _response(secret)
+        event = ResponseCompletedEvent(
+            type="response.completed", sequence_number=1, response=response
+        )
+        yield event.model_copy(update={"response": response.model_dump()})
+
+    provider = FakeAnyLLMProvider(supports_responses=True, responses_response=chunks())
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(
+        name="a",
+        model=module.AnyLLMModel(model="openai/fake", api="responses"),
+        model_settings=ModelSettings(
+            timeout=timeout, retry=ModelRetrySettings(max_retries=1, policy=policy)
+        ),
+        plugins=[Plugin(name="policy", version="1", filter_assistant_text=lambda c, k, p: p)],
+    )
+    result = Runner.run_streamed(agent, "go")
+    with pytest.raises(ModelBehaviorError) as caught:
+        async for event in result.stream_events():
+            assert event.type != "raw_response_event"
+    assert len(attempts) == 1
+    for failure in (attempts[0], caught.value):
+        assert isinstance(failure, ModelBehaviorError)
+        assert secret not in repr(vars(failure))
+        _assert_secret_absent_from_agents_traceback(failure, secret)
+    assert result.context_wrapper.usage.total_tokens == 24
+    (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    assert span.error and (span.span_data.usage or {}).get("total_tokens") == 24
+    assert secret not in str(span.export())
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["batch", "streamed", "invalid_partial"])
+@pytest.mark.parametrize("status", ["failed", "incomplete"])
+async def test_filtered_any_llm_terminal_usage(
+    monkeypatch: pytest.MonkeyPatch, mode: str, status: Literal["failed", "incomplete"]
+) -> None:
+    secret = "private reply"
+    response = _response(secret)
+    response.status = status
+    assert response.usage is not None
+
+    async def source() -> AsyncIterator[ResponseFailedEvent | ResponseIncompleteEvent]:
+        if status == "failed":
+            yield ResponseFailedEvent(type="response.failed", response=response, sequence_number=0)
+        else:
+            yield ResponseIncompleteEvent(
+                type="response.incomplete", response=response, sequence_number=0
+            )
+
+    data: Any = response
+    if mode == "invalid_partial":
+        data = response.model_dump()
+        del data["output"][0]["id"]
+        data["usage"]["output_tokens_details"]["reasoning_tokens"] = secret
+    else:
+        response.usage.output_tokens_details.reasoning_tokens = secret  # type: ignore[assignment]
+        if mode == "streamed":
+            data = source()
+    provider = FakeAnyLLMProvider(supports_responses=True, responses_response=data)
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(
+        name="a",
+        model=module.AnyLLMModel(model="openai/fake", api="responses"),
+        plugins=[
+            Plugin(
+                name="app.policy",
+                version="1",
+                filter_assistant_text=lambda c, k, p: ("safe",) * len(p),
+            )
+        ],
+    )
+    context = RunContextWrapper(None)
+    with pytest.raises(ModelBehaviorError, match=f"response.{status}"):
+        if mode == "streamed":
+            result = Runner.run_streamed(agent, "go", context=context)
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(agent, "go", context=context)
+    assert context.usage.requests == 1 and context.usage.total_tokens == 24
+    (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    usage = span.span_data.usage
+    assert usage is not None and usage["requests"] == 1 and usage["total_tokens"] == 24
+    assert usage["output_tokens_details"]["reasoning_tokens"] == 0
+    assert secret not in str(span.export())
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("protected,counts", [(True, True), (True, False), (False, True)])
+async def test_any_llm_protects_response_span_usage(
+    monkeypatch: pytest.MonkeyPatch, streamed: bool, protected: bool, counts: bool
+) -> None:
+    secret = "TICKET-42"
+    response = _response(f"Ticket {secret}.")
+    response.usage = (
+        ResponseUsage.model_validate(
+            {
+                "input_tokens": 7,
+                "output_tokens": 4,
+                "total_tokens": 11,
+                "input_tokens_details": {
+                    "cached_tokens": 2,
+                    "cache_write_tokens": 0,
+                    "original": secret,
+                },
+                "output_tokens_details": {"reasoning_tokens": 1, "original": secret},
+            }
+        )
+        if counts
+        else None
+    )
+
+    async def response_stream() -> AsyncIterator[ResponseCompletedEvent]:
+        yield ResponseCompletedEvent(
+            type="response.completed", response=response, sequence_number=0
+        )
+
+    provider = FakeAnyLLMProvider(
+        supports_responses=True, responses_response=response_stream() if streamed else response
+    )
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    policy: Plugin[Any] = Plugin(
+        name="protect",
+        version="1",
+        filter_assistant_text=lambda ctx, kind, parts: tuple(
+            p.replace(secret, "hidden") for p in parts
+        ),
+    )
+    agent = Agent(
+        model_settings=ModelSettings(preserve_raw_usage=True),
+        name="test",
+        model=module.AnyLLMModel(model="openai/fake", api="responses"),
+        plugins=[policy] if protected else [],
+    )
+    config = RunConfig(trace_include_sensitive_data=True)
+    if streamed:
+        result = Runner.run_streamed(agent, "hi", run_config=config)
+        async for _ in result.stream_events():
+            pass
+    else:
+        result = await Runner.run(agent, "hi", run_config=config)
+
+    assert result.final_output == ("Ticket hidden." if protected else f"Ticket {secret}.")
+    assert result.context_wrapper.usage.requests == 1
+    (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    data = span.span_data
+    assert (data.response is None) == protected
+    assert data.usage["requests"] == 1
+    assert data.usage["total_tokens"] == (11 if counts else 0)
+    assert data.usage["input_tokens_details"]["cached_tokens"] == (2 if counts else 0)
+    assert data.usage["output_tokens_details"]["reasoning_tokens"] == (1 if counts else 0)
+    if protected:
+        assert secret not in str(result.raw_responses)
+        assert secret not in str(result.context_wrapper.usage)
+    assert (secret in str(data.usage)) == (not protected)
+    assert (secret in str(span.export())) == (not protected)
 
 
 @pytest.mark.allow_call_model_methods

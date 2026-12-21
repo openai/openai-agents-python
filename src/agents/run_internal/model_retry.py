@@ -8,12 +8,33 @@ from inspect import isawaitable
 from typing import Any, TypeVar
 
 import httpx2
-from openai import APIConnectionError, APITimeoutError, BadRequestError
+from openai import (
+    APIConnectionError,
+    APIError,
+    APITimeoutError,
+    BadRequestError,
+)
 
 from .._httpx_compat import is_legacy_httpx_instance
-from ..exceptions import ModelBehaviorError, ModelTimeoutError
+from ..exceptions import (
+    ModelBehaviorError,
+    ModelTimeoutError,
+    _base_exception_group_exceptions,
+    _detach_data_redacted_error_traceback,
+    _detach_source_exception_traceback,
+    _mark_error_data_redacted,
+    _raise_data_redacted_error,
+    _should_drain_stream_events_before_raising,
+)
 from ..items import ModelResponse, TResponseStreamEvent
 from ..logger import log_model_action_debug, logger
+from ..models._response_terminal import (
+    model_failure_usage,
+    protect_model_output,
+    protect_response_validation,
+    response_error_event_failure_error,
+    validate_response_event,
+)
 from ..models._retry_runtime import (
     get_error_code as _get_error_code,
     get_request_id as _get_request_id,
@@ -23,6 +44,7 @@ from ..models._retry_runtime import (
     provider_managed_retries_disabled,
     websocket_pre_event_retries_disabled,
 )
+from ..models._run_context import ModelAttempt, begin_model_attempt, model_dispatch_check
 from ..retry import (
     ModelRetryAdvice,
     ModelRetryAdviceRequest,
@@ -36,7 +58,7 @@ from ..retry import (
     _evaluate_policy,
     retry_policy_retries_safe_transport_errors,
 )
-from ..usage import RequestUsage, Usage
+from ..usage import RequestUsage, Usage, _usage_token_counts
 from ..util._error_tracing import mark_model_timeout_task
 from .run_cancellation import (
     _create_callback_task,
@@ -76,8 +98,8 @@ _LEGACY_NETWORK_ERROR_TYPE_NAMES = (
 )
 
 
-class _StreamAttemptSkipped(Exception):
-    """The runner declined to start the model stream before provider retry handling applies."""
+class _ModelAttemptSkipped(Exception):
+    """The runner declined to start the model attempt before provider retry handling applies."""
 
     def __init__(self, reason: Exception) -> None:
         super().__init__(reason)
@@ -339,16 +361,22 @@ def _build_request_usage_entry_from_usage(usage: Usage) -> RequestUsage:
 
 
 def apply_retry_attempt_usage(
-    usage: Usage, failed_attempts: int, reported_usage: Mapping[int, Usage] | None = None
+    usage: Usage | None, failed_attempts: int, reported_usage: Mapping[int, Usage] | None = None
 ) -> Usage:
+    """Combine prior attempts with a final report, which a synthetic stream may omit."""
     if failed_attempts <= 0:
-        return usage
+        return usage if usage is not None else Usage()
 
-    successful_entries = usage.request_usage_entries or [
-        _build_request_usage_entry_from_usage(usage)
-    ]
-    usage.requests = max(usage.requests, 1)
-    usage.request_usage_entries = []
+    if usage is None:
+        # The model supplied neither usage nor evidence of a physical request.
+        usage = Usage()
+        successful_entries: list[RequestUsage] = []
+    else:
+        successful_entries = usage.request_usage_entries or [
+            _build_request_usage_entry_from_usage(usage)
+        ]
+        usage.requests = max(usage.requests, 1)
+        usage.request_usage_entries = []
     for attempt in range(1, failed_attempts + 1):
         attempt_usage = reported_usage.get(attempt) if reported_usage else None
         if attempt_usage is None:
@@ -398,6 +426,55 @@ async def _close_async_iterator_quietly(iterator: Any | None) -> None:
         await _close_async_iterator(iterator)
     except Exception as exc:
         log_model_action_debug(logger, "Ignoring retry stream cleanup error", exc)
+
+
+class _FilteredStreamAttempt:
+    """Close the provider iterator in its pulling task before releasing buffered output."""
+
+    def __init__(self, get_stream: GetStreamCallable, report: ModelAttempt) -> None:
+        self.get_stream = get_stream
+        self.report = report
+
+    async def __call__(self) -> AsyncIterator[TResponseStreamEvent]:
+        stream = self.get_stream()
+        exhausted = False
+        try:
+            with protect_response_validation():
+                async for event in stream:
+                    # Custom models can produce completions without going through an adapter.
+                    validate_response_event(event, source="model")
+                    yield event
+                exhausted = True
+        finally:
+            try:
+                await _close_async_iterator(stream)
+            except (Exception, asyncio.CancelledError) as exc:
+                # A failed close vetoes both retry paths, including a pre-output lock.
+                # A close failure only replaces successful exhaustion.
+                self.report.close_failed = True
+                if exhausted:
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    error = ModelBehaviorError("The model stream failed to close.")
+                    _mark_error_data_redacted(error)
+                    _raise_data_redacted_error(error)
+
+
+def _detach_model_tracebacks(error: BaseException) -> None:
+    """Even a failure before the first SDK event can retain a decoded reply in adapter locals."""
+    _detach_data_redacted_error_traceback(error)
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        _detach_source_exception_traceback(current)
+        pending.extend(_base_exception_group_exceptions(current) or ())
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
 
 
 def _get_stream_event_type(event: TResponseStreamEvent) -> str | None:
@@ -631,6 +708,7 @@ async def get_response_with_retry(
     )
 
     while True:
+        report = begin_model_attempt()
         try:
             with (
                 provider_managed_retries_disabled(
@@ -642,17 +720,30 @@ async def get_response_with_retry(
                     )
                 ),
                 websocket_pre_event_retries_disabled(disable_websocket_pre_event_retry),
+                protect_response_validation(),
             ):
                 response = await _await_model_attempt(attempt(), timeout)
+            if report is not None:
+                # Local accounting after a protected success cannot authorize another request.
+                break
             response.usage = apply_retry_attempt_usage(
                 response.usage, request_attempt - 1, reported_usage
             )
             return response
-        except Exception as error:
-            if isinstance(error, ModelBehaviorError) and error._terminal_usage is not None:
-                reported_usage[request_attempt] = error._terminal_usage
-            if _recovery_stopped():
+        except _ModelAttemptSkipped as skipped:
+            raise skipped.reason from None
+        except BaseException as error:
+            usage = model_failure_usage(error)
+            if usage is not None:
+                reported_usage[request_attempt] = usage
+            if not isinstance(error, Exception) or _recovery_stopped():
                 raise
+            if (check := model_dispatch_check()) is not None:
+                check()
+            if report is not None:
+                _detach_model_tracebacks(error)
+                if report.close_failed:
+                    raise
             if (
                 not requires_explicit_retry
                 and _is_conversation_locked_error(error)
@@ -718,6 +809,14 @@ async def get_response_with_retry(
             request_attempt += 1
             policy_attempt += 1
 
+    # A custom model may forward unvalidated counters from a compatible endpoint.
+    # Project both totals and individual entries before adding earlier attempts.
+    with protect_model_output():
+        response.usage = apply_retry_attempt_usage(
+            _usage_token_counts(response.usage), request_attempt - 1, reported_usage
+        )
+    return response
+
 
 async def stream_response_with_retry(
     *,
@@ -751,6 +850,9 @@ async def stream_response_with_retry(
         # An attempt can raise before yielding its first event.
         if failed_retry_attempts_out is not None:
             failed_retry_attempts_out[:] = [request_attempt - 1]
+        report = begin_model_attempt()
+        filtered = _FilteredStreamAttempt(get_stream, report) if report is not None else None
+        open_stream = filtered or get_stream
         emitted_retry_unsafe_event = False
         event: TResponseStreamEvent | None = None
         stream: AsyncIterator[TResponseStreamEvent] | None = None
@@ -774,7 +876,7 @@ async def stream_response_with_retry(
                     provider_managed_retries_disabled(disable_provider_managed_retries),
                     websocket_pre_event_retries_disabled(disable_websocket_pre_event_retry),
                 ):
-                    stream = get_stream()
+                    stream = open_stream()
             else:
                 stream_requests = asyncio.Queue()
                 stream_results = asyncio.Queue()
@@ -784,7 +886,7 @@ async def stream_response_with_retry(
                 ):
                     stream_owner = _create_callback_task(
                         _run_stream_attempt_in_one_task(
-                            get_stream,
+                            open_stream,
                             stream_requests,
                             stream_results,
                         )
@@ -831,7 +933,7 @@ async def stream_response_with_retry(
                                     remaining,
                                     timeout_error_seconds=timeout,
                                 )
-                                return
+                                break
                             if result_kind == "error":
                                 remaining = max(deadline - asyncio.get_running_loop().time(), 0.0)
                                 await _await_model_attempt(
@@ -848,26 +950,28 @@ async def stream_response_with_retry(
                     except StopAsyncIteration:
                         if stream_owner is None:
                             await _close_async_iterator_quietly(stream)
-                        return
+                        break
                     if _stream_event_blocks_retry(event):
                         emitted_retry_unsafe_event = True
                     yield event
             finally:
                 if stream_owner is not None and not stream_owner.done():
                     await _cancel_and_drain_model_attempt_task(stream_owner)
+            # A clean EOF can still lack a valid completion. Save only the
+            # final live report. A hosted tool pause can transfer an earlier
+            # charge to the run owner before this iterator finishes.
+            if report is not None and report.usage is not None and reported_usage is not None:
+                reported_usage[request_attempt] = report.usage
             return
-        except _StreamAttemptSkipped as skipped:
+        except _ModelAttemptSkipped as skipped:
             raise skipped.reason from None
         except BaseException as error:
-            if (
-                reported_usage is not None
-                and isinstance(error, ModelBehaviorError)
-                and error._terminal_usage is not None
-            ):
+            usage = model_failure_usage(error)
+            if reported_usage is not None and usage is not None:
                 # Keep a detached report only if it can be added without masking the error.
                 snapshot = Usage()
                 try:
-                    snapshot.add(error._terminal_usage)
+                    snapshot.add(usage)
                 except (AttributeError, TypeError, ValueError):
                     pass
                 else:
@@ -887,6 +991,31 @@ async def stream_response_with_retry(
                 raise
             if not isinstance(error, Exception) or _recovery_stopped():
                 raise
+            # Account for a failed pull before checking for a stop during close.
+            # A finalizer cannot restore permission to retry or report a stale error.
+            if (check := model_dispatch_check()) is not None:
+                check()
+            if filtered is not None:
+                # The OpenAI SSE reader raises the base APIError for an in-band
+                # error object. Connection and HTTP status exceptions are subclasses.
+                if type(error) is APIError and error.body is not None:
+                    terminal = response_error_event_failure_error("error", None)
+                    if on_failure is not None:
+                        on_failure(terminal)
+                    _raise_data_redacted_error(terminal)
+                # Never replay a buffered turn through the legacy lock retry, or
+                # expose a late provider failure to retry advice after output.
+                if (
+                    emitted_retry_unsafe_event
+                    # A protected adapter can select a failure instead of yielding
+                    # a terminal error event. Neither path permits replay.
+                    or _should_drain_stream_events_before_raising(error)
+                    or filtered.report.close_failed
+                ):
+                    if on_failure is not None:
+                        on_failure(error)
+                    raise
+                _detach_model_tracebacks(error)
             if (
                 not requires_explicit_retry
                 and _is_conversation_locked_error(error)

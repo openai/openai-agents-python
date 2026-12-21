@@ -2361,6 +2361,7 @@ async def _invoke_function_tool_with_metadata(
     arguments: str,
     producer: AbstractContextManager[None] | None = None,
     on_timed_return: Callable[[], None] | None = None,
+    before_invoke: Callable[[], None] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
@@ -2368,6 +2369,8 @@ async def _invoke_function_tool_with_metadata(
     timeout_seconds = function_tool.timeout_seconds
 
     def invoke() -> Awaitable[Any]:
+        if before_invoke is not None:
+            before_invoke()
         return function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
 
     async def invoke_scoped() -> Any:
@@ -2390,8 +2393,14 @@ async def _invoke_function_tool_with_metadata(
             is_sdk_generated_error=_consume_function_tool_default_failure(context),
         )
 
+    async def invoke_timed() -> Any:
+        # Check admission inside the timed task, immediately before the tool starts.
+        return await invoke()
+
     tool_task = (
-        _create_callback_task(invoke_scoped()) if scoped else asyncio.ensure_future(invoke())
+        _create_callback_task(invoke_scoped())
+        if scoped
+        else asyncio.ensure_future(invoke_timed() if before_invoke is not None else invoke())
     )
     try:
         if scoped:

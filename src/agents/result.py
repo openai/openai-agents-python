@@ -4,10 +4,12 @@ import abc
 import asyncio
 import copy
 import weakref
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
+from contextlib import aclosing
 from dataclasses import InitVar, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
+from openai.types.responses import ResponseTextDeltaEvent
 from pydantic import GetCoreSchemaHandler
 from pydantic_core import core_schema
 
@@ -18,10 +20,13 @@ from .exceptions import (
     AgentsException,
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
+    ModelBehaviorError,
     RunErrorDetails,
     _await_data_redacted_error_boundary,
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
+    _mark_error_data_redacted,
+    _prepare_data_redacted_error,
     _raise_data_redacted_error,
     _should_drain_stream_events_before_raising,
 )
@@ -34,6 +39,7 @@ from .items import (
     TResponseInputItem,
 )
 from .logger import log_tool_action_warning, logger
+from .plugins import Plugin
 from .run_context import RunContextWrapper
 from .run_internal.items import (
     NestedHistoryOwnedItemRef,
@@ -43,6 +49,7 @@ from .run_internal.items import (
     resolve_nested_history_owned_item_indexes,
     run_items_to_input_items,
 )
+from .run_internal.plugins import read_text, transform_text
 from .run_internal.run_steps import (
     NextStepInterruption,
     ProcessedResponse,
@@ -720,6 +727,8 @@ class RunResultStreaming(RunResultBase):
     """Filtered items used to build model input between streaming turns."""
 
     # Queues that the background run_loop writes to
+    _text_plugins: tuple[Plugin[Any], ...] = field(default=(), init=False, repr=False)
+    _redact_plugin_cancellation: bool = field(default=False, init=False, repr=False)
     _event_queue: asyncio.Queue[StreamEvent | QueueCompleteSentinel] = field(
         default_factory=asyncio.Queue, repr=False
     )
@@ -734,8 +743,10 @@ class RunResultStreaming(RunResultBase):
     _triggered_input_guardrail_result: InputGuardrailResult | None = field(default=None, repr=False)
     _output_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
     _stored_exception: BaseException | None = field(default=None, repr=False)
-    _tool_error_selected: bool = field(default=False, init=False, repr=False)
-    """A selected tool error owns failure reporting while its input verdict settles."""
+    _selected_failure: Literal["tool", "model", "input_guardrail"] | None = field(
+        default=None, init=False, repr=False
+    )
+    """Keep an admitted failure while the provider and parallel input checks finish."""
     _cancel_mode: Literal["none", "immediate", "after_turn"] = field(default="none", repr=False)
     _last_processed_response: ProcessedResponse | None = field(default=None, repr=False)
     """The last processed model response. This is needed for resuming from interruptions."""
@@ -971,7 +982,7 @@ class RunResultStreaming(RunResultBase):
 
     def _select_tool_error(self) -> None:
         # Selection precedes draining sibling tasks and reporting the stream outcome.
-        self._tool_error_selected = True
+        self._selected_failure = "tool"
 
     def _input_guardrail_tripwire(
         self, result: InputGuardrailResult
@@ -1110,6 +1121,91 @@ class RunResultStreaming(RunResultBase):
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def stream_text(self) -> AsyncGenerator[str, None]:
+        """Yield only output text deltas, through the entry agent's client filters.
+
+        Consume this instead of stream_events() for a text client. Run-wide filters run
+        first, then the starting agent's filters, across the entire stream including
+        handoffs. No raw events, completed items, exceptions or fallback final outputs
+        are yielded. Handle raised exceptions in the app. Client transforms alone leave
+        history, tracing and final_output unchanged. Use Plugin.filter_assistant_text
+        for model output. Neither hook waits for final output guardrails before delivery.
+        """
+        try:
+            async with aclosing(self._stream_text()) as chunks:
+                async for chunk in chunks:
+                    if self._cancel_mode != "immediate":
+                        yield chunk
+        except BaseException as error:
+            if not _is_error_data_redacted(error):
+                raise
+            # The filters and delta iterator may still hold raw provider data.
+            _detach_data_redacted_error_traceback(error)
+            self = cast(Any, None)
+            chunks = cast(Any, None)
+            chunk = cast(Any, None)
+            _raise_data_redacted_error(error)
+
+    async def _stream_text(self) -> AsyncGenerator[str, None]:
+        events = self.stream_events()
+        exhausted = stopped = False
+        reading_events = True
+
+        def interrupt() -> bool:
+            nonlocal stopped
+            if stopped:
+                return False
+            stopped = True
+            if not self.is_complete and self._cancel_mode == "none":
+                self.cancel()
+            # The event consumer must join the producer and release the provider.
+            # Only interrupt a worker suspended in a client filter.
+            return not reading_events
+
+        async def deltas() -> AsyncIterator[str]:
+            nonlocal exhausted, reading_events
+            while not stopped:
+                reading_events = True
+                try:
+                    event = await anext(events, None)
+                finally:
+                    reading_events = False
+                exhausted = event is None
+                if stopped:
+                    raise asyncio.CancelledError
+                if event is None:
+                    return
+                if event.type == "raw_response_event" and isinstance(
+                    event.data, ResponseTextDeltaEvent
+                ):
+                    if not isinstance(event.data.delta, str):
+                        error = ModelBehaviorError("Expected a string in an output text delta.")
+                        _mark_error_data_redacted(error)
+                        raise error
+                    yield event.data.delta
+
+        async def filtered() -> AsyncGenerator[str, None]:
+            nonlocal reading_events
+            reading_events = False
+            try:
+                if stopped:
+                    return
+                async with aclosing(transform_text(deltas(), self._text_plugins)) as chunks:
+                    async for chunk in chunks:
+                        yield chunk
+            finally:
+                if not exhausted:
+                    if not self.is_complete and self._cancel_mode == "none":
+                        self.cancel()
+                    # Drive the same consumer even if a filter never read its input.
+                    reading_events = True
+                    async for _ in events:
+                        pass
+
+        async with aclosing(read_text(filtered(), interrupt)) as output:
+            async for part in output:
+                yield part
+
     async def stream_events(self) -> AsyncIterator[StreamEvent]:
         """Stream deltas for new items as they are generated. We're using the types from the
         OpenAI Responses API, so these are semantic events: each event has a `type` field that
@@ -1164,6 +1260,7 @@ class RunResultStreaming(RunResultBase):
             current_task.add_done_callback(consumer_task_done)
 
         cancelled = False
+        protected_stop: BaseException | None = None
 
         async def wait_for_task(task: asyncio.Task[Any] | None) -> None:
             """Leave child failures to _check_errors and preserve a stop of this reader."""
@@ -1223,6 +1320,10 @@ class RunResultStreaming(RunResultBase):
                     yield item
                 finally:
                     acknowledge_item()
+        except asyncio.CancelledError as error:
+            if not self._redact_plugin_cancellation:
+                raise
+            protected_stop = _prepare_data_redacted_error(error)
         finally:
             if registered_consumer_task is not None:
                 registered_consumer_task.remove_done_callback(consumer_task_done)
@@ -1252,7 +1353,7 @@ class RunResultStreaming(RunResultBase):
                 self._drain_event_queue()
                 self._drain_input_guardrail_queue()
 
-        stored_exception = self._stored_exception
+        stored_exception = protected_stop if protected_stop is not None else self._stored_exception
         if stored_exception is not None:
             self._failure_stage = (
                 None
@@ -1305,7 +1406,7 @@ class RunResultStreaming(RunResultBase):
         # Fetch all the completed guardrail results from the queue and raise if needed
         while not self._input_guardrail_queue.empty():
             guardrail_result = self._input_guardrail_queue.get_nowait()
-            if guardrail_result.output.tripwire_triggered and not self._tool_error_selected:
+            if guardrail_result.output.tripwire_triggered and self._selected_failure is None:
                 tripwire_exc = InputGuardrailTripwireTriggered(guardrail_result)
                 tripwire_exc.run_data = self._create_error_details()
                 self._stored_exception = tripwire_exc
@@ -1325,22 +1426,19 @@ class RunResultStreaming(RunResultBase):
                     self._stored_exception = run_impl_exc
                     self._stored_failure_stage = self._run_loop_failure_stage
 
-        if (
-            not self._tool_error_selected
-            and self._input_guardrails_task
-            and self._input_guardrails_task.done()
-        ):
-            if not self._input_guardrails_task.cancelled():
-                in_guard_exc = self._input_guardrails_task.exception()
-                if isinstance(in_guard_exc, Exception):
-                    if (
-                        isinstance(in_guard_exc, AgentsException)
-                        and in_guard_exc.run_data is None
-                        and not _is_error_data_redacted(in_guard_exc)
-                    ):
-                        in_guard_exc.run_data = self._create_error_details()
-                    self._stored_exception = in_guard_exc
-                    self._stored_failure_stage = "input_guardrail"
+        task = self._input_guardrails_task
+        if task is not None and task.done() and not task.cancelled():
+            # Observe every child failure, even if an earlier decision already won.
+            in_guard_exc = task.exception()
+            if self._selected_failure is None and isinstance(in_guard_exc, Exception):
+                if (
+                    isinstance(in_guard_exc, AgentsException)
+                    and in_guard_exc.run_data is None
+                    and not _is_error_data_redacted(in_guard_exc)
+                ):
+                    in_guard_exc.run_data = self._create_error_details()
+                self._stored_exception = in_guard_exc
+                self._stored_failure_stage = "input_guardrail"
 
     def _request_stop(self, task: asyncio.Task[Any] | None = None) -> None:
         if (work := self._settling) is not None:

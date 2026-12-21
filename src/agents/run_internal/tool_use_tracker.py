@@ -26,6 +26,7 @@ from .run_steps import ProcessedResponse, ToolRunFunction
 
 if TYPE_CHECKING:
     from ..models.interface import Model
+    from ..usage import Usage
 
 __all__ = [
     "AgentToolUseTracker",
@@ -60,6 +61,9 @@ class AgentToolUseTracker:
         self.agent_to_tools: list[tuple[Agent[Any], list[str]]] = []
         # Model instances are tracked by identity for run-scoped resource cleanup.
         self.models: list[Model] = []
+        # Completed provider requests awaiting a continuation. These are not
+        # tool state and must not survive the run or enter its checkpoint.
+        self.deferred_model_usage: dict[object, Usage] = {}
 
     def record_model(self, model: Model) -> None:
         if not any(existing is model for existing in self.models):

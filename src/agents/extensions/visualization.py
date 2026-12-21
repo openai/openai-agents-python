@@ -39,7 +39,7 @@ class _GraphNodeIds:
                 return
             add_node(agent_key, current_agent.name)
 
-            for tool in current_agent.tools:
+            for tool in current_agent._configured_tools():
                 add_node(self.tool_key(tool), tool.name)
             for server in current_agent.mcp_servers:
                 add_node(self.mcp_server_key(server), server.name)
@@ -228,7 +228,7 @@ def _get_all_nodes(
             "fillcolor=lightyellow, width=1.5, height=0.8];"
         )
 
-    for tool in agent.tools:
+    for tool in agent._configured_tools():
         node_id = _escape_label(node_ids.tool(tool))
         name = _escape_label(tool.name)
         parts.append(
@@ -350,7 +350,7 @@ def _get_all_edges(
     if parent is None:
         parts.append(f'"__start__" -> "{agent_id}";')
 
-    for tool in agent.tools:
+    for tool in agent._configured_tools():
         tool_id = _escape_label(node_ids.tool(tool))
         parts.append(f"""
         "{agent_id}" -> "{tool_id}" [style=dotted, penwidth=1.5];

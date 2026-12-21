@@ -60,11 +60,17 @@ COMMON_PATH_HINTS = (
 
 DISCOVERY_EXCLUDE = {
     "examples/run_examples.py",
+    # The release lab takes two wheel paths instead of a prompt.
+    "examples/plugins/turn_note/release_lab.py",
     "examples/sandbox/tutorials/data/dataroom/setup.py",
 }
 
 # Examples that are noisy, require extra credentials, or hang in auto runs.
 DEFAULT_AUTO_SKIP = {
+    # These examples run against separately installed packages. See examples/plugins/README.md.
+    "examples/plugins/combine.py",
+    "examples/plugins/delivery.py",
+    "examples/plugins/provider.py",
     "examples/agent_patterns/llm_as_a_judge.py",
     "examples/hosted_mcp/connectors.py",
     "examples/mcp/git_example/main.py",

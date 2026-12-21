@@ -95,6 +95,17 @@ from .models.openai_responses import (
     OpenAIResponsesWebSocketOptions,
     OpenAIResponsesWSModel,
 )
+from .plugins import (
+    PLUGIN_API_VERSION,
+    ModelPatch,
+    Plugin,
+    PluginConflictError,
+    PluginContext,
+    PluginError,
+    PluginEvent,
+    PluginToolCall,
+    ToolOutcome,
+)
 from .prompts import DynamicPromptFunction, GenerateDynamicPromptData, Prompt
 from .repl import run_demo_loop
 from .responses_websocket_session import ResponsesWebSocketSession, responses_websocket_session
@@ -487,6 +498,15 @@ __all__ = [
     "RunResultStreaming",
     "ResponsesWebSocketSession",
     "RunConfig",
+    "PLUGIN_API_VERSION",
+    "ModelPatch",
+    "Plugin",
+    "PluginConflictError",
+    "PluginContext",
+    "PluginError",
+    "PluginEvent",
+    "PluginToolCall",
+    "ToolOutcome",
     "OutputGuardrailBlockedMessageArgs",
     "OutputGuardrailBlockedMessageFormatter",
     "ToolNameCollisionPolicy",

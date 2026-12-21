@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from openai import AsyncStream
 from openai.types.chat import ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import (
     Choice,
@@ -46,19 +46,32 @@ from openai.types.responses.response_reasoning_text_delta_event import (
 from openai.types.responses.response_reasoning_text_done_event import (
     ResponseReasoningTextDoneEvent,
 )
-from openai.types.responses.response_usage import OutputTokensDetails
 
-from ..exceptions import AgentsException, ModelBehaviorError, UserError
+from ..exceptions import (
+    AgentsException,
+    ModelBehaviorError,
+    UserError,
+    _is_error_data_redacted,
+    _mark_error_data_redacted,
+)
 from ..items import TResponseStreamEvent
 from ..logger import logger
 from ..usage import (
     _attach_raw_usage_snapshot,
-    _cache_write_tokens,
+    _chat_usage_fields,
     _extract_raw_usage_snapshot,
-    _make_input_tokens_details,
     _mark_request_completed_without_usage,
     _response_usage_to_usage,
 )
+from ._response_terminal import (
+    ChatToolCalls,
+    raise_invalid_response,
+    record_provider_usage,
+    response_usage,
+    select_chat_choices,
+    validate_chat_reply,
+)
+from ._run_context import model_text_is_filtered
 from .chatcmpl_helpers import ChatCmplHelpers
 from .fake_id import FAKE_RESPONSES_ID
 from .reasoning_content_replay import _CHAT_COMPLETIONS_REASONING_FIELD_KEY
@@ -266,6 +279,34 @@ class _StreamOutputLayout:
             state
         )
         return list(state.function_calls.values())[function_call_count:]
+
+
+@dataclass
+class _ChatStreamValidation:
+    """Check choice zero before the first converter can buffer its tool calls."""
+
+    calls: ChatToolCalls = field(default_factory=ChatToolCalls)
+    completion_id: str | None = None
+    finish: str | None = None
+
+    def check(self, chunk: ChatCompletionChunk) -> None:
+        choice = validate_chat_reply(chunk, stream_calls=self.calls)
+        if choice is None:
+            return
+        # A usage-only trailer has no selected choice. Never join selected
+        # fragments from two different completions into an executable call.
+        identifier = getattr(chunk, "id", None)
+        if identifier:
+            if self.completion_id is not None and self.completion_id != identifier:
+                raise_invalid_response(chat=True)
+            self.completion_id = identifier
+        if self.finish is not None and (
+            choice.finish_reason not in (None, self.finish)
+            or ChatCmplStreamHandler._delta_has_passthrough_output(choice.delta)
+        ):
+            raise_invalid_response(chat=True)
+        if choice.finish_reason is not None:
+            self.finish = choice.finish_reason
 
 
 class ChatCmplStreamHandler:
@@ -600,18 +641,71 @@ class ChatCmplStreamHandler:
         )
         state.reasoning_item_done = True
 
+    @staticmethod
+    def process_stream(
+        stream: AsyncIterator[ChatCompletionChunk],
+        convert: Callable[
+            [AsyncIterator[ChatCompletionChunk]], AsyncGenerator[TResponseStreamEvent, None]
+        ],
+        *,
+        normalize: Callable[[ChatCompletionChunk], ChatCompletionChunk] | None = None,
+    ) -> AsyncIterator[TResponseStreamEvent]:
+        """Account for raw usage, then validate the normalized choice before buffering."""
+        filtered = model_text_is_filtered()
+        if not filtered and normalize is None:
+            return convert(stream)
+
+        report: Any = None
+        pulling = True
+
+        async def chunks() -> AsyncGenerator[ChatCompletionChunk, None]:
+            nonlocal report, pulling
+            check = _ChatStreamValidation() if filtered else None
+            async for chunk in stream:
+                pulling = False
+                if filtered and (usage := response_usage(chunk)) is not None:
+                    report = usage
+                    record_provider_usage(usage, chat=True)
+                if normalize is not None:
+                    if filtered:
+                        select_chat_choices(chunk, streamed=True, normalize=True)
+                    chunk = normalize(chunk)
+                if check is not None:
+                    check.check(chunk)
+                yield chunk
+                pulling = True
+            pulling = False
+            if check is not None:
+                check.calls.check_complete()
+
+        if not filtered:
+            return convert(chunks())
+
+        async def protected() -> AsyncIterator[TResponseStreamEvent]:
+            async with aclosing(chunks()) as source, aclosing(convert(source)) as events:
+                try:
+                    async for event in events:
+                        yield event
+                except Exception as error:
+                    # Preserve transport and SDK-selected terminal errors.
+                    if pulling or _is_error_data_redacted(error):
+                        raise
+                    raise_invalid_response(report, chat=True)
+
+        return protected()
+
     @classmethod
     async def handle_stream(
         cls,
         response: Response,
-        stream: AsyncStream[ChatCompletionChunk],
+        stream: AsyncIterator[ChatCompletionChunk],
         model: str | None = None,
         strict_feature_validation: bool = False,
         preserve_raw_usage: bool = False,
         raise_on_length_truncation: bool = False,
         require_finish_reason: bool = False,
         recognize_extended_content_filter: bool = False,
-    ) -> AsyncIterator[TResponseStreamEvent]:
+    ) -> AsyncGenerator[TResponseStreamEvent, None]:
         """
         Handle a streaming chat completion response and yield response events.
 
@@ -631,6 +725,7 @@ class ChatCmplStreamHandler:
                 before completion. Enabled for the official OpenAI endpoint only.
             recognize_extended_content_filter: Also recognize colon-suffixed content-filter reasons.
         """
+
         usage: CompletionUsage | None = None
         raw_usage: dict[str, Any] | None = None
         state = StreamingState()
@@ -1203,9 +1298,14 @@ class ChatCmplStreamHandler:
                 _mark_request_completed_without_usage(response)
             if preserve_raw_usage and raw_usage is not None:
                 _attach_raw_usage_snapshot(response, raw_usage)
-            raise ModelBehaviorError(
+            error = ModelBehaviorError(
                 "Chat Completions stream ended before receiving a finish_reason for choice 0."
             )
+            if model_text_is_filtered():
+                if response.usage is not None:
+                    error._terminal_usage = _response_usage_to_usage(response.usage)
+                _mark_error_data_redacted(error)
+            raise error
 
         # A completion truncated before any visible token (finish_reason ==
         # "length") is a token- or reasoning-budget exhaustion, not a policy
@@ -1236,6 +1336,8 @@ class ChatCmplStreamHandler:
             )
             if response.usage is not None:
                 error._terminal_usage = _response_usage_to_usage(response.usage)
+            if model_text_is_filtered():
+                _mark_error_data_redacted(error)
             raise error
 
         cls._finalize_thinking_blocks(state)
@@ -1378,20 +1480,4 @@ class ChatCmplStreamHandler:
         """Convert the streamed provider usage into a Responses usage payload."""
         if usage is None:
             return None
-        return ResponseUsage(
-            input_tokens=usage.prompt_tokens or 0,
-            output_tokens=usage.completion_tokens or 0,
-            total_tokens=usage.total_tokens or 0,
-            output_tokens_details=OutputTokensDetails(
-                reasoning_tokens=usage.completion_tokens_details.reasoning_tokens
-                if usage.completion_tokens_details
-                and usage.completion_tokens_details.reasoning_tokens
-                else 0
-            ),
-            input_tokens_details=_make_input_tokens_details(
-                cached_tokens=usage.prompt_tokens_details.cached_tokens
-                if usage.prompt_tokens_details and usage.prompt_tokens_details.cached_tokens
-                else 0,
-                cache_write_tokens=_cache_write_tokens(usage.prompt_tokens_details),
-            ),
-        )
+        return ResponseUsage(**_chat_usage_fields(usage))

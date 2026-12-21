@@ -9,12 +9,14 @@ from .items import RunItem, TResponseStreamEvent
 
 @dataclass
 class RawResponsesStreamEvent:
-    """Streaming event from the LLM. These are 'raw' events, i.e. they are directly passed through
-    from the LLM.
+    """A model event. Normally the SDK forwards it directly from the model.
+
+    When an assistant text filter is active, the SDK emits only filtered text and
+    refusal deltas and a new completion event after the model stream succeeds.
     """
 
     data: TResponseStreamEvent
-    """The raw responses streaming event from the LLM."""
+    """The original or filtered Responses event."""
 
     type: Literal["raw_response_event"] = "raw_response_event"
     """The type of the event."""

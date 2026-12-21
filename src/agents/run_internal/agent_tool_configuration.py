@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+import inspect
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -8,10 +9,32 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 from ..exceptions import UserError
-from ..tool import Tool
+from ..handoffs import Handoff
+from ..tool import FunctionTool, Tool
+from .run_cancellation import _callback_admission, _raise_if_stopped
 
 if TYPE_CHECKING:
     from ..agent import AgentBase
+    from ..run_context import RunContextWrapper
+
+
+async def check_tool_enabled(
+    item: Tool | Handoff[Any, Any],
+    context: RunContextWrapper[Any],
+    agent: AgentBase[Any],
+    check: Callable[[], None] | None,
+) -> bool:
+    """Use the same admission rules for catalog discovery and execution."""
+    if not isinstance(item, (FunctionTool, Handoff)):
+        return True
+    enabled = item.is_enabled
+    if isinstance(enabled, bool):
+        return enabled
+    # Evaluate inside the scheduled task, after any prior sibling ran.
+    with _callback_admission(check):
+        _raise_if_stopped()
+        result = enabled(context, agent)
+        return bool(await result) if inspect.isawaitable(result) else bool(result)
 
 
 @dataclass(eq=False)
@@ -71,7 +94,7 @@ def agent_tool_configuration_run(agent: AgentBase[Any]) -> Iterator[None]:
             for agent_id, resolution in owner.resolutions.items():
                 active = _resolutions[agent_id]
                 # Preserve changes from failed/cancelled callbacks for surviving runs.
-                _observe_tools(active, tuple(resolution.agent.tools))
+                _observe_tools(active, tuple(resolution.agent._configured_tools()))
                 active.remove(resolution)
                 if not active:
                     del _resolutions[agent_id]
@@ -88,7 +111,7 @@ def register_agent_tool_configuration(agent: AgentBase[Any]) -> None:
         if owner.closed or agent_id in owner.resolutions:
             return
         active = _resolutions.setdefault(agent_id, [])
-        resolution = _ToolResolution(agent, tuple(agent.tools))
+        resolution = _ToolResolution(agent, tuple(agent._configured_tools()))
         active.append(resolution)
         owner.resolutions[agent_id] = resolution
         _observe_tools(active, resolution.initial_tools)
@@ -110,7 +133,7 @@ def assign_agent_tools(agent: AgentBase[Any], tools: list[Tool]) -> None:
 def snapshot_agent_tools(agent: AgentBase[Any]) -> tuple[Tool, ...]:
     """Capture one tool sequence and reject conflicts with overlapping resolution scopes."""
     with _resolution_lock:
-        tools = tuple(agent.tools)
+        tools = tuple(agent._configured_tools())
         active = _resolutions.get(id(agent), [])
         _observe_tools(active, tools)
         conflicted = any(resolution.conflicted for resolution in active)

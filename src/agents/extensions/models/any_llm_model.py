@@ -7,8 +7,9 @@ import inspect
 import json
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping
+from contextlib import ExitStack
 from copy import copy
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 
 from openai import NotGiven, omit
 from openai.types.chat import (
@@ -32,10 +33,21 @@ from ...logger import log_model_action_debug, logger
 from ...model_settings import ModelSettings
 from ...models._openai_retry import get_openai_retry_advice
 from ...models._response_terminal import (
+    check_response_status,
+    close_model_stream,
+    model_failure_usage,
+    protect_model_output,
+    record_provider_usage,
     response_error_event_failure_error,
+    response_event_fields,
     response_terminal_failure_error,
+    response_usage,
+    select_chat_choices,
+    validate_chat_reply,
+    validate_response_event,
 )
 from ...models._retry_runtime import should_disable_provider_managed_retries
+from ...models._run_context import adapter_marker, model_text_is_filtered
 from ...models._trace import (
     model_config_for_trace,
     populate_generation_span,
@@ -60,11 +72,14 @@ from ...tracing.spans import Span
 from ...usage import (
     Usage,
     _attach_raw_usage_snapshot,
+    _chat_usage_fields,
     _extract_raw_usage_snapshot,
     _mark_request_completed_without_usage,
     _raw_usage_snapshot,
     _requests_for_response_without_usage,
     _response_usage_to_usage,
+    _single_response_usage,
+    _token_counts,
     model_usage_to_span_usage,
 )
 from ...util._error_tracing import model_span_errors, record_model_error_on_span
@@ -90,10 +105,14 @@ class InternalChatCompletionMessage(ChatCompletionMessage):
     reasoning: str = ""
 
 
-def _usage_payload(response: Any) -> Any | None:
-    if isinstance(response, Mapping):
-        return response.get("usage")
-    return getattr(response, "usage", None)
+_Reply = TypeVar("_Reply", bound=BaseModel)
+
+
+def _validate_reply(schema: type[_Reply], payload: Any, *, chat: bool) -> _Reply:
+    if model_text_is_filtered() and isinstance(payload, Mapping):
+        if (usage := payload.get("usage")) is not None:
+            payload = {**payload, "usage": _token_counts(usage, chat=chat)}
+    return schema.model_validate(payload)
 
 
 class _AnyLLMResponsesParamsShim:
@@ -438,52 +457,51 @@ class AnyLLMModel(Model):
                 prompt=prompt,
             )
 
-            if getattr(response, "status", None) in {"failed", "incomplete"}:
-                raise response_terminal_failure_error(f"response.{response.status}", response)
+            with protect_model_output(
+                response_usage(response) if model_text_is_filtered() else None
+            ):
+                check_response_status(response)
 
-            if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
-                logger.debug("LLM responded")
-            else:
-                logger.debug(
-                    "LLM resp:\n%s\n",
-                    json.dumps(
-                        [item.model_dump() for item in response.output],
-                        indent=2,
-                        ensure_ascii=False,
+                if (
+                    model_text_is_filtered()
+                    or _debug.DONT_LOG_MODEL_DATA
+                    or _debug.DONT_LOG_TOOL_DATA
+                ):
+                    logger.debug("LLM responded")
+                else:
+                    logger.debug(
+                        "LLM resp:\n%s\n",
+                        json.dumps(
+                            [item.model_dump() for item in response.output],
+                            indent=2,
+                            ensure_ascii=False,
+                        ),
+                    )
+
+                usage = (
+                    _single_response_usage(response.usage)
+                    if response.usage is not None
+                    # The request completed, so it counts even when the provider omits usage.
+                    else Usage(requests=1)
+                )
+
+                span_response.span_data.usage = model_usage_to_span_usage(usage)
+
+                if tracing.include_data():
+                    span_response.span_data.response = response
+                    span_response.span_data.input = input
+
+                return ModelResponse(
+                    output=response.output,
+                    usage=usage,
+                    response_id=response.id,
+                    request_id=adapter_marker(response, "_request_id"),
+                    raw_usage=(
+                        _extract_raw_usage_snapshot(response, fallback=response.usage)
+                        if model_settings.preserve_raw_usage is True
+                        else None
                     ),
                 )
-
-            usage = (
-                Usage(
-                    requests=1,
-                    input_tokens=response.usage.input_tokens or 0,
-                    output_tokens=response.usage.output_tokens or 0,
-                    total_tokens=response.usage.total_tokens or 0,
-                    input_tokens_details=response.usage.input_tokens_details,
-                    output_tokens_details=response.usage.output_tokens_details,
-                )
-                if response.usage is not None
-                # The request completed, so it counts even when the provider omits usage.
-                else Usage(requests=1)
-            )
-
-            span_response.span_data.usage = model_usage_to_span_usage(usage)
-
-            if tracing.include_data():
-                span_response.span_data.response = response
-                span_response.span_data.input = input
-
-            return ModelResponse(
-                output=response.output,
-                usage=usage,
-                response_id=response.id,
-                request_id=getattr(response, "_request_id", None),
-                raw_usage=(
-                    _extract_raw_usage_snapshot(response, fallback=response.usage)
-                    if model_settings.preserve_raw_usage is True
-                    else None
-                ),
-            )
 
     async def _stream_response_via_responses(
         self,
@@ -521,12 +539,13 @@ class AnyLLMModel(Model):
             )
 
             final_response: Response | None = None
-            terminal_failure_error: ModelBehaviorError | None = None
+            terminal_failure_error: Exception | None = None
             yielded_terminal_event = False
             close_stream_in_background = False
             try:
                 async for chunk in stream:
-                    chunk_type = getattr(chunk, "type", None)
+                    validate_response_event(chunk, source="transport")
+                    chunk_type, terminal_response = response_event_fields(chunk)
                     if isinstance(chunk, ResponseCompletedEvent):
                         final_response = chunk.response
                         if model_settings.preserve_raw_usage is True:
@@ -537,7 +556,6 @@ class AnyLLMModel(Model):
                             # usage payload, so tokens are not reported as real zeros.
                             _mark_request_completed_without_usage(final_response)
                     elif chunk_type in {"response.failed", "response.incomplete"}:
-                        terminal_response = getattr(chunk, "response", None)
                         terminal_failure_error = response_terminal_failure_error(
                             cast(str, chunk_type),
                             terminal_response if isinstance(terminal_response, Response) else None,
@@ -580,23 +598,24 @@ class AnyLLMModel(Model):
                                 trace_include_sensitive_data=tracing.include_data(),
                             )
                     yield chunk
+            except Exception as error:
+                terminal_failure_error = error
+                raise
             except asyncio.CancelledError:
                 close_stream_in_background = True
                 self._schedule_async_iterator_close(stream)
                 raise
             finally:
+                # A rejected event can update usage before the runner closes this generator.
+                if (latest := model_failure_usage()) is not None:
+                    span_response.span_data.usage = model_usage_to_span_usage(latest)
                 if not close_stream_in_background:
-                    try:
-                        await self._close_stream_allowing_background_completion(stream)
-                    except Exception as exc:
-                        if yielded_terminal_event:
-                            log_model_action_debug(
-                                logger,
-                                "Ignoring stream cleanup error after terminal event",
-                                exc,
-                            )
-                        else:
-                            raise
+                    await close_model_stream(
+                        self._maybe_aclose(stream),
+                        self._detach_stream_close,
+                        completed=yielded_terminal_event,
+                        failure=terminal_failure_error,
+                    )
 
             if terminal_failure_error is not None:
                 raise terminal_failure_error
@@ -629,6 +648,7 @@ class AnyLLMModel(Model):
                 message="Error getting response",
                 trace_include_sensitive_data=tracing.include_data(),
             ),
+            ExitStack() as output,
         ):
             response = await self._fetch_chat_response(
                 system_instructions=system_instructions,
@@ -642,6 +662,10 @@ class AnyLLMModel(Model):
                 stream=False,
                 prompt=prompt,
             )
+            if model_text_is_filtered():
+                output.enter_context(
+                    protect_model_output(getattr(response, "usage", None), chat=True)
+                )
 
             message: ChatCompletionMessage | None = None
             first_choice: Choice | None = None
@@ -649,7 +673,7 @@ class AnyLLMModel(Model):
                 first_choice = response.choices[0]
                 message = first_choice.message
 
-            if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
+            if model_text_is_filtered() or _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
                 logger.debug("Received model response")
             else:
                 if message is not None:
@@ -662,14 +686,7 @@ class AnyLLMModel(Model):
                     logger.debug("LLM resp had no message. finish_reason: %s", finish_reason)
 
             usage = (
-                Usage(
-                    requests=1,
-                    input_tokens=response.usage.prompt_tokens or 0,
-                    output_tokens=response.usage.completion_tokens or 0,
-                    total_tokens=response.usage.total_tokens or 0,
-                    input_tokens_details=response.usage.prompt_tokens_details,  # type: ignore[arg-type]
-                    output_tokens_details=response.usage.completion_tokens_details,  # type: ignore[arg-type]
-                )
+                Usage(requests=1, **_chat_usage_fields(response.usage))
                 if response.usage is not None
                 # The request completed, so it counts even when the provider omits usage.
                 else Usage(requests=1)
@@ -786,18 +803,32 @@ class AnyLLMModel(Model):
             raw_usage_options: dict[str, Any] = (
                 {"preserve_raw_usage": True} if model_settings.preserve_raw_usage is True else {}
             )
-            try:
-                async for chunk in ChatCmplStreamHandler.handle_stream(
+            failure: Exception | None = None
+
+            def convert(
+                source: AsyncIterator[ChatCompletionChunk],
+            ) -> AsyncGenerator[TResponseStreamEvent, None]:
+                return ChatCmplStreamHandler.handle_stream(
                     response,
-                    cast(
-                        Any,
-                        self._normalize_chat_stream(
-                            stream,
-                            preserve_raw_usage=model_settings.preserve_raw_usage is True,
-                        ),
-                    ),
+                    source,
                     model=self.model,
                     **raw_usage_options,
+                )
+
+            def normalize(chunk: ChatCompletionChunk) -> ChatCompletionChunk:
+                raw_usage = (
+                    _raw_usage_snapshot(response_usage(chunk))
+                    if model_settings.preserve_raw_usage is True
+                    else None
+                )
+                normalized = self._normalize_chat_chunk(chunk)
+                if model_settings.preserve_raw_usage is True:
+                    _attach_raw_usage_snapshot(normalized, raw_usage)
+                return normalized
+
+            try:
+                async for chunk in ChatCmplStreamHandler.process_stream(
+                    stream, convert, normalize=normalize
                 ):
                     # Record terminal state and populate the span before yielding so a consumer
                     # that stops at the completed event still leaves a fully recorded span.
@@ -809,23 +840,21 @@ class AnyLLMModel(Model):
                         )
 
                     yield chunk
+            except Exception as error:
+                failure = error
+                raise
             except asyncio.CancelledError:
                 close_stream_in_background = True
                 self._schedule_async_iterator_close(stream)
                 raise
             finally:
                 if not close_stream_in_background:
-                    try:
-                        await self._close_stream_allowing_background_completion(stream)
-                    except Exception as exc:
-                        if yielded_terminal_event:
-                            log_model_action_debug(
-                                logger,
-                                "Ignoring stream cleanup error after terminal event",
-                                exc,
-                            )
-                        else:
-                            raise
+                    await close_model_stream(
+                        self._maybe_aclose(stream),
+                        self._detach_stream_close,
+                        completed=yielded_terminal_event,
+                        failure=failure,
+                    )
 
     @staticmethod
     def _populate_chat_generation_span(
@@ -912,7 +941,7 @@ class AnyLLMModel(Model):
         record_generation_tools(span, tracing, converted_tools)
         parallel_tool_calls = model_settings.parallel_tool_calls if converted_tools else None
 
-        if _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
+        if model_text_is_filtered() or _debug.DONT_LOG_MODEL_DATA or _debug.DONT_LOG_TOOL_DATA:
             logger.debug("Calling LLM")
         else:
             logger.debug(
@@ -987,18 +1016,25 @@ class AnyLLMModel(Model):
         )
 
         if not stream:
-            raw_usage = (
-                _raw_usage_snapshot(_usage_payload(ret))
-                if model_settings.preserve_raw_usage is True
-                else None
-            )
-            normalized_response = self._normalize_chat_completion_response(ret)
-            if model_settings.preserve_raw_usage is True:
-                _attach_raw_usage_snapshot(
-                    normalized_response,
-                    raw_usage,
+            with protect_model_output(
+                response_usage(ret) if model_text_is_filtered() else None, chat=True
+            ):
+                if model_text_is_filtered():
+                    record_provider_usage(response_usage(ret), chat=True)
+                raw_usage = (
+                    _raw_usage_snapshot(response_usage(ret))
+                    if model_settings.preserve_raw_usage is True
+                    else None
                 )
-            return normalized_response
+                normalized_response = self._normalize_chat_completion_response(ret)
+                if model_text_is_filtered():
+                    validate_chat_reply(normalized_response)
+                if model_settings.preserve_raw_usage is True:
+                    _attach_raw_usage_snapshot(
+                        normalized_response,
+                        raw_usage,
+                    )
+                return normalized_response
 
         response = Response(
             id=FAKE_RESPONSES_ID,
@@ -1132,18 +1168,23 @@ class AnyLLMModel(Model):
         if stream:
             return cast(AsyncIterator[ResponseStreamEvent], response)
 
-        raw_usage = (
-            _raw_usage_snapshot(_usage_payload(response))
-            if model_settings.preserve_raw_usage is True
-            else None
-        )
-        normalized_response = self._normalize_response(response)
-        if model_settings.preserve_raw_usage is True:
-            _attach_raw_usage_snapshot(
-                normalized_response,
-                raw_usage,
+        with protect_model_output(response_usage(response) if model_text_is_filtered() else None):
+            if model_text_is_filtered():
+                record_provider_usage(response_usage(response))
+                if not isinstance(response, Response):
+                    check_response_status(response)
+            raw_usage = (
+                _raw_usage_snapshot(response_usage(response))
+                if model_settings.preserve_raw_usage is True
+                else None
             )
-        return normalized_response
+            normalized_response = self._normalize_response(response)
+            if model_settings.preserve_raw_usage is True:
+                _attach_raw_usage_snapshot(
+                    normalized_response,
+                    raw_usage,
+                )
+            return normalized_response
 
     @staticmethod
     def _split_model_name(model: str) -> tuple[str, str]:
@@ -1265,35 +1306,20 @@ class AnyLLMModel(Model):
                         },
                     }
 
-        return Response.model_validate(payload)
+        return _validate_reply(Response, payload, chat=False)
 
     def _normalize_chat_completion_response(self, response: Any) -> ChatCompletion:
         if isinstance(response, ChatCompletion):
             return response
-        if isinstance(response, BaseModel):
-            return ChatCompletion.model_validate(response.model_dump())
-        return ChatCompletion.model_validate(response)
-
-    async def _normalize_chat_stream(
-        self,
-        stream: AsyncIterator[ChatCompletionChunk],
-        *,
-        preserve_raw_usage: bool = False,
-    ) -> AsyncIterator[ChatCompletionChunk]:
-        async for chunk in stream:
-            raw_usage = _raw_usage_snapshot(_usage_payload(chunk)) if preserve_raw_usage else None
-            normalized_chunk = self._normalize_chat_chunk(chunk)
-            if preserve_raw_usage:
-                _attach_raw_usage_snapshot(
-                    normalized_chunk,
-                    raw_usage,
-                )
-            yield normalized_chunk
+        payload = response.model_dump() if isinstance(response, BaseModel) else response
+        if model_text_is_filtered():
+            select_chat_choices(payload, streamed=False, normalize=True)
+        return _validate_reply(ChatCompletion, payload, chat=True)
 
     def _normalize_chat_chunk(self, chunk: Any) -> ChatCompletionChunk:
         normalized_chunk = chunk
         if not isinstance(normalized_chunk, ChatCompletionChunk):
-            normalized_chunk = ChatCompletionChunk.model_validate(chunk)
+            normalized_chunk = _validate_reply(ChatCompletionChunk, chunk, chat=True)
         if not normalized_chunk.choices:
             return normalized_chunk
 
@@ -1314,7 +1340,7 @@ class AnyLLMModel(Model):
         delta_payload["reasoning"] = reasoning_text
         choices[0]["delta"] = delta_payload
         payload["choices"] = choices
-        return ChatCompletionChunk.model_validate(payload)
+        return _validate_reply(ChatCompletionChunk, payload, chat=True)
 
     @staticmethod
     async def _maybe_aclose(value: Any) -> None:
@@ -1331,21 +1357,6 @@ class AnyLLMModel(Model):
 
     def _schedule_async_iterator_close(self, iterator: Any) -> None:
         self._detach_stream_close(asyncio.ensure_future(self._maybe_aclose(iterator)))
-
-    async def _close_stream_allowing_background_completion(self, iterator: Any) -> None:
-        """Close the provider iterator, letting an in-flight close finish in the background.
-
-        Cancellation can arrive while `aclose()` is already awaiting the provider. Shielding the
-        close and detaching that exact task keeps it running instead of abandoning it half-done,
-        and avoids starting a second close: re-closing a provider iterator is not guaranteed to
-        be safe or idempotent.
-        """
-        close_task = asyncio.ensure_future(self._maybe_aclose(iterator))
-        try:
-            await asyncio.shield(close_task)
-        except asyncio.CancelledError:
-            self._detach_stream_close(close_task)
-            raise
 
     def _detach_stream_close(self, close_task: asyncio.Future[None]) -> None:
         if close_task.done():

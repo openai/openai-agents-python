@@ -32,6 +32,7 @@ from agents import (
     ImageGenerationTool,
     ModelSettings,
     ModelTracing,
+    Plugin,
     ProgrammaticToolCallingTool,
     RunConfig,
     Runner,
@@ -71,6 +72,10 @@ from agents.retry import (
 from agents.testing import ScriptedModel
 from agents.usage import Usage
 from tests.model_test_helpers import get_response_obj
+from tests.test_error_logging_redaction import (
+    _assert_detached_model_error,
+    _assert_secret_absent_from_agents_traceback,
+)
 from tests.test_responses import get_text_message
 from tests.testing_processor import fetch_ordered_spans
 
@@ -3213,6 +3218,337 @@ async def test_stream_response_rejects_response_error_terminal_event(monkeypatch
     assert events[0].type == "error"
     assert events[0].code == "invalid_request_error"
     assert events[0].message == "bad request"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+async def test_websocket_response_error_respects_text_policy(monkeypatch, streamed, filtered):
+    secret = "DEMO-1257"
+    ws = DummyWSConnection([_response_error_frame("server_error", secret, 1)])
+    model = OpenAIResponsesWSModel("demo", cast(Any, DummyWSClient()))
+    monkeypatch.setattr(model, "_open_websocket_connection", AsyncMock(return_value=ws))
+    policy_errors = []
+
+    def policy(context: RetryPolicyContext) -> RetryDecision:
+        policy_errors.append(str(context.error))
+        return RetryDecision(retry=False)
+
+    plugin = Plugin(
+        name="privacy", version="1", filter_assistant_text=lambda ctx, kind, parts: parts
+    )
+    agent = Agent(
+        name="a",
+        model=model,
+        plugins=[plugin] if filtered else [],
+        model_settings=ModelSettings(retry=ModelRetrySettings(max_retries=1, policy=policy)),
+    )
+    with pytest.raises(ResponsesWebSocketError, match="response.error") as caught:
+        if streamed:
+            result = Runner.run_streamed(agent, "go")
+            async for event in result.stream_events():
+                assert event.type == "agent_updated_stream_event"
+        else:
+            await Runner.run(agent, "go")
+
+    error = caught.value
+    assert (secret in str((error, error.payload, error.error_message))) is not filtered
+    assert policy_errors == ([] if streamed else [str(error)])
+    assert len(ws.sent_messages) == 1
+    advice = model.get_retry_advice(
+        ModelRetryAdviceRequest(error=error, attempt=1, stream=streamed)
+    )
+    assert advice is not None and advice.replay_safety == "unsafe" and advice.response_started
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "index,populated", [(0, False), (False, False), (0.0, False), ("0", False), (False, True)]
+)
+async def test_websocket_filtered_usage_before_conversion_of_item_positions(
+    monkeypatch, index, populated
+):
+    from agents.testing import assistant_message, function_call
+
+    writes = []
+
+    @function_tool
+    def write() -> str:
+        writes.append(1)
+        return "receipt"
+
+    payload = get_response_obj(
+        [assistant_message("safe")] if populated else [],
+        usage=Usage(input_tokens=3, output_tokens=4, total_tokens=7),
+    ).model_dump()
+    payload["status"] = "completed"
+    item = function_call("write", {}, call_id="c").model_dump()
+    ws = DummyWSConnection(
+        [
+            json.dumps(
+                {
+                    "type": "response.output_item.done",
+                    "sequence_number": 1,
+                    "output_index": index,
+                    "item": item,
+                }
+            ),
+            json.dumps({"type": "response.completed", "sequence_number": 2, "response": payload}),
+        ]
+    )
+    model = OpenAIResponsesWSModel("demo", cast(Any, DummyWSClient()))
+    monkeypatch.setattr(model, "_open_websocket_connection", AsyncMock(return_value=ws))
+    agent = Agent(
+        name="a",
+        model=model,
+        tools=[write],
+        tool_use_behavior="stop_on_first_tool",
+        plugins=[Plugin(name="test", version="1", filter_assistant_text=lambda c, k, p: p)],
+    )
+    result = Runner.run_streamed(agent, "go")
+    try:
+        if populated or type(index) is int:
+            async for _ in result.stream_events():
+                pass
+            assert result.final_output == ("safe" if populated else "receipt")
+            assert writes == ([] if populated else [1])
+        else:
+            with pytest.raises(ModelBehaviorError):
+                async for event in result.stream_events():
+                    assert event.type != "raw_response_event"
+            assert not writes
+    finally:
+        await model.close()
+    usage = result.context_wrapper.usage
+    assert (usage.requests, usage.total_tokens) == (1, 7)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("status", ["completed", "failed"])
+@pytest.mark.parametrize("amount", [True, "713", 713])
+async def test_websocket_filtered_usage_before_conversion(monkeypatch, streamed, status, amount):
+    from agents import RunContextWrapper
+    from agents.testing import assistant_message
+
+    payload = get_response_obj(
+        [assistant_message("private")], usage=Usage(input_tokens=3, output_tokens=4, total_tokens=7)
+    ).model_dump()
+    payload.update(status=status)
+    payload["usage"]["total_tokens"] = amount
+    ws = DummyWSConnection(
+        [json.dumps({"type": "response." + status, "sequence_number": 1, "response": payload})]
+    )
+    model = OpenAIResponsesWSModel("demo", cast(Any, DummyWSClient()))
+    monkeypatch.setattr(model, "_open_websocket_connection", AsyncMock(return_value=ws))
+    context = RunContextWrapper(None)
+    agent = Agent(
+        name="a",
+        model=model,
+        plugins=[
+            Plugin(
+                name="app.policy",
+                version="1",
+                filter_assistant_text=lambda c, k, p: ("safe",) * len(p),
+            )
+        ],
+    )
+
+    async def run():
+        if streamed:
+            result = Runner.run_streamed(agent, "go", context=context)
+            return "".join([s async for s in result.stream_text()])
+        return (await Runner.run(agent, "go", context=context)).final_output
+
+    try:
+        if status == "completed":
+            assert await run() == "safe"
+        else:
+            with pytest.raises(ModelBehaviorError):
+                await run()
+    finally:
+        await model.close()
+    total = 713 if type(amount) is int else 0
+    usage = context.usage
+    assert (usage.requests, usage.input_tokens, usage.output_tokens, usage.total_tokens) == (
+        1,
+        3,
+        4,
+        total,
+    )
+    (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    assert (span.span_data.usage or {}).get("total_tokens") == total
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("close_mode", ["ok", "dependency", "failure", "caller", "timeout"])
+@pytest.mark.parametrize("error_frame", [False, True])
+async def test_websocket_invalid_discriminator_respects_text_policy(
+    monkeypatch, streamed, close_mode, error_frame
+):
+    from agents import ModelTimeoutError, RunContextWrapper
+
+    secret = "DEMO-1257"
+    frame = {
+        "type": [],
+        "response": {
+            "output": [{"text": secret}],
+            "usage": {"input_tokens": 3, "output_tokens": 4, "total_tokens": 7},
+        },
+    }
+    if error_frame:
+        frame = {"type": "response.error", "error": {"message": secret}}
+    ws = DummyWSConnection([json.dumps(frame)])
+    model = OpenAIResponsesWSModel("demo", cast(Any, DummyWSClient()))
+    monkeypatch.setattr(model, "_open_websocket_connection", AsyncMock(return_value=ws))
+
+    started, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    retries = []
+    if close_mode != "ok":
+
+        async def close():
+            ws.close_calls += 1
+            if close_mode in {"caller", "timeout"}:
+                started.set()
+                await release.wait()
+                done.set()
+                return
+            if close_mode == "dependency":
+                cancelled = asyncio.get_running_loop().create_future()
+                cancelled.cancel()
+                await cancelled
+            raise RuntimeError(secret)
+
+        monkeypatch.setattr(ws, "close", close)
+
+    def retry(ctx: RetryPolicyContext) -> RetryDecision:
+        retries.append(ctx.error)
+        _assert_secret_absent_from_agents_traceback(ctx.error, secret, require_agents_frames=False)
+        return RetryDecision(retry=False)
+
+    agent = Agent(
+        name="a",
+        model=model,
+        plugins=[Plugin(name="app.privacy", version="1", filter_assistant_text=lambda c, k, p: p)],
+        model_settings=ModelSettings(
+            timeout=0.15 if close_mode == "timeout" else None,
+            retry=ModelRetrySettings(max_retries=1, policy=retry),
+        ),
+    )
+    context = RunContextWrapper(None)
+
+    async def run() -> None:
+        if streamed:
+            result = Runner.run_streamed(agent, "go", context=context)
+            async for event in result.stream_events():
+                assert event.type != "raw_response_event"
+        else:
+            await Runner.run(agent, "go", context=context)
+
+    if close_mode == "caller" and streamed:
+        # The reader and background runner have distinct cancellation owners.
+        result = Runner.run_streamed(agent, "go", context=context)
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            result.cancel()
+            async for event in result.stream_events():
+                assert event.type != "raw_response_event"
+        finally:
+            release.set()
+            await asyncio.wait_for(done.wait(), 3)
+        assert len(ws.sent_messages) == ws.close_calls == 1
+        assert not result.raw_responses and not retries and result.failure_stage is None
+        if not error_frame:
+            assert context.usage.requests == 1 and context.usage.total_tokens == 7
+        assert secret not in str([s.export() for s in fetch_ordered_spans()])
+        return
+    try:
+        if close_mode == "caller":
+            task = asyncio.create_task(run())
+            await asyncio.wait_for(started.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await task
+        elif close_mode == "timeout":
+            with pytest.raises(ModelTimeoutError) as caught:
+                await run()
+        else:
+            with pytest.raises(
+                ResponsesWebSocketError if error_frame else ModelBehaviorError,
+                match="response.error" if error_frame else "could not be validated",
+            ) as caught:
+                await run()
+    finally:
+        release.set()
+        if started.is_set():
+            await asyncio.wait_for(done.wait(), 3)
+    if close_mode != "ok":
+        assert retries == []
+    assert len(ws.sent_messages) == ws.close_calls == 1
+    if error_frame:
+        if close_mode not in {"caller", "timeout"}:
+            assert getattr(caught.value, "_openai_agents_ws_replay_safety", None) == "unsafe"
+        assert secret not in str(caught.value)
+    else:
+        assert context.usage.requests == 1 and context.usage.total_tokens == 7
+        (span,) = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+        assert span.span_data.usage["total_tokens"] == 7
+    _assert_detached_model_error(caught.value, secret)
+    assert secret not in str([s.export() for s in fetch_ordered_spans()])
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echo", [True, False])
+async def test_websocket_partial_reply_respects_text_policy(monkeypatch, echo):
+    secret = "DEMO-1257"
+    frames = [
+        json.dumps(
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": 0,
+                "item_id": "msg",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": secret,
+                "logprobs": [],
+            }
+        ),
+    ]
+    # Exhausting the mock instead models a disconnect after a partial reply.
+    if echo:
+        frames.append(json.dumps({"type": "error", "error": {"message": secret}}))
+    ws = DummyWSConnection(frames)
+    model = OpenAIResponsesWSModel("demo", cast(Any, DummyWSClient()))
+    monkeypatch.setattr(model, "_open_websocket_connection", AsyncMock(return_value=ws))
+    policy_errors = []
+
+    def policy(context: RetryPolicyContext) -> RetryDecision:
+        _assert_secret_absent_from_agents_traceback(
+            context.error, secret, require_agents_frames=False
+        )
+        policy_errors.append(str(context.error))
+        return RetryDecision(retry=False)
+
+    plugin = Plugin(
+        name="privacy", version="1", filter_assistant_text=lambda ctx, kind, parts: parts
+    )
+    agent = Agent(
+        name="a",
+        model=model,
+        plugins=[plugin],
+        model_settings=ModelSettings(retry=ModelRetrySettings(max_retries=1, policy=policy)),
+    )
+    with pytest.raises(RuntimeError) as caught:
+        await Runner.run(agent, "go")
+    assert policy_errors == [str(caught.value)]
+    assert secret not in str(caught.value)
+    _assert_secret_absent_from_agents_traceback(caught.value, secret)
 
 
 @pytest.mark.allow_call_model_methods
