@@ -2152,6 +2152,56 @@ async def test_locally_rejected_responses_renewal_keeps_the_last_turn(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("guarded", [False, True])
+async def test_busy_websocket_keeps_the_last_renewal_turn(
+    stream: bool, guarded: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    ws = DummyWSConnection(_done_frames([], _expired(), dict(final, status="completed")))
+
+    async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
+        return ws
+
+    async with AsyncOpenAI(api_key="offline") as client:
+        model = OpenAIResponsesWSModel("offline", client)
+        monkeypatch.setattr(model, "_open_websocket_connection", connect)
+        agent = Agent(
+            name="Worker",
+            model=model,
+            model_settings=ModelSettings(
+                reasoning=Reasoning.model_validate(_NATIVE),
+                extra_args={"timeout": httpx2.Timeout(None, pool=0.0)},
+            ),
+            output_guardrails=[_allow_output] if guarded else [],
+        )
+        try:
+            state = (await Runner.run(agent, "Check", max_turns=2)).to_state()
+            state.add_input([_update()])
+            retry = state
+            async with model._get_ws_request_lock():
+                with pytest.raises(TimeoutError, match="request lock wait"):
+                    if stream:
+                        failed = Runner.run_streamed(agent, state)
+                        async for _ in failed.stream_events():
+                            pass
+                    else:
+                        await Runner.run(agent, state)
+            if stream:
+                retry = await RunState.from_string(agent, failed.to_state().to_string())
+            assert len(ws.sent_messages) == 1
+            assert state.has_remaining_turns and retry.has_remaining_turns
+            done = await _run(agent, retry, stream)
+            assert done.final_output == "Done"
+            assert done.context_wrapper.usage.requests == len(ws.sent_messages) == 2
+            assert ws.sent_messages[-1]["input"].count(_update()) == 1
+            assert not done.to_state().has_remaining_turns
+        finally:
+            await model.close()
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_timed_retry_policy_cannot_spend_a_rejected_renewals_turn() -> None:
     requests: list[dict[str, Any]] = []
 
