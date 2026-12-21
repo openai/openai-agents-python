@@ -4,7 +4,7 @@ import io
 import ipaddress
 import time
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import nullcontext
 from functools import wraps
 from pathlib import Path
@@ -283,6 +283,15 @@ class SandboxSession(BaseSandboxSession):
     def _set_archive_limits(self, limits: SandboxArchiveLimits | None) -> None:
         super()._set_archive_limits(limits)
         self._inner._set_archive_limits(limits)
+
+    async def _delete_file(
+        self,
+        path: Path,
+        *,
+        user: str | User | None,
+        check_read: Callable[[Path], Awaitable[None]],
+    ) -> None:
+        await self._inner._delete_file(path, user=user, check_read=check_read)
 
     def normalize_path(self, path: Path | str, *, for_write: bool = False) -> Path:
         return self._inner.normalize_path(path, for_write=for_write)

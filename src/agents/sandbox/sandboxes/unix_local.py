@@ -25,7 +25,7 @@ import termios
 import time
 import uuid
 from collections import deque
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
@@ -340,9 +340,9 @@ class UnixLocalSandboxSession(BaseSandboxSession):
     Workspace paths and SDK file API guards do not confine arbitrary Linux shell commands.
     Use this backend for trusted local execution or within externally provided isolation.
 
-    User-scoped listing and writing require sudo access to a system python3 and its standard
-    library. These operations run a trusted file worker in Python isolated mode, independently
-    of the application's interpreter or virtual environment.
+    User-scoped listing, writing, renaming, comparison and symlink removal require sudo access
+    to a system python3 and its standard library. These operations run a trusted file worker
+    in Python isolated mode, independently of the application's interpreter or virtual environment.
     """
 
     state: UnixLocalSandboxSessionState
@@ -1431,18 +1431,92 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         recursive: bool = False,
         user: str | User | None = None,
     ) -> None:
-        if user is not None:
-            normalized = await self._check_rm_with_exec(path, recursive=recursive, user=user)
-        else:
-            normalized = self.normalize_path(path, for_write=True)
+        """Remove a file or directory, unlinking workspace symlinks without deleting their targets.
+
+        Both the entry and its target must pass the existing path checks. Symlink entries
+        outside the workspace are rejected, even in writable extra path grants.
+        """
+        # Keep the target checks, but pass the named entry to descriptor-relative removal.
+        target = self.normalize_path(path, for_write=True)
+        normalized = self._normalize_entry_path(Path(path), for_write=True)
+        await self._rm_entry(normalized, target, recursive=recursive, user=user)
+
+    async def _delete_file(
+        self,
+        path: Path,
+        *,
+        user: str | User | None,
+        check_read: Callable[[Path], Awaitable[None]],
+    ) -> None:
+        entry = self._normalize_entry_path(path)
         try:
-            if recursive:
+            # Keep the parent open through both awaits so its inode cannot be reused.
+            with self._files.parent(entry) as (parent_fd, name):
+                expected = self._files.entry_identity(parent_fd, name)
+                await check_read(self.normalize_path(entry))
+                target = self.normalize_path(entry, for_write=True)
+                await self._rm_entry(entry, target, recursive=False, user=user, expected=expected)
+        except FileNotFoundError as exc:
+            raise WorkspaceReadNotFoundError(path=path, cause=exc) from exc
+        except OSError as exc:
+            raise WorkspaceArchiveReadError(path=path, cause=exc) from exc
+
+    async def _rm_entry(
+        self,
+        normalized: Path,
+        target: Path,
+        *,
+        recursive: bool,
+        user: str | User | None,
+        expected: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        self._files.authorize(target, for_write=True)
+        try:
+            is_link = self._files.is_workspace_symlink(normalized)
+            dangling = (
+                user is not None and is_link and not self._files.symlink_target_exists(target)
+            )
+        except OSError as e:
+            raise WorkspaceArchiveWriteError(path=normalized, cause=e) from e
+        if not is_link and normalized != target:
+            raise WorkspaceArchiveWriteError(
+                path=normalized, context={"reason": "removal_path_changed"}
+            )
+        if user is not None:
+            if not dangling:
+                checked = await self._check_rm_with_exec(target, recursive=recursive, user=user)
+                if checked != target:
+                    raise WorkspaceArchiveWriteError(
+                        path=normalized, context={"reason": "removal_path_changed"}
+                    )
+            if is_link:
+                try:
+                    result = await self._run_file_operation_as_user(
+                        "unlink",
+                        normalized,
+                        user=user,
+                        payload=json.dumps((recursive, expected)).encode(),
+                    )
+                except OSError as e:
+                    raise WorkspaceArchiveWriteError(path=normalized, cause=e) from e
+                if result.returncode:
+                    raise WorkspaceArchiveWriteError(
+                        path=normalized,
+                        context={"operation": "unlink", "exit_code": result.returncode},
+                    )
+                return
+        try:
+            if expected is not None:
+                self._files.unlink(normalized, expected)
+            elif recursive:
                 await run_blocking_workspace_io(partial(self._files.rm, normalized, recursive=True))
             else:
                 self._files.rm(normalized, recursive=False)
         except FileNotFoundError as e:
             if recursive:
                 return
+            if expected is not None:
+                raise WorkspaceArchiveWriteError(path=normalized, cause=e) from e
             raise ExecNonZeroError(
                 ExecResult(stdout=b"", stderr=str(e).encode("utf-8"), exit_code=1),
                 command=("rm", "-rf" if recursive else "--", str(normalized)),
@@ -1583,7 +1657,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             ) from e
 
     def _normalize_entry_path(self, path: Path | str, *, for_write: bool = False) -> Path:
-        # Resolve and authorize the parent without following the leaf that rename/stat owns.
+        # Resolve and authorize the parent without following the leaf that the operation owns.
         self._files.configure(self.state.manifest)
         lexical = Path(path)
         if not lexical.is_absolute():
@@ -1691,14 +1765,16 @@ class UnixLocalSandboxSession(BaseSandboxSession):
 
     async def _run_file_operation_as_user(
         self,
-        operation: Literal["ls", "write", "write_new", "write_new_private", "rename", "same_file"],
+        operation: Literal[
+            "ls", "write", "write_new", "write_new_private", "rename", "same_file", "unlink"
+        ],
         path: Path,
         *more_paths: Path,
         user: str | User,
         payload: bytes = b"",
     ) -> subprocess.CompletedProcess[bytes]:
         # Authorization is synchronous and captured for this operation before dispatch.
-        for_write = operation in ("write", "write_new", "write_new_private", "rename")
+        for_write = operation in ("write", "write_new", "write_new_private", "rename", "unlink")
         paths = [self._files.authorize(each, for_write=for_write) for each in (path, *more_paths)]
         command = self._prepare_exec_command(
             "python3",
