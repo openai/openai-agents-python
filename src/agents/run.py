@@ -194,7 +194,7 @@ from .run_internal.tool_use_tracker import (
 from .run_state import RunState
 from .sandbox.memory.rollouts import terminal_metadata_for_exception
 from .sandbox.runtime import SandboxRuntime
-from .tool import dispose_resolved_computers
+from .tool import _computer_run_scope, _dispose_run_computers
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import (
     Span,
@@ -621,6 +621,12 @@ class AgentRunner:
                         if isinstance(input, RunState) and input._current_agent is not None
                         else starting_agent
                     )
+
+                    async def run_body() -> RunResult:
+                        # The response owner can run this body in a separate task.
+                        async with contextlib.AsyncExitStack() as resources:
+                            return await self._run_impl(starting_agent, input, resources, **kwargs)
+
                     with (
                         agent_tool_configuration_run(configuration_agent),
                         input_guardrail_tool_gate_scope(
@@ -629,7 +635,7 @@ class AgentRunner:
                     ):
                         return await _run_with_response_owner(
                             input if isinstance(input, RunState) else None,
-                            lambda: self._run_impl(starting_agent, input, **kwargs),
+                            run_body,
                         )
                 except BaseException as error:
                     failed = True
@@ -659,6 +665,7 @@ class AgentRunner:
         self,
         starting_agent: Agent[TContext],
         input: str | list[TResponseInputItem] | RunState[TContext],
+        resources: contextlib.AsyncExitStack,
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResult:
         context = kwargs.get("context")
@@ -719,6 +726,7 @@ class AgentRunner:
                 run_state=run_state,
                 context=context,
             )
+            await resources.enter_async_context(_computer_run_scope(context_wrapper))
             context_wrapper._resolve_function_approval_owners(starting_agent)
             context = context_wrapper.context
 
@@ -737,6 +745,7 @@ class AgentRunner:
                 auto_previous_response_id=auto_previous_response_id,
             )
             context_wrapper = ensure_context_wrapper(context)
+            await resources.enter_async_context(_computer_run_scope(context_wrapper))
             context_wrapper._resolve_function_approval_owners(starting_agent)
             context = context_wrapper.context
             set_agent_tool_state_scope(context_wrapper, uuid4().hex)
@@ -2578,7 +2587,7 @@ class AgentRunner:
                             try:
                                 await _run_cleanup(
                                     "protected",
-                                    dispose_resolved_computers,
+                                    _dispose_run_computers,
                                     run_context=context_wrapper,
                                 )
                             except Exception as error:
@@ -2995,6 +3004,7 @@ class AgentRunner:
                 sandbox_runtime.apply_result_metadata(streamed_result)
 
         # Kick off the actual agent loop in the background and return the streamed result object.
+        @_computer_run_scope(context_wrapper)
         async def run_loop_impl() -> None:
             configuration_agent = (
                 run_state._current_agent

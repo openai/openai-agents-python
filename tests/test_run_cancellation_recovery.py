@@ -15,6 +15,7 @@ from agents import (
     Agent,
     ComputerProvider,
     ComputerTool,
+    ComputerToolCustomDataContext,
     CustomTool,
     FunctionTool,
     MCPToolCancellationError,
@@ -880,9 +881,16 @@ async def test_checkout_keeps_the_provider_across_runs(retry: str) -> None:
         def click(self, *args: Any, **kwargs: Any) -> None:
             if self.closed:
                 raise UserError("Terminal already closed")
+            clicked.append(self)
             events.append("clicked")
             if retry == "blocked":
                 raise asyncio.CancelledError
+
+    clicked: list[Terminal] = []
+    observed: list[Any] = []
+
+    def record_terminal(data: ComputerToolCustomDataContext) -> None:
+        observed.append(data.tool.computer)
 
     def create(**kwargs: Any) -> Terminal:
         events.append("opened")
@@ -896,7 +904,12 @@ async def test_checkout_keeps_the_provider_across_runs(retry: str) -> None:
 
     model, agent, state, _ = await _make_after_turn_state(auto_previous_response_id=True)
     state.add_input("Submit")
-    agent.tools.append(ComputerTool(computer=ComputerProvider(create=create, dispose=dispose)))
+    agent.tools.append(
+        ComputerTool(
+            computer=ComputerProvider(create=create, dispose=dispose),
+            custom_data_extractor=record_terminal,
+        )
+    )
     model.extend([[_checkout()], [assistant_message("done")]])
     if retry == "blocked":
         with pytest.raises(asyncio.CancelledError):
@@ -933,6 +946,7 @@ async def test_checkout_keeps_the_provider_across_runs(retry: str) -> None:
     else:
         assert (await Runner.run(agent, state)).final_output == "done"
     assert events == ["opened", "closed", "opened", "clicked", "closed"]
+    assert observed == clicked
 
 
 @pytest.mark.asyncio
