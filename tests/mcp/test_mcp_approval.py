@@ -1969,7 +1969,7 @@ async def test_strict_mcp_approval_and_resume_use_server_arguments():
     saved = round_trip.to_json()
     assert saved["$schemaVersion"] == "1.28"
     assert saved["model_responses"][0]["omitted_mcp_arguments"]["0"] == {"limit": None}
-    with pytest.raises(UserError, match="omission schema version"):
+    with pytest.raises(UserError, match="response metadata schema version"):
         await RunState.from_json(agent, {**saved, "$schemaVersion": "1.27"})
     call = saved["model_responses"][0]["output"][0]
     assert json.loads(call["arguments"]) == {"limit": None}
