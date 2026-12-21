@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 from typing import Any
 
 from ..logger import log_model_action_warning, logger
 from ..models.interface import ModelProvider
+from ..plugins import _normalize_plugins
 from ..run_config import RunConfig, _coerce_run_config
 
 
@@ -16,6 +18,10 @@ def _normalize_run_config_for_runner(
         isinstance(value, dict) and "model_provider" not in value
     )
     run_config = RunConfig() if value is None else _coerce_run_config(value)
+    if isinstance(value, RunConfig):
+        # Capture even an empty selection before a caller can reuse this config for another run.
+        run_config = copy.copy(run_config)
+        run_config.plugins = _normalize_plugins(run_config.plugins)
     return run_config, owns_model_provider
 
 

@@ -44,7 +44,7 @@ _T = TypeVar("_T")
 
 
 class _StreamResponse:
-    """Join a delegated stream or the portion of a retry settling a saved response.
+    """Join an owned stream or the portion of a retry settling a saved response.
 
     A save can itself report cancellation. The reader needs to observe that outcome
     even if the run task succeeded. Leave the wrapper alive to deliver both.
@@ -60,6 +60,8 @@ class _StreamResponse:
         if parent is not None:
             self._worker = _Owner("stream_worker", saves=parent.saves)
             self._worker.delegation = parent.delegation
+        elif permit is None:
+            self._worker = _Owner("stream_worker", saves="ordinary")
 
     @property
     def delegated(self) -> bool:
@@ -71,9 +73,9 @@ class _StreamResponse:
 
     @property
     def active(self) -> bool:
-        return self._parent is not None or (
-            self._permit is not None and (not self._permit.done() or self._permit.cancelled())
-        )
+        if self._permit is None:
+            return self._worker is not None
+        return not self._permit.done() or self._permit.cancelled()
 
     def cancel(self, result: RunResultStreaming) -> None:
         if self._parent is not None and self._parent.cancelled:
@@ -186,21 +188,32 @@ class _ResponseOwner(_Owner):
 
 
 def _run_with_response_owner(
-    state: RunState | None, work: Callable[[], Awaitable[_T]]
+    state: RunState | None, work: Callable[[], Awaitable[_T]], *, plugins: bool = False
 ) -> Awaitable[_T]:
     """Keep the whole run in one task so later turns inherit ContextVar changes."""
+    if plugins and not _in_run_scope():
+        # Plugin callbacks need the run's stop decision even after a saved response settles.
+        return _run_in_scope(work, _Owner("callback", saves="ordinary"))
     if state is not None and not _in_run_scope() and state._owes_response_work():
         return _run_in_scope(work, _ResponseOwner(state, None))
     return work()
 
 
 def _stream_loop(
-    state: RunState | None, stream: RunResultStreaming, work: Callable[[], Awaitable[None]]
+    state: RunState | None,
+    stream: RunResultStreaming,
+    work: Callable[[], Awaitable[None]],
+    *,
+    plugins: bool = False,
 ) -> Callable[[], Awaitable[None]]:
     """Capture an explicit agent tool dispatch before masking the caller's run scope."""
     parent = _current_owner()
     if parent is not None and parent.role == "primary" and parent.delegation is not None:
         stream._stream_work = response = _StreamResponse(parent=parent)
+        return lambda: response.run(work)
+    if plugins:
+        # cancel() must revoke callbacks immediately, before the worker next yields.
+        stream._stream_work = response = _StreamResponse()
         return lambda: response.run(work)
     if state is not None and state._owes_response_work():
         recovery = _ResponseOwner(state, stream)

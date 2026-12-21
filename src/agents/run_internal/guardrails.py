@@ -44,6 +44,9 @@ __all__ = [
 class _InputGuardrailToolGate:
     should_cancel: Callable[[], bool] | None = None
     rejection: InputGuardrailResult | None = None
+    failure: Exception | None = None
+    stop_on_failure: bool = False
+    request_stopped: bool = False
     task: asyncio.Task[Any] | None = None
     awaited_parent: _InputGuardrailToolGate | None = None
     enclosing: _InputGuardrailToolGate | None = None
@@ -58,10 +61,13 @@ _agent_tool_parent: ContextVar[_InputGuardrailToolGate | None] = ContextVar(
 )
 
 
-def track_input_guardrail_task(task: asyncio.Task[Any]) -> None:
+def track_input_guardrail_task(
+    task: asyncio.Task[Any],
+) -> _InputGuardrailToolGate | None:
     gate = _input_guardrail_tool_gate.get()
     if gate is not None:
         gate.task = task
+    return gate
 
 
 @asynccontextmanager
@@ -116,9 +122,23 @@ def _reject_input_guardrail_tools(result: InputGuardrailResult) -> None:
         if gate.should_cancel is not None and not gate.should_cancel():
             return
         gate.rejection = result
-        _close_tool_results()
-        for cancel in tuple(gate.cancel_tools):
-            cancel()
+        _revoke_work(gate)
+
+
+def _select_input_failure(error: Exception) -> None:
+    # Select before the coordinator awaits sibling cleanup. Only the coordinator
+    # reports the app's exception; callbacks merely stop their work.
+    gate = _input_guardrail_tool_gate.get()
+    if gate is not None and gate.task is asyncio.current_task() and gate.failure is None:
+        gate.failure = error
+        if gate.stop_on_failure:
+            _revoke_work(gate)
+
+
+def _revoke_work(gate: _InputGuardrailToolGate) -> None:
+    _close_tool_results()
+    for cancel in tuple(gate.cancel_tools):
+        cancel()
 
 
 def input_guardrail_rejection(*, enclosing_only: bool = False) -> InputGuardrailResult | None:
@@ -131,8 +151,15 @@ def input_guardrail_rejection(*, enclosing_only: bool = False) -> InputGuardrail
 
 
 def raise_if_input_guardrail_rejected(*, enclosing_only: bool = False) -> None:
-    if (rejection := input_guardrail_rejection(enclosing_only=enclosing_only)) is not None:
-        raise InputGuardrailTripwireTriggered(rejection)
+    gate = _input_guardrail_tool_gate.get()
+    if enclosing_only and gate is not None:
+        gate = gate.enclosing
+    while gate is not None:
+        if gate.rejection is not None:
+            raise InputGuardrailTripwireTriggered(gate.rejection)
+        if gate.stop_on_failure and gate.failure is not None:
+            raise asyncio.CancelledError
+        gate = gate.enclosing
 
 
 @contextmanager
@@ -233,7 +260,9 @@ async def run_input_guardrails_with_queue(
         for done in asyncio.as_completed(guardrail_tasks):
             try:
                 result = await done
-            except Exception:
+            except Exception as error:
+                if not streamed_result._tool_error_selected:
+                    _select_input_failure(error)
                 # Report completed siblings without queuing a tripwire that could mask the error.
                 record_completed_siblings()
                 raise
@@ -280,7 +309,16 @@ async def run_input_guardrails_with_queue(
             and not streamed_result.is_complete
             and not streamed_result._tool_error_selected
         ):
-            if streamed_result.run_loop_task and not streamed_result.run_loop_task.done():
+            gate = streamed_result._input_gate
+            if (
+                streamed_result.run_loop_task
+                and not streamed_result.run_loop_task.done()
+                and (gate is None or not gate.request_stopped)
+            ):
+                # The request watcher can already be closing the provider. This fallback
+                # owns the stop only when no active subscriber interrupted it earlier.
+                if gate is not None:
+                    gate.request_stopped = True
                 streamed_result._request_stop(streamed_result.run_loop_task)
             streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
         raise
@@ -315,7 +353,8 @@ async def run_input_guardrails(
         for done in asyncio.as_completed(guardrail_tasks):
             try:
                 result = await done
-            except Exception:
+            except Exception as error:
+                _select_input_failure(error)
                 for sibling in _unreported_guardrail_results(guardrail_tasks, guardrail_results):
                     record(sibling)
                 raise

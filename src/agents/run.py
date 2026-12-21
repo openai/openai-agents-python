@@ -120,6 +120,7 @@ from .run_internal.model_provider_lifecycle import (
     _normalize_run_config_for_runner,
 )
 from .run_internal.oai_conversation import OpenAIServerConversationTracker
+from .run_internal.plugins import compose_hooks, uses_plugins
 from .run_internal.prompt_cache_key import PromptCacheKeyResolver
 from .run_internal.resume_progress import (
     _begin_ordinary_turn,
@@ -630,6 +631,7 @@ class AgentRunner:
                         return await _run_with_response_owner(
                             input if isinstance(input, RunState) else None,
                             lambda: self._run_impl(starting_agent, input, **kwargs),
+                            plugins=uses_plugins(configuration_agent, run_config),
                         )
                 except BaseException as error:
                     failed = True
@@ -672,6 +674,7 @@ class AgentRunner:
         session = kwargs.get("session")
 
         run_config = cast(RunConfig, run_config)
+        hooks = compose_hooks(hooks, run_config.plugins)
 
         is_resumed_state = isinstance(input, RunState)
         run_state: RunState[TContext] | None = (
@@ -1097,7 +1100,7 @@ class AgentRunner:
                         run_state = cast(RunState[TContext] | None, run_state)
                     resuming_turn = is_resumed_state
                     all_input_guardrails = (
-                        starting_agent.input_guardrails + (run_config.input_guardrails or [])
+                        starting_agent.input_guardrails + run_config._input_guardrails
                         if current_turn == 0 and not resuming_turn
                         else []
                     )
@@ -1391,7 +1394,7 @@ class AgentRunner:
                                 try:
                                     await run_output_guardrails(
                                         current_agent.output_guardrails
-                                        + (run_config.output_guardrails or []),
+                                        + run_config._output_guardrails,
                                         current_agent,
                                         turn_result.next_step.output,
                                         context_wrapper,
@@ -1590,7 +1593,7 @@ class AgentRunner:
                         pending_input = run_state.pending_input
                         if pending_input:
                             pending_guardrails = current_agent.input_guardrails + (
-                                run_config.input_guardrails or []
+                                run_config._input_guardrails
                             )
                             try:
                                 await run_input_guardrails(
@@ -1839,6 +1842,7 @@ class AgentRunner:
                                 preserve_tool_task_cancellation(
                                     run_single_turn(
                                         bindings=current_bindings,
+                                        current_turn=current_turn,
                                         original_input=original_input,
                                         generated_items=items_for_model,
                                         hooks=hooks,
@@ -1877,7 +1881,9 @@ class AgentRunner:
                                         input_guardrail_results,
                                     )
                                 )
-                                track_input_guardrail_task(guardrail_task)
+                                gate = track_input_guardrail_task(guardrail_task)
+                                if gate is not None:
+                                    gate.stop_on_failure = bool(run_config.plugins)
                                 guardrail_model_future = asyncio.gather(guardrail_task, model_task)
                                 guardrail_model_future.add_done_callback(_consume_future_exception)
                                 parent_cancelled = False
@@ -1925,6 +1931,18 @@ class AgentRunner:
                                     raise
                                 except BaseException as error:
                                     try:
+                                        if (
+                                            isinstance(error, asyncio.CancelledError)
+                                            and gate is not None
+                                            and gate.stop_on_failure
+                                            and gate.failure is not None
+                                            and not tool_error_selected
+                                            and not parent_cancelled
+                                        ):
+                                            # The stopped model may return before the input
+                                            # coordinator finishes draining its siblings.
+                                            await asyncio.wait((guardrail_task,))
+                                            raise gate.failure
                                         if tool_error_selected and not parent_cancelled:
                                             # Finish the selected failure's cleanup first so
                                             # publication has collected any completed outputs.
@@ -1958,6 +1976,7 @@ class AgentRunner:
                         else:
                             turn_result = await run_single_turn(
                                 bindings=current_bindings,
+                                current_turn=current_turn,
                                 original_input=original_input,
                                 generated_items=items_for_model,
                                 hooks=hooks,
@@ -2177,8 +2196,7 @@ class AgentRunner:
                             output_guardrail_result_start = len(output_guardrail_results)
                             try:
                                 await run_output_guardrails(
-                                    current_agent.output_guardrails
-                                    + (run_config.output_guardrails or []),
+                                    current_agent.output_guardrails + run_config._output_guardrails,
                                     current_agent,
                                     turn_result.next_step.output,
                                     context_wrapper,
@@ -2755,6 +2773,7 @@ class AgentRunner:
             else contextlib.nullcontext(),
         ):
             # Handle RunState input
+            hooks = compose_hooks(hooks, run_config.plugins)
             is_resumed_state = isinstance(input, RunState)
             run_state: RunState[TContext] | None = None
             input_for_result: str | list[TResponseInputItem]
@@ -2913,6 +2932,7 @@ class AgentRunner:
                 else ""
             )
             streamed_result = RunResultStreaming(
+                _plugins=tuple(run_config.plugins),
                 input=copy_input_items(streamed_input),
                 # When resuming from RunState, use session_items from state.
                 # primeFromState will mark items as sent so prepareInput skips them.
@@ -2968,7 +2988,7 @@ class AgentRunner:
             )
             # A stream can be cancelled before its background task starts.
             streamed_result._initial_input_guardrails_pending = not is_resumed_state and bool(
-                starting_agent.input_guardrails or run_config.input_guardrails
+                starting_agent.input_guardrails or run_config._input_guardrails
             )
             streamed_result._model_input_items = (
                 list(run_state._generated_items) if run_state is not None else []
@@ -3040,7 +3060,10 @@ class AgentRunner:
 
         # Keep the outer task frame inside the boundary so it cannot retain run payloads.
         run_body = _stream_loop(
-            run_state if is_resumed_state else None, streamed_result, run_loop_impl
+            run_state if is_resumed_state else None,
+            streamed_result,
+            run_loop_impl,
+            plugins=uses_plugins(schema_agent, run_config),
         )
         with _IndependentRunnerScope():
             streamed_result.run_loop_task = asyncio.create_task(

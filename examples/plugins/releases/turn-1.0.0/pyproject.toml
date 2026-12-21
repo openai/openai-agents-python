@@ -1,0 +1,15 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "northstar-turn"
+version = "1.0.0"
+description = "Append instructions to one model turn."
+requires-python = ">=3.10"
+dependencies = ["openai-agents>=0.28.0,<0.29"]
+license = "MIT"
+keywords = ["openai-agents-plugin"]
+
+[project.entry-points."openai.agents.plugins.v1"]
+"northstar-turn" = "northstar_turn:turn_instruction"

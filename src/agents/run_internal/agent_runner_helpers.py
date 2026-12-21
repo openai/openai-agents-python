@@ -309,11 +309,15 @@ def validate_session_conversation_settings(
 ) -> None:
     if conversation_id is None and previous_response_id is None and not auto_previous_response_id:
         return
-    if run_config.run_handoff_input_guardrails and run_config.call_model_input_filter is not None:
+    if run_config.run_handoff_input_guardrails and (
+        run_config.call_model_input_filter is not None
+        or any(plugin.before_model is not None for plugin in run_config.plugins)
+    ):
         raise UserError(
             "run_handoff_input_guardrails cannot be combined with call_model_input_filter "
+            "or a before_model plugin "
             "and server-managed conversations. Earlier filtered inputs cannot be reconstructed. "
-            "Use client-managed history or omit call_model_input_filter."
+            "Use client-managed history or omit all model input filters."
         )
     if session is None:
         return
@@ -334,7 +338,7 @@ def validate_output_guardrails_with_server_managed_conversation(
     """Reject an output-guardrail run whose rejected history cannot be locally replaced."""
     if conversation_id is None and previous_response_id is None and not auto_previous_response_id:
         return
-    if not agent.output_guardrails and not run_config.output_guardrails:
+    if not agent.output_guardrails and not run_config._output_guardrails:
         return
     if isinstance(get_model(agent, run_config), OpenAIChatCompletionsModel):
         # Chat Completions owns its released warn-and-ignore or strict rejection behavior.

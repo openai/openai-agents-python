@@ -2354,6 +2354,55 @@ class _FunctionToolInvocationResult:
     is_sdk_generated_error: bool = False
 
 
+def _forwarded_tool_output(value: Any) -> Any:
+    """Detach typed JSON containers without copying opaque leaves or running validators."""
+    if type(value) is dict:
+        return {key: _forwarded_tool_output(item) for key, item in value.items()}
+    if type(value) is list:
+        return [_forwarded_tool_output(item) for item in value]
+    return value
+
+
+async def _invoke_with_plugins(
+    wrap: Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]],
+    invoke: Callable[[], Awaitable[Any]],
+    context: ToolContext[Any],
+    function_tool: FunctionTool,
+) -> Any:
+    original: Any = object()
+    forwarded: Any = original
+
+    async def call_handler() -> Any:
+        nonlocal original, forwarded
+        original = await invoke()
+        # Preserve the handler's return even if the surrounding middleware later fails.
+        _require_tool_output()
+        forwarded = (
+            _forwarded_tool_output(original)
+            if function_tool._output_type_adapter is not None
+            else original
+        )
+        return forwarded
+
+    result = await wrap(call_handler)
+    # A forwarded result is read-only. Only a new value requests replacement. This also
+    # preserves the serializer's handling of custom JSON errors and stateful validators.
+    if result is forwarded:
+        return original
+
+    # A replacement cannot inherit the SDK error exemption.
+    _consume_function_tool_default_failure(context)
+    try:
+        return _validate_function_tool_output(
+            tool_name=function_tool.name,
+            output=result,
+            output_type_adapter=function_tool._output_type_adapter,
+        )
+    except UserError:
+        result = original = forwarded = None
+        raise
+
+
 async def _invoke_function_tool_with_metadata(
     *,
     function_tool: FunctionTool,
@@ -2361,14 +2410,21 @@ async def _invoke_function_tool_with_metadata(
     arguments: str,
     producer: AbstractContextManager[None] | None = None,
     on_timed_return: Callable[[], None] | None = None,
+    wrap: Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
     invoke_context = _get_function_tool_invoke_context(function_tool, context)
     timeout_seconds = function_tool.timeout_seconds
 
-    def invoke() -> Awaitable[Any]:
+    def call_handler() -> Awaitable[Any]:
         return function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+
+    invoke = (
+        call_handler
+        if wrap is None
+        else functools.partial(_invoke_with_plugins, wrap, call_handler, context, function_tool)
+    )
 
     async def invoke_scoped() -> Any:
         with producer if producer is not None else nullcontext():

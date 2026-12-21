@@ -95,6 +95,7 @@ from .models.openai_responses import (
     OpenAIResponsesWebSocketOptions,
     OpenAIResponsesWSModel,
 )
+from .plugins import PLUGIN_API_VERSION, Plugin
 from .prompts import DynamicPromptFunction, GenerateDynamicPromptData, Prompt
 from .repl import run_demo_loop
 from .responses_websocket_session import ResponsesWebSocketSession, responses_websocket_session
@@ -380,6 +381,8 @@ __all__ = [
     "reset_conversation_history_wrappers",
     "set_conversation_history_wrappers",
     "Runner",
+    "Plugin",
+    "PLUGIN_API_VERSION",
     "apply_diff",
     "run_demo_loop",
     "Model",

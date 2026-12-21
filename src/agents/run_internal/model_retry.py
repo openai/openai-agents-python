@@ -9,6 +9,12 @@ from typing import Any, TypeVar
 
 import httpx2
 from openai import APIConnectionError, APITimeoutError, BadRequestError
+from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
+    ResponseFailedEvent,
+    ResponseIncompleteEvent,
+)
 
 from .._httpx_compat import is_legacy_httpx_instance
 from ..exceptions import ModelBehaviorError, ModelTimeoutError
@@ -23,6 +29,7 @@ from ..models._retry_runtime import (
     provider_managed_retries_disabled,
     websocket_pre_event_retries_disabled,
 )
+from ..plugins import read_response_usage
 from ..retry import (
     ModelRetryAdvice,
     ModelRetryAdviceRequest,
@@ -40,6 +47,7 @@ from ..usage import RequestUsage, Usage
 from ..util._error_tracing import mark_model_timeout_task
 from .run_cancellation import (
     _create_callback_task,
+    _current_owner,
     _in_run_scope,
     _invoke_if_active,
     _raise_if_stopped,
@@ -259,6 +267,10 @@ async def _cancel_and_drain_model_attempt_task(
         # A parallel guardrail can delay delivery of the owner's cancellation to this task.
         if not task.done() and not _stop_requested():
             _stop_task(task, interrupt="deadline")
+    return await _join_model_attempt_task(task)
+
+
+async def _join_model_attempt_task(task: asyncio.Future[Any]) -> BaseException | None:
     cleanup_task = asyncio.create_task(_drain_model_attempt_task(task))
     try:
         return await asyncio.shield(cleanup_task)
@@ -267,10 +279,68 @@ async def _cancel_and_drain_model_attempt_task(
         raise
 
 
+async def _pull_stream_event(
+    stream: AsyncIterator[TResponseStreamEvent],
+    reports: dict[int, Usage] | None,
+    attempt: int,
+) -> TResponseStreamEvent:
+    """Snapshot counts before a stop can discard the in-flight pull's result."""
+    try:
+        event = await stream.__anext__()
+    except ModelBehaviorError as error:
+        if reports is not None and error.terminal_usage is not None:
+            _save_attempt_report(reports, attempt, error.terminal_usage)
+        raise
+    if reports is not None and isinstance(
+        event, (ResponseCompletedEvent, ResponseIncompleteEvent, ResponseFailedEvent)
+    ):
+        response = getattr(event, "response", None)
+        if isinstance(response, Response):
+            # Incomplete endpoints may omit the body or send malformed diagnostics.
+            # Accounting must not reclassify a terminal event as a retryable failure.
+            try:
+                usage = read_response_usage(response)
+                if response.usage is not None or usage.requests:
+                    reports[attempt] = usage
+            except Exception:
+                pass
+    return event
+
+
+def _save_attempt_report(reports: dict[int, Usage], attempt: int, usage: Usage) -> None:
+    # Keep a detached report only if it can be added without masking the error.
+    snapshot = Usage()
+    try:
+        snapshot.add(usage)
+    except Exception:
+        return
+    reports[attempt] = snapshot
+
+
+class _TimedStreamStop:
+    """The driver and the input verdict share one interruption of an active timed pull."""
+
+    def __init__(self) -> None:
+        self.owner = _current_owner()
+        self.requests: asyncio.Queue[bool] = asyncio.Queue()
+        self.task: asyncio.Task[None] | None = None
+        self.closing = False
+
+    def stop(self) -> None:
+        if self.closing or self.task is None:
+            return
+        self.closing = True
+        self.requests.put_nowait(False)
+        _stop_task(self.task, owner=self.owner)
+
+
 async def _run_stream_attempt_in_one_task(
     get_stream: GetStreamCallable,
-    requests: asyncio.Queue[None],
+    control: _TimedStreamStop,
     results: asyncio.Queue[tuple[str, TResponseStreamEvent | BaseException | None]],
+    reported_usage: dict[int, Usage] | None,
+    attempt: int,
+    pull_revoked: Callable[[], bool] | None,
 ) -> None:
     """Own stream construction, pulls, and cleanup in one task context."""
     stream: AsyncIterator[TResponseStreamEvent] | None = None
@@ -278,10 +348,19 @@ async def _run_stream_attempt_in_one_task(
     try:
         _raise_if_stopped()
         stream = get_stream()
-        while True:
-            await requests.get()
+        while await control.requests.get():
+            if pull_revoked is not None and pull_revoked():
+                # A stop can beat the driver to an already queued pull. Wait for its
+                # cancellation or stop sentinel so it cannot interrupt our close twice.
+                continue
+            _raise_if_stopped()
             try:
-                event = await stream.__anext__()
+                event = await _pull_stream_event(stream, reported_usage, attempt)
+                if pull_revoked is not None and pull_revoked():
+                    # Keep the report, but consume the driver's interruption or stop
+                    # sentinel before closing. It must not land in the source's aclose.
+                    continue
+                _raise_if_stopped()
             except StopAsyncIteration:
                 terminal_result = ("done", None)
                 break
@@ -292,6 +371,7 @@ async def _run_stream_attempt_in_one_task(
     except BaseException as error:
         terminal_result = ("error", error)
     finally:
+        control.closing = True
         if stream is not None:
             await _close_async_iterator_quietly(stream)
     if terminal_result is not None:
@@ -733,7 +813,14 @@ async def stream_response_with_retry(
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
     on_failure: Callable[[Exception], None] | None = None,
+    pull_revoked: Callable[[], bool] | None = None,
+    register_stop: Callable[[Callable[[], None] | None], None] | None = None,
 ) -> AsyncGenerator[TResponseStreamEvent, None]:
+    def recovery_stopped() -> bool:
+        # A text-only subscriber can stop an unscoped provider. Its cleanup error
+        # does not authorize advice, a policy callback or another provider request.
+        return (pull_revoked is not None and pull_revoked()) or _recovery_stopped()
+
     request_attempt = 1
     policy_attempt = 1
     requires_explicit_retry = replay_unsafe_request or has_hosted_mcp
@@ -763,7 +850,7 @@ async def stream_response_with_retry(
                 stateful_request=stateful_request,
                 requires_explicit_retry=requires_explicit_retry,
             )
-            stream_requests: asyncio.Queue[None] | None = None
+            control: _TimedStreamStop | None = None
             stream_results: (
                 asyncio.Queue[tuple[str, TResponseStreamEvent | BaseException | None]] | None
             ) = None
@@ -776,7 +863,7 @@ async def stream_response_with_retry(
                 ):
                     stream = get_stream()
             else:
-                stream_requests = asyncio.Queue()
+                control = _TimedStreamStop()
                 stream_results = asyncio.Queue()
                 with (
                     provider_managed_retries_disabled(disable_provider_managed_retries),
@@ -785,10 +872,16 @@ async def stream_response_with_retry(
                     stream_owner = _create_callback_task(
                         _run_stream_attempt_in_one_task(
                             get_stream,
-                            stream_requests,
+                            control,
                             stream_results,
+                            reported_usage,
+                            request_attempt,
+                            pull_revoked,
                         )
                     )
+                control.task = stream_owner
+                if register_stop is not None:
+                    register_stop(control.stop)
             try:
                 while True:
                     try:
@@ -800,13 +893,15 @@ async def stream_response_with_retry(
                                     disable_websocket_pre_event_retry
                                 ),
                             ):
-                                event = await stream.__anext__()
+                                event = await _pull_stream_event(
+                                    stream, reported_usage, request_attempt
+                                )
                         else:
                             assert stream_owner is not None
-                            assert stream_requests is not None
+                            assert control is not None
                             assert stream_results is not None
                             assert deadline is not None
-                            stream_requests.put_nowait(None)
+                            control.requests.put_nowait(True)
                             remaining = max(deadline - asyncio.get_running_loop().time(), 0.0)
                             try:
                                 result_kind, result_value = await _await_model_attempt(
@@ -815,14 +910,13 @@ async def stream_response_with_retry(
                                     timeout_error_seconds=timeout,
                                 )
                             except ModelTimeoutError as error:
+                                control.closing = True
+                                control.requests.put_nowait(False)
                                 await _cancel_and_drain_model_attempt_task(
                                     stream_owner,
                                     error,
                                     cancel_cleanup=True,
                                 )
-                                raise
-                            except asyncio.CancelledError:
-                                await _cancel_and_drain_model_attempt_task(stream_owner)
                                 raise
                             if result_kind == "done":
                                 remaining = max(deadline - asyncio.get_running_loop().time(), 0.0)
@@ -853,8 +947,12 @@ async def stream_response_with_retry(
                         emitted_retry_unsafe_event = True
                     yield event
             finally:
-                if stream_owner is not None and not stream_owner.done():
-                    await _cancel_and_drain_model_attempt_task(stream_owner)
+                if control is not None:
+                    if register_stop is not None:
+                        register_stop(None)
+                    if stream_owner is not None and not stream_owner.done():
+                        control.stop()
+                        await _join_model_attempt_task(stream_owner)
             return
         except _StreamAttemptSkipped as skipped:
             raise skipped.reason from None
@@ -864,20 +962,13 @@ async def stream_response_with_retry(
                 and isinstance(error, ModelBehaviorError)
                 and error._terminal_usage is not None
             ):
-                # Keep a detached report only if it can be added without masking the error.
-                snapshot = Usage()
-                try:
-                    snapshot.add(error._terminal_usage)
-                except (AttributeError, TypeError, ValueError):
-                    pass
-                else:
-                    reported_usage[request_attempt] = snapshot
+                _save_attempt_report(reported_usage, request_attempt, error._terminal_usage)
             if isinstance(error, ModelTimeoutError):
                 # The timed owner has already been cancelled and drained. Do not retain its
                 # task, result queues, or previous event in the public timeout traceback frame.
                 stream = None
                 stream_owner = None
-                stream_requests = None
+                control = None
                 stream_results = None
                 event = None
                 result_value = None
@@ -885,7 +976,7 @@ async def stream_response_with_retry(
                 await _close_async_iterator_quietly(stream)
             if isinstance(error, asyncio.CancelledError | GeneratorExit):
                 raise
-            if not isinstance(error, Exception) or _recovery_stopped():
+            if not isinstance(error, Exception) or recovery_stopped():
                 raise
             if (
                 not requires_explicit_retry
@@ -905,6 +996,8 @@ async def stream_response_with_retry(
                         COMPATIBILITY_CONVERSATION_LOCKED_RETRIES,
                     )
                     await rewind()
+                    if recovery_stopped():
+                        raise
                     await _sleep_for_retry(delay)
                     request_attempt += 1
                     continue
@@ -918,6 +1011,8 @@ async def stream_response_with_retry(
                     has_hosted_mcp=has_hosted_mcp,
                 )
             )
+            if recovery_stopped():
+                raise
             decision = await _evaluate_retry(
                 error=error,
                 attempt=policy_attempt,
@@ -934,7 +1029,7 @@ async def stream_response_with_retry(
                 previous_response_id=previous_response_id,
                 conversation_id=conversation_id,
             )
-            if _recovery_stopped() or not decision.retry:
+            if recovery_stopped() or not decision.retry:
                 if on_failure is not None:
                     on_failure(error)
                 raise
@@ -948,6 +1043,8 @@ async def stream_response_with_retry(
                 else 0,
             )
             await rewind()
+            if recovery_stopped():
+                raise
             await _sleep_for_retry(decision.delay or 0.0)
             request_attempt += 1
             policy_attempt += 1

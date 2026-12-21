@@ -76,6 +76,7 @@ from ..items import (
 )
 from ..logger import log_tool_action_error as _log_tool_action_error, logger
 from ..model_settings import ModelSettings
+from ..plugins import ToolCall
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import RunContextWrapper
 from ..tool import (
@@ -131,6 +132,7 @@ from .items import (
     function_rejection_item,
     function_tool_error_output,
 )
+from .plugins import wrap_tool
 from .run_cancellation import (
     _await_task_result,
     _create_callback_task,
@@ -2332,6 +2334,19 @@ class _FunctionToolBatchExecutor:
                 )
                 task_state.in_post_invoke_phase = not _questions_to_offer(nested)
 
+        wrap = None
+        wrappers = [p for p in self.config.plugins if p.wrap_tool is not None]
+        if wrappers and not func_tool._is_agent_tool:
+            call = ToolCall(
+                agent_name=self.public_agent.name,
+                name=func_tool.name,
+                namespace=tool_context.tool_namespace,
+                call_id=tool_call.call_id,
+                arguments=tool_call.arguments,
+                context=tool_context.context,
+                tool=func_tool,
+            )
+            wrap = functools.partial(wrap_tool, wrappers, call)
         try:
             invocation_result = await _invoke_function_tool_with_metadata(
                 function_tool=func_tool,
@@ -2339,6 +2354,7 @@ class _FunctionToolBatchExecutor:
                 arguments=tool_call.arguments,
                 producer=_tool_producer(),
                 on_timed_return=begin_settlement,
+                wrap=wrap,
             )
             real_result = invocation_result.output
             bypass_output_schema = invocation_result.is_sdk_generated_error

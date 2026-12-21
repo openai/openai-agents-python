@@ -391,9 +391,15 @@ class ModelBehaviorError(AgentsException):
     message: str
     _terminal_usage: Usage | None = None
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, terminal_usage: Usage | None = None):
+        self._terminal_usage = terminal_usage
         self.message = message
         super().__init__(message)
+
+    @property
+    def terminal_usage(self) -> Usage | None:
+        """Usage reported by a failed model attempt, if available."""
+        return self._terminal_usage
 
 
 class ModelRefusalError(AgentsException):

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Generic, Literal
@@ -27,6 +27,7 @@ from .memory.session_settings import (
 from .model_settings import ModelSettings, _coerce_model_settings, _declared_model_settings_type
 from .models.interface import Model, ModelProvider
 from .models.multi_provider import MultiProvider
+from .plugins import Plugin, PluginChange, _normalize_plugins
 from .run_context import TContext
 from .run_error_handlers import RunErrorHandlers
 from .tracing import TracingConfig
@@ -550,6 +551,30 @@ class RunConfig:
     be resumed.
     """
 
+    plugins: Sequence[Plugin] = ()
+    """Explicitly installed trusted extensions, in execution order. Reinstall on resume.
+
+    As with call_model_input_filter, before_model cannot be combined with guarded
+    handoffs and server-managed history. See ``agents.plugins.Plugin`` for composition.
+    """
+
+    on_plugin_change: Callable[[PluginChange], None] | None = None
+    """Observe each accepted model patch before the app's input filter, without payloads."""
+
+    @property
+    def _input_guardrails(self) -> list[InputGuardrail[Any]]:
+        return [
+            *(self.input_guardrails or []),
+            *(g for p in self.plugins for g in p.input_guardrails),
+        ]
+
+    @property
+    def _output_guardrails(self) -> list[OutputGuardrail[Any]]:
+        return [
+            *(self.output_guardrails or []),
+            *(g for p in self.plugins for g in p.output_guardrails),
+        ]
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -582,9 +607,12 @@ class RunConfig:
                 str | OutputGuardrailBlockedMessageFormatter | None
             ) = None,
             run_handoff_input_guardrails: bool = False,
+            plugins: Sequence[Plugin | dict[str, Any]] = (),
+            on_plugin_change: Callable[[PluginChange], None] | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
+        self.plugins = _normalize_plugins(self.plugins)
         if not isinstance(self.run_handoff_input_guardrails, bool):
             raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):

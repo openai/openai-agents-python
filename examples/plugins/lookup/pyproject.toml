@@ -1,0 +1,11 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "orchard-lookup"
+version = "1.0.0"
+description = "Look up a catalog item using the application backend."
+requires-python = ">=3.10"
+dependencies = ["openai-agents>=0.28.0,<0.29"]
+license = "MIT"

@@ -338,7 +338,7 @@ _OwnerItemT = TypeVar("_OwnerItemT")
 
 
 def _has_output_guardrails(agent: Agent[Any], run_config: RunConfig) -> bool:
-    return bool(agent.output_guardrails or run_config.output_guardrails)
+    return bool(agent.output_guardrails or run_config._output_guardrails)
 
 
 def _synchronize_accepted_run_state(

@@ -4,7 +4,8 @@ import abc
 import asyncio
 import copy
 import weakref
-from collections.abc import AsyncIterator, Awaitable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable
+from contextlib import aclosing
 from dataclasses import InitVar, dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
@@ -62,6 +63,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from .agent_tool_state import _IssuedApproval
+    from .plugins import Plugin
+    from .run_internal.guardrails import _InputGuardrailToolGate
     from .run_internal.resume_progress import _StreamResponse
     from .sandbox.session.base_sandbox_session import BaseSandboxSession
     from .tool_context import ToolContext
@@ -799,10 +802,18 @@ class RunResultStreaming(RunResultBase):
         init=False,
         repr=False,
     )
+    _plugins: tuple[Plugin, ...] = field(default=(), repr=False, compare=False)
 
     def __post_init__(self, _run_impl_task: asyncio.Task[Any] | None) -> None:
         # Keep transient diagnostics outside the public dataclass shape.
         self._stream_work: _StreamResponse | None = None
+        self._reading_text = False
+        self._input_gate: _InputGuardrailToolGate | None = None
+        self._final_output_accepted = False
+        self._stop_rejected_model: Callable[[], None] | None = None
+        self._stop_timed_model: Callable[[], None] | None = None
+        self._releasing_stream = False
+        self._stopped_tasks: weakref.WeakSet[asyncio.Task[Any]] = weakref.WeakSet()
         self._run_loop_failure: tuple[BaseException, _FailureStage] | None = None
         self._run_loop_failure_stage: _FailureStage | None = None
         self._stored_failure_stage: _FailureStage | None = None
@@ -1110,6 +1121,115 @@ class RunResultStreaming(RunResultBase):
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    def _input_guardrail_error(self) -> BaseException | None:
+        task = self._input_guardrails_task
+        # Observe the completed task even when the earlier selection is authoritative.
+        error = (
+            task.exception() if task is not None and task.done() and not task.cancelled() else None
+        )
+        gate = self._input_gate
+        if gate is not None and gate.stop_on_failure and gate.failure is not None:
+            return gate.failure
+        return error
+
+    def _raise_if_input_guardrail_failed(self) -> None:
+        if (veto := self._triggered_input_guardrail_result) is not None:
+            raise self._input_guardrail_tripwire(veto)
+        if (error := self._input_guardrail_error()) is not None:
+            raise error
+        if self._input_guardrails_task is not None and self._input_guardrails_task.cancelled():
+            raise asyncio.CancelledError
+
+    def _check_stream_delivery(self) -> None:
+        """A filter or provider may return normally after receiving a stop."""
+        if self._cancel_mode == "immediate":
+            raise asyncio.CancelledError
+        if self._reading_text or self._plugins:
+            self._raise_if_input_guardrail_failed()
+
+    def _filter_client_text(
+        self, filters: list[Callable[[str, bool], str]], text: str, *, final: bool
+    ) -> str:
+        # A callback can itself stop delivery. Drain the queue without releasing its text.
+        for transform in filters:
+            if self._cancel_mode == "immediate":
+                return ""
+            text = transform(text, final)
+        return "" if self._cancel_mode == "immediate" else text
+
+    async def stream_text(self) -> AsyncGenerator[str, None]:
+        """Yield text and refusal deltas across turns, applying client filters in install order.
+
+        Consume this instead of stream_events(), not alongside it. Only send these strings
+        to the client. Raw events, final_output, history, traces and errors are for the app.
+        Intermediate text can arrive before output guardrails finish. After reading a
+        chunk, close the iterator to cancel early and discard pending text. An approval
+        pause also discards pending text. Resuming starts a new filter.
+
+        Before the first pull, closing an unstarted async generator does not run its
+        cleanup. If the client disconnects then, stop the producer directly::
+
+            result.cancel()
+            async for _ in result.stream_events():
+                pass
+        """
+        self._reading_text = True
+        # The app can attach after both model dispatch and a parallel guardrail veto.
+        if self._input_gate is not None:
+            self._input_gate.stop_on_failure = True
+        if self._stop_rejected_model is not None and (
+            self._triggered_input_guardrail_result is not None
+            or self._input_guardrail_error() is not None
+        ):
+            self._stop_rejected_model()
+        events = cast(AsyncGenerator[StreamEvent, None], self.stream_events())
+        filters: list[Callable[[str, bool], str]] | None = None
+        try:
+            async with aclosing(events):
+                async for event in events:
+                    if event.type != "raw_response_event" or (
+                        event.data.type != "response.output_text.delta"
+                        and event.data.type != "response.refusal.delta"
+                    ):
+                        continue
+                    try:
+                        if filters is None:
+                            filters = [
+                                p.create_text_filter()
+                                for p in self._plugins
+                                if p.create_text_filter is not None
+                                and self._cancel_mode != "immediate"
+                            ]
+                        text = self._filter_client_text(filters, event.data.delta, final=False)
+                        if text:
+                            yield text
+                    except BaseException:
+                        # Stop the producer before closing its event iterator.
+                        self.cancel()
+                        raise
+        except BaseException as error:
+            if not _is_error_data_redacted(error):
+                raise
+            # Do not retain the result, previous delta or filter state in a redacted traceback.
+            _detach_data_redacted_error_traceback(error)
+            self = event = events = cast(Any, None)
+            filters = None
+            text = ""
+            _raise_data_redacted_error(error)
+
+        # stream_events() can end normally when the provider task cancels itself.
+        if (
+            filters
+            and not self.interruptions
+            and self._cancel_mode != "immediate"
+            and self._final_output_accepted
+            and self.run_loop_task is not None
+            and not self.run_loop_task.cancelled()
+        ):
+            text = self._filter_client_text(filters, "", final=True)
+            if text:
+                yield text
+
     async def stream_events(self) -> AsyncIterator[StreamEvent]:
         """Stream deltas for new items as they are generated. We're using the types from the
         OpenAI Responses API, so these are semantic events: each event has a `type` field that
@@ -1220,6 +1340,13 @@ class RunResultStreaming(RunResultBase):
 
                 item_acknowledgement_pending = True
                 try:
+                    # A veto or app failure can arrive while this consumer awaits a delta.
+                    # Acknowledge it below; the existing error selector owns the outcome.
+                    if (self._reading_text or self._plugins) and (
+                        self._triggered_input_guardrail_result is not None
+                        or self._input_guardrail_error() is not None
+                    ):
+                        continue
                     yield item
                 finally:
                     acknowledge_item()
@@ -1325,45 +1452,56 @@ class RunResultStreaming(RunResultBase):
                     self._stored_exception = run_impl_exc
                     self._stored_failure_stage = self._run_loop_failure_stage
 
-        if (
-            not self._tool_error_selected
-            and self._input_guardrails_task
-            and self._input_guardrails_task.done()
-        ):
-            if not self._input_guardrails_task.cancelled():
-                in_guard_exc = self._input_guardrails_task.exception()
-                if isinstance(in_guard_exc, Exception):
-                    if (
-                        isinstance(in_guard_exc, AgentsException)
-                        and in_guard_exc.run_data is None
-                        and not _is_error_data_redacted(in_guard_exc)
-                    ):
-                        in_guard_exc.run_data = self._create_error_details()
-                    self._stored_exception = in_guard_exc
-                    self._stored_failure_stage = "input_guardrail"
+        if not self._tool_error_selected:
+            in_guard_exc = self._input_guardrail_error()
+            if isinstance(in_guard_exc, Exception):
+                if (
+                    isinstance(in_guard_exc, AgentsException)
+                    and in_guard_exc.run_data is None
+                    and not _is_error_data_redacted(in_guard_exc)
+                ):
+                    in_guard_exc.run_data = self._create_error_details()
+                self._stored_exception = in_guard_exc
+                self._stored_failure_stage = "input_guardrail"
 
     def _request_stop(self, task: asyncio.Task[Any] | None = None) -> None:
+        if self._stop_timed_model is not None and (self._reading_text or self._plugins):
+            self._stop_timed_model()
         if (work := self._settling) is not None:
-            work.cancel(self)
+            if not self._releasing_stream:
+                work.cancel(self)
         elif task is not None:
-            task.cancel()
+            self._stop_unscoped_task(task)
         else:
             self._cleanup_tasks()
+
+    def _stop_unscoped_task(self, task: asyncio.Task[Any] | None) -> None:
+        if task is None or task.done():
+            return
+        if self._reading_text:
+            # A close and its cancelled waiter must not interrupt the same release twice.
+            if task in self._stopped_tasks:
+                return
+            if self._releasing_stream and (
+                task is self.run_loop_task or task is self._sandbox_wrapped_run_loop_task
+            ):
+                return
+            if task is self._input_guardrails_task and (
+                self._triggered_input_guardrail_result is not None
+                or self._input_guardrail_error() is not None
+            ):
+                # A selected verdict already owns the cancellation and drain of its peers.
+                return
+            self._stopped_tasks.add(task)
+        task.cancel()
 
     def _cleanup_tasks(self):
         if self._settling is not None:
             return
-        if self.run_loop_task and not self.run_loop_task.done():
-            self.run_loop_task.cancel()
-
-        if self._sandbox_wrapped_run_loop_task and not self._sandbox_wrapped_run_loop_task.done():
-            self._sandbox_wrapped_run_loop_task.cancel()
-
-        if self._input_guardrails_task and not self._input_guardrails_task.done():
-            self._input_guardrails_task.cancel()
-
-        if self._output_guardrails_task and not self._output_guardrails_task.done():
-            self._output_guardrails_task.cancel()
+        self._stop_unscoped_task(self.run_loop_task)
+        self._stop_unscoped_task(self._sandbox_wrapped_run_loop_task)
+        self._stop_unscoped_task(self._input_guardrails_task)
+        self._stop_unscoped_task(self._output_guardrails_task)
 
     def __str__(self) -> str:
         return pretty_print_run_result_streaming(self)

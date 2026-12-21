@@ -9,7 +9,7 @@ from ..agent import Agent
 from ..agent_output import AgentOutputSchema, AgentOutputSchemaBase
 from ..exceptions import UserError
 from ..handoffs import Handoff, handoff
-from ..items import TResponseInputItem
+from ..items import ItemHelpers, TResponseInputItem
 from ..lifecycle import AgentHooksBase, RunHooks, RunHooksBase
 from ..model_settings import ModelSettings
 from ..models.default_models import get_default_model_settings
@@ -20,6 +20,7 @@ from ..tool import Tool
 from ..tracing import SpanError
 from ..util import _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
+from .plugins import apply_model_plugins
 from .run_cancellation import _raise_if_stopped
 
 __all__ = [
@@ -58,10 +59,22 @@ async def maybe_filter_model_input(
     context_wrapper: RunContextWrapper[TContext],
     input_items: list[TResponseInputItem],
     system_instructions: str | None,
+    current_turn: int = 1,
 ) -> ModelInputData:
-    """Apply optional call_model_input_filter to modify model input."""
+    """Apply plugin proposals before the app's call_model_input_filter."""
     effective_instructions = system_instructions
     effective_input: list[TResponseInputItem] = input_items
+    if run_config.plugins:
+        proposed = await apply_model_plugins(
+            run_config,
+            agent.name,
+            current_turn,
+            context_wrapper.context,
+            system_instructions,
+            input_items,
+        )
+        effective_instructions = proposed.instructions
+        effective_input = proposed.input
 
     if run_config.call_model_input_filter is None:
         return ModelInputData(input=effective_input, instructions=effective_instructions)
@@ -81,6 +94,14 @@ async def maybe_filter_model_input(
         updated = await maybe_updated if inspect.isawaitable(maybe_updated) else maybe_updated
         if not isinstance(updated, ModelInputData):
             raise UserError("call_model_input_filter must return a ModelInputData instance")
+        if any(plugin.create_hooks is not None for plugin in run_config.plugins):
+            # Materialize one-shot fields once for both observers and the provider.
+            # Retain unchanged item identities for server-managed pending input.
+            prepared = ItemHelpers.input_to_new_input_list(updated.input)
+            for index, item in enumerate(updated.input):
+                if item == prepared[index]:
+                    prepared[index] = item
+            return ModelInputData(input=prepared, instructions=updated.instructions)
         return updated
     except Exception as e:
         _error_tracing.attach_error_to_current_span(
