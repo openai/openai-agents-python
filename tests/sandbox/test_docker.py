@@ -8,11 +8,13 @@ import os
 import queue
 import shutil
 import socket
+import sys
 import tarfile
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import cast
@@ -4005,6 +4007,75 @@ async def test_docker_exec_timeout_uses_shared_executor(
     else:
         assert api.socket.sent[1:] == [b"start\n", b"stop\n"]
     assert not container.exec_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shell", [True, False], ids=["supervised", "native"])
+async def test_docker_legacy_named_pipe_timeout_releases_worker(
+    monkeypatch: pytest.MonkeyPatch, shell: bool
+) -> None:
+    # Model docker-py 6.1.1 on Windows. A synchronous read on a silent pipe
+    # ignores settimeout and holds the only worker until the test releases it.
+    now = 0.0
+    release = threading.Event()
+    pending = bytearray()
+
+    class LegacyPipe(_FakePtySocket):
+        _handle = 123
+
+        def sendall(self, payload: bytes) -> None:
+            self.sent.append(payload)
+            if len(self.sent) == 1:
+                pending.extend(_supervisor_marker(payload))
+
+        def recv_into(self, buf: bytearray) -> int:
+            if not pending:
+                release.wait(5)
+                return 0
+            assert len(buf) <= 3
+            size = min(len(pending), len(buf))
+            buf[:size] = pending[:size]
+            del pending[:size]
+            return size
+
+    api = _FakePtyApi()
+    pipe = LegacyPipe(api)
+    api.socket = pipe
+    session = _timed_session(_FakePtyContainer(api))
+    other = _timed_session(_FakePtyContainer(_FakePtyApi()))
+
+    def peek(handle: int) -> tuple[int, int]:
+        assert handle == pipe._handle
+        if pipe.sent and pipe.sent[-1] == b"stop\n":
+            raise BrokenPipeError
+        return min(3, len(pending)), 0
+
+    def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(docker, "__version__", "6.1.1")
+    monkeypatch.setattr(docker_sandbox.docker_socket, "NpipeSocket", LegacyPipe)
+    monkeypatch.setattr(docker_sandbox, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setitem(sys.modules, "_winapi", SimpleNamespace(PeekNamedPipe=peek))
+    monkeypatch.setattr(
+        docker_sandbox, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance)
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        monkeypatch.setattr(docker_sandbox, "_DOCKER_EXECUTOR", executor)
+        try:
+            with pytest.raises(ExecTimeoutError) as error:
+                await session.exec("sleep", "30", shell=shell, timeout=1)
+            assert error.value.context["termination_confirmed"] is False
+            assert (await asyncio.wait_for(other.exec("true", shell=False), timeout=1)).ok()
+            assert pipe.closed
+            if shell:
+                assert pipe.sent[1:] == [b"start\n", b"stop\n"]
+            else:
+                assert pipe.sent == []
+        finally:
+            release.set()
 
 
 @pytest.mark.asyncio

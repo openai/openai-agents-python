@@ -336,25 +336,32 @@ exit "$status"
 _EXEC_STOP_GRACE_S = 0.5
 
 
-def _read_ssh_pipe(pipe: io.BufferedReader, size: int, timeout: float) -> bytes:
-    """Wait on the SSH subprocess pipe itself, since socket timeouts do not apply to it."""
-    fd = pipe.fileno()
+def _wait_for_windows_pipe(handle: int, timeout: float) -> int:
+    """Wait for readable bytes on a synchronous pipe owned by this worker."""
     if sys.platform == "win32":
         import _winapi
-        import msvcrt
 
-        # Windows selectors only support sockets.
-        handle = msvcrt.get_osfhandle(fd)
         end = time.monotonic() + timeout
         try:
-            while not _winapi.PeekNamedPipe(handle)[0]:
+            while not (available := _winapi.PeekNamedPipe(handle)[0]):
                 remaining = end - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError
                 time.sleep(min(remaining, 0.01))
+            return int(available)
         except BrokenPipeError:
-            # The HTTP upgrade may already have buffered native command output.
-            pass
+            return 0
+    raise RuntimeError("Windows pipe handles require Windows")
+
+
+def _read_ssh_pipe(pipe: io.BufferedReader, size: int, timeout: float) -> bytes:
+    """Wait on the SSH subprocess pipe itself, since socket timeouts do not apply to it."""
+    fd = pipe.fileno()
+    if sys.platform == "win32":
+        import msvcrt
+
+        # Even on EOF the HTTP upgrade may already have buffered native output.
+        _wait_for_windows_pipe(msvcrt.get_osfhandle(fd), timeout)
     else:
         with selectors.DefaultSelector() as selector:
             selector.register(fd, selectors.EVENT_READ)
@@ -375,7 +382,13 @@ def _read_timed_exec(raw: Any, deadline: float, *, supervise_shell: bool) -> tup
             return _read_ssh_pipe(pipe, size, timeout)
         raw.settimeout(timeout)
         if isinstance(raw, docker_socket.NpipeSocket):
-            # Docker's Windows pipe honors settimeout only on overlapped reads.
+            # These docker-py versions use synchronous ReadFile even after settimeout.
+            # Only read bytes already available to this pipe's sole reader.
+            if docker.__version__ in ("6.1.0", "6.1.1"):
+                available = _wait_for_windows_pipe(int(raw._handle), timeout)
+                if not available:
+                    return b""
+                size = min(size, available)
             data = bytearray(size)
             try:
                 return bytes(data[: raw.recv_into(data)])
