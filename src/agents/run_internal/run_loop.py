@@ -3108,7 +3108,11 @@ def _prepare_model_attempt(
             openai_responses.OpenAIResponsesModel,
             openai_responses.OpenAIResponsesWSModel,
         )
-        if native and (turn_steering is not None or has_persistent_reasoning(settings)):
+        # A protected batch still needs a send receipt when a tool decision
+        # prevents steering this particular request.
+        if native and (
+            turn_steering is not None or protected_input or has_persistent_reasoning(settings)
+        ):
             defer_model_dispatch(model, on_model_dispatch)
         else:
             on_model_dispatch()

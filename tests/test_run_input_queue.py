@@ -3132,6 +3132,61 @@ async def test_busy_socket_keeps_the_checked_input(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+async def test_busy_socket_keeps_a_noninterruptible_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agents.run import CallModelData, ModelInputData
+    from tests.test_persistent_reasoning import _done_frames
+
+    updates = RunInputQueue()
+    final = get_response_obj([get_text_message("Done")], "done").model_dump()
+    ws = DummyWSConnection(_done_frames([], dict(final, status="completed")))
+
+    async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
+        return ws
+
+    def forward(data: CallModelData[Any]) -> ModelInputData:
+        if len(data.model_data.input) == 2:
+            data.model_data.input[0] = {
+                "type": "mcp_approval_response",
+                "approval_request_id": "req",
+                "approve": True,
+            }
+        return data.model_data
+
+    async with AsyncOpenAI(api_key="offline") as client:
+        model = OpenAIResponsesWSModel("offline", client)
+        monkeypatch.setattr(model, "_open_websocket_connection", connect)
+        agent = Agent(
+            name="Worker",
+            model=model,
+            model_settings=ModelSettings(extra_args={"timeout": httpx2.Timeout(None, pool=0)}),
+        )
+        try:
+            async with model._get_ws_request_lock():
+                result = Runner.run_streamed(
+                    agent,
+                    "Task",
+                    run_config=RunConfig(input_queue=updates, call_model_input_filter=forward),
+                    previous_response_id="parent",
+                    max_turns=1,
+                )
+                updates.steer("Update")
+                with pytest.raises(TimeoutError, match="request lock wait"):
+                    async for _ in result.stream_events():
+                        pass
+            state = await RunState.from_string(agent, result.to_state().to_string())
+            assert not ws.sent_messages and state.has_remaining_turns
+            assert (await Runner.run(agent, state)).final_output == "Done"
+            assert [frame["input"] for frame in ws.sent_messages] == [
+                [{"role": "user", "content": text} for text in ("Task", "Update")]
+            ]
+        finally:
+            await model.close()
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 @pytest.mark.parametrize("send_approval", [False, True])
 async def test_replacement_timeout_keeps_only_omitted_originals(send_approval: bool) -> None:
     from openai import APITimeoutError
