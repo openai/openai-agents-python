@@ -776,6 +776,9 @@ class _E2BCloseLock(asyncio.Lock):
         return _CleanupTarget(self.requested_start, self.restore_generation)
 
     async def acquire(self) -> Literal[True]:
+        # A full close would repeat persistence and wait for its own callback to return.
+        if self.owns_close():
+            raise RuntimeError("Cannot make a recursive aclose() call during E2B cleanup.")
         target = self.target()
         await super().acquire()
         try:

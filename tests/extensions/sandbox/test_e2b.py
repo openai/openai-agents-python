@@ -2676,6 +2676,57 @@ async def test_e2b_start_callback_rejects_reentrant_cleanup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outer_close", [False, True], ids=["stop", "aclose"])
+async def test_e2b_stop_finish_rejects_recursive_close(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outer_close: bool
+) -> None:
+    saved = asyncio.Event()
+    deleting = asyncio.Event()
+    sandbox = _FakeE2BSandbox()
+
+    async def observe(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "stop" and event.phase == "finish":
+            assert await session.state.snapshot.restorable()
+            saved.set()
+            if outer_close:
+                with pytest.raises(RuntimeError, match="recursive.*aclose"):
+                    await session.aclose()
+                assert sandbox.kill_calls == 0
+            else:
+                await deleting.wait()
+                assert sandbox.kill_calls == 0
+                await session.aclose()
+
+    client, session = await _create_e2b_session(
+        monkeypatch,
+        sandbox,
+        snapshot=LocalSnapshotSpec(base_path=tmp_path),
+        instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
+    )
+    await session.start()
+    sandbox.commands.next_result = _FakeE2BResult(stdout=base64.b64encode(_tar_bytes()).decode())
+
+    async def stop() -> None:
+        with pytest.raises(RuntimeError, match="sandbox event sink failed") as raised:
+            await session.stop()
+        assert isinstance(raised.value.__context__, RuntimeError)
+        assert "aclose" in str(raised.value.__context__)
+
+    async def delete() -> None:
+        await saved.wait()
+        deleting.set()
+        await client.delete(session)
+
+    if outer_close:
+        await asyncio.wait_for(session.aclose(), timeout=5)
+    else:
+        await asyncio.wait_for(asyncio.gather(stop(), delete()), timeout=5)
+    assert saved.is_set()
+    assert await session.state.snapshot.restorable()
+    assert sandbox.kill_calls == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("child", [False, True], ids=["direct", "gather"])
 async def test_e2b_shutdown_callback_shares_close_with_awaited_cleanup(
     monkeypatch: pytest.MonkeyPatch, child: bool
