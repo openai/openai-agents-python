@@ -176,6 +176,7 @@ from .items import (
 from .model_retry import (
     _ModelSteered,
     _StreamAttemptSkipped,
+    _TurnSteering,
     apply_retry_attempt_usage,
     get_response_with_retry,
     record_failed_attempt_usage_on_error,
@@ -3357,6 +3358,9 @@ async def run_single_turn_streamed(
 
     stream_failed_retry_attempts: list[int] = [0]
     reported_usage: dict[int, Usage] = {}
+    turn_steering = _TurnSteering(get_steer, on_model_dispatch) if steer is not None else None
+    if turn_steering is not None:
+        on_model_dispatch = turn_steering.dispatch
 
     compaction_input_digests = prepare_compaction_model_input(
         session, context_wrapper, filtered.input, model_settings
@@ -3383,7 +3387,7 @@ async def run_single_turn_streamed(
 
     retry_stream = stream_response_with_retry(
         get_stream=get_model_stream,
-        get_steer=get_steer if steer is not None else None,
+        turn_steering=turn_steering,
         rewind=rewind_model_request,
         retry_settings=model_settings.retry,
         get_retry_advice=model.get_retry_advice,
@@ -3889,12 +3893,15 @@ async def get_new_response(
         session, context_wrapper, filtered.input, model_settings
     )
     reported_usage: dict[int, Usage] = {}
+    turn_steering = _TurnSteering(get_steer, on_model_dispatch) if steer is not None else None
+    if turn_steering is not None:
+        on_model_dispatch = turn_steering.dispatch
     with (
         model_run_context(tool_use_tracker),
         record_failed_attempt_usage_on_error(context_wrapper.usage, reported_usage),
     ):
         new_response = await get_response_with_retry(
-            get_steer=get_steer if steer is not None else None,
+            turn_steering=turn_steering,
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
                 input=_model_attempt_input(

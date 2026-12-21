@@ -5,7 +5,7 @@ import random
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from inspect import isawaitable
-from typing import Any
+from typing import Any, NoReturn
 
 import httpx2
 from openai import APIConnectionError, APITimeoutError, BadRequestError
@@ -85,8 +85,30 @@ _LEGACY_NETWORK_ERROR_TYPE_NAMES = (
 class _ModelSteered(Exception):
     """The user superseded a request. The runner owns the next turn."""
 
-    def __init__(self, *, dispatched: bool = True) -> None:
+    def __init__(self, *, dispatched: bool = False) -> None:
         self.dispatched = dispatched
+
+
+class _TurnSteering:
+    """Count requests at the runner's dispatch boundary across retries of one turn."""
+
+    def __init__(self, get_signal: _GetSteer, on_dispatch: Callable[[], None] | None) -> None:
+        self.get_signal = get_signal
+        self._on_dispatch = on_dispatch
+        self.requests = 0
+
+    def dispatch(self) -> None:
+        if self._on_dispatch is not None:
+            self._on_dispatch()
+        self.requests += 1
+
+    def interrupt(self, reported_usage: dict[int, Usage] | None) -> NoReturn:
+        # A dispatched request can be billed even if it never reports tokens.
+        if reported_usage is not None:
+            for request in range(1, self.requests + 1):
+                reported_usage.setdefault(request, Usage(requests=1))
+        _raise_if_stopped()
+        raise _ModelSteered(dispatched=self.requests > 0) from None
 
 
 class _AttemptSteering:
@@ -107,7 +129,7 @@ class _AttemptSteering:
         finally:
             self.ready.set_result(None)
         if self.signal is not None and self.signal.done():
-            raise _ModelSteered(dispatched=False)
+            raise _ModelSteered
 
     async def run(self, get_response: GetResponseCallable) -> ModelResponse:
         self.start()
@@ -253,14 +275,13 @@ def _default_retry_delay(
 async def _sleep_for_retry(
     delay: float,
     steer: asyncio.Future[None] | None,
-    get_steer: _GetSteer | None,
+    turn_steering: _TurnSteering | None,
     reported_usage: dict[int, Usage] | None,
-    request_attempt: int,
 ) -> None:
     if delay <= 0:
         return
     _raise_if_stopped()
-    if steer is None or get_steer is None:
+    if steer is None or turn_steering is None:
         await asyncio.sleep(delay)
         return
 
@@ -270,10 +291,8 @@ async def _sleep_for_retry(
     if not done:
         return
     # A policy may have enabled remote work. Only a superseded retry can skip the delay.
-    if get_steer() is not None:
-        _record_interrupted_attempts(reported_usage, request_attempt)
-        _raise_if_stopped()
-        raise _ModelSteered from None
+    if turn_steering.get_signal() is not None:
+        turn_steering.interrupt(reported_usage)
     await asyncio.sleep(max(0.0, deadline - loop.time()))
 
 
@@ -740,9 +759,8 @@ async def get_response_with_retry(
     replay_unsafe_request: bool = False,
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
-    get_steer: _GetSteer | None = None,
+    turn_steering: _TurnSteering | None = None,
 ) -> ModelResponse:
-    request_attempt = 1
     policy_attempt = 1
     requires_explicit_retry = replay_unsafe_request or has_hosted_mcp
     if reported_usage is None:
@@ -757,13 +775,15 @@ async def get_response_with_retry(
     )
 
     while True:
-        steering = _AttemptSteering(get_steer) if get_steer is not None else None
+        attempt = policy_attempt + compatibility_retries_taken
+        request_attempt = turn_steering.requests + 1 if turn_steering else attempt
+        steering = _AttemptSteering(turn_steering.get_signal) if turn_steering else None
         try:
             with (
                 provider_managed_retries_disabled(
                     _should_disable_provider_managed_retries(
                         retry_settings,
-                        attempt=request_attempt,
+                        attempt=attempt,
                         stateful_request=stateful_request,
                         requires_explicit_retry=requires_explicit_retry,
                     )
@@ -786,11 +806,9 @@ async def get_response_with_retry(
                 response.usage, request_attempt - 1, reported_usage
             )
             return response
-        except _ModelSteered as change:
-            attempts = request_attempt if change.dispatched else request_attempt - 1
-            _record_interrupted_attempts(reported_usage, attempts)
-            _raise_if_stopped()
-            raise _ModelSteered(dispatched=attempts > 0) from None
+        except _ModelSteered:
+            assert turn_steering is not None
+            turn_steering.interrupt(reported_usage)
         except Exception as error:
             steer = steering.signal if steering is not None else None
             if isinstance(error, ModelBehaviorError) and error._terminal_usage is not None:
@@ -816,8 +834,7 @@ async def get_response_with_retry(
                         COMPATIBILITY_CONVERSATION_LOCKED_RETRIES,
                     )
                     await rewind()
-                    await _sleep_for_retry(delay, steer, get_steer, reported_usage, request_attempt)
-                    request_attempt += 1
+                    await _sleep_for_retry(delay, steer, turn_steering, reported_usage)
                     continue
 
             provider_advice = get_retry_advice(
@@ -858,10 +875,7 @@ async def get_response_with_retry(
                 else 0,
             )
             await rewind()
-            await _sleep_for_retry(
-                decision.delay or 0.0, steer, get_steer, reported_usage, request_attempt
-            )
-            request_attempt += 1
+            await _sleep_for_retry(decision.delay or 0.0, steer, turn_steering, reported_usage)
             policy_attempt += 1
 
 
@@ -892,18 +906,6 @@ def _stream_result_usage(result: object) -> Usage | None:
         return None
 
 
-def _record_interrupted_attempts(
-    reported_usage: dict[int, Usage] | None, request_attempt: int, usage: Usage | None = None
-) -> None:
-    # Interrupted calls can be billed without a terminal token count. Preserve
-    # the provider's earlier reports and count every remaining attempt once.
-    if reported_usage is not None:
-        if usage is not None:
-            reported_usage[request_attempt] = usage
-        for attempt in range(1, request_attempt + 1):
-            reported_usage.setdefault(attempt, Usage(requests=1))
-
-
 def _remaining_time(deadline: float | None) -> float | None:
     return None if deadline is None else max(deadline - asyncio.get_running_loop().time(), 0.0)
 
@@ -922,9 +924,8 @@ async def stream_response_with_retry(
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
     on_failure: Callable[[Exception], None] | None = None,
-    get_steer: _GetSteer | None = None,
+    turn_steering: _TurnSteering | None = None,
 ) -> AsyncGenerator[TResponseStreamEvent, None]:
-    request_attempt = 1
     policy_attempt = 1
     requires_explicit_retry = replay_unsafe_request or has_hosted_mcp
     compatibility_retries_taken = 0
@@ -939,6 +940,8 @@ async def stream_response_with_retry(
     while True:
         _raise_if_stopped()
         steer: asyncio.Future[None] | None = None
+        attempt = policy_attempt + compatibility_retries_taken
+        request_attempt = turn_steering.requests + 1 if turn_steering else attempt
         # An attempt can raise before yielding its first event.
         if failed_retry_attempts_out is not None:
             failed_retry_attempts_out[:] = [request_attempt - 1]
@@ -952,11 +955,11 @@ async def stream_response_with_retry(
         try:
             disable_provider_managed_retries = _should_disable_provider_managed_retries(
                 retry_settings,
-                attempt=request_attempt,
+                attempt=attempt,
                 stateful_request=stateful_request,
                 requires_explicit_retry=requires_explicit_retry,
             )
-            steering = _AttemptSteering(get_steer) if get_steer is not None else None
+            steering = _AttemptSteering(turn_steering.get_signal) if turn_steering else None
             if timeout is None and steering is None:
                 # Pull stream events under the retry-disable context, but yield them outside it
                 # so unrelated model calls made by the consumer do not inherit this setting.
@@ -1078,15 +1081,14 @@ async def stream_response_with_retry(
             return
         except _StreamAttemptSkipped as skipped:
             raise skipped.reason from None
-        except _ModelSteered as change:
+        except _ModelSteered:
+            assert turn_steering is not None
             # Only the outstanding pull can report usage during cancellation.
             last_result = pull.result() if pull is not None and pull.done() else None
-            attempts = request_attempt if change.dispatched else request_attempt - 1
-            _record_interrupted_attempts(
-                reported_usage, attempts, _stream_result_usage(last_result)
-            )
-            _raise_if_stopped()
-            raise _ModelSteered(dispatched=attempts > 0) from None
+            usage = _stream_result_usage(last_result)
+            if usage is not None and reported_usage is not None:
+                reported_usage[request_attempt] = usage
+            turn_steering.interrupt(reported_usage)
         except BaseException as error:
             if reported_usage is not None:
                 # A cancelled read can still return a final event or rejection. If the
@@ -1136,8 +1138,7 @@ async def stream_response_with_retry(
                         COMPATIBILITY_CONVERSATION_LOCKED_RETRIES,
                     )
                     await rewind()
-                    await _sleep_for_retry(delay, steer, get_steer, reported_usage, request_attempt)
-                    request_attempt += 1
+                    await _sleep_for_retry(delay, steer, turn_steering, reported_usage)
                     continue
             provider_advice = get_retry_advice(
                 ModelRetryAdviceRequest(
@@ -1179,8 +1180,5 @@ async def stream_response_with_retry(
                 else 0,
             )
             await rewind()
-            await _sleep_for_retry(
-                decision.delay or 0.0, steer, get_steer, reported_usage, request_attempt
-            )
-            request_attempt += 1
+            await _sleep_for_retry(decision.delay or 0.0, steer, turn_steering, reported_usage)
             policy_attempt += 1

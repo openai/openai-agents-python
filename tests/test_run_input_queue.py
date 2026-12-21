@@ -390,6 +390,106 @@ async def test_steer_supersedes_a_scheduled_retry(stream: bool, delay: int) -> N
     assert result.context_wrapper.usage.requests == 2
 
 
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("delay", [0, 1])
+async def test_steered_retry_of_a_locally_rejected_renewal_keeps_the_last_turn(
+    stream: bool, delay: int
+) -> None:
+    from tests.test_persistent_reasoning import _NATIVE, _expired, _reply, _update
+
+    updates = RunInputQueue()
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        # Native request validation must reject truncation before the transport sees it.
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return _reply(request, _expired())
+        final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+        return _reply(request, dict(final, status="completed"))
+
+    def retry(context: RetryPolicyContext) -> RetryDecision:
+        assert isinstance(context.error, UserError) and "truncation" in str(context.error)
+        agent.model_settings.truncation = None
+        updates.steer("Check another source")
+        return RetryDecision(retry=True, delay=delay)
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=_NATIVE),
+        )
+        paused = await Runner.run(agent, "Check", max_turns=2)
+        state = await RunState.from_string(agent, paused.to_state().to_string())
+        state.add_input([_update()])
+        agent.model_settings.truncation = "auto"
+        agent.model_settings.retry = ModelRetrySettings(max_retries=1, policy=retry)
+        result = await _run(agent, updates, stream, state)
+
+    assert result.final_output == "Done" and not updates.pending_input
+    assert len(requests) == result.context_wrapper.usage.requests == 2
+    assert requests[-1]["input"][-2:] == [
+        _update(),
+        {"role": "user", "content": "Check another source"},
+    ]
+    assert requests[-1]["input"].count(_update()) == result.to_input_list().count(_update()) == 1
+    assert not result.to_state().has_remaining_turns
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_steering_after_local_rejection_still_charges_an_earlier_dispatch(
+    stream: bool,
+) -> None:
+    from tests.test_persistent_reasoning import _NATIVE, _expired, _reply, _update
+
+    updates = RunInputQueue()
+    requests = 0
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        # The HTTP rejection has no usage report. The next failure is local to the adapter.
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return _reply(request, _expired())
+        return httpx2.Response(400, json={"error": {"message": "Rejected"}})
+
+    def retry(context: RetryPolicyContext) -> RetryDecision:
+        reasoning = agent.model_settings.reasoning
+        assert reasoning is not None
+        if context.attempt == 1:
+            reasoning.effort = "high"
+        else:
+            assert isinstance(context.error, UserError) and "effort" in str(context.error)
+            reasoning.effort = None
+            updates.steer("Check another source")
+        return RetryDecision(retry=True, delay=0)
+
+    async with AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    ) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=_NATIVE),
+        )
+        state = (await Runner.run(agent, "Check", max_turns=2)).to_state()
+        state.add_input([_update()])
+        agent.model_settings.retry = ModelRetrySettings(max_retries=2, policy=retry)
+        with pytest.raises(MaxTurnsExceeded):
+            await _run(agent, updates, stream, state)
+        restored = await RunState.from_string(agent, state.to_string())
+        assert not restored.has_remaining_turns
+        assert restored.to_json()["context"]["usage"]["requests"] == requests == 2
+        assert updates.pending_input == ["Check another source"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
@@ -1784,6 +1884,7 @@ async def test_cancelled_model_callback_does_not_wait_for_steering_start(
 
     monkeypatch.setattr(model_retry, "_create_callback_task", cancel_before_start)
     signal = asyncio.get_running_loop().create_future()
+    steering = model_retry._TurnSteering(lambda: signal, None)
 
     async def attempt() -> None:
         if stream:
@@ -1794,7 +1895,7 @@ async def test_cancelled_model_callback_does_not_wait_for_steering_start(
                 get_retry_advice=lambda _: None,
                 previous_response_id=None,
                 conversation_id=None,
-                get_steer=lambda: signal,
+                turn_steering=steering,
             ):
                 pass
         else:
@@ -1805,7 +1906,7 @@ async def test_cancelled_model_callback_does_not_wait_for_steering_start(
                 get_retry_advice=lambda _: None,
                 previous_response_id=None,
                 conversation_id=None,
-                get_steer=lambda: signal,
+                turn_steering=steering,
             )
 
     with pytest.raises(asyncio.CancelledError):
