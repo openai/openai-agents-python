@@ -143,6 +143,65 @@ async def test_structured_reply_rejects_conflicting_part_content() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "fields",
+    [
+        pytest.param(
+            {"supportedInterfaces": [*MessageToDict(CARD)["supportedInterfaces"], []]},
+            id="after-matching-interface",
+        ),
+        pytest.param({"skills": [{}, []]}, id="skill"),
+        pytest.param({"signatures": ["private"]}, id="signature"),
+        pytest.param({"capabilities": {"extensions": [[]]}}, id="extension"),
+        pytest.param({"security_schemes": {"auth": []}}, id="security-scheme"),
+        pytest.param({"securityRequirements": [{"schemes": {"auth": ""}}]}, id="scheme-scopes"),
+        pytest.param({"skills": [{"security_requirements": [[]]}]}, id="skill-requirement"),
+    ],
+)
+async def test_malformed_card_entries_stop_dispatch(fields: dict[str, Any]) -> None:
+    calls = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        calls.append(request.method)
+        if request.method == "GET":
+            return httpx2.Response(200, json={**MessageToDict(CARD), **fields})
+        return envelope(request, {"task": task()})
+
+    transport = httpx2.MockTransport(handle)
+    async with (
+        httpx2.AsyncClient(transport=transport) as cards,
+        httpx2.AsyncClient(transport=transport) as rpc,
+    ):
+        client = A2AClient(
+            rpc_url=URL, card_url=URL + "/card", card_http_client=cards, http_client=rpc
+        )
+        with pytest.raises(A2AError) as error:
+            await client.send_message("stock")
+        assert error.value.reason == "protocol" and not error.value.outcome_unknown
+        assert error.value.__context__ is None and "private" not in str(error.value)
+        assert calls == ["GET"]
+
+
+@pytest.mark.asyncio
+async def test_discovery_preserves_compact_skills_and_security_requirements() -> None:
+    card = MessageToDict(CARD)
+    card["skills"] = [
+        {},
+        {"id": "stock", "security_requirements": [{"schemes": {"auth": {"list": ["read"]}}}]},
+        {"name": None, "futureField": [0]},
+    ]
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=card)
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as http:
+        client = A2AClient(rpc_url=URL, card_url=URL + "/card", card_http_client=http)
+        result = await client.discover()
+        assert [skill.id for skill in result.skills] == ["", "stock", ""]
+        assert list(result.skills[1].security_requirements[0].schemes["auth"].list) == ["read"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("first", "last", "present"),
     [(None, {}, True), (None, "", True), ({}, None, False)],
 )
@@ -628,7 +687,7 @@ async def test_interrupted_call_does_not_cancel_peer_or_other_operation() -> Non
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["url", "version", "extension"])
+@pytest.mark.parametrize("change", ["url", "version", "extension", "malformed-skill"])
 async def test_card_refresh_before_continuation(
     monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -646,6 +705,8 @@ async def test_card_refresh_before_continuation(
                 card.supported_interfaces[0].url = "https://elsewhere.example"
             elif change == "version":
                 card.supported_interfaces[0].protocol_version = "2.0"
+            elif change == "malformed-skill":
+                return httpx2.Response(200, json={**MessageToDict(card), "skills": [[]]})
             else:
                 card.capabilities.extensions.add(uri="urn:example", required=True)
         return httpx2.Response(200, json=MessageToDict(card))
@@ -661,7 +722,7 @@ async def test_card_refresh_before_continuation(
     client = A2AClient(rpc_url=URL, card_url=URL + "/card")
     with pytest.raises(A2AError) as error:
         await client.continue_task("east", task_id="t")
-    assert not error.value.outcome_unknown
+    assert error.value.reason == "protocol" and not error.value.outcome_unknown
     assert calls == ["GET", "POST", "GET"]
     assert all(c.is_closed for c in clients)
 
