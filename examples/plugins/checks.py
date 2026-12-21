@@ -4,7 +4,7 @@ import asyncio
 import unittest
 
 from app import Access, install, read_once
-from demo_redact import redact
+from demo_redact import redact, redact_assistant
 from fixtures import SECRET, local_recorder
 
 from agents import Agent
@@ -13,6 +13,15 @@ from agents import Agent
 class PluginChecks(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         local_recorder()
+
+    def test_assistant_mask(self):
+        with self.assertRaises(ValueError):
+            redact_assistant("")
+        replace = redact_assistant(SECRET).filter_assistant_text
+        self.assertEqual(replace(SECRET * 2), "[redacted][redacted]")
+        self.assertEqual(replace("public"), "public")
+        with self.assertRaises(ValueError):
+            redact_assistant("redacted").filter_assistant_text("redacted")
 
     async def test_repeated_split_values(self):
         transform = redact(SECRET).transform_text

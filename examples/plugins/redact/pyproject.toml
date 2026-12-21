@@ -1,13 +1,14 @@
 [project]
 name = "demo-redact"
-version = "1.0.0"
-description = "Mask a literal value across chunks of client text."
+version = "1.1.0"
+description = "Mask a literal value in client text or in assistant messages and refusals."
 requires-python = ">=3.10"
 dependencies = ["openai-agents>=0.28,<0.29"]
 keywords = ["openai-agents", "plugin", "redaction"]
 
 [project.entry-points."agents.plugins"]
 redact = "demo_redact:redact"
+redact-assistant = "demo_redact:redact_assistant"
 
 [build-system]
 requires = ["hatchling"]

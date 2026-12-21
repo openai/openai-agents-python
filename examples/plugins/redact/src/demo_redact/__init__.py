@@ -1,6 +1,7 @@
-"""A client-text filter. The app, session and raw events retain the model output."""
+"""Literal filters for client delivery or assistant messages."""
 
 from collections.abc import AsyncIterator
+from dataclasses import fields
 from importlib.metadata import version
 
 from agents.plugins import Plugin
@@ -29,4 +30,25 @@ def redact(value: str) -> Plugin:
 
     return Plugin(
         name="demo.redact", version=version("demo-redact"), api_version=1, transform_text=transform
+    )
+
+
+def redact_assistant(value: str) -> Plugin:
+    """Mask a literal in each complete assistant text or refusal before the runner uses it."""
+    if not value:
+        raise ValueError("The value to redact must be nonempty")
+    if not any(field.name == "filter_assistant_text" for field in fields(Plugin)):
+        raise RuntimeError("redact_assistant requires an SDK with Plugin.filter_assistant_text")
+
+    def replace(text: str) -> str:
+        masked = text.replace(value, "[redacted]")
+        if value in masked:
+            raise ValueError("The replacement would contain the private value")
+        return masked
+
+    return Plugin(
+        name="demo.redact_assistant",
+        version=version("demo-redact"),
+        api_version=1,
+        filter_assistant_text=replace,
     )

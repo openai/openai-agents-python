@@ -146,6 +146,20 @@ class Plugin:
     ) = None
     transform_text: Callable[[AsyncIterator[str]], AsyncIterator[str]] | None = None
     on_event: Callable[[PluginContext, PluginEvent], Awaitable[None]] | None = None
+    filter_assistant_text: Callable[[str], str] | None = None
+    """Filter new assistant messages before the runner exposes, parses or stores them.
+
+    The runner calls each filter synchronously in plugin order, once for the
+    combined text and separately for any refusal in each message. Return a
+    nonempty string. Errors stop the turn. The runner omits sensitive trace
+    payloads, discards annotations, logprobs and message extensions, and waits
+    for the provider stream to finish before emitting filtered text or refusal
+    deltas and a reconstructed completion. Other raw provider events are omitted.
+    Semantic run events still apply. The SDK omits raw usage, skips automatic
+    session compaction and hides model failure details, including from retry
+    policies. This filter does not cover tools, reasoning, provider storage,
+    logs, prior history or app code.
+    """
 
 
 __all__ = [

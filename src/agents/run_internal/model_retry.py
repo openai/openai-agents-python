@@ -11,7 +11,7 @@ import httpx2
 from openai import APIConnectionError, APITimeoutError, BadRequestError
 
 from .._httpx_compat import is_legacy_httpx_instance
-from ..exceptions import ModelBehaviorError, ModelTimeoutError
+from ..exceptions import ModelBehaviorError, ModelTimeoutError, _mark_error_data_redacted
 from ..items import ModelResponse, TResponseStreamEvent
 from ..logger import log_model_action_debug, logger
 from ..models._retry_runtime import (
@@ -36,8 +36,9 @@ from ..retry import (
     _evaluate_policy,
     retry_policy_retries_safe_transport_errors,
 )
-from ..usage import RequestUsage, Usage
+from ..usage import RequestUsage, Usage, _protected_model_output, _usage_without_extensions
 from ..util._error_tracing import mark_model_timeout_task
+from .assistant_text import safe_model_error
 from .run_cancellation import (
     _create_callback_task,
     _in_run_scope,
@@ -413,6 +414,22 @@ def _stream_event_blocks_retry(event: TResponseStreamEvent) -> bool:
     return event_type not in _RETRY_SAFE_STREAM_EVENT_TYPES
 
 
+async def _protected_policy(
+    policy: RetryPolicy, context: RetryPolicyContext, check_active: Callable[[], None]
+) -> RetryDecision:
+    # An eager task can start inside the provider's exception handler. Suspend
+    # before entering app code so even a local exception has no provider context.
+    await asyncio.sleep(0)
+    check_active()
+    try:
+        return await _evaluate_policy(policy, context)
+    except Exception:
+        check_active()
+        error = ValueError("Application retry policy failed during a protected call.")
+        _mark_error_data_redacted(error)
+        raise error from None
+
+
 async def _evaluate_retry(
     *,
     error: Exception,
@@ -425,6 +442,7 @@ async def _evaluate_retry(
     has_hosted_mcp: bool,
     emitted_retry_unsafe_event: bool,
     provider_advice: ModelRetryAdvice | None,
+    check_active: Callable[[], None] | None = None,
     previous_response_id: str | None = None,
     conversation_id: str | None = None,
 ) -> RetryDecision:
@@ -432,6 +450,24 @@ async def _evaluate_retry(
         return RetryDecision(retry=False)
 
     normalized = _normalize_retry_error(error, provider_advice)
+    if _protected_model_output.get():
+        # Keep normalized transport facts and replay vetoes. Neither raw messages
+        # nor traceback frames from a partial response belong in a policy callback.
+        error = safe_model_error(error)
+        normalized.message = str(error)
+        normalized.error_code = normalized.request_id = None
+        if provider_advice is not None:
+            # Adapter explanations and their normalized overrides can quote the
+            # original reply. Forward the decision and replay constraints only.
+            provider_advice = ModelRetryAdvice(
+                suggested=provider_advice.suggested,
+                retry_after=provider_advice.retry_after,
+                replay_safety=provider_advice.replay_safety
+                if provider_advice.replay_safety in {"safe", "unsafe"}
+                else None,
+                normalized=normalized if provider_advice.normalized is not None else None,
+                response_started=provider_advice.response_started,
+            )
     context = RetryPolicyContext(
         error=error,
         attempt=attempt,
@@ -463,7 +499,13 @@ async def _evaluate_retry(
     if retry_policy is None:
         return RetryDecision(retry=False)
 
-    decision = await _evaluate_policy(retry_policy, context)
+    if check_active is not None:
+        decision = await _create_callback_task(
+            _protected_policy(retry_policy, context, check_active)
+        )
+        check_active()
+    else:
+        decision = await _evaluate_policy(retry_policy, context)
     if not decision.retry:
         return decision
 
@@ -607,6 +649,7 @@ async def get_response_with_retry(
     replay_unsafe_request: bool = False,
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
+    check_active: Callable[[], None] | None = None,
 ) -> ModelResponse:
     def attempt() -> Awaitable[ModelResponse]:
         if not _in_run_scope():
@@ -644,13 +687,26 @@ async def get_response_with_retry(
                 websocket_pre_event_retries_disabled(disable_websocket_pre_event_retry),
             ):
                 response = await _await_model_attempt(attempt(), timeout)
+            if check_active is not None:
+                # Retry accounting mutates the response and its usage. The model
+                # may reuse either for a later call, so own both before folding.
+                response = ModelResponse(
+                    output=response.output,
+                    usage=_usage_without_extensions(response.usage),
+                    response_id=response.response_id,
+                    request_id=response.request_id,
+                )
             response.usage = apply_retry_attempt_usage(
                 response.usage, request_attempt - 1, reported_usage
             )
             return response
         except Exception as error:
             if isinstance(error, ModelBehaviorError) and error._terminal_usage is not None:
-                reported_usage[request_attempt] = error._terminal_usage
+                reported_usage[request_attempt] = (
+                    _usage_without_extensions(error._terminal_usage)
+                    if check_active is not None
+                    else error._terminal_usage
+                )
             if _recovery_stopped():
                 raise
             if (
@@ -699,6 +755,7 @@ async def get_response_with_retry(
                 has_hosted_mcp=has_hosted_mcp,
                 emitted_retry_unsafe_event=False,
                 provider_advice=provider_advice,
+                check_active=check_active,
                 previous_response_id=previous_response_id,
                 conversation_id=conversation_id,
             )
@@ -732,6 +789,7 @@ async def stream_response_with_retry(
     replay_unsafe_request: bool = False,
     has_hosted_mcp: bool = False,
     reported_usage: dict[int, Usage] | None = None,
+    check_active: Callable[[], None] | None = None,
     on_failure: Callable[[Exception], None] | None = None,
 ) -> AsyncGenerator[TResponseStreamEvent, None]:
     request_attempt = 1
@@ -867,7 +925,11 @@ async def stream_response_with_retry(
                 # Keep a detached report only if it can be added without masking the error.
                 snapshot = Usage()
                 try:
-                    snapshot.add(error._terminal_usage)
+                    snapshot.add(
+                        _usage_without_extensions(error._terminal_usage)
+                        if check_active is not None
+                        else error._terminal_usage
+                    )
                 except (AttributeError, TypeError, ValueError):
                     pass
                 else:
@@ -931,6 +993,7 @@ async def stream_response_with_retry(
                 has_hosted_mcp=has_hosted_mcp,
                 emitted_retry_unsafe_event=emitted_retry_unsafe_event,
                 provider_advice=provider_advice,
+                check_active=check_active,
                 previous_response_id=previous_response_id,
                 conversation_id=conversation_id,
             )

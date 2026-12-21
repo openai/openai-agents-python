@@ -23,6 +23,9 @@ def _normalize_run_config_for_runner(
         run_config = copy.copy(run_config)
         run_config.plugins = tuple(run_config.plugins)
         run_config._plugin_run = PluginRun(run_config.plugins) if run_config.plugins else None
+        if run_config._plugin_run is not None and run_config._plugin_run.assistant_filters:
+            # Model adapters trace the unfiltered response before it reaches the runner.
+            run_config.trace_include_sensitive_data = False
     return run_config, owns_model_provider
 
 

@@ -13,6 +13,10 @@ from openai.types.responses.response_usage import InputTokensDetails, OutputToke
 from pydantic import BeforeValidator, JsonValue, TypeAdapter, ValidationError
 from pydantic.dataclasses import dataclass
 
+# A filtered model call can repeat the original assistant text in provider-specific
+# usage fields. Limit those calls to the SDK's known token counters before tracing.
+_protected_model_output: ContextVar[bool] = ContextVar("protected_model_output", default=False)
+
 _RAW_USAGE_ATTRIBUTE = "_agents_sdk_raw_usage"
 _NORMALIZED_USAGE_ATTRIBUTE = "_agents_sdk_normalized_usage"
 _RAW_USAGE_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
@@ -21,7 +25,9 @@ _RAW_USAGE_MISSING = object()
 
 def _raw_usage_snapshot(raw_usage: Any | None) -> dict[str, Any] | None:
     """Return a detached JSON-compatible usage object without adding omitted fields."""
-    if raw_usage is None:
+    # Serializing a malformed count can quote the original reply in a warning
+    # even if the runner later discards the snapshot.
+    if raw_usage is None or _protected_model_output.get():
         return None
 
     try:
@@ -395,7 +401,57 @@ def _requests_for_response_without_usage(response: Any) -> int:
     return requests if type(requests) is int and requests > 0 else 0
 
 
+def _usage_without_extensions(usage: Usage) -> Usage:
+    """Keep counters on plain SDK records. Subclasses can also carry reply previews."""
+
+    def count(value: object) -> int:
+        # Adapters can bypass validation. Never copy arbitrary strings into
+        # counters or raise a validation error quoting a provider value.
+        return value if type(value) is int and value >= 0 else 0
+
+    def project(counts: Usage | RequestUsage) -> RequestUsage:
+        details = counts.input_tokens_details
+        writes = getattr(details, "cache_write_tokens_details", None)
+        keep: dict[str, Any] = {
+            "cached_tokens": count(_cached_tokens(details)),
+            "cache_write_tokens": count(_cache_write_tokens(details)),
+        }
+        if writes is not None and "cache_write_tokens_details" in InputTokensDetails.model_fields:
+            # Optional retention data can be missing or partial on compatible
+            # endpoints. A bad breakdown must not invalidate a completed call.
+            retention = {
+                key: getattr(writes, key, None) for key in ("ttl_12h_tokens", "ttl_30m_tokens")
+            }
+            if all(type(value) is int and value >= 0 for value in retention.values()):
+                keep["cache_write_tokens_details"] = retention
+        return RequestUsage(
+            input_tokens=count(counts.input_tokens),
+            output_tokens=count(counts.output_tokens),
+            total_tokens=count(counts.total_tokens),
+            input_tokens_details=InputTokensDetails.model_validate(keep),
+            output_tokens_details=OutputTokensDetails(
+                reasoning_tokens=count(getattr(counts.output_tokens_details, "reasoning_tokens", 0))
+            ),
+        )
+
+    total = project(usage)
+    return Usage(
+        requests=count(usage.requests),
+        input_tokens=total.input_tokens,
+        output_tokens=total.output_tokens,
+        total_tokens=total.total_tokens,
+        input_tokens_details=total.input_tokens_details,
+        output_tokens_details=total.output_tokens_details,
+        request_usage_entries=[project(entry) for entry in usage.request_usage_entries],
+    )
+
+
 def _response_usage_to_usage(response_usage: Any) -> Usage:
+    usage = _convert_response_usage(response_usage)
+    return _usage_without_extensions(usage) if _protected_model_output.get() else usage
+
+
+def _convert_response_usage(response_usage: Any) -> Usage:
     """Convert Responses API usage, including adapter-supplied per-request details."""
     normalized_usage = getattr(response_usage, _NORMALIZED_USAGE_ATTRIBUTE, None)
     if isinstance(normalized_usage, Usage):
@@ -485,6 +541,8 @@ def serialize_usage(usage: Usage) -> dict[str, Any]:
 
 def model_usage_to_span_usage(usage: Usage) -> dict[str, Any]:
     """Serialize full per-model-call usage for tracing span data."""
+    if _protected_model_output.get():
+        usage = _usage_without_extensions(usage)
     return {
         "requests": usage.requests,
         "input_tokens": usage.input_tokens,

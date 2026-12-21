@@ -58,6 +58,10 @@ class PluginRun:
                 raise PluginError(f"Duplicate plugin '{plugin.name}'. Install only one version.")
             self._state[plugin.name] = {}
 
+        self.assistant_filters = tuple(
+            plugin for plugin in plugins if plugin.filter_assistant_text is not None
+        )
+
     def check_active(self) -> None:
         from .guardrails import raise_if_input_guardrail_rejected
 

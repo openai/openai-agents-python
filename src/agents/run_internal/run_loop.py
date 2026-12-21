@@ -9,7 +9,7 @@ import asyncio
 import copy
 import dataclasses as _dc
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from functools import partial
 from typing import Any, TypeVar, cast
 from uuid import uuid4
@@ -116,6 +116,12 @@ from .agent_runner_helpers import (
 )
 from .agent_tool_configuration import guard_agent_tool_configuration
 from .approvals import approvals_from_step
+from .assistant_text import (
+    filter_output,
+    filtered_events,
+    protect_model_data,
+    protect_stream_errors,
+)
 from .blocked_output import (
     OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT,
     _BlockedOutputOwnerStarts,
@@ -168,6 +174,7 @@ from .model_retry import (
     stream_response_with_retry,
 )
 from .oai_conversation import OpenAIServerConversationTracker
+from .plugins import PluginRun
 from .prompt_cache_key import PromptCacheKeyResolver, model_settings_with_prompt_cache_key
 from .resume_progress import _begin_ordinary_turn, _join_owned_work, _ResumeProgress
 from .run_cancellation import (
@@ -2731,6 +2738,34 @@ async def _run_llm_start_hooks(
     )
 
 
+def _filter_model_response(
+    response: ModelResponse,
+    plugins: PluginRun,
+    tracker: OpenAIServerConversationTracker | None,
+    submitted: list[TResponseInputItem],
+    run_state: RunState[Any] | None,
+    on_response_accepted: Callable[[ModelResponse, ProcessedResponse | None], bool] | None,
+) -> None:
+    try:
+        plugins.check_active()
+        response.output = filter_output(response.output, plugins)
+        plugins.check_active()
+    except BaseException:
+        # Filtering cannot undo acceptance by the server. Retain an acknowledgment
+        # without replaying pending input, saving rejected output or running tools.
+        if tracker is not None and on_response_accepted is not None:
+            # Even with no pending user input, a resumed request can have
+            # delivered a tool output. A rejected reply cannot be resumed.
+            if run_state is not None:
+                run_state._terminal_unrecoverable = True
+            response.output = []
+            tracker.mark_input_as_sent(submitted)
+            tracker.mark_input_as_accepted(submitted)
+            tracker.track_server_items(response)
+            on_response_accepted(response, None)
+        raise
+
+
 async def run_single_turn_streamed(
     streamed_result: RunResultStreaming,
     bindings: AgentBindings[TContext],
@@ -2949,7 +2984,10 @@ async def run_single_turn_streamed(
             prompt=prompt_config,
         )
 
+    plugins = run_config._plugin_run
+    filters = plugins.assistant_filters if plugins is not None else ()
     retry_stream = stream_response_with_retry(
+        check_active=plugins.check_active if plugins is not None and filters else None,
         get_stream=get_model_stream,
         rewind=rewind_model_request,
         retry_settings=model_settings.retry,
@@ -2966,6 +3004,7 @@ async def run_single_turn_streamed(
         ),
     )
 
+    completed: Response | None = None
     stream_event_count = 0
     last_stream_event_type: str | None = None
     stream_response_id: str | None = None
@@ -2974,7 +3013,10 @@ async def run_single_turn_streamed(
     # Raising out of this loop leaves the model stream suspended at its yield, so close it
     # explicitly instead of waiting for garbage collection to finalize the generator chain.
     async with (
-        aclosing(model_run_context_stream(retry_stream, tool_use_tracker)) as model_events,
+        protect_stream_errors(streamed_result) if filters else nullcontext(),
+        aclosing(
+            model_run_context_stream(retry_stream, tool_use_tracker, protect_output=bool(filters))
+        ) as model_events,
         _record_stream_usage_on_error(
             context_wrapper.usage, stream_failed_retry_attempts, reported_usage
         ),
@@ -2986,13 +3028,16 @@ async def run_single_turn_streamed(
             if isinstance(event_response, Response):
                 stream_response_id = event_response.id
                 stream_request_id = getattr(event_response, "_request_id", None)
-            streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=event))
+            if not filters:
+                streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=event))
 
             terminal_response: Response | None = None
             is_completed_event = False
             if isinstance(event, ResponseCompletedEvent):
                 is_completed_event = True
                 terminal_response = event.response
+                if filters:
+                    completed = terminal_response
             elif getattr(event, "type", None) in {"response.incomplete", "response.failed"}:
                 event_type = cast(str, event.type)
                 maybe_response = getattr(event, "response", None)
@@ -3039,7 +3084,7 @@ async def run_single_turn_streamed(
                     request_id=getattr(terminal_response, "_request_id", None),
                     raw_usage=(
                         _extract_raw_usage_snapshot(terminal_response)
-                        if model_settings.preserve_raw_usage is True
+                        if not filters and model_settings.preserve_raw_usage is True
                         else None
                     ),
                 )
@@ -3058,13 +3103,40 @@ async def run_single_turn_streamed(
             streamed_result._record_run_loop_failure(terminal_error, "model")
             raise terminal_error
 
+        if filters:
+            assert plugins is not None
+            assert completed is not None
+            _filter_model_response(
+                final_response,
+                plugins,
+                server_conversation_tracker,
+                filtered.input,
+                run_state,
+                on_response_accepted,
+            )
+            for safe_event in filtered_events(
+                completed, final_response.output, final_response.usage
+            ):
+                streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=safe_event))
+            # Downstream exceptions and hooks need only the sanitized result.
+            streamed_response_output.clear()
+            completed = terminal_response = event_response = None
+            del event
+
     # Fold in earlier attempts once, after the stream has finished successfully.
     final_response.usage = apply_retry_attempt_usage(
         final_response.usage, stream_failed_retry_attempts[0], reported_usage
     )
-    record_compaction_model_response(
-        session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy
-    )
+    # The provider response ID refers to unfiltered content. Leave compaction
+    # evidence empty so the session cannot restore it from the server.
+    if not filters:
+        record_compaction_model_response(
+            session,
+            context_wrapper,
+            compaction_input_digests,
+            final_response,
+            reasoning_item_id_policy,
+        )
     context_wrapper.usage.add(final_response.usage)
 
     if server_conversation_tracker is not None:
@@ -3226,6 +3298,8 @@ async def run_single_turn(
         session_items_to_rewind=session_items_to_rewind,
         prompt_cache_key_resolver=prompt_cache_key_resolver,
         defer_llm_end_hooks=True,
+        run_state=run_state,
+        on_response_accepted=on_response_accepted,
         check_input=check_input,
         reasoning_item_id_policy=reasoning_item_id_policy,
     )
@@ -3299,6 +3373,8 @@ async def get_new_response(
     session_items_to_rewind: list[TResponseInputItem] | None = None,
     prompt_cache_key_resolver: PromptCacheKeyResolver | None = None,
     defer_llm_end_hooks: bool = False,
+    run_state: RunState[Any] | None = None,
+    on_response_accepted: Callable[[ModelResponse, ProcessedResponse | None], bool] | None = None,
     reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
 ) -> ModelResponse:
@@ -3387,11 +3463,15 @@ async def get_new_response(
     compaction_input_digests = prepare_compaction_model_input(
         session, context_wrapper, filtered.input
     )
+    plugins = run_config._plugin_run
+    filters = plugins.assistant_filters if plugins is not None else ()
     with (
-        model_run_context(tool_use_tracker),
+        protect_model_data() if filters else nullcontext(),
+        model_run_context(tool_use_tracker, protect_output=bool(filters)),
         record_failed_attempt_usage_on_error(context_wrapper.usage) as reported_usage,
     ):
         new_response = await get_response_with_retry(
+            check_active=plugins.check_active if plugins is not None and filters else None,
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
                 input=filtered.input,
@@ -3418,6 +3498,19 @@ async def get_new_response(
                 isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
             ),
         )
+        if filters:
+            assert plugins is not None
+            # Retry accounting is now folded into this successful response.
+            reported_usage.clear()
+            reported_usage[1] = new_response.usage
+            _filter_model_response(
+                new_response,
+                plugins,
+                server_conversation_tracker,
+                filtered.input,
+                run_state,
+                on_response_accepted,
+            )
     if server_conversation_tracker is not None:
         # Retry helpers rewind sent-input tracking before replaying a failed request. Mark the
         # filtered input as delivered again once a retry succeeds so subsequent turns only send
@@ -3426,13 +3519,14 @@ async def get_new_response(
         server_conversation_tracker.mark_input_as_accepted(filtered.input)
         server_conversation_tracker.track_server_items(new_response)
 
-    record_compaction_model_response(
-        session,
-        context_wrapper,
-        compaction_input_digests,
-        new_response,
-        reasoning_item_id_policy,
-    )
+    if not filters:
+        record_compaction_model_response(
+            session,
+            context_wrapper,
+            compaction_input_digests,
+            new_response,
+            reasoning_item_id_policy,
+        )
     context_wrapper.usage.add(new_response.usage)
 
     if not defer_llm_end_hooks:

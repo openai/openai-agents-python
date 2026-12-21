@@ -1,7 +1,7 @@
 """Synthetic provider and in-memory trace collection for the installed app."""
 
 import json
-from typing import Any
+from typing import Any, Literal
 
 import httpx2
 from openai import AsyncOpenAI
@@ -13,13 +13,18 @@ CHUNKS = ["Ticket: SY", "NTH-", "42. Ready."]
 SECRET = "SYNTH-42"
 
 
-def synthetic_client(bodies: list[dict[str, Any]]) -> AsyncOpenAI:
+def synthetic_client(
+    bodies: list[dict[str, Any]], *, assistant_field: Literal["content", "refusal"] | None = None
+) -> AsyncOpenAI:
     # Capture the serialized request after provider conversion. Never record headers.
     def respond(request: httpx2.Request) -> httpx2.Response:
         assert request.url.path == "/v1/chat/completions"
         bodies.append(json.loads(request.content))
         turn = len(bodies)
-        if turn <= 2:
+        if assistant_field is not None:
+            deltas = [{assistant_field: chunk} for chunk in CHUNKS]
+            finish = "stop"
+        elif turn <= 2:
             call = {
                 "index": 0,
                 "id": f"call_{turn}",
