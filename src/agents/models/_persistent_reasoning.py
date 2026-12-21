@@ -11,12 +11,14 @@ from pydantic import ValidationError
 
 from ..exceptions import UserError, _AgentToolCheckpointError
 from ..items import InputItem, ProviderItem, RunItem, TResponseInputItem
+from ..tool import ShellTool
 
 if TYPE_CHECKING:
     from openai.types.responses import Response, ResponseIncludable, ResponseOutputItem, ToolParam
 
     from ..memory.session import Session
     from ..model_settings import ModelSettings
+    from ..tool import Tool
 
 # Older supported OpenAI clients do not decode these output types. Check capability
 # on opt-in without raising the minimum client version for ordinary runs.
@@ -238,10 +240,42 @@ def configure_request(
     include.add("reasoning.encrypted_content")
 
 
+# These requests need a local result or approval. A hosted tool alone does
+# not guarantee another turn, and shell calls can be either local or hosted.
+_LOCAL_REQUESTS = {
+    "function_call",
+    "custom_tool_call",
+    "apply_patch_call",
+    "computer_call",
+    "local_shell_call",
+    "mcp_approval_request",
+}
+
+
+def _completed_commentary(item: responses.ResponseOutputMessage) -> bool:
+    # The client can decode partial messages. Check the nested content before replay.
+    try:
+        message = responses.ResponseOutputMessage.model_validate(
+            item.model_dump(exclude_unset=True, by_alias=True, warnings=False)
+        )
+    except ValidationError:
+        return False
+    return (
+        message.status == "completed"
+        and message.phase == "commentary"
+        and all(part.type == "output_text" for part in message.content)
+    )
+
+
 class StreamedOutput:
     """Keep one completed item per output slot, independent of event arrival order."""
 
-    def __init__(self, *, persistent: bool) -> None:
+    def __init__(self, *, persistent: bool, tools: Sequence[Tool] = ()) -> None:
+        self._local_requests = _LOCAL_REQUESTS
+        shell = next((tool for tool in tools if isinstance(tool, ShellTool)), None)
+        if shell and shell.environment and shell.environment["type"] == "local":
+            self._local_requests = _LOCAL_REQUESTS | {"shell_call"}
+        self._persistent = persistent
         self._reconcile_completion = persistent
         self._items: dict[int, ResponseOutputItem] = {}
         self._indices: dict[str | tuple[str, str], int] = {}
@@ -291,14 +325,23 @@ class StreamedOutput:
             # Fill gaps in a continuation, but never add an action to a populated
             # response that didn't confirm it.
             confirmed = {self._identity(item) for item in response.output}
-            if any(
-                item.type not in _CHECKPOINT_CLASSES and self._identity(item) not in confirmed
-                for item in output
-            ):
-                return False
+            kinds = {item.type for item in response.output}
+            continues = (self._persistent and getattr(response, "end_turn", None) is False) or (
+                not self._local_requests.isdisjoint(kinds)
+            )
+            for item in output:
+                if self._identity(item) in confirmed:
+                    continue
+                if item.type not in _CHECKPOINT_CLASSES:
+                    return False
+                # A message omitted from the terminal can supply progress, never an answer.
+                if item.type == "message" and (
+                    not (continues or "message" in kinds) or not _completed_commentary(item)
+                ):
+                    return False
             # The runner uses the last message as the answer. A trailing done
             # event must not override the terminal message, even with commentary.
-            if any(item.type == "message" for item in response.output):
+            if "message" in kinds:
                 last = next(item for item in reversed(output) if item.type == "message")
                 if self._identity(last) not in confirmed:
                     return False
@@ -324,14 +367,12 @@ class StreamedOutput:
             index = self._indices.get(key)
             if index is None:
                 index = previous + 1
-                # Keep omitted passive items in their slots. At expiry,
-                # checkpoint_reason verifies that every message is commentary.
-                # On success, don't move the terminal past a possible answer.
+                # Keep omitted items in their slots. Both callers verify that any
+                # omitted message is safe to replay after matching the whole terminal.
                 while (
                     (prefix := output.get(index)) is not None
                     and prefix.type in _CHECKPOINT_CLASSES
                     and prefix.type != item.type
-                    and not (completed and prefix.type == "message")
                 ):
                     index += 1
                 self._indices[key] = index
@@ -387,25 +428,22 @@ def checkpoint_reason(
         if getattr(item, "status", None) in {"in_progress", "incomplete", "pending"}:
             return None
         # The client can decode partial records. Check the serialized fields that
-        # another worker will need, including nested content in a progress message.
+        # another worker will need.
         kind = getattr(item, "type", None)
         cls = _CHECKPOINT_CLASSES.get(kind) if isinstance(kind, str) else None
         if cls is None:
             return None
+        if item.type == "message":
+            if not _completed_commentary(item):
+                return None
+            continue
         try:
             validated = cls.model_validate(
                 item.model_dump(exclude_unset=True, by_alias=True, warnings=False)
             )
         except ValidationError:
             return None
-        if item.type == "message":
-            if (
-                item.status != "completed"
-                or item.phase != "commentary"
-                or any(part.type != "output_text" for part in item.content)
-            ):
-                return None
-        elif item.type == "clock_call":
+        if item.type == "clock_call":
             if not item.call_id or item.call_id in seen:
                 return None
             clocks.add(item.call_id)

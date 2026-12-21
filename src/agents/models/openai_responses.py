@@ -769,7 +769,7 @@ class OpenAIResponsesModel(Model):
                     and self._uses_official_openai_endpoint()
                 )
                 persistent = has_persistent_reasoning(model_settings)
-                streamed_output = StreamedOutput(persistent=persistent)
+                streamed_output = StreamedOutput(persistent=persistent, tools=tools)
                 stream = await self._fetch_response(
                     system_instructions,
                     input,
@@ -1454,7 +1454,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
 
         final_response: Response | None = None
         terminal_event_type: str | None = None
-        streamed_output = StreamedOutput(persistent=persistent)
+        streamed_output = StreamedOutput(persistent=persistent, tools=tools)
         async for event in events:
             event_type = getattr(event, "type", None)
             if isinstance(event, ResponseOutputItemDoneEvent):

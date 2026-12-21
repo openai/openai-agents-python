@@ -3015,7 +3015,7 @@ async def test_completed_stream_keeps_terminal_reasoning_after_tool_approval(
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("missing", ["all", "encrypted", "partial"])
+@pytest.mark.parametrize("missing", ["all", "encrypted", "partial", "clock_pair"])
 async def test_ws_continuation_uses_done_items_when_completion_omits_output(
     stream: bool, missing: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3029,7 +3029,12 @@ async def test_ws_continuation_uses_done_items_when_completion_omits_output(
         first["output"] = items[1::2]
     last = get_response_obj([get_text_message("Done")], "resp_final").model_dump()
     last["status"] = "completed"
-    ws = DummyWSConnection(_done_frames(list(enumerate(items)), first, last))
+    done = items
+    if missing == "clock_pair":
+        # Only the terminal carries the clock pair after a completed progress message.
+        done = items[:-2]
+        first["output"] = items[-2:]
+    ws = DummyWSConnection(_done_frames(list(enumerate(done)), first, last))
 
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
         return ws
@@ -3246,6 +3251,14 @@ async def test_failed_stream_keeps_later_server_acceptance(decision: str) -> Non
         "terminal_update_conflict",
         "encrypted",
         "partial",
+        "continuation",
+        "implicit_continuation",
+        "shell",
+        "shell_done",
+        "hosted_shell",
+        "hosted_shell_done",
+        "final_prefix",
+        "anchored_final",
         "no_id",
         "partial_no_id",
         "done_only",
@@ -3274,10 +3287,23 @@ async def test_persistent_tool_turn_replays_completed_items(
         return "found"
 
     call = get_function_tool_call("lookup", "{}", "call_1").model_dump(exclude_none=True)
-    if case in {"encrypted", "partial"}:
+    prefix_only = case in {"continuation", "implicit_continuation", "final_prefix"}
+    if prefix_only or case in {"encrypted", "partial"}:
         call.update(id="fc_1", status="completed")
     else:
         call.pop("id")
+    shell = None
+    if case in {"shell", "shell_done", "hosted_shell", "hosted_shell_done"}:
+        shell = (
+            ShellTool(environment={"type": "container_auto"})
+            if case.startswith("hosted")
+            else ShellTool(
+                executor=lambda _: pytest.fail("Shell needs approval"), needs_approval=True
+            )
+        )
+        call = cast(dict[str, Any], make_shell_call("shell_1", status="completed"))
+        # The registered tool determines who runs the command, even if the response says local.
+        call["environment"] = {"type": "local"}
     items = [*_expired()["output"], call]
     first = get_response_obj([], "resp_work").model_dump()
     first.update(status="completed", output=[call])
@@ -3301,6 +3327,11 @@ async def test_persistent_tool_turn_replays_completed_items(
     elif case == "encrypted":
         first["output"] = [*_expired()["output"], call]
         first["output"][2].pop("encrypted_content")
+    elif prefix_only or case == "anchored_final":
+        if case != "implicit_continuation":
+            first["end_turn"] = False
+        if case in {"final_prefix", "anchored_final"}:
+            items[3]["phase"] = "final_answer"
     elif case == "no_id":
         first.update(end_turn=False, output=items)
     elif case == "done_status":
@@ -3338,7 +3369,12 @@ async def test_persistent_tool_turn_replays_completed_items(
     last = get_response_obj([get_text_message("Done")], "resp_final").model_dump()
     last["status"] = "completed"
     # A populated terminal may confirm a call without a done event for that slot.
-    done_items = items[:-1] if unrequested and case != "terminal_update_conflict" else items
+    omit_call = (
+        prefix_only
+        or case in {"shell", "hosted_shell"}
+        or (unrequested and case != "terminal_update_conflict")
+    )
+    done_items = items[:-1] if omit_call else items
     frames = _done_frames(list(enumerate(done_items)), first)
     if case == "cancelled":
         # Only the event envelope claims success, not the embedded response.
@@ -3372,7 +3408,7 @@ async def test_persistent_tool_turn_replays_completed_items(
         agent = Agent(
             name="Worker",
             model=model,
-            tools=[lookup],
+            tools=[shell or lookup],
             model_settings=ModelSettings(
                 reasoning=None if unrequested else Reasoning.model_validate(_NATIVE), store=False
             ),
@@ -3384,6 +3420,10 @@ async def test_persistent_tool_turn_replays_completed_items(
                 "unconfirmed",
                 "conflicting_update",
                 "terminal_update_conflict",
+                "final_prefix",
+                "anchored_final",
+                "hosted_shell",
+                "hosted_shell_done",
                 "conflict",
                 "trailing",
                 "duplicate",
@@ -3421,6 +3461,11 @@ async def test_persistent_tool_turn_replays_completed_items(
             if isinstance(model, OpenAIResponsesWSModel):
                 await model.close()
 
+    if shell is not None:
+        assert len(result.interruptions) == len(requests) == 1
+        assert result.final_output is None and not actions
+        assert result.to_input_list()[1:-1] == items[:-1]
+        return
     assert result.final_output == "Done" and actions == ["lookup"]
     assert len(requests) == 2
     replay = requests[1]["input"]
