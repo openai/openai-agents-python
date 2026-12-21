@@ -1472,7 +1472,7 @@ async def test_modal_resume_validates_tar_before_cleanup(
         return [types.SimpleNamespace(path=name, kind=EntryKind.FILE) for name in files]
 
     async def rm(path: Path, *, recursive: bool) -> None:
-        files.remove(str(path))
+        files.remove(path.as_posix())
 
     monkeypatch.setattr(session._inner, "ls", ls)
     monkeypatch.setattr(session._inner, "rm", rm)
