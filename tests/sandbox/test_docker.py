@@ -8,6 +8,7 @@ import os
 import queue
 import shutil
 import socket
+import ssl
 import sys
 import tarfile
 import threading
@@ -18,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import docker.errors  # type: ignore[import-untyped]
 import pytest
@@ -1111,22 +1113,24 @@ async def test_stream_into_exec_length_frames_stdin_payload() -> None:
     # so completion never depends on the stdin half-close working.
     assert bytes(api.sock.sent) == payload
     assert framed[4] == str(len(api.sock.sent))
+    assert api.sock.shutdown_calls == [socket.SHUT_WR]
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["named_pipe", "tls"])
 @pytest.mark.parametrize("exit_code", [0, 1])
-async def test_docker_write_named_pipe_waits_for_completion(
-    monkeypatch: pytest.MonkeyPatch, exit_code: int
+async def test_docker_write_waits_for_completion_without_half_close(
+    monkeypatch: pytest.MonkeyPatch, transport: str, exit_code: int
 ) -> None:
-    # This double controls remote completion and models docker-py's destructive
-    # named-pipe shutdown; scripted sessions do not exercise this transport.
+    # Scripted sessions cannot control when Docker signals completion on the exec socket.
     reading = threading.Event()
     complete = threading.Event()
 
-    class _NamedPipe(_RecordingStreamSocket):
+    class _UploadSocket(_RecordingStreamSocket):
         def shutdown(self, how: int) -> None:
             super().shutdown(how)
-            self.close()
+            if transport == "named_pipe":
+                self.close()
 
         def recv(self, _n: int) -> bytes:
             reading.set()
@@ -1137,15 +1141,15 @@ async def test_docker_write_named_pipe_waits_for_completion(
 
     class _API(_RecordingStreamAPI):
         def exec_inspect(self, exec_id: str) -> dict[str, int | None]:
-            return {
-                "ExitCode": exit_code
-                if complete.is_set() and not self.sock.shutdown_calls
-                else None
-            }
+            return {"ExitCode": exit_code if complete.is_set() else None}
 
     api = _API()
-    api.sock = _NamedPipe()
-    monkeypatch.setattr(docker_sandbox.docker_socket, "NpipeSocket", _NamedPipe)
+    upload = _UploadSocket()
+    if transport == "tls":
+        api.sock = Mock(spec=ssl.SSLSocket, wraps=upload)
+    else:
+        api.sock = upload
+        monkeypatch.setattr(docker_sandbox.docker_socket, "NpipeSocket", _UploadSocket)
     session = _make_streaming_session(api)
 
     async def validate(path: Path, **_kwargs: object) -> Path:
@@ -1159,15 +1163,16 @@ async def test_docker_write_named_pipe_waits_for_completion(
     try:
         assert await asyncio.to_thread(reading.wait, 5)
         assert not write.done()
-        assert not api.sock.closed
+        assert not upload.closed
+        assert not upload.shutdown_calls
         complete.set()
         if exit_code:
             with pytest.raises(WorkspaceArchiveWriteError):
                 await write
         else:
             await write
-        assert api.sock.sent == payload
-        assert api.sock.closed
+        assert upload.sent == payload
+        assert upload.closed
     finally:
         complete.set()
         await asyncio.gather(write, return_exceptions=True)
