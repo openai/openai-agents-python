@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -237,6 +237,9 @@ _CONTEXT_STRENGTHS: tuple[tuple[int, Callable[[str], str]], ...] = (
 class _LineIndex:
     """Index original lines incrementally so short searches only visit the prefix they need."""
 
+    # Bound storage per distinct diff line so frequent lines cannot crowd out rare keys.
+    _MAX_POSITIONS_PER_LINE = 16
+
     def __init__(self, lines: list[str], diff: list[str], normalize: Callable[[str], str]) -> None:
         self.lines = lines
         self.diff = diff
@@ -256,28 +259,34 @@ class _LineIndex:
             i = self.scanned
             self.scanned += 1
             key = self.normalize(self.lines[i])
-            if key in self.positions:
+            if key in self.positions and len(self.positions[key]) < self._MAX_POSITIONS_PER_LINE:
                 self.positions[key].append(i)
             if i >= start and key == target:
                 return i
         return -1
 
+    def _occurrences(self, target: str, start: int) -> Iterator[int]:
+        """Yield matches in the scanned prefix, streaming any uncached occurrences."""
+        positions = self.positions.get(target, [])
+        yield from positions[bisect_left(positions, start) :]
+        if len(positions) == self._MAX_POSITIONS_PER_LINE:
+            for i in range(max(start, positions[-1] + 1), self.scanned):
+                if self.normalize(self.lines[i]) == target:
+                    yield i
+
     def find(self, line: str, start: int) -> int:
         target = self.normalize(line)
-        positions = self.positions.get(target, [])
-        offset = bisect_left(positions, start)
-        if offset < len(positions):
-            return positions[offset]
-        return self._scan(target, start)
+        match = next(self._occurrences(target, start), None)
+        return self._scan(target, start) if match is None else match
 
     def matches(self, context: list[str], start: int, eof: bool) -> bool:
         self._scan()
         # Use the rarest line to filter candidate starts, even when blocks share delimiters.
-        candidates = [self.positions[self.normalize(line)] for line in context]
-        offset, positions = min(enumerate(candidates), key=lambda pair: len(pair[1]))
+        candidates = map(self.normalize, context)
+        offset, target = min(enumerate(candidates), key=lambda pair: len(self.positions[pair[1]]))
         lines = _eof_search_lines(self.lines) if eof else self.lines
-        for i in range(bisect_left(positions, start + offset), len(positions)):
-            if _equals_slice(lines, context, positions[i] - offset, self.normalize):
+        for i in self._occurrences(target, start + offset):
+            if _equals_slice(lines, context, i - offset, self.normalize):
                 return True
         return False
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from agents import apply_diff
+from agents.apply_diff import _LineIndex
 
 
 def _apply_counting_tail_reads(source: str, diff: str, tail: str) -> tuple[str, int]:
@@ -40,6 +41,29 @@ def test_reused_anchor_insertions_do_not_rescan_the_tail() -> None:
     result, reads = _apply_counting_tail_reads("root\ntail\n", "@@ root\n+x\n" * 32, "tail")
     assert result == "root\n" + "x\n" * 32 + "tail\n"
     assert 0 < reads <= 3
+
+
+def test_reused_anchor_bounds_cached_positions_in_a_blank_suffix() -> None:
+    diff = "@@ root\n-a\n+A\n@@ root\n \n+x"
+    source = "root\na\n" + "\n" * 8192
+    assert apply_diff(source, diff) == "root\nA\n\nx\n" + "\n" * 8191
+
+    # The returned text cannot expose how many offsets the unsuccessful header search retained.
+    index = _LineIndex(source.split("\n"), diff.split("\n"), str.strip)
+    assert index.find("root", 2) == -1
+    assert len(index.positions[""]) <= 16
+
+    # A blank context beyond the cached prefix still competes with the first match.
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source + "root\n\n", diff)
+
+
+def test_repeated_anchor_beyond_cached_positions_still_competes() -> None:
+    # The advisory header makes the parser search the entire file before editing setup.
+    source = "group\n" * 128 + "setup\nb\ngroup\nb\n"
+    diff = "@@ missing\n-setup\n+SETUP\n@@ group\n-b\n+B"
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, diff)
 
 
 def test_reused_anchor_with_distinct_contexts_does_not_rescan_later_blocks() -> None:
