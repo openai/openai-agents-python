@@ -63,9 +63,11 @@ def apply_diff(input: str, diff: str, mode: ApplyDiffMode = "default") -> str:
     if mode == "create":
         return _parse_create_diff(diff_lines, newline=newline)
 
-    normalized_input = _normalize_text_newlines(input)
-    parsed = _parse_update_diff(diff_lines, normalized_input)
-    return _apply_chunks(normalized_input, parsed.chunks, newline=newline)
+    # Match on line contents alone, but retain each separator for the update.
+    parts = re.split(r"(\r?\n)", input)
+    input_lines = parts[::2]
+    parsed = _parse_update_diff(diff_lines, input_lines)
+    return _apply_chunks(input_lines, parts[1::2], parsed.chunks, newline=newline)
 
 
 def _normalize_diff_lines(diff: str) -> list[str]:
@@ -85,11 +87,6 @@ def _detect_newline(input: str, diff: str, mode: ApplyDiffMode) -> str:
     if mode != "create" and "\n" in input:
         return _detect_newline_from_text(input)
     return _detect_newline_from_text(diff)
-
-
-def _normalize_text_newlines(text: str) -> str:
-    # Normalize CRLF to LF for parsing/matching. Newline style is restored when emitting.
-    return text.replace("\r\n", "\n")
 
 
 def _is_done(state: ParserState, prefixes: Sequence[str]) -> bool:
@@ -126,9 +123,8 @@ def _parse_create_diff(lines: list[str], newline: str) -> str:
     return newline.join(output)
 
 
-def _parse_update_diff(lines: list[str], input: str) -> ParsedUpdateDiff:
+def _parse_update_diff(lines: list[str], input_lines: list[str]) -> ParsedUpdateDiff:
     parser = ParserState(lines=[*lines, END_PATCH])
-    input_lines = input.split("\n")
     indexes = {
         normalize: _LineIndex(input_lines, lines, normalize) for _, normalize in _CONTEXT_STRENGTHS
     }
@@ -450,10 +446,19 @@ def _equals_slice(
     return True
 
 
-def _apply_chunks(input: str, chunks: list[Chunk], newline: str) -> str:
-    orig_lines = input.split("\n")
-    dest_lines: list[str] = []
+def _apply_chunks(
+    orig_lines: list[str], endings: list[str], chunks: list[Chunk], newline: str
+) -> str:
+    output: list[str] = []
     cursor = 0
+
+    def emit(line: str, source_index: int | None) -> None:
+        ending = (
+            endings[source_index]
+            if source_index is not None and source_index < len(endings)
+            else newline
+        )
+        output.extend((line, ending))
 
     for chunk in chunks:
         if chunk.orig_index > len(orig_lines):
@@ -465,16 +470,19 @@ def _apply_chunks(input: str, chunks: list[Chunk], newline: str) -> str:
                 f"applyDiff: overlapping chunk at {chunk.orig_index} (cursor {cursor})"
             )
 
-        dest_lines.extend(orig_lines[cursor : chunk.orig_index])
-        cursor = chunk.orig_index
+        for index in range(cursor, chunk.orig_index):
+            emit(orig_lines[index], index)
+        for offset, line in enumerate(chunk.ins_lines):
+            replaced = chunk.orig_index + offset if offset < len(chunk.del_lines) else None
+            emit(line, replaced)
+        cursor = chunk.orig_index + len(chunk.del_lines)
 
-        if chunk.ins_lines:
-            dest_lines.extend(chunk.ins_lines)
-
-        cursor += len(chunk.del_lines)
-
-    dest_lines.extend(orig_lines[cursor:])
-    return newline.join(dest_lines)
+    for index in range(cursor, len(orig_lines)):
+        emit(orig_lines[index], index)
+    # Separators belong between lines. A trailing newline already has an empty final line.
+    if output:
+        output.pop()
+    return "".join(output)
 
 
 __all__ = ["apply_diff"]
