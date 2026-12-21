@@ -4334,6 +4334,50 @@ async def test_modal_clear_workspace_root_on_resume_preserves_nested_cloud_bucke
 
 
 @pytest.mark.asyncio
+async def test_modal_delete_with_pending_pty_reads_treats_eof_as_normal_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_module, _, _ = _load_modal_module(monkeypatch)
+    client = modal_module.ModalSandboxClient()
+    session = await client.create(
+        options=modal_module.ModalSandboxClientOptions(app_name="sandbox-tests"),
+    )
+    await session.start()
+    sandbox = session._inner._sandbox
+    eof = asyncio.Event()
+    readers: list[asyncio.Task[Any]] = []
+
+    # Model Modal closing both streams after the termination request returns.
+    class Stream:
+        def __aiter__(self) -> Stream:
+            return self
+
+        async def __anext__(self) -> bytes:
+            task = asyncio.current_task()
+            assert task is not None
+            readers.append(task)
+            await eof.wait()
+            raise StopAsyncIteration
+
+    process = types.SimpleNamespace(stdout=Stream(), stderr=Stream(), poll=_with_aio(lambda: None))
+    sandbox.exec = _with_aio(lambda *args, **kwargs: process)
+    try:
+        started = await session.pty_exec_start("sleep 60", tty=True, yield_time_s=0)
+        assert started.process_id is not None
+        assert len(readers) == 2 and all(not task.done() for task in readers)
+        await client.delete(session)
+        assert sandbox.terminate_calls == 1
+        eof.set()
+        # Inspect the outcomes directly instead of waiting for garbage collection to log errors.
+        _, pending = await asyncio.wait(readers, timeout=2)
+        assert not pending
+        assert [task.exception() for task in readers] == [None, None]
+    finally:
+        eof.set()
+        await session.pty_terminate_all()
+
+
+@pytest.mark.asyncio
 async def test_modal_pty_start_and_write_stdin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
