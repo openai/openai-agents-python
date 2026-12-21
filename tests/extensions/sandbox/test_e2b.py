@@ -9,6 +9,7 @@ import logging
 import shlex
 import tarfile
 import uuid
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -2578,7 +2579,8 @@ async def test_e2b_delete_releases_live_session_once(
     started = await session.pty_exec_start("python3", shell=False, tty=True, yield_time_s=0)
     assert started.process_id is not None
 
-    assert await client.delete(session) is session
+    deleted_session = await client.delete(session)
+    assert deleted_session is session
     assert sandbox.pty.handle.exit_code == 0
     await client.delete(session)
     assert (sandbox.pause_calls, sandbox.kill_calls) == ((1, 0) if pause_on_exit else (0, 1))
@@ -3583,10 +3585,9 @@ async def test_e2b_deleted_session_sink_error_redacts_active_refusal(
     await client.delete(session)
     refusal = ModelRefusalError("PRIVATE_SINK_REFUSAL")
     with pytest.raises(ModelRefusalError) as raised:
-        try:
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(session.shutdown)
             raise refusal
-        finally:
-            await session.shutdown()
     assert raised.value is refusal
     records = [
         record for record in caplog.records if record.name == "agents.sandbox.session.manager"
@@ -3616,10 +3617,9 @@ async def test_e2b_delete_keeps_model_failure_out_of_tool_diagnostics(
     refusal = ModelRefusalError("PRIVATE_REFUSAL")
     with caplog.at_level(logging.WARNING, logger=e2b_module.__name__):
         with pytest.raises(ModelRefusalError) as raised:
-            try:
+            async with AsyncExitStack() as cleanup:
+                cleanup.push_async_callback(client.delete, session)
                 raise refusal
-            finally:
-                await client.delete(session)
     assert raised.value is refusal
     records = [record for record in caplog.records if record.name == e2b_module.__name__]
     assert len(records) == (2 if pause else 1)

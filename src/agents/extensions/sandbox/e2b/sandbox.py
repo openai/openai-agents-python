@@ -1077,19 +1077,22 @@ class E2BSandboxSession(BaseSandboxSession):
             # The lifecycle lock excludes other releases. Let I/O invalidate this pause even
             # if the provider has suspended the sandbox but has not yet replied.
             self._release_action = "deleted_pause" if deleting else "pause"
+            paused = False
             try:
                 await _sandbox_pause(sandbox)
+                paused = True
                 return True
-            except BaseException as e:
-                self._release_action = None
-                if not isinstance(e, Exception):
-                    raise
+            except Exception as e:
                 warn(
                     logger,
                     "Failed to pause E2B sandbox on shutdown; falling back to kill.",
                     e,
                     diagnostic_extra=diagnostic_extra,
                 )
+            finally:
+                # An interrupted pause must remain retryable without triggering fallback kill.
+                if not paused:
+                    self._release_action = None
 
         try:
             await _sandbox_kill(sandbox)
@@ -1635,10 +1638,9 @@ class E2BSandboxSession(BaseSandboxSession):
         # E2B starts its own stream reader before the first stdin write or SDK waiter.
         disconnect = getattr(entry.handle, "disconnect", None)
         if callable(disconnect):
-            try:
+            # A stream cleanup error must not mask the original failure or expose provider data.
+            with suppress(Exception):
                 await disconnect()
-            except Exception:
-                pass
 
     async def _restore_snapshot_into_workspace_on_resume(self) -> None:
         if self._mount_relpaths_within_workspace():
