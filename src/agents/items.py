@@ -760,6 +760,11 @@ class ModelResponse:
     field-presence information.
     """
 
+    # Record only results accepted with this response, after input filtering and retries.
+    _accepted_tool_result_digests: tuple[str, ...] = field(
+        default=(), init=False, repr=False, compare=False, metadata={"exclude": True}
+    )
+
     # Duplicate calls can share one execution while omitting different arguments.
     _omitted_mcp_arguments: dict[int, MCPOmissions] = field(
         default_factory=dict, init=False, repr=False, compare=False, metadata={"exclude": True}

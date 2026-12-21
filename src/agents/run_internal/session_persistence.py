@@ -54,6 +54,7 @@ from ..memory.session import (
     _HistoryWindow,
 )
 from ..model_settings import ModelSettings
+from ..models._persistent_reasoning import has_provider_history, is_replay_output
 from ..models.fake_id import FAKE_RESPONSES_ID
 from ..run_config import RunConfig
 from ..run_context import RunContextWrapper
@@ -267,6 +268,13 @@ def commit_server_response(
             or any(
                 response.checkpoint_reason is not None or response.end_turn is not None
                 for response in run_state._model_responses
+            )
+            or (
+                model_response._accepted_tool_result_digests
+                and (
+                    has_provider_history(run_state._original_input, generated_items)
+                    or any(is_replay_output(item) for item in model_response.output)
+                )
             )
         ):
             return False

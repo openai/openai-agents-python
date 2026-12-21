@@ -269,7 +269,7 @@ def _uses_local_mcp_approval(agent: Agent[Any]) -> bool:
 # The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
 CURRENT_SCHEMA_VERSION = "1.26"
 MCP_APPROVAL_SCHEMA_VERSION = "1.27"
-MCP_OMISSION_SCHEMA_VERSION = "1.28"
+RESPONSE_METADATA_SCHEMA_VERSION = "1.28"
 PROVIDER_ITEMS_SCHEMA_VERSION = "1.29"
 _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
@@ -337,7 +337,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
-    "1.28": "Records omitted strict MCP argument paths for completed call validation.",
+    "1.28": "Records strict MCP argument omissions and accepted server tool results.",
     "1.29": "Preserves provider timing items, active checkpoints and response turn decisions.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
@@ -897,9 +897,11 @@ class RunState(Generic[TContext, TAgent]):
     items, approval state, and optional server-managed conversation identifiers.
 
     Saves use schema 1.26 by default. Local MCP approval policies require at least 1.27.
-    Omitted strict MCP arguments require at least 1.28. Provider timing items, checkpoints
-    and response turn decisions require 1.29. Use a worker that supports the highest
-    version needed by this run or any nested run.
+    Strict MCP argument omissions and delivery records for hosted MCP approvals or
+    status-only patch results require at least 1.28. Older snapshots without delivery
+    records can replay those results. Provider timing items, checkpoints and response
+    turn decisions require 1.29. Use a worker that supports the highest version
+    needed by this run or any nested run.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
     This SDK also reads schemas 1.0 through 1.22 and 1.25. It does not read the preview
@@ -1847,6 +1849,11 @@ class RunState(Generic[TContext, TAgent]):
                 "response_id": resp.response_id,
                 "request_id": resp.request_id,
                 **(
+                    {"accepted_tool_result_digests": list(resp._accepted_tool_result_digests)}
+                    if resp._accepted_tool_result_digests
+                    else {}
+                ),
+                **(
                     {
                         "omitted_mcp_arguments": {
                             str(index): copy.deepcopy(paths)
@@ -2272,7 +2279,8 @@ class RunState(Generic[TContext, TAgent]):
         """Serializes the run state to a JSON-compatible dictionary.
 
         Saves use 1.26 unless a feature needs a newer reader. Local MCP approvals need
-        1.27, omitted strict MCP arguments need 1.28, and provider items need 1.29.
+        1.27, strict MCP omissions and tool delivery records need 1.28, and provider
+        items, checkpoints and turn decisions need 1.29.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -2446,8 +2454,8 @@ class RunState(Generic[TContext, TAgent]):
                 PROVIDER_ITEMS_SCHEMA_VERSION if has_provider_items else MCP_APPROVAL_SCHEMA_VERSION
             )
             result["mcp_approval_agents"] = policy_agents
-        if not has_provider_items and _has_mcp_omissions(result):
-            result["$schemaVersion"] = MCP_OMISSION_SCHEMA_VERSION
+        if not has_provider_items and _has_response_metadata(result):
+            result["$schemaVersion"] = RESPONSE_METADATA_SCHEMA_VERSION
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
@@ -4627,16 +4635,17 @@ def _deserialize_tool_output_guardrail_results(
     return deserialized
 
 
-def _has_mcp_omissions(saved: Mapping[str, Any]) -> bool:
+def _has_response_metadata(saved: Mapping[str, Any]) -> bool:
     responses = saved.get("model_responses")
     return (
         isinstance(responses, list)
         and any(
-            isinstance(response, Mapping) and "omitted_mcp_arguments" in response
+            isinstance(response, Mapping)
+            and ("omitted_mcp_arguments" in response or "accepted_tool_result_digests" in response)
             for response in responses
         )
     ) or any(
-        child.get("$schemaVersion") == MCP_OMISSION_SCHEMA_VERSION
+        child.get("$schemaVersion") == RESPONSE_METADATA_SCHEMA_VERSION
         for child in _nested_run_states(saved)
     )
 
@@ -4646,7 +4655,7 @@ def _protected_run_states(data: object) -> Iterator[Mapping[str, Any]]:
         if (
             "requires_handoff_input_guardrails" in saved
             or "mcp_approval_agents" in saved
-            or saved.get("$schemaVersion") == MCP_OMISSION_SCHEMA_VERSION
+            or saved.get("$schemaVersion") == RESPONSE_METADATA_SCHEMA_VERSION
         ):
             yield saved
 
@@ -4732,20 +4741,20 @@ def _validate_saved_run_state_versions(
         processed = saved.get("last_processed_response")
         bindings = processed.get("mcp_tool_bindings") if isinstance(processed, Mapping) else None
         version = saved.get("$schemaVersion")
-        has_omissions = _has_mcp_omissions(saved)
-        # Provider snapshots may include omissions and always carry the approval agent list.
+        has_response_metadata = _has_response_metadata(saved)
+        # Provider snapshots can also carry response metadata and always list approval agents.
         if (
             version != PROVIDER_ITEMS_SCHEMA_VERSION
-            and (version == MCP_OMISSION_SCHEMA_VERSION) != has_omissions
+            and (version == RESPONSE_METADATA_SCHEMA_VERSION) != has_response_metadata
         ):
-            raise validation_error_factory(
-                "Invalid MCP argument omission schema version.", UserError
-            )
+            raise validation_error_factory("Invalid response metadata schema version.", UserError)
         requires_policy_list = version in (
             MCP_APPROVAL_SCHEMA_VERSION,
             PROVIDER_ITEMS_SCHEMA_VERSION,
         )
-        if (version != MCP_OMISSION_SCHEMA_VERSION and requires_policy_list != has_mcp_policy) or (
+        if (
+            version != RESPONSE_METADATA_SCHEMA_VERSION and requires_policy_list != has_mcp_policy
+        ) or (
             not has_mcp_policy
             and (
                 (
@@ -4761,7 +4770,7 @@ def _validate_saved_run_state_versions(
             raise validation_error_factory("Invalid local MCP approval schema version.", UserError)
         if (
             saved is not state_json
-            and not has_omissions
+            and not has_response_metadata
             and not has_guardrail_marker
             and not defaults
             and not has_mcp_policy
@@ -5897,6 +5906,15 @@ def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[M
             checkpoint_reason=resp_data.get("checkpoint_reason"),
             end_turn=resp_data.get("end_turn"),
         )
+        digests = resp_data.get("accepted_tool_result_digests", [])
+        if not isinstance(digests, list) or not all(
+            isinstance(value, str)
+            and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value)
+            for value in digests
+        ):
+            raise UserError("Invalid accepted tool result digests.")
+        model_response._accepted_tool_result_digests = tuple(digests)
         omissions = resp_data.get("omitted_mcp_arguments", {})
         if not isinstance(omissions, dict):
             raise UserError("Invalid MCP argument omission paths.")
@@ -6343,7 +6361,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         _AMBIGUOUS_MCP_REJECTION,
         "Invalid local MCP approval schema version.",
-        "Invalid MCP argument omission schema version.",
+        "Invalid response metadata schema version.",
         "Restore the original local MCP approval policy.",
         "Run state JSON must be an object",
         "Run state is missing schema version",

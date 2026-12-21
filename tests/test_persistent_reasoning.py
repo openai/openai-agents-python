@@ -10,6 +10,7 @@ import httpx2
 import pytest
 from openai import AsyncOpenAI, BadRequestError, InternalServerError
 from openai.types.responses import (
+    ResponseApplyPatchToolCall,
     ResponseCompletedEvent,
     ResponseCustomToolCall,
     ResponseIncompleteEvent,
@@ -61,6 +62,7 @@ from agents import (
     tool_input_guardrail,
     tool_output_guardrail,
 )
+from agents.editor import ApplyPatchOperation, ApplyPatchResult
 from agents.models.interface import ModelTracing
 from agents.sandbox.memory.rollouts import terminal_metadata_for_result
 from agents.testing import ModelStep, ScriptedModel
@@ -1882,6 +1884,59 @@ async def test_checkpoint_keeps_strict_mcp_omissions_after_a_configuration_updat
         state.add_input([_update()])
         assert (await Runner.run(agent, state)).final_output == "Done"
         assert server.tool_results == ["result_read_{}"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("checkpoint", [False, True], ids=["hook-failure", "deadline"])
+async def test_resume_does_not_resend_an_accepted_patch_result(
+    stream: bool, checkpoint: bool
+) -> None:
+    from openai.types.responses import ResponseReasoningDeadline
+
+    class Editor(RecordingEditor):
+        def update_file(self, operation: ApplyPatchOperation) -> ApplyPatchResult:
+            self.operations.append(operation)
+            return ApplyPatchResult(status="completed")
+
+    editor = Editor()
+    patch = ResponseApplyPatchToolCall.model_validate(
+        dict(make_apply_patch_dict("edit"), id="patch", status="completed")
+    )
+    deadline = ResponseReasoningDeadline.model_validate(_expired()["output"][0])
+    done = ModelStep(output=[get_text_message("Done")], response_id="resp_done")
+    steps = [ModelStep(output=[deadline, patch], response_id="resp_call")]
+    if checkpoint:
+        steps.append(ModelStep(checkpoint_reason=_EXPIRY, response_id="resp_pause"))
+    model = ScriptedModel([*steps, done])
+    agent = Agent(
+        name="Worker",
+        model=model,
+        tools=[ApplyPatchTool(editor=editor, needs_approval=True)],
+        model_settings=ModelSettings(store=True, reasoning=Reasoning.model_validate(_NATIVE)),
+    )
+    approval = await Runner.run(agent, "Edit the file", auto_previous_response_id=True)
+    state = approval.to_state()
+    state.approve(state.get_interruptions()[0])
+    if checkpoint:
+        paused = await _run(agent, state, stream)
+        assert paused.checkpoint_reason == _EXPIRY
+        state = paused.to_state()
+        state.add_input([_update()])
+    else:
+        with pytest.raises(RuntimeError, match="after response"):
+            await _run(agent, state, stream, hooks=_FailAfterAcceptance())
+
+    assert model.calls[-1].input == [
+        {"type": "apply_patch_call_output", "call_id": "edit", "status": "completed"}
+    ]
+    restored = await RunState.from_string(agent, state.to_string())
+    assert (await _run(agent, restored, stream)).final_output == "Done"
+    assert len(model.calls) == (3 if checkpoint else 2)
+    if checkpoint:
+        assert model.calls[-1].previous_response_id == "resp_pause"
+        assert model.calls[-1].input == [_update()]
+    assert len(editor.operations) == 1
 
 
 @pytest.mark.allow_call_model_methods

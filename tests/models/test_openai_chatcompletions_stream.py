@@ -1743,7 +1743,8 @@ async def test_stream_response_warns_and_ignores_prompt_by_default(
     ):
         pass
 
-    assert "Reusable prompts are only supported by the Responses API" in caplog.text
+    assert "saved_prompts_deprecated" in caplog.text
+    assert "Remove `prompt`" in caplog.text
     assert "Ignoring `prompt`" in caplog.text
     assert captured_prompt is None
 
@@ -1807,7 +1808,7 @@ async def test_stream_response_rejects_prompt_in_strict_mode(monkeypatch) -> Non
         strict_feature_validation=True,
     ).get_model("gpt-4")
 
-    with pytest.raises(UserError, match="Reusable prompts"):
+    with pytest.raises(UserError, match=r"Reusable prompts.*saved_prompts_deprecated"):
         async for _ in model.stream_response(
             system_instructions=None,
             input="",
