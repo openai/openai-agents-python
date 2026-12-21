@@ -2420,7 +2420,10 @@ class AdvancedSQLiteSession(SQLiteSession):
 
                 if hasattr(usage_data, "input_tokens_details") and usage_data.input_tokens_details:
                     try:
-                        input_details_json = json.dumps(usage_data.input_tokens_details.__dict__)
+                        details = usage_data.input_tokens_details
+                        input_details_json = json.dumps(
+                            details.model_dump(include=set(type(details).model_fields))
+                        )
                     except (TypeError, ValueError) as e:
                         log_model_action_warning(
                             self._logger, "Failed to serialize input token details", e

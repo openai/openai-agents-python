@@ -39,7 +39,7 @@ from ....models._run_context import get_model_run_owner
 from ....models.openai_responses import OpenAIResponsesModel, _is_openai_omitted_value
 from ....tool import Tool
 from ....tool_context import ToolContext
-from ....usage import _mark_requests_completed_without_usage
+from ....usage import _combine_cache_write_details, _mark_requests_completed_without_usage
 
 _BETA_ID = "responses_multi_agent=v1"
 _ROOT_AGENT_NAME = "/root"
@@ -232,6 +232,12 @@ def _normalize_response_usage(value: object) -> ResponseUsage:
         return normalized
 
     normalized_input_details = _model_dump(normalized.input_tokens_details)
+    # Attribute-based conversion reads the beta model's default None even for omitted fields.
+    if (
+        isinstance(input_details, BaseModel)
+        and "cache_write_tokens_details" not in input_details.model_fields_set
+    ):
+        normalized_input_details.pop("cache_write_tokens_details", None)
     normalized_input_details["cache_write_tokens"] = cache_write_tokens
     return normalized.model_copy(
         update={
@@ -264,6 +270,11 @@ def _merge_response_usage(
         "cache_write_tokens": (previous_input_details.get("cache_write_tokens") or 0)
         + (current_input_details.get("cache_write_tokens") or 0),
     }
+    # Raw usage distinguishes omitted fields from explicitly reported nulls.
+    if "cache_write_tokens_details" in merged_input_details:
+        merged_input_details["cache_write_tokens_details"] = _combine_cache_write_details(
+            previous.input_tokens_details, current.input_tokens_details
+        )
     payload["input_tokens_details"] = merged_input_details
 
     previous_output_details = _model_dump(previous.output_tokens_details)
