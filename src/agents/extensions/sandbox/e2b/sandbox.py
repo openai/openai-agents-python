@@ -27,7 +27,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -786,6 +786,7 @@ class E2BSandboxSession(BaseSandboxSession):
         self._lifecycle_lock = asyncio.Lock()
         self._close_lock = _E2BCloseLock(self._lifecycle_lock)
         self._aclose_lock = self._close_lock
+        self._export_lock = asyncio.Lock()
         self._pty_lifecycle_lock = asyncio.Lock()
         self._startup_task: asyncio.Task[object] | None = None
         self._entered_start = 0
@@ -1024,6 +1025,7 @@ class E2BSandboxSession(BaseSandboxSession):
             async with (
                 active_close or nullcontext(),
                 self._lifecycle_lock,
+                self._export_lock,
                 self._pty_lifecycle_lock,
             ):
                 if not self._owns_target(target):
@@ -1702,6 +1704,11 @@ class E2BSandboxSession(BaseSandboxSession):
             ) from e
 
     async def persist_workspace(self) -> io.IOBase:
+        # Direct exports and stop share this boundary, but stop already holds the lifecycle lock.
+        async with self._export_lock:
+            return await self._persist_workspace_locked()
+
+    async def _persist_workspace_locked(self) -> io.IOBase:
         if self.state.workspace_persistence == _WORKSPACE_PERSISTENCE_SNAPSHOT:
             return await self._persist_workspace_via_snapshot()
         return await self._persist_workspace_via_tar()
@@ -2018,10 +2025,26 @@ class _E2BSandboxSessionWrapper(SandboxSession):
     async def start(self) -> None:
         # Register before an inline sink can suspend the public start operation.
         inner = cast(E2BSandboxSession, self._inner)
-        async with inner._start_request() as request:
-            await self._annotate(
-                op="start", start_data=None, run=lambda: inner._start_locked(request)
-            )
+        async with AsyncExitStack() as pending:
+            request = await pending.enter_async_context(inner._start_request())
+
+            async def run() -> None:
+                # Release before finish callbacks so a failed start can trigger shutdown.
+                async with pending.pop_all():
+                    await inner._start_locked(request)
+
+            await self._annotate(op="start", start_data=None, run=run)
+
+    async def persist_workspace(self) -> io.IOBase:
+        inner = cast(E2BSandboxSession, self._inner)
+        async with AsyncExitStack() as pending:
+            await pending.enter_async_context(inner._export_lock)
+
+            async def run() -> io.IOBase:
+                async with pending.pop_all():
+                    return await self._export_workspace(inner._persist_workspace_locked)
+
+            return await self._annotate_workspace_export(run)
 
     @redact_mount_error_data
     async def aclose(self) -> None:

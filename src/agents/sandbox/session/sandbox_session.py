@@ -780,18 +780,31 @@ class SandboxSession(BaseSandboxSession):
     async def resolve_exposed_port(self, port: int) -> ExposedPortEndpoint:
         return await self._inner.resolve_exposed_port(port)
 
-    @instrumented_op(
-        "persist_workspace",
-        data=_persist_start_data,
-        finish_data=_persist_finish_data,
-    )
-    @redact_mount_error_data
     async def persist_workspace(self) -> io.IOBase:
+        return await self._annotate_workspace_export(
+            lambda: self._export_workspace(self._inner.persist_workspace)
+        )
+
+    async def _annotate_workspace_export(
+        self, run: Callable[[], Coroutine[object, object, io.IOBase]]
+    ) -> io.IOBase:
+        data = _persist_start_data(self)
+        return await self._annotate(
+            op="persist_workspace",
+            start_data=data,
+            run=run,
+            finish_data=lambda result: _persist_finish_data(data, result),
+        )
+
+    @redact_mount_error_data
+    async def _export_workspace(
+        self, export: Callable[[], Coroutine[object, object, io.IOBase]]
+    ) -> io.IOBase:
         validate_manifest_mount_credential_boundaries(
             self._inner.state.manifest,
             provider_backend_id=self._inner.state.type,
         )
-        return await self._inner.persist_workspace()
+        return await export()
 
     @instrumented_op(
         "hydrate_workspace",
