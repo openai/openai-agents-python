@@ -336,8 +336,9 @@ exit "$status"
 _EXEC_STOP_GRACE_S = 0.5
 
 
-def _read_ssh_pipe(fd: int, size: int, timeout: float) -> bytes:
+def _read_ssh_pipe(pipe: io.BufferedReader, size: int, timeout: float) -> bytes:
     """Wait on the SSH subprocess pipe itself, since socket timeouts do not apply to it."""
+    fd = pipe.fileno()
     if sys.platform == "win32":
         import _winapi
         import msvcrt
@@ -352,26 +353,26 @@ def _read_ssh_pipe(fd: int, size: int, timeout: float) -> bytes:
                     raise TimeoutError
                 time.sleep(min(remaining, 0.01))
         except BrokenPipeError:
-            return b""
+            # The HTTP upgrade may already have buffered native command output.
+            pass
     else:
         with selectors.DefaultSelector() as selector:
             selector.register(fd, selectors.EVENT_READ)
             if not selector.select(timeout):
                 raise TimeoutError
-    return os.read(fd, size)
+    # Drain any buffered bytes first and never block waiting for a full frame.
+    return pipe.read1(size)
 
 
-def _supervise_shell(raw: Any, deadline: float) -> tuple[bytes, bytes]:
+def _read_timed_exec(raw: Any, deadline: float, *, supervise_shell: bool) -> tuple[bytes, bytes]:
     """Drive one Docker attach stream entirely on its owning worker."""
 
-    # Docker's shell-out SSH adapter wraps a buffered subprocess pipe. No output
-    # can precede the challenge, so read directly from the pipe from the first frame
-    # onward to avoid both read-ahead and waiting for a full frame.
+    # Docker's shell-out SSH adapter wraps a buffered subprocess pipe.
     pipe = getattr(getattr(raw, "proc", None), "stdout", None)
 
     def receive(size: int, timeout: float) -> bytes:
         if pipe is not None:
-            return _read_ssh_pipe(pipe.fileno(), size, timeout)
+            return _read_ssh_pipe(pipe, size, timeout)
         raw.settimeout(timeout)
         if isinstance(raw, docker_socket.NpipeSocket):
             # Docker's Windows pipe honors settimeout only on overlapped reads.
@@ -384,17 +385,19 @@ def _supervise_shell(raw: Any, deadline: float) -> tuple[bytes, bytes]:
                 raise
         return cast(bytes, raw.recv(size))
 
-    token = uuid.uuid4().hex.encode()
-    marker = b"\0" + token + b"\0"
-    budget = deadline - time.monotonic()
-    if budget <= 0:
-        with suppress(Exception):
-            raw.settimeout(_EXEC_STOP_GRACE_S)
-            raw.sendall(b"\n")
-        raise asyncio.TimeoutError
+    marker = None
+    if supervise_shell:
+        token = uuid.uuid4().hex.encode()
+        marker = b"\0" + token + b"\0"
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            with suppress(Exception):
+                raw.settimeout(_EXEC_STOP_GRACE_S)
+                raw.sendall(b"\n")
+            raise asyncio.TimeoutError
+        raw.settimeout(budget)
+        raw.sendall(token + b"\n")
 
-    raw.settimeout(budget)
-    raw.sendall(token + b"\n")
     stdout, stderr = bytearray(), bytearray()
     remaining = 0
     header = bytearray()
@@ -424,9 +427,9 @@ def _supervise_shell(raw: Any, deadline: float) -> tuple[bytes, bytes]:
                     header.clear()
                 continue
             remaining -= len(chunk)
-            start = max(0, len(output) - len(marker) + 1)
             output.extend(chunk)
-            if output is stderr and phase != "finished":
+            if marker is not None and output is stderr and phase != "finished":
+                start = max(0, len(stderr) - len(chunk) - len(marker) + 1)
                 index = stderr.find(marker, start)
                 if index >= 0:
                     del stderr[index : index + len(marker)]
@@ -441,7 +444,7 @@ def _supervise_shell(raw: Any, deadline: float) -> tuple[bytes, bytes]:
                         raw.sendall(b"done\n")
                         phase = "finished"
     except TimeoutError:
-        if phase != "finished":
+        if supervise_shell and phase != "finished":
             with suppress(Exception):
                 raw.settimeout(_EXEC_STOP_GRACE_S)
                 raw.sendall(b"stop\n")
@@ -810,7 +813,7 @@ class DockerSandboxSession(BaseSandboxSession):
         command_for_errors: tuple[str | Path, ...],
         kill_on_timeout: bool,
     ) -> ExecResult:
-        deadline = time.monotonic() + timeout if kill_on_timeout and timeout is not None else None
+        deadline = time.monotonic() + timeout if timeout is not None else None
 
         def run() -> tuple[int | None, tuple[bytes | None, bytes | None]]:
             if deadline is None:
@@ -822,27 +825,35 @@ class DockerSandboxSession(BaseSandboxSession):
             client = self._container.client
             assert client is not None
             api = client.api
+            # Keep native argv and stdin semantics. An attached stream lets the
+            # worker stop reading at the deadline even if the command lives on.
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError
             exec_id = api.exec_create(
                 self._container.id,
-                ["sh", "-c", _TIMED_EXEC_SCRIPT, "sh", *cmd],
-                stdin=True,
+                ["sh", "-c", _TIMED_EXEC_SCRIPT, "sh", *cmd] if kill_on_timeout else cmd,
+                stdin=kill_on_timeout,
                 workdir=workdir,
                 user=user or "",
             )["Id"]
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError
             stream = self._start_exec_socket(api=api, exec_id=exec_id)
             try:
-                output = _supervise_shell(stream.raw_sock, deadline)
+                output = _read_timed_exec(
+                    stream.raw_sock, deadline, supervise_shell=kill_on_timeout
+                )
             finally:
                 with suppress(Exception):
                     stream.close()
+            if time.monotonic() >= deadline:
+                raise asyncio.TimeoutError
             return api.exec_inspect(exec_id)["ExitCode"], output
 
         future = asyncio.get_running_loop().run_in_executor(_DOCKER_EXECUTOR, run)
         try:
             limit = (
-                timeout + _EXEC_STOP_GRACE_S
-                if timeout is not None and deadline is not None
-                else timeout
+                timeout + _EXEC_STOP_GRACE_S if timeout is not None and kill_on_timeout else timeout
             )
             exit_code, (stdout, stderr) = await asyncio.wait_for(future, timeout=limit)
             if deadline is not None and time.monotonic() >= deadline:
@@ -854,7 +865,7 @@ class DockerSandboxSession(BaseSandboxSession):
                 deadline is None or time.monotonic() < deadline
             ):
                 raise ExecTransportError(command=command_for_errors, cause=e) from e
-            # Docker only reports the supervisor's exit. Descendants can leave its group.
+            # Docker reports only the exec process's exit. Descendants can leave its group.
             raise ExecTimeoutError(
                 command=command_for_errors,
                 timeout_s=timeout,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import AsyncExitStack
 
 import pytest
 
@@ -125,3 +126,43 @@ async def test_docker_timeout_isolates_overlapping_commands(image: str) -> None:
             await client.delete(session)
     finally:
         engine.close()
+
+
+@pytest.mark.containers
+async def test_docker_native_timeouts_release_workers_for_another_session() -> None:
+    import docker  # type: ignore[import-untyped]
+
+    from agents.sandbox.sandboxes.docker import DockerSandboxClient, DockerSandboxClientOptions
+
+    try:
+        engine = docker.from_env()
+    except docker.errors.DockerException:
+        skip_or_fail("Docker exec timeout coverage requires a local Docker daemon.")
+        return
+
+    client = DockerSandboxClient(engine)
+    options = DockerSandboxClientOptions(image=DEFAULT_PYTHON_SANDBOX_IMAGE, network_mode="none")
+    async with AsyncExitStack() as stack:
+        stack.callback(engine.close)
+        busy = await client.create(options=options)
+        stack.push_async_callback(client.delete, busy)
+        await stack.enter_async_context(busy)
+        other = await client.create(options=options)
+        stack.push_async_callback(client.delete, other)
+        await stack.enter_async_context(other)
+
+        async def run_sleeper() -> None:
+            with pytest.raises(ExecTimeoutError):
+                await busy.exec("sleep", "30", shell=False, timeout=1)
+
+        # Occupy all eight shared workers, then prove the second session can
+        # run while every native command is still alive in the first container.
+        await asyncio.gather(*(run_sleeper() for _ in range(8)))
+        result = await asyncio.wait_for(other.exec("true", shell=False), timeout=3)
+        assert result.ok()
+        sleepers = await busy.exec(
+            'for f in /proc/[0-9]*/comm; do read name < "$f" && '
+            'test "$name" = sleep && echo sleep; done; :',
+            timeout=3,
+        )
+        assert sleepers.stdout.splitlines() == [b"sleep"] * 8

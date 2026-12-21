@@ -4189,7 +4189,7 @@ async def test_docker_exec_omits_workdir_until_workspace_ready(
 
     monkeypatch.setattr(loop, "run_in_executor", fake_run_in_executor)
 
-    result = await session._exec_internal("find", ".", timeout=0.01)
+    result = await session._exec_internal("find", ".")
 
     assert result.ok()
     assert container.exec_calls == [
@@ -4233,7 +4233,7 @@ async def test_docker_exec_unknown_exit_code_is_transport_error(
     monkeypatch.setattr(loop, "run_in_executor", fake_run_in_executor)
 
     with pytest.raises(ExecTransportError) as exc_info:
-        await session._exec_internal("find", ".", timeout=0.01)
+        await session._exec_internal("find", ".")
 
     assert exc_info.value.context == {
         "command": ("find", "."),
@@ -4282,7 +4282,7 @@ async def test_docker_exec_uses_manifest_root_as_workdir_after_workspace_ready(
 
     monkeypatch.setattr(loop, "run_in_executor", fake_run_in_executor)
 
-    result = await session._exec_internal("find", ".", timeout=0.01)
+    result = await session._exec_internal("find", ".")
 
     assert result.ok()
     assert container.exec_calls == [
@@ -4295,44 +4295,52 @@ async def test_docker_exec_uses_manifest_root_as_workdir_after_workspace_ready(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shell", "expected"),
+    [(False, ["whoami"]), (["sh", "-lc"], ["sh", "-lc", "whoami"])],
+)
 async def test_docker_exec_uses_native_docker_user_without_sudo(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, shell: bool | list[str], expected: list[str]
 ) -> None:
-    container = _ExecRunContainer()
-    session = DockerSandboxSession(
-        docker_client=object(),
-        container=container,
-        state=DockerSandboxSessionState(
-            manifest=Manifest(root="/workspace"),
-            snapshot=NoopSnapshot(id="snapshot"),
-            image=DEFAULT_PYTHON_SANDBOX_IMAGE,
-            container_id="container",
-        ),
-    )
+    # Native commands must receive no control input, even for a custom sh -lc.
+    api = _FakePtyApi()
+    session = _timed_session(_FakePtyContainer(api))
+    api.exit_code = 17
+    api.running = False
+    frames = io.BytesIO(b"\x01\0\0\0\0\0\0\x04out\0\x02\0\0\0\0\0\0\x04err\0")
+    monkeypatch.setattr(api.socket, "recv", frames.read)
+    result = await session.exec("whoami", timeout=5, user="sandbox-user", shell=shell)
 
-    loop = asyncio.get_running_loop()
+    assert (result.exit_code, result.stdout, result.stderr) == (17, b"out\0", b"err\0")
+    [call] = api.exec_create_calls
+    assert call["cmd"] == expected
+    assert call["user"] == "sandbox-user"
+    assert call["workdir"] == "/workspace"
+    assert call["stdin"] is False
+    assert not api.socket.sent
+    assert api.socket.closed
 
-    def fake_run_in_executor(
-        executor: object, func: Callable[[], object]
-    ) -> asyncio.Future[object]:
-        _ = executor
-        future: asyncio.Future[object] = asyncio.Future()
-        future.set_result(func())
-        return future
 
-    monkeypatch.setattr(loop, "run_in_executor", fake_run_in_executor)
+@pytest.mark.asyncio
+async def test_docker_native_timeout_closes_partial_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep the remote exec running after a read timeout inside a Docker frame.
+    api = _FakePtyApi()
+    session = _timed_session(_FakePtyContainer(api))
+    frames = io.BytesIO(b"\x01\0\0\0\0\0\0\x04out")
 
-    result = await session.exec("whoami", timeout=0.01, user="sandbox-user", shell=["sh", "-lc"])
+    def receive(size: int) -> bytes:
+        if chunk := frames.read(size):
+            return chunk
+        raise TimeoutError
 
-    assert result.ok()
-    assert container.exec_calls == [
-        {
-            "cmd": ["sh", "-lc", "whoami"],
-            "demux": True,
-            "workdir": None,
-            "user": "sandbox-user",
-        }
-    ]
+    monkeypatch.setattr(api.socket, "recv", receive)
+    with pytest.raises(ExecTimeoutError) as error:
+        await session.exec("slow", shell=False, timeout=5)
+    assert error.value.context["termination_confirmed"] is False
+    assert api.running
+    assert api.socket.closed
+    assert not api.socket.sent
+    assert not api.exec_inspect_calls
 
 
 @pytest.mark.asyncio
@@ -4989,7 +4997,7 @@ async def test_docker_resume_recovers_workspace_workdir_for_direct_state(
 
     monkeypatch.setattr(loop, "run_in_executor", fake_run_in_executor)
 
-    result = await resumed._inner._exec_internal("find", ".", timeout=0.01)
+    result = await resumed._inner._exec_internal("find", ".")
 
     assert result.ok()
     assert resumed._inner.state.workspace_root_ready is True
