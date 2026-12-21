@@ -757,6 +757,32 @@ class TestDaytonaSandbox:
         assert result.stderr == b"hello stderr"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("reconnect", [True, False])
+    async def test_resume_activates_retained_mount_only_on_fresh_backend(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        reconnect: bool,
+    ) -> None:
+        daytona_module = _load_daytona_module(monkeypatch)
+        events: list[tuple[str, str]] = []
+        mount = _RecordingMount(ephemeral=False).bind_events(events)
+        async with daytona_module.DaytonaSandboxClient() as client:
+            session = await client.create(
+                manifest=Manifest(
+                    root="/workspace", entries={"nested": Dir(children={"data": mount})}
+                ),
+                options=daytona_module.DaytonaSandboxClientOptions(),
+            )
+            await session.start()
+            assert events == [("mount", "/workspace/nested/data")]
+            events.clear()
+            if not reconnect:
+                _FakeAsyncDaytona.get_error = RuntimeError("sandbox_not_found")
+            resumed = await client.resume(session.state)
+            await resumed.start()
+            assert events == ([] if reconnect else [("mount", "/workspace/nested/data")])
+
+    @pytest.mark.asyncio
     async def test_resume_reconnects_paused_sandbox_and_preserves_state(
         self,
         monkeypatch: pytest.MonkeyPatch,

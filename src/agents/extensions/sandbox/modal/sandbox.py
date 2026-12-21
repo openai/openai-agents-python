@@ -55,7 +55,12 @@ from ....sandbox.errors import (
     WorkspaceWriteTypeError,
 )
 from ....sandbox.manifest import Manifest
-from ....sandbox.session import SandboxSession, SandboxSessionState
+from ....sandbox.session import (
+    SandboxSession,
+    SandboxSessionState,
+    manifest_ops,
+    snapshot_lifecycle,
+)
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
 from ....sandbox.session.dependencies import Dependencies
 from ....sandbox.session.manager import Instrumentation
@@ -76,6 +81,7 @@ from ....sandbox.session.pty_types import (
     resolve_pty_write_yield_time_ms,
 )
 from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
+from ....sandbox.session.tar_workspace import literal_tar_flags
 from ....sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ....sandbox.types import ExecResult, ExposedPortEndpoint, User
 from ....sandbox.util.retry import (
@@ -1369,6 +1375,13 @@ class ModalSandboxSession(BaseSandboxSession):
 
     @redact_mount_error_data
     async def persist_workspace(self) -> io.IOBase:
+        if self.state.workspace_persistence != _WORKSPACE_PERSISTENCE_TAR:
+            # Both native modes recursively remove plain ephemeral entries before capture.
+            plain_skip = self._modal_snapshot_plain_skip_relpaths(self._workspace_root_path())
+            if Path(".") in self._mount_relpaths_within_workspace() or any(
+                self._overlapping_mount_relpaths(path) for path in plain_skip
+            ):
+                return await self._persist_workspace_via_tar()
         if self.state.workspace_persistence == _WORKSPACE_PERSISTENCE_SNAPSHOT_FILESYSTEM:
             return await self._persist_workspace_via_snapshot_filesystem()
         if self.state.workspace_persistence == _WORKSPACE_PERSISTENCE_SNAPSHOT_DIRECTORY:
@@ -1380,7 +1393,8 @@ class ModalSandboxSession(BaseSandboxSession):
         if self.state.workspace_persistence == _WORKSPACE_PERSISTENCE_SNAPSHOT_FILESYSTEM:
             return await self._hydrate_workspace_via_snapshot_filesystem(data)
         if self.state.workspace_persistence == _WORKSPACE_PERSISTENCE_SNAPSHOT_DIRECTORY:
-            return await self._hydrate_workspace_via_snapshot_directory(data)
+            await self._hydrate_workspace_via_snapshot_directory(data)
+            return
         return await self._hydrate_workspace_via_tar(data)
 
     async def _persist_workspace_via_snapshot_filesystem(self) -> io.IOBase:
@@ -1797,31 +1811,22 @@ class ModalSandboxSession(BaseSandboxSession):
                 continue
         return plain_skip - mount_skip_rel_paths
 
-    def _modal_tar_skip_relpaths(self, root: Path) -> set[Path]:
-        """Return Modal tar-capture skip paths, including resolved mount targets."""
-
-        skip = self._persist_workspace_skip_relpaths()
-        for _mount_entry, mount_path in self.state.manifest.mount_targets():
-            try:
-                skip.add(mount_path.relative_to(root))
-            except ValueError:
-                continue
-        return skip
-
     @retry_async(retry_if=lambda exc, self: _modal_tar_persist_retryable(exc))
     async def _persist_workspace_via_tar(self) -> io.IOBase:
         # Existing tar implementation extracted so snapshot_filesystem mode can fall back cleanly.
         root = self._workspace_root_path()
         error_root = posix_path_for_error(root)
-        skip = self._modal_tar_skip_relpaths(root)
+        skip = self._persist_workspace_skip_relpaths() | self._mount_relpaths_within_workspace()
 
-        excludes: list[str] = []
+        excludes = literal_tar_flags(skip)
         for rel in sorted(skip, key=lambda p: p.as_posix()):
             # Strip a leading "./" prefix only. `lstrip("./")` strips a *set* of
             # characters, which would eat leading dots of dot-prefixed skip paths
             # (e.g. ".venv" -> "venv"), producing a wrong exclude pattern. Match the
             # Cloudflare backend, which uses removeprefix here.
-            excludes.extend(["--exclude", f"./{rel.as_posix().removeprefix('./')}"])
+            excludes.extend(
+                ["--exclude", "." if rel == Path(".") else f"./{rel.as_posix().removeprefix('./')}"]
+            )
 
         cmd: list[str] = [
             "tar",
@@ -1867,7 +1872,19 @@ class ModalSandboxSession(BaseSandboxSession):
             return await self._hydrate_workspace_via_tar(io.BytesIO(raw))
         await self._restore_snapshot_filesystem_image(snapshot_id=snapshot_id, root=root)
 
-    async def _hydrate_workspace_via_snapshot_directory(self, data: io.IOBase) -> None:
+    async def _restore_snapshot_and_reapply_ephemeral_on_resume(self) -> None:
+        if self.state.workspace_persistence != _WORKSPACE_PERSISTENCE_SNAPSHOT_DIRECTORY:
+            return await super()._restore_snapshot_and_reapply_ephemeral_on_resume()
+
+        async with snapshot_lifecycle.workspace_archive_on_resume(self) as archive:
+            restored = await self._hydrate_workspace_via_snapshot_directory(archive)
+        if self.should_provision_manifest_accounts_on_resume():
+            await self.provision_manifest_accounts()
+        await manifest_ops.reapply_except_retained_mounts(self, restored)
+
+    async def _hydrate_workspace_via_snapshot_directory(
+        self, data: io.IOBase
+    ) -> list[tuple[Mount, Path]]:
         """
         Hydrate using Modal's snapshot_directory restore API when the
         persisted payload is a snapshot ref. Otherwise, fall back to tar extraction.
@@ -1880,8 +1897,13 @@ class ModalSandboxSession(BaseSandboxSession):
             invalid_reason="snapshot_directory_invalid_snapshot_id",
         )
         if snapshot_id is None:
-            return await self._hydrate_workspace_via_tar(io.BytesIO(raw))
-        await self._restore_snapshot_directory_image(snapshot_id=snapshot_id, root=root)
+            await self._hydrate_workspace_via_tar(io.BytesIO(raw))
+            return []
+        restored = self._snapshot_directory_mount_targets_to_restore(root)
+        await self._restore_snapshot_directory_image(
+            snapshot_id=snapshot_id, root=root, targets=restored
+        )
+        return restored
 
     def _read_modal_snapshot_id_from_archive(
         self,
@@ -1964,7 +1986,9 @@ class ModalSandboxSession(BaseSandboxSession):
                 cause=e,
             ) from e
 
-    async def _restore_snapshot_directory_image(self, *, snapshot_id: str, root: Path) -> None:
+    async def _restore_snapshot_directory_image(
+        self, *, snapshot_id: str, root: Path, targets: list[tuple[Mount, Path]]
+    ) -> None:
         await self._ensure_sandbox()
         assert self._sandbox is not None
         sandbox = self._sandbox
@@ -2001,7 +2025,7 @@ class ModalSandboxSession(BaseSandboxSession):
             else:
                 remount_error, remount_cancelled = await _restore_detached_mounts_settled(
                     self,
-                    self._snapshot_directory_mount_targets_to_restore(root),
+                    targets,
                     error_path=root,
                     error_cls=WorkspaceArchiveWriteError,
                 )
@@ -2058,7 +2082,8 @@ class ModalSandboxSession(BaseSandboxSession):
             # `_persist_workspace_skip_relpaths()`.
             validate_tar_bytes(
                 bytes(raw),
-                reject_rel_paths=self.state.manifest.ephemeral_persistence_paths(),
+                reject_rel_paths=self.state.manifest.ephemeral_persistence_paths()
+                | self._mount_relpaths_within_workspace(),
                 allow_external_symlink_targets=False,
             )
         except UnsafeTarMemberError as e:

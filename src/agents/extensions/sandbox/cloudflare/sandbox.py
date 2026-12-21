@@ -1450,6 +1450,11 @@ class CloudflareSandboxSession(BaseSandboxSession):
     async def _persist_workspace_via_http(self) -> io.IOBase:
         root = self._workspace_root_path()
         skip = self._persist_workspace_skip_relpaths()
+        # The mount transaction already detached these targets. A comma in a mount
+        # name would turn a single exclusion into several unrelated workspace paths.
+        skip.difference_update(
+            path for path in self._mount_relpaths_within_workspace() if "," in path.as_posix()
+        )
         excludes_param = ",".join(
             rel.as_posix().removeprefix("./")
             for rel in sorted(skip, key=lambda rel: rel.as_posix())

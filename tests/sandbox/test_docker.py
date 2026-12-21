@@ -1407,30 +1407,53 @@ async def test_docker_persist_workspace_prunes_mount_paths_without_mount_lifecyc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ancestor", [False, True])
 async def test_docker_persist_workspace_skips_workspace_root_mount_without_traversing_remote_data(
     tmp_path: Path,
+    ancestor: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host_root = tmp_path / "container"
-    workspace = host_root / "workspace"
+    root = "/mnt/data/work" if ancestor else "/workspace"
+    workspace = host_root / root.lstrip("/")
     workspace.mkdir(parents=True)
     (workspace / "remote.txt").write_text("remote", encoding="utf-8")
 
     session = _HostBackedDockerSession(
         host_root=host_root,
         manifest=Manifest(
-            root="/workspace",
+            root=root,
             entries={
-                "root-mount": _RecordingMount(mount_path=Path("/workspace")),
+                "root-mount": S3Mount(
+                    bucket="bucket",
+                    ephemeral=False,
+                    read_only=False,
+                    mount_path=Path("//mnt/data"),
+                    mount_strategy=DockerVolumeMountStrategy(driver="rclone"),
+                )
+                if ancestor
+                else _RecordingMount(mount_path=Path("/workspace")),
             },
         ),
     )
 
     archive = await session.persist_workspace()
 
-    names = _archive_member_names(archive)
+    payload = archive.read()
+    names = _archive_member_names(io.BytesIO(payload))
 
     assert "." in names
     assert "remote.txt" not in names
+
+    async def unexpected_extract(**kwargs: object) -> None:
+        pytest.fail("Extracting the staging directory would change mounted root metadata.")
+
+    monkeypatch.setattr(session, "_stream_into_exec", unexpected_extract)
+    await session._clear_workspace_root_on_resume()
+    await session.hydrate_workspace(io.BytesIO(payload))
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.hydrate_workspace(io.BytesIO(_tar_bytes("remote.txt")))
+    assert (workspace / "remote.txt").read_text(encoding="utf-8") == "remote"
 
 
 @pytest.mark.asyncio
@@ -1875,6 +1898,44 @@ async def test_docker_hydrate_workspace_rejects_unsafe_tar_members(
         "reason": reason,
         "member": member_name,
     }
+
+
+@pytest.mark.asyncio
+async def test_docker_hydration_rejects_legacy_archive_member_under_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "container" / "workspace"
+    sentinel = workspace / "data" / "old-report"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_bytes(b"external")
+    (workspace / "local").write_bytes(b"workspace")
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        read_only=False,
+        mount_path=Path("//workspace/data"),
+        mount_strategy=DockerVolumeMountStrategy(driver="rclone"),
+    )
+    session = _HostBackedDockerSession(
+        host_root=tmp_path / "container",
+        manifest=Manifest(root="/workspace", entries={"volume": mount}),
+    )
+
+    names = _archive_member_names(await session.persist_workspace())
+    assert "local" in names
+    assert "data/old-report" not in names
+    await session._clear_workspace_root_on_resume()
+    assert not (workspace / "local").exists()
+    assert sentinel.read_bytes() == b"external"
+
+    async def unexpected_extract(**kwargs: object) -> None:
+        pytest.fail("Mounted files must be rejected before streaming data into tar.")
+
+    monkeypatch.setattr(session, "_stream_into_exec", unexpected_extract)
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.hydrate_workspace(io.BytesIO(_tar_bytes("data/old-report")))
+    assert sentinel.read_bytes() == b"external"
 
 
 @pytest.mark.asyncio

@@ -87,6 +87,7 @@ from agents.sandbox.errors import (
     InvalidManifestPathError,
     MountConfigError,
     WorkspaceArchiveWriteError,
+    WorkspaceStartError,
 )
 from agents.sandbox.files import EntryKind, FileEntry
 from agents.sandbox.manifest import Environment
@@ -2764,7 +2765,369 @@ async def test_unix_local_client_delete_skips_rmtree_when_unmount_fails(
 
 
 @pytest.mark.asyncio
-async def test_unix_local_persist_workspace_excludes_mounted_directory_contents() -> None:
+@pytest.mark.parametrize("inside", [False, True])
+async def test_unix_local_delete_declines_ambiguous_mount_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside: bool
+) -> None:
+    client = UnixLocalSandboxClient()
+    session = await client.create(
+        manifest=Manifest(
+            entries={
+                "data": S3Mount(
+                    bucket="bucket",
+                    ephemeral=False,
+                    mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+                )
+            }
+        )
+    )
+    root = Path(session.state.manifest.root)
+    actual = (root if inside else tmp_path) / "actual"
+    actual.mkdir()
+    sentinel = actual / "report"
+    sentinel.write_bytes(b"external")
+    (root / "data").symlink_to(actual, target_is_directory=True)
+    # Use a real link and record host unmounts without touching a live filesystem.
+    unmount = AsyncMock()
+    monkeypatch.setattr(S3Mount, "unmount", unmount)
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == actual.resolve())
+    apply = AsyncMock(return_value=[])
+    monkeypatch.setattr(S3Mount, "apply", apply)
+    try:
+        await client.delete(session)
+        unmount.assert_not_awaited()
+        assert root.exists()
+        assert sentinel.read_bytes() == b"external"
+        with pytest.raises(WorkspaceStartError):
+            await session.start()
+        apply.assert_not_awaited()
+    finally:
+        await session.shutdown()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_unix_local_mount_rejects_redirected_parent_segment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        mount_path=Path("repo/../actual"),
+        mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+    )
+    session = await client.create(manifest=Manifest(entries={"logical": mount}))
+    root = Path(session.state.manifest.root)
+    repo = root / "repo"
+    repo.mkdir()
+    actual = root / "actual"
+    redirected = root / "nested" / "actual"
+
+    # Keep the real path resolution and simulate only the mount helper and host attachment.
+    async def attach(*args: object, **kwargs: object) -> list[object]:
+        actual.mkdir()
+        return []
+
+    unmount = AsyncMock()
+    monkeypatch.setattr(S3Mount, "apply", attach)
+    monkeypatch.setattr(S3Mount, "unmount", unmount)
+    monkeypatch.setattr(Path, "is_mount", lambda path: actual.exists() and path == actual.resolve())
+    try:
+        await session.start()
+        (actual / "original").write_bytes(b"original")
+        redirected.mkdir(parents=True)
+        (redirected / "report").write_bytes(b"external")
+        (root / "nested" / "sub").mkdir()
+        repo.rmdir()
+        repo.symlink_to("nested/sub", target_is_directory=True)
+
+        await client.delete(session)
+        unmount.assert_not_awaited()
+        assert (actual / "original").read_bytes() == b"original"
+        assert (redirected / "report").read_bytes() == b"external"
+        with await session.persist_workspace() as archive, tarfile.open(fileobj=archive) as tar:
+            assert not any(name.endswith(("/report", "/original")) for name in tar.getnames())
+        resumed = await client.resume(session.state)
+        try:
+            with pytest.raises(WorkspaceStartError) as error:
+                await resumed.start()
+            assert error.value.context["reason"] == "ambiguous_mount_target"
+        finally:
+            await resumed.shutdown()
+    finally:
+        await session.shutdown()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_unix_local_delete_does_not_claim_external_mount_before_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = UnixLocalSandboxClient()
+    session = await client.create(
+        manifest=Manifest(
+            entries={
+                "logical": S3Mount(
+                    bucket="bucket",
+                    mount_path=tmp_path,
+                    ephemeral=False,
+                    mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+                )
+            }
+        )
+    )
+    # Record host commands instead of running an unmount outside the temporary root.
+    execute = AsyncMock()
+    monkeypatch.setattr(session._inner, "exec", execute)
+    await client.delete(session)
+    execute.assert_not_awaited()
+    assert not Path(session.state.manifest.root).exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("physical_override", [False, True])
+async def test_unix_local_resume_preserves_mount_under_aliased_root(
+    tmp_path: Path,
+    physical_override: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    physical = tmp_path / "physical"
+    physical.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(physical, target_is_directory=True)
+    root = alias / "workspace"
+    target = root / "parent/remote"
+    mount = S3Mount(
+        bucket="bucket",
+        mount_path=target.resolve() if physical_override else None,
+        ephemeral=False,
+        mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+    )
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    # Substitute the storage attachment only and exercise real listing, pruning and extraction.
+    attached = False
+
+    async def attach(*args: object, **kwargs: object) -> list[object]:
+        nonlocal attached
+        assert not attached
+        target.mkdir(parents=True, exist_ok=True)
+        attached = True
+        return []
+
+    monkeypatch.setattr(S3Mount, "apply", attach)
+    monkeypatch.setattr(
+        Path, "is_mount", lambda path: attached and path.resolve() == target.resolve()
+    )
+    session = await client.create(
+        manifest=Manifest(root=str(root), entries={"parent/remote": mount}),
+        snapshot=LocalSnapshotSpec(base_path=tmp_path / "snapshots"),
+    )
+    await session.start()
+    sentinel = target / "data.txt"
+    sentinel.write_bytes(b"original")
+    with await session._inner.persist_workspace() as archive, tarfile.open(fileobj=archive) as tar:
+        assert "./parent/remote/data.txt" not in tar.getnames()
+    await session.stop()
+    sentinel.write_bytes(b"external")
+    stale = root / "parent/stale.txt"
+    stale.write_bytes(b"stale")
+    resumed = await client.resume(session.state)
+    try:
+        await resumed.start()
+        assert sentinel.read_bytes() == b"external"
+        assert not stale.exists()
+        attached = False
+        replacement = await client.resume(session.state)
+        try:
+            await replacement.start()
+            assert attached
+        finally:
+            await replacement.shutdown()
+    finally:
+        await resumed.shutdown()
+        await session.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", ["deserialized", "changed", "retained"])
+async def test_unix_local_rejects_legacy_mount_members_before_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    identity: str,
+) -> None:
+    root = tmp_path / "workspace"
+    target = root / "remote"
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+    )
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    session = await client.create(
+        manifest=Manifest(root=str(root), entries={"remote": mount}),
+        snapshot=LocalSnapshotSpec(base_path=tmp_path / "snapshots"),
+    )
+
+    # Model an attached filesystem with real local contents and a stable identity.
+    async def attach(*args: object, **kwargs: object) -> list[object]:
+        target.mkdir()
+        return []
+
+    monkeypatch.setattr(S3Mount, "apply", attach)
+    monkeypatch.setattr(Path, "is_mount", lambda path: path == target and target.exists())
+    await session.start()
+    (target / "report").write_bytes(b"external")
+    (root / "keep").write_bytes(b"live")
+    # Released captures could include ordinary files below a False mount.
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        member = tarfile.TarInfo("./remote/report")
+        member.size = len(b"stale")
+        tar.addfile(member, io.BytesIO(b"stale"))
+    archive.seek(0)
+    await session.state.snapshot.persist(archive)
+    state = session.state
+    if identity == "deserialized":
+        state = client.deserialize_session_state(client.serialize_session_state(state))
+    elif identity == "changed":
+        state.manifest.entries["remote"] = mount.model_copy(update={"bucket": "different"})
+    resumed = await client.resume(state)
+    try:
+        with pytest.raises(
+            WorkspaceStartError if identity != "retained" else WorkspaceArchiveWriteError
+        ) as error:
+            await resumed.start()
+        if identity != "retained":
+            assert error.value.context["reason"] == "unknown_existing_mount"
+        else:
+            assert "overlaps protected path" in str(error.value.context["reason"])
+        assert (target / "report").read_bytes() == b"external"
+        assert (root / "keep").read_bytes() == b"live"
+    finally:
+        await resumed.shutdown()
+        await session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unix_local_resume_reactivates_only_missing_occurrence_of_shared_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+    )
+    attached: set[Path] = set()
+    activated: list[Path] = []
+
+    # Track attachment per destination while sharing the exact same manifest object.
+    async def attach(
+        self: S3Mount, session: BaseSandboxSession, dest: Path, base_dir: Path
+    ) -> list[object]:
+        assert dest not in attached
+        dest.mkdir(parents=True, exist_ok=True)
+        activated.append(dest)
+        attached.add(dest)
+        return []
+
+    monkeypatch.setattr(S3Mount, "apply", attach)
+    monkeypatch.setattr(Path, "is_mount", lambda path: path in attached)
+    root = tmp_path / "workspace"
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    session = await client.create(
+        manifest=Manifest(root=str(root), entries={"left": mount, "nested/right": mount}),
+        snapshot=LocalSnapshotSpec(base_path=tmp_path / "snapshots"),
+    )
+    await session.start()
+    await session.stop()
+    attached.remove(root / "nested/right")
+    activated.clear()
+    resumed = await client.resume(session.state)
+    try:
+        await resumed.start()
+        assert activated == [root / "nested/right"]
+        assert attached == {root / "left", root / "nested/right"}
+    finally:
+        await resumed.shutdown()
+        await session.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_unix_local_persist_excludes_mount_covering_workspace(tmp_path: Path) -> None:
+    (tmp_path / "remote.txt").write_bytes(b"remote")
+    session = await UnixLocalSandboxClient().create(
+        manifest=Manifest(
+            root=tmp_path.as_posix(),
+            entries={
+                "logical": S3Mount(
+                    bucket="bucket",
+                    mount_path=Path("."),
+                    ephemeral=False,
+                    mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+                )
+            },
+        )
+    )
+    with await session.persist_workspace() as archive, tarfile.open(fileobj=archive) as tar:
+        assert tar.getnames() == []
+
+
+@pytest.mark.asyncio
+async def test_unix_local_delete_preserves_workspace_when_mount_stays_attached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = UnixLocalSandboxClient()
+    session = await client.create(
+        manifest=Manifest(
+            entries={
+                "logical": S3Mount(
+                    bucket="bucket",
+                    mount_path=Path("actual"),
+                    ephemeral=False,
+                    mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+                )
+            }
+        )
+    )
+    root = Path(session.state.manifest.root)
+    target = root / "actual"
+    attached = False
+
+    async def attach(*args: object, **kwargs: object) -> list[object]:
+        nonlocal attached
+        target.mkdir()
+        attached = True
+        return []
+
+    monkeypatch.setattr(S3Mount, "apply", attach)
+    monkeypatch.setattr(
+        Path, "is_mount", lambda path: attached and path.resolve() == target.resolve()
+    )
+    await session.start()
+    sentinel = target / "remote.txt"
+    sentinel.write_bytes(b"remote")
+
+    # Simulate the host mount and command status without attaching external storage.
+    async def busy(*args: object, **kwargs: object) -> ExecResult:
+        return ExecResult(stdout=b"", stderr=b"busy", exit_code=1)
+
+    monkeypatch.setattr(session._inner, "exec", busy)
+    try:
+        await client.delete(session)
+        assert sentinel.read_bytes() == b"remote"
+    finally:
+        await session.shutdown()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ephemeral", [True, False])
+async def test_unix_local_persist_workspace_excludes_mounted_directory_contents(
+    ephemeral: bool,
+) -> None:
     workspace_root = Path(tempfile.mkdtemp(prefix="workspace-root-"))
     (workspace_root / "logical").mkdir(parents=True)
     (workspace_root / "logical" / "marker.txt").write_text("logical", encoding="utf-8")
@@ -2778,6 +3141,7 @@ async def test_unix_local_persist_workspace_excludes_mounted_directory_contents(
                 entries={
                     "logical": S3Mount(
                         bucket="bucket",
+                        ephemeral=ephemeral,
                         mount_path=Path("actual"),
                         mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
                     ),
@@ -2798,7 +3162,7 @@ async def test_unix_local_persist_workspace_excludes_mounted_directory_contents(
     finally:
         shutil.rmtree(workspace_root)
 
-    assert names == ["."]
+    assert names == (["."] if ephemeral else [".", "./logical", "./logical/marker.txt"])
 
 
 @pytest.mark.asyncio
@@ -2834,6 +3198,70 @@ async def test_unix_local_client_delete_preserves_caller_owned_workspace_root() 
 
     assert workspace_root.exists()
     shutil.rmtree(workspace_root)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("injected", [False, True])
+async def test_unix_local_runner_preserves_mount_across_manifest_copy(
+    monkeypatch: pytest.MonkeyPatch,
+    injected: bool,
+) -> None:
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+    )
+    session = await client.create(manifest=Manifest(entries={"data": mount}))
+    root = Path(session.state.manifest.root)
+    target = root / "data"
+    attached = False
+    events: list[str] = []
+
+    # Simulate the host attachment while exercising actual Runner manifest processing.
+    async def attach(*args: object, **kwargs: object) -> list[object]:
+        nonlocal attached
+        target.mkdir()
+        attached = True
+        events.append("attach")
+        return []
+
+    async def detach(*args: object, **kwargs: object) -> None:
+        nonlocal attached
+        attached = False
+        events.append("detach")
+
+    monkeypatch.setattr(S3Mount, "apply", attach)
+    monkeypatch.setattr(S3Mount, "unmount", detach)
+    # File metadata normally invokes host chmod, which is separate from manifest ownership.
+    monkeypatch.setattr(File, "_apply_metadata", AsyncMock())
+    monkeypatch.setattr(
+        Path, "is_mount", lambda path: attached and path.resolve() == target.resolve()
+    )
+    try:
+        await session.start()
+        agent = SandboxAgent(
+            name="sandbox",
+            model=ScriptedModel(steps=[[get_final_output_message("done")]]),
+            instructions="Base instructions.",
+            capabilities=[_ManifestMutationCapability()],
+        )
+        if injected:
+            config = RunConfig(sandbox=SandboxRunConfig(session=session))
+        else:
+            await session.stop()
+            config = _unix_local_run_config(client=client, session_state=session.state)
+        result = await Runner.run(agent, "hello", run_config=config)
+        assert result.final_output == "done"
+        if injected:
+            assert (root / "cap.txt").read_bytes() == b"capability"
+            await session.shutdown()
+            await client.delete(session)
+        assert events == ["attach", "detach"]
+        assert not root.exists()
+    finally:
+        await session.shutdown()
+        shutil.rmtree(root, ignore_errors=True)
 
 
 @pytest.mark.asyncio
@@ -6158,6 +6586,7 @@ async def test_clear_workspace_root_on_resume_preserves_nested_mounts(
             entries={
                 "a/b": S3Mount(
                     bucket="bucket",
+                    ephemeral=False,
                     mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
                 ),
             }

@@ -19,6 +19,7 @@ from ...run_internal.run_cancellation import _begin_pre_stop_hook, _current_owne
 from .._mount_security import redact_mount_error_data, validate_manifest_mount_credential_boundaries
 from ..apply_patch import PatchFormat, WorkspaceEditor
 from ..entries import BaseEntry
+from ..entries.mounts.patterns import generated_mount_paths
 from ..errors import (
     ExecNonZeroError,
     ExecTransportError,
@@ -39,6 +40,7 @@ from ..util.parse_utils import parse_ls_la
 from ..workspace_paths import (
     WorkspacePathPolicy,
     coerce_posix_path,
+    linux_mount_path_identity,
     posix_path_as_path,
     posix_path_for_error,
     sandbox_path_str,
@@ -592,13 +594,15 @@ class BaseSandboxSession(abc.ABC):
         return lhs == rhs or lhs in rhs.parents or rhs in lhs.parents
 
     def _mount_relpaths_within_workspace(self) -> set[Path]:
-        root = self._workspace_root_path()
+        root = linux_mount_path_identity(self._workspace_root_path())
         mount_relpaths: set[Path] = set()
-        for _mount_entry, mount_path in self.state.manifest.mount_targets():
-            try:
-                mount_relpaths.add(mount_path.relative_to(root))
-            except ValueError:
-                continue
+        for _mount_entry, target in self.state.manifest.mount_targets():
+            mount_path = linux_mount_path_identity(target)
+            if root.is_relative_to(mount_path):
+                # An absolute volume target can contain the entire workspace.
+                mount_relpaths.add(Path("."))
+            elif mount_path.is_relative_to(root):
+                mount_relpaths.add(posix_path_as_path(mount_path.relative_to(root)))
         return mount_relpaths
 
     def _overlapping_mount_relpaths(self, rel_path: Path) -> set[Path]:
@@ -643,6 +647,13 @@ class BaseSandboxSession(abc.ABC):
 
     def _persist_workspace_skip_relpaths(self) -> set[Path]:
         skip_paths = set(self.state.manifest.ephemeral_persistence_paths())
+        # Runtime registrations belong to one session instance. Reconstruct the exclusions
+        # for retained attachments before fingerprinting or archiving a resumed workspace.
+        if self._workspace_state_preserved_on_start() or self.state.workspace_root_ready:
+            for mount, _ in self.state.manifest.mount_targets():
+                if not mount.ephemeral:
+                    pattern = getattr(mount.mount_strategy, "pattern", None)
+                    skip_paths.update(generated_mount_paths(pattern, self.state.session_id.hex))
         if self._runtime_persist_workspace_skip_relpaths:
             skip_paths.update(self._runtime_persist_workspace_skip_relpaths)
         return skip_paths

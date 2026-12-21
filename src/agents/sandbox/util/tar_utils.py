@@ -627,6 +627,7 @@ def safe_extract_tarfile(
     root: Path,
     allow_external_symlink_targets: bool = True,
     root_fd: int | None = None,
+    reject_rel_paths: Iterable[str | Path] = (),
 ) -> None:
     """
     Safely extract a tar archive into `root`.
@@ -651,6 +652,7 @@ def safe_extract_tarfile(
     members = tar.getmembers()
     validate_tarfile(
         tar,
+        reject_rel_paths=reject_rel_paths,
         allow_external_symlink_targets=allow_external_symlink_targets,
     )
 

@@ -67,6 +67,12 @@ def sandbox_path_str(path: str | PurePath) -> str:
     return coerce_posix_path(path).as_posix()
 
 
+def linux_mount_path_identity(path: str | PurePath) -> PurePosixPath:
+    """Compare Linux mount paths lexically, including leading-slash aliases."""
+    # POSIX normpath preserves exactly two leading slashes, but Linux treats them as one.
+    return PurePosixPath(posixpath.normpath(re.sub(r"^/+", "/", sandbox_path_str(path))))
+
+
 def normalize_sandbox_cwd(cwd: str | PurePath) -> PurePosixPath:
     """Validate and normalize a run working directory relative to the workspace root."""
 

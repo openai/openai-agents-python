@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..entries import BaseEntry
+from ..entries import BaseEntry, Dir, Mount
 from ..manifest import Manifest
 from ..materialization import MaterializationResult, MaterializedFile
 from .manifest_application import ManifestApplier
@@ -28,6 +28,47 @@ async def apply_manifest(
         provision_accounts=provision_accounts,
         base_dir=session._manifest_base_dir(),
     )
+
+
+async def reapply_except_retained_mounts(
+    session: BaseSandboxSession,
+    retained: Sequence[tuple[Mount, Path]],
+) -> None:
+    """Reapply runtime entries without activating surviving or already restored mounts twice."""
+    if not retained:
+        await session.apply_manifest(only_ephemeral=True)
+        return
+
+    await session._validate_manifest_application(only_ephemeral=True)
+    await apply_manifest(
+        session,
+        manifest=without_retained_mounts(session.state.manifest, retained),
+        only_ephemeral=True,
+        provision_accounts=False,
+    )
+
+
+def without_retained_mounts(manifest: Manifest, retained: Sequence[tuple[Mount, Path]]) -> Manifest:
+    # Filter one application pass without changing the live or persisted manifest.
+    restored = {(id(mount), path) for mount, path in retained}
+
+    def remaining(
+        entries: dict[str | Path, BaseEntry], parent: Path
+    ) -> dict[str | Path, BaseEntry]:
+        result: dict[str | Path, BaseEntry] = {}
+        for key, entry in entries.items():
+            rel_path = parent / Manifest._coerce_rel_path(key)
+            if (
+                isinstance(entry, Mount)
+                and (id(entry), manifest._mount_target(entry, rel_path)) in restored
+            ):
+                continue
+            if isinstance(entry, Dir):
+                entry = entry.model_copy(update={"children": remaining(entry.children, rel_path)})
+            result[key] = entry
+        return result
+
+    return manifest.model_copy(update={"entries": remaining(manifest.entries, Path())})
 
 
 async def provision_manifest_accounts(session: BaseSandboxSession) -> None:
@@ -64,5 +105,6 @@ def _build_manifest_applier(
 __all__ = [
     "apply_entry_batch",
     "apply_manifest",
+    "reapply_except_retained_mounts",
     "provision_manifest_accounts",
 ]

@@ -32,8 +32,11 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, cast
 
+from pydantic import PrivateAttr
+
 from ...logger import log_tool_action_warning
 from .._mount_security import redact_mount_error_data
+from ..entries import Mount
 from ..errors import (
     ExecNonZeroError,
     ExecTimeoutError,
@@ -49,7 +52,7 @@ from ..errors import (
 from ..files import EntryKind, FileEntry
 from ..manifest import Manifest
 from ..materialization import MaterializationResult
-from ..session import SandboxSession, SandboxSessionState
+from ..session import SandboxSession, SandboxSessionState, manifest_ops
 from ..session.base_sandbox_session import BaseSandboxSession
 from ..session.dependencies import Dependencies
 from ..session.manager import Instrumentation
@@ -293,6 +296,8 @@ def _restore_pty_child_signal_defaults() -> None:
 class UnixLocalSandboxSessionState(SandboxSessionState):
     type: Literal["unix_local"] = "unix_local"
     workspace_root_owned: bool = False
+    # Only a successful live start can establish attachment identity on this host.
+    _live_mounts: dict[Path, tuple[Mount, os.stat_result]] = PrivateAttr(default_factory=dict)
 
 
 class UnixLocalSandboxClientOptions(BaseSandboxClientOptions):
@@ -393,6 +398,12 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         # recreate an empty workspace after cleanup deleted the previous root, so reporting
         # "running" too early can incorrectly skip snapshot restoration based on a stale
         # fingerprint cache file.
+        # Runner processing copies the manifest. Snapshot the successful configuration
+        # so equal copies remain recognizable and later in-place edits do not gain ownership.
+        attached = await run_blocking_workspace_io(self._attached_mounts)
+        self.state._live_mounts = {
+            path: (mount.model_copy(deep=True), stat) for path, (mount, stat) in attached.items()
+        }
         self._running = True
 
     async def _after_start_failed(self) -> None:
@@ -400,6 +411,66 @@ class UnixLocalSandboxSession(BaseSandboxSession):
 
     def _wrap_stop_error(self, error: Exception) -> Exception:
         return WorkspaceStopError(path=Path(self.state.manifest.root), cause=error)
+
+    def _verified_mount_target(self, mount: Mount, path: Path) -> Path:
+        # The manifest normalizes parent segments. A helper follows symlinks before evaluating them.
+        target = path.resolve()
+        if mount._resolve_mount_path(self, path).resolve() != target:
+            raise WorkspaceStartError(path=path, context={"reason": "ambiguous_mount_target"})
+        return target
+
+    def _attached_mounts(self) -> dict[Path, tuple[Mount, os.stat_result]]:
+        return {
+            path: (mount, path.stat())
+            for mount, path in self.state.manifest.mount_targets()
+            if not mount.ephemeral and self._verified_mount_target(mount, path).is_mount()
+        }
+
+    def _known_attachment(self, mount: Mount, path: Path, stat: os.stat_result) -> bool:
+        previous = self.state._live_mounts.get(path)
+        return previous is not None and previous[0] == mount and os.path.samestat(previous[1], stat)
+
+    def _should_unmount_for_delete(self, mount: Mount, path: Path) -> bool:
+        root = Path(self.state.manifest.root)
+        resolved_root = root.resolve()
+        target = self._verified_mount_target(mount, path)
+        if root.is_symlink() or target in resolved_root.parents:
+            raise OSError("Workspace root is not safe to remove")
+        if not path.is_relative_to(root):
+            if target.is_relative_to(resolved_root):
+                raise OSError("Ambiguous workspace mount path")
+            return False
+        # Resolve the root separately so a host alias of the temporary directory is harmless.
+        if target != resolved_root / path.relative_to(root):
+            raise OSError("Workspace mount path is redirected")
+        if mount.ephemeral:
+            return True
+        if not target.is_mount():
+            return False
+        if not self._known_attachment(mount, path, target.stat()):
+            raise OSError("Workspace mount ownership is unknown")
+        return True
+
+    def _retained_mounts(self) -> list[tuple[Mount, Path]]:
+        retained: list[tuple[Mount, Path]] = []
+        for path, (mount, stat) in self._attached_mounts().items():
+            if not self._known_attachment(mount, path, stat):
+                raise WorkspaceStartError(path=path, context={"reason": "unknown_existing_mount"})
+            retained.append((mount, path))
+        return retained
+
+    def _mount_relpaths_within_workspace(self) -> set[Path]:
+        paths = super()._mount_relpaths_within_workspace()
+        # Absolute mount overrides may spell a stable workspace alias differently.
+        root = self._workspace_root_path().resolve()
+        for mount, path in self.state.manifest.mount_targets():
+            # Also protect the original helper destination if a parent was redirected after start.
+            for resolved in {path.resolve(), mount._resolve_mount_path(self, path).resolve()}:
+                if root.is_relative_to(resolved):
+                    paths.add(Path("."))
+                elif resolved.is_relative_to(root):
+                    paths.add(resolved.relative_to(root))
+        return paths
 
     async def _apply_manifest(
         self,
@@ -412,6 +483,14 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             raise ValueError(
                 "UnixLocalSandboxSession does not support manifest users or groups because "
                 "provisioning would run on the host machine"
+            )
+        retained = await run_blocking_workspace_io(self._retained_mounts)
+        if retained:
+            return await manifest_ops.apply_manifest(
+                self,
+                manifest=manifest_ops.without_retained_mounts(self.state.manifest, retained),
+                only_ephemeral=only_ephemeral,
+                provision_accounts=provision_accounts,
             )
         return await super()._apply_manifest(
             only_ephemeral=only_ephemeral,
@@ -1649,6 +1728,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             )
 
         skip = self._persist_workspace_skip_relpaths()
+        skip.update(self._mount_relpaths_within_workspace())
         buf = io.BytesIO()
 
         def _archive_workspace() -> None:
@@ -1706,7 +1786,12 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         def validate_archive() -> None:
             try:
                 with tarfile.open(fileobj=archive, mode="r:*") as tar:
-                    validate_tarfile(tar, allow_external_symlink_targets=False)
+                    self._retained_mounts()
+                    validate_tarfile(
+                        tar,
+                        reject_rel_paths=self._mount_relpaths_within_workspace(),
+                        allow_external_symlink_targets=False,
+                    )
                 archive.seek(0)
             except UnsafeTarMemberError as e:
                 raise WorkspaceArchiveWriteError(
@@ -1729,6 +1814,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         root = Path(self.state.manifest.root)
 
         def _extract_workspace() -> None:
+            self._retained_mounts()
             # Resolve the application-selected root once, including stable root aliases,
             # then bind its canonical directory without following replacement links.
             authorized_root = root.resolve(strict=False)
@@ -1742,6 +1828,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                         tar,
                         root=root,
                         root_fd=root_fd,
+                        reject_rel_paths=self._mount_relpaths_within_workspace(),
                         allow_external_symlink_targets=False,
                     )
             finally:
@@ -1854,9 +1941,18 @@ class UnixLocalSandboxClient(BaseSandboxClient[UnixLocalSandboxClientOptions | N
         if not inner.state.workspace_root_owned:
             return session
         unmount_failed = False
-        for mount_entry, mount_path in inner.state.manifest.ephemeral_mount_targets():
+        for mount_entry, mount_path in inner.state.manifest.mount_targets():
             try:
+                if not await run_blocking_workspace_io(
+                    partial(inner._should_unmount_for_delete, mount_entry, mount_path)
+                ):
+                    continue
                 await mount_entry.unmount(inner, mount_path, Path("/"))
+                # Some helpers tolerate nonzero exits for already detached mounts.
+                if await run_blocking_workspace_io(
+                    lambda path=mount_path: path.resolve().is_mount()
+                ):
+                    raise OSError("Workspace mount is still attached")
             except Exception as exc:
                 unmount_failed = True
                 log_tool_action_warning(

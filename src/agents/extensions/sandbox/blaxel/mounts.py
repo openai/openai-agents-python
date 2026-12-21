@@ -604,6 +604,11 @@ class BlaxelDriveMount(Mount):
     drive_path: str = "/"
     drive_read_only: bool = False
 
+    def _resolve_mount_path_for_root(self, manifest_root: Path, dest: Path) -> Path:
+        if self.drive_mount_path:
+            return posix_path_as_path(PurePosixPath(self.drive_mount_path))
+        return super()._resolve_mount_path_for_root(manifest_root, dest)
+
     def model_post_init(self, context: object, /) -> None:
         """Validate the mount strategy without requiring in-container or docker patterns.
 
@@ -747,9 +752,7 @@ class BlaxelDriveMountStrategy(MountStrategyBase):
                 message="BlaxelDriveMountStrategy requires a BlaxelDriveMount entry",
                 context={"mount_type": mount.type},
             )
-        mount_path = mount.drive_mount_path or sandbox_path_str(
-            mount._resolve_mount_path(session, dest)
-        )
+        mount_path = sandbox_path_str(mount._resolve_mount_path(session, dest))
         return BlaxelDriveMountConfig(
             drive_name=mount.drive_name,
             mount_path=mount_path,

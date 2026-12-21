@@ -1188,7 +1188,8 @@ async def test_cloudflare_persist_does_not_retry_documented_fail_fast_500() -> N
 
 
 @pytest.mark.asyncio
-async def test_cloudflare_persist_unmounts_and_remounts_ephemeral_bucket_mounts() -> None:
+@pytest.mark.parametrize("key", ["data", "data,logs"])
+async def test_cloudflare_persist_unmounts_and_remounts_ephemeral_bucket_mounts(key: str) -> None:
     fake_http = _FakeHttp(
         {
             "POST /mount": _FakeResponse(status=200, json_body={"ok": True}),
@@ -1198,7 +1199,8 @@ async def test_cloudflare_persist_unmounts_and_remounts_ephemeral_bucket_mounts(
     )
     manifest = Manifest(
         entries={
-            "data": S3Mount(
+            key: S3Mount(
+                ephemeral=key == "data",
                 bucket="bucket",
                 prefix="nested/prefix/",
                 mount_strategy=CloudflareBucketMountStrategy(),
@@ -1207,7 +1209,10 @@ async def test_cloudflare_persist_unmounts_and_remounts_ephemeral_bucket_mounts(
     )
     sess = _make_session(state=_make_state(manifest=manifest), fake_http=fake_http)
 
+    sess.register_persist_workspace_skip_path("scratch")
     persisted = await sess.persist_workspace()
+    if key == "data,logs":
+        assert fake_http.calls[1]["params"]["excludes"] == "scratch"
 
     assert persisted.read() == b"fake-tar"
     assert [call["url"].split("/")[-1] for call in fake_http.calls] == [
