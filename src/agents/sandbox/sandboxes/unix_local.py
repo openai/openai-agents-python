@@ -25,12 +25,12 @@ import termios
 import time
 import uuid
 from collections import deque
-from collections.abc import Collection, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Literal, cast
+from typing import IO, Literal, cast
 
 from ...logger import log_tool_action_warning
 from .._mount_security import redact_mount_error_data
@@ -38,6 +38,7 @@ from ..errors import (
     ExecNonZeroError,
     ExecTimeoutError,
     ExecTransportError,
+    PtySessionNotFoundError,
     WorkspaceArchiveReadError,
     WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
@@ -57,6 +58,7 @@ from ..session.pty_types import (
     PTY_PROCESSES_MAX,
     PTY_PROCESSES_WARNING,
     PtyExecUpdate,
+    _settle_pty_cleanup,
     allocate_pty_process_id,
     clamp_pty_yield_time_ms,
     process_id_to_prune_from_meta,
@@ -311,7 +313,7 @@ class UnixLocalSandboxClientOptions(BaseSandboxClientOptions):
 
 @dataclass
 class _UnixPtyProcessEntry:
-    process: asyncio.subprocess.Process
+    process: subprocess.Popen[bytes]
     tty: bool
     primary_fd: int | None = None
     last_used: float = field(default_factory=time.monotonic)
@@ -350,6 +352,10 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         self.state = state
         self._running = False
         self._pty_lock = asyncio.Lock()
+        self._pty_drain_lock = asyncio.Lock()
+        self._pty_cleanup_depth = 0
+        self._pty_generation = 0
+        self._pty_starts: set[asyncio.Future[None]] = set()
         self._pty_processes = {}
         self._reserved_pty_process_ids = set()
         self._fd_close_tasks = set()
@@ -418,6 +424,23 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                 "UnixLocalSandboxSession does not support manifest users or groups because "
                 "provisioning would run on the host machine"
             )
+
+    @contextmanager
+    def _pty_cleanup(self) -> Iterator[None]:
+        # Stop and shutdown nest pty_terminate_all. Reopen only after all cleanups finish.
+        self._pty_cleanup_depth += 1
+        try:
+            yield
+        finally:
+            self._pty_cleanup_depth -= 1
+
+    async def stop(self) -> None:
+        with self._pty_cleanup():
+            await super().stop()
+
+    async def shutdown(self) -> None:
+        with self._pty_cleanup():
+            await super().shutdown()
 
     async def _after_shutdown(self) -> None:
         await self._wait_for_fd_close_tasks()
@@ -527,6 +550,9 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         max_output_tokens: int | None = None,
     ) -> PtyExecUpdate:
         _ = timeout
+        if self._pty_cleanup_depth:
+            raise ExecTransportError(command=command, message="PTY startup interrupted by cleanup.")
+        generation = self._pty_generation
         env, cwd = await self._resolved_exec_context()
         workspace_root = await asyncio.to_thread(Path(cwd).resolve)
         sanitized_command = self._prepare_exec_command(*command, shell=shell, user=user)
@@ -542,64 +568,41 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             env=env,
         )
 
-        if tty:
-            primary_fd, secondary_fd = os.openpty()
+        if generation != self._pty_generation:
+            raise ExecTransportError(command=command, message="PTY startup interrupted by cleanup.")
 
-            def _preexec() -> None:
-                os.setsid()
-                fcntl.ioctl(secondary_fd, termios.TIOCSCTTY, 0)
-                # PTY children should use default terminal signal behavior even if the parent
-                # process temporarily ignores signals under the test runner.
-                _restore_pty_child_signal_defaults()
+        # Include disposal of any evicted child, but never wait for the first output.
+        registered: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._pty_starts.add(registered)
+        try:
+            entry = await self._spawn_pty(exec_command, process_cwd, env, tty)
+            async with self._pty_lock:
+                if generation == self._pty_generation:
+                    process_id = allocate_pty_process_id(self._reserved_pty_process_ids)
+                    self._reserved_pty_process_ids.add(process_id)
+                    pruned_entry = self._prune_pty_processes_if_needed()
+                    self._pty_processes[process_id] = entry
+                    process_count = len(self._pty_processes)
+                    entry.wait_task = asyncio.create_task(
+                        self._watch_process_exit(entry, process_id, registered)
+                    )
+                else:
+                    process_id = None
 
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    *exec_command,
-                    stdin=secondary_fd,
-                    stdout=secondary_fd,
-                    stderr=secondary_fd,
-                    cwd=process_cwd,
-                    env=env,
-                    preexec_fn=_preexec,
+            if process_id is None:
+                await self._terminate_pty_entry(entry)
+                raise ExecTransportError(
+                    command=command, message="PTY startup interrupted by cleanup."
                 )
-            except BaseException:
-                with suppress(OSError):
-                    os.close(primary_fd)
-                with suppress(OSError):
-                    os.close(secondary_fd)
-                raise
-            else:
-                with suppress(OSError):
-                    os.close(secondary_fd)
-                entry = _UnixPtyProcessEntry(process=process, tty=True, primary_fd=primary_fd)
-                entry.pump_tasks = [asyncio.create_task(self._pump_pty_primary_fd(entry))]
-        else:
-            process = await asyncio.create_subprocess_exec(
-                *exec_command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=process_cwd,
-                env=env,
-                start_new_session=True,
-            )
-            entry = _UnixPtyProcessEntry(process=process, tty=False)
-            entry.pump_tasks = [
-                asyncio.create_task(self._pump_process_stream(entry, process.stdout)),
-                asyncio.create_task(self._pump_process_stream(entry, process.stderr)),
-            ]
-
-        entry.wait_task = asyncio.create_task(self._watch_process_exit(entry))
-
-        pruned_entry: _UnixPtyProcessEntry | None = None
-        async with self._pty_lock:
-            process_id = allocate_pty_process_id(self._reserved_pty_process_ids)
-            self._reserved_pty_process_ids.add(process_id)
-            pruned_entry = self._prune_pty_processes_if_needed()
-            self._pty_processes[process_id] = entry
-            process_count = len(self._pty_processes)
-
-        if pruned_entry is not None:
-            await self._terminate_pty_entry(pruned_entry)
+            if pruned_entry is not None:
+                await self._terminate_pty_entry(pruned_entry)
+                if generation != self._pty_generation:
+                    raise ExecTransportError(
+                        command=command, message="PTY startup interrupted by cleanup."
+                    )
+        finally:
+            self._pty_starts.discard(registered)
+            registered.set_result(None)
 
         if process_count >= PTY_PROCESSES_WARNING:
             logger.warning(
@@ -619,7 +622,58 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             output=output,
             original_token_count=original_token_count,
             output_closed=output_closed,
+            command=command,
         )
+
+    async def _spawn_pty(
+        self, exec_command: list[str], process_cwd: str, env: dict[str, str], tty: bool
+    ) -> _UnixPtyProcessEntry:
+        # An asyncio child watcher can reap a fast shell before registration, freeing its
+        # PID for reuse. Keep the session leader waitable until we decide who owns the group.
+        # Spawn directly as the Unix asyncio transport does. Interactive readers may
+        # occupy the default executor indefinitely while cleanup waits for this launch.
+        if tty:
+            primary_fd, secondary_fd = os.openpty()
+
+            def _preexec() -> None:
+                os.setsid()
+                fcntl.ioctl(secondary_fd, termios.TIOCSCTTY, 0)
+                # PTY children should use default terminal signal behavior even if the parent
+                # process temporarily ignores signals under the test runner.
+                _restore_pty_child_signal_defaults()
+
+            try:
+                process = subprocess.Popen(  # noqa: ASYNC220
+                    exec_command,
+                    stdin=secondary_fd,
+                    stdout=secondary_fd,
+                    stderr=secondary_fd,
+                    cwd=process_cwd,
+                    env=env,
+                    preexec_fn=_preexec,
+                )
+            except BaseException:
+                with suppress(OSError):
+                    os.close(primary_fd)
+                with suppress(OSError):
+                    os.close(secondary_fd)
+                raise
+            else:
+                with suppress(OSError):
+                    os.close(secondary_fd)
+                entry = _UnixPtyProcessEntry(process=process, tty=True, primary_fd=primary_fd)
+        else:
+            child = subprocess.Popen(  # noqa: ASYNC220
+                exec_command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=process_cwd,
+                env=env,
+                start_new_session=True,
+            )
+            entry = _UnixPtyProcessEntry(process=child, tty=False)
+
+        return entry
 
     async def pty_write_stdin(
         self,
@@ -668,13 +722,31 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         )
 
     async def pty_terminate_all(self) -> None:
-        async with self._pty_lock:
-            entries = list(self._pty_processes.values())
-            self._pty_processes.clear()
-            self._reserved_pty_process_ids.clear()
+        with self._pty_cleanup():
+            # Another drain must not observe an empty table while detached entries are still live.
+            async with self._pty_drain_lock:
+                await self._drain_pty_processes()
 
-        for entry in entries:
-            await self._terminate_pty_entry(entry)
+    async def _drain_pty_processes(self) -> None:
+        async with self._pty_lock:
+            # Keep launches visible to a later shutdown even if this cleanup is cancelled.
+            self._pty_generation += 1
+            starts = self._pty_starts.copy()
+            entries = [self._detach_pty_entry(pid) for pid in list(self._pty_processes)]
+
+        async def close_entries() -> None:
+            results = await asyncio.gather(
+                *(self._terminate_pty_entry(entry) for entry in entries), return_exceptions=True
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+
+        if entries:
+            # Cancellation must not abandon the rest of the detached table.
+            await _settle_pty_cleanup(close_entries())
+        if starts:
+            await asyncio.wait(starts)
 
     async def _resolved_exec_context(self) -> tuple[dict[str, str], str]:
         if self._host_environment_allowlist is None:
@@ -694,26 +766,48 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         env["HOME"] = str(workspace)
         return env, str(workspace)
 
-    async def _pump_process_stream(
-        self,
-        entry: _UnixPtyProcessEntry,
-        stream: asyncio.StreamReader | None,
+    async def _pump_process_stream(self, entry: _UnixPtyProcessEntry, stream: IO[bytes]) -> None:
+        loop = asyncio.get_running_loop()
+        fd = stream.fileno()
+        ready = asyncio.Event()
+        os.set_blocking(fd, False)
+        loop.add_reader(fd, ready.set)
+        try:
+            while True:
+                await ready.wait()
+                ready.clear()
+                try:
+                    chunk = os.read(fd, _PTY_READ_CHUNK_BYTES)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    break
+                async with entry.output_lock:
+                    entry.output_chunks.append(chunk)
+                entry.output_notify.set()
+        finally:
+            loop.remove_reader(fd)
+            stream.close()
+
+    async def _watch_process_exit(
+        self, entry: _UnixPtyProcessEntry, process_id: int, registered: asyncio.Future[None]
     ) -> None:
-        if stream is None:
+        process = entry.process
+        if entry.tty:
+            await self._pump_pty_primary_fd(entry)
+        else:
+            entry.pump_tasks = [
+                asyncio.create_task(self._pump_process_stream(entry, stream))
+                for stream in (process.stdout, process.stderr)
+                if stream is not None
+            ]
+            await asyncio.gather(*entry.pump_tasks)
+        # EOF can precede eviction cleanup. Leave the leader waitable for cleanup
+        # if it detached this entry before registration settled.
+        await asyncio.shield(registered)
+        if self._pty_processes.get(process_id) is not entry:
             return
-
-        while True:
-            chunk = await stream.read(_PTY_READ_CHUNK_BYTES)
-            if chunk == b"":
-                break
-            async with entry.output_lock:
-                entry.output_chunks.append(chunk)
-            entry.output_notify.set()
-
-    async def _watch_process_exit(self, entry: _UnixPtyProcessEntry) -> None:
-        await entry.process.wait()
-        if entry.pump_tasks:
-            await asyncio.gather(*entry.pump_tasks, return_exceptions=True)
+        await self._wait_pty_exit(process)
         entry.output_closed.set()
         entry.output_notify.set()
 
@@ -761,20 +855,26 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         output: bytes,
         original_token_count: int | None,
         output_closed: bool,
+        command: Sequence[str | Path] | None = None,
     ) -> PtyExecUpdate:
-        exit_code: int | None = entry.process.returncode if output_closed else None
-        live_process_id: int | None = process_id
+        exit_code = entry.process.returncode if output_closed else None
+        async with self._pty_lock:
+            # Cleanup can detach an entry and reuse its ID while output collection is pending.
+            owned = self._pty_processes.get(process_id) is entry
+            if not owned and exit_code is None:
+                if command is None:
+                    raise PtySessionNotFoundError(session_id=process_id)
+                raise ExecTransportError(
+                    command=command, message="PTY startup interrupted by cleanup."
+                )
+            if owned and exit_code is not None:
+                self._detach_pty_entry(process_id)
 
-        if exit_code is not None:
-            async with self._pty_lock:
-                removed = self._pty_processes.pop(process_id, None)
-                self._reserved_pty_process_ids.discard(process_id)
-            if removed is not None:
-                await self._terminate_pty_entry(removed)
-            live_process_id = None
+        if owned and exit_code is not None:
+            await self._terminate_pty_entry(entry)
 
         return PtyExecUpdate(
-            process_id=live_process_id,
+            process_id=process_id if exit_code is None else None,
             output=output,
             exit_code=exit_code,
             original_token_count=original_token_count,
@@ -792,37 +892,62 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         if process_id is None:
             return None
 
+        return self._detach_pty_entry(process_id)
+
+    def _detach_pty_entry(self, process_id: int) -> _UnixPtyProcessEntry:
+        entry = self._pty_processes.pop(process_id)
         self._reserved_pty_process_ids.discard(process_id)
-        return self._pty_processes.pop(process_id, None)
+        # Stop polling before yielding to disposal. Only cleanup may reap a detached leader.
+        if entry.wait_task is not None:
+            entry.wait_task.cancel()
+        return entry
+
+    @staticmethod
+    async def _wait_pty_exit(process: subprocess.Popen[bytes]) -> None:
+        # Interactive terminal reads can occupy every default executor worker.
+        while process.poll() is None:  # noqa: ASYNC110 - Popen has no exit event.
+            await asyncio.sleep(0.05)
+
+    @staticmethod
+    def _signal_pty_group(process: subprocess.Popen[bytes]) -> None:
+        # Verify that the leader is still our child without consuming its exit status.
+        # Even an exited, unreaped leader pins this process group until wait().
+        with suppress(ChildProcessError, ProcessLookupError):
+            exited = False
+            if hasattr(os, "waitid"):
+                exited = (
+                    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    is not None
+                )
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except PermissionError:
+                # Darwin reports EPERM for a group containing only a zombie leader.
+                if sys.platform != "darwin" or not exited:
+                    raise
 
     async def _terminate_pty_entry(self, entry: _UnixPtyProcessEntry) -> None:
         process = entry.process
         primary_fd = entry.primary_fd
         entry.primary_fd = None
 
-        if process.returncode is None and process.pid is not None:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-
-        for task in entry.pump_tasks:
-            task.cancel()
-        if entry.wait_task is not None:
-            entry.wait_task.cancel()
-        if entry.tty:
+        async def close_entry() -> None:
+            if entry.wait_task is not None:
+                await asyncio.gather(entry.wait_task, return_exceptions=True)
             if primary_fd is not None:
-                # On macOS we have observed os.close() on the PTY master fd block while a
-                # background reader thread is still inside os.read(). Keep the close task owned
-                # by the session without making PTY termination wait indefinitely for it.
+                # On macOS a reader thread inside os.read() can delay closing the PTY master.
                 self._schedule_fd_close(primary_fd)
+            else:
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close()
+            if process.returncode is None:
+                self._signal_pty_group(process)
+                await self._wait_pty_exit(process)
             entry.output_closed.set()
             entry.output_notify.set()
-            return
 
-        if primary_fd is not None:
-            _close_fd_quietly(primary_fd)
-        await asyncio.gather(*entry.pump_tasks, return_exceptions=True)
-        if entry.wait_task is not None:
-            await asyncio.gather(entry.wait_task, return_exceptions=True)
+        await _settle_pty_cleanup(close_entry())
 
     def _schedule_fd_close(self, fd: int) -> None:
         task = asyncio.create_task(asyncio.to_thread(_close_fd_quietly, fd))
