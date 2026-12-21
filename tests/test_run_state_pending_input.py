@@ -23,7 +23,7 @@ from agents.run_context import RunContextWrapper
 from agents.run_internal.oai_conversation import OpenAIServerConversationTracker
 from agents.run_internal.run_steps import NextStepInterruption, NextStepRunAgain
 from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
-from agents.testing import ScriptedModel
+from agents.testing import ModelStep, ScriptedModel
 from agents.tool import Tool
 from agents.usage import Usage
 
@@ -712,8 +712,10 @@ async def test_server_filter_omission_remains_pending_for_later_nonstream_turn()
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("end_turn", [None, True])
 async def test_server_tool_can_stage_input_when_filter_defers_all_pending_input(
     streamed: bool,
+    end_turn: bool | None,
 ) -> None:
     model, agent, state, _ = await _make_after_turn_state(auto_previous_response_id=True)
     state.add_input("Use my work address")
@@ -730,7 +732,8 @@ async def test_server_tool_can_stage_input_when_filter_defers_all_pending_input(
         return ModelInputData(input=items, instructions=data.model_data.instructions)
 
     agent.tools.append(book)
-    model.extend([[get_function_tool_call("book", "{}", "book")], [get_text_message("Done")]])
+    book_step = ModelStep(output=[get_function_tool_call("book", "{}", "book")], end_turn=end_turn)
+    model.extend([book_step, [get_text_message("Done")]])
     config = RunConfig(call_model_input_filter=defer)
     if streamed:
         stream = Runner.run_streamed(agent, state, run_config=config)

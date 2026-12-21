@@ -295,8 +295,14 @@ def commit_server_response(
         # Provider control or replay records may precede the confirming response.
         if not protected and not any(
             response.checkpoint_reason is not None
-            or response.end_turn is not None
-            or (delivered and any(is_replay_output(item) for item in response._ordered_output()))
+            or response.end_turn is False
+            or (
+                delivered
+                and (
+                    response.end_turn is True
+                    or any(is_replay_output(item) for item in response._ordered_output())
+                )
+            )
             for response in chain((model_response,), reversed(run_state._model_responses))
         ):
             return False

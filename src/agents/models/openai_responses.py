@@ -970,6 +970,7 @@ class OpenAIResponsesModel(Model):
         stream: Literal[True] | Literal[False] = False,
         prompt: ResponsePromptParam | None = None,
     ) -> Response | AsyncIterator[ResponseStreamEvent]:
+        on_dispatch = take_model_dispatch(self)
         create_kwargs = self._build_response_create_kwargs(
             system_instructions=system_instructions,
             input=input,
@@ -983,6 +984,8 @@ class OpenAIResponsesModel(Model):
             prompt=prompt,
         )
         client = self._get_client()
+        if on_dispatch is not None:
+            on_dispatch()
 
         if not stream:
             response = await client.responses.create(**create_kwargs)
@@ -1037,7 +1040,6 @@ class OpenAIResponsesModel(Model):
         stream: bool = False,
         prompt: ResponsePromptParam | None = None,
     ) -> dict[str, Any]:
-        on_dispatch = take_model_dispatch(self)
         list_input = ItemHelpers.input_to_new_input_list(input)
         list_input = _to_dump_compatible(list_input)
         list_input = self._remove_openai_responses_api_incompatible_fields(list_input)
@@ -1171,8 +1173,6 @@ class OpenAIResponsesModel(Model):
             keys = ", ".join(repr(key) for key in duplicate_extra_arg_keys)
             raise TypeError(f"responses.create() got multiple values for keyword arguments {keys}")
         create_kwargs.update(extra_args)
-        if on_dispatch is not None:
-            on_dispatch()
         return create_kwargs
 
     def _remove_openai_responses_api_incompatible_fields(self, list_input: list[Any]) -> list[Any]:
@@ -1432,6 +1432,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         stream: Literal[True] | Literal[False] = False,
         prompt: ResponsePromptParam | None = None,
     ) -> Response | AsyncIterator[ResponseStreamEvent]:
+        on_dispatch = take_model_dispatch(self)
         create_kwargs = self._build_response_create_kwargs(
             system_instructions=system_instructions,
             input=input,
@@ -1448,7 +1449,11 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         persistent = has_persistent_reasoning(model_settings)
         # No await below needs the caller's settings object.
         del model_settings
-        events = self._iter_websocket_response_events(create_kwargs)
+        events = (
+            self._iter_websocket_response_events(create_kwargs, on_dispatch=on_dispatch)
+            if on_dispatch is not None
+            else self._iter_websocket_response_events(create_kwargs)
+        )
         create_kwargs = {}
         if stream:
             return events
@@ -1502,7 +1507,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         return final_response
 
     async def _iter_websocket_response_events(
-        self, create_kwargs: dict[str, Any]
+        self, create_kwargs: dict[str, Any], *, on_dispatch: Callable[[], None] | None = None
     ) -> AsyncIterator[ResponseStreamEvent]:
         request_lock = self._get_ws_request_lock()
         lock_acquired = False
@@ -1563,9 +1568,13 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
 
                     # Once we begin awaiting `send()`, treat the request as potentially
                     # transmitted to avoid replaying it on send/close races.
+                    frame = json.dumps(request_frame, default=_json_dumps_default)
+                    if on_dispatch is not None:
+                        on_dispatch()
+                        on_dispatch = None
                     sent_request_frame = True
                     await self._await_websocket_with_timeout(
-                        connection.send(json.dumps(request_frame, default=_json_dumps_default)),
+                        connection.send(frame),
                         request_timeouts.send,
                         "send",
                     )
@@ -1672,6 +1681,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             create_kwargs = {}
             request_headers = {}
             ws_url = ""
+            frame = ""
             if lock_acquired:
                 request_lock.release()
 
