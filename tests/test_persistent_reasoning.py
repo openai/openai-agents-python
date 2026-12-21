@@ -2292,12 +2292,28 @@ async def test_resume_does_not_resend_an_accepted_patch_result(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["complete", "stream", "split", "compacted"])
+@pytest.mark.parametrize(
+    ("mode", "stream"),
+    [
+        ("complete", False),
+        ("stream", True),
+        ("split", True),
+        ("compacted", True),
+        ("earlier", False),
+        ("earlier", True),
+        ("earlier_withheld", False),
+        ("earlier_withheld", True),
+        ("withheld", False),
+        ("withheld", True),
+    ],
+)
 @pytest.mark.parametrize("hosted", [False, True], ids=["patch", "hosted-mcp"])
 async def test_format_update_preserves_tool_result_delivery_after_hook_failure(
-    mode: str, hosted: bool
+    mode: str, hosted: bool, stream: bool
 ) -> None:
-    stream = mode != "complete"
+    from agents.run import CallModelData, ModelInputData
+
+    withheld = "withheld" in mode
     split = mode in {"split", "compacted"}
     editor = _StatusOnlyEditor()
     call = get_response_obj([], "resp_call").model_dump(exclude_none=True)
@@ -2331,12 +2347,19 @@ async def test_format_update_preserves_tool_result_delivery_after_hook_failure(
         expected = {"type": "apply_patch_call_output", "call_id": "edit", "status": "completed"}
     done = get_response_obj([get_text_message("Done")], "resp_done").model_dump(exclude_none=True)
     update = {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
-    if mode == "compacted":
+    if mode.startswith("earlier") or mode == "compacted":
         compacted = {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
-        done["output"][:0] = [compacted, update]
-    else:
+        target = done if mode == "compacted" else call
+        target["output"][:0] = [compacted, update]
+    elif not withheld:
         done["output"].append(update)
     requests: list[dict[str, Any]] = []
+
+    def defer(data: CallModelData[Any]) -> ModelInputData:
+        return ModelInputData(
+            input=[item for item in data.model_data.input if item.get("role") != "user"],
+            instructions=data.model_data.instructions,
+        )
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(json.loads(request.content))
@@ -2355,15 +2378,19 @@ async def test_format_update_preserves_tool_result_delivery_after_hook_failure(
         approval = await Runner.run(agent, "Start", auto_previous_response_id=True)
         state = approval.to_state()
         state.approve(state.get_interruptions()[0])
+        if withheld:
+            state.add_input("Later")
+        pending = state.pending_input
+        config = RunConfig(call_model_input_filter=defer if withheld else None)
         with pytest.raises(RuntimeError, match="after response"):
-            await _run(agent, state, stream, hooks=_FailAfterAcceptance())
+            await _run(agent, state, stream, hooks=_FailAfterAcceptance(), run_config=config)
 
         saved = state.to_string()
         restored = await RunState.from_string(agent, saved)
         result = await _run(agent, restored, stream)
         assert [request["input"] for request in requests[1:]] == [[expected]]
         assert json.loads(saved)["previous_response_id"] == result.last_response_id == "resp_done"
-        assert result.final_output == "Done"
+        assert result.final_output == "Done" and result.to_state().pending_input == pending
         if not hosted:
             assert len(editor.operations) == 1
 

@@ -12,6 +12,7 @@ import inspect
 import json
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
+from itertools import chain
 from typing import Any, cast
 
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
@@ -260,27 +261,7 @@ def commit_server_response(
     resuming: bool,
 ) -> bool:
     """Save a server response before local hooks or tools can fail on a resumed turn."""
-    if not admission_items:
-        # A resumed provider continuation needs to preserve a newly accepted
-        # response even without a pending input batch. On an ordinary resumed
-        # turn, keep the working step open so a local tool can stage new input.
-        if not resuming or not (
-            model_response.checkpoint_reason is not None
-            or model_response.end_turn is not None
-            or any(
-                response.checkpoint_reason is not None or response.end_turn is not None
-                for response in run_state._model_responses
-            )
-            or (
-                model_response._accepted_tool_result_digests
-                and (
-                    has_provider_history(run_state._original_input, generated_items)
-                    or any(is_replay_output(item) for item in model_response._ordered_output())
-                )
-            )
-        ):
-            return False
-
+    accepted_ids: set[str] = set()
     if admission_items:
         accepted_ids = discard_unaccepted_input(
             tracker=tracker,
@@ -292,8 +273,23 @@ def commit_server_response(
             [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
         )
 
-        # A resumed turn can accept a response even when a filter omitted every input.
-        if not accepted_ids and not resuming:
+    if not accepted_ids:
+        if not resuming:
+            return False
+        # Keep an ordinary step open so tools can stage input. A deferred batch
+        # can still deliver an approval or patch result that must not be resent.
+        delivered = bool(model_response._accepted_tool_result_digests)
+        protected = delivered and (
+            bool(admission_items)
+            or has_provider_history(run_state._original_input, generated_items)
+        )
+        # Provider control or replay records may precede the confirming response.
+        if not protected and not any(
+            response.checkpoint_reason is not None
+            or response.end_turn is not None
+            or (delivered and any(is_replay_output(item) for item in response._ordered_output()))
+            for response in chain((model_response,), reversed(run_state._model_responses))
+        ):
             return False
 
     if not run_state._model_responses or run_state._model_responses[-1] is not model_response:
