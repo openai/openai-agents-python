@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import errno
+import gzip
 import io
 import os
 import queue
@@ -1186,6 +1187,36 @@ async def test_stream_into_exec_requires_completed_exit_status() -> None:
             cmd=["cat"], stream=io.BytesIO(b"synthetic"), error_path=Path("/workspace/file")
         )
     assert api.sock.closed
+
+
+@pytest.mark.asyncio
+async def test_docker_write_checks_gzip_integrity_before_framing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The recording transport exposes the framed length and bytes sent to Docker.
+    api = _RecordingStreamAPI()
+    session = _make_streaming_session(api)
+
+    async def validate(path: Path, **_kwargs: object) -> Path:
+        return path
+
+    monkeypatch.setattr(session, "_validate_path_access", validate)
+    path = Path("/workspace/file")
+    payload = b"compressed upload"
+    compressed = gzip.compress(payload)
+    damaged = bytearray(compressed)
+    damaged[-8] ^= 1  # Corrupt the trailer CRC.
+    with gzip.GzipFile(fileobj=io.BytesIO(damaged)) as stream:
+        with pytest.raises(WorkspaceArchiveWriteError) as exc_info:
+            await session.write(path, stream, user="user")
+    assert isinstance(exc_info.value.cause, gzip.BadGzipFile)
+    assert not api.exec_create_calls
+
+    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+        await session.write(path, stream, user="user")
+    framed = cast("list[str]", api.exec_create_calls[0]["cmd"])
+    assert framed[4] == str(len(payload))
+    assert bytes(api.sock.sent) == payload
 
 
 @pytest.mark.asyncio

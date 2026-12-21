@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..errors import WorkspaceWriteTypeError
+from .utils import _best_effort_stream_len, _is_decoding_stream
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,9 @@ class _BinaryReadAdapter(io.IOBase):
         return n
 
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        # Length-framed writers must spool these streams through read() instead.
+        if whence == io.SEEK_END and _is_decoding_stream(self._stream):
+            raise io.UnsupportedOperation("Cannot measure a decoding stream by seeking")
         return int(self._stream.seek(offset, whence))
 
     def tell(self) -> int:
@@ -69,11 +73,4 @@ def _best_effort_content_length(stream: io.IOBase) -> int | None:
             if parsed is not None and parsed >= 0:
                 return parsed
 
-    try:
-        pos = stream.tell()
-        stream.seek(0, io.SEEK_END)
-        end = stream.tell()
-        stream.seek(pos, io.SEEK_SET)
-        return int(end - pos)
-    except Exception:
-        return None
+    return _best_effort_stream_len(stream)
