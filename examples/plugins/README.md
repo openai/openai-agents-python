@@ -10,6 +10,8 @@ Add a plugin to an existing agent by passing a `RunConfig` to the runner. The ap
 | [demo-redact](redact/src/demo_redact/__init__.py) | `redact_assistant` | Masks a literal in each new assistant message and refusal before the runner uses it. |
 | [demo-redact](redact/src/demo_redact/__init__.py) | `redact` | Masks a literal only in the text a client reads from `stream_text()`. |
 
+For a package manager to reject incompatible SDK builds before your app starts, [build the private wheels](private/README.md). That example also includes an independent author's handoff plugin and tests for pip and uv.
+
 ## Run the installed apps
 
 Use Bash, uv and Python 3.10 or newer. Start in the SDK repository root. These examples require `agents.plugins.PLUGIN_API_VERSION == 1` and the new `Plugin.filter_assistant_text` field. The candidate SDK wheel still reports 0.28.0. An earlier build with that version may lack the field. In that case, `demo-redact` 1.1.0 raises an error when you call `redact_assistant`.

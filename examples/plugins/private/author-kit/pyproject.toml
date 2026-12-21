@@ -1,0 +1,18 @@
+[project]
+name = "example-agents-handoff-limit"
+version = "1.0.0+plugins.d.2"
+description = "Stop repeated agent transfers in one Runner call."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["openai-agents==0.28.0+plugins.d.2"]
+keywords = ["openai-agents", "plugin", "handoffs"]
+
+[project.entry-points."agents.plugins"]
+handoff-limit = "handoff_limit:limit_handoffs"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/handoff_limit"]
