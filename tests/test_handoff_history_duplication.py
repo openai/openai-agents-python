@@ -2896,6 +2896,7 @@ async def test_resumed_handoff_preserves_search_pairing_across_in_place_edits(
         "same_query_identified",
         "same_query_ambiguous",
         "redacted_collision",
+        "dropped_collision",
         "rebuilt_collision",
         "multiple",
         "earlier",
@@ -2909,6 +2910,7 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
         return "confirmed"
 
     same_query = mode.startswith("same_query_")
+    redact_selected = mode in ("redacted_collision", "dropped_collision")
 
     def select_first(data: HandoffInputData) -> HandoffInputData:
         prefix = []
@@ -2935,9 +2937,10 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
                     item.raw_item = payload
                 selected_id = None if mode in ("earlier", "rebuilt_earlier") else output.id
                 if isinstance(item, ToolSearchOutputItem) and item_id is not None:
-                    if mode == "rebuilt_collision" or (
-                        mode == "redacted_collision" and item_id == selected_id
-                    ):
+                    if mode == "dropped_collision" and item_id == "excluded_output":
+                        # Keep both requests but remove the other result entirely.
+                        continue
+                    if mode == "rebuilt_collision" or (redact_selected and item_id == selected_id):
                         payload["tools"] = []
                         payload.pop("id")
                         item = dataclasses.replace(item, raw_item=payload)
@@ -2966,7 +2969,7 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
     target = Agent(name="target", model=target_model)
     call, output = _completed_search("named" if mode in ("mixed", "same_query_named") else None)
     second_output = output.model_copy(update={"id": "excluded_output", "call_id": None})
-    if mode in ("redacted_collision", "rebuilt_collision"):
+    if redact_selected or mode == "rebuilt_collision":
         output.tools = [FunctionTool(name="private_tool", type="function")]
     if mode in ("distinct", "intact_prefix", "rebuilt_earlier"):
         second_output.tools = [FunctionTool(name="other", type="function")]
@@ -3018,7 +3021,7 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
     )
     session = (
         SimpleListSession()
-        if mode in ("redacted_collision", "rebuilt_collision", "intact_prefix")
+        if redact_selected or mode in ("rebuilt_collision", "intact_prefix")
         else None
     )
     state = (await Runner.run(starter, "start", session=session)).to_state()
@@ -3053,6 +3056,7 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
             "mixed",
             "same_query_ambiguous",
             "redacted_collision",
+            "dropped_collision",
             "rebuilt_collision",
             "earlier",
             "rebuilt_earlier",
@@ -3080,6 +3084,7 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
     "mode",
     [
         "ambiguous-selection",
+        "missing-earlier-output",
         "rebuild-output",
         "rebuild-request",
         "rebuild-both",
@@ -3093,11 +3098,12 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
 @pytest.mark.asyncio
 async def test_resumed_handoff_reconciles_earlier_search_history(mode: str) -> None:
     move_result = mode == "ambiguous-selection"
+    missing_earlier = mode == "missing-earlier-output"
     rebuild_request = mode in ("rebuild-request", "rebuild-both")
     collision = mode in ("matches-later", "matches-earlier")
     both_prior = mode == "redact-both-prior" or collision
     redact_prior = both_prior or mode in ("redact-prior", "redact-with-current")
-    rebuild_output = mode in ("rebuild-output", "rebuild-both") or redact_prior
+    rebuild_output = mode in ("rebuild-output", "rebuild-both") or redact_prior or missing_earlier
 
     @function_tool
     def lookup() -> str:
@@ -3114,7 +3120,7 @@ async def test_resumed_handoff_reconciles_earlier_search_history(mode: str) -> N
         if redact_prior and not both_prior and payload.get("id") != output.id:
             return item
         payload.pop("id")
-        if redact_prior and isinstance(item, ToolSearchOutputItem):
+        if (redact_prior or missing_earlier) and isinstance(item, ToolSearchOutputItem):
             # Removing a tool can make a result identical to another original result.
             tools = payload["tools"]
             assert isinstance(tools, list)
@@ -3139,6 +3145,11 @@ async def test_resumed_handoff_reconciles_earlier_search_history(mode: str) -> N
                 or (rebuild_output and isinstance(item, ToolSearchOutputItem))
                 else item
                 for item in data.pre_handoff_items
+                if not (
+                    missing_earlier
+                    and isinstance(item, ToolSearchOutputItem)
+                    and item.to_input_item().get("id") == output.id
+                )
             ),
             input_items=tuple(
                 item
@@ -3166,7 +3177,9 @@ async def test_resumed_handoff_reconciles_earlier_search_history(mode: str) -> N
     other_tools = [] if both_prior else output.tools
     if collision:
         other_tools = [public] if mode == "matches-later" else [private, public]
-    current_id = None if move_result or both_prior else "named"
+    if missing_earlier:
+        other_tools = [private]
+    current_id = None if move_result or both_prior or missing_earlier else "named"
     # A second search can return identical results for a different query.
     other_search = (
         []
@@ -3235,7 +3248,7 @@ async def test_resumed_handoff_reconciles_earlier_search_history(mode: str) -> N
                 kept if mode == "matches-later" else [],
                 kept if mode == "matches-earlier" else [],
             ]
-        elif move_result:
+        elif move_result or missing_earlier:
             assert not searches
         else:
             assert [item.get("type") for item in searches] == [

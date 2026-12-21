@@ -905,7 +905,6 @@ def _handoff_search_selection(
     # Account for identified endpoints before matching redacted earlier pairs.
     # A changed payload can still belong to a retained pair when no current
     # or selected endpoint of that kind could compete for the same position.
-    identified = {source for index, source in identities.items() if index in prefix}
     accounted = set(identities.values())
     remaining: dict[tuple[int, str], set[int]] = {}
     competing = {(id(selected[i].agent), selected[i].type) for i in rebuilt if i in selected}
@@ -944,6 +943,14 @@ def _handoff_search_selection(
     replacements: dict[int, int] = {}
     selected_sources = {source for index, source in identities.items() if index in selected}
     for index in rebuilt:
+        item = filtered[index]
+        if isinstance(item, ToolSearchOutputItem):
+            # Redaction can make a result match a different original. A content match
+            # cannot identify its source while another result is unaccounted for.
+            missing = remaining.get((id(item.agent), item.type), set())
+            if len(missing) > 1 or not missing.issubset(candidates[index]):
+                candidates[index] = set()
+                continue
         possible = candidates[index] - accounted
         if not possible and index in selected:
             possible = candidates[index] - selected_sources
@@ -966,14 +973,6 @@ def _handoff_search_selection(
         retained[output] = request
     excluded.difference_update(retained, retained.values())
 
-    # An intact prefix can accompany a model-only selection. An identified result
-    # conflicts with a content-only match if another original is missing, while
-    # two rebuilt results claiming the same occurrence conflict independently.
-    missing_agents = {
-        id(item.agent)
-        for index, item in originals.items()
-        if isinstance(item, ToolSearchOutputItem) and index not in identified
-    }
     # An identified request owns its source. Only compare content for unclaimed requests.
     available: dict[tuple[int, object], list[int]] = {}
     for index, item in prefix.items():
@@ -990,9 +989,7 @@ def _handoff_search_selection(
         if len(candidates[index]) != 1:
             continue
         output = next(iter(candidates[index]))
-        if index in rebuilt and (
-            claims[output] > 1 or (output in identified and id(item.agent) in missing_agents)
-        ):
+        if index in rebuilt and claims[output] > 1:
             continue
         original_request = original_pairs.get(output)
         if original_request is None:
