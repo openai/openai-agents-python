@@ -2676,13 +2676,20 @@ async def test_e2b_start_callback_rejects_reentrant_cleanup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("child", [False, True], ids=["direct", "gather"])
 @pytest.mark.parametrize("outer_close", [False, True], ids=["stop", "aclose"])
 async def test_e2b_stop_finish_rejects_recursive_close(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outer_close: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, outer_close: bool, child: bool
 ) -> None:
     saved = asyncio.Event()
     deleting = asyncio.Event()
     sandbox = _FakeE2BSandbox()
+
+    async def close(session: BaseSandboxSession) -> None:
+        if child:
+            await asyncio.gather(session.aclose())
+        else:
+            await session.aclose()
 
     async def observe(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
         if event.op == "stop" and event.phase == "finish":
@@ -2690,12 +2697,12 @@ async def test_e2b_stop_finish_rejects_recursive_close(
             saved.set()
             if outer_close:
                 with pytest.raises(RuntimeError, match="recursive.*aclose"):
-                    await session.aclose()
+                    await close(session)
                 assert sandbox.kill_calls == 0
             else:
                 await deleting.wait()
                 assert sandbox.kill_calls == 0
-                await session.aclose()
+                await close(session)
 
     client, session = await _create_e2b_session(
         monkeypatch,
@@ -2727,34 +2734,48 @@ async def test_e2b_stop_finish_rejects_recursive_close(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("child", [False, True], ids=["direct", "gather"])
+@pytest.mark.parametrize("mode", ["direct", "gather", "checkpoint"])
 async def test_e2b_shutdown_callback_shares_close_with_awaited_cleanup(
-    monkeypatch: pytest.MonkeyPatch, child: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
 ) -> None:
     entered = asyncio.Event()
     deleting = asyncio.Event()
     finished = asyncio.Event()
     sandbox = _FakeE2BSandbox()
 
-    async def observe(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.op == "stop" and event.phase == "finish":
+            assert await inner.state.snapshot.restorable()
+            assert sandbox.kill_calls == 0
+            await asyncio.gather(inner.shutdown())
         if event.op != "shutdown":
             return
         if event.phase == "start":
             entered.set()
             await deleting.wait()
             assert sandbox.kill_calls == 0
-            if child:
-                await asyncio.gather(session.shutdown())
+            if mode == "checkpoint":
+                # A checkpoint inside the notification must preserve the outer shutdown target.
+                await session.stop()
+            elif mode == "gather":
+                await asyncio.gather(inner.shutdown())
             else:
-                await session.shutdown()
+                await inner.shutdown()
             assert sandbox.kill_calls == 1
         else:
             finished.set()
 
     client, session = await _create_e2b_session(
-        monkeypatch, sandbox, instrumentation=Instrumentation(sinks=[CallbackSink(observe)])
+        monkeypatch,
+        sandbox,
+        snapshot=LocalSnapshotSpec(base_path=tmp_path) if mode == "checkpoint" else None,
+        instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
     )
     await session.start()
+    if mode == "checkpoint":
+        sandbox.commands.next_result = _FakeE2BResult(
+            stdout=base64.b64encode(_tar_bytes()).decode()
+        )
 
     async def delete() -> None:
         await entered.wait()

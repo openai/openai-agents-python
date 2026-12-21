@@ -731,7 +731,6 @@ class _E2BCloseLock(asyncio.Lock):
     """Serialize cleanup while allowing inline callbacks to share the current close."""
 
     owner: asyncio.Task[object] | None = None
-    _shutdown_id: object | None = None
     requested_start = 0
     restore_generation = 0
 
@@ -739,6 +738,7 @@ class _E2BCloseLock(asyncio.Lock):
         super().__init__()
         self._lifecycle_lock = lifecycle_lock
         self._reservations: dict[asyncio.Lock, object] = {}
+        self._cleanup_steps: dict[object, Literal["stop", "shutdown"]] = {}
 
     def check_reentry(self, lock: asyncio.Lock | None = None) -> None:
         # Cleanup takes the lifecycle lock before the export lock. A callback holding
@@ -762,11 +762,20 @@ class _E2BCloseLock(asyncio.Lock):
                 _inline_operations.reset(token)
                 del self._reservations[lock]
 
-    def in_shutdown(self) -> bool:
-        return self._shutdown_id is not None and self._shutdown_id in _inline_operations.get()
+    def in_cleanup(self, operation: Literal["stop", "shutdown"] | None = None) -> bool:
+        # An inline checkpoint can run inside a shutdown notification.
+        return any(
+            identity in _inline_operations.get() and (operation is None or operation == step)
+            for identity, step in self._cleanup_steps.items()
+        )
+
+    def check_recursive_close(self) -> None:
+        # Only a full close repeats persistence. An independent delete must still queue.
+        if self.owns_close() or self.in_cleanup():
+            raise RuntimeError("Cannot make a recursive aclose() call during E2B cleanup.")
 
     def owns_close(self, *, shutdown: bool = False) -> bool:
-        return self.owner is asyncio.current_task() or (shutdown and self.in_shutdown())
+        return self.owner is asyncio.current_task() or (shutdown and self.in_cleanup("shutdown"))
 
     def target(self, *, shutdown: bool = False) -> _CleanupTarget:
         self.check_reentry()
@@ -776,9 +785,6 @@ class _E2BCloseLock(asyncio.Lock):
         return _CleanupTarget(self.requested_start, self.restore_generation)
 
     async def acquire(self) -> Literal[True]:
-        # A full close would repeat persistence and wait for its own callback to return.
-        if self.owns_close():
-            raise RuntimeError("Cannot make a recursive aclose() call during E2B cleanup.")
         target = self.target()
         await super().acquire()
         try:
@@ -796,15 +802,16 @@ class _E2BCloseLock(asyncio.Lock):
         super().release()
 
     @asynccontextmanager
-    async def shutdown_scope(self) -> AsyncIterator[None]:
-        # Only shutdown callbacks can share a release. Stop must finish saving first.
-        self._shutdown_id = object()
-        token = _inline_operations.set((*_inline_operations.get(), self._shutdown_id))
-        try:
-            yield
-        finally:
-            _inline_operations.reset(token)
-            self._shutdown_id = None
+    async def cleanup_scope(self, operation: Literal["stop", "shutdown"]) -> AsyncIterator[None]:
+        async with self if not self.owns_close() else nullcontext():
+            identity = object()
+            self._cleanup_steps[identity] = operation
+            token = _inline_operations.set((*_inline_operations.get(), identity))
+            try:
+                yield
+            finally:
+                _inline_operations.reset(token)
+                del self._cleanup_steps[identity]
 
 
 class E2BSandboxSession(BaseSandboxSession):
@@ -1040,6 +1047,10 @@ class E2BSandboxSession(BaseSandboxSession):
             self._entered_start <= target.requested_start
             and self._close_lock.restore_generation == target.restore_generation
         )
+
+    async def aclose(self) -> None:
+        self._close_lock.check_recursive_close()
+        await super().aclose()
 
     async def stop(self) -> None:
         # Repeating snapshot commands after a successful pause can wake the sandbox again.
@@ -2100,6 +2111,7 @@ class _E2BSandboxSessionWrapper(SandboxSession):
         # Keep the provider and dependency cleanup together, but let delete retry an
         # interrupted pause even if a background observer is still waiting for finish.
         lock = cast(E2BSandboxSession, self._inner)._close_lock
+        lock.check_recursive_close()
         await lock.acquire()
         try:
             await BaseSandboxSession._aclose_impl(self)
@@ -2109,20 +2121,17 @@ class _E2BSandboxSessionWrapper(SandboxSession):
 
     async def stop(self) -> None:
         lock = cast(E2BSandboxSession, self._inner)._close_lock
-        async with lock if not lock.owns_close() else nullcontext():
+        async with lock.cleanup_scope("stop"):
             await super().stop()
 
     async def shutdown(self) -> None:
         inner = cast(E2BSandboxSession, self._inner)
         lock = inner._close_lock
-        if lock.in_shutdown():
+        if lock.in_cleanup("shutdown"):
             # A callback using the wrapper must not emit the same event recursively.
             await inner.shutdown()
             return
-        async with (
-            lock if not lock.owns_close() else nullcontext(),
-            lock.shutdown_scope(),
-        ):
+        async with lock.cleanup_scope("shutdown"):
             await super().shutdown()
 
 
