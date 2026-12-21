@@ -22,6 +22,7 @@ from agents.models._retry_runtime import (
     header_lookup as _header_lookup,
     parse_retry_after_ms as _parse_retry_after_ms,
     parse_retry_after_value as _parse_retry_after,
+    retry_error_chain,
 )
 from agents.retry import ModelRetryAdviceRequest
 from agents.run_internal.model_retry import _normalize_retry_error
@@ -61,7 +62,7 @@ def test_get_header_value_reads_response_headers_attr() -> None:
     class _Err(Exception):
         response_headers = {"retry-after": "3"}
 
-    assert _get_header_value(_Err("boom"), "retry-after") == "3"
+    assert _get_header_value((_Err("boom"),), "retry-after") == "3"
 
 
 def test_parse_retry_after_ms_invalid_returns_none() -> None:
@@ -87,7 +88,7 @@ def test_get_retry_after_preserves_outer_exception_precedence() -> None:
     outer = _HeaderError("wrapped", headers={"retry-after": "2"})
     outer.__cause__ = _HeaderError("provider", headers={"retry-after-ms": "1500"})
 
-    assert get_retry_after(outer) == 2.0
+    assert get_retry_after(retry_error_chain(outer, has_hosted_mcp=True)) == 2.0
 
 
 def test_get_status_code_from_status_code_and_status_attrs() -> None:
@@ -97,9 +98,9 @@ def test_get_status_code_from_status_code_and_status_attrs() -> None:
     class _Status(Exception):
         status = 504
 
-    assert _get_status_code(_StatusCode("a")) == 503
-    assert _get_status_code(_Status("b")) == 504
-    assert _get_status_code(Exception("none")) is None
+    assert _get_status_code((_StatusCode("a"),)) == 503
+    assert _get_status_code((_Status("b"),)) == 504
+    assert _get_status_code((Exception("none"),)) is None
 
 
 def test_get_error_code_from_body_mapping() -> None:
@@ -109,9 +110,9 @@ def test_get_error_code_from_body_mapping() -> None:
     class _TopLevelBody(Exception):
         body = {"code": "server_error"}
 
-    assert _get_error_code(_NestedBody("a")) == "rate_limit_exceeded"
-    assert _get_error_code(_TopLevelBody("b")) == "server_error"
-    assert _get_error_code(Exception("none")) is None
+    assert _get_error_code((_NestedBody("a"),)) == "rate_limit_exceeded"
+    assert _get_error_code((_TopLevelBody("b"),)) == "server_error"
+    assert _get_error_code((Exception("none"),)) is None
 
 
 def test_provider_and_runner_retry_normalization_share_metadata() -> None:
@@ -126,8 +127,8 @@ def test_provider_and_runner_retry_normalization_share_metadata() -> None:
 
     error = _WrapperError("wrapped")
     error.__cause__ = _RetryableError("slow down")
-    advice = get_openai_retry_advice(_make_request(error))
-    runner_normalized = _normalize_retry_error(error, None)
+    advice = get_openai_retry_advice(_make_request(error, has_hosted_mcp=True))
+    runner_normalized = _normalize_retry_error(error, None, has_hosted_mcp=True)
 
     assert advice is not None
     assert advice.normalized is not None
@@ -144,7 +145,10 @@ def test_runner_normalizes_both_http_transport_families_as_network_errors() -> N
         httpx2.ReadError("native", request=httpx2.Request("GET", "https://example.com")),
     )
 
-    assert all(_normalize_retry_error(error, None).is_network_error for error in errors)
+    assert all(
+        _normalize_retry_error(error, None, has_hosted_mcp=False).is_network_error
+        for error in errors
+    )
 
 
 def test_advice_unsafe_to_replay() -> None:
