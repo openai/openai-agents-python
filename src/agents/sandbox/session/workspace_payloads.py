@@ -39,13 +39,22 @@ class _BinaryReadAdapter(io.IOBase):
         return n
 
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
-        # Length-framed writers must spool these streams through read() instead.
-        if whence == io.SEEK_END and _is_decoding_stream(self._stream):
-            raise io.UnsupportedOperation("Cannot measure a decoding stream by seeking")
         return int(self._stream.seek(offset, whence))
 
     def tell(self) -> int:
         return int(self._stream.tell())
+
+
+def is_seekable_decoding_payload(stream: io.IOBase) -> bool:
+    if isinstance(stream, _BinaryReadAdapter):
+        stream = stream._stream
+    if not _is_decoding_stream(stream):
+        return False
+    # Some decoders delegate seekability to a source that only implements read().
+    try:
+        return stream.seekable()
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 def coerce_write_payload(*, path: Path, data: io.IOBase) -> WritePayload:
