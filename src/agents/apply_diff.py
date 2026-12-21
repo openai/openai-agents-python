@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from io import StringIO
 from typing import Literal
@@ -245,6 +245,9 @@ class _LineIndex:
         self.normalize = normalize
         self.positions: dict[str, list[int]] = {}
         self.scanned = 0
+        self._overflow_ends: dict[str, int] = {}
+        self._searches: dict[str, tuple[int, int]] = {}
+        self._context_misses: dict[tuple[tuple[str, ...], bool], tuple[int, int, int]] = {}
 
     def _scan(self, target: str | None = None, start: int = 0) -> int:
         if not self.positions:
@@ -258,36 +261,115 @@ class _LineIndex:
             i = self.scanned
             self.scanned += 1
             key = self.normalize(self.lines[i])
-            if key in self.positions and len(self.positions[key]) < self._MAX_POSITIONS_PER_LINE:
-                self.positions[key].append(i)
+            if key in self.positions:
+                positions = self.positions[key]
+                if len(positions) < self._MAX_POSITIONS_PER_LINE:
+                    positions.append(i)
+                else:
+                    # Keep the indexed prefix intact. Bound only the uncached suffix.
+                    self._overflow_ends[key] = self.scanned
             if i >= start and key == target:
                 return i
         return -1
 
-    def _occurrences(self, target: str, start: int) -> Iterator[int]:
-        """Yield matches in the scanned prefix, streaming any uncached occurrences."""
-        positions = self.positions.get(target, [])
-        yield from positions[bisect_left(positions, start) :]
-        if len(positions) == self._MAX_POSITIONS_PER_LINE:
-            for i in range(max(start, positions[-1] + 1), self.scanned):
-                if self.normalize(self.lines[i]) == target:
-                    yield i
-
     def find(self, line: str, start: int) -> int:
         target = self.normalize(line)
-        match = next(self._occurrences(target, start), None)
-        return self._scan(target, start) if match is None else match
+        positions = self.positions.get(target, [])
+        index = bisect_left(positions, start)
+        if index < len(positions):
+            return positions[index]
+
+        end = self._overflow_ends.get(target, 0)
+        if start >= end:
+            return self._scan(target, start)
+
+        # Reuse the known gap before a later occurrence. An earlier
+        # search need only check the lines before that gap.
+        low, match = self._searches.get(target, (end - 1, end - 1))
+        if low <= start <= match:
+            return match
+        if start > match:
+            low = match = end - 1
+        match = next(
+            (i for i in range(start, low) if self.normalize(self.lines[i]) == target), match
+        )
+        self._searches[target] = start, match
+        return match
 
     def matches(self, context: list[str], start: int, eof: bool) -> bool:
+        end = _search_end(self.lines, eof)
+        if start + len(context) > end:
+            return False
         self._scan()
-        # Use the rarest line to filter candidate starts, even when blocks share delimiters.
-        candidates = map(self.normalize, context)
-        offset, target = min(enumerate(candidates), key=lambda pair: len(self.positions[pair[1]]))
-        lines = _eof_search_lines(self.lines) if eof else self.lines
-        for i in self._occurrences(target, start + offset):
-            if _equals_slice(lines, context, i - offset, self.normalize):
+        # Prefer the shortest complete list, including one that exactly filled the index.
+        offset, target = min(
+            enumerate(map(self.normalize, context)),
+            key=lambda pair: (pair[1] in self._overflow_ends, len(self.positions[pair[1]])),
+        )
+        positions = self.positions[target]
+        for i in positions[bisect_left(positions, start + offset) :]:
+            if i - offset + len(context) <= end and _equals_slice(
+                self.lines, context, i - offset, self.normalize
+            ):
                 return True
+        if target not in self._overflow_ends:
+            return False
+
+        # Every line overflowed, so the first line won the tie. Only
+        # starts past its indexed prefix can still compete.
+        start = max(start, positions[-1] + 1)
+        # Searches can start progressively earlier. Work backwards so each
+        # extension can resume a partial match across the old boundary.
+        pattern = tuple(map(self.normalize, reversed(context)))
+        key = pattern, eof
+        end = min(end, self._overflow_ends[pattern[0]])
+        if start + len(pattern) > end:
+            return False
+        miss = self._context_misses.get(key)
+        if miss is None:
+            first = self.find(context[0], start)
+            if first == -1 or first + len(pattern) > end:
+                self._context_misses[key] = start, end, 0
+                return False
+            left, matched = end, 0
+        else:
+            # We ruled out every start at or past the requested position,
+            # but skipped the gap before the first possible match. Include
+            # that gap when extending so a match can cross the boundary.
+            earliest, left, matched = miss
+            if start >= earliest:
+                return False
+            first = start
+
+        matched = self._match_backwards(pattern, first, left, matched)
+        if matched == len(pattern):
+            return True
+        self._context_misses[key] = start, first, matched
         return False
+
+    def _match_backwards(
+        self, pattern: tuple[str, ...], start: int, stop: int, matched: int
+    ) -> int:
+        """Return the full or partial match length using Knuth-Morris-Pratt in reverse."""
+        prefix = [0] * len(pattern)
+
+        def advance(matched: int, line: str) -> int:
+            while matched and pattern[matched] != line:
+                matched = prefix[matched - 1]
+            return matched + 1 if pattern[matched] == line else 0
+
+        for i in range(1, len(pattern)):
+            prefix[i] = advance(prefix[i - 1], pattern[i])
+
+        normalize, lines, first = self.normalize, self.lines, pattern[0]
+        for i in range(stop - 1, start - 1, -1):
+            line = normalize(lines[i])
+            if not matched and line != first:
+                continue
+            matched = advance(matched, line)
+            if matched == len(pattern):
+                break
+        return matched
 
 
 def _advance_cursor_to_anchor(
@@ -403,35 +485,36 @@ class ContextMatch:
     normalize: Callable[[str], str] | None = None
 
 
+def _search_end(lines: list[str], eof: bool) -> int:
+    # split("\n") leaves an empty element after the final newline. Exclude
+    # that terminator from EOF matches without copying the file for each hunk.
+    if eof and lines and lines[-1] == "":
+        return len(lines) - 1
+    return len(lines)
+
+
 def _find_context(lines: list[str], context: list[str], start: int, eof: bool) -> ContextMatch:
     if eof:
-        # `str.split("\n")` keeps a trailing empty element for text that ends in a
-        # newline. Treat that as the file terminator, not as a line, so EOF hunks
-        # append after the last real line instead of after a phantom blank.
-        search_lines = _eof_search_lines(lines)
-        end_start = max(0, len(search_lines) - len(context))
-        end_match = _find_context_core(search_lines, context, end_start)
+        end = _search_end(lines, eof)
+        end_start = max(0, end - len(context))
+        end_match = _find_context_core(lines, context, end_start, end)
         if end_match.new_index != -1:
             # An EOF match is independent of the anchor and cannot have a competitor.
             return ContextMatch(end_match.new_index, end_match.fuzz)
-        fallback_start = min(start, len(search_lines))
-        fallback = _find_context_core(search_lines, context, fallback_start)
+        fallback = _find_context_core(lines, context, min(start, end), end)
         return ContextMatch(fallback.new_index, fallback.fuzz + 10000, fallback.normalize)
     return _find_context_core(lines, context, start)
 
 
-def _eof_search_lines(lines: list[str]) -> list[str]:
-    if lines and lines[-1] == "":
-        return lines[:-1]
-    return lines
-
-
-def _find_context_core(lines: list[str], context: list[str], start: int) -> ContextMatch:
+def _find_context_core(
+    lines: list[str], context: list[str], start: int, end: int | None = None
+) -> ContextMatch:
     if not context:
         return ContextMatch(new_index=start, fuzz=0)
 
+    last_start = (len(lines) if end is None else end) - len(context)
     for fuzz, normalize in _CONTEXT_STRENGTHS:
-        for i in range(start, len(lines)):
+        for i in range(start, last_start + 1):
             if _equals_slice(lines, context, i, normalize):
                 return ContextMatch(i, fuzz, normalize)
 
@@ -441,8 +524,6 @@ def _find_context_core(lines: list[str], context: list[str], start: int) -> Cont
 def _equals_slice(
     source: list[str], target: list[str], start: int, map_fn: Callable[[str], str]
 ) -> bool:
-    if start + len(target) > len(source):
-        return False
     for offset, target_value in enumerate(target):
         if map_fn(source[start + offset]) != map_fn(target_value):
             return False

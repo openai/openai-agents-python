@@ -157,6 +157,7 @@ from .guardrails import input_guardrail_rejection, validate_run_settings
 from .items import (
     REJECTION_MESSAGE,
     NestedHistoryOwnedItem,
+    _bind_handoff_search_occurrences,
     apply_patch_rejection_item,
     drop_orphan_function_calls,
     extract_mcp_request_id_from_run,
@@ -601,6 +602,7 @@ async def execute_handoffs(
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
     tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None = None,
     handoff_output_committer: Callable[[HandoffOutputItem, Agent[Any]], None] | None = None,
+    is_resumed: bool = False,
     run_state: RunState[Any] | None = None,
 ) -> SingleStepResult:
     """Execute a handoff and prepare the next turn for the new agent."""
@@ -758,6 +760,14 @@ async def execute_handoffs(
         nested_history_owned_items: list[NestedHistoryOwnedItem] | None = None
         if input_filter is not None or should_nest_history:
             _raise_if_stopped()
+            if is_resumed and input_filter is not None:
+                # Isolate checkpointed searches only when the transfer reaches the filter.
+                # A handled invocation failure needs the original items to order tool outputs.
+                for index, item in enumerate(pre_step_items):
+                    if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem)):
+                        filtered_item = copy(item)
+                        filtered_item.raw_item = deepcopy(item.raw_item)
+                        pre_step_items[index] = filtered_item
             handoff_input_data = HandoffInputData(
                 input_history=tuple(original_input)
                 if isinstance(original_input, list)
@@ -3550,6 +3560,9 @@ async def resolve_interrupted_turn(
         ]
 
     if pending_handoffs:
+        _bind_handoff_search_occurrences(
+            response_boundary.items, original_pre_step_items, response_boundary.generated_start
+        )
 
         def _commit_handoff_output(
             _handoff_output: HandoffOutputItem,
@@ -3576,6 +3589,7 @@ async def resolve_interrupted_turn(
                 tool_input_guardrail_results=tool_input_guardrail_results,
                 tool_output_guardrail_results=tool_output_guardrail_results,
                 handoff_output_committer=_commit_handoff_output,
+                is_resumed=True,
                 run_state=run_state,
             )
         )

@@ -104,6 +104,7 @@ _DEFAULT_IMAGE_BUILDER_VERSION = "2025.06"
 _DEFAULT_SNAPSHOT_FILESYSTEM_TIMEOUT_S = 60.0
 _MODAL_STDIN_CHUNK_SIZE = 8 * 1024 * 1024
 _PTY_POLL_INTERVAL_S = 0.05
+_PTY_STREAM_EOF = object()
 
 WorkspacePersistenceMode = Literal["tar", "snapshot_filesystem", "snapshot_directory"]
 
@@ -482,6 +483,11 @@ class ModalSandboxSessionState(SandboxSessionState):
         if mount_authority_redacted:
             data["sandbox_id"] = None
             data["workspace_root_ready"] = False
+
+
+async def _next_pty_chunk(stream: AsyncIterator[object]) -> object:
+    # The sandbox can close the stream after the last poll, leaving nobody to retrieve an exception.
+    return await anext(stream, _PTY_STREAM_EOF)
 
 
 @dataclass
@@ -1102,7 +1108,7 @@ class ModalSandboxSession(BaseSandboxSession):
                     setattr(entry, iter_attr, stream_iter)
 
         if task is None and stream_iter is not None:
-            task = asyncio.create_task(stream_iter.__anext__())
+            task = asyncio.create_task(_next_pty_chunk(stream_iter))
             setattr(entry, task_attr, task)
 
         if task is not None:
@@ -1114,16 +1120,16 @@ class ModalSandboxSession(BaseSandboxSession):
             setattr(entry, task_attr, None)
             try:
                 value = task.result()
-            except StopAsyncIteration:
-                setattr(entry, iter_attr, None)
-                setattr(entry, closed_attr, True)
-                return b""
             except Exception:
                 setattr(entry, iter_attr, None)
                 if settle_after_exit:
                     setattr(entry, closed_attr, True)
                 return b""
 
+            if value is _PTY_STREAM_EOF:
+                setattr(entry, iter_attr, None)
+                setattr(entry, closed_attr, True)
+                return b""
             return self._coerce_modal_stream_chunk(value)
 
         read = getattr(stream, "read", None)

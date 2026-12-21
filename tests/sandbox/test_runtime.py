@@ -74,6 +74,7 @@ from agents.sandbox.capabilities.tools import (
 )
 from agents.sandbox.entries import (
     BaseEntry,
+    Dir,
     DockerVolumeMountStrategy,
     File,
     InContainerMountStrategy,
@@ -1743,14 +1744,12 @@ async def test_runner_base_instructions_override_default_sandbox_prompt() -> Non
 @pytest.mark.asyncio
 async def test_runner_adds_remote_mount_policy_instructions() -> None:
     model = ScriptedModel(steps=[[get_final_output_message("done")]])
-    manifest = Manifest(
-        entries={
-            "remote": S3Mount(
-                bucket="bucket",
-                mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
-            )
-        }
+    mount = S3Mount(
+        bucket="bucket",
+        mount_path=Path("remote"),
+        mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
     )
+    manifest = Manifest(entries={"data": Dir(children={"inputs": Dir(children={"bucket": mount})})})
     session = _FakeSession(manifest)
     client = _FakeClient(session)
     agent = SandboxAgent(
@@ -1793,6 +1792,9 @@ async def test_runner_adds_remote_mount_policy_instructions() -> None:
     remote_policy_index = system_instructions.index("# Sandbox remote mount policy")
     filesystem_index = system_instructions.index("# Filesystem")
     assert agent_index < capability_index < remote_policy_index < filesystem_index
+    filesystem = system_instructions[filesystem_index:]
+    assert "/workspace/remote" in filesystem
+    assert "/workspace/data/inputs/bucket" not in filesystem
 
 
 @pytest.mark.asyncio

@@ -66,6 +66,101 @@ def test_repeated_anchor_beyond_cached_positions_still_competes() -> None:
         apply_diff(source, diff)
 
 
+@pytest.mark.parametrize(
+    ("later", "ending"), [("", ""), ("group\n", ""), ("group\n", "*** End of File\n")]
+)
+def test_repeated_edits_skip_previously_searched_ranges(later: str, ending: str) -> None:
+    prefix = "group\n" * 16 + "setup\n"
+    tail = "gap\n" + later + "tail\nx\ny\n"
+    source = prefix + "x\n" * 128 + tail
+    diff = "@@ setup\n+start\n" + ("@@ group\n x\n-x\n+X\n" + ending) * 64
+
+    for marker in ("gap", "tail"):
+        result, reads = _apply_counting_tail_reads(source, diff, marker)
+        assert result == prefix + "start\n" + "x\nX\n" * 64 + tail
+        assert 0 < reads <= 4
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_reversed_headers_do_not_rescan_a_shared_tail(copies: int) -> None:
+    headers = [f"group{i}\n" for i in range(32)]
+    prefix = "".join(headers) * 15 + "setup\n"
+    tail = "gap\n" + "".join(reversed(headers)) * copies + "before\nx\ntail\nx\ny\n"
+    source = prefix + "x\nx\n" * len(headers) + tail
+    diff = "@@ setup\n+start\n" + "".join(f"@@ {header} x\n-x\n+X\n" for header in headers)
+
+    for marker in ("gap", "before", "tail"):
+        result, reads = _apply_counting_tail_reads(source, diff, marker)
+        assert result == prefix + "start\n" + "x\nX\n" * len(headers) + tail
+        assert 0 < reads <= 4
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+def test_indexed_contexts_skip_gaps_even_when_the_index_fills(copies: int) -> None:
+    keys = [f"k{i}\n" for i in range(16)]
+    names = "".join(keys)
+    prefix = "group\n" + names * 13 + "setup\n"
+    # Occurrence 16 follows the gap. An extra copy puts the same key past the cap.
+    tail = "group\n" + names + "gap\n" + names * copies + "other\nend\n"
+    source = prefix + "".join(key + "end\n" for key in keys) + tail
+    diff = "@@ setup\n+start\n" + "".join(f"@@ group\n {key}-end\n+END\n" for key in keys)
+
+    result, reads = _apply_counting_tail_reads(source, diff, "gap")
+    assert result == prefix + "start\n" + "".join(key + "END\n" for key in keys) + tail
+    assert 0 < reads <= 4
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source.replace("other\n", ""), diff)
+
+
+def test_alternating_edits_reuse_searches_with_the_same_first_line() -> None:
+    prefix = "a\nb\nsetup\n"
+    tail = "a\ngap\nx\nz\nb\nother\nx\nz\ny\n"
+    source = prefix + "x\nx\nx\ny\n" * 16 + tail
+    diff = "@@ setup\n+!\n" + "@@ a\n x\n-x\n+X\n@@ b\n x\n-y\n+Y\n" * 16
+
+    result, reads = _apply_counting_tail_reads(source, diff, "gap")
+    assert result == prefix + "!\n" + "x\nX\nx\nY\n" * 16 + tail
+    assert 0 < reads <= 4
+
+
+def test_earlier_searches_do_not_recheck_overlapping_context() -> None:
+    # The headers are distinct, but each can start a context after stripping.
+    headers = [" " * n + "x\n" for n in range(2, 18)]
+    prefix = "".join(headers) + "setup\n"
+    marker = " " * 128 + "stop"
+    tail = "".join(reversed(headers)) + marker + "\n" + " x\n" * 13
+    source = prefix + " x\n" * 16 * len(headers) + tail
+    hunk = " x\n" * 15 + "-x\n+X\n"
+    diff = "@@ setup\n+start\n" + "".join(f"@@ {header}{hunk}" for header in headers)
+
+    result, reads = _apply_counting_tail_reads(source, diff, marker)
+    assert result == prefix + "start\n" + (" x\n" * 15 + "X\n") * len(headers) + tail
+    assert 0 < reads <= 4
+
+
+def test_a_competitor_can_cross_a_previously_searched_boundary() -> None:
+    # The first alternate search starts just after "far". The second must
+    # still find a whitespace-tolerant match starting on that line.
+    prefix = "near\n" * 16 + "far\n" * 16 + "x\n" * 16 + "setup\n"
+    source = prefix + "far \nx\nfar \nx\nnear\nfar\nx\nnear\nx\ny\n"
+    diff = "@@ setup\n+start\n@@ far\n far\t\n-x\n+1\n@@ near\n far\t\n-x\n+2\n"
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source, diff)
+
+
+def test_repetitive_competing_context_preserves_ambiguity_without_rescanning() -> None:
+    block = "x\n" * 64
+    tail = "group\n" + "x\n" * 63 + "gap\n" + "x\n" * 63
+    source = "group\na\n" + block + tail
+    diff = "@@ group\n-a\n+A\n@@ group\n" + " x\n" * 63 + "-x\n+X\n"
+
+    result, reads = _apply_counting_tail_reads(source, diff, "gap")
+    assert result == "group\nA\n" + "x\n" * 63 + "X\n" + tail
+    assert 0 < reads <= 4
+    with pytest.raises(ValueError, match="Ambiguous anchor"):
+        apply_diff(source + "x\n", diff)
+
+
 def test_reused_anchor_with_distinct_contexts_does_not_rescan_later_blocks() -> None:
     rows = ["a", "a", "b", "c", "d", "e", "f", "g"]
     tail = "  child\nbegin\nother\nend\n"
