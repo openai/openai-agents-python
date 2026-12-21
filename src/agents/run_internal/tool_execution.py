@@ -1744,12 +1744,18 @@ class _FunctionToolBatchExecutor:
             if self.executions is not None:
                 self._record_outcomes(self.executions)
 
+    def _outcome_is_final(self, state: _FunctionToolTaskState) -> bool:
+        # Reporting can fail or be cancelled after the runner accepts the output.
+        return (
+            state.rejection_reason is not None
+            or id(state.tool_run) in self.output_items_by_tool_run
+        )
+
     def _record_outcomes(self, executions: _ToolExecutions) -> None:
         # Publish once per batch. Detached tasks can keep running after cancellation.
         for task, state in self.task_states.items():
             identity = self.call_identities[state.order]
-            # Cancellation can interrupt formatting after the decision is final.
-            if state.rejection_reason is None and (not task.done() or task.cancelled()):
+            if not self._outcome_is_final(state) and (not task.done() or task.cancelled()):
                 executions.record_outcome(*identity, "cancelled")
             else:
                 executions.record_outcome(*identity, state.status, state.rejection_reason)
@@ -2061,7 +2067,7 @@ class _FunctionToolBatchExecutor:
                 _mark_function_span_cancelled(span_fn)
                 raise
             except Exception as e:
-                if task_state.rejection_reason is None:
+                if not self._outcome_is_final(task_state):
                     task_state.status = (
                         "cancelled" if issubclass(type(e), MCPToolCancellationError) else "failed"
                     )

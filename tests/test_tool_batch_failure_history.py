@@ -788,7 +788,7 @@ async def test_completed_sibling_survives_tool_batch_failure(failure: str, strea
                     "email", "send_email", "rejected", "output_guardrail"
                 ),
                 "handler": ToolExecutionRecord("email", "send_email", "failed"),
-                "hook": ToolExecutionRecord("email", "send_email", "failed"),
+                "hook": ToolExecutionRecord("email", "send_email", "succeeded"),
             }[failure]
             assert get_tool_executions(result) == (
                 expected_email,
@@ -1342,6 +1342,11 @@ async def test_partial_history_freezes_accepted_output_before_metadata(streaming
                 state = result.to_state()
         serialized = state.to_json() if state is not None else None
         if kind == "function":
+            if result is not None:
+                assert get_tool_executions(result) == (
+                    ToolExecutionRecord("ticket", "create_ticket", "succeeded"),
+                    ToolExecutionRecord("fail", "fail", "failed"),
+                )
             guardrail_results = (
                 state._tool_output_guardrail_results
                 if state is not None
