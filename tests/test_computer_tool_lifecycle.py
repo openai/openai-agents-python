@@ -552,11 +552,31 @@ async def test_pending_computer_is_shared_only_within_its_run() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize("fail_read", [False, True])
-async def test_computer_resolved_during_session_read(streamed: bool, fail_read: bool) -> None:
+@pytest.mark.parametrize(
+    "streamed,fail_read,cancel_during_disposal",
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+        (True, True, True),
+    ],
+)
+async def test_computer_resolved_during_session_read(
+    streamed: bool, fail_read: bool, cancel_during_disposal: bool
+) -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    disposed: list[FakeComputer] = []
+
+    async def close(*, run_context: RunContextWrapper[Any], computer: FakeComputer) -> None:
+        if cancel_during_disposal:
+            started.set()
+            await release.wait()
+        disposed.append(computer)
+
     create = AsyncMock(side_effect=lambda **kwargs: FakeComputer())
-    dispose = AsyncMock()
+    dispose = AsyncMock(side_effect=close)
     tool = ComputerTool(computer=ComputerProvider[FakeComputer](create=create, dispose=dispose))
 
     class BrowserSession(ContextAwareSession):
@@ -577,6 +597,12 @@ async def test_computer_resolved_during_session_read(streamed: bool, fail_read: 
     async def run() -> None:
         if streamed:
             result = Runner.run_streamed(agent, "go", context=context, session=session)
+            if cancel_during_disposal:
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    result.cancel()
+                finally:
+                    release.set()
             async for _ in result.stream_events():
                 pass
         else:
@@ -591,6 +617,7 @@ async def test_computer_resolved_during_session_read(streamed: bool, fail_read: 
         assert cast(ComputerTool[Any], model.calls[0].tools[0]).computer is session.screen
     create.assert_awaited_once()
     dispose.assert_awaited_once_with(run_context=context, computer=session.screen)
+    assert disposed == [session.screen]
 
 
 def _preview_width(tool: ComputerTool[Any]) -> int:

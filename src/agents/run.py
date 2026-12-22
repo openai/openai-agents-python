@@ -3004,7 +3004,7 @@ class AgentRunner:
                 sandbox_runtime.apply_result_metadata(streamed_result)
 
         # Kick off the actual agent loop in the background and return the streamed result object.
-        @_computer_run_scope(context_wrapper)
+        @_computer_run_scope(context_wrapper, stream=streamed_result)
         async def run_loop_impl() -> None:
             configuration_agent = (
                 run_state._current_agent

@@ -122,6 +122,7 @@ if TYPE_CHECKING:
 
     from .agent import Agent, AgentBase
     from .items import RunItem, ToolApprovalItem
+    from .result import RunResultStreaming
     from .run_config import RunConfig
 
 
@@ -1022,11 +1023,15 @@ _standalone_computers: weakref.WeakKeyDictionary[RunContextWrapper[Any], _Comput
 
 
 @contextlib.asynccontextmanager
-async def _computer_run_scope(run_context: RunContextWrapper[Any]) -> AsyncIterator[None]:
+async def _computer_run_scope(
+    run_context: RunContextWrapper[Any], *, stream: RunResultStreaming | None = None
+) -> AsyncIterator[None]:
     """Share computer initialization across tasks in one run, even when runs reuse a wrapper."""
     run = _ComputerRun(weakref.ref(run_context))
     token = _computer_run.set(run)
     manual_token = _manual_computers.set(None)
+    if stream is not None:
+        stream._computer_run = run
     try:
         yield
     except BaseException:
@@ -1040,6 +1045,8 @@ async def _computer_run_scope(run_context: RunContextWrapper[Any]) -> AsyncItera
         raise
     finally:
         run.closed = True
+        if stream is not None:
+            stream._computer_run = None
         _manual_computers.reset(manual_token)
         _computer_run.reset(token)
 

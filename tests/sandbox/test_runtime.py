@@ -3657,11 +3657,14 @@ async def test_runner_releases_resources_when_cancelled_during_teardown(
         client.session.register_pre_stop_hook(pause)
 
     disposed_by: list[asyncio.Task[Any] | None] = []
+    disposal_finished = False
 
     async def dispose(**kwargs: Any) -> None:
+        nonlocal disposal_finished
         disposed_by.append(asyncio.current_task())
         if stage == "dispose":
             await pause()
+        disposal_finished = True
 
     provider = ComputerProvider[FakeComputer](
         create=AsyncMock(return_value=FakeComputer()), dispose=dispose
@@ -3690,6 +3693,7 @@ async def test_runner_releases_resources_when_cancelled_during_teardown(
             if not consumer.cancelled():
                 consumer.result()
         assert len(disposed_by) == 1
+        assert disposal_finished
     else:
         run = asyncio.create_task(Runner.run(agent, "first", run_config=config))
         try:

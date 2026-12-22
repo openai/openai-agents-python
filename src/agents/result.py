@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from .agent_tool_state import _IssuedApproval
     from .run_internal.resume_progress import _StreamResponse
     from .sandbox.session.base_sandbox_session import BaseSandboxSession
+    from .tool import _ComputerRun
     from .tool_context import ToolContext
 
 T = TypeVar("T")
@@ -801,7 +802,8 @@ class RunResultStreaming(RunResultBase):
     )
 
     def __post_init__(self, _run_impl_task: asyncio.Task[Any] | None) -> None:
-        # Keep transient diagnostics outside the public dataclass shape.
+        # Keep transient run state and diagnostics outside the public dataclass shape.
+        self._computer_run: _ComputerRun | None = None
         self._stream_work: _StreamResponse | None = None
         self._run_loop_failure: tuple[BaseException, _FailureStage] | None = None
         self._run_loop_failure_stage: _FailureStage | None = None
@@ -1348,16 +1350,18 @@ class RunResultStreaming(RunResultBase):
         elif task is not None:
             task.cancel()
         else:
-            self._cleanup_tasks()
+            # The run closes admission before awaiting provider disposal, including on setup
+            # failure. A cancelled reader can still interrupt its terminal wait above.
+            disposing = self._computer_run is not None and self._computer_run.closed
+            self._cleanup_tasks(cancel_run_loop=not disposing)
 
-    def _cleanup_tasks(self):
+    def _cleanup_tasks(self, *, cancel_run_loop: bool = True) -> None:
         if self._settling is not None:
             return
-        if self.run_loop_task and not self.run_loop_task.done():
-            self.run_loop_task.cancel()
-
-        if self._sandbox_wrapped_run_loop_task and not self._sandbox_wrapped_run_loop_task.done():
-            self._sandbox_wrapped_run_loop_task.cancel()
+        if cancel_run_loop:
+            for task in (self.run_loop_task, self._sandbox_wrapped_run_loop_task):
+                if task and not task.done():
+                    task.cancel()
 
         if self._input_guardrails_task and not self._input_guardrails_task.done():
             self._input_guardrails_task.cancel()
