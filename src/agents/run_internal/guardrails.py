@@ -41,7 +41,7 @@ __all__ = [
 ]
 
 
-RunSettingsCheck = Callable[[ModelSettings | None, Sequence[TResponseInputItem]], None]
+RunSettingsCheck = Callable[[ModelSettings | None, Sequence[TResponseInputItem], object], None]
 
 
 @dataclass
@@ -85,6 +85,7 @@ def validate_run_settings(
     *,
     prepared_overrides: ModelSettings | None = None,
     overrides: ModelSettings | None = None,
+    model: object = None,
 ) -> None:
     """Check the effective request or action after callbacks can change it."""
     gate = _input_guardrail_tool_gate.get()
@@ -93,7 +94,7 @@ def validate_run_settings(
     if settings is not None and (prepared_overrides is not None or overrides is not None):
         settings = settings.resolve(prepared_overrides).resolve(overrides)
     for check in gate.settings_checks:
-        check(settings, items)
+        check(settings, items, model)
 
 
 async def wait_for_parent_input_guardrails() -> None:

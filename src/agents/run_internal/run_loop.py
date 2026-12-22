@@ -3107,7 +3107,7 @@ def _prepare_model_attempt(
             raise UserError(
                 f"Remove the {field} override before sending pending messages or tool results."
             )
-    validate_run_settings(settings, items)
+    validate_run_settings(settings, items, model=model)
     if tracker is not None:
         tracker.validate_approval_sources(items)
     if turn_steering is not None:
