@@ -23,14 +23,17 @@ Add any tools a package exports to the ordinary Agent.tools inventory before you
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
+from enum import Enum
 from typing import Any, Generic
+from weakref import ReferenceType, ref
 
 from typing_extensions import TypeVar
 
-from . import items, run_config
+from . import items, run_config, tool as tool_api
 from .exceptions import (
     PluginConflictError as PluginConflictError,
+    PluginDeniedError as PluginDeniedError,
     PluginError as PluginError,
 )
 from .util._types import MaybeAwaitable
@@ -41,8 +44,11 @@ __all__ = [
     "Plugin",
     "PluginConflictError",
     "PluginContext",
+    "PluginDecision",
+    "PluginDeniedError",
     "PluginError",
     "PluginEvent",
+    "PluginToolCall",
 ]
 
 # The context exposes the app's value. A plugin accepts that value through its callbacks.
@@ -51,6 +57,43 @@ TContext = TypeVar("TContext", contravariant=True, default=Any)
 
 PLUGIN_API_VERSION = 1
 """Plugin API major supported by this SDK. Publishers version their packages independently."""
+
+
+class PluginDecision(Enum):
+    DENY = "deny"
+    """Refuse this action, including when the app previously approved it."""
+
+
+@dataclass(frozen=True, eq=False)
+class PluginToolCall:
+    """Identify a call to a local function, including tools adapted from local MCP servers.
+
+    Use `call.matches(audited_tool)` to exempt a function. An adapter's copy
+    has its own identity, even if the name and namespace match. Keeping a
+    record of the call does not keep the tool alive.
+    """
+
+    name: str
+    """The selected function's name, such as `refund`."""
+
+    namespace: str | None
+    """The namespace for this call, such as `returns`, if present."""
+
+    call_id: str
+    """The tool call ID. Another order can have the same ID."""
+
+    selected: InitVar[tool_api.FunctionTool] = field(kw_only=True)
+    _selected: ReferenceType[tool_api.FunctionTool] = field(init=False, repr=False)
+
+    def __post_init__(self, selected: tool_api.FunctionTool) -> None:
+        object.__setattr__(self, "_selected", ref(selected))
+
+    def matches(self, audited_tool: tool_api.FunctionTool) -> bool:
+        """Whether Runner selected this exact tool."""
+        return (selected := self._selected()) is not None and selected is audited_tool
+
+
+_CHECK_HOOKS: tuple[str, ...] = ("check_tool",)
 
 
 @dataclass(frozen=True)
@@ -98,11 +141,19 @@ class ModelPatch:
 
 @dataclass(frozen=True)
 class PluginEvent:
-    """Metadata for the app. A "failed" action identifies a broken plugin callback.
+    """Describe a decision without recording callback inputs or results.
 
-    A "patched" action means the edit passed conflict checks. A no-op emits no such event.
+    A "failed" action identifies a broken plugin callback.
+    For before_model, "patched" means the edit passed conflict checks. A no-op emits no such event.
     The app's input filter can still change the request. Lifecycle hooks observe the final input.
-    Events contain no copies of callback inputs or results.
+
+    For check_tool, "denied" is an intentional veto. "failed" identifies a broken check.
+    For each installed check the app also sees how the attempt ended. "withheld" means Runner didn't
+    invoke the tool on that attempt. "dispatched" means Runner called the selected
+    tool's invoker, even if it later raised. A wrapper may skip the function body.
+    Consult your service's records to establish whether a payment went through.
+    If a sibling fails while the supplier is closing a connection, the outcome
+    can reach the original run's observer after Runner raises.
     """
 
     plugin_name: str
@@ -150,7 +201,22 @@ class Plugin(Generic[TContext]):
     the same edits.
     """
 
+    check_tool: (
+        Callable[[PluginContext[TContext], PluginToolCall], MaybeAwaitable[PluginDecision | None]]
+        | None
+    ) = field(default=None, repr=False)
+    """Refuse a local FunctionTool call before invocation.
+
+    Return None to leave other checks and the supplier's approvals in force.
+    On a new worker, install the plugin on the Agent or RunConfig used to resume the run.
+    This hook receives no raw arguments. Provider-hosted tools execute outside this boundary.
+    """
+
     def __post_init__(self) -> None:
+        for hook in _CHECK_HOOKS:
+            callback = getattr(self, hook)
+            if callback is not None and not callable(callback):
+                raise PluginError(f"{self.name} needs a callable for {hook}.")
         if not self.name.strip() or not self.version.strip():
             raise PluginError("Give the plugin a non-empty name and version.")
         if self.api_version != PLUGIN_API_VERSION:

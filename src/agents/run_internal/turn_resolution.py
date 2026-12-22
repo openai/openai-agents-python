@@ -175,6 +175,7 @@ from .items import (
     shell_rejection_item,
 )
 from .plugin_scope import current_origin
+from .plugin_tool_review import report_tool_refusal
 from .run_cancellation import (
     _close_tool_results,
     _in_run_scope,
@@ -1216,6 +1217,7 @@ async def execute_tools_and_side_effects(
         if precomputed_skipped_raw_item_ids is not None
         else _dedupe_processed_response_invocations(
             processed_response,
+            agent=public_agent,
             context_wrapper=context_wrapper,
             existing_items=pre_step_items,
         )
@@ -1850,6 +1852,7 @@ async def resolve_interrupted_turn(
         )
         if isinstance(call_id, str):
             rejected_function_call_ids.add(call_id)
+        report_tool_refusal(public_agent, context_wrapper)
 
     async def _function_requires_approval(run: ToolRunFunction) -> FunctionToolApproval:
         call_id = run.tool_call.call_id
@@ -2183,6 +2186,7 @@ async def resolve_interrupted_turn(
         )
     _dedupe_processed_response_invocations(
         processed_response,
+        agent=public_agent,
         context_wrapper=context_wrapper,
         existing_items=original_pre_step_items,
         deferred_binding_validation_raw_item_ids=deferred_binding_validation_raw_item_ids,
@@ -4503,6 +4507,7 @@ async def get_single_step_result_from_response(
     try:
         skipped_raw_item_ids = _dedupe_processed_response_invocations(
             processed_response,
+            agent=bindings.public_agent,
             context_wrapper=context_wrapper,
             existing_items=pre_step_items,
         )

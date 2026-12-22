@@ -49,6 +49,7 @@ from .usage import Usage
 
 if TYPE_CHECKING:
     from .items import ToolApprovalItem, TResponseInputItem
+    from .tool import FunctionTool
 else:
     # Keep runtime annotations resolvable for TypeAdapter users (e.g., Temporal's
     # Pydantic data converter) without importing items.py and introducing cycles.
@@ -167,6 +168,8 @@ class _ToolInvocationRecord:
     def __post_init__(self) -> None:
         # Context converters carry the reservation, never the live request identity.
         self.mcp_request_id: str | None = uuid4().hex if self.mcp_protected else None
+        # Protect concurrent users of this ledger without changing saved contexts.
+        self.tool_check_reserved = False
 
     def reserve_mcp_request(self) -> str:
         if self.mcp_request_id is None:
@@ -657,7 +660,9 @@ class RunContextWrapper(Generic[TContext]):
         tool_lookup_key: FunctionToolLookupKey | None = None,
         tool_name: str | None = None,
         invocation_role: str | None = None,
-        fresh_function_mcp_policy: bool | None = None,
+        fresh_function_call: bool = False,
+        mcp_policy: bool = False,
+        check_tool: bool = False,
     ) -> tuple[tuple[str, str], bool, bool] | None:
         """Validate and register one canonical invocation for a provider call ID."""
         call_identity = tool_invocation_call_id(raw_item)
@@ -689,7 +694,7 @@ class RunContextWrapper(Generic[TContext]):
                 invocation_type=invocation_type,
                 approval_scope=approval_scope,
                 fingerprint=fingerprint,
-                mcp_protected=fresh_function_mcp_policy is True,
+                mcp_protected=fresh_function_call and mcp_policy,
             )
             self._tool_invocations[call_id] = record
         elif record.identity(call_id) != identity:
@@ -697,12 +702,20 @@ class RunContextWrapper(Generic[TContext]):
                 "Model reused a tool call ID for a different invocation. "
                 "Use a unique call ID for each tool invocation."
             )
-        elif (
-            fresh_function_mcp_policy is not None
-            and not record.completed
-            and (fresh_function_mcp_policy or record.mcp_request_id is not None)
-        ):
-            raise UserError("Local MCP approvals require a fresh tool call ID.")
+        elif fresh_function_call and not record.completed:
+            if mcp_policy or record.mcp_request_id is not None:
+                raise UserError("Local MCP approvals require a fresh tool call ID.")
+            if check_tool or record.tool_check_reserved:
+                from .run_internal.plugin_scope import plugin_failure
+
+                raise plugin_failure(
+                    "A checked tool call is already open in this context. "
+                    "Before retrying, check whether it took effect. "
+                    "For a different action, use a fresh tool call ID."
+                )
+        if check_tool:
+            # Reserve before callbacks yield, even if they end up exempting this tool.
+            record.tool_check_reserved = True
         if is_restored_unbound and not record.reserved_from_history:
             return None
         return ((invocation_type, call_id), record.completed, record.executed)
@@ -1221,6 +1234,17 @@ class RunContextWrapper(Generic[TContext]):
     def _is_pending_mcp_request(self, call_id: str) -> bool:
         record = self._tool_invocations.get(call_id)
         return record is not None and record.mcp_request_id is not None and not record.completed
+
+    def _function_approval_status(
+        self, tool: FunctionTool, call_id: str, item: ToolApprovalItem
+    ) -> bool | None:
+        return self.get_approval_status(
+            tool.name,
+            call_id,
+            tool_namespace=item.tool_namespace,
+            tool_lookup_key=item.tool_lookup_key,
+            current_invocation=item,
+        )
 
     def _bind_mcp_request(self, item: ToolApprovalItem) -> None:
         """Bind a local MCP request to this invocation, including detached item copies."""

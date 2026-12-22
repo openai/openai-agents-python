@@ -28,16 +28,40 @@ def _expired() -> PluginError:
     )
 
 
+class DecorationId:
+    """Identity of one bound invoker. Copies still call the same decorated body."""
+
+    __slots__ = ("_body",)
+
+    def __init__(self, body: object | None) -> None:
+        self._body = body
+
+    def rebind(self) -> DecorationId:
+        return DecorationId(self._body)
+
+    def may_share_body(self, other: DecorationId) -> bool:
+        return self._body is None or other._body is None or self._body is other._body
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> DecorationId:
+        return self.rebind()
+
+    def __reduce__(self) -> tuple[type[DecorationId], tuple[None]]:
+        # Across processes we can't tell which invoker a supplier wrapper calls.
+        return DecorationId, (None,)
+
+
 class DispatchOrigin:
     """A run or issued tool call. Only tool calls can admit a delegation."""
 
     def __init__(
         self,
         configured: bool,
+        handler: DecorationId | None = None,
         *,
         context: ToolContext[Any] | None = None,
         parent: DispatchOrigin | None = None,
     ) -> None:
+        self._selected_handler = handler
         self._context = ref(context) if context is not None else None
         self._call = (
             ref(context.tool_call)
@@ -104,6 +128,12 @@ class DispatchOrigin:
                 )
             )
 
+    def check_handler(self, handler: DecorationId) -> None:
+        # Suppliers can call other, private helpers with the same context.
+        selected = self._selected_handler
+        if self.configured and selected is not None and selected.may_share_body(handler):
+            self.check_dispatch()
+
     def _invocation(self) -> ToolDispatch | None:
         active = self._active
         return active() if active is not None else None
@@ -125,9 +155,8 @@ class DispatchOrigin:
     def __deepcopy__(self, memo: dict[int, Any]) -> DispatchOrigin:
         return self
 
-    def __reduce__(self) -> tuple[type[DispatchOrigin], tuple[bool]]:
-        # A transported context cannot reissue a live invocation.
-        return DispatchOrigin, (self.configured,)
+    def __reduce__(self) -> tuple[type[DispatchOrigin], tuple[bool, DecorationId | None]]:
+        return DispatchOrigin, (self.configured, self._selected_handler)
 
 
 _ORIGIN = "_sdk_dispatch_origin"

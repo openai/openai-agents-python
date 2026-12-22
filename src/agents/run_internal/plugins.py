@@ -14,13 +14,20 @@ from weakref import ref
 
 from ..exceptions import (
     PluginConflictError,
+    PluginDeniedError,
     PluginError,
     _await_data_redacted_error_boundary,
     _copy_data_redacted_process_control_error,
     _detach_data_redacted_error_traceback,
 )
 from ..logger import logger
-from ..plugins import Plugin, PluginContext, PluginEvent
+from ..plugins import (
+    _CHECK_HOOKS,
+    Plugin,
+    PluginContext,
+    PluginDecision,
+    PluginEvent,
+)
 from ._asyncio_progress import follow_tool_progress
 from .plugin_scope import (
     DelegatedRun,
@@ -56,6 +63,20 @@ class InstalledPlugin:
     @property
     def label(self) -> str:
         return f"{self.plugin.name} {self.plugin.version} at {self.source}"
+
+    def enforce_decision(self, ctx: PluginContext[Any], hook: str, decision: object) -> None:
+        """Raise on a veto or invalid return."""
+        if decision is None:
+            return
+        source = f"{self.label} ({hook}, turn {ctx.turn})"
+        if decision is PluginDecision.DENY:
+            error = plugin_failure(f"{source} returned PluginDecision.DENY.", PluginDeniedError)
+            report_event(self, ctx, hook, "denied")
+        else:
+            choices = "None or PluginDecision.DENY"
+            error = plugin_failure(f"{source} must return {choices}.")
+            report_event(self, ctx, hook, "failed")
+        raise error
 
 
 def process_exit(error: BaseException) -> BaseException | None:
@@ -351,13 +372,22 @@ def _check_dispatch(source: _Owner | _Callback | None, settling_tool: bool) -> N
     raise_if_input_guardrail_rejected()
 
 
-def report_event(entry: InstalledPlugin, ctx: PluginContext[Any], hook: str, action: str) -> None:
+def report_event(
+    entry: InstalledPlugin,
+    ctx: PluginContext[Any],
+    hook: str,
+    action: str,
+    *,
+    observers: tuple[_Subscription, ...] | None = None,
+) -> None:
     """Queue SDK-defined metadata for each subscriber."""
-    run = current_plugin_run()
-    if run is None or not run.observers:
+    if observers is None:
+        run = current_plugin_run()
+        observers = run.observers if run is not None else ()
+    if not observers:
         return
     event = PluginEvent(entry.plugin.name, entry.plugin.version, ctx.turn, hook, action)
-    for observer in run.observers:
+    for observer in observers:
         observer.report(event)
 
 
@@ -386,7 +416,13 @@ def invoke_hook(
         report_event(entry, ctx, hook, "failed")
         return plugin_failure(f"{entry.label} failed in {hook} on turn {ctx.turn}.")
 
-    return run_plugin_operation(invoke, failure, accept)
+    def receive(value: R) -> None:
+        if hook in _CHECK_HOOKS:
+            entry.enforce_decision(ctx, hook, value)
+        if accept is not None:
+            accept(value)
+
+    return run_plugin_operation(invoke, failure, receive)
 
 
 class _PublisherOwner(_Owner, Generic[R]):
