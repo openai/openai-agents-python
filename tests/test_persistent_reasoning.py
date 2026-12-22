@@ -2277,6 +2277,7 @@ def _allow_output(
         (False, "truncation"),
         (True, "truncation"),
         (True, "subclass"),
+        (True, "staged_override"),
         (True, "clock"),
         (True, "adapter"),
         (True, "renewal"),
@@ -2320,6 +2321,10 @@ async def test_locally_rejected_responses_renewal_keeps_the_last_turn(
             conflict = "truncation"
         if conflict == "truncation":
             config.model_settings = ModelSettings(truncation="auto")
+        elif conflict == "staged_override":
+            agent.model_settings.reasoning = None
+            config.model_settings = ModelSettings(extra_body={"input": []})
+            conflict = "override"
         elif conflict in {"adapter", "renewal"}:
             config.model = OpenAIChatCompletionsModel("offline", client)
             if conflict == "renewal":
@@ -2354,23 +2359,31 @@ async def test_locally_rejected_responses_renewal_keeps_the_last_turn(
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-async def test_failed_request_after_renewal_spends_the_last_turn(stream: bool) -> None:
+@pytest.mark.parametrize("stored", [False, True])
+async def test_failed_request_after_renewal_spends_the_last_turn(
+    stream: bool, stored: bool
+) -> None:
     sent = 0
+    turns = 4 if stored else 3
 
     def handler(request: httpx2.Request) -> httpx2.Response:
         nonlocal sent
         sent += 1
         response = _expired()
-        if sent == 2:
+        if stored and sent > 2:
+            payload = json.loads(request.content)
+            assert payload["previous_response_id"] == f"resp_progress_{sent - 1}"
+            assert _update() not in payload["input"]
+        if 1 < sent < turns:
             # The renewed run has moved past the checkpoint before the final request.
             response.update(
-                id="resp_progress",
+                id=f"resp_progress_{sent}",
                 status="completed",
                 end_turn=False,
                 incomplete_details=None,
                 output=[response["output"][3]],
             )
-        elif sent == 3:
+        elif sent == turns:
             response.update(id="resp_limit", incomplete_details={"reason": "max_output_tokens"})
         return _reply(request, response)
 
@@ -2380,25 +2393,39 @@ async def test_failed_request_after_renewal_spends_the_last_turn(stream: bool) -
             model=OpenAIResponsesModel("offline", client),
             model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
         )
-        state = (await Runner.run(agent, "Check", max_turns=3)).to_state()
+        state = (
+            await Runner.run(agent, "Check", max_turns=turns, auto_previous_response_id=stored)
+        ).to_state()
         state.add_input([_update()])
+        if stored:
+            agent.model_settings.reasoning = None
+            with pytest.raises(UserError, match="previous_response_id"):
+                await _run(agent, state, stream)
+            assert sent == 1 and state.has_remaining_turns
+            agent.model_settings.reasoning = Reasoning.model_validate(_NATIVE)
+            state = await RunState.from_string(agent, state.to_string())
         with pytest.raises(ModelBehaviorError):
             await _run(agent, state, stream)
         restored = await RunState.from_string(agent, state.to_string())
         assert not restored.has_remaining_turns
         with pytest.raises(MaxTurnsExceeded):
             await _run(agent, restored, not stream)
-        assert sent == 3
+        assert sent == turns
 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("guarded, staged_only", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "guarded, staged_only, progress",
+    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+)
 async def test_busy_websocket_keeps_the_last_renewal_turn(
-    stream: bool, guarded: bool, staged_only: bool, monkeypatch: pytest.MonkeyPatch
+    stream: bool, guarded: bool, staged_only: bool, progress: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    if progress:
+        final.update(end_turn=False, output=[_expired()["output"][3]])
     ws = DummyWSConnection(_done_frames([], _expired(), dict(final, status="completed")))
 
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
@@ -2434,11 +2461,21 @@ async def test_busy_websocket_keeps_the_last_renewal_turn(
                 retry = await RunState.from_string(agent, failed.to_state().to_string())
             assert len(ws.sent_messages) == 1
             assert state.has_remaining_turns and retry.has_remaining_turns
-            done = await _run(agent, retry, stream)
-            assert done.final_output == "Done"
-            assert done.context_wrapper.usage.requests == len(ws.sent_messages) == 2
+            if progress:
+                with pytest.raises(MaxTurnsExceeded):
+                    await _run(agent, retry, stream)
+                assert not retry.has_remaining_turns
+            else:
+                done = await _run(agent, retry, stream)
+                assert done.final_output == "Done"
+                assert done.context_wrapper.usage.requests == 2
+                assert not done.to_state().has_remaining_turns
+            assert len(ws.sent_messages) == 2
             assert ws.sent_messages[-1]["input"].count(_update()) == 1
-            assert not done.to_state().has_remaining_turns
+            assert {"type": "clock"} in ws.sent_messages[-1]["tools"]
+            assert "reasoning.encrypted_content" in ws.sent_messages[-1]["include"]
+            if staged_only:
+                assert "reasoning" not in ws.sent_messages[-1]
         finally:
             await model.close()
 
@@ -2922,6 +2959,29 @@ async def test_native_settings_pause_for_manual_renewal(stream: bool, stored: bo
         state = await RunState.from_string(restored_agent, paused.to_state().to_string())
         assert state.checkpoint_reason == _EXPIRY and state.pending_input == []
         state.add_input([_update()])
+        if stored:
+            lookup.needs_approval = True
+            pending = await _run(restored_agent, state, not stream)
+            state = await RunState.from_string(restored_agent, pending.to_state().to_string())
+            approval = state.get_interruptions()[0]
+            state.approve(approval)
+            checks = 0
+
+            def clear_deadline(*_: Any) -> bool:
+                nonlocal checks
+                checks += 1
+                # Change it at invocation, after tool discovery succeeded.
+                if checks == 2:
+                    restored_agent.model_settings.reasoning = None
+                return True
+
+            lookup.is_enabled = clear_deadline
+            with pytest.raises(UserError, match="previous_response_id"):
+                await _run(restored_agent, state, stream)
+            assert actions == ["lookup"] and len(requests) == 3
+            assert state.get_blocked_tool_approval_call_id(approval) is None
+            lookup.is_enabled = True
+            restored_agent.model_settings.reasoning = Reasoning.model_validate(_NATIVE)
         done = await _run(restored_agent, state, not stream)
         assert done.final_output == "Done" and done.checkpoint_reason is None
         assert done.context_wrapper.usage.requests == 4 and actions == ["lookup", "lookup"]

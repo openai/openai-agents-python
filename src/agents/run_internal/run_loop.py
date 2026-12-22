@@ -2708,7 +2708,7 @@ def _model_attempt_input(
 ) -> list[TResponseInputItem]:
     """Validate the actual request after hooks, including on retries."""
     items = items if isinstance(items, list) else list(items)
-    validate_run_settings(settings, items)
+    validate_run_settings(settings, items, model=model)
     if on_model_dispatch is not None:
         # Once the adapter reports dispatch, even a failed request spends a turn.
         if model._reports_dispatch(stream=stream) and _requests_deadline(settings, items):

@@ -109,6 +109,7 @@ from ._persistent_reasoning import (
     configure_request,
     has_persistent_reasoning,
     is_completion,
+    require_stored_deadline,
     response_end_turn,
 )
 from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
@@ -534,6 +535,8 @@ class OpenAIResponsesModel(Model):
     Implementation of `Model` that uses the OpenAI Responses API.
     """
 
+    _require_stored_deadline = staticmethod(require_stored_deadline)
+
     @staticmethod
     def persistent_reasoning_update() -> TResponseInputItem:
         """Build a fresh configuration update to start another 24-hour reasoning window.
@@ -543,6 +546,8 @@ class OpenAIResponsesModel(Model):
         resume the state with the original turn budget. The runner checks the staged
         input with the configured input guardrails before the next request. If you
         add only this update, the guardrails receive no user message.
+        With `previous_response_id` or `auto_previous_response_id`, keep the
+        reasoning deadline in `ModelSettings` on each worker.
         """
         return {
             "type": "configuration_update",
@@ -680,6 +685,7 @@ class OpenAIResponsesModel(Model):
                     and not tracing.is_disabled()
                     and self._uses_official_openai_endpoint()
                 )
+                persistent = has_persistent_reasoning(model_settings, input)
                 if on_dispatch is not None:
                     defer_model_dispatch(self, on_dispatch)
                 response = await self._fetch_response(
@@ -753,10 +759,8 @@ class OpenAIResponsesModel(Model):
 
         return ModelResponse._from_provider_output(
             output=response.output,
-            checkpoint_reason=checkpoint_reason(response)
-            if has_persistent_reasoning(model_settings)
-            else None,
-            end_turn=response_end_turn(response, model_settings),
+            checkpoint_reason=checkpoint_reason(response) if persistent else None,
+            end_turn=response_end_turn(response, persistent),
             usage=usage,
             response_id=response.id,
             request_id=getattr(response, "_request_id", None),
@@ -791,7 +795,7 @@ class OpenAIResponsesModel(Model):
                     and not tracing.is_disabled()
                     and self._uses_official_openai_endpoint()
                 )
-                persistent = has_persistent_reasoning(model_settings)
+                persistent = has_persistent_reasoning(model_settings, input)
                 streamed_output = StreamedOutput(persistent=persistent, tools=tools)
                 if on_dispatch is not None:
                     defer_model_dispatch(self, on_dispatch)
@@ -828,7 +832,7 @@ class OpenAIResponsesModel(Model):
                         ) or (isinstance(chunk, ResponseIncompleteEvent) and checkpoint):
                             if checkpoint:
                                 _mark_transport_request_without_usage(chunk.response)
-                            end_turn = response_end_turn(chunk.response, model_settings)
+                            end_turn = response_end_turn(chunk.response, persistent)
                             if checkpoint or end_turn is False:
                                 chunk = Model.with_turn_decision(
                                     chunk, end_turn=end_turn, checkpoint_reason=checkpoint
@@ -1012,8 +1016,9 @@ class OpenAIResponsesModel(Model):
             on_dispatch()
 
         if not stream:
+            persistent = has_persistent_reasoning(model_settings, input)
             response = await client.responses.create(**create_kwargs)
-            if has_persistent_reasoning(model_settings):
+            if persistent:
                 failed = not is_completion(response) and checkpoint_reason(response) is None
             else:
                 failed = getattr(response, "status", None) in {"failed", "incomplete", "cancelled"}
@@ -1092,7 +1097,12 @@ class OpenAIResponsesModel(Model):
         tool_choice = converted_tools.tool_choice
         converted_tools_payload = _materialize_responses_tool_params(converted_tools.tools)
         include_set: set[ResponseIncludable] = set(converted_tools.includes)
-        configure_request(model_settings, conversation_id, converted_tools_payload, include_set)
+        if has_persistent_reasoning(model_settings, input):
+            if previous_response_id:
+                self._require_stored_deadline(model_settings)
+            configure_request(
+                model_settings, conversation_id, list_input, converted_tools_payload, include_set
+            )
         parallel_tool_calls: bool | Omit = (
             self._non_null_or_omit(model_settings.parallel_tool_calls)
             if prompt is not None or converted_tools_payload
@@ -1470,7 +1480,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             prompt=prompt,
         )
 
-        persistent = has_persistent_reasoning(model_settings)
+        persistent = has_persistent_reasoning(model_settings, input)
         # No await below needs the caller's settings object.
         del model_settings
         events = (

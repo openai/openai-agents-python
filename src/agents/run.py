@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import warnings
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -298,11 +299,21 @@ def _validate_initial_session(
     run_config: RunConfig,
     input: str | list[TResponseInputItem] | RunState[Any],
     has_hooks: bool,
+    uses_response_ids: bool,
 ) -> RunSettingsCheck | None:
-    if isinstance(input, RunState) and conversation_id is None:
-        conversation_id = input._conversation_id
+    if isinstance(input, RunState):
+        if conversation_id is None:
+            conversation_id = input._conversation_id
+        uses_response_ids |= bool(input._previous_response_id or input._auto_previous_response_id)
     if _persistent_reasoning.supports_session(session, conversation_id):
-        return None
+        if not uses_response_ids:
+            return None
+        # A resumed approval can follow an expiry even after the server accepted the update.
+        expired = isinstance(input, RunState) and any(
+            response.checkpoint_reason == "reasoning_deadline_exceeded"
+            for response in input._model_responses
+        )
+        return partial(_persistent_reasoning.validate_stored_reasoning, required=expired)
     if isinstance(input, RunState):
         # Approved work can run before the next model call, even after an opt-out.
         history = _persistent_reasoning.has_provider_history(
@@ -668,6 +679,10 @@ class AgentRunner:
                         run_config,
                         input,
                         kwargs.get("hooks") is not None,
+                        bool(
+                            kwargs.get("previous_response_id")
+                            or kwargs.get("auto_previous_response_id")
+                        ),
                     )
 
                     async def run_body() -> RunResult:
@@ -2999,6 +3014,7 @@ class AgentRunner:
                 run_config,
                 input,
                 kwargs.get("hooks") is not None,
+                bool(previous_response_id or auto_previous_response_id),
             )
             validate_output_guardrails_with_server_managed_conversation(
                 schema_agent,

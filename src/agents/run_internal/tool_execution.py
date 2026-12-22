@@ -1676,7 +1676,10 @@ def validate_tool_settings(
 ) -> None:
     """An approval or start hook can change settings before the next model request."""
     validate_run_settings(
-        agent.model_settings, prepared_overrides=prepared_overrides, overrides=config.model_settings
+        agent.model_settings,
+        prepared_overrides=prepared_overrides,
+        overrides=config.model_settings,
+        model=config.model if config.model is not None else agent.model,
     )
 
 
@@ -2239,6 +2242,9 @@ class _FunctionToolBatchExecutor:
                 config = resolve(self.config)
                 settings = func_tool._agent_instance.model_settings
                 validate_agent_tool(settings.resolve(config.model_settings if config else None))
+            validate_tool_settings(
+                self.public_agent, self.config, self.bindings.model_settings_overrides
+            )
             dispatch = self.context_wrapper._mark_tool_invocation_executed(
                 tool_call,
                 tool_lookup_key=get_function_tool_lookup_key_for_tool(func_tool),

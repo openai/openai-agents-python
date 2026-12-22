@@ -79,19 +79,42 @@ def restore_output(raw: Mapping[str, Any]) -> dict[str, Any]:
     return dict(raw)
 
 
-def has_persistent_reasoning(settings: ModelSettings) -> bool:
-    return _is_persistent_reasoning(settings.reasoning)
+def has_persistent_reasoning(
+    settings: ModelSettings | None, items: str | Sequence[TResponseInputItem] = ()
+) -> bool:
+    return (settings is not None and _is_persistent_reasoning(settings.reasoning)) or (
+        not isinstance(items, str) and any(_is_persistent_update(item) for item in items)
+    )
+
+
+def require_stored_deadline(settings: ModelSettings) -> None:
+    # Later requests in a response chain omit the accepted update.
+    if not has_persistent_reasoning(settings):
+        raise UserError(
+            "Keep the reasoning deadline in ModelSettings when using previous_response_id."
+        )
+    _validate_request(settings, None, ())
+
+
+def validate_stored_reasoning(
+    settings: ModelSettings | None,
+    items: Sequence[TResponseInputItem],
+    model: object,
+    *,
+    required: bool,
+) -> None:
+    if settings is not None and (check := getattr(type(model), "_require_stored_deadline", None)):
+        if required or has_persistent_reasoning(None, items):
+            check(settings)
 
 
 def _requests_deadline(
     settings: ModelSettings | None, items: str | Sequence[TResponseInputItem] = ()
 ) -> bool:
-    if not isinstance(items, str) and any(_is_persistent_update(item) for item in items):
+    if has_persistent_reasoning(settings, items):
         return True
     if settings is None:
         return False
-    if has_persistent_reasoning(settings):
-        return True
     # Raw request overrides can set the same deadline without the typed setting.
     args = settings.extra_args or {}
     for body in (args, settings.extra_body, args.get("extra_body")):
@@ -106,7 +129,9 @@ def _requests_deadline(
 
 
 def validate_agent_tool(
-    settings: ModelSettings | None, items: str | Sequence[TResponseInputItem] = ()
+    settings: ModelSettings | None,
+    items: str | Sequence[TResponseInputItem] = (),
+    _model: object = None,
 ) -> None:
     """A parent cannot receive or renew a child agent's reasoning checkpoint."""
     if _requests_deadline(settings, items):
@@ -151,6 +176,7 @@ def supports_session(session: Session | None, conversation_id: str | None) -> bo
 def validate_conversations(
     settings: ModelSettings | None,
     items: Sequence[TResponseInputItem] = (),
+    _model: object = None,
     *,
     has_history: bool = False,
 ) -> None:
@@ -159,10 +185,8 @@ def validate_conversations(
         raise UserError("Conversations cannot store persistent reasoning history.")
 
 
-def response_end_turn(response: Response, settings: ModelSettings) -> bool | None:
-    if getattr(response, "end_turn", None) is False and has_persistent_reasoning(settings):
-        return False
-    return None
+def response_end_turn(response: Response, persistent: bool) -> bool | None:
+    return False if persistent and getattr(response, "end_turn", None) is False else None
 
 
 def _unfinished_call(item: ResponseOutputItem) -> bool:
@@ -192,30 +216,48 @@ def is_completion(response: Response) -> bool:
     )
 
 
-def _validate_request(settings: ModelSettings, conversation_id: str | None) -> bool:
-    if not has_persistent_reasoning(settings) or settings.reasoning is None:
-        return False
+def _validate_reasoning(reasoning: Mapping[str, Any]) -> None:
+    if _is_persistent_reasoning(reasoning):
+        persistent = reasoning["experimental"]["persistent"]
+        if not isinstance(persistent, Mapping) or persistent.get("deadline") != "24h":
+            raise UserError('Persistent reasoning requires a deadline of "24h".')
+    if reasoning.get("effort") is not None:
+        raise UserError("Omit reasoning.effort when using persistent reasoning.")
+
+
+def _validate_request(
+    settings: ModelSettings, conversation_id: str | None, items: Sequence[TResponseInputItem]
+) -> None:
     if not all(_TIMING_CLASSES.values()):
         raise UserError(
             "Upgrade the OpenAI client to use persistent reasoning (tested with openai 3.67.0)."
         )
-    persistent = settings.reasoning.model_dump(exclude_none=True)["experimental"]["persistent"]
-    if not isinstance(persistent, Mapping) or persistent.get("deadline") != "24h":
-        raise UserError('Persistent reasoning requires a deadline of "24h".')
-    if settings.reasoning.effort is not None:
-        raise UserError("Omit reasoning.effort when using persistent reasoning.")
+    if settings.reasoning is not None:
+        _validate_reasoning(settings.reasoning.model_dump(exclude_none=True))
+    for item in items:
+        if _is_persistent_update(item) and isinstance(reasoning := item.get("reasoning"), Mapping):
+            _validate_reasoning(reasoning)
     if conversation_id is not None or settings.truncation is not None:
         raise UserError("Persistent reasoning does not support Conversations or truncation.")
-    protected = {"input", "tools", "include", "reasoning", "truncation", "conversation"}
+    protected = {
+        "input",
+        "tools",
+        "include",
+        "reasoning",
+        "truncation",
+        "conversation",
+        "previous_response_id",
+    }
     if settings.extra_body is not None and not isinstance(settings.extra_body, Mapping):
         raise UserError("Persistent reasoning expects a mapping for extra_body.")
-    if protected.intersection(settings.extra_body or {}) or protected.intersection(
-        settings.extra_args or {}
+    args = settings.extra_args or {}
+    if any(
+        isinstance(body, Mapping) and protected.intersection(body)
+        for body in (settings.extra_body, args, args.get("extra_body"))
     ):
         raise UserError(
             "Use model settings and agent tools instead of conflicting request overrides."
         )
-    return True
 
 
 def _reserves_clock(tool: Mapping[str, Any]) -> bool:
@@ -231,12 +273,12 @@ def _reserves_clock(tool: Mapping[str, Any]) -> bool:
 def configure_request(
     settings: ModelSettings,
     conversation_id: str | None,
+    items: Sequence[TResponseInputItem],
     tools: list[ToolParam],
     include: set[ResponseIncludable],
 ) -> None:
     """Add the hosted clock and replay data to the adapter's request-local containers."""
-    if not _validate_request(settings, conversation_id):
-        return
+    _validate_request(settings, conversation_id, items)
     if any(_reserves_clock(tool) for tool in tools):
         raise UserError("The hosted clock reserves the clock namespace.")
     if not any(tool.get("type") == "clock" for tool in tools):
