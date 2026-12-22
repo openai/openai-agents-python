@@ -27,7 +27,7 @@ from .memory.session_settings import (
 from .model_settings import ModelSettings, _coerce_model_settings, _declared_model_settings_type
 from .models.interface import Model, ModelProvider
 from .models.multi_provider import MultiProvider
-from .plugins import Plugin
+from .plugins import Plugin, PluginEvent
 from .run_context import TContext
 from .run_error_handlers import RunErrorHandlers
 from .run_internal.plugins import resolve_plugins
@@ -566,6 +566,24 @@ class RunConfig:
     This also applies to Runner calls inside a tool, guardrail or plugin.
     """
 
+    on_plugin_event: Callable[[PluginEvent], None] | None = field(
+        default=None, kw_only=True, repr=False
+    )
+    """Receive plugin decision metadata on the event loop where you install this callback.
+
+    This observer requires the same Runner methods as `plugins`.
+    Supply a synchronous callable. It runs as a loop callback in the reporting
+    invocation's Python context. A notice can arrive after an action has run.
+    Use a plugin check to prevent an action.
+
+    Subscribers follow Agent.as_tool() calls. Each distinct subscriber is
+    called once per event. On the same loop the outer app's callback runs first.
+    The run that installed the subscriber flushes notices queued for it at
+    settlement, including on failure or when pausing for approval. For a stream,
+    this happens when the streaming run settles. Work still finishing can report
+    later if the loop remains open. Ordinary subscriber errors leave decisions in force.
+    """
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -600,10 +618,13 @@ class RunConfig:
             run_handoff_input_guardrails: bool = False,
             *,
             plugins: Sequence[Plugin[Any]] = (),
+            on_plugin_event: Callable[[PluginEvent], None] | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
         resolve_plugins(self, "RunConfig.plugins", freeze=True)
+        if inspect.iscoroutinefunction(self.on_plugin_event):
+            raise TypeError("RunConfig.on_plugin_event must be synchronous.")
         if not isinstance(self.run_handoff_input_guardrails, bool):
             raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):

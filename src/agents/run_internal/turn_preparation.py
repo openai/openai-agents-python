@@ -28,6 +28,7 @@ from .plugins import (
     active_plugins,
     check_plugin_dispatch,
     invoke_hook,
+    report_event,
 )
 from .run_cancellation import _raise_if_stopped
 
@@ -82,6 +83,7 @@ async def _read_model_patch(
 
     def validate(patch: ModelPatch | None) -> None:
         if patch is not None and type(patch) is not ModelPatch:
+            report_event(entry, ctx, "before_model", "failed")
             raise plugin_failure(
                 f"{entry.label} must return a ModelPatch or None from before_model."
             )
@@ -97,6 +99,7 @@ async def _apply_model_patches(
     guarded_server_history: bool,
 ) -> ModelInputData:
     owners: dict[str, InstalledPlugin] = {}
+    edits: list[tuple[InstalledPlugin, PluginContext[TContext]]] = []
     additions: list[str] = []
     instructions, items = prepared.instructions, prepared.input
     for entry, ctx in active_plugins(agent, wrapper):
@@ -129,14 +132,18 @@ async def _apply_model_patches(
             items = patch.input
         if patch.append_instructions:
             additions.append(patch.append_instructions)
+        if patch.instructions is not None or patch.input is not None or patch.append_instructions:
+            edits.append((entry, ctx))
 
-    if not owners and not additions:
+    if not edits:
         return prepared
     if additions:
         if instructions:
             additions.insert(0, instructions)
         instructions = "\n".join(additions)
-    check_plugin_dispatch()
+    for entry, ctx in edits:
+        report_event(entry, ctx, "before_model", "patched")
+        check_plugin_dispatch()
     return ModelInputData(input=items, instructions=instructions)
 
 

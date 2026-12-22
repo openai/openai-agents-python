@@ -23,6 +23,7 @@ from agents.plugins import (
     PluginConflictError,
     PluginContext,
     PluginError,
+    PluginEvent,
 )
 from agents.run import CallModelData, ModelInputData
 from agents.testing import ModelStep, ScriptedModel, assistant_message, function_call
@@ -40,7 +41,10 @@ async def _checkout(agent: Agent[None], config: RunConfig, streamed: bool) -> st
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "stream"])
-async def test_receipt_retry_uses_both_edits_after_shop_redaction(streamed: bool) -> None:
+@pytest.mark.parametrize("stop_export", [False, True], ids=["record", "cancel-export"])
+async def test_receipt_retry_uses_both_edits_after_shop_redaction(
+    streamed: bool, stop_export: bool
+) -> None:
     @tool
     def lookup() -> str:
         return "$12 for order 43"
@@ -48,6 +52,12 @@ async def test_receipt_retry_uses_both_edits_after_shop_redaction(streamed: bool
     turns: list[int] = []
     original_receipts: list[str] = []
     unredacted_receipts: list[str] = []
+    events: list[PluginEvent] = []
+
+    def record(event: PluginEvent) -> None:
+        events.append(event)
+        if stop_export and (task := asyncio.current_task()) is not None:
+            task.cancel("Receipt exporter stopped.")
 
     def amount_first(ctx: PluginContext[None], request: ModelInputData) -> ModelPatch | None:
         turns.append(ctx.turn)
@@ -94,6 +104,7 @@ async def test_receipt_retry_uses_both_edits_after_shop_redaction(streamed: bool
             retry={"max_retries": 1, "policy": retry_policies.provider_suggested()}
         ),
         call_model_input_filter=redact,
+        on_plugin_event=record,
         tracing_disabled=True,
     )
     receipt = Plugin[None](name="receipt.amount_first", version="1", before_model=amount_first)
@@ -110,6 +121,10 @@ async def test_receipt_retry_uses_both_edits_after_shop_redaction(streamed: bool
     assert turns == [1, 2]
     assert original_receipts == ["$12 for order 43"]
     assert unredacted_receipts == ["USD 12 for order 43"]
+    assert events == [
+        PluginEvent("receipt.amount_first", "1", 2, "before_model", "patched"),
+        PluginEvent("supplier.pickup", "2", 2, "before_model", "patched"),
+    ]
     assert settings.plugins == ()
     assert approved.plugins == (supplier,)
     assert approved.instructions == "Help with orders."

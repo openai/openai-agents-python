@@ -1,6 +1,7 @@
 """Exercise the failure boundary between a publisher and the shop running it."""
 
 import asyncio
+import sys
 from collections.abc import Iterator
 from contextvars import ContextVar
 from typing import Any
@@ -9,7 +10,7 @@ import pytest
 from openai.types.responses.response_reasoning_item_param import Summary
 
 from agents import Agent, RunConfig, Runner
-from agents.plugins import ModelPatch, Plugin, PluginError
+from agents.plugins import ModelPatch, Plugin, PluginError, PluginEvent
 from agents.run_internal.plugins import run_plugin_operation
 from agents.testing import ScriptedModel, assistant_message
 
@@ -108,7 +109,7 @@ async def test_stop_drains_a_publisher_that_catches_cancellation(streamed: bool)
             Plugin(name="style", version="1", before_model=lambda *_: visits.append("style")),
         ],
     )
-    settings = RunConfig()
+    settings = RunConfig(on_plugin_event=lambda e: visits.append(e.action))
     stream = Runner.run_streamed(cashier, "Order", run_config=settings) if streamed else None
     task = asyncio.create_task(
         consume_stream(stream)
@@ -153,10 +154,19 @@ async def test_failure_identifies_the_publisher_without_exporting_its_payload(
             raise ValueError(private_note)
         return ModelPatch(input=[{"type": "reasoning", "id": "rs_1", "summary": summaries()}])
 
+    events: list[PluginEvent] = []
+    exceptions_at_observer: list[BaseException | None] = []
+
+    def observe(event: PluginEvent) -> None:
+        events.append(event)
+        exceptions_at_observer.append(sys.exc_info()[1])
+        raise RuntimeError(private_note)
+
     model = ScriptedModel([[assistant_message("Receipt")]])
     cashier = Agent(name="Cashier", model=model)
     settings = RunConfig(
         plugins=[Plugin(name="shop.labels", version="3", before_model=broken)],
+        on_plugin_event=observe,
         trace_include_sensitive_data=True,
     )
     with pytest.raises(PluginError, match="shop.labels 3 .*before_model.*turn 1") as caught:
@@ -167,6 +177,8 @@ async def test_failure_identifies_the_publisher_without_exporting_its_payload(
             await Runner.run(cashier, "Receipt", run_config=settings)
 
     assert not model.calls
+    assert events == [PluginEvent("shop.labels", "3", 1, "before_model", "failed")]
+    assert exceptions_at_observer == [None]
     error = caught.value
     assert error.__cause__ is None
     assert error.__context__ is None

@@ -3,7 +3,7 @@
 If someone else supplies the Agent, pass RunConfig(plugins=[...]) to the Runner.
 The supplier can keep using the same Agent. Installing a wheel alone has no effect.
 
-Plugins require the SDK's original Runner.run and
+Plugins and their event observer require the SDK's original Runner.run and
 Runner.run_streamed methods. If middleware replaces either method, runs without
 plugins can keep using it. Trying to install plugins in that process raises
 PluginError when Runner first uses the installation, before the affected Agent
@@ -42,6 +42,7 @@ __all__ = [
     "PluginConflictError",
     "PluginContext",
     "PluginError",
+    "PluginEvent",
 ]
 
 # The context exposes the app's value. A plugin accepts that value through its callbacks.
@@ -93,6 +94,22 @@ class ModelPatch:
             value = getattr(self, name)
             if value is not None and not isinstance(value, expected):
                 raise PluginError(f"ModelPatch.{name} must be {expected.__name__} or None.")
+
+
+@dataclass(frozen=True)
+class PluginEvent:
+    """Metadata for the app. A "failed" action identifies a broken plugin callback.
+
+    A "patched" action means the edit passed conflict checks. A no-op emits no such event.
+    The app's input filter can still change the request. Lifecycle hooks observe the final input.
+    Events contain no copies of callback inputs or results.
+    """
+
+    plugin_name: str
+    plugin_version: str
+    turn: int
+    hook: str
+    action: str
 
 
 @dataclass(frozen=True, kw_only=True)

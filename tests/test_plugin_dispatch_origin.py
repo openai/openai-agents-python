@@ -29,7 +29,7 @@ from agents import (
     handoff,
 )
 from agents.exceptions import BaseExceptionGroup
-from agents.plugins import ModelPatch, Plugin, PluginContext, PluginError
+from agents.plugins import ModelPatch, Plugin, PluginContext, PluginError, PluginEvent
 from agents.result import RunResult, RunResultStreaming
 from agents.run import AgentRunner, get_default_agent_runner, set_default_agent_runner
 from agents.run_config import ToolExecutionConfig
@@ -58,6 +58,34 @@ def invoice_shop(tool: FunctionTool, order: str | None = None) -> Agent[None]:
 
 def invoice_style(name: str) -> Plugin[None]:
     return Plugin(name=name, version="1", before_model=lambda *_: ModelPatch(instructions=name))
+
+
+async def test_cashier_receives_the_workers_invoice_notice() -> None:
+    cashier = asyncio.get_running_loop()
+    desk = ContextVar("desk", default="shop")
+    notices: list[tuple[asyncio.AbstractEventLoop, str, str]] = []
+
+    def record(event: PluginEvent) -> None:
+        notices.append((asyncio.get_running_loop(), desk.get(), event.action))
+
+    settings = RunConfig(on_plugin_event=record)
+    printer = Agent[None](
+        name="Printer",
+        model=ScriptedModel([[assistant_message("Invoice ready.")]]),
+        plugins=[invoice_style("Itemized")],
+    ).as_tool("print_invoice", "Print an itemized invoice.", run_config=replace(settings))
+
+    @function_tool
+    def send_order(ctx: ToolContext[None]) -> str:
+        async def ask() -> str:
+            desk.set("print room")
+            return str(await printer.on_invoke_tool(ctx, '{"input":"Print my invoice."}'))
+
+        return asyncio.run(ask())
+
+    result = await Runner.run(invoice_shop(send_order), "Glasses", run_config=settings)
+    assert result.final_output == "Invoice ready."
+    assert notices == [(cashier, "print room", "patched")]
 
 
 @pytest.mark.parametrize(
@@ -662,7 +690,8 @@ async def test_mail_fallback_stays_closed_when_plugin_cancels(
     supplier = invoice_shop(service, "Order")
     counter = supplier.as_tool("invoice", "Order.", failure_error_function=mail)
     shop = invoice_shop(counter, "Customer")
-    config = RunConfig()
+    notices: list[PluginEvent] = []
+    config = RunConfig(on_plugin_event=notices.append)
 
     async def purchase() -> object:
         if streamed:
@@ -676,6 +705,7 @@ async def test_mail_fallback_stays_closed_when_plugin_cancels(
         with pytest.raises(PluginError, match="print.*before_model on turn 1") as stop:
             await purchase()
         assert "Private order" not in str(stop.value)
+        assert notices == [PluginEvent("print", "1", 1, "before_model", "failed")]
         assert not mailed
     else:
         assert await purchase() == "Sent by post"

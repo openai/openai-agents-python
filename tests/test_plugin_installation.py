@@ -1,13 +1,13 @@
 """Install run-wide plugins on a vendor Agent and its specialist."""
 
 import asyncio
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import pytest
 
 from agents import Agent, RunConfig, Runner, plugins
-from agents.plugins import ModelPatch, Plugin, PluginConflictError, PluginContext
+from agents.plugins import ModelPatch, Plugin, PluginConflictError, PluginContext, PluginEvent
 from agents.run_config import CallModelData, ModelInputData
 from agents.testing import ScriptedModel, assistant_message, function_call
 
@@ -94,6 +94,15 @@ async def test_shop_can_install_after_a_supplier_removes_its_wrapper(
     assert [call.system_instructions for call in printer.calls] == ["shop.address"]
 
 
+@dataclass
+class _Observer:
+    # Two shops can have equal settings and still need separate audit logs.
+    names: list[str] = field(default_factory=list, compare=False)
+
+    def __call__(self, event: PluginEvent) -> None:
+        self.names.append(event.plugin_name)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "stream"])
 async def test_a_receipt_plugin_can_make_a_private_runner_call(streamed: bool) -> None:
@@ -120,20 +129,25 @@ async def test_a_receipt_plugin_can_make_a_private_runner_call(streamed: bool) -
     printer = ScriptedModel([[assistant_message("Seis euros")]])
     child: Agent[None] = Agent(name="Printer", model=printer)
     cashier = _cashier(child, RunConfig(tracing_disabled=True), stream_child=streamed)
+    log = _Observer()
     shop = RunConfig(
         plugins=[Plugin(name="shop.translate", version="1", before_model=translate)],
+        on_plugin_event=log,
         tracing_disabled=True,
     )
     assert await asyncio.wait_for(_buy(cashier, shop, streamed), timeout=5) == "Seis euros"
     assert "classifier-only sample" not in repr(seen)
     assert printer.calls[0].system_instructions == "Print in Spanish."
     assert classifier.calls[0].system_instructions == "classifier.language"
+    assert log.names == ["cashier.greeting", "shop.translate"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("child_settings", ["inherited", "own"])
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "stream"])
-async def test_two_shops_keep_their_plugins(child_settings: str, streamed: bool) -> None:
+async def test_two_shops_keep_their_plugins_and_audit_logs(
+    child_settings: str, streamed: bool
+) -> None:
     north, south = asyncio.Event(), asyncio.Event()
 
     async def purchase(shop: str, here: asyncio.Event, other: asyncio.Event) -> None:
@@ -148,8 +162,10 @@ async def test_two_shops_keep_their_plugins(child_settings: str, streamed: bool)
                 call.model_data, instructions=f"{call.model_data.instructions}\nReady for pickup."
             )
 
+        app_log, printer_log = _Observer(), _Observer()
         settings = RunConfig(
             plugins=[Plugin[None](name=shop, version="2", before_model=mark)],
+            on_plugin_event=app_log,
             tracing_disabled=True,
         )
         child_config = None
@@ -157,6 +173,7 @@ async def test_two_shops_keep_their_plugins(child_settings: str, streamed: bool)
             child_config = RunConfig(
                 plugins=[_note("print.footer")],
                 call_model_input_filter=stamp,
+                on_plugin_event=printer_log,
                 tracing_disabled=True,
             )
         printer = ScriptedModel([[assistant_message("$6")]])
@@ -165,10 +182,13 @@ async def test_two_shops_keep_their_plugins(child_settings: str, streamed: bool)
 
         if child_config is None:
             assert printer.calls[0].system_instructions == f"{shop} on turn 1\npaper.style"
+            assert app_log.names == [shop, "cashier.greeting", shop, "paper.style"]
         else:
             assert printer.calls[0].system_instructions == (
                 f"{shop} on turn 1\nprint.footer\npaper.style\nReady for pickup."
             )
+            assert printer_log.names == [shop, "print.footer", "paper.style"]
+            assert app_log.names == [shop, "cashier.greeting", *printer_log.names]
 
     await asyncio.wait_for(
         asyncio.gather(purchase("north", north, south), purchase("south", south, north)),
@@ -192,3 +212,42 @@ async def test_supplier_cannot_silently_reinstall_a_second_copy_in_child_setting
     assert not printer.calls
     assert await _buy(_cashier(child, replace(child_config, plugins=[])), shop, False) == "$6"
     assert printer.calls[0].system_instructions == "receipt.style"
+
+
+@pytest.mark.asyncio
+async def test_shop_and_concurrent_specialists_can_share_one_listener() -> None:
+    desks = {name: asyncio.Event() for name in ("tax", "pickup")}
+
+    async def coordinate(ctx: PluginContext[None], request: ModelInputData) -> None:
+        if ctx.agent_name in desks:
+            desks[ctx.agent_name].set()
+            for desk in desks.values():
+                await desk.wait()
+
+    audit: list[PluginEvent] = []
+    shop = RunConfig(
+        plugins=[Plugin(name="shop", version="1", before_model=coordinate)],
+        on_plugin_event=audit.append,
+        tracing_disabled=True,
+    )
+    cashier = Agent[None](
+        name="Cashier",
+        model=ScriptedModel([[function_call(d, {"input": "Order 19"}, call_id=d) for d in desks]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    for name in desks:
+        specialist = Agent[None](name=name, model=ScriptedModel([[assistant_message("Ready")]]))
+        cashier.tools.append(
+            specialist.as_tool(
+                name,
+                f"Ask about {name}",
+                run_config=RunConfig(
+                    plugins=[_note(name)], on_plugin_event=audit.append, tracing_disabled=True
+                ),
+                on_stream=(lambda _: None) if name == "pickup" else None,
+            )
+        )
+
+    assert await asyncio.wait_for(_buy(cashier, shop, False), timeout=5) == "Ready"
+    assert all(desk.is_set() for desk in desks.values())
+    assert sorted(e.plugin_name for e in audit) == ["pickup", "tax"]

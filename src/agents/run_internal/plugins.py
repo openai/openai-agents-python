@@ -8,7 +8,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Itera
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
+from types import BuiltinMethodType, MethodType
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
+from weakref import ref
 
 from ..exceptions import (
     PluginConflictError,
@@ -17,7 +19,8 @@ from ..exceptions import (
     _copy_data_redacted_process_control_error,
     _detach_data_redacted_error_traceback,
 )
-from ..plugins import Plugin, PluginContext
+from ..logger import logger
+from ..plugins import Plugin, PluginContext, PluginEvent
 from ._asyncio_progress import follow_tool_progress
 from .plugin_scope import (
     DelegatedRun,
@@ -31,6 +34,7 @@ from .plugin_scope import (
 from .run_cancellation import (
     _check_dispatch_source,
     _Owner,
+    _preserve_run_failure,
     _stop_source,
 )
 
@@ -109,6 +113,13 @@ def resolve_plugins(
     raise error
 
 
+def _same_observer(a: Callable[[PluginEvent], None], b: Callable[[PluginEvent], None]) -> bool:
+    # Separate lookups of the same bound method produce distinct Python objects.
+    return a is b or (
+        isinstance(a, MethodType | BuiltinMethodType) and type(b) is type(a) and a == b
+    )
+
+
 def _check_resume_agent(root: Agent[Any], state: RunState[Any]) -> None:
     original = state._starting_agent
     if original is None or original is root:
@@ -143,6 +154,45 @@ def _check_resume_agent(root: Agent[Any], state: RunState[Any]) -> None:
     )
 
 
+class _Subscription:
+    """Deliver receipts on the installing app's loop, outside any Task."""
+
+    def __init__(self, observer: Callable[[PluginEvent], None]) -> None:
+        self.observer = observer
+        self._loop = ref(asyncio.get_running_loop())
+        self._reported = False
+
+    def report(self, event: PluginEvent) -> None:
+        loop = self._loop()
+        if loop is None:
+            return
+        self._reported = True
+        try:
+            # call_soon_threadsafe captures the reporter's context, even from another loop.
+            loop.call_soon_threadsafe(self._notify, event)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
+
+    def _notify(self, event: PluginEvent) -> None:
+        try:
+            self.observer(event)
+        except BaseException as exc:
+            control = process_exit(exc)
+        else:
+            return
+        if isinstance(control, (KeyboardInterrupt, SystemExit)):
+            # asyncio re-raises these from loop callbacks.
+            raise control
+        logger.warning("Plugin diagnostics callback failed.")
+
+    async def drain(self, failed: bool) -> None:
+        if self._reported:
+            # Resume behind the callbacks already queued on this loop.
+            with _preserve_run_failure(failed):
+                await asyncio.sleep(0)
+
+
 class PluginRun:
     def __init__(
         self,
@@ -156,9 +206,10 @@ class PluginRun:
     ) -> None:
         # Only an independent Runner call can establish an app.
         self.app_config: RunConfig | None = config if delegation is None else None
-        self.configured: bool = parent is not None and parent.configured
+        self.configured: bool = config.on_plugin_event is not None
         if parent is not None:
             self.app_config = parent.app_config
+            self.configured = self.configured or parent.configured
         if self.configured and (issuer := current_origin()) is not None:
             issuer.record_plugin_use()
         self.config = config
@@ -168,12 +219,19 @@ class PluginRun:
             _check_resume_agent(root, state)
         self.depth: int = 0 if parent is None else parent.depth + 1
         self.shared: tuple[InstalledPlugin, ...] = parent.shared if parent is not None else ()
+        self.observers: tuple[_Subscription, ...] = parent.observers if parent is not None else ()
+        self.local_observer: Callable[[PluginEvent], None] | None = None
         # Agent.as_tool forwards the same config unless the supplier sets its own.
         if parent is None or config is not parent.config:
             source = "RunConfig.plugins"
             if parent is not None:
                 source = f"nested run {self.depth} {source}"
             self.shared = resolve_plugins(config, source, inherited=self.shared)
+            observer = config.on_plugin_event
+            if observer is not None and not any(
+                _same_observer(observer, previous.observer) for previous in self.observers
+            ):
+                self.local_observer = observer
         self._agents: dict[int, tuple[Agent[Any], tuple[InstalledPlugin, ...]]] = {}
         self.bind(root)
         if state is not None and state._current_agent is not None:
@@ -232,14 +290,22 @@ async def _activate(
     stream: RunResultStreaming | None,
     delegation: DelegatedRun | None,
 ) -> AsyncIterator[PluginRun]:
+    local = None
+    failed = True
     try:
         with scope.activate():
             run = scope.run = PluginRun(
                 config, starting_agent, state, parent, stream, delegation=delegation
             )
+            if run.local_observer is not None:
+                local = _Subscription(run.local_observer)
+                run.observers += (local,)
             yield run
+        failed = False
     finally:
         scope.close()
+        if local is not None:
+            await local.drain(failed)
 
 
 def start_plugin_turn(turn: int) -> None:
@@ -285,6 +351,16 @@ def _check_dispatch(source: _Owner | _Callback | None, settling_tool: bool) -> N
     raise_if_input_guardrail_rejected()
 
 
+def report_event(entry: InstalledPlugin, ctx: PluginContext[Any], hook: str, action: str) -> None:
+    """Queue SDK-defined metadata for each subscriber."""
+    run = current_plugin_run()
+    if run is None or not run.observers:
+        return
+    event = PluginEvent(entry.plugin.name, entry.plugin.version, ctx.turn, hook, action)
+    for observer in run.observers:
+        observer.report(event)
+
+
 A = TypeVar("A")
 R = TypeVar("R")
 
@@ -307,6 +383,7 @@ def invoke_hook(
         return cast(R, result)
 
     def failure() -> PluginError:
+        report_event(entry, ctx, hook, "failed")
         return plugin_failure(f"{entry.label} failed in {hook} on turn {ctx.turn}.")
 
     return run_plugin_operation(invoke, failure, accept)
