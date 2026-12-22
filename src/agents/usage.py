@@ -13,6 +13,7 @@ from openai.types.responses.response_usage import (
     InputTokensDetails,
     InputTokensDetailsCacheWriteTokensDetails,
     OutputTokensDetails,
+    ResponseUsage,
 )
 from pydantic import BeforeValidator, JsonValue, TypeAdapter, ValidationError
 from pydantic.dataclasses import dataclass
@@ -484,6 +485,45 @@ def _response_usage_to_usage(response_usage: Any) -> Usage:
         total_tokens=response_usage.total_tokens or 0,
         input_tokens_details=response_usage.input_tokens_details,
         output_tokens_details=response_usage.output_tokens_details,
+    )
+
+
+def _numeric_usage(raw: Usage | ResponseUsage | None) -> Usage:
+    """Keep usable counts, even when one counter is missing or malformed."""
+
+    def count(source: object, key: str) -> int:
+        value = getattr(source, key, None)
+        return value if type(value) is int and value >= 0 else 0
+
+    def entry(source: object) -> RequestUsage:
+        inputs = getattr(source, "input_tokens_details", None)
+        outputs = getattr(source, "output_tokens_details", None)
+        split = _cache_write_split(inputs)
+        return RequestUsage(
+            input_tokens=count(source, "input_tokens"),
+            output_tokens=count(source, "output_tokens"),
+            total_tokens=count(source, "total_tokens"),
+            input_tokens_details=_make_input_tokens_details(
+                cached_tokens=count(inputs, "cached_tokens"),
+                cache_write_tokens=count(inputs, "cache_write_tokens"),
+                cache_write_tokens_details=InputTokensDetailsCacheWriteTokensDetails(
+                    ttl_30m_tokens=count(split, "ttl_30m_tokens"),
+                    ttl_12h_tokens=count(split, "ttl_12h_tokens"),
+                )
+                if split is not None
+                else None,
+            ),
+            output_tokens_details=OutputTokensDetails(
+                reasoning_tokens=count(outputs, "reasoning_tokens")
+            ),
+        )
+
+    return Usage(
+        **vars(entry(raw)),
+        requests=count(raw, "requests") if isinstance(raw, Usage) else 1,
+        request_usage_entries=[entry(e) for e in raw.request_usage_entries]
+        if isinstance(raw, Usage)
+        else [],
     )
 
 

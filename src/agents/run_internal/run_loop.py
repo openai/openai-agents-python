@@ -57,7 +57,6 @@ from ..items import (
     RunItem,
     ToolApprovalItem,
     TResponseInputItem,
-    TResponseStreamEvent,
 )
 from ..lifecycle import RunHooks
 from ..logger import (
@@ -87,8 +86,6 @@ from ..stream_events import (
     RawResponsesStreamEvent,
 )
 from ..tool import (
-    HostedMCPTool,
-    ProgrammaticToolCallingTool,
     Tool,
     _dispose_run_computers,
 )
@@ -161,14 +158,12 @@ from .items import (
     reconcile_nested_history_owned_input_after_rewrite,
     run_items_to_input_items,
 )
+from .model_request import ModelRequest, get_completed_response, get_response_stream
 from .model_retry import (
-    _StreamAttemptSkipped,
     apply_retry_attempt_usage,
-    get_response_with_retry,
-    record_failed_attempt_usage_on_error,
-    stream_response_with_retry,
 )
 from .oai_conversation import OpenAIServerConversationTracker
+from .plugin_response import protect_reply
 from .plugins import start_plugin_turn
 from .prompt_cache_key import PromptCacheKeyResolver, model_settings_with_prompt_cache_key
 from .resume_progress import _begin_ordinary_turn, _join_owned_work, _ResumeProgress
@@ -2576,13 +2571,6 @@ async def _record_stream_usage_on_error(
         raise
 
 
-def _has_hosted_mcp(tools: list[Tool], items: list[TResponseInputItem]) -> bool:
-    # A forwarded approval can trigger remote work even without a tool definition on this turn.
-    return any(isinstance(tool, HostedMCPTool) for tool in tools) or any(
-        isinstance(item, Mapping) and item.get("type") == "mcp_approval_response" for item in items
-    )
-
-
 def _prepare_request_input(
     items: list[TResponseInputItem],
     settings: ModelSettings,
@@ -2924,40 +2912,35 @@ async def run_single_turn_streamed(
         session, context_wrapper, filtered.input
     )
 
-    def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
-        tripwire = streamed_result._triggered_input_guardrail_result
-        if tripwire is not None:
-            raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
-        return model.stream_response(
-            filtered.instructions,
-            filtered.input,
-            model_settings,
-            all_tools,
-            output_schema,
-            handoffs,
-            get_model_tracing_impl(
-                run_config.tracing_disabled, run_config.trace_include_sensitive_data
-            ),
-            previous_response_id=previous_response_id,
-            conversation_id=conversation_id,
-            prompt=prompt_config,
-        )
-
-    retry_stream = stream_response_with_retry(
-        get_stream=get_model_stream,
-        rewind=rewind_model_request,
-        retry_settings=model_settings.retry,
-        get_retry_advice=model.get_retry_advice,
+    request = ModelRequest(
+        system_instructions=filtered.instructions,
+        input=filtered.input,
+        model_settings=model_settings,
+        tools=all_tools,
+        output_schema=output_schema,
+        handoffs=handoffs,
+        prompt=prompt_config,
         previous_response_id=previous_response_id,
         conversation_id=conversation_id,
-        timeout=model_settings.timeout,
-        failed_retry_attempts_out=stream_failed_retry_attempts,
-        reported_usage=reported_usage,
-        on_failure=lambda error: streamed_result._record_run_loop_failure(error, "model"),
-        has_hosted_mcp=_has_hosted_mcp(all_tools, filtered.input),
-        replay_unsafe_request=any(
-            isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
-        ),
+    )
+    protection = protect_reply(
+        public_agent,
+        context_wrapper,
+        model,
+        request,
+        tracing_disabled=run_config.tracing_disabled,
+        session=session,
+        server_managed=server_conversation_tracker is not None,
+    )
+    retry_stream = get_response_stream(
+        model,
+        request,
+        run_config,
+        streamed_result,
+        rewind_model_request,
+        protection,
+        stream_failed_retry_attempts,
+        reported_usage,
     )
 
     stream_event_count = 0
@@ -2980,7 +2963,8 @@ async def run_single_turn_streamed(
             if isinstance(event_response, Response):
                 stream_response_id = event_response.id
                 stream_request_id = getattr(event_response, "_request_id", None)
-            streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=event))
+            published = event.model_copy(deep=True) if protection else event
+            streamed_result._event_queue.put_nowait(RawResponsesStreamEvent(data=published))
 
             terminal_response: Response | None = None
             is_completed_event = False
@@ -3373,36 +3357,29 @@ async def get_new_response(
     compaction_input_digests = prepare_compaction_model_input(
         session, context_wrapper, filtered.input
     )
-    with (
-        model_run_context(tool_use_tracker),
-        record_failed_attempt_usage_on_error(context_wrapper.usage) as reported_usage,
-    ):
-        new_response = await get_response_with_retry(
-            get_response=lambda: model.get_response(
-                system_instructions=filtered.instructions,
-                input=filtered.input,
-                model_settings=model_settings,
-                tools=all_tools,
-                output_schema=output_schema,
-                handoffs=handoffs,
-                tracing=get_model_tracing_impl(
-                    run_config.tracing_disabled, run_config.trace_include_sensitive_data
-                ),
-                previous_response_id=previous_response_id,
-                conversation_id=conversation_id,
-                prompt=prompt_config,
-            ),
-            rewind=rewind_model_request,
-            retry_settings=model_settings.retry,
-            reported_usage=reported_usage,
-            get_retry_advice=model.get_retry_advice,
-            previous_response_id=previous_response_id,
-            conversation_id=conversation_id,
-            timeout=model_settings.timeout,
-            has_hosted_mcp=_has_hosted_mcp(all_tools, filtered.input),
-            replay_unsafe_request=any(
-                isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
-            ),
+    request = ModelRequest(
+        system_instructions=filtered.instructions,
+        input=filtered.input,
+        model_settings=model_settings,
+        tools=all_tools,
+        output_schema=output_schema,
+        handoffs=handoffs,
+        prompt=prompt_config,
+        previous_response_id=previous_response_id,
+        conversation_id=conversation_id,
+    )
+    protection = protect_reply(
+        public_agent,
+        context_wrapper,
+        model,
+        request,
+        tracing_disabled=run_config.tracing_disabled,
+        session=session,
+        server_managed=server_conversation_tracker is not None,
+    )
+    with model_run_context(tool_use_tracker):
+        new_response = await get_completed_response(
+            model, request, run_config, context_wrapper.usage, rewind_model_request, protection
         )
     if server_conversation_tracker is not None:
         # Retry helpers rewind sent-input tracking before replaying a failed request. Mark the

@@ -54,6 +54,15 @@ class ModelScriptError(Exception):
     """Base exception for an invalid or incompletely consumed model script."""
 
 
+class _StreamOnlyStep(ModelScriptError):
+    """A protected turn requires an explicitly scripted completed response."""
+
+    message = (
+        "Protected ScriptedModel calls need a completed response. "
+        "Supply output= to ModelStep.stream or use ModelStep.respond."
+    )
+
+
 ModelStepReason: TypeAlias = Literal[
     "invalid_input",
     "unsupported_field",
@@ -174,7 +183,11 @@ class ModelStep:
         usage: Usage | None = None,
         response_id: str | None = "resp-789",
     ) -> ModelStep:
-        """Create a step with an exact normalized stream-event sequence or factory."""
+        """Supply exact events for a streaming model call.
+
+        With filter_response or check_response, Runner makes a completed model call.
+        Provide a nonempty output= for that call, even when testing Runner.run_streamed().
+        """
         stream_events = events if callable(events) else tuple(events)
         return cls(
             output=output,
@@ -308,7 +321,10 @@ class ScriptedModel(Model):
             prompt=prompt,
             streamed=False,
         )
-        with generation_span(disabled=not self._emit_traces) as span:
+        return await self._complete(call)
+
+    async def _complete(self, call: ModelCall, *, private: bool = False) -> ModelResponse:
+        with generation_span(disabled=private or not self._emit_traces) as span:
             retry_advice_synced = False
             try:
                 step = await self._next_resolved_step(call)
@@ -316,6 +332,8 @@ class ScriptedModel(Model):
                     self._remember_retry_advice(step)
                     retry_advice_synced = True
                     raise step.error
+                if private and step.stream_events is not None and not step.output:
+                    raise _StreamOnlyStep
                 return self._model_response(step, call.model_settings)
             except asyncio.CancelledError:
                 record_current_task_model_timeout_on_span(
