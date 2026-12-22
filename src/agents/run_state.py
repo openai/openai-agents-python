@@ -1127,6 +1127,11 @@ class RunState(Generic[TContext, TAgent]):
     def add_input(self, input: str | list[TResponseInputItem]) -> None:
         """Stage input for admission immediately before the next resumed model call.
 
+        If a function tool awaits approval and the same response includes a pending
+        handoff, you can stage input even with `stop_on_first_tool`. After a successful
+        handoff, the runner prepares the message for the receiving agent.
+        Staging input does not approve the tool call or change its arguments.
+
         String input is normalized to a user message. Multiple calls preserve insertion order.
         The input remains pending until its guardrails and conversation ownership boundary accept
         it. Terminal states reject new input before mutating the state.
