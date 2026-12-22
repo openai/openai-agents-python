@@ -1805,6 +1805,9 @@ async def resolve_interrupted_turn(
         context_wrapper.turn_input = []
 
     pending_approval_items = _pending_approvals_from_state()
+    forwarded = (
+        run_state._forwarded_approvals(pending_approval_items) if run_state is not None else {}
+    )
 
     def _allow_legacy_name_agent_match() -> bool:
         schema_version = getattr(run_state, "_schema_version", None)
@@ -1823,6 +1826,8 @@ async def resolve_interrupted_turn(
     allow_legacy_name_agent_match = _allow_legacy_name_agent_match()
 
     def _approval_matches_agent(approval: ToolApprovalItem) -> bool:
+        if approval in forwarded:
+            return False
         approval_agent = approval.agent
         if approval_agent is None:
             return False
@@ -2973,11 +2978,7 @@ async def resolve_interrupted_turn(
     }
     for original_approval in pending_approval_items:
         if not _approval_matches_agent(original_approval):
-            nested_approval = (
-                run_state._find_nested_approval_owner(original_approval)
-                if run_state is not None
-                else None
-            )
+            nested_approval = forwarded.get(original_approval)
             if nested_approval is None:
                 if any(
                     agent_tool_resume_checkpoint_owns_approval(

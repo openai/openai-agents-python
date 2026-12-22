@@ -1672,6 +1672,18 @@ class RunState(Generic[TContext, TAgent]):
             )
         return None
 
+    def _forwarded_approvals(
+        self, items: Sequence[ToolApprovalItem]
+    ) -> dict[ToolApprovalItem, _NestedApprovalOwner]:
+        """Identify the child that issued each forwarded question in this batch."""
+        candidates: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]] = {}
+        forwarded = {}
+        for item in items:
+            owner = self._find_nested_approval_owner(item, _nested_candidates_cache=candidates)
+            if owner is not None:
+                forwarded[item] = owner
+        return forwarded
+
     def approve(self, approval_item: ToolApprovalItem, always_approve: bool = False) -> None:
         """Approve a tool call and rerun with this state to continue.
 
