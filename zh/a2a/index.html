@@ -1515,7 +1515,7 @@
   <a href="#when-to-use-a2a" class="md-nav__link">
     <span class="md-ellipsis">
       
-        When to use A2A
+        A2A 的适用场景
       
     </span>
   </a>
@@ -1526,7 +1526,7 @@
   <a href="#install-the-extension" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Install the extension
+        扩展安装
       
     </span>
   </a>
@@ -1537,7 +1537,7 @@
   <a href="#how-a-request-works" class="md-nav__link">
     <span class="md-ellipsis">
       
-        How a request works
+        请求处理流程
       
     </span>
   </a>
@@ -1548,7 +1548,7 @@
   <a href="#supported-protocol-features" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Supported protocol features
+        支持的协议功能
       
     </span>
   </a>
@@ -1578,7 +1578,7 @@
   <span class="md-ellipsis">
     
   
-    Calling remote agents with A2A
+    通过 A2A 调用远程智能体
   
 
     
@@ -1606,7 +1606,7 @@
   <span class="md-ellipsis">
     
   
-    Serving agents with A2A
+    通过 A2A 提供智能体服务
   
 
     
@@ -1805,7 +1805,7 @@
   <a href="#when-to-use-a2a" class="md-nav__link">
     <span class="md-ellipsis">
       
-        When to use A2A
+        A2A 的适用场景
       
     </span>
   </a>
@@ -1816,7 +1816,7 @@
   <a href="#install-the-extension" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Install the extension
+        扩展安装
       
     </span>
   </a>
@@ -1827,7 +1827,7 @@
   <a href="#how-a-request-works" class="md-nav__link">
     <span class="md-ellipsis">
       
-        How a request works
+        请求处理流程
       
     </span>
   </a>
@@ -1838,7 +1838,7 @@
   <a href="#supported-protocol-features" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Supported protocol features
+        支持的协议功能
       
     </span>
   </a>
@@ -1932,60 +1932,60 @@
 
 
 <h1 id="agent2agent-a2a">Agent2Agent (A2A)</h1>
-<p><a href="https://a2a-protocol.org/v1.0.0/topics/what-is-a2a/">Agent2Agent (A2A)</a> lets independently deployed agents exchange messages, track work, and deliver results. For example, a purchasing agent can ask a warehouse agent to count stock without knowing which model, tools, or framework the warehouse uses.</p>
+<p><a href="https://a2a-protocol.org/v1.0.0/topics/what-is-a2a/">Agent2Agent (A2A)</a> 让独立部署的智能体能够交换消息、跟踪工作进度并交付结果。例如，采购智能体可以请仓库智能体清点库存，而无需了解仓库使用的模型、工具或框架。</p>
 <table>
 <thead>
 <tr>
-<th>I want to...</th>
-<th>Start here</th>
+<th>目标</th>
+<th>入门指南</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Call an existing A2A service from Python or from a tool</td>
-<td><a href="client/">Client</a></td>
+<td>从 Python 或工具中调用现有的 A2A 服务</td>
+<td><a href="client/">客户端</a></td>
 </tr>
 <tr>
-<td>Make an Agents SDK agent available to A2A clients</td>
-<td><a href="executor/">Executor</a></td>
+<td>让 A2A 客户端能够调用 Agents SDK 智能体</td>
+<td><a href="executor/">执行器</a></td>
 </tr>
 </tbody>
 </table>
-<p>You can use either side independently. To try both together, start the <a href="executor/#quickstart">warehouse service</a> and run the <a href="client/#quickstart">client lookup</a>. The example uses a scripted model and needs no OpenAI API key.</p>
-<h2 id="when-to-use-a2a">When to use A2A</h2>
-<p>Choose how to connect components based on who controls the work.</p>
+<p>你可以单独使用任意一端。要一起试用两端，请启动<a href="executor/#quickstart">仓库服务</a>，再运行<a href="client/#quickstart">客户端查询</a>。该示例使用按脚本运行的模型，无需 OpenAI API 密钥。</p>
+<h2 id="when-to-use-a2a">A2A 的适用场景</h2>
+<p>根据由谁掌控工作来选择组件之间的集成方式。</p>
 <table>
 <thead>
 <tr>
-<th>Goal</th>
-<th>Integration</th>
+<th>目标</th>
+<th>集成方式</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Transfer control of a run to another agent in the same application</td>
-<td><a href="../handoffs/">Handoffs</a></td>
+<td>将一次运行的控制权交给同一应用中的另一个智能体</td>
+<td><a href="../handoffs/">任务转移</a></td>
 </tr>
 <tr>
-<td>Let a manager agent call a specialist and use the result in its own response</td>
+<td>让管理智能体调用专家智能体，并在自己的回复中使用调用结果</td>
 <td><a href="../multi_agent/">Agents as tools</a></td>
 </tr>
 <tr>
-<td>Give an agent access to a server's tools and resources</td>
+<td>让智能体访问服务器上的工具和资源</td>
 <td><a href="../mcp/">Model Context Protocol (MCP)</a></td>
 </tr>
 <tr>
-<td>Delegate work to an independent service that controls how it completes the task</td>
+<td>将工作委托给独立服务，由该服务决定如何完成任务</td>
 <td>A2A</td>
 </tr>
 </tbody>
 </table>
-<p>These approaches work together. The purchasing agent can call a function tool that sends an A2A message. The warehouse agent can use an MCP tool to query its inventory database. See <a href="https://a2a-protocol.org/v1.0.0/topics/a2a-and-mcp/">A2A and MCP</a>.</p>
-<h2 id="install-the-extension">Install the extension</h2>
+<p>这些方式可以结合使用。采购智能体可以调用函数工具来发送 A2A 消息。仓库智能体可以使用 MCP 工具查询自己的库存数据库。参见 <a href="https://a2a-protocol.org/v1.0.0/topics/a2a-and-mcp/">A2A 与 MCP</a>。</p>
+<h2 id="install-the-extension">扩展安装</h2>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s1">&#39;openai-agents[a2a]&#39;</span>
 </span></code></pre></div>
-<p>The extension includes the <a href="https://github.com/a2aproject/a2a-python">official A2A Python SDK</a>. Import the Agents SDK integration from <code>agents.extensions.a2a</code> and protocol types such as <code>Message</code> and <code>Task</code> from <code>a2a.types</code>.</p>
-<h2 id="how-a-request-works">How a request works</h2>
+<p>该扩展包含<a href="https://github.com/a2aproject/a2a-python">官方 A2A Python SDK</a>。从 <code>agents.extensions.a2a</code> 导入 Agents SDK 集成，并从 <code>a2a.types</code> 导入 <code>Message</code> 和 <code>Task</code> 等协议类型。</p>
+<h2 id="how-a-request-works">请求处理流程</h2>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>Purchasing application                     Warehouse service
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>A2AClient                                  A2A request handler
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>    |----- Fetch Agent Card ---------------------&gt;|
@@ -1995,48 +1995,51 @@
 </span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    |                                             |   Runner.run()
 </span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    |&lt;---- Completed task with stock report ------|&lt;------+
 </span></code></pre></div>
-<p>The warehouse returns a task with a structured result. Other services can reply immediately with a message or ask for more input. The <a href="https://a2a-protocol.org/v1.0.0/topics/key-concepts/">A2A core concepts</a> describe the objects exchanged at each step.</p>
+<p>仓库服务返回一个包含结构化结果的任务。其他服务可能会立即返回一条消息，也可能会请求更多输入。<a href="https://a2a-protocol.org/v1.0.0/topics/key-concepts/">A2A 核心概念</a>介绍了各个步骤中交换的对象。</p>
 <table>
 <thead>
 <tr>
-<th>Protocol concept</th>
-<th>What it means for the warehouse lookup</th>
+<th>协议概念</th>
+<th>在仓库查询中的含义</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Agent Card</td>
-<td>Describes the warehouse's skills, endpoints, and supported formats. The application chooses which endpoint to trust.</td>
+<td>智能体卡片</td>
+<td>描述仓库智能体的技能、端点和支持的格式。由应用决定信任哪个端点。</td>
 </tr>
 <tr>
-<td>Message and Part</td>
-<td>A message contains one or more parts. The request has a text part. A reply can include structured data.</td>
+<td>消息和消息部分</td>
+<td>一条消息包含一个或多个部分。请求包含一个文本部分，回复可以包含结构化数据。</td>
 </tr>
 <tr>
-<td>Task</td>
-<td>A unit of work with an ID and a status. A recount might still be in progress when the caller gets the ID.</td>
+<td>任务</td>
+<td>带有 ID 和状态的工作单元。调用方收到 ID 时，复盘库存的任务可能仍在进行中。</td>
 </tr>
 <tr>
-<td>Artifact</td>
-<td>A result produced by a task. The stock report contains a JSON data part with the product and available quantity.</td>
+<td>产物</td>
+<td>任务生成的结果。库存报告包含一个 JSON 数据部分，其中记录了商品和可用数量。</td>
 </tr>
 <tr>
-<td>Context</td>
-<td>Groups related interactions. Two stock checks can share a <code>context_id</code> while each has its own task ID.</td>
+<td>上下文</td>
+<td>将相关交互归为一组。两次库存查询可以共用同一个 <code>context_id</code>，但各自拥有独立的任务 ID。</td>
 </tr>
 </tbody>
 </table>
-<p>To decide what to do next, inspect the <a href="https://a2a-protocol.org/v1.0.0/topics/life-of-a-task/">task lifecycle</a>. For example, <a href="client/#respond-to-an-input-request">answer an input request</a> on the same task, or <a href="client/#continue-a-conversation">start another task in the same conversation</a> after the first one completes.</p>
-<h2 id="supported-protocol-features">Supported protocol features</h2>
-<p>The <a href="../ref/extensions/a2a/client/">client</a> uses <strong>A2A 1.0 over JSON-RPC</strong>. It validates an Agent Card and supports <code>SendMessage</code>, <code>GetTask</code>, and <code>CancelTask</code>. It can poll for updates. For streaming subscriptions, push notifications, required extensions, tenant-specific interfaces, or other bindings, use the official A2A Python SDK directly.</p>
-<p>The <a href="../ref/extensions/a2a/executor/">executor</a> connects one agent to the official SDK's request handler. The handler serves the protocol and manages public tasks. The executor runs the agent and can <a href="executor/#publish-progress-and-artifacts">publish progress and artifacts</a> to the handler's event stream. Your application controls authentication, authorization, and private run state.</p>
-<p>See the <a href="https://a2a-protocol.org/v1.0.0/specification/">A2A 1.0 specification</a> for the complete set of operations and wire formats.</p>
+<p>要确定下一步操作，请查看<a href="https://a2a-protocol.org/v1.0.0/topics/life-of-a-task/">任务生命周期</a>。例如，你可以在同一个任务中<a href="client/#respond-to-an-input-request">响应输入请求</a>，也可以在第一个任务完成后<a href="client/#continue-a-conversation">在同一对话中启动另一个任务</a>。</p>
+<h2 id="supported-protocol-features">支持的协议功能</h2>
+<p><a href="../ref/extensions/a2a/client/">客户端</a>使用<strong>基于 JSON-RPC 的 A2A 1.0</strong>。它会验证智能体卡片，并支持 <code>SendMessage</code>、<code>GetTask</code> 和 <code>CancelTask</code>。它可以通过轮询获取更新。如需使用流式传输订阅、推送通知、必需扩展、租户专用接口或其他绑定，请直接使用官方 A2A Python SDK。</p>
+<p><a href="../ref/extensions/a2a/executor/">执行器</a>将单个智能体接入官方 SDK 的请求处理器。请求处理器负责处理协议请求并管理公开任务。执行器运行智能体，并可向请求处理器的事件流<a href="executor/#publish-progress-and-artifacts">发布进度和产物</a>。身份验证、授权和私有运行状态由你的应用控制。</p>
+<p>有关完整的操作列表和传输格式，请参阅 <a href="https://a2a-protocol.org/v1.0.0/specification/">A2A 1.0 规范</a>。</p>
 
 
 
 
 
 
+
+  
+  
 
 
 

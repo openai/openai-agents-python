@@ -1511,7 +1511,7 @@
   <a href="#when-to-use-a2a" class="md-nav__link">
     <span class="md-ellipsis">
       
-        When to use A2A
+        A2A の利用場面
       
     </span>
   </a>
@@ -1522,7 +1522,7 @@
   <a href="#install-the-extension" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Install the extension
+        拡張機能のインストール
       
     </span>
   </a>
@@ -1533,7 +1533,7 @@
   <a href="#how-a-request-works" class="md-nav__link">
     <span class="md-ellipsis">
       
-        How a request works
+        リクエスト処理の流れ
       
     </span>
   </a>
@@ -1544,7 +1544,7 @@
   <a href="#supported-protocol-features" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Supported protocol features
+        対応するプロトコル機能
       
     </span>
   </a>
@@ -1574,7 +1574,7 @@
   <span class="md-ellipsis">
     
   
-    Calling remote agents with A2A
+    A2A によるリモートエージェントの呼び出し
   
 
     
@@ -1602,7 +1602,7 @@
   <span class="md-ellipsis">
     
   
-    Serving agents with A2A
+    A2A によるエージェントの提供
   
 
     
@@ -1801,7 +1801,7 @@
   <a href="#when-to-use-a2a" class="md-nav__link">
     <span class="md-ellipsis">
       
-        When to use A2A
+        A2A の利用場面
       
     </span>
   </a>
@@ -1812,7 +1812,7 @@
   <a href="#install-the-extension" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Install the extension
+        拡張機能のインストール
       
     </span>
   </a>
@@ -1823,7 +1823,7 @@
   <a href="#how-a-request-works" class="md-nav__link">
     <span class="md-ellipsis">
       
-        How a request works
+        リクエスト処理の流れ
       
     </span>
   </a>
@@ -1834,7 +1834,7 @@
   <a href="#supported-protocol-features" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Supported protocol features
+        対応するプロトコル機能
       
     </span>
   </a>
@@ -1928,60 +1928,60 @@
 
 
 <h1 id="agent2agent-a2a">Agent2Agent (A2A)</h1>
-<p><a href="https://a2a-protocol.org/v1.0.0/topics/what-is-a2a/">Agent2Agent (A2A)</a> lets independently deployed agents exchange messages, track work, and deliver results. For example, a purchasing agent can ask a warehouse agent to count stock without knowing which model, tools, or framework the warehouse uses.</p>
+<p><a href="https://a2a-protocol.org/v1.0.0/topics/what-is-a2a/">Agent2Agent (A2A)</a> を使うと、独立してデプロイされたエージェント同士がメッセージを交換し、作業の進捗を追跡し、結果を届けられます。たとえば、購買エージェントは、倉庫エージェントがどのモデル、ツール、フレームワークを使っているかを知らなくても、在庫数の確認を依頼できます。</p>
 <table>
 <thead>
 <tr>
-<th>I want to...</th>
-<th>Start here</th>
+<th>やりたいこと</th>
+<th>参照先</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Call an existing A2A service from Python or from a tool</td>
-<td><a href="client/">Client</a></td>
+<td>Python またはツールから既存の A2A サービスを呼び出す</td>
+<td><a href="client/">クライアント</a></td>
 </tr>
 <tr>
-<td>Make an Agents SDK agent available to A2A clients</td>
-<td><a href="executor/">Executor</a></td>
+<td>Agents SDK のエージェントを A2A クライアントから利用できるようにする</td>
+<td><a href="executor/">エグゼキューター</a></td>
 </tr>
 </tbody>
 </table>
-<p>You can use either side independently. To try both together, start the <a href="executor/#quickstart">warehouse service</a> and run the <a href="client/#quickstart">client lookup</a>. The example uses a scripted model and needs no OpenAI API key.</p>
-<h2 id="when-to-use-a2a">When to use A2A</h2>
-<p>Choose how to connect components based on who controls the work.</p>
+<p>どちらも単独で利用できます。両方を組み合わせて試すには、<a href="executor/#quickstart">倉庫サービス</a>を起動し、<a href="client/#quickstart">クライアントから在庫を照会</a>します。この例ではスクリプトで動作を定義したモデルを使うため、OpenAI API キーは不要です。</p>
+<h2 id="when-to-use-a2a">A2A の利用場面</h2>
+<p>誰が作業を制御するかに応じて、コンポーネントの接続方法を選択します。</p>
 <table>
 <thead>
 <tr>
-<th>Goal</th>
-<th>Integration</th>
+<th>目的</th>
+<th>連携方法</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Transfer control of a run to another agent in the same application</td>
-<td><a href="../handoffs/">Handoffs</a></td>
+<td>同じアプリケーション内の別のエージェントに実行の制御を移す</td>
+<td><a href="../handoffs/">ハンドオフ</a></td>
 </tr>
 <tr>
-<td>Let a manager agent call a specialist and use the result in its own response</td>
+<td>マネージャーエージェントが専門エージェントを呼び出し、その結果を自身の応答に使う</td>
 <td><a href="../multi_agent/">Agents as tools</a></td>
 </tr>
 <tr>
-<td>Give an agent access to a server's tools and resources</td>
+<td>エージェントがサーバーのツールやリソースにアクセスできるようにする</td>
 <td><a href="../mcp/">Model Context Protocol (MCP)</a></td>
 </tr>
 <tr>
-<td>Delegate work to an independent service that controls how it completes the task</td>
+<td>作業の進め方を自ら決める独立したサービスに作業を委任する</td>
 <td>A2A</td>
 </tr>
 </tbody>
 </table>
-<p>These approaches work together. The purchasing agent can call a function tool that sends an A2A message. The warehouse agent can use an MCP tool to query its inventory database. See <a href="https://a2a-protocol.org/v1.0.0/topics/a2a-and-mcp/">A2A and MCP</a>.</p>
-<h2 id="install-the-extension">Install the extension</h2>
+<p>これらの方法は組み合わせて使えます。購買エージェントは、A2A メッセージを送信する関数ツールを呼び出せます。倉庫エージェントは、MCP ツールを使って在庫データベースを照会できます。<a href="https://a2a-protocol.org/v1.0.0/topics/a2a-and-mcp/">A2A と MCP</a> を参照してください。</p>
+<h2 id="install-the-extension">拡張機能のインストール</h2>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s1">&#39;openai-agents[a2a]&#39;</span>
 </span></code></pre></div>
-<p>The extension includes the <a href="https://github.com/a2aproject/a2a-python">official A2A Python SDK</a>. Import the Agents SDK integration from <code>agents.extensions.a2a</code> and protocol types such as <code>Message</code> and <code>Task</code> from <code>a2a.types</code>.</p>
-<h2 id="how-a-request-works">How a request works</h2>
+<p>この拡張機能には、<a href="https://github.com/a2aproject/a2a-python">公式の A2A Python SDK</a> が含まれています。Agents SDK の連携機能は <code>agents.extensions.a2a</code> から、<code>Message</code> や <code>Task</code> などのプロトコル型は <code>a2a.types</code> からインポートします。</p>
+<h2 id="how-a-request-works">リクエスト処理の流れ</h2>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>Purchasing application                     Warehouse service
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>A2AClient                                  A2A request handler
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>    |----- Fetch Agent Card ---------------------&gt;|
@@ -1991,48 +1991,51 @@
 </span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    |                                             |   Runner.run()
 </span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    |&lt;---- Completed task with stock report ------|&lt;------+
 </span></code></pre></div>
-<p>The warehouse returns a task with a structured result. Other services can reply immediately with a message or ask for more input. The <a href="https://a2a-protocol.org/v1.0.0/topics/key-concepts/">A2A core concepts</a> describe the objects exchanged at each step.</p>
+<p>倉庫サービスは、構造化された結果を含むタスクを返します。他のサービスでは、メッセージですぐに応答したり、追加の入力を求めたりすることもあります。<a href="https://a2a-protocol.org/v1.0.0/topics/key-concepts/">A2A の基本概念</a>では、各ステップでやり取りされるオブジェクトについて説明しています。</p>
 <table>
 <thead>
 <tr>
-<th>Protocol concept</th>
-<th>What it means for the warehouse lookup</th>
+<th>プロトコルの概念</th>
+<th>在庫照会での意味</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>Agent Card</td>
-<td>Describes the warehouse's skills, endpoints, and supported formats. The application chooses which endpoint to trust.</td>
+<td>エージェントカード</td>
+<td>倉庫サービスのスキル、エンドポイント、対応形式を記述します。どのエンドポイントを信頼するかは、アプリケーションが選択します。</td>
 </tr>
 <tr>
-<td>Message and Part</td>
-<td>A message contains one or more parts. The request has a text part. A reply can include structured data.</td>
+<td>メッセージとパート</td>
+<td>メッセージは 1 つ以上のパートで構成されます。リクエストにはテキストパートが含まれます。応答には構造化データを含められます。</td>
 </tr>
 <tr>
-<td>Task</td>
-<td>A unit of work with an ID and a status. A recount might still be in progress when the caller gets the ID.</td>
+<td>タスク</td>
+<td>ID とステータスを持つ作業単位です。呼び出し元が ID を受け取った時点では、在庫の再確認がまだ進行中の場合があります。</td>
 </tr>
 <tr>
-<td>Artifact</td>
-<td>A result produced by a task. The stock report contains a JSON data part with the product and available quantity.</td>
+<td>アーティファクト</td>
+<td>タスクが生成する結果です。在庫レポートには、商品とその利用可能な数量を示す JSON データパートが含まれます。</td>
 </tr>
 <tr>
-<td>Context</td>
-<td>Groups related interactions. Two stock checks can share a <code>context_id</code> while each has its own task ID.</td>
+<td>コンテキスト</td>
+<td>関連するやり取りをまとめます。2 件の在庫照会は、それぞれ異なるタスク ID を持ちながら、同じ <code>context_id</code> を共有できます。</td>
 </tr>
 </tbody>
 </table>
-<p>To decide what to do next, inspect the <a href="https://a2a-protocol.org/v1.0.0/topics/life-of-a-task/">task lifecycle</a>. For example, <a href="client/#respond-to-an-input-request">answer an input request</a> on the same task, or <a href="client/#continue-a-conversation">start another task in the same conversation</a> after the first one completes.</p>
-<h2 id="supported-protocol-features">Supported protocol features</h2>
-<p>The <a href="../ref/extensions/a2a/client/">client</a> uses <strong>A2A 1.0 over JSON-RPC</strong>. It validates an Agent Card and supports <code>SendMessage</code>, <code>GetTask</code>, and <code>CancelTask</code>. It can poll for updates. For streaming subscriptions, push notifications, required extensions, tenant-specific interfaces, or other bindings, use the official A2A Python SDK directly.</p>
-<p>The <a href="../ref/extensions/a2a/executor/">executor</a> connects one agent to the official SDK's request handler. The handler serves the protocol and manages public tasks. The executor runs the agent and can <a href="executor/#publish-progress-and-artifacts">publish progress and artifacts</a> to the handler's event stream. Your application controls authentication, authorization, and private run state.</p>
-<p>See the <a href="https://a2a-protocol.org/v1.0.0/specification/">A2A 1.0 specification</a> for the complete set of operations and wire formats.</p>
+<p>次の操作を判断するには、<a href="https://a2a-protocol.org/v1.0.0/topics/life-of-a-task/">タスクのライフサイクル</a>を参照してください。たとえば、同じタスクで<a href="client/#respond-to-an-input-request">入力要求に応答する</a>ことも、最初のタスクが完了した後に<a href="client/#continue-a-conversation">同じ会話で別のタスクを開始する</a>こともできます。</p>
+<h2 id="supported-protocol-features">対応するプロトコル機能</h2>
+<p><a href="../ref/extensions/a2a/client/">クライアント</a>は <strong>JSON-RPC を介した A2A 1.0</strong> を使用します。エージェントカードを検証し、<code>SendMessage</code>、<code>GetTask</code>、<code>CancelTask</code> に対応します。ポーリングで更新を確認することもできます。ストリーミングのサブスクリプション、プッシュ通知、必須の拡張機能、テナント固有のインターフェース、その他のバインディングを利用する場合は、公式の A2A Python SDK を直接使用してください。</p>
+<p><a href="../ref/extensions/a2a/executor/">エグゼキューター</a>は、1 つのエージェントを公式 SDK のリクエストハンドラーに接続します。ハンドラーはプロトコルに沿ってリクエストを処理し、公開タスクを管理します。エグゼキューターはエージェントを実行し、ハンドラーのイベントストリームに<a href="executor/#publish-progress-and-artifacts">進捗とアーティファクトを配信</a>できます。認証、認可、非公開の実行状態は、アプリケーションが管理します。</p>
+<p>操作と通信形式の全容については、<a href="https://a2a-protocol.org/v1.0.0/specification/">A2A 1.0 仕様</a>を参照してください。</p>
 
 
 
 
 
 
+
+  
+  
 
 
 
