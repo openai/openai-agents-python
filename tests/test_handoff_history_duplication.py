@@ -7,11 +7,13 @@ in the input sent to the next agent.
 
 import dataclasses
 import json
-from copy import deepcopy
+from copy import copy, deepcopy
 from typing import Any, cast
 
 import pytest
 from openai.types.responses import (
+    FunctionTool,
+    ResponseCustomToolCall,
     ResponseFunctionToolCall,
     ResponseOutputMessage,
     ResponseOutputText,
@@ -19,17 +21,23 @@ from openai.types.responses import (
     ResponseToolSearchOutputItem,
 )
 from openai.types.responses.response_reasoning_item import ResponseReasoningItem, Summary
+from openai.types.responses.tool import Mcp
 
 from agents import (
     Agent,
+    CustomTool,
+    GuardrailFunctionOutput,
+    ProgrammaticToolCallingTool,
     RunConfig,
     RunContextWrapper,
     RunHooks,
     Runner,
     RunState,
+    default_tool_error_function,
     function_tool,
     handoff,
 )
+from agents.decorators import output_guardrail
 from agents.extensions.handoff_filters import remove_all_tools
 from agents.handoffs import (
     HandoffInputData,
@@ -51,6 +59,8 @@ from agents.items import (
     ToolApprovalItem,
     ToolCallItem,
     ToolCallOutputItem,
+    ToolSearchCallItem,
+    ToolSearchOutputItem,
     TResponseInputItem,
 )
 from agents.models.chatcmpl_converter import Converter
@@ -65,8 +75,10 @@ from agents.run_internal.session_persistence import (
 )
 from agents.testing import ScriptedModel
 
+from .deferred_session_writes.helpers import _FailingResumeSession
 from .model_test_helpers import get_exact_output_stream_step
 from .test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
+from .utils.run_cancellation import ConfirmationDesk
 from .utils.simple_session import SimpleListSession
 
 
@@ -2463,3 +2475,1008 @@ def test_second_pass_nesting_keeps_empty_turns_provider_valid() -> None:
     messages = Converter.items_to_messages(cast(Any, transcript))
     assert [message["role"] for message in messages] == ["user", "assistant", "user"]
     assert messages[1].get("content") == ""
+
+
+def _completed_search(
+    search_id: str | None,
+) -> tuple[ResponseToolSearchCall, ResponseToolSearchOutputItem]:
+    return (
+        ResponseToolSearchCall(
+            id="search_call",
+            call_id=search_id,
+            arguments={"query": "profile"},
+            execution="server",
+            status="completed",
+            type="tool_search_call",
+        ),
+        ResponseToolSearchOutputItem(
+            id="search_output",
+            call_id=search_id,
+            tools=[],
+            execution="server",
+            status="completed",
+            type="tool_search_output",
+        ),
+    )
+
+
+async def _restore_legacy_handoff(
+    agent: Agent[Any], state: RunState[Any, Agent[Any]]
+) -> RunState[Any, Agent[Any]]:
+    # Schema 1.16 stored processed calls separately from the generated tool outputs.
+    payload = json.loads(state.to_string())
+    payload["$schemaVersion"] = "1.16"
+    payload["context"].pop("function_tool_approvals", None)
+    for key in (
+        "generated_session_item_indexes",
+        "current_response_generated_item_ownership",
+        "pending_session_write",
+    ):
+        payload.pop(key, None)
+    return await RunState.from_json(agent, payload)
+
+
+@pytest.mark.parametrize(
+    "streamed, resume, selected",
+    [
+        pytest.param(False, None, None, id="uninterrupted"),
+        pytest.param(False, "memory", None, id="approval"),
+        pytest.param(False, "legacy", None, id="legacy-later-turn"),
+        pytest.param(True, "json", None, id="streamed-round-trip"),
+        pytest.param(False, "memory", "confirm", id="selected-local-output"),
+        pytest.param(False, "memory", "redacted", id="redacted-anonymous-search"),
+        pytest.param(False, "memory", "no_call_id", id="rebuilt-named-search"),
+        pytest.param(True, "json", "rebuilt", id="rebuilt-anonymous-output"),
+        pytest.param(False, "memory", "search", id="selected-search-output"),
+        pytest.param(False, "memory", "anonymous", id="anonymous-search-output"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_handoff_current_turn_filter(
+    streamed: bool, resume: str | None, selected: str | None
+) -> None:
+    """A sibling approval must not move this turn's lookup into earlier model history."""
+
+    @function_tool(needs_approval=resume is not None)
+    def confirm() -> str:
+        return "confirmed"
+
+    @function_tool
+    def lookup() -> str:
+        return "quote"
+
+    def select_input(data: HandoffInputData) -> HandoffInputData:
+        def redact_search(item: ToolSearchOutputItem) -> ToolSearchOutputItem:
+            # Rebuilding the result drops its private occurrence key as well.
+            payload = dict(item.to_input_item())
+            if selected == "no_call_id":
+                payload["call_id"] = None
+            else:
+                payload.pop("id", None)
+            return dataclasses.replace(item, raw_item=payload)
+
+        if selected in ("search", "anonymous", "rebuilt"):
+            return data.clone(
+                pre_handoff_items=tuple(
+                    item
+                    for item in data.pre_handoff_items
+                    if not isinstance(item, ToolSearchOutputItem)
+                ),
+                input_items=tuple(
+                    redact_search(item) if selected == "rebuilt" else item
+                    for item in data.pre_handoff_items
+                    if isinstance(item, ToolSearchOutputItem)
+                ),
+            )
+        if selected in ("confirm", "redacted", "no_call_id"):
+            return data.clone(
+                pre_handoff_items=tuple(
+                    redact_search(item) if isinstance(item, ToolSearchOutputItem) else item
+                    for item in data.pre_handoff_items
+                ),
+                input_items=tuple(
+                    item
+                    for item in data.new_items
+                    if isinstance(item, ToolCallOutputItem) and item.call_id == "confirm"
+                ),
+            )
+        return data.clone(
+            input_items=tuple(
+                item for item in data.new_items if isinstance(item, MessageOutputItem)
+            )
+        )
+
+    source_model = ScriptedModel()
+    target_model = ScriptedModel()
+    target = Agent(name="target", model=target_model)
+    source = Agent(
+        name="source",
+        model=source_model,
+        tools=[confirm, lookup],
+        handoffs=[handoff(target, input_filter=select_input)],
+    )
+    # Preserve the completed server search items verbatim in the scripted stream.
+    search_id = None if selected in ("anonymous", "redacted", "rebuilt") else "search"
+    handoff_turn = [
+        get_text_message("forward me"),
+        get_function_tool_call("confirm", "{}", call_id="confirm"),
+        _create_reasoning_item(source).raw_item,
+        get_function_tool_call("lookup", "{}", call_id="current"),
+        *_completed_search(search_id),
+        get_handoff_tool_call(target, call_id="transfer"),
+    ]
+    source_model.extend(
+        [
+            [get_function_tool_call("lookup", "{}", call_id="earlier")],
+            get_exact_output_stream_step(handoff_turn) if streamed else handoff_turn,
+        ]
+    )
+    target_model.extend([[get_text_message("done")]])
+    session = SimpleListSession()
+
+    async def run(value: str | RunState[Any, Agent[Any]]) -> RunResult | RunResultStreaming:
+        if streamed:
+            stream = Runner.run_streamed(source, value, session=session)
+            async for _ in stream.stream_events():
+                pass
+            return stream
+        return await Runner.run(source, value, session=session)
+
+    result = await run("start")
+    if resume:
+        state = result.to_state()
+        if resume == "legacy":
+            state = await _restore_legacy_handoff(source, state)
+        elif resume == "json":
+            state = await RunState.from_string(source, state.to_string())
+        state.approve(state.get_interruptions()[0])
+        result = await run(state)
+
+    assert result.final_output == "done"
+    received = target_model.calls[0].input
+    assert isinstance(received, list)
+    expected_ids = [None, "earlier", "earlier", None]
+    if selected:
+        output_id = "confirm" if selected in ("confirm", "redacted", "no_call_id") else search_id
+        expected_ids.extend([output_id, output_id])
+    assert [item.get("call_id") for item in received] == expected_ids
+    assert _input_item_text(received[3]) == "forward me"
+    normalized = result.to_input_list(mode="normalized")
+    assert [item.get("call_id") for item in normalized] == [*expected_ids, None]
+    for view in (received, normalized):
+        searches = [
+            item for item in view if item.get("type") in ("tool_search_call", "tool_search_output")
+        ]
+        if selected in ("search", "anonymous", "rebuilt"):
+            assert [item.get("type") for item in searches] == [
+                "tool_search_call",
+                "tool_search_output",
+            ]
+            assert [item.get("id") for item in searches] == [
+                "search_call",
+                None if selected == "rebuilt" else "search_output",
+            ]
+        else:
+            assert not searches
+    saved = await session.get_items()
+    for call_id in ("earlier", "confirm", "current", "transfer"):
+        assert [item.get("type") for item in saved if item.get("call_id") == call_id] == [
+            "function_call",
+            "function_call_output",
+        ]
+    assert sum(_input_item_text(item) == "forward me" for item in saved) == 1
+    assert [
+        item.get("type")
+        for item in saved
+        if item.get("type") in ("tool_search_call", "tool_search_output")
+    ] == [
+        "tool_search_call",
+        "tool_search_output",
+    ]
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("mode", ["passthrough", "explicit", "failure"])
+@pytest.mark.asyncio
+async def test_resumed_handoff_keeps_approved_tool_order_with_a_search(
+    streamed: bool, mode: str
+) -> None:
+    fails = mode == "failure"
+
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "confirmed"
+
+    def on_handoff(ctx: RunContextWrapper[Any]) -> None:
+        if fails:
+            raise ValueError("Transfer failed")
+
+    def filter_inputs(data: HandoffInputData) -> HandoffInputData:
+        assert not fails
+        if mode == "explicit":
+            return data.clone(input_items=data.new_items)
+        return data.clone()
+
+    custom = CustomTool(
+        name="lookup",
+        description="Look up a quote.",
+        on_invoke_tool=lambda ctx, arg: "quote",
+        needs_approval=True,
+    )
+    target_model = ScriptedModel([[get_text_message("done")]])
+    target = Agent(name="target", model=target_model)
+    source_model = ScriptedModel(
+        [
+            [
+                *_completed_search(None),
+                ResponseCustomToolCall(
+                    type="custom_tool_call", name="lookup", input="abc", call_id="first"
+                ),
+                get_function_tool_call("confirm", "{}", call_id="second"),
+                get_handoff_tool_call(target, call_id="transfer"),
+            ],
+            [get_text_message("recovered")],
+        ]
+    )
+    source = Agent(
+        name="source",
+        model=source_model,
+        tools=[custom, confirm],
+        handoffs=[
+            handoff(
+                target,
+                on_handoff=on_handoff,
+                input_filter=filter_inputs,
+                failure_error_function=default_tool_error_function,
+            )
+        ],
+    )
+    session = SimpleListSession()
+    state = (await Runner.run(source, "start", session=session)).to_state()
+    for approval in state.get_interruptions():
+        state.approve(approval)
+
+    result: RunResult | RunResultStreaming
+    if streamed:
+        result = Runner.run_streamed(source, state, session=session)
+        async for _ in result.stream_events():
+            pass
+    else:
+        result = await Runner.run(source, state, session=session)
+
+    assert result.last_agent is (source if fails else target)
+    received = source_model.calls[1].input if fails else target_model.calls[0].input
+    assert isinstance(received, list)
+    normalized = result.to_input_list(mode="normalized")
+    if mode == "explicit":
+        for view in (received, normalized):
+            assert not any(
+                item.get("type") in ("tool_search_call", "tool_search_output") for item in view
+            )
+    for view in (received, normalized, await session.get_items()):
+        assert [
+            item.get("call_id")
+            for item in view
+            if item.get("type") in ("custom_tool_call_output", "function_call_output")
+        ] == ["first", "second", "transfer"]
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [
+        "anonymous",
+        "named",
+        "confirm",
+        "move_inner",
+        "mixed_selection",
+        "mixed_rebuilt_call",
+        "mixed_rebuilt_both",
+        "mixed_intact",
+    ],
+)
+@pytest.mark.asyncio
+async def test_resumed_handoff_preserves_search_pairing_across_in_place_edits(
+    selection: str,
+) -> None:
+    @function_tool
+    def lookup() -> str:
+        return "quote"
+
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "confirmed"
+
+    mixed = selection.startswith("mixed_")
+
+    def select_result(data: HandoffInputData) -> HandoffInputData:
+        prefix = []
+        selected = []
+        for item in data.pre_handoff_items:
+            if mixed and isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem)):
+                # Select the outer request and both results in their original order.
+                payload = dict(item.to_input_item())
+                keep = payload.get("id") == inner_call.id
+                if isinstance(item, ToolSearchCallItem) and (
+                    selection == "mixed_rebuilt_both"
+                    or (not keep and selection in ("mixed_rebuilt_call", "mixed_intact"))
+                ):
+                    payload.pop("id")
+                    item = dataclasses.replace(item, raw_item=payload)
+                if not keep:
+                    selected.append(item)
+                    continue
+            if isinstance(item, ToolSearchOutputItem):
+                payload = dict(item.to_input_item())
+                inner = payload.get("id") == "inner_output"
+                if inner and selection != "move_inner":
+                    payload.pop("call_id")
+                    item.raw_item = payload
+                if (inner and selection in ("named", "move_inner")) or (
+                    not inner and selection == "anonymous"
+                ):
+                    selected.append(item)
+                    continue
+            prefix.append(item)
+        if selection == "mixed_intact":
+            return data.clone(input_items=tuple(selected))
+        if selection == "confirm":
+            selected.extend(
+                item
+                for item in data.new_items
+                if isinstance(item, ToolCallOutputItem) and item.call_id == "confirm"
+            )
+        return data.clone(pre_handoff_items=tuple(prefix), input_items=tuple(selected))
+
+    call, output = _completed_search(None)
+    inner_call, inner_output = _completed_search(
+        None if mixed or selection == "move_inner" else "named"
+    )
+    inner_call.id = "inner_call"
+    inner_call.arguments = {"query": "other"}
+    inner_output.id = "inner_output"
+    target_model = ScriptedModel([[get_text_message("done")]])
+    target = Agent(name="target", model=target_model)
+    searches = [call, inner_call, inner_output, output]
+    transfer = [
+        get_function_tool_call("confirm", "{}", call_id="confirm"),
+        get_handoff_tool_call(target),
+    ]
+    model = ScriptedModel()
+    if selection in ("confirm", "move_inner"):
+        model.extend(
+            [[*searches, get_function_tool_call("lookup", "{}", call_id="lookup")], transfer]
+        )
+    else:
+        model.extend([[*searches, *transfer]])
+    source = Agent(
+        name="source",
+        tools=[confirm, lookup],
+        handoffs=[handoff(target, input_filter=select_result)],
+        model=model,
+    )
+    state = (await Runner.run(source, "start")).to_state()
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(source, state)
+    received = target_model.calls[0].input
+    assert isinstance(received, list)
+    # A named request cannot accompany a result whose call ID has been removed.
+    expected = [] if selection == "named" else [call.id, output.id]
+    if selection == "move_inner":
+        expected.extend([inner_call.id, inner_output.id])
+    elif mixed:
+        expected = [
+            None if selection == "mixed_rebuilt_both" else inner_call.id,
+            inner_output.id,
+            call.id if selection == "mixed_selection" else None,
+            output.id,
+        ]
+    for view in (received, result.to_input_list(mode="normalized")):
+        records = [
+            item for item in view if item.get("type") in ("tool_search_call", "tool_search_output")
+        ]
+        assert [item.get("id") for item in records] == expected
+        if mixed:
+            assert [item.get("arguments") for item in records[::2]] == [
+                {"query": "other"},
+                {"query": "profile"},
+            ]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "original",
+        "legacy",
+        "copy_call",
+        "copy_output",
+        "distinct",
+        "intact_prefix",
+        "intact_mcp",
+        "intact_renamed",
+        "intact_renamed_id",
+        "ambiguous",
+        "mixed",
+        "same_query_named",
+        "same_query_identified",
+        "same_query_ambiguous",
+        "intact_empty",
+        "intact_collision",
+        "intact_partial_collision",
+        "intact_explicit_collision",
+        "redacted_collision",
+        "dropped_collision",
+        "rebuilt_collision",
+        "multiple",
+        "earlier",
+        "rebuilt_earlier",
+    ],
+)
+@pytest.mark.asyncio
+async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: str) -> None:
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "confirmed"
+
+    same_query = mode.startswith("same_query_")
+    intact = mode.startswith("intact_")
+    collision = mode.endswith("_collision")
+    rename = mode in ("intact_renamed", "intact_renamed_id")
+
+    def select_first(data: HandoffInputData) -> HandoffInputData:
+        prefix = []
+        selected = []
+        for item in data.pre_handoff_items:
+            if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem)):
+                payload = dict(item.to_input_item())
+                item_id = payload.get("id")
+                if same_query and isinstance(item, ToolSearchCallItem) and item_id is not None:
+                    # Leave one identifiable request or remove both provider IDs.
+                    if item_id == "excluded_call" or mode != "same_query_identified":
+                        payload.pop("id")
+                        item = dataclasses.replace(item, raw_item=payload)
+                if mode == "legacy" and item_id == "excluded_output":
+                    # A filter can also redact a detached result in place.
+                    payload.pop("id")
+                    item.raw_item = payload
+                if (mode == "copy_call" and item_id == call.id) or (
+                    mode == "copy_output" and item_id == output.id
+                ):
+                    # A filter can redact an optional provider ID without replacing the occurrence.
+                    item = copy(item)
+                    payload.pop("id")
+                    item.raw_item = payload
+                selected_id = None if mode in ("earlier", "rebuilt_earlier") else output.id
+                if mode == "intact_explicit_collision" and item_id == call.id:
+                    selected.append(item)
+                if intact and item_id == selected_id:
+                    # A model-only selection leaves both original results in the prefix.
+                    prefix.append(item)
+                if isinstance(item, ToolSearchOutputItem) and item_id is not None:
+                    if mode == "dropped_collision" and item_id == "excluded_output":
+                        # Keep both requests but remove the other result entirely.
+                        continue
+                    if collision and (mode == "rebuilt_collision" or item_id == selected_id):
+                        payload["tools"] = payload["tools"][1:]
+                        payload.pop("id")
+                        item = dataclasses.replace(item, raw_item=payload)
+                if isinstance(item, ToolSearchOutputItem) and (
+                    item_id == selected_id or (mode == "multiple" and item_id == "excluded_output")
+                ):
+                    if rename:
+                        tool = dict(payload["tools"][0])
+                        tool["name"] = tool["name"].removeprefix("tenant42_")
+                        payload["tools"] = [tool]
+                        if mode == "intact_renamed":
+                            payload.pop("id")
+                        item = dataclasses.replace(item, raw_item=payload)
+                    elif mode == "intact_mcp":
+                        # A shallow copy retains the original occurrence even without a provider ID.
+                        item = copy(item)
+                        payload.pop("id")
+                        item.raw_item = payload
+                    elif mode in (
+                        "distinct",
+                        "intact_prefix",
+                        "intact_empty",
+                        "ambiguous",
+                        "mixed",
+                        "rebuilt_earlier",
+                    ):
+                        payload.pop("id", None)
+                        payload.pop("call_id", None)
+                        item = dataclasses.replace(item, raw_item=payload)
+                    selected.append(item)
+                    continue
+            prefix.append(item)
+        return data.clone(pre_handoff_items=tuple(prefix), input_items=tuple(selected))
+
+    target_model = ScriptedModel([[get_text_message("done")]])
+    target = Agent(name="target", model=target_model)
+    call, output = _completed_search("named" if mode in ("mixed", "same_query_named") else None)
+    second_output = output.model_copy(update={"id": "excluded_output", "call_id": None})
+    if collision:
+        output.tools = [FunctionTool(name="private_tool", type="function")]
+    if mode == "intact_mcp":
+        output.tools = [Mcp(type="mcp", server_label="catalog", defer_loading=True)]
+    if mode == "intact_partial_collision":
+        second_output.tools = [FunctionTool(name="shared", type="function")]
+        output.tools.extend(second_output.tools)
+    if rename:
+        output.tools = [FunctionTool(name="tenant42_profile", type="function")]
+        second_output.tools = [FunctionTool(name="profile", type="function")]
+    if mode in ("distinct", "intact_prefix"):
+        # Even an exact match can come from a rewritten copy of the other result.
+        output.tools = [FunctionTool(name="profile", type="function")]
+    if mode in ("distinct", "intact_prefix", "intact_empty", "rebuilt_earlier"):
+        second_output.tools = [FunctionTool(name="other", type="function")]
+    source = Agent(
+        name="source",
+        tools=[confirm],
+        handoffs=[handoff(target, input_filter=select_first)],
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call("confirm", "{}", call_id="confirm"),
+                    call,
+                    output,
+                    call.model_copy(
+                        update={
+                            "id": "excluded_call",
+                            "call_id": None,
+                            "arguments": call.arguments if same_query else {"query": "excluded"},
+                        }
+                    ),
+                    second_output,
+                    get_handoff_tool_call(target),
+                ]
+            ]
+        ),
+    )
+
+    def earlier_filter(data: HandoffInputData) -> HandoffInputData:
+        # An earlier agent can forward a search without its optional provider IDs.
+        return data.clone(
+            input_items=(
+                ToolSearchCallItem(
+                    agent=starter,
+                    raw_item={
+                        **call.model_dump(exclude={"id", "call_id"}),
+                        "arguments": {"query": "earlier"},
+                    },
+                ),
+                ToolSearchOutputItem(
+                    agent=starter, raw_item=output.model_dump(exclude={"id", "call_id"})
+                ),
+            )
+        )
+
+    starter = Agent(
+        name="starter",
+        model=ScriptedModel([[get_handoff_tool_call(source, call_id="first")]]),
+        handoffs=[handoff(source, input_filter=earlier_filter)],
+    )
+    session = SimpleListSession() if intact or collision else None
+    state = (await Runner.run(starter, "start", session=session)).to_state()
+    if mode == "legacy":
+        state = await _restore_legacy_handoff(starter, state)
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(starter, state, session=session)
+    if session is not None:
+        assert [
+            item.get("id")
+            for item in await session.get_items()
+            if item.get("type") in ("tool_search_call", "tool_search_output")
+        ] == [call.id, output.id, "excluded_call", "excluded_output"]
+
+    received = target_model.calls[0].input
+    assert isinstance(received, list)
+    for items in (received, result.to_input_list(mode="normalized")):
+        searches = [
+            item for item in items if item.get("type") in ("tool_search_call", "tool_search_output")
+        ]
+        assert searches[0].get("arguments") == {"query": "earlier"}
+        if mode == "multiple":
+            assert [item.get("id") for item in searches[2:]] == [
+                call.id,
+                output.id,
+                "excluded_call",
+                "excluded_output",
+            ]
+            continue
+        if mode in (
+            "distinct",
+            "intact_prefix",
+            "intact_renamed",
+            "ambiguous",
+            "mixed",
+            "same_query_ambiguous",
+            "intact_empty",
+            "intact_collision",
+            "intact_partial_collision",
+            "redacted_collision",
+            "dropped_collision",
+            "rebuilt_collision",
+            "earlier",
+            "rebuilt_earlier",
+        ):
+            # Only the complete pair from the earlier handoff should remain.
+            assert [item.get("type") for item in searches] == [
+                "tool_search_call",
+                "tool_search_output",
+            ]
+            assert all("id" not in item for item in searches)
+            continue
+        assert [item.get("id") for item in searches] == [
+            None,
+            None,
+            None if mode in ("copy_call", "same_query_named") else call.id,
+            None
+            if mode in ("copy_output", "intact_mcp", "intact_explicit_collision")
+            else output.id,
+        ]
+        if mode == "same_query_named":
+            assert [item.get("call_id") for item in searches[-2:]] == ["named", "named"]
+        assert searches[-2].get("arguments") == {"query": "profile"}
+        assert searches[-1].get("type") == "tool_search_output"
+        if mode == "intact_explicit_collision":
+            assert searches[-1].get("tools") == []
+        if mode == "intact_renamed_id":
+            assert searches[-1].get("tools") == [{"type": "function", "name": "profile"}]
+        if mode == "intact_mcp":
+            assert searches[-1].get("tools") == [
+                {"type": "mcp", "server_label": "catalog", "defer_loading": True}
+            ]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ambiguous-selection",
+        "missing-earlier-output",
+        "rebuild-output",
+        "rebuild-request",
+        "rebuild-both",
+        "redact-prior",
+        "redact-both-prior",
+        "matches-later",
+        "matches-earlier",
+        "redact-with-current",
+    ],
+)
+@pytest.mark.asyncio
+async def test_resumed_handoff_reconciles_earlier_search_history(mode: str) -> None:
+    move_result = mode == "ambiguous-selection"
+    missing_earlier = mode == "missing-earlier-output"
+    rebuild_request = mode in ("rebuild-request", "rebuild-both")
+    collision = mode in ("matches-later", "matches-earlier")
+    both_prior = mode == "redact-both-prior" or collision
+    redact_prior = both_prior or mode in ("redact-prior", "redact-with-current")
+    rebuild_output = mode in ("rebuild-output", "rebuild-both") or redact_prior or missing_earlier
+
+    @function_tool
+    def lookup() -> str:
+        return "quote"
+
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "confirmed"
+
+    def rebuild(
+        item: ToolSearchCallItem | ToolSearchOutputItem,
+    ) -> ToolSearchCallItem | ToolSearchOutputItem:
+        payload = dict(item.to_input_item())
+        if redact_prior and not both_prior and payload.get("id") != output.id:
+            return item
+        payload.pop("id")
+        if (redact_prior or missing_earlier) and isinstance(item, ToolSearchOutputItem):
+            # Removing a tool can make a result identical to another original result.
+            tools = payload["tools"]
+            assert isinstance(tools, list)
+            payload["tools"] = tools[1:]
+        return dataclasses.replace(item, raw_item=payload)
+
+    def select_input(data: HandoffInputData) -> HandoffInputData:
+        if move_result:
+            earlier = next(
+                item for item in data.pre_handoff_items if isinstance(item, ToolSearchOutputItem)
+            )
+            return data.clone(
+                pre_handoff_items=tuple(
+                    item for item in data.pre_handoff_items if item is not earlier
+                ),
+                input_items=(rebuild(earlier),),
+            )
+        return data.clone(
+            pre_handoff_items=tuple(
+                rebuild(item)
+                if (rebuild_request and isinstance(item, ToolSearchCallItem))
+                or (rebuild_output and isinstance(item, ToolSearchOutputItem))
+                else item
+                for item in data.pre_handoff_items
+                if not (
+                    missing_earlier
+                    and isinstance(item, ToolSearchOutputItem)
+                    and item.to_input_item().get("id") == output.id
+                )
+            ),
+            input_items=tuple(
+                item
+                for item in data.new_items
+                if isinstance(item, ToolCallOutputItem) and item.call_id == "confirm"
+            ),
+        )
+
+    target_model = ScriptedModel([[get_text_message("done")]])
+    target = Agent(name="target", model=target_model)
+    model = ScriptedModel()
+    source = Agent(
+        name="source",
+        model=model,
+        tools=[lookup, confirm],
+        handoffs=[handoff(target, input_filter=select_input)],
+    )
+    call, output = _completed_search(None)
+    private = FunctionTool(name="private_tool", type="function")
+    public = FunctionTool(name="public_tool", type="function")
+    if redact_prior:
+        output.tools = [private]
+    if collision:
+        output.tools = [private, public] if mode == "matches-later" else [public]
+    other_tools = [] if both_prior else output.tools
+    if collision:
+        other_tools = [public] if mode == "matches-later" else [private, public]
+    if missing_earlier:
+        other_tools = [private]
+    current_id = None if move_result or both_prior or missing_earlier else "named"
+    # A second search can return identical results for a different query.
+    other_search = (
+        []
+        if mode == "redact-prior"
+        else [
+            call.model_copy(
+                update={
+                    "id": "other_call",
+                    "arguments": {"query": "other"},
+                    "call_id": current_id,
+                }
+            ),
+            output.model_copy(
+                update={
+                    "id": "other_output",
+                    "call_id": current_id,
+                    "tools": other_tools,
+                }
+            ),
+        ]
+    )
+    model.extend(
+        [
+            [
+                _create_reasoning_item(source).raw_item,
+                call,
+                output,
+                *(other_search if both_prior else []),
+                get_function_tool_call("lookup", "{}", call_id="lookup"),
+            ],
+            [
+                *([] if both_prior else other_search),
+                get_function_tool_call("confirm", "{}", call_id="confirm"),
+                get_handoff_tool_call(target),
+            ],
+        ]
+    )
+    session = SimpleListSession()
+    state = (await Runner.run(source, "start", session=session)).to_state()
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(source, state, session=session)
+
+    received = target_model.calls[0].input
+    assert isinstance(received, list)
+    for view in (received, result.to_input_list(mode="normalized")):
+        searches = [
+            item
+            for item in view
+            if item.get("type") in ("reasoning", "tool_search_call", "tool_search_output")
+        ]
+        if both_prior:
+            assert [item.get("type") for item in searches] == [
+                "reasoning",
+                "tool_search_call",
+                "tool_search_output",
+                "tool_search_call",
+                "tool_search_output",
+            ]
+            assert [item.get("id") for item in searches[1:]] == [call.id, None, "other_call", None]
+            assert [item.get("arguments") for item in searches[1::2]] == [
+                {"query": "profile"},
+                {"query": "other"},
+            ]
+            kept = [{"type": "function", "name": "public_tool"}]
+            assert [item.get("tools") for item in searches[2::2]] == [
+                kept if mode == "matches-later" else [],
+                kept if mode == "matches-earlier" else [],
+            ]
+        elif move_result or missing_earlier:
+            assert not searches
+        else:
+            assert [item.get("type") for item in searches] == [
+                "reasoning",
+                "tool_search_call",
+                "tool_search_output",
+            ]
+            assert searches[1].get("arguments") == {"query": "profile"}
+            assert searches[1].get("id") == (None if rebuild_request else call.id)
+            assert searches[2].get("id") == (None if rebuild_output else output.id)
+            if redact_prior:
+                assert searches[2].get("tools") == []
+        expected_calls = (
+            ["lookup", "lookup"] if move_result else ["lookup", "lookup", "confirm", "confirm"]
+        )
+        assert [item.get("call_id") for item in view if item.get("call_id")] == expected_calls
+    assert [
+        item.get("id")
+        for item in await session.get_items()
+        if item.get("type") in ("tool_search_call", "tool_search_output")
+    ] == [call.id, output.id, *(item.id for item in other_search)]
+
+
+@pytest.mark.parametrize("mode", ["run", "stream", "stream_after_cancel", "guarded_request"])
+@pytest.mark.asyncio
+async def test_handoff_current_turn_filter_survives_retry(mode: str) -> None:
+    """A checkpoint taken after a transfer must keep the selected model history."""
+
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "confirmed"
+
+    @output_guardrail
+    def check(ctx: Any, agent: Any, output: Any) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    target_model = ScriptedModel()
+    target = Agent(name="target", model=target_model)
+    if mode == "guarded_request":
+        target.output_guardrails = [check]
+        target_model.enqueue(RuntimeError("model failed"))
+    source_model = ScriptedModel()
+    source = Agent(
+        name="source",
+        model=source_model,
+        tools=[confirm],
+        handoffs=[handoff(target, input_filter=lambda data: data.clone(input_items=()))],
+    )
+    call = cast(
+        ResponseFunctionToolCall, get_function_tool_call("confirm", "{}", call_id="confirm")
+    )
+    transfer = cast(ResponseFunctionToolCall, get_handoff_tool_call(target, call_id="transfer"))
+    call.id, transfer.id = "item-confirm", "item-transfer"
+    source_model.extend([[call, *_completed_search("search"), transfer]])
+    target_model.extend([[get_text_message("done")]])
+    session = _FailingResumeSession()
+    state = (await Runner.run(source, "start", session=session)).to_state()
+    state.approve(state.get_interruptions()[0])
+    if mode == "stream_after_cancel":
+        # Interrupt after accepting the receipt so the next stream owns the unfinished response.
+        desk = ConfirmationDesk()
+
+        class Notify(RunHooks[None]):
+            async def on_tool_end(self, *args: Any) -> None:
+                await desk.lookup()
+
+        await desk.interrupt(lambda: Runner.run(source, state, session=session, hooks=Notify()))
+
+    if mode == "guarded_request":
+        with pytest.raises(RuntimeError, match="model failed"):
+            await Runner.run(source, state, session=session)
+    else:
+        session.failure = "before"
+        if mode == "run":
+            with pytest.raises(RuntimeError, match="session append failed"):
+                await Runner.run(source, state, session=session)
+        else:
+            stream = Runner.run_streamed(source, state, session=session)
+            with pytest.raises(RuntimeError, match="session append failed"):
+                async for _ in stream.stream_events():
+                    pass
+            state = stream.to_state()
+
+    checkpoint = state.to_string()
+    assert json.loads(checkpoint)["generated_items"] == []
+    restored = await RunState.from_string(source, checkpoint)
+    result = await Runner.run(source, restored, session=session)
+    received = target_model.calls[-1].input
+    assert isinstance(received, list)
+    assert [_input_item_text(item) for item in received] == ["start"]
+    assert result.final_output == "done"
+    assert [_input_item_text(item) for item in result.to_input_list(mode="normalized")] == [
+        "start",
+        "done",
+    ]
+    saved = await session.get_items()
+    assert [item.get("type") for item in saved if item.get("call_id") == "search"] == [
+        "tool_search_call",
+        "tool_search_output",
+    ]
+    for call_id in ("confirm", "transfer"):
+        assert [item.get("type") for item in saved if item.get("call_id") == call_id] == [
+            "function_call",
+            "function_call_output",
+        ]
+
+
+@pytest.mark.asyncio
+async def test_resumed_handoff_preserves_program_for_selected_child_output() -> None:
+    from .test_programmatic_tool_calling import _function_call, _program
+
+    @function_tool(allowed_callers=["programmatic"], needs_approval=True)
+    def lookup_inventory(sku: str) -> str:
+        return "available"
+
+    def select_output(data: HandoffInputData) -> HandoffInputData:
+        return data.clone(
+            input_items=tuple(
+                item for item in data.new_items if isinstance(item, ToolCallOutputItem)
+            )
+        )
+
+    target_model = ScriptedModel([[get_text_message("done")]])
+    target = Agent(name="target", model=target_model)
+    source = Agent(
+        name="source",
+        model=ScriptedModel([[_program(), _function_call(), get_handoff_tool_call(target)]]),
+        tools=[ProgrammaticToolCallingTool(), lookup_inventory],
+        handoffs=[handoff(target, input_filter=select_output)],
+    )
+    state = (await Runner.run(source, "start")).to_state()
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(source, state)
+
+    received = target_model.calls[0].input
+    assert isinstance(received, list)
+    expected = ["program", "function_call", "function_call_output"]
+    assert [item.get("type") for item in received[1:]] == expected
+    assert [item.get("type") for item in result.to_input_list(mode="normalized")[1:-1]] == expected
+
+
+@pytest.mark.asyncio
+async def test_resumed_handoff_preserves_earlier_output_of_same_program() -> None:
+    from .test_programmatic_tool_calling import _function_call, _program, _program_output
+
+    @function_tool(allowed_callers=["programmatic"])
+    def lookup_inventory(sku: str) -> str:
+        return "available"
+
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "confirmed"
+
+    target_model = ScriptedModel([[get_text_message("done")]])
+    target = Agent(name="target", model=target_model)
+    earlier = _program_output("incomplete")
+    model = ScriptedModel(
+        [
+            [_program(), _function_call()],
+            [earlier, _function_call().model_copy(update={"id": "second", "call_id": "lookup2"})],
+            [
+                earlier.model_copy(update={"id": "latest"}),
+                get_function_tool_call("confirm", "{}", call_id="confirm"),
+                get_handoff_tool_call(target),
+            ],
+        ]
+    )
+    source = Agent(
+        name="source",
+        model=model,
+        tools=[ProgrammaticToolCallingTool(), lookup_inventory, confirm],
+        handoffs=[handoff(target, input_filter=lambda data: data.clone(input_items=()))],
+    )
+    state = (await Runner.run(source, "start")).to_state()
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(source, state)
+
+    received = target_model.calls[0].input
+    assert isinstance(received, list)
+    for items in (received, result.to_input_list(mode="normalized")):
+        assert [item.get("id") for item in items if item.get("type") == "program_output"] == [
+            earlier.id
+        ]

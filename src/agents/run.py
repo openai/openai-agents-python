@@ -695,6 +695,9 @@ class AgentRunner:
                         kwargs.get("hooks") is not None,
                     )
                     input_queue = run_config.input_queue
+                    steer = trace_stack.enter_context(
+                        _input_queue_scope(input_queue, recover=not isinstance(input, RunState))
+                    )
 
                     async def run_body() -> RunResult:
                         # The response owner can run this body in a separate task.
@@ -704,7 +707,6 @@ class AgentRunner:
                             )
 
                     with (
-                        _input_queue_scope(input_queue) as steer,
                         agent_tool_configuration_run(configuration_agent),
                         input_guardrail_tool_gate_scope(
                             should_cancel_parallel_model_task_on_input_guardrail_trip,
@@ -729,6 +731,10 @@ class AgentRunner:
                             _close_runner_owned_model_provider,
                             run_config.model_provider,
                         )
+                if not failed and input_queue is not None and input_queue._in_flight:
+                    # Deliver cancellation requested during cleanup before handing off the state.
+                    await asyncio.sleep(0)
+                    input_queue._in_flight.clear()
 
         self = cast(Any, None)
         starting_agent = cast(Any, None)
@@ -879,7 +885,7 @@ class AgentRunner:
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
                 reasoning_item_id_policy=resolved_reasoning_item_id_policy,
-                live_queue=input_queue is not None,
+                live_input_ids=set() if input_queue is not None else None,
             )
         else:
             server_conversation_tracker = None
@@ -984,8 +990,6 @@ class AgentRunner:
             if current_task_span is not None:
                 current_task_span.start(mark_as_current=True)
             task_usage_delta = start_span_usage(context_wrapper.usage)
-            # A fresh run without a session cannot return a checkpoint on failure.
-            unconfirmed_local_input: list[TResponseInputItem] = []
             resume = None
             if is_resumed_state and (owner := _current_owner()) is not None:
                 resume = owner.resume = _ResumeProgress(run_state)
@@ -1061,6 +1065,7 @@ class AgentRunner:
                 turn_result: SingleStepResult | _ModelSteered
                 pending_server_items: list[RunItem] | None = None
                 pending_input_admission_items: list[InputItem] = []
+                checked_input: list[TResponseInputItem] = []
                 input_guardrail_results: list[InputGuardrailResult] = (
                     list(run_state._input_guardrail_results) if run_state is not None else []
                 )
@@ -1081,13 +1086,14 @@ class AgentRunner:
                     model_response: ModelResponse,
                     processed_response: ProcessedResponse | None,
                 ) -> bool:
-                    unconfirmed_local_input.clear()
-                    if run_state is None or server_conversation_tracker is None:
+                    if run_state is None:
                         return False
                     return commit_server_response(
                         run_state=run_state,
                         tracker=server_conversation_tracker,
+                        input_queue=input_queue,
                         admission_items=pending_input_admission_items,
+                        checked_input=checked_input,
                         generated_items=generated_items,
                         session_items=session_items,
                         model_response=model_response,
@@ -1214,6 +1220,7 @@ class AgentRunner:
                     input_queue if after_answer or not initial_request else None,
                     tool_use_tracker,
                     current_span,
+                    checked_input=checked_input,
                     original_input=original_input,
                     hooks=hooks,
                     should_run_agent_start_hooks=should_run_agent_start_hooks,
@@ -1763,11 +1770,15 @@ class AgentRunner:
                             max_turns is None or current_turn < max_turns
                         ):
                             await resume_pending_session_write(
-                                run_state, session, wrapper=context_wrapper
+                                run_state,
+                                session,
+                                wrapper=context_wrapper,
+                                checked_input=checked_input,
                             )
-                        if run_state._pending_input:
+                        if checked_input:
                             pending_input_admission_items = await admit_pending_input(
                                 run_state=run_state,
+                                checked_input=checked_input,
                                 agent=current_agent,
                                 session=session,
                                 server_conversation_tracker=server_conversation_tracker,
@@ -1775,18 +1786,10 @@ class AgentRunner:
                                 wrapper=context_wrapper,
                                 generated_items=generated_items,
                                 session_items=session_items,
-                                settle_live_write=input_queue is not None,
+                                input_queue=input_queue,
                             )
                             if pending_server_items is not None:
                                 pending_server_items.extend(pending_input_admission_items)
-                            if (
-                                not run_state._pending_input
-                                and session is None
-                                and not isinstance(input, RunState)
-                            ):
-                                unconfirmed_local_input.extend(
-                                    item.raw_item for item in pending_input_admission_items
-                                )
                     initial_request = False
                     current_turn += 1
                     if max_turns is not None and current_turn > max_turns:
@@ -2735,14 +2738,6 @@ class AgentRunner:
                         turn_result.new_step_items.clear()
             except BaseException as exc:
                 run_exception = exc
-                # A resumed run retains pending input in the caller's state.
-                if (
-                    input_queue is not None
-                    and not isinstance(input, RunState)
-                    and run_state is not None
-                    and (run_state._pending_input or unconfirmed_local_input)
-                ):
-                    input_queue._restore([*unconfirmed_local_input, *run_state._pending_input])
                 if _is_error_data_redacted(exc):
                     _detach_data_redacted_error_traceback(exc)
                 else:
@@ -3286,7 +3281,7 @@ class AgentRunner:
                 sandbox_runtime.apply_result_metadata(streamed_result)
 
         # Kick off the actual agent loop in the background and return the streamed result object.
-        @_computer_run_scope(context_wrapper)
+        @_computer_run_scope(context_wrapper, stream=streamed_result)
         async def run_loop_impl() -> None:
             configuration_agent = (
                 run_state._current_agent

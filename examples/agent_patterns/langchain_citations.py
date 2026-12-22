@@ -7,6 +7,7 @@ Replace demo_stream with rag_chain.astream and the scripted model with your agen
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -99,10 +100,21 @@ async def demo_stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
     yield {"citations": [{"document": "returns.pdf", "page": 3, "section": "Refunds"}]}
 
 
+def _terminal_text(text: str) -> str:
+    """Escape control and bidi control characters for display, keeping tabs and newlines."""
+    return re.sub(
+        r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]",
+        lambda match: f"\\u{ord(match[0]):04x}",
+        text,
+    )
+
+
 async def main() -> None:
     model = ScriptedModel([[function_call("search_documents", {}, call_id="search")]])
     search = Search(
-        "What is the refund policy?", demo_stream, lambda text: print(text, end="", flush=True)
+        "What is the refund policy?",
+        demo_stream,
+        lambda text: print(_terminal_text(text), end="", flush=True),
     )
     print("Preview: ", end="")
     try:
@@ -110,7 +122,7 @@ async def main() -> None:
     except (AgentsException, ValidationError):
         print("\nDiscard the preview. The search did not return a valid cited answer.")
         return
-    print("\nFinal result:", result.model_dump_json())
+    print("\nFinal result:", _terminal_text(result.model_dump_json()))
 
 
 if __name__ == "__main__":

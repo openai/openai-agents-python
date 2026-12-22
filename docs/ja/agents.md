@@ -4,48 +4,48 @@ search:
 ---
 # エージェント
 
-エージェントは、アプリの中核となる構成要素です。エージェントとは、指示、ツール、およびハンドオフ、ガードレール、structured outputs などのオプションのランタイム動作を設定した大規模言語モデル（LLM）です。
+エージェントは、アプリの中核となる構成要素です。エージェントとは、指示やツールに加え、ハンドオフ、ガードレール、structured outputs などのオプションの実行時動作を設定した大規模言語モデル（LLM）です。
 
-`SandboxAgent` ではなく、単一の基本 `Agent` を定義またはカスタマイズする場合は、このページを参照してください。複数のエージェントをどのように連携させるかを決める場合は、[エージェントオーケストレーション](multi_agent.md)を参照してください。マニフェストで定義されたファイルとサンドボックスネイティブの機能を備えた分離ワークスペース内でエージェントを実行する場合は、[サンドボックスエージェントの概念](sandbox/guide.md)を参照してください。
+このページは、`SandboxAgent` ではなく、単一のベース `Agent` を定義またはカスタマイズする場合に参照してください。複数のエージェントをどう連携させるかを検討している場合は、[エージェントオーケストレーション](multi_agent.md)を参照してください。マニフェストで定義されたファイルとサンドボックス固有の機能を備えた隔離ワークスペース内でエージェントを実行する場合は、[サンドボックスエージェントの概念](sandbox/guide.md)を参照してください。
 
-SDK は、OpenAI モデルに対してデフォルトで Responses API を使用しますが、ここで重要なのはオーケストレーションです。`Agent` と `Runner` を使用すると、SDK がターン、ツール、ガードレール、ハンドオフ、セッションを管理します。このループを自分で管理する場合は、代わりに Responses API を直接使用してください。
+SDK は OpenAI モデルに対してデフォルトで Responses API を使用しますが、ここでの違いはオーケストレーションにあります。`Agent` と `Runner` を組み合わせると、SDK がターン、ツール、ガードレール、ハンドオフ、セッションを管理します。このループを自分で管理する場合は、代わりに Responses API を直接使用してください。
 
-## 次のガイドの選択 {#choose-the-next-guide}
+## 次に参照するガイド {#choose-the-next-guide}
 
-このページをエージェント定義のハブとして使用してください。次に必要な判断に対応するガイドに進みます。
+このページは、エージェントの定義に関する起点です。次に決めたいことに応じて、関連ガイドを参照してください。
 
 | 目的 | 次に参照するガイド |
 | --- | --- |
-| モデルまたはプロバイダーの設定を選択する | [モデル](models/index.md) |
+| モデルやプロバイダーの構成を選ぶ | [モデル](models/index.md) |
 | エージェントに機能を追加する | [ツール](tools.md) |
-| 実際のリポジトリ、ドキュメントバンドル、または分離ワークスペースを対象にエージェントを実行する | [サンドボックスエージェントのクイックスタート](sandbox_agents.md) |
-| マネージャー形式のオーケストレーションとハンドオフのどちらを使用するか決める | [エージェントオーケストレーション](multi_agent.md) |
+| 実際のリポジトリ、ドキュメント一式、または隔離ワークスペースを対象にエージェントを実行する | [サンドボックスエージェントのクイックスタート](sandbox_agents.md) |
+| マネージャー方式のオーケストレーションとハンドオフのどちらを使うか決める | [エージェントオーケストレーション](multi_agent.md) |
 | ハンドオフの動作を設定する | [ハンドオフ](handoffs.md) |
-| ターンの実行、イベントのストリーミング、または会話状態の管理を行う | [エージェントの実行](running_agents.md) |
+| ターンを実行する、イベントをストリーミングする、または会話状態を管理する | [エージェントの実行](running_agents.md) |
 | 最終出力、実行項目、または再開可能な状態を確認する | [実行結果](results.md) |
-| ローカルの依存関係とランタイム状態を共有する | [コンテキスト管理](context.md) |
+| ローカルの依存関係と実行時の状態を共有する | [コンテキスト管理](context.md) |
 
 ## 基本設定 {#basic-configuration}
 
-エージェントで最も一般的なプロパティは次のとおりです。
+エージェントでよく使われるプロパティは次のとおりです。
 
 | プロパティ | 必須 | 説明 |
 | --- | --- | --- |
-| `name` | はい | 人が読めるエージェント名です。 |
-| `instructions` | いいえ | システムプロンプトまたは動的な指示のコールバックです。使用を強く推奨します。[動的な指示](#dynamic-instructions)を参照してください。 |
-| `handoff_description` | いいえ | このエージェントがハンドオフ先として提示されるときに表示される短い説明です。 |
-| `handoffs` | いいえ | 会話を専門エージェントに委任します。[ハンドオフ](handoffs.md)を参照してください。 |
+| `name` | はい | 人が読みやすいエージェント名です。 |
+| `instructions` | いいえ | システムプロンプト、または指示を動的に生成するコールバックです。設定を強く推奨します。[動的な指示](#dynamic-instructions)を参照してください。 |
+| `handoff_description` | いいえ | このエージェントがハンドオフ先の候補として提示される際に表示される短い説明です。 |
+| `handoffs` | いいえ | 会話を専門エージェントに委譲します。[ハンドオフ](handoffs.md)を参照してください。 |
 | `model` | いいえ | 使用する LLM です。[モデル](models/index.md)を参照してください。 |
-| `model_settings` | いいえ | `temperature`、`top_p`、`tool_choice` などのモデル調整パラメーターです。 |
+| `model_settings` | いいえ | `temperature`、`top_p`、`tool_choice` など、モデルを調整するためのパラメーターです。 |
 | `tools` | いいえ | エージェントが呼び出せるツールです。[ツール](tools.md)を参照してください。 |
-| `mcp_servers` | いいえ | MCP ベースのツールをエージェントに提供する MCP サーバーです。[MCP ガイド](mcp.md)を参照してください。 |
-| `mcp_config` | いいえ | スキーマの strict モードへの変換や MCP エラーの書式設定など、MCP ツールの準備方法を詳細に調整します。[MCP ガイド](mcp.md#agent-level-mcp-configuration)を参照してください。 |
-| `input_guardrails` | いいえ | このエージェントが実行を開始するときに入力をチェックします。別のエージェントからこのエージェントへのハンドオフ時にも入力をチェックするには、[ハンドオフ後の入力ガードレール](guardrails.md#input-guardrails-after-a-handoff)を有効にします。 |
+| `mcp_servers` | いいえ | エージェントに MCP 経由でツールを提供する MCP サーバーです。[MCP ガイド](mcp.md)を参照してください。 |
+| `mcp_config` | いいえ | MCP ツールのスキーマを厳格モードに変換したり、MCP のエラーを整形したりするなど、ツールの準備方法を細かく調整します。[MCP ガイド](mcp.md#agent-level-mcp-configuration)を参照してください。 |
+| `input_guardrails` | いいえ | このエージェントが実行を開始するときに入力をチェックします。別のエージェントからハンドオフされた場合にも入力をチェックするには、[ハンドオフ後の入力ガードレール](guardrails.md#input-guardrails-after-a-handoff)を有効にしてください。 |
 | `output_guardrails` | いいえ | このエージェントの最終出力に対して実行されるガードレールです。[ガードレール](guardrails.md)を参照してください。 |
-| `output_type` | いいえ | プレーンテキストの代わりに使用する構造化された出力型です。[出力型](#output-types)を参照してください。 |
+| `output_type` | いいえ | プレーンテキストの代わりに使う構造化された出力型です。[出力型](#output-types)を参照してください。 |
 | `hooks` | いいえ | エージェント単位のライフサイクルコールバックです。[ライフサイクルイベント（フック）](#lifecycle-events-hooks)を参照してください。 |
-| `tool_use_behavior` | いいえ | ツールの実行結果をモデルに戻すか、そのまま実行を終了するかを制御します。[ツール使用時の動作](#tool-use-behavior)を参照してください。 |
-| `reset_tool_choice` | いいえ | ツール使用ループを回避するため、ツール呼び出し後に `tool_choice` をリセットするかどうかを指定します（デフォルト：`True`）。[ツール使用の強制](#forcing-tool-use)を参照してください。 |
+| `tool_use_behavior` | いいえ | ツールの結果をモデルに戻すか、実行を終了するかを制御します。[ツール使用時の動作](#tool-use-behavior)を参照してください。 |
+| `reset_tool_choice` | いいえ | ツール呼び出しのループを防ぐため、ツール呼び出し後に `tool_choice` をリセットします（デフォルト: `True`）。[ツール使用の強制](#forcing-tool-use)を参照してください。 |
 
 ```python
 from agents import Agent
@@ -66,23 +66,23 @@ agent = Agent(
 )
 ```
 
-このセクションの内容はすべて `Agent` に適用されます。`SandboxAgent` は同じ考え方を基盤とし、ワークスペース単位の実行向けに `default_manifest`、`base_instructions`、`capabilities`、`run_as` を追加します。[サンドボックスエージェントの概念](sandbox/guide.md)を参照してください。
+このセクションの内容はすべて `Agent` に適用されます。`SandboxAgent` は同じ考え方をベースに、ワークスペース内での実行に必要な `default_manifest`、`base_instructions`、`capabilities`、`run_as` を追加します。[サンドボックスエージェントの概念](sandbox/guide.md)を参照してください。
 
 ## 保存済みプロンプトからの移行 {#prompt-templates}
 
-OpenAI は、2026 年 11 月 30 日に保存済みプロンプトオブジェクトのサポートを終了しました。エージェント設定から `prompt` を削除し、アプリケーションコード内で指示と入力を構築してください。
+OpenAI は 2026 年 11 月 30 日に保存済みプロンプトオブジェクトのサポートを終了しました。エージェント設定から `prompt` を削除し、指示と入力をアプリケーションコードで組み立ててください。
 
 - 信頼できる指示には `Agent.instructions` を使用します。文字列または[指示を返す関数](#dynamic-instructions)を指定してください。
-- 入力を `Runner.run()` に渡します。ユーザーが提供した値は、ユーザーメッセージ内に保持してください。保存済みプロンプトに複数のメッセージが含まれていた場合は、入力リスト内でそれらのロールと順序を維持してください。
-- 保存済みプロンプトでモデル、モデル設定、またはツールが指定されていた場合は、`Agent.model`、`Agent.model_settings`、`Agent.tools` を使用してエージェントに設定してください。
+- 入力は `Runner.run()` に渡します。ユーザーが指定した値はユーザーメッセージに含めたままにしてください。保存済みプロンプトに複数のメッセージが含まれていた場合は、入力リストでそれぞれのロールと順序を維持してください。
+- 保存済みプロンプトでモデル、モデル設定、ツールが指定されていた場合は、それぞれ `Agent.model`、`Agent.model_settings`、`Agent.tools` を使ってエージェントに設定してください。
 
-各プロンプトバージョンを再作成してテストする手順については、[OpenAI の移行ガイド](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object)を参照してください。
+プロンプトの各バージョンを再作成してテストする手順については、[OpenAI の移行ガイド](https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object)を参照してください。
 
 ## コンテキスト {#context}
 
-エージェントは、`context` 型をジェネリック型パラメーターとして持ちます。コンテキストは依存性注入のためのツールです。コンテキストは、作成して `Runner.run()` に渡すオブジェクトであり、すべてのエージェント、ツール、ハンドオフなどに渡され、エージェント実行の依存関係と状態をまとめて保持します。任意の Python オブジェクトをコンテキストとして指定できます。
+エージェントは `context` 型を型パラメーターに取るジェネリック型です。コンテキストは依存性注入の仕組みです。作成したオブジェクトを `Runner.run()` に渡すと、各エージェント、ツール、ハンドオフなどに渡され、エージェントの実行に必要な依存関係や状態をまとめて保持できます。任意の Python オブジェクトをコンテキストとして指定できます。
 
-`RunContextWrapper` の全機能、共有される使用状況の追跡、ネストされた `tool_input`、シリアライズに関する注意事項については、[コンテキストガイド](context.md)を参照してください。
+`RunContextWrapper` の API 全体、使用量の共有追跡、ネストされた `tool_input`、シリアル化に関する注意事項については、[コンテキストガイド](context.md)を参照してください。
 
 ```python
 from dataclasses import dataclass
@@ -111,7 +111,7 @@ agent = Agent[UserContext](
 
 ## 出力型 {#output-types}
 
-デフォルトでは、エージェントはプレーンテキスト（つまり `str`）の出力を生成します。エージェントに特定の型の出力を生成させる場合は、`output_type` パラメーターを使用できます。一般的には [Pydantic](https://docs.pydantic.dev/) オブジェクトを使用しますが、Pydantic の [TypeAdapter](https://docs.pydantic.dev/latest/api/type_adapter/) でラップできる型であれば、dataclass、リスト、TypedDict など、どの型でもサポートされます。
+デフォルトでは、エージェントはプレーンテキスト（つまり `str`）を出力します。エージェントに特定の型で出力させたい場合は、`output_type` パラメーターを使用できます。一般的には [Pydantic](https://docs.pydantic.dev/) オブジェクトを使いますが、データクラス、リスト、TypedDict など、Pydantic の [TypeAdapter](https://docs.pydantic.dev/latest/api/type_adapter/) でラップできる型であれば、どれでも使用できます。
 
 ```python
 from pydantic import BaseModel
@@ -133,20 +133,20 @@ agent = Agent(
 
 !!! note
 
-    `output_type` を渡すと、通常のプレーンテキスト応答ではなく [structured outputs](https://platform.openai.com/docs/guides/structured-outputs) を使用するようモデルに指示します。
+    `output_type` を渡すと、モデルは通常のプレーンテキストの応答ではなく、[structured outputs](https://platform.openai.com/docs/guides/structured-outputs) を使用します。
 
 ## マルチエージェントシステムの設計パターン {#multi-agent-system-design-patterns}
 
-マルチエージェントシステムの設計方法は多数ありますが、一般的に広く適用できる次の 2 つのパターンがよく使用されます。
+マルチエージェントシステムにはさまざまな設計方法がありますが、幅広く適用できる代表的なパターンは次の 2 つです。
 
-1. マネージャー（agents as tools）：中央のマネージャー／オーケストレーターが、専門サブエージェントをツールとして呼び出し、会話の制御を維持します。
-2. ハンドオフ：同等の立場にあるエージェントが、会話を引き継ぐ専門エージェントに制御をハンドオフします。これは分散型のパターンです。
+1. マネージャー（agents as tools）: 中央のマネージャー（オーケストレーター）が専門のサブエージェントをツールとして呼び出し、会話の制御を維持します。
+2. ハンドオフ: 対等なエージェント間で、会話を引き継ぐ専門エージェントに制御を渡します。これは分散型のパターンです。
 
-詳細については、[エージェント構築の実践ガイド](https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf)を参照してください。
+詳しくは、[エージェント構築の実践ガイド](https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf)を参照してください。
 
 ### マネージャー（agents as tools） {#manager-agents-as-tools}
 
-`customer_facing_agent` はすべてのユーザー操作を処理し、ツールとして公開された専門サブエージェントを呼び出します。詳細については、[ツール](tools.md#agents-as-tools)のドキュメントを参照してください。
+`customer_facing_agent` はユーザーとのすべてのやり取りを担当し、ツールとして公開された専門のサブエージェントを呼び出します。詳しくは、[ツール](tools.md#agents-as-tools)のドキュメントを参照してください。
 
 ```python
 from agents import Agent
@@ -175,7 +175,7 @@ customer_facing_agent = Agent(
 
 ### ハンドオフ {#handoffs}
 
-設定されたハンドオフ先は、エージェントが処理を委任できるサブエージェントです。ハンドオフが発生すると、委任先のエージェントは会話履歴を受け取り、会話を引き継ぎます。このパターンにより、単一のタスクに特化したモジュール式の専門エージェントを構築できます。詳細については、[ハンドオフ](handoffs.md)のドキュメントを参照してください。
+ハンドオフ先として設定するのは、エージェントが処理を委譲できるサブエージェントです。ハンドオフが発生すると、委譲先のエージェントが会話履歴を受け取り、会話を引き継ぎます。このパターンにより、単一のタスクに特化したエージェントをモジュールとして組み合わせられます。詳しくは、[ハンドオフ](handoffs.md)のドキュメントを参照してください。
 
 ```python
 from agents import Agent
@@ -196,9 +196,9 @@ triage_agent = Agent(
 
 ## 動的な指示 {#dynamic-instructions}
 
-実行ごとに指示を変えるには、`Agent.instructions` に通常の関数または `async` 関数を設定します。SDK は、実行コンテキストラッパーとエージェントをこの順序で関数に渡します。関数は指示テキストを返します。
+実行ごとに指示を変えるには、`Agent.instructions` に通常の関数または `async` 関数を設定します。SDK は実行コンテキストラッパーとエージェントをこの順序で関数に渡します。関数は指示のテキストを返します。
 
-[動的な指示のコード例](https://github.com/openai/openai-agents-python/blob/main/examples/basic/dynamic_system_prompt.py)では、実行コンテキストを使用して応答スタイルを選択し、ユーザーのメッセージを `Runner.run()` に個別に渡します。
+[動的な指示のコード例](https://github.com/openai/openai-agents-python/blob/main/examples/basic/dynamic_system_prompt.py)では、実行コンテキストに応じて応答スタイルを選び、ユーザーのメッセージを別途 `Runner.run()` に渡します。
 
 ```python
 from agents import Agent, RunContextWrapper
@@ -216,26 +216,28 @@ agent = Agent[UserContext](
 
 ## ライフサイクルイベント（フック） {#lifecycle-events-hooks}
 
-エージェントのライフサイクルを監視したい場合があります。たとえば、特定のイベントが発生したときに、イベントのログ記録、データの事前取得、使用状況の記録を行えます。
+エージェントのライフサイクルを監視したい場合があります。たとえば、特定のイベントが発生したときに、イベントをログに記録したり、データを事前に取得したり、使用量を記録したりできます。
 
-フックには 2 つのスコープがあります。
+フックの適用範囲は 2 種類です。
 
--   [`RunHooks`][agents.lifecycle.RunHooks] は、他のエージェントへのハンドオフを含む `Runner.run(...)` 呼び出し全体を監視します。
--   [`AgentHooks`][agents.lifecycle.AgentHooks] は、`agent.hooks` を介して特定のエージェントインスタンスに関連付けられます。
+- [`RunHooks`][agents.lifecycle.RunHooks] は、他のエージェントへのハンドオフを含め、`Runner.run(...)` の呼び出し全体を監視します。
+- [`AgentHooks`][agents.lifecycle.AgentHooks] は、`agent.hooks` を通じて特定のエージェントインスタンスにアタッチされます。
 
-コールバックのコンテキストも、イベントに応じて異なります。
+コールバックが受け取るコンテキストもイベントによって異なります。
 
--   エージェントの開始／終了フックは、元のコンテキストをラップし、共有される実行使用状況の状態を保持する [`AgentHookContext`][agents.run_context.AgentHookContext] を受け取ります。
--   LLM、ツール、ハンドオフの各フックは、[`RunContextWrapper`][agents.run_context.RunContextWrapper] を受け取ります。
+- エージェントの開始時と終了時のフックは、元のコンテキストをラップし、実行全体で共有される使用量の状態を保持する [`AgentHookContext`][agents.run_context.AgentHookContext] を受け取ります。
+- LLM、ツール、ハンドオフのフックは、[`RunContextWrapper`][agents.run_context.RunContextWrapper] を受け取ります。
 
-一般的なフックのタイミングは次のとおりです。
+主なフックの実行タイミングは次のとおりです。
 
--   `on_agent_start`：特定のエージェントが実行を開始するとき。`on_agent_end`：そのエージェントが最終出力の生成を完了したとき。
--   `on_llm_start` / `on_llm_end`：各モデル呼び出しの直前と直後。
-- `on_tool_start` / `on_tool_end`：各ローカルツール呼び出しの前後。関数ツールの場合、フックの `context` は通常 `ToolContext` であるため、`tool_call_id` などのツール呼び出しメタデータを確認できます。
--   `on_handoff`：あるエージェントから別のエージェントに制御が移るとき。
+- `on_agent_start`: 特定のエージェントが実行を開始したとき。`on_agent_end`: そのエージェントが最終出力を生成し終えたとき。
+- `on_llm_start` / `on_llm_end`: 各モデル呼び出しの直前と直後。
+- `on_tool_start` / `on_tool_end`: 各ローカルツール呼び出しの前後。関数ツールの場合、フックの `context` は通常 `ToolContext` なので、`tool_call_id` などのツール呼び出しメタデータを確認できます。
+- `on_handoff`: あるエージェントから別のエージェントへ制御が移るとき。
 
-ワークフロー全体を 1 つのオブザーバーで監視する場合は `RunHooks` を使用し、特定のエージェントを対象とするライフサイクルコールバックが必要な場合は `AgentHooks` を使用します。
+`AgentHooks.on_handoff` は、制御を渡す側のエージェントで実行されます。`agent` パラメーターは受け取り側のエージェント、`source` はフックを所有する引き渡し側のエージェントです。たとえば、Triage から Billing にハンドオフする場合、SDK は `agent=Billing` と `source=Triage` を渡して Triage のフックを呼び出します。
+
+ワークフロー全体を 1 つのオブザーバーで監視するには `RunHooks` を使用し、特定のエージェントに限定したライフサイクルコールバックには `AgentHooks` を使用します。
 
 ```python
 from agents import Agent, RunHooks, Runner
@@ -257,15 +259,15 @@ result = await Runner.run(agent, "Explain quines", hooks=LoggingHooks())
 print(result.final_output)
 ```
 
-コールバックの全機能については、[ライフサイクル API リファレンス](ref/lifecycle.md)を参照してください。
+コールバックの全体像については、[ライフサイクル API リファレンス](ref/lifecycle.md)を参照してください。
 
 ## ガードレール {#guardrails}
 
-ガードレールを使用すると、エージェントの実行と並行してユーザー入力に対するチェック／検証を行い、生成後のエージェント出力もチェックできます。たとえば、ユーザー入力とエージェント出力が関連性のある内容かどうかを検査できます。詳細については、[ガードレール](guardrails.md)のドキュメントを参照してください。
+ガードレールを使うと、エージェントの実行と並行してユーザー入力をチェックまたは検証し、出力が生成された後はその出力もチェックまたは検証できます。たとえば、ユーザーの入力とエージェントの出力が用途に即しているかを確認できます。詳しくは、[ガードレール](guardrails.md)のドキュメントを参照してください。
 
-## エージェントのクローン／コピー {#cloningcopying-agents}
+## エージェントの複製とコピー {#cloningcopying-agents}
 
-エージェントの `clone()` メソッドを使用すると、エージェントを複製し、必要に応じて任意のプロパティを変更できます。
+エージェントの `clone()` メソッドを使うと、エージェントを複製し、必要に応じて任意のプロパティを変更できます。
 
 ```python
 pirate_agent = Agent(
@@ -280,20 +282,20 @@ robot_agent = pirate_agent.clone(
 )
 ```
 
-`clone()` は `dataclasses.replace` を使用するため、シャローコピーを実行します。`tools`、`handoffs`、`mcp_servers`、`input_guardrails`、`output_guardrails` など、上書きしないリスト属性は、元のエージェントが保持するものとまったく同じリストのままです。したがって、どちらかのエージェントを介してそのリストを変更すると、両方のエージェントに影響します。クローンに独立したリストコンテナを持たせるには、たとえば `pirate_agent.clone(tools=[*pirate_agent.tools, extra_tool])` のように新しいリストを渡します。その新しいリストにコピーされたエントリは、それらのエントリ自体も置き換えない限り、同じツールまたはハンドオフオブジェクトのままです。
+`clone()` は `dataclasses.replace` を使用するため、浅いコピーを作成します。`tools`、`handoffs`、`mcp_servers`、`input_guardrails`、`output_guardrails` などのリスト属性を上書きしない場合、元のエージェントが保持しているものと同じリストが使われます。そのため、どちらのエージェントからそのリストを変更しても、両方に影響します。複製先に独立したリストを持たせるには、たとえば `pirate_agent.clone(tools=[*pirate_agent.tools, extra_tool])` のように、新しいリストを渡してください。新しいリストにコピーされた要素は、その要素自体も置き換えない限り、元と同じツールオブジェクトまたはハンドオフオブジェクトを参照します。
 
 ## ツール使用の強制 {#forcing-tool-use}
 
-ツールのリストを指定しても、LLM が必ずツールを使用するとは限りません。[`ModelSettings.tool_choice`][agents.model_settings.ModelSettings.tool_choice] を設定すると、ツールの使用を強制できます。有効な値は次のとおりです。
+ツールのリストを渡しても、LLM が必ずツールを使用するわけではありません。[`ModelSettings.tool_choice`][agents.model_settings.ModelSettings.tool_choice] を設定すると、ツールの使用を強制できます。有効な値は次のとおりです。
 
-1. `auto`：LLM がツールを使用するかどうかを判断できます。
-2. `required`：LLM にツールの使用を必須とし、使用可能なツールの中から選択させます。
-3. `none`：LLM にツールを _使用しない_ ことを必須とします。
-4. `my_tool` などの特定の文字列を設定すると、LLM にその特定のツールの使用を必須とします。
+1. `auto`: ツールを使用するかどうかを LLM が決定します。
+2. `required`: LLM にツールの使用を必須とし、使用するツールは利用可能なものの中から LLM が選びます。
+3. `none`: LLM にツールを使用_しない_よう求めます。
+4. `my_tool` などの特定の文字列: LLM にそのツールの使用を必須とします。
 
-読み取り専用のリクエストでは、読み取り専用ツールだけを公開してください。たとえば、ユーザーがチケットのステータスを尋ねているのに、使用可能なツールがコメントの追加またはチケットのクローズを行うものだけの場合、`required` によって最初のツール呼び出しでチケットが変更される可能性があります。`Agent.reset_tool_choice` は、エージェントがツールを使用した後にのみ有効になります。モデルがツールを呼び出さずに回答できる必要もある場合は、`auto` を使用してください。
+読み取り専用のリクエストには、読み取り専用のツールだけを公開してください。たとえば、ユーザーがチケットのステータスを尋ねたとき、利用可能なツールがコメントの追加やチケットのクローズを行うものしかなければ、`required` によって最初のツール呼び出しでチケットが変更される可能性があります。`Agent.reset_tool_choice` が有効になるのは、エージェントがツールを使用した後です。モデルがツールを呼び出さずに回答できるようにするには、`auto` を使用してください。
 
-OpenAI Responses のツール検索を使用する場合、名前付きツールの選択にはより多くの制限があります。`tool_choice` では単独の名前空間名や遅延専用ツールを対象にできず、`tool_choice="tool_search"` では [`ToolSearchTool`][agents.tool.ToolSearchTool] を対象にできません。そのような場合は、`auto` または `required` を推奨します。Responses 固有の制約については、[ホスト型ツール検索](tools.md#hosted-tool-search)を参照してください。
+OpenAI Responses のツール検索を使用する場合は、名前で指定できるツールにさらに制約があります。`tool_choice` では名前空間名だけを指定したり、遅延ロード専用のツールを指定したりすることはできません。また、`tool_choice="tool_search"` では [`ToolSearchTool`][agents.tool.ToolSearchTool] を指定できません。このような場合は、`auto` または `required` を使用してください。Responses 固有の制約については、[ホスト型ツール検索](tools.md#hosted-tool-search)を参照してください。
 
 ```python
 from agents import Agent, ModelSettings
@@ -316,10 +318,10 @@ agent = Agent(
 
 ## ツール使用時の動作 {#tool-use-behavior}
 
-`Agent` 設定の `tool_use_behavior` パラメーターは、ツール出力の処理方法を制御します。
+`Agent` 設定の `tool_use_behavior` パラメーターは、ツールの出力をどう扱うかを制御します。
 
-- `"run_llm_again"`：デフォルトです。ツールが実行され、LLM がその実行結果を処理して最終応答を生成します。
-- `"stop_on_first_tool"`：最初のツール呼び出しの出力が、LLM による追加処理なしで最終応答として使用されます。
+- `"run_llm_again"`: デフォルトの動作です。ツールが実行され、LLM がその結果を処理して最終応答を生成します。
+- `"stop_on_first_tool"`: LLM による追加処理は行わず、最初のツール呼び出しの出力をそのまま最終応答として使用します。
 
 ```python
 from agents import Agent
@@ -340,7 +342,7 @@ agent = Agent(
 )
 ```
 
-- `StopAtTools(stop_at_tool_names=[...])`：指定したツールのいずれかが呼び出された場合、その出力を最終応答として使用して停止します。
+- `StopAtTools(stop_at_tool_names=[...])`: 指定したツールのいずれかが呼び出された時点で実行を終了し、そのツールの出力を最終応答として使用します。
 
 ```python
 from agents import Agent
@@ -368,7 +370,7 @@ agent = Agent(
 )
 ```
 
-- `ToolsToFinalOutputFunction`：ツールの実行結果を処理し、最終出力で実行を終了するか、LLM による処理を続行するかを決定するカスタム関数です。
+- `ToolsToFinalOutputFunction`: ツールの結果を処理し、最終出力を返して実行を終了するか、LLM による処理を続けるかを判断するカスタム関数です。
 
 ```python
 from agents import Agent, FunctionToolResult, RunContextWrapper
@@ -405,4 +407,4 @@ agent = Agent(
 
 !!! note
 
-    無限ループを防ぐため、フレームワークはツール呼び出し後に `tool_choice` を自動的に「auto」にリセットします。この動作は [`agent.reset_tool_choice`][agents.agent.Agent.reset_tool_choice] で設定できます。無限ループが発生するのは、ツールの実行結果が LLM に送信され、その後 `tool_choice` によって LLM が別のツール呼び出しを生成し、この処理が延々と繰り返されるためです。
+    無限ループを防ぐため、フレームワークはツール呼び出し後に `tool_choice` を自動的に「auto」にリセットします。この動作は [`agent.reset_tool_choice`][agents.agent.Agent.reset_tool_choice] で設定できます。無限ループが発生するのは、ツールの結果が LLM に送られるたびに、`tool_choice` によって LLM が再びツールを呼び出し、この処理が延々と繰り返されるためです。

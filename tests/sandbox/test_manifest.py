@@ -227,6 +227,27 @@ def test_manifest_describe_preserves_tree_rendering_after_renderer_extract() -> 
     assert "/workspace/repo/README.md" in description
 
 
+@pytest.mark.parametrize(
+    ("mount_path", "expected"),
+    [
+        (Path("/mnt/bucket"), "/mnt/bucket"),
+        (Path("custom/bucket"), "/workspace/custom/bucket"),
+        (None, "/workspace/data/bucket"),
+    ],
+    ids=["absolute", "root-relative", "default"],
+)
+def test_manifest_describe_nested_mount(mount_path: Path | None, expected: str) -> None:
+    mount = GCSMount(
+        bucket="bucket",
+        mount_path=mount_path,
+        description="shared data",
+        mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+    )
+    manifest = Manifest(root="/workspace", entries={"data": Dir(children={"bucket": mount})})
+
+    assert f"bucket/  # {expected} — shared data" in manifest.describe(depth=2)
+
+
 def test_manifest_description_truncation_respects_short_limits() -> None:
     description = "0123456789" * 20
 

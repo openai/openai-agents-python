@@ -59,7 +59,11 @@ from ....sandbox.session.pty_types import (
     resolve_pty_write_yield_time_ms,
 )
 from ....sandbox.session.sandbox_client import BaseSandboxClient
-from ....sandbox.session.tar_workspace import shell_tar_exclude_args
+from ....sandbox.session.tar_workspace import (
+    tar_mounts_to_detach,
+    validate_workspace_tar_for_extraction,
+    workspace_tar_exclude_args,
+)
 from ....sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ....sandbox.types import ExecResult, ExposedPortEndpoint, User
 from ....sandbox.util.retry import (
@@ -72,7 +76,6 @@ from ....sandbox.util.retry import (
 from ....sandbox.util.tar_utils import (
     UnsafeTarMemberError,
     prepare_tar_bytes_for_hydration,
-    validate_tar_bytes,
 )
 from ....sandbox.workspace_paths import coerce_posix_path, posix_path_as_path, sandbox_path_str
 
@@ -659,7 +662,7 @@ class BlaxelSandboxSession(BaseSandboxSession):
     # -- workspace persistence -----------------------------------------------
 
     def _tar_exclude_args(self) -> list[str]:
-        return shell_tar_exclude_args(self._persist_workspace_skip_relpaths())
+        return workspace_tar_exclude_args(self)
 
     @retry_async(
         retry_if=lambda exc, self: (
@@ -677,7 +680,7 @@ class BlaxelSandboxSession(BaseSandboxSession):
 
         unmounted_mounts: list[tuple[Mount, Path]] = []
         unmount_error: WorkspaceArchiveReadError | None = None
-        for mount_entry, mount_path in self.state.manifest.ephemeral_mount_targets():
+        for mount_entry, mount_path in tar_mounts_to_detach(self.state.manifest):
             try:
                 await mount_entry.mount_strategy.teardown_for_snapshot(
                     mount_entry, self, mount_path
@@ -749,10 +752,11 @@ class BlaxelSandboxSession(BaseSandboxSession):
             raise WorkspaceWriteTypeError(path=Path(tar_path), actual_type=type(payload).__name__)
 
         try:
-            validate_tar_bytes(
+            if not validate_workspace_tar_for_extraction(
                 bytes(payload),
-                allow_external_symlink_targets=False,
-            )
+                protected=self._mount_relpaths_within_workspace(),
+            ):
+                return
         except UnsafeTarMemberError as e:
             raise WorkspaceArchiveWriteError(
                 path=root,

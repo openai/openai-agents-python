@@ -5,7 +5,6 @@ tracking and normalization logic for conversation-aware execution, not public-fa
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -201,7 +200,7 @@ class OpenAIServerConversationTracker:
 
     # Only a fresh, unseeded chain can establish that its original input is still available.
     handoff_input_digest: str | None = field(default=None, init=False, repr=False)
-    live_queue: bool = field(default=False, kw_only=True)
+    live_input_ids: set[str] | None = field(default=None, kw_only=True, repr=False)
     _steered_original: tuple[TResponseInputItem, ...] = field(default=(), init=False, repr=False)
     _approval_sources: dict[str, TResponseInputItem] | None = field(
         default=None, init=False, repr=False
@@ -530,6 +529,10 @@ class OpenAIServerConversationTracker:
                 input_ids = {input_id for _, input_id in candidates}
                 if None in input_ids and len(input_ids) > 1:
                     raise UserError(error)
+                # A copied subset cannot say whether to release queue capacity.
+                live = self.live_input_ids
+                if live and input_ids & live and input_ids - live:
+                    raise UserError(error)
                 partial.update(((id(item), key), fingerprint) for item, key in candidates)
             for index, source in zip(indices, candidates, strict=False):
                 sources[index] = source
@@ -570,12 +573,11 @@ class OpenAIServerConversationTracker:
             return None
         # Hooks can retain the request. Keep each item paired with the source
         # that will receive its receipt, even while the adapter waits to send.
-        snapshot = []
-        for item, matched in zip(items, self._delivery_sources(items), strict=True):
+        sources = self._delivery_sources(items)
+        snapshot = ItemHelpers.input_to_new_input_list(list(items))
+        for item, matched, detached in zip(items, sources, snapshot, strict=True):
             source, input_id = matched if matched is not None else self._delivery_source(item)
-            detached = copy.copy(item)
             self.delivered_item_sources[id(detached)] = (detached, source, input_id)
-            snapshot.append(detached)
         return snapshot
 
     def validate_approval_sources(self, items: Sequence[TResponseInputItem]) -> None:
@@ -766,7 +768,7 @@ class OpenAIServerConversationTracker:
         if (
             pending
             or self.tracking_steered_task
-            or (self.live_queue and self.prepared_tool_results)
+            or (self.live_input_ids is not None and self.prepared_tool_results)
         ):
             # A message can arrive after dispatch. Bind issued decisions before
             # hooks can edit them, even when the queue is still empty.

@@ -173,6 +173,10 @@ class InputItem(RunItemBase[TResponseInputItem]):
     input_id: str = field(default_factory=lambda: uuid4().hex)
     """A durable occurrence identifier used for exactly-once conversation tracking."""
 
+    def to_input_item(self) -> TResponseInputItem:
+        """Keep session and request buffers separate from the checked message."""
+        return deepcopy(super().to_input_item())
+
 
 @dataclass
 class MessageOutputItem(RunItemBase[ResponseOutputMessage]):
@@ -478,9 +482,12 @@ class ToolCallOutputItem(RunItemBase[Any]):
         if isinstance(self.raw_item, dict):
             payload = dict(self.raw_item)
             payload_type = payload.get("type")
-            if payload_type == "function_call_output" and isinstance(payload.get("output"), list):
-                # Request filters can edit structured output without rewriting the run item.
-                payload["output"] = deepcopy(payload["output"])
+            # Request filters can edit structured output without rewriting the run item.
+            output = payload.get("output")
+            if payload_type == "function_call_output" and isinstance(output, list):
+                payload["output"] = deepcopy(output)
+            elif payload_type == "computer_call_output" and isinstance(output, dict):
+                payload["output"] = output.copy()
             if payload_type == "shell_call_output":
                 payload = dict(payload)
                 payload.pop("status", None)

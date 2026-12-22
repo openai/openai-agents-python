@@ -368,6 +368,11 @@ class RunInputQueue:
     Call ``updates.steer(text)`` to interrupt an open request when safe. The runner checks
     new messages with input guardrails before including them in the next request.
 
+    The queue holds up to 64 messages and 64 KiB of UTF-8 text in total. Both methods
+    raise ``UserError`` before queuing or interrupting if a limit would be exceeded.
+    Live messages awaiting a model response still count while the run is active.
+    Limit each sender's rate and message size before forwarding untrusted input.
+
     A queued message can start another turn after the agent answers. End hooks and
     output guardrails can run more than once. Wait for ``Runner.run()`` to return or
     finish consuming ``result.stream_events()`` before you publish ``result.final_output``
@@ -388,11 +393,23 @@ class RunInputQueue:
     def __init__(self) -> None:
         self._messages: list[str] = []
         self._steering: asyncio.Future[None] | None = None
+        self._in_flight: list[tuple[str, TResponseInputItem]] = []
+        self._saved = 0
 
     def add_input(self, text: str) -> None:
         """Queue a user message without interrupting inference or tool execution."""
         if not isinstance(text, str):
             raise TypeError("Live input must be a string")
+        pending = self._messages + [message for message, _ in self._in_flight]
+        byte_limit = 64 * 1024
+        if (
+            len(pending) >= 64
+            or len(text) > byte_limit
+            or len(text.encode()) + sum(len(message.encode()) for message in pending) > byte_limit
+        ):
+            raise UserError(
+                "Live input is limited to 64 pending messages and 64 KiB of UTF-8 text."
+            )
         self._messages.append(text)
 
     def steer(self, text: str) -> None:
@@ -443,15 +460,11 @@ class RunInputQueue:
         self._messages = []
         return messages
 
-    def _restore(self, items: list[TResponseInputItem]) -> None:
-        # Only this queue contributes staged input to a fresh run.
-        self._messages[:0] = [
-            text for item in items if isinstance(text := item.get("content"), str)
-        ]
-
 
 @contextmanager
-def _input_queue_scope(queue: RunInputQueue | None) -> Iterator[asyncio.Future[None] | None]:
+def _input_queue_scope(
+    queue: RunInputQueue | None, *, recover: bool = False
+) -> Iterator[asyncio.Future[None] | None]:
     """Claim the queue and give the first request its steering signal."""
     if queue is None:
         yield None
@@ -462,6 +475,11 @@ def _input_queue_scope(queue: RunInputQueue | None) -> Iterator[asyncio.Future[N
     try:
         yield queue._steering
     finally:
+        if recover:
+            # A fresh, failed run has no caller-owned state. Leave saved input in the Session.
+            queue._messages[:0] = [text for text, _ in queue._in_flight[queue._saved :]]
+        queue._in_flight.clear()
+        queue._saved = 0
         queue._steering = None
 
 

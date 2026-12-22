@@ -83,7 +83,11 @@ def has_persistent_reasoning(settings: ModelSettings) -> bool:
     return _is_persistent_reasoning(settings.reasoning)
 
 
-def _requests_deadline(settings: ModelSettings | None) -> bool:
+def _requests_deadline(
+    settings: ModelSettings | None, items: str | Sequence[TResponseInputItem] = ()
+) -> bool:
+    if not isinstance(items, str) and any(_is_persistent_update(item) for item in items):
+        return True
     if settings is None:
         return False
     if has_persistent_reasoning(settings):
@@ -95,8 +99,8 @@ def _requests_deadline(settings: ModelSettings | None) -> bool:
             continue
         if _is_persistent_reasoning(body.get("reasoning")):
             return True
-        items = body.get("input")
-        if isinstance(items, (list, tuple)) and any(_is_persistent_update(item) for item in items):
+        raw = body.get("input")
+        if isinstance(raw, (list, tuple)) and any(_is_persistent_update(item) for item in raw):
             return True
     return False
 
@@ -105,18 +109,18 @@ def validate_agent_tool(
     settings: ModelSettings | None, items: str | Sequence[TResponseInputItem] = ()
 ) -> None:
     """A parent cannot receive or renew a child agent's reasoning checkpoint."""
-    if _requests_deadline(settings) or (
-        not isinstance(items, str) and any(_is_persistent_update(item) for item in items)
-    ):
+    if _requests_deadline(settings, items):
         raise _AgentToolCheckpointError(
             "Persistent reasoning requires a top-level agent. Disable it on the agent tool "
             "or run the child separately with Runner."
         )
 
 
-def reject_persistent_reasoning(settings: ModelSettings) -> None:
+def reject_persistent_reasoning(
+    settings: ModelSettings, items: str | Sequence[TResponseInputItem]
+) -> None:
     """Prevent unsupported adapters from silently running without a deadline."""
-    if has_persistent_reasoning(settings):
+    if _requests_deadline(settings, items):
         raise UserError("Persistent reasoning requires the standard OpenAI Responses API adapter.")
 
 

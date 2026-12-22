@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable, Coroutine
 from typing import Any, cast
 
 import httpx2
@@ -39,6 +40,7 @@ from agents import (
     ModelResponse,
     ModelRetrySettings,
     ModelSettings,
+    OpenAIChatCompletionsModel,
     OpenAIConversationsSession,
     OpenAIResponsesCompactionSession,
     OpenAIResponsesModel,
@@ -82,6 +84,15 @@ from tests.utils.simple_session import SimpleListSession
 
 _EXPIRY = "reasoning_deadline_exceeded"
 _NATIVE = {"experimental": {"persistent": {"deadline": "24h"}}}
+
+
+def _mock_client(
+    handler: Callable[[httpx2.Request], httpx2.Response]
+    | Callable[[httpx2.Request], Coroutine[Any, Any, httpx2.Response]],
+) -> AsyncOpenAI:
+    return AsyncOpenAI(
+        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+    )
 
 
 def _update() -> TResponseInputItem:
@@ -755,9 +766,7 @@ async def test_hosted_clock_resets_tool_choice_after_recovering_a_session_append
         requests.append(json.loads(request.content))
         return _reply(request, replies[len(requests) - 1])
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
@@ -998,9 +1007,7 @@ async def test_conversations_checks_settings_before_calling_the_model(
         model_settings=settings,
         hooks=ChangeMode() if mode.startswith(("hook", "llm_")) else None,
     )
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         session = OpenAIConversationsSession(conversation_id="conv_1", openai_client=client)
         if mode in {"disabled", "hook_off"}:
             config = (
@@ -1061,9 +1068,7 @@ async def test_rejected_renewal_preserves_the_last_turn(
     agent = Agent(
         name="Worker", model=model, tools=[record], output_guardrails=[] if server else [check]
     )
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         session = (
             None
             if server
@@ -1117,9 +1122,144 @@ async def test_rejected_renewal_preserves_the_last_turn(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("reject_first", [False, True])
+@pytest.mark.parametrize("arrival", ["held output", "session input", "server input"])
+@pytest.mark.parametrize("live", [False, True])
+async def test_resume_admits_only_the_checked_input(stream: bool, arrival: str, live: bool) -> None:
+    from agents import RunInputQueue
+
+    class Session(SimpleListSession):
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            marker = "Working" if arrival == "held output" else "Continue"
+            if marker in str(items):
+                state.add_input("Blocked")
+            await super().add_items(items)
+
+    @input_guardrail
+    def check(
+        context: RunContextWrapper[Any], agent: Agent[Any], data: Any
+    ) -> GuardrailFunctionOutput:
+        if arrival == "server input" and "Continue" in str(data):
+            state.add_input("Blocked")
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered="Blocked" in str(data))
+
+    server = arrival == "server input"
+    session = None if server else Session()
+    model = ScriptedModel(
+        [
+            ModelStep(
+                output=[get_text_message("Working")], checkpoint_reason="pause", response_id="a"
+            ),
+            ModelStep(checkpoint_reason="pause", response_id="b"),
+        ]
+    )
+    agent = Agent(
+        name="Worker",
+        model=model,
+        input_guardrails=[check],
+        output_guardrails=[] if server else [_allow_output],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    state = (
+        await Runner.run(agent, "Start", session=session, auto_previous_response_id=server)
+    ).to_state()
+    updates = RunInputQueue() if live else None
+    if arrival != "held output":
+        (updates or state).add_input("Continue")
+    result = await _run(
+        agent, state, stream, session=session, run_config=RunConfig(input_queue=updates)
+    )
+    assert "Blocked" not in str(model.calls[-1].input)
+    if session is not None:
+        assert "Blocked" not in str(await session.get_items())
+    restored = await RunState.from_string(agent, result.to_state().to_string())
+    assert restored.pending_input == [{"role": "user", "content": "Blocked"}]
+    with pytest.raises(InputGuardrailTripwireTriggered):
+        await _run(agent, restored, not stream, session=session)
+    assert len(model.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cancelled_renewal_append_is_saved_once_across_workers(stream: bool) -> None:
+    from agents import SQLiteSession
+
+    class Session(SQLiteSession):
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            if items == [_update()]:
+                state.add_input("Later")
+                asyncio.get_running_loop().call_soon(running.cancel)
+            await super().add_items(items)
+
+    model = ScriptedModel(
+        [ModelStep(checkpoint_reason="reasoning_deadline_exceeded"), [get_text_message("Done")]]
+    )
+    agent = Agent(name="Worker", model=model)
+    session = Session("cancel-renewal")
+    try:
+        state = (await Runner.run(agent, "Task", session=session, max_turns=2)).to_state()
+        state.add_input([_update()])
+        running: RunResultStreaming | asyncio.Task[RunResult]
+        if stream:
+            running = Runner.run_streamed(agent, state, session=session)
+            async for _ in running.stream_events():
+                pass
+            state = running.to_state()
+        else:
+            running = asyncio.create_task(Runner.run(agent, state, session=session))
+            with pytest.raises(asyncio.CancelledError):
+                await running
+        restored = await RunState.from_string(agent, state.to_string())
+        assert len(model.calls) == 1 and restored.has_remaining_turns
+        assert (await session.get_items()).count(_update()) == 1
+        assert restored.pending_input == [{"role": "user", "content": "Later"}]
+        result = await _run(agent, restored, not stream, session=session)
+        assert result.final_output == "Done" and len(model.calls) == 2
+        assert model.calls[-1].input.count(_update()) == 1
+        assert (await session.get_items()).count(_update()) == 1
+    finally:
+        session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_checkpoint_isolates_message_parts_before_and_after_admission(stream: bool) -> None:
+    from copy import deepcopy
+
+    class Session(SimpleListSession):
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            await super().add_items(deepcopy(items))
+            if "Allowed" in str(items):
+                cast(Any, items[0])["content"][0]["text"] = "Unchecked"
+
+    session = Session()
+    model = ScriptedModel([ModelStep(checkpoint_reason="pause")] * 3)
+    agent = Agent(name="Worker", model=model)
+    state = (await Runner.run(agent, "Start", session=session)).to_state()
+    message: TResponseInputItem = {
+        "role": "user",
+        "content": [{"type": "input_text", "text": "Allowed"}],
+    }
+    state.add_input([message])
+    saved = state.to_json()
+    restored = await RunState.from_json(agent, saved)
+    saved["pending_input"][0]["content"][0]["text"] = "Unchecked"
+    assert state.pending_input == restored.pending_input == [message]
+    admitted = (await _run(agent, restored, stream, session=session)).to_state()
+    assert model.calls[-1].input[-1] == message
+    saved = admitted.to_json()
+    restored = await RunState.from_json(agent, saved)
+    saved["generated_items"][-1]["raw_item"]["content"][0]["text"] = "Unchecked"
+    assert admitted.to_json()["generated_items"][-1]["raw_item"] == message
+    await _run(agent, restored, not stream, session=session)
+    assert model.calls[-1].input[-1] == message
+    assert (await session.get_items()).count(message) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reject_first", [None, "tripwire", "withdraw"])
 async def test_session_saves_a_held_checkpoint_once_after_resume(
-    stream: bool, reject_first: bool
+    stream: bool, reject_first: str | None
 ) -> None:
     @output_guardrail
     def check(
@@ -1151,9 +1291,16 @@ async def test_session_saves_a_held_checkpoint_once_after_resume(
         def reject(
             context: RunContextWrapper[Any], agent: Agent[Any], input: Any
         ) -> GuardrailFunctionOutput:
-            return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+            if reject_first == "withdraw":
+                state.clear_pending_input()
+                state.add_input("Replacement")
+            return GuardrailFunctionOutput(
+                output_info=None, tripwire_triggered=reject_first == "tripwire"
+            )
 
-        with pytest.raises(InputGuardrailTripwireTriggered):
+        with pytest.raises(
+            UserError if reject_first == "withdraw" else InputGuardrailTripwireTriggered
+        ):
             await _run(
                 agent,
                 state,
@@ -1164,6 +1311,7 @@ async def test_session_saves_a_held_checkpoint_once_after_resume(
         assert len(model.calls) == 1
         assert [item.get("role") for item in await session.get_items()] == ["user"]
         state = await RunState.from_string(agent, state.to_string())
+        assert state.to_json()["pending_session_write"]["held"]
     done = await _run(agent, state, not stream, session=session)
     assert done.final_output == "Done"
     assert [item.get("role") for item in await session.get_items()] == [
@@ -1298,9 +1446,7 @@ async def test_conversations_validates_current_settings_without_reordering_appro
     else:
         agent.model = "provider/worker"
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         session = (
             None
             if direct
@@ -1357,9 +1503,7 @@ async def test_conversations_allows_saved_format_echo_before_approved_tool(strea
         final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
         return _reply(request, dict(final, status="completed"))
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         agent = Agent(name="Worker", model=OpenAIResponsesModel("offline", client), tools=[check])
         paused = await _run(agent, "Check", not stream, conversation_id="conv_1")
         state = await RunState.from_string(agent, paused.to_state().to_string())
@@ -1393,9 +1537,7 @@ async def test_conversations_rejects_saved_timing_before_approved_tool(stream: b
         call["output"].insert(0, _expired()["output"][0])
         return _reply(request, call)
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
@@ -1589,9 +1731,7 @@ async def test_agent_tool_rejects_a_returned_deadline_before_running_a_tool(
     def handler(request: httpx2.Request) -> httpx2.Response:
         return _reply(request, dict(next(responses), status="completed"), split_update=split)
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         child = Agent(name="Child", model=OpenAIResponsesModel("offline", client), tools=[record])
         parent = Agent(
             name="Parent",
@@ -2089,7 +2229,14 @@ def _allow_output(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream, snapshot", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize(
-    "guarded, conflict", [(False, "truncation"), (True, "truncation"), (True, "clock")]
+    "guarded, conflict",
+    [
+        (False, "truncation"),
+        (True, "truncation"),
+        (True, "clock"),
+        (True, "adapter"),
+        (True, "renewal"),
+    ],
 )
 async def test_locally_rejected_responses_renewal_keeps_the_last_turn(
     stream: bool, snapshot: bool, guarded: bool, conflict: str
@@ -2109,9 +2256,7 @@ async def test_locally_rejected_responses_renewal_keeps_the_last_turn(
         final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
         return _reply(request, dict(final, status="completed"))
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
@@ -2125,6 +2270,12 @@ async def test_locally_rejected_responses_renewal_keeps_the_last_turn(
         config = RunConfig()
         if conflict == "truncation":
             config.model_settings = ModelSettings(truncation="auto")
+        elif conflict in {"adapter", "renewal"}:
+            config.model = OpenAIChatCompletionsModel("offline", client)
+            if conflict == "renewal":
+                # The staged update may be the worker's only deadline setting.
+                config.model_settings = ModelSettings(reasoning=Reasoning())
+            conflict = "Responses API adapter"
         else:
             agent.tools = [clock]
         retry = state
@@ -2264,9 +2415,7 @@ async def test_timed_retry_policy_cannot_spend_a_rejected_renewals_turn() -> Non
         final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
         return _reply(request, dict(final, status="completed"))
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         model = OpenAIResponsesModel("offline", client)
         agent = Agent(
             name="Worker",
@@ -2316,9 +2465,7 @@ async def test_checkpoint_keeps_strict_mcp_omissions_after_a_configuration_updat
     def handler(request: httpx2.Request) -> httpx2.Response:
         return _reply(request, next(replies))
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
@@ -2468,9 +2615,7 @@ async def test_format_update_preserves_tool_result_delivery_after_hook_failure(
         payload = call if len(requests) == 1 else done
         return _reply(request, dict(payload, status="completed"), split_update=split)
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
@@ -2640,9 +2785,7 @@ async def test_native_settings_pause_for_manual_renewal(stream: bool, stored: bo
         requests.append(json.loads(request.content))
         return _reply(request, replies[len(requests) - 1])
 
-    async with AsyncOpenAI(
-        api_key="test-key", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("test_model", client),
@@ -2770,9 +2913,7 @@ async def test_unrelated_or_unsafe_incomplete_responses_still_raise(
     async def handler(request: httpx2.Request) -> httpx2.Response:
         return _reply(request, payload)
 
-    async with AsyncOpenAI(
-        api_key="test-key", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         agent = Agent(name="Worker", model=OpenAIResponsesModel("test_model", client))
         with pytest.raises(ModelBehaviorError):
             await _run(
@@ -2880,9 +3021,7 @@ async def test_deadline_with_output_only_in_done_events(
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
         return DummyWSConnection(frames)
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
-    ) as client:
+    async with _mock_client(handle) as client:
         model: OpenAIResponsesModel
         if transport == "sse":
             model = OpenAIResponsesModel("offline", client)
@@ -2934,9 +3073,7 @@ async def test_hosted_clock_replay_respects_explicit_continuation(
                 reply["output"].append(_expired()["output"][3])
         return _reply(request, reply)
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
@@ -3012,9 +3149,7 @@ async def test_direct_responses_request_uses_native_reasoning_without_runner_too
         payload["status"] = "completed"
         return _reply(request, payload)
 
-    async with AsyncOpenAI(
-        api_key="test-key", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         await OpenAIResponsesModel("test_model", client).get_response(
             system_instructions=None,
             input="Check",
@@ -3054,9 +3189,7 @@ async def test_persistent_defaults_preserve_caller_settings(mode: str) -> None:
         return _reply(request, payload)
 
     settings = ModelSettings(**options)
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
@@ -3094,9 +3227,7 @@ async def test_deadline_after_compaction_retains_the_summary_on_resume(stream: b
         requests.append(json.loads(request.content))
         return _reply(request, [expired, final][len(requests) - 1])
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
-    ) as client:
+    async with _mock_client(handler) as client:
         settings = ModelSettings(reasoning=Reasoning.model_validate(_NATIVE), store=False)
         agent = Agent(
             name="Worker", model=OpenAIResponsesModel("offline", client), model_settings=settings
@@ -3163,9 +3294,7 @@ async def test_completed_stream_keeps_terminal_reasoning_after_tool_approval(
             headers={"content-type": "text/event-stream"},
         )
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
-    ) as client:
+    async with _mock_client(handle) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
@@ -3295,9 +3424,7 @@ async def test_deadline_with_partial_terminal_output(
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
         return DummyWSConnection(frames)
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
-    ) as client:
+    async with _mock_client(handle) as client:
         model: OpenAIResponsesModel
         if transport == "sse":
             model = OpenAIResponsesModel("offline", client)
@@ -3568,9 +3695,7 @@ async def test_persistent_tool_turn_replays_completed_items(
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
         return ws
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
-    ) as client:
+    async with _mock_client(handle) as client:
         model: OpenAIResponsesModel
         if transport == "sse":
             model = OpenAIResponsesModel("offline", client)
@@ -3670,9 +3795,7 @@ async def test_persistent_http_response_must_confirm_success(fields: dict[str, A
         response = get_response_obj([get_text_message("Unconfirmed")], "resp_failed").model_dump()
         return _reply(request, {**response, **fields})
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
-    ) as client:
+    async with _mock_client(handle) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
@@ -3711,9 +3834,7 @@ async def test_tool_hook_failure_keeps_completed_clock_exchange(stream: bool) ->
         requests.append(json.loads(request.content))
         return _reply(request, replies[len(requests) - 1])
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
-    ) as client:
+    async with _mock_client(handle) as client:
         agent = Agent(
             name="Worker",
             tools=[record],
@@ -4042,9 +4163,7 @@ async def test_compaction_format_echo_preserves_wire_keys(transport: str, mode: 
         final = get_response_obj([message], "resp_done").model_dump()
         return _reply(request, dict(final, status="completed"))
 
-    async with AsyncOpenAI(
-        api_key="offline", http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
-    ) as client:
+    async with _mock_client(handle) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
@@ -4075,3 +4194,65 @@ async def test_compaction_format_echo_preserves_wire_keys(transport: str, mode: 
     response = result.raw_responses[0]
     assert all(getattr(item, "id", None) != "cu" for item in response.output)
     assert response.to_input_items()[1] == echo
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_filtered_format_echo_still_needs_a_capable_reader() -> None:
+    echo = {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
+
+    @function_tool(needs_approval=True)
+    def check() -> str:
+        return "ok"
+
+    model = ScriptedModel([[get_function_tool_call("check", "{}", "review")]])
+    target = Agent(name="Receiver", model=model, tools=[check])
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        call = get_function_tool_call("transfer_to_receiver", "{}", "transfer")
+        response = get_response_obj([call], "resp_transfer").model_dump()
+        response["output"][:0] = [
+            {"type": "compaction", "id": "cmp", "encrypted_content": "summary"},
+            echo,
+        ]
+        return _reply(request, dict(response, status="completed"))
+
+    async with _mock_client(handler) as client:
+        agent = Agent(
+            name="Source",
+            model=OpenAIResponsesModel("offline", client),
+            handoffs=[handoff(target, input_filter=lambda data: data.clone(new_items=()))],
+        )
+        result = await Runner.run(agent, "Check")
+        assert echo not in result.to_input_list()
+        saved = result.to_state().to_json()
+        assert echo in saved["model_responses"][0]["output"]
+        assert saved["$schemaVersion"] == "1.29"
+        restored = await RunState.from_json(agent, saved)
+        assert [call.call_id for call in restored.get_interruptions()] == ["review"]
+        saved["$schemaVersion"] = "1.26"
+        saved.pop("mcp_approval_agents")
+        with pytest.raises(UserError, match="provider items require"):
+            await RunState.from_json(agent, saved)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("staged", [False, True])
+async def test_direct_chat_rejects_deadlines_before_dispatch(stream: bool, staged: bool) -> None:
+    async with _mock_client(lambda _: pytest.fail("Sent an unsupported request")) as client:
+        model = OpenAIChatCompletionsModel("offline", client)
+        settings = (
+            ModelSettings()
+            if staged
+            else ModelSettings(reasoning=Reasoning.model_validate(_NATIVE))
+        )
+        task = [dict(_update(), id="private")] if staged else "Check"
+        args = (None, task, settings, [], None, [], ModelTracing.DISABLED)
+        with pytest.raises(UserError, match="Responses API adapter") as error:
+            if stream:
+                await anext(model.stream_response(*args))
+            else:
+                await model.get_response(*args)
+        assert "private" not in str(error.value)

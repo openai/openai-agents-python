@@ -698,6 +698,7 @@ async def check_pending_input(
     tool_use_tracker: AgentToolUseTracker,
     current_span: Span[AgentSpanData] | None,
     *,
+    checked_input: list[TResponseInputItem],
     original_input: str | list[TResponseInputItem],
     hooks: RunHooks[TContext],
     should_run_agent_start_hooks: bool,
@@ -763,7 +764,8 @@ async def check_pending_input(
     while True:
         if require_live_input and not messages:
             return None
-        if not messages and not run_state._pending_input:
+        checked_input[:] = run_state._pending_input
+        if not messages and not checked_input:
             return turn
         if not require_live_input and run_state._current_step is None:
             run_state._current_step = NextStepRunAgain()
@@ -807,6 +809,9 @@ async def check_pending_input(
             run_state._current_step = NextStepRunAgain()
         for text in messages:
             run_state.add_input(text)
+            raw = run_state._pending_input[-1]
+            checked_input.append(raw)
+            queue._in_flight.append((text, raw))
         # Producers may have appended more messages during the checks.
         del queue._messages[: len(messages)]
     return turn
@@ -1414,7 +1419,7 @@ async def start_streaming(
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
                 reasoning_item_id_policy=resolved_reasoning_item_id_policy,
-                live_queue=input_queue is not None,
+                live_input_ids=set() if input_queue is not None else None,
             )
         else:
             server_conversation_tracker = None
@@ -1502,6 +1507,7 @@ async def start_streaming(
 
         pending_server_items: list[RunItem] | None = None
         pending_input_admission_items: list[InputItem] = []
+        checked_input: list[TResponseInputItem] = []
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
         def _commit_model_turn() -> None:
@@ -1517,13 +1523,16 @@ async def start_streaming(
             model_response: ModelResponse,
             processed_response: ProcessedResponse | None,
         ) -> bool:
-            if run_state is None or server_conversation_tracker is None:
+            if run_state is None:
                 return False
-            streamed_result._withheld_original = server_conversation_tracker.withheld_original()
+            if server_conversation_tracker is not None:
+                streamed_result._withheld_original = server_conversation_tracker.withheld_original()
             accepted = commit_server_response(
                 run_state=run_state,
                 tracker=server_conversation_tracker,
+                input_queue=input_queue,
                 admission_items=pending_input_admission_items,
+                checked_input=checked_input,
                 generated_items=streamed_result._model_input_items,
                 session_items=streamed_result.new_items,
                 model_response=model_response,
@@ -1738,6 +1747,7 @@ async def start_streaming(
             input_queue if after_answer or not initial_request else None,
             tool_use_tracker,
             current_span,
+            checked_input=checked_input,
             original_input=streamed_result.input,
             hooks=hooks,
             should_run_agent_start_hooks=should_run_agent_start_hooks,
@@ -2140,13 +2150,16 @@ async def start_streaming(
                 and run_state.checkpoint_reason
                 and (max_turns is None or current_turn < max_turns)
             ):
-                await resume_pending_session_write(run_state, session, wrapper=context_wrapper)
-            if run_state is not None and admit_input and run_state._pending_input:
+                await resume_pending_session_write(
+                    run_state, session, wrapper=context_wrapper, checked_input=checked_input
+                )
+            if run_state is not None and admit_input and checked_input:
                 store_setting = current_agent.model_settings.resolve(
                     run_config.model_settings
                 ).store
                 pending_input_admission_items = await admit_pending_input(
                     run_state=run_state,
+                    checked_input=checked_input,
                     agent=current_agent,
                     session=session,
                     server_conversation_tracker=server_conversation_tracker,
@@ -2154,7 +2167,7 @@ async def start_streaming(
                     wrapper=context_wrapper,
                     generated_items=streamed_result._model_input_items,
                     session_items=streamed_result.new_items,
-                    settle_live_write=input_queue is not None,
+                    input_queue=input_queue,
                 )
                 if pending_server_items is not None:
                     pending_server_items.extend(pending_input_admission_items)
@@ -3041,7 +3054,7 @@ def _prepare_delivery(
         if local_decisions is None:
             return filtered, False
         # A filter may omit a decision, but cannot change or duplicate it.
-        snapshot = [copy.copy(item) for item in filtered.input]
+        snapshot = ItemHelpers.input_to_new_input_list(filtered.input)
         if None in local_decisions or _hosted_decisions(snapshot) - local_decisions:
             raise UserError(
                 "Cannot match the hosted approval to its issued decision. Review it again."
@@ -3105,6 +3118,9 @@ def _prepare_model_attempt(
         if native and (turn_steering is not None or has_persistent_reasoning(settings)):
             defer_model_dispatch(model, on_model_dispatch)
         else:
+            # A worker can select an incompatible adapter when resuming a checkpoint.
+            if reject := getattr(type(model), "_reject_persistent_reasoning", None):
+                reject(settings, items)
             on_model_dispatch()
     return items, settings
 

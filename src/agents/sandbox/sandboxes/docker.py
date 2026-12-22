@@ -4,10 +4,10 @@ import hashlib
 import io
 import logging
 import os
-import posixpath
 import re
 import selectors
 import socket
+import ssl
 import sys
 import tarfile
 import tempfile
@@ -19,7 +19,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
-from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import Any, Final, Literal, cast
 
 import docker.errors  # type: ignore[import-untyped]
@@ -54,7 +54,7 @@ from ..errors import (
 )
 from ..files import FileEntry
 from ..manifest import Manifest
-from ..session import SandboxSession, SandboxSessionState
+from ..session import SandboxSession, SandboxSessionState, snapshot_lifecycle
 from ..session.base_sandbox_session import BaseSandboxSession
 from ..session.dependencies import Dependencies
 from ..session.manager import Instrumentation
@@ -69,7 +69,7 @@ from ..session.pty_types import (
     resolve_pty_write_yield_time_ms,
 )
 from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
-from ..session.workspace_payloads import coerce_write_payload
+from ..session.workspace_payloads import coerce_write_payload, is_seekable_decoding_payload
 from ..snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ..types import ExecResult, ExposedPortEndpoint, User
 from ..util.blocking_io import run_blocking_workspace_io
@@ -87,6 +87,7 @@ from ..util.tar_utils import (
 )
 from ..workspace_paths import (
     coerce_posix_path,
+    linux_mount_path_identity,
     posix_path_as_path,
     posix_path_for_error,
     sandbox_path_grant_host_path,
@@ -109,11 +110,32 @@ _STREAM_SPOOL_MAX_SIZE = 16 * 1024 * 1024
 _DEFERRED_CLEANUP_TIMEOUT_S = 30.0
 
 
+def _measure_decoded_stream(stream: io.IOBase) -> tuple[int, io.IOBase, io.IOBase | None]:
+    # Read through EOF so decoder errors surface before starting the upload.
+    start = stream.tell()
+    # Even a seekable gzip reader can wrap a pipe. Keep small uploads in memory.
+    with io.BytesIO() as buffer:
+        while buffer.tell() <= _STREAM_SPOOL_MAX_SIZE:
+            chunk = stream.read(min(1024 * 1024, _STREAM_SPOOL_MAX_SIZE + 1 - buffer.tell()))
+            if not chunk:
+                buffered = io.BytesIO(buffer.getvalue())
+                return buffer.tell(), buffered, buffered
+            buffer.write(chunk)
+        length = buffer.tell()
+
+    while chunk := stream.read(1024 * 1024):
+        length += len(chunk)
+    if stream.seek(start) != start:
+        raise io.UnsupportedOperation("Could not rewind decoded upload")
+    return length, stream, None
+
+
 def _measure_stream(stream: io.IOBase) -> tuple[int, io.IOBase, io.IOBase | None]:
     """Return ``(length, readable_stream, spool_to_close)`` for a length-framed write.
 
-    Seekable streams are measured in place (and rewound); ``spool_to_close`` is
-    ``None``. Non-seekable streams (e.g. an HTTP response body or pipe) are copied
+    Seekable decoders are validated in bounded reads and replayed from memory or
+    the original stream. Other seekable streams are measured in place and rewound.
+    Non-seekable streams (e.g. an HTTP response body or pipe) are copied
     into a ``SpooledTemporaryFile`` — kept in memory up to
     ``_STREAM_SPOOL_MAX_SIZE``, spilled to disk beyond it — so the byte length can
     be determined without buffering the whole payload in RAM; the spool is returned
@@ -121,6 +143,9 @@ def _measure_stream(stream: io.IOBase) -> tuple[int, io.IOBase, io.IOBase | None
 
     Callers run this on the executor thread, never the event loop.
     """
+    if is_seekable_decoding_payload(stream):
+        return _measure_decoded_stream(stream)
+
     try:
         start = stream.tell()
         stream.seek(0, io.SEEK_END)
@@ -702,10 +727,6 @@ class DockerSandboxSession(BaseSandboxSession):
         root_name = root.name or "workspace"
         staging_parent = self._archive_stage_path(name_hint="workspace")
         staging_workspace = staging_parent / root_name
-        skip_workspace_root = any(
-            mount_path == root
-            for _mount, mount_path in self.state.manifest.ephemeral_mount_targets()
-        )
 
         await self._exec_checked(
             "mkdir",
@@ -714,9 +735,7 @@ class DockerSandboxSession(BaseSandboxSession):
             error_cls=WorkspaceArchiveReadError,
             error_path=root,
         )
-        if skip_workspace_root:
-            # A mount on `/workspace` has no non-empty relative path to put in the prune set, so
-            # skip the copy entirely and preserve only an empty workspace root in the archive.
+        if skip_rel_paths:
             await self._exec_checked(
                 "mkdir",
                 "-p",
@@ -724,20 +743,13 @@ class DockerSandboxSession(BaseSandboxSession):
                 error_cls=WorkspaceArchiveReadError,
                 error_path=root,
             )
-        elif skip_rel_paths:
-            await self._exec_checked(
-                "mkdir",
-                "-p",
-                sandbox_path_str(staging_workspace),
-                error_cls=WorkspaceArchiveReadError,
-                error_path=root,
-            )
-            await self._copy_workspace_tree_pruned(
-                src_dir=root,
-                dst_dir=staging_workspace,
-                rel_dir=Path(),
-                skip_rel_paths=skip_rel_paths,
-            )
+            if Path(".") not in skip_rel_paths:
+                await self._copy_workspace_tree_pruned(
+                    src_dir=root,
+                    dst_dir=staging_workspace,
+                    rel_dir=Path(),
+                    skip_rel_paths=skip_rel_paths,
+                )
         else:
             await self._exec_checked(
                 "cp",
@@ -926,7 +938,9 @@ class DockerSandboxSession(BaseSandboxSession):
             self._resume_workspace_probe_pending = False
 
         if result.ok():
+            # Docker also recovers the command working directory outside of start().
             self._mark_workspace_root_ready_from_probe()
+            self.state.workspace_root_ready = True
 
     @staticmethod
     def _coerce_exec_user(user: str | User | None) -> str | None:
@@ -1006,23 +1020,14 @@ class DockerSandboxSession(BaseSandboxSession):
         error_path: Path,
         user: str | User | None = None,
     ) -> None:
-        # Frame the payload by length so the in-container reader terminates on a
-        # byte count rather than a stdin half-close. Docker's exec-attach stream
-        # does not carry a reliable stdin EOF over a TLS DOCKER_HOST: the
-        # ``shutdown(SHUT_WR)`` below is silently swallowed, so ``tar -x`` / ``cat``
-        # would block forever waiting for input that never ends (observed against
-        # Docker-in-Docker sidecars and remote daemons reached over TLS). Piping
-        # the real command through ``head -c <n>`` makes it stop after exactly
-        # ``<n>`` bytes, independent of transport, and keeps the deliberate
-        # avoidance of ``put_archive()`` (see ``write``) intact.
+        # Piping through head -c gives tar and cat EOF after the framed byte count.
+        # Docker cannot reliably deliver stdin EOF through a half-close over TLS.
         def _write() -> int | None:
             container_client = self._container.client
             assert container_client is not None
             api = container_client.api
 
-            # Measure/spool on this executor thread (never the event loop). A
-            # non-seekable stream is spooled to a SpooledTemporaryFile (bounded
-            # memory, then disk) rather than read whole into RAM.
+            # Measure and validate the payload on this executor thread, off the event loop.
             payload_length, read_stream, spool = _measure_stream(stream)
             try:
                 framed_cmd = [
@@ -1080,10 +1085,10 @@ class DockerSandboxSession(BaseSandboxSession):
                         remaining -= len(chunk)
 
                     try:
-                        # Named-pipe shutdown closes both directions; length framing
-                        # already terminates stdin without closing the response stream.
+                        # Named-pipe shutdown closes both directions. SSLSocket.shutdown()
+                        # discards TLS state, so recv() would miss the peer's close_notify.
                         if hasattr(raw_sock, "shutdown"):
-                            if not isinstance(raw_sock, docker_socket.NpipeSocket):
+                            if not isinstance(raw_sock, (docker_socket.NpipeSocket, ssl.SSLSocket)):
                                 raw_sock.shutdown(socket.SHUT_WR)
                         else:
                             cast(Any, sock).flush()
@@ -1702,6 +1707,7 @@ class DockerSandboxSession(BaseSandboxSession):
     )
     async def persist_workspace(self) -> io.IOBase:
         skip = self._persist_workspace_skip_relpaths()
+        skip.update(self._mount_relpaths_within_workspace())
         root = self._workspace_root_path()
         error_root = posix_path_for_error(root)
         try:
@@ -1732,8 +1738,17 @@ class DockerSandboxSession(BaseSandboxSession):
                 retryable=retryable,
             ) from e
 
-    @redact_mount_error_data
+    async def _restore_snapshot_into_workspace_on_resume(self) -> None:
+        async with snapshot_lifecycle.workspace_archive_on_resume(
+            self, clear_workspace=False
+        ) as archive:
+            await self._hydrate_workspace(archive, clear_before_extract=True)
+
     async def hydrate_workspace(self, data: io.IOBase) -> None:
+        await self._hydrate_workspace(data, clear_before_extract=False)
+
+    @redact_mount_error_data
+    async def _hydrate_workspace(self, data: io.IOBase, *, clear_before_extract: bool) -> None:
         root = self._workspace_root_path()
         error_root = posix_path_for_error(root)
         with tempfile.TemporaryFile() as archive:
@@ -1752,11 +1767,16 @@ class DockerSandboxSession(BaseSandboxSession):
 
             try:
                 archive.seek(0)
+                protected = self._mount_relpaths_within_workspace()
                 with tarfile.open(fileobj=archive, mode="r:*") as tar:
                     validate_tarfile(
                         tar,
+                        reject_rel_paths=protected,
                         allow_external_symlink_targets=False,
                     )
+                if Path(".") in protected:
+                    # Even an empty staging archive can change the mounted root's metadata.
+                    return
                 prepared = prepare_tar_for_hydration(cast(io.IOBase, archive))
             except UnsafeTarMemberError as e:
                 raise WorkspaceArchiveWriteError(
@@ -1768,6 +1788,9 @@ class DockerSandboxSession(BaseSandboxSession):
                 raise WorkspaceArchiveWriteError(path=error_root, cause=e) from e
 
             with prepared:
+                # Reject legacy archives containing mounted files before deleting live siblings.
+                if clear_before_extract:
+                    await self._clear_workspace_root_on_resume()
                 await self._exec_checked(
                     "mkdir",
                     "-p",
@@ -2224,12 +2247,6 @@ def _build_docker_volume_mounts(
     return mounts
 
 
-def _docker_mount_path_identity(path: str | PurePath) -> PurePosixPath:
-    """Compare Linux mount paths lexically, including leading-slash aliases."""
-    # POSIX normpath preserves exactly two leading slashes, but Linux treats them as one.
-    return PurePosixPath(posixpath.normpath(re.sub(r"^/+", "/", sandbox_path_str(path))))
-
-
 def _validate_docker_manifest(manifest: Manifest) -> None:
     if any(
         isinstance(entry, Mount) and isinstance(entry.mount_strategy, InContainerMountStrategy)
@@ -2242,15 +2259,15 @@ def _validate_docker_manifest(manifest: Manifest) -> None:
         )
         _mark_mount_validation_error(error)
         raise error
-    root = _docker_mount_path_identity(manifest.root)
+    root = linux_mount_path_identity(manifest.root)
     seen_targets: set[str] = set()
     explicit_targets: set[str] = set()
     volume_targets = {
-        _docker_mount_path_identity(mount_path).as_posix()
+        linux_mount_path_identity(mount_path).as_posix()
         for _artifact, mount_path in _docker_volume_mounts_for_manifest(manifest)
     }
     for grant in manifest.extra_path_grants:
-        target = _docker_mount_path_identity(grant.path)
+        target = linux_mount_path_identity(grant.path)
         target_str = target.as_posix()
         if target_str in seen_targets and (
             grant.host_path is not None or target_str in explicit_targets

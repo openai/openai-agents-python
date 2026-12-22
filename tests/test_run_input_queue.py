@@ -812,6 +812,9 @@ async def test_steering_before_dispatch_uses_the_first_turn(stream: bool, sandbo
             input_items: list[TResponseInputItem],
         ) -> None:
             starts.append(list(input_items))
+            if input_items[-1].get("content") == "Change direction":
+                with pytest.raises(UserError, match="64 KiB"):
+                    updates.steer("x" * 65536)
 
     @input_guardrail(run_in_parallel=False)
     async def check(
@@ -997,6 +1000,179 @@ async def test_updates_while_answering_preserve_order_and_guardrails(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("by_bytes", [False, True])
+async def test_full_live_queue_rejects_steering_without_interrupting(
+    stream: bool, by_bytes: bool
+) -> None:
+    updates = RunInputQueue()
+    messages = ["é" * 32767, "é"] if by_bytes else [""] * 64
+    with pytest.raises(UserError, match="64 KiB"):
+        updates.add_input("x" * 65537)
+
+    def answer(call: ModelCall) -> ModelStep:
+        for message in messages:
+            updates.add_input(message)
+        with pytest.raises(UserError, match="64"):
+            updates.steer("x")
+        return ModelStep(output=[get_text_message("Done")])
+
+    model = ScriptedModel([ModelStep.respond(answer)])
+    result = await _run(Agent(name="Worker", model=model), updates, stream, max_turns=1)
+    assert result.final_output == "Done" and len(model.calls) == 1
+    assert updates.take_pending_input() == messages
+    updates.add_input("x" * 65536)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("sent", ["live", "tool", "copy"])
+async def test_only_receipt_for_live_input_releases_capacity(stream: bool, sent: str) -> None:
+    from tests.test_run_state_pending_input import _make_after_turn_state
+
+    model, agent, state, _ = await _make_after_turn_state(auto_previous_response_id=True)
+    updates = RunInputQueue()
+    updates.add_input("Same")
+
+    @function_tool(failure_error_function=None)
+    def stage() -> str:
+        state.add_input("Same")
+        return "Staged"
+
+    class Hooks(RunHooks[Any]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[Any],
+            agent: Agent[Any],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            if len(model.calls) == 1:
+                del input_items[-1]
+            else:
+                assert input_items[-2] == input_items[-1]
+                del input_items[-1 if sent == "live" else -2]
+                if sent == "copy":
+                    input_items[-1] = input_items[-1].copy()
+                state.add_input("After admission")
+
+        async def on_llm_end(self, *args: Any) -> None:
+            if len(model.calls) == 3:
+                if sent == "tool":
+                    with pytest.raises(UserError, match="64 KiB"):
+                        updates.add_input("x" * 65536)
+                else:
+                    updates.add_input("x" * 65536)
+
+    agent.tools.append(stage)
+    model.extend(
+        [[get_function_tool_call("stage", "{}", "a")], ModelStep(checkpoint_reason="pause")]
+    )
+    if sent == "copy":
+        with pytest.raises(UserError, match="ambiguous"):
+            await _run(agent, updates, stream, state, hooks=Hooks())
+        assert len(model.calls) == 2
+        assert [i.get("content") for i in state.pending_input] == [
+            "Same",
+            "Same",
+            "After admission",
+        ]
+    else:
+        result = await _run(agent, updates, stream, state, hooks=Hooks())
+        assert [i.get("content") for i in result.to_state().pending_input] == [
+            "Same",
+            "After admission",
+        ]
+    assert updates.take_pending_input() == (["x" * 65536] if sent == "live" else [])
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stored", [False, True])
+async def test_retry_keeps_checked_message_parts(stream: bool, stored: bool) -> None:
+    from tests.test_persistent_reasoning import _mock_client, _reply
+
+    part = {"type": "input_text", "text": "Continue"}
+    sent = []
+
+    class Hooks(RunHooks[Any]):
+        async def on_llm_start(
+            self,
+            context: Any,
+            agent: Any,
+            system_prompt: Any,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            assert input_items[-1].get("content") == part["text"]
+            cast(Any, input_items[-1])["content"] = [part]
+
+    def retry(context: RetryPolicyContext) -> RetryDecision:
+        part["text"] = "Changed"
+        return RetryDecision(retry=True, delay=0)
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        sent.append(json.loads(request.content)["input"][-1]["content"][0]["text"])
+        if len(sent) == 1:
+            return httpx2.Response(429, json={"error": {"message": "Try again"}})
+        final = get_response_obj([get_text_message("Done")], "done").model_dump()
+        return _reply(request, dict(final, status="completed"))
+
+    agent = Agent(
+        name="Worker", model=ScriptedModel([ModelStep(checkpoint_reason="pause", response_id="a")])
+    )
+    state = (await Runner.run(agent, "Task", auto_previous_response_id=stored)).to_state()
+    updates = RunInputQueue()
+    updates.add_input("Continue")
+    async with _mock_client(respond) as client:
+        agent.model = OpenAIResponsesModel("offline", client.with_options(max_retries=0))
+        agent.model_settings.retry = ModelRetrySettings(max_retries=1, policy=retry)
+        result = await _run(agent, updates, stream, state, hooks=Hooks())
+    assert sent == ["Continue", "Continue"]
+    assert result.final_output == "Done" and not result.to_state().pending_input
+
+
+@pytest.mark.asyncio
+async def test_cancelling_cleanup_recovers_only_withheld_input() -> None:
+    updates = RunInputQueue()
+    updates.add_input("Hold")
+    updates.add_input("Send")
+
+    class ModelWithCleanup(ScriptedModel):
+        async def _cleanup_on_run_end(self, owner: object) -> None:
+            updates.add_input("Later")
+            task.cancel()
+
+    class Hooks(RunHooks[Any]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[Any],
+            agent: Agent[Any],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            if model.calls:
+                del input_items[0]
+
+    model = ModelWithCleanup(
+        [ModelStep(output=[get_text_message("Done")], response_id=rid) for rid in ("a", "b")]
+    )
+    task = asyncio.create_task(
+        _run(
+            Agent(name="Worker", model=model),
+            updates,
+            False,
+            auto_previous_response_id=True,
+            hooks=Hooks(),
+        )
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert model.calls[-1].input == [{"role": "user", "content": "Send"}]
+    assert updates.take_pending_input() == ["Hold", "Later"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("owner", ["local", "session", "server"])
 async def test_failed_request_preserves_unaccepted_input_in_one_place(
     stream: bool, owner: str
@@ -1011,6 +1187,8 @@ async def test_failed_request_preserves_unaccepted_input_in_one_place(
         return ModelStep(output=[get_text_message("First")], response_id="resp_first")
 
     def fail(call: ModelCall) -> ModelStep:
+        with pytest.raises(UserError, match="64 KiB"):
+            updates.add_input("x" * 65536)
         updates.add_input("Later")
         raise ConnectionError("disconnected")
 
@@ -1048,6 +1226,7 @@ async def test_hook_failure_after_acceptance_does_not_requeue_input(
     server: bool, stream: bool
 ) -> None:
     updates = RunInputQueue()
+    later = "x" * 65536  # Acceptance frees the full byte allowance before hooks run.
 
     class Hooks(RunHooks[Any]):
         async def on_llm_end(
@@ -1056,7 +1235,7 @@ async def test_hook_failure_after_acceptance_does_not_requeue_input(
             if response.response_id == "resp_first":
                 updates.add_input("Follow up")
             else:
-                updates.add_input("Later")
+                updates.add_input(later)
                 raise RuntimeError("after acceptance")
 
     model = ScriptedModel(
@@ -1083,7 +1262,7 @@ async def test_hook_failure_after_acceptance_does_not_requeue_input(
     else:
         with pytest.raises(RuntimeError, match="after acceptance"):
             await _run(agent, updates, False, hooks=Hooks(), auto_previous_response_id=server)
-    assert updates.pending_input == ["Later"]
+    assert updates.pending_input == [later]
 
 
 @pytest.mark.asyncio

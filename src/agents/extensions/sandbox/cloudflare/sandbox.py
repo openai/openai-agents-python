@@ -71,6 +71,7 @@ from ....sandbox.session.pty_types import (
     resolve_pty_write_yield_time_ms,
 )
 from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
+from ....sandbox.session.tar_workspace import validate_workspace_tar_for_extraction
 from ....sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ....sandbox.types import ExecResult, ExposedPortEndpoint, User
 from ....sandbox.util.retry import retry_async
@@ -703,11 +704,10 @@ class CloudflareSandboxSession(BaseSandboxSession):
         async def restore_workspace() -> None:
             nonlocal workspace_archive
             try:
-                await self._clear_workspace_root_on_resume()
                 workspace_archive = await self.state.snapshot.restore(
                     dependencies=self.dependencies
                 )
-                await self._hydrate_workspace_via_http(workspace_archive)
+                await self._hydrate_workspace_via_http(workspace_archive, clear_before_post=True)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1450,6 +1450,11 @@ class CloudflareSandboxSession(BaseSandboxSession):
     async def _persist_workspace_via_http(self) -> io.IOBase:
         root = self._workspace_root_path()
         skip = self._persist_workspace_skip_relpaths()
+        # The mount transaction already detached these targets. A comma in a mount
+        # name would turn a single exclusion into several unrelated workspace paths.
+        skip.difference_update(
+            path for path in self._mount_relpaths_within_workspace() if "," in path.as_posix()
+        )
         excludes_param = ",".join(
             rel.as_posix().removeprefix("./")
             for rel in sorted(skip, key=lambda rel: rel.as_posix())
@@ -1477,7 +1482,12 @@ class CloudflareSandboxSession(BaseSandboxSession):
                         },
                         retryable=_cloudflare_retryability_for_status(resp.status),
                     )
-                return io.BytesIO(self._decode_streamed_payload(await resp.read()))
+                payload = self._decode_streamed_payload(await resp.read())
+                protected = self._mount_relpaths_within_workspace()
+                if protected:
+                    # Detaching a bucket may expose older files hidden under its mountpoint.
+                    payload, _ = self._prepare_workspace_archive(payload, protected)
+                return io.BytesIO(payload)
         except WorkspaceArchiveReadError:
             raise
         except aiohttp.ClientError as e:
@@ -1485,7 +1495,19 @@ class CloudflareSandboxSession(BaseSandboxSession):
         except Exception as e:
             raise WorkspaceArchiveReadError(path=root, cause=e) from e
 
-    async def _hydrate_workspace_via_http(self, data: io.IOBase) -> None:
+    @staticmethod
+    def _prepare_workspace_archive(payload: bytes, protected: set[Path]) -> tuple[bytes, bool]:
+        validate_tar_bytes(payload, allow_external_symlink_targets=False)
+        # A detached bucket can leave a directory header, but never accept files beneath it.
+        prepared = prepare_tar_bytes_for_hydration(payload, omit_directories=protected)
+        extract = not protected or validate_workspace_tar_for_extraction(
+            prepared, protected=protected
+        )
+        return prepared, extract
+
+    async def _hydrate_workspace_via_http(
+        self, data: io.IOBase, *, clear_before_post: bool = False
+    ) -> None:
         root = self._workspace_root_path()
         raw = data.read()
         if isinstance(raw, str):
@@ -1493,12 +1515,11 @@ class CloudflareSandboxSession(BaseSandboxSession):
         if not isinstance(raw, bytes | bytearray):
             raise WorkspaceArchiveWriteError(path=root, context={"reason": "non_bytes_payload"})
 
-        payload = bytes(raw)
         try:
-            validate_tar_bytes(
-                payload,
-                allow_external_symlink_targets=False,
-            )
+            protected = self._mount_relpaths_within_workspace()
+            payload, extract = self._prepare_workspace_archive(bytes(raw), protected)
+            if not extract:
+                return
         except UnsafeTarMemberError as e:
             raise WorkspaceArchiveWriteError(
                 path=root,
@@ -1509,13 +1530,11 @@ class CloudflareSandboxSession(BaseSandboxSession):
                 },
                 cause=e,
             ) from e
-
-        # Prepare once so retries send identical bytes even for one-pass input streams.
-        try:
-            payload = prepare_tar_bytes_for_hydration(payload)
         except Exception as e:
             raise WorkspaceArchiveWriteError(path=root, cause=e) from e
 
+        if clear_before_post:
+            await self._clear_workspace_root_on_resume()
         await self._post_workspace_archive(payload)
 
     @retry_async(

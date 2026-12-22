@@ -3306,6 +3306,31 @@ def test_strict_mcp_required_container_preserves_fallback(entry):
     assert function.params_json_schema == schema
 
 
+def test_strict_mcp_limits_repeated_all_of_metadata_copies(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr("agents.strict_schema._MAX_SCHEMA_NODES", 40)
+    properties = {name: {"allOf": [{"$ref": "#/$defs/Count"}]} for name in ("a", "b", "c")}
+    examples = [1]
+    schema = {
+        "type": "object",
+        "$defs": {"Count": {"type": "integer", "examples": examples}},
+        "properties": properties,
+        "required": list(properties),
+    }
+    server = FakeMCPServer()
+    small = MCPTool(name="read", inputSchema=copy.deepcopy(schema))
+    strict = MCPUtil.to_function_tool(small, server, convert_schemas_to_strict=True)
+    assert strict.strict_json_schema
+    assert strict.params_json_schema["properties"]["a"]["examples"] == [1]
+
+    # Each copy fits on its own, but three copies of the scalar array exceed the budget.
+    examples.extend(range(2, 17))
+    tool = MCPTool(name="read", inputSchema=copy.deepcopy(schema))
+    fallback = MCPUtil.to_function_tool(tool, server, convert_schemas_to_strict=True)
+    assert not fallback.strict_json_schema
+    assert fallback.params_json_schema == schema
+    assert tool_input_schema(tool) == schema
+
+
 def test_strict_mcp_optional_null_does_not_propagate_to_reference():
     tool = MCPTool(
         name="read",
