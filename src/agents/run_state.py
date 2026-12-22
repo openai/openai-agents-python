@@ -11,6 +11,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
+from itertools import chain
 from typing import TYPE_CHECKING, Annotated, Any, Generic, Literal, cast, get_args
 from uuid import uuid4
 
@@ -1455,6 +1456,12 @@ class RunState(Generic[TContext, TAgent]):
         )
 
     def _child_checkpoints(self, *, active_only: bool) -> Iterator[RunState]:
+        for _, child in self._child_checkpoint_calls(active_only=active_only):
+            yield child
+
+    def _child_checkpoint_calls(
+        self, *, active_only: bool
+    ) -> Iterator[tuple[ToolRunFunction, RunState]]:
         """Inspect retries without detaching a result. Include retired records when saving."""
         from .agent_tool_state import has_pending_agent_tool_run, peek_agent_tool_run_result
 
@@ -1468,7 +1475,7 @@ class RunState(Generic[TContext, TAgent]):
             if not active_only and child is None and pending.interruptions:
                 child = pending.to_state()
             if isinstance(child, RunState):
-                yield child
+                yield call, child
 
     def _find_nested_approval_state(
         self,
@@ -1693,8 +1700,8 @@ class RunState(Generic[TContext, TAgent]):
             raise UserError("Cannot approve tool: RunState has no context")
         nested_approval = self._find_nested_approval_state(approval_item)
         if nested_approval is not None:
-            nested_state, nested_item = nested_approval
-            nested_state.approve(nested_item, always_approve=always_approve)
+            nested_state, _ = nested_approval
+            nested_state.approve(approval_item, always_approve=always_approve)
             return
         self._context.approve_tool(
             self._find_current_approval_item(approval_item) or approval_item,
@@ -1719,9 +1726,9 @@ class RunState(Generic[TContext, TAgent]):
             raise UserError("Cannot reject tool: RunState has no context")
         nested_approval = self._find_nested_approval_state(approval_item)
         if nested_approval is not None:
-            nested_state, nested_item = nested_approval
+            nested_state, _ = nested_approval
             nested_state.reject(
-                nested_item,
+                approval_item,
                 always_reject=always_reject,
                 rejection_message=rejection_message,
             )
@@ -3632,6 +3639,60 @@ def _build_handoffs_map(current_agent: Agent[Any]) -> dict[str, Handoff[Any, Age
     return handoffs_map
 
 
+_MISSING_APPROVAL_ISSUER = (
+    "An approval belongs to a specialist that could not be restored. Load this same "
+    "checkpoint with an approved Agent that includes the specialist and its tools. "
+    "If that specialist is no longer approved, keep the order on hold."
+)
+
+
+def _saved_questions(state: object) -> list[Any]:
+    step = state.get("current_step") if isinstance(state, Mapping) else None
+    if not isinstance(step, Mapping) or step.get("type") != "next_step_interruption":
+        return []
+    data = step.get("data")
+    questions = (data if isinstance(data, Mapping) else {}).get(
+        "interruptions", step.get("interruptions")
+    )
+    return questions if isinstance(questions, list) else []
+
+
+def _retained_approval_issuers(state: RunState, snapshot: Mapping[str, Any]) -> bool:
+    """Losing a child must not turn its outstanding approval into new local work."""
+    issued = {}
+    for action in snapshot["last_processed_response"].get("functions", ()):
+        if isinstance(action, Mapping) and (
+            questions := _saved_questions(action.get("agent_run_state"))
+        ):
+            key = tool_invocation_identity(action.get("tool_call"))
+            if key is None or key in issued:
+                return False
+            issued[key] = len(questions)
+
+    step = state._last_processed_response
+    if not issued or step is None:
+        return not issued
+    delegates = {
+        tool_invocation_identity(item.raw_item)
+        for item in chain(step.new_items, state._generated_items, state._session_items)
+        if isinstance(item, ToolCallItem)
+        and item.tool_origin is not None
+        and item.tool_origin.type == ToolOriginType.AGENT_AS_TOOL
+    }
+    for call, child in state._child_checkpoint_calls(active_only=True):
+        key = tool_invocation_identity(call.tool_call)
+        if key is None or key not in issued:
+            continue
+        if key in delegates and call.function_tool._agent_instance is None:
+            return False
+        if len(getattr(child._current_step, "interruptions", ())) != issued.pop(key):
+            return False
+
+    # Ordinary function tools can stash nested state too. Require the issuer for
+    # recorded delegation and when the parent can present a forwarded question.
+    return not issued or (not _saved_questions(snapshot) and delegates.isdisjoint(issued))
+
+
 async def _restore_pending_nested_agent_tool_runs(
     *,
     current_agent: Agent[Any],
@@ -5067,6 +5128,8 @@ async def _build_run_state_from_json(
             completed_program_call_ids=completed_program_call_ids,
             validation_error_factory=validation_error_factory,
         )
+        if not _retained_approval_issuers(state, state_json):
+            raise validation_error_factory(_MISSING_APPROVAL_ISSUER, UserError)
     else:
         state._last_processed_response = None
 
@@ -5287,17 +5350,20 @@ async def _build_run_state_from_json(
         )
         if state._current_step.response_accepted:
             state._clear_generated_items_last_processed_marker()
-        for approval_item in state._current_step.interruptions:
+        questions = state._current_step.interruptions
+        if "mcp_approval_agents" in state_json:
+            owners = state._forwarded_approvals(questions)
+        else:
+            owners = {}
+        for index, approval_item in enumerate(questions):
+            if issuer := owners.get(approval_item):
+                questions[index] = dataclasses.replace(issuer.item, raw_item=approval_item.raw_item)
+                continue
             context._mark_restored_unbound_pending_approval(approval_item)
-            if "mcp_approval_agents" in state_json and state._last_processed_response:
-                call_id = get_tool_approval_item_call_id(approval_item)
-                binding = state._last_processed_response.mcp_tool_bindings.get(call_id or "")
-                if approval_item.agent is current_agent and has_mcp_approval_policy(binding):
+            if "mcp_approval_agents" in state_json and approval_item.agent is current_agent:
+                call_id = get_tool_approval_item_call_id(approval_item) or ""
+                if context._is_pending_mcp_request(call_id):
                     context._bind_mcp_request(approval_item)
-                else:
-                    nested = state._find_nested_approval_state(approval_item)
-                    if nested is not None:
-                        approval_item._mcp_request_id = nested[1]._mcp_request_id
 
     state._current_turn_persisted_item_count = state_json.get(
         "current_turn_persisted_item_count", 0
@@ -6314,6 +6380,7 @@ def _clone_original_input(original_input: str | list[Any]) -> str | list[Any]:
 
 _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
+        _MISSING_APPROVAL_ISSUER,
         _AMBIGUOUS_MCP_REJECTION,
         "Invalid local MCP approval schema version.",
         "Invalid response metadata schema version.",
