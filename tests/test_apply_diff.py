@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from importlib import import_module
 from unittest.mock import patch
 
 import pytest
@@ -28,7 +29,7 @@ def _apply_counting_tail_reads(source: str, diff: str, tail: str) -> tuple[str, 
                 reads += 1
             return super().span(start, stop)
 
-    with patch("agents.apply_diff._SourceLines", CountingLines):
+    with patch.object(import_module("agents.apply_diff"), "_SourceLines", CountingLines):
         result = apply_diff(source, diff)
     return result, reads
 
@@ -583,3 +584,13 @@ def _assert_bounded_copies(source: str, diff: str, expected: str, marker: int) -
 
     assert apply_diff(Text(source), diff) == expected
     assert 0 < copies <= 3
+
+
+def test_eof_fallback_reuses_both_blocks_of_a_failed_match() -> None:
+    # The EOF probe starts on the last line of the middle block and fails on the next.
+    pairs = _SourceLines._BLOCK_SIZE // len("aaa\nbbb\n")
+    head = "aaa\nbbb\n" * pairs
+    tail = "aaa\n" * (2 * pairs) + "xxx\n"
+    diff = "@@\n-aaa\n-bbb\n+new\n*** End of File\n" * 32
+    expected = "new\n" * 32 + "aaa\nbbb\n" * (pairs - 32) + tail
+    _assert_bounded_copies(head + tail, diff, expected, len(head))

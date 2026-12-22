@@ -80,8 +80,8 @@ class _SourceLines:
         self._row = self._position = 0
         self._single_lines: dict[int, str] = {}
 
-        # Ambiguity checks and EOF fallback can alternate between two distant blocks.
-        @lru_cache(maxsize=2)
+        # A failed EOF match can span two blocks before falling back to a third.
+        @lru_cache(maxsize=3)
         def split_block(left: int, right: int) -> list[str]:
             return text[left:right].replace("\r\n", "\n").split("\n")
 
