@@ -54,6 +54,7 @@ If pip says a fixed wheel is already installed, check the version on each worker
 | [Ask finance about a refund](refund_review.md) | `finance_review` | `example-finance-review` | `finance_review.finance_review` |
 | [Put the amount first](index.md#install-the-receipt-formatter) | `receipt_style` | `example-receipt-style` | `receipt_style.amount_first` |
 | [Pick the turn and the instruction](#resolve-a-conflict-between-two-packages) | `turn_note` | `agents-example-turn-note` | `example_turn_note.turn_note` |
+| [Mask a pickup code](protected_replies.md) | `private_reply` | `example-private-reply` | `private_reply.mask_code` |
 
 Independent publishers can supply wheels through PyPI, a private index, or a direct download. Look for the `openai-agents-plugin` keyword in a catalog you trust. Review the publisher before you install anything. Its code will have your app's Python privileges.
 

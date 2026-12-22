@@ -9,6 +9,7 @@ Use the [matching SDK release](packages.md#find-the-matching-sdk-release). This 
 | What your app uses | What to check |
 | --- | --- |
 | A provider-hosted tool | The provider may run it before the shop can ask for review. See [which calls you can review](authoring.md#ask-for-review-of-an-unfamiliar-tool). |
+| Protected replies | Use Responses over HTTP or completed `ScriptedModel` output. [Check model and capture settings](protected_replies.md#check-your-adapter-before-enabling-protection). |
 | Supplier cleanup in `failure_error_function` or `timeout_error_function` | [Try a carrier outage before enabling finance](review_a_tool.md#will-the-supplier-release-its-locks-after-an-outage). A helper can run even if the SDK skips its error handler. |
 | A supplier's job queue | [Check what it saves](#can-i-save-a-tool-context-for-another-worker). A stale job can pay without review. |
 | Middleware that replaces `Runner.run` or `Runner.run_streamed` | [Keep the middleware enabled and leave plugins off that worker](#can-i-keep-my-security-middleware). |

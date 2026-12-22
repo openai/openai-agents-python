@@ -201,6 +201,7 @@ if __name__ == "__main__":
             inspect_agent(receipt_app, shop, installed=True)
             check("review_a_tool", source, fresh_app(Path(directory) / "finance"), source)
             check("authoring", source, receipt_app, source, "Stop a transfer or an email")
+            check("protected_replies", source, fresh_app(Path(directory) / "pickup"), source)
             check(
                 "packages",
                 source,
