@@ -5,6 +5,7 @@ import io
 import os
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -672,6 +673,34 @@ async def test_injected_session_uses_current_grants_without_rebinding_aliases(
     await configure()
     with pytest.raises(InvalidManifestPathError):
         await session.ls(added)
+
+
+async def test_recursive_removal_of_link_preserves_replacement_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agents.sandbox.sandboxes import unix_local
+
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "original").write_bytes(b"keep")
+    link = tmp_path / "link"
+    link.symlink_to(target, target_is_directory=True)
+    sentinel = link / "sentinel"
+    dispatch = unix_local.run_blocking_workspace_io
+
+    # Replace the confirmed link just before the worker runs the selected operation.
+    async def replace_at_dispatch(operation: Callable[[], None]) -> None:
+        link.unlink()
+        link.mkdir()
+        sentinel.write_bytes(b"replacement")
+        await dispatch(operation)
+
+    monkeypatch.setattr(unix_local, "run_blocking_workspace_io", replace_at_dispatch)
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await _session(tmp_path).rm("link", recursive=True)
+
+    assert sentinel.read_bytes() == b"replacement"
+    assert (target / "original").read_bytes() == b"keep"
 
 
 async def test_recursive_removal_keeps_worker_owned_until_cancelled_io_finishes(

@@ -1506,12 +1506,15 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                     )
                 return
         try:
-            if expected is not None:
-                self._files.unlink(normalized, expected)
-            elif recursive:
-                await run_blocking_workspace_io(partial(self._files.rm, normalized, recursive=True))
+            # A confirmed link must never turn into a recursive removal if its name is reused.
+            if is_link or expected is not None:
+                remove = partial(self._files.unlink, normalized, expected)
             else:
-                self._files.rm(normalized, recursive=False)
+                remove = partial(self._files.rm, normalized, recursive=recursive)
+            if recursive:
+                await run_blocking_workspace_io(remove)
+            else:
+                remove()
         except FileNotFoundError as e:
             if recursive:
                 return
