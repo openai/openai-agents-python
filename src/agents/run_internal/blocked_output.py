@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses as _dc
 import inspect
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 from typing import Any, TypeVar, cast
 
 from openai.types.responses import ResponseFunctionToolCall
@@ -22,6 +22,7 @@ from ..exceptions import (
 )
 from ..guardrail import GuardrailFunctionOutput, OutputGuardrailResult
 from ..items import (
+    HandoffCallItem,
     HandoffOutputItem,
     MCPApprovalResponseItem,
     ModelResponse,
@@ -46,6 +47,10 @@ from ..tool_guardrails import (
 from .run_steps import NextStepInterruption, ProcessedResponse
 
 OUTPUT_GUARDRAIL_BLOCKED_TOOL_OUTPUT = "Output withheld by an output guardrail."
+WITHHELD_ON_PLUGIN_ERROR = (
+    "No result is available because a plugin stopped the run. "
+    "Check what work completed before repeating this call."
+)
 
 _RESPONSE_OUTPUT_STATUSES = frozenset({"in_progress", "completed", "incomplete"})
 
@@ -525,25 +530,34 @@ def _prepare_blocked_output_snapshot(
     boundary: _CurrentResponseBoundary,
     model_response: ModelResponse | None,
     blocked_message: str,
+    entered: Container[str] = (),
 ) -> _BlockedOutputSnapshot:
     """Build an allowlist-only function call/output snapshot before changing live state."""
     current_items = list(boundary.items)
     if any(item.type == "reasoning_item" for item in current_items):
         raise AgentsException("Cannot sanitize a response containing reasoning items.")
     retained_indexes = {
-        index for index, item in enumerate(current_items) if item.type in _SIDE_EFFECT_ITEM_TYPES
+        index
+        for index, item in enumerate(current_items)
+        if item.type in _SIDE_EFFECT_ITEM_TYPES
+        or (isinstance(item, HandoffCallItem) and item.raw_item.call_id in entered)
     }
     replacements: dict[int, RunItem] = {}
     calls_by_id: dict[str, int] = {}
     outputs_by_id: dict[str, int] = {}
     for index in sorted(retained_indexes):
         item = current_items[index]
-        if isinstance(item, ToolCallItem):
+        if isinstance(item, (ToolCallItem, HandoffCallItem)):
             payload = blocked_function_call_payload(item.raw_item)
             call_id = cast(str, payload["call_id"])
             if call_id in calls_by_id:
                 raise AgentsException("Cannot sanitize duplicate function calls.")
             calls_by_id[call_id] = index
+            if isinstance(item, HandoffCallItem):
+                replacements[index] = HandoffCallItem(
+                    agent=item.agent, raw_item=ResponseFunctionToolCall.model_validate(payload)
+                )
+                continue
             replacements[index] = ToolCallItem(
                 agent=item.agent,
                 raw_item=cast(Any, payload),
@@ -898,6 +912,35 @@ def _apply_blocked_output_owner_plan(plan: _BlockedOutputOwnerPlan) -> None:
         object.__setattr__(owner, field, value)
 
 
+def _replayable_snapshot(
+    boundary: _CurrentResponseBoundary,
+    model_response: ModelResponse | None,
+    message: str,
+    entered: Container[str] = (),
+) -> _BlockedOutputSnapshot | None:
+    if boundary.proven:
+        try:
+            return _prepare_blocked_output_snapshot(boundary, model_response, message, entered)
+        except Exception:
+            pass
+    return None
+
+
+def _unvalidated_tool_receipts(
+    completed: list[RunItem],
+    model_response: ModelResponse,
+    processed: ProcessedResponse,
+    entered: Container[str],
+) -> _BlockedOutputSnapshot | None:
+    """Use the native output-guardrail redaction policy when a veto prevents validation."""
+    return _replayable_snapshot(
+        _current_response_boundary(completed, processed, None),
+        model_response,
+        WITHHELD_ON_PLUGIN_ERROR,
+        entered,
+    )
+
+
 def _retained_items_for_blocked_response(
     items: list[RunItem],
     model_response: ModelResponse | None,
@@ -915,16 +958,8 @@ def _retained_items_for_blocked_response(
         owner_starts if owner_starts is not None else _BlockedOutputOwnerStarts(),
     )
     cleanup_plan = _prepare_blocked_output_cleanup_plan(run_state, streamed_result, prefixes)
-    snapshot: _BlockedOutputSnapshot | None = None
     try:
-        if boundary.proven:
-            snapshot = _prepare_blocked_output_snapshot(
-                boundary,
-                model_response,
-                blocked_message,
-            )
-    except Exception:
-        snapshot = None
+        snapshot = _replayable_snapshot(boundary, model_response, blocked_message)
     except BaseException:
         _sever_blocked_output_replay_graph(cleanup_plan)
         raise

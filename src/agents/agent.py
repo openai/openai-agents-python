@@ -42,9 +42,12 @@ from .models.default_models import (
     get_default_model_settings,
 )
 from .models.interface import Model
+from .plugins import Plugin
 from .prompts import DynamicPromptFunction, Prompt, PromptUtil
 from .run_context import RunContextWrapper, TContext
-from .run_internal.issued_calls import agent_tool_invocation
+from .run_internal.issued_calls import agent_tool_invocation, dispatch_origin
+from .run_internal.plugin_scope import agent_tool_runner
+from .run_internal.plugins import resolve_plugins
 from .run_internal.run_cancellation import _agent_tool_run, _raise_if_stopped, _require_tool_output
 from .strict_schema import ensure_strict_json_schema
 from .tool import (
@@ -344,18 +347,8 @@ class AgentBase(Generic[TContext]):
 
 
 @dataclass
-class Agent(AgentBase, Generic[TContext]):
-    """An agent is an AI model configured with instructions, tools, guardrails, handoffs and more.
-
-    We strongly recommend passing `instructions`, which is the "system prompt" for the agent. In
-    addition, you can pass `handoff_description`, which is a human-readable description of the
-    agent, used when the agent is used inside tools/handoffs.
-
-    Agents are generic on the context type. The context is a (mutable) object you create. It is
-    passed to tool functions, handoffs, guardrails, etc.
-
-    See `AgentBase` for base parameters that are shared with `RealtimeAgent`s.
-    """
+class _AgentFields(AgentBase, Generic[TContext]):
+    """Fields shared by Agent and SandboxAgent, in their original order."""
 
     instructions: (
         str
@@ -452,6 +445,32 @@ class Agent(AgentBase, Generic[TContext]):
     """Whether to reset the tool choice to the default value after a tool has been called. Defaults
     to True. This ensures that the agent doesn't enter an infinite loop of tool usage."""
 
+
+@dataclass
+class Agent(_AgentFields[TContext]):
+    """An agent is an AI model configured with instructions, tools, guardrails, handoffs and more.
+
+    We strongly recommend passing `instructions`, which is the "system prompt" for the agent. In
+    addition, you can pass `handoff_description`, which is a human-readable description of the
+    agent, used when the agent is used inside tools/handoffs.
+
+    Agents are generic on the context type. The context is a (mutable) object you create. It is
+    passed to tool functions, handoffs, guardrails, etc.
+
+    See `AgentBase` for base parameters that are shared with `RealtimeAgent`s.
+    """
+
+    plugins: Sequence[Plugin[TContext]] = field(default=(), kw_only=True)
+    """Trusted plugins for this agent, in installation order.
+
+    The Runner snapshots this list on first use. Clone the agent to change it for a new run.
+    To resume with a different Agent, restore your snapshot with
+    `RunState.from_string(current_agent, snapshot)`.
+
+    Plugins require the SDK's original `Runner.run` and `Runner.run_streamed`.
+    See `agents.plugins` if your middleware replaces either method.
+    """
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -483,6 +502,8 @@ class Agent(AgentBase, Generic[TContext]):
                 | ToolsToFinalOutputFunction
             ) = "run_llm_again",
             reset_tool_choice: bool = True,
+            *,
+            plugins: Sequence[Plugin[TContext]] = (),
         ) -> None: ...
 
     def __post_init__(self):
@@ -499,6 +520,8 @@ class Agent(AgentBase, Generic[TContext]):
 
         if not isinstance(self.tools, list):
             raise TypeError(f"Agent tools must be a list, got {type(self.tools).__name__}")
+
+        resolve_plugins(self, "Agent.plugins", freeze=True)
 
         if not isinstance(self.mcp_servers, list):
             raise TypeError(
@@ -704,6 +727,16 @@ class Agent(AgentBase, Generic[TContext]):
         2. In handoffs, the new agent takes over the conversation. In this tool, the new agent is
            called as a tool, and the conversation is continued by the original agent.
 
+        If a shared queue invokes the tool, capture `contextvars.copy_context()`
+        when you enqueue the job. Start the job's task in that copy and forward
+        the SDK-issued tool context. Await the reply inside the wrapper.
+        Runner refuses to call the delegate's plugins in another request's
+        Python context. Earlier native callbacks, such as your input builder,
+        may already have run.
+
+        To start an independent run with its own plugins, call Runner on the
+        Agent directly.
+
         Args:
             tool_name: The name of the tool. If not provided, the agent's name will be used.
             tool_description: The description of the tool, which should indicate what it does and
@@ -796,7 +829,7 @@ class Agent(AgentBase, Generic[TContext]):
         @agent_tool_input_guardrails()
         async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
             from .result import RunResultBase
-            from .run import DEFAULT_MAX_TURNS, Runner
+            from .run import DEFAULT_MAX_TURNS
             from .tool_context import ToolContext
 
             tool_name = (
@@ -833,6 +866,8 @@ class Agent(AgentBase, Generic[TContext]):
             resolved_run_config = resolve_run_config(
                 context.run_config if isinstance(context, ToolContext) else None
             )
+            if (issuer := dispatch_origin(context)) is not None and issuer.configured:
+                issuer.live_invocation()
             parent, invocation = agent_tool_invocation(context)
             if isinstance(context, ToolContext):
                 # Use a fresh ToolContext to avoid sharing approval state with parent runs.
@@ -1008,20 +1043,25 @@ class Agent(AgentBase, Generic[TContext]):
                 # Resolve the application context on resume without losing nested approvals.
                 options: RunOptions[Any] = {
                     "context": nested_context,
-                    "run_config": resolved_run_config,
                     "max_turns": resolved_max_turns,
                     "hooks": hooks,
+                    "run_config": resolved_run_config,
+                    "error_handlers": None,
                     "previous_response_id": None
                     if resume_state is not None
                     else previous_response_id,
+                    "auto_previous_response_id": False,
                     "conversation_id": None if resume_state is not None else conversation_id,
                     "session": session,
                 }
                 if on_stream is not None:
                     stream_handler = on_stream
-                    with _agent_tool_run(context, invocation):
-                        run_result_streaming = Runner.run_streamed(
-                            starting_agent=child, input=child_input, **options
+                    with (
+                        _agent_tool_run(parent, invocation),
+                        agent_tool_runner(context, options) as (runner, kwargs),
+                    ):
+                        run_result_streaming = runner.run_streamed(
+                            starting_agent=child, input=child_input, **kwargs
                         )
                     # Keep callbacks decoupled from event consumption within a bounded backlog.
                     # Reserve one extra slot for completion, including on failure/cancellation.
@@ -1121,9 +1161,12 @@ class Agent(AgentBase, Generic[TContext]):
                         raise
                     run_result = run_result_streaming
                 else:
-                    with _agent_tool_run(context, invocation):
-                        run_result = await Runner.run(
-                            starting_agent=child, input=child_input, **options
+                    with (
+                        _agent_tool_run(parent, invocation),
+                        agent_tool_runner(context, options) as (runner, kwargs),
+                    ):
+                        run_result = await runner.run(
+                            starting_agent=child, input=child_input, **kwargs
                         )
             assert run_result is not None
             _require_tool_output()

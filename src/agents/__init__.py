@@ -27,6 +27,8 @@ from .exceptions import (
     ModelRefusalError,
     ModelTimeoutError,
     OutputGuardrailTripwireTriggered,
+    PluginConflictError,
+    PluginError,
     RunErrorDetails,
     ToolInputGuardrailTripwireTriggered,
     ToolOutputGuardrailTripwireTriggered,
@@ -95,6 +97,7 @@ from .models.openai_responses import (
     OpenAIResponsesWebSocketOptions,
     OpenAIResponsesWSModel,
 )
+from .plugins import ModelPatch, Plugin, PluginContext
 from .prompts import DynamicPromptFunction, GenerateDynamicPromptData, Prompt
 from .repl import run_demo_loop
 from .responses_websocket_session import ResponsesWebSocketSession, responses_websocket_session
@@ -385,6 +388,7 @@ __all__ = [
     "Model",
     "ModelProvider",
     "ModelTracing",
+    "ModelPatch",
     "ModelSettings",
     "ModelRetryAdvice",
     "ModelRetryAdviceRequest",
@@ -414,12 +418,16 @@ __all__ = [
     "ToolOutputGuardrailTripwireTriggered",
     "DynamicPromptFunction",
     "GenerateDynamicPromptData",
+    "Plugin",
+    "PluginContext",
     "Prompt",
     "MaxTurnsExceeded",
     "MCPToolCancellationError",
     "ModelBehaviorError",
     "ModelRefusalError",
     "ModelTimeoutError",
+    "PluginConflictError",
+    "PluginError",
     "ToolTimeoutError",
     "UserError",
     "InputGuardrail",

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import warnings
+from collections.abc import Awaitable
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -120,6 +121,8 @@ from .run_internal.model_provider_lifecycle import (
     _normalize_run_config_for_runner,
 )
 from .run_internal.oai_conversation import OpenAIServerConversationTracker
+from .run_internal.plugin_scope import claimed_delegation, runner_invocation
+from .run_internal.plugins import plugin_run, start_plugin_turn
 from .run_internal.prompt_cache_key import PromptCacheKeyResolver
 from .run_internal.resume_progress import (
     _begin_ordinary_turn,
@@ -358,20 +361,21 @@ class Runner:
         runner = DEFAULT_AGENT_RUNNER
         redacted_error: BaseException | None = None
         try:
-            return await _run_scoped(
-                runner.run,
-                starting_agent,
-                input,
-                context=context,
-                max_turns=max_turns,
-                hooks=hooks,
-                run_config=run_config,
-                error_handlers=error_handlers,
-                previous_response_id=previous_response_id,
-                auto_previous_response_id=auto_previous_response_id,
-                conversation_id=conversation_id,
-                session=session,
-            )
+            with runner_invocation():
+                return await _run_scoped(
+                    runner.run,
+                    starting_agent,
+                    input,
+                    context=context,
+                    max_turns=max_turns,
+                    hooks=hooks,
+                    run_config=run_config,
+                    error_handlers=error_handlers,
+                    previous_response_id=previous_response_id,
+                    auto_previous_response_id=auto_previous_response_id,
+                    conversation_id=conversation_id,
+                    session=session,
+                )
         except BaseException as error:
             if not _is_error_data_redacted(error):
                 raise
@@ -463,19 +467,20 @@ class Runner:
         runner = DEFAULT_AGENT_RUNNER
         redacted_error: BaseException | None = None
         try:
-            return runner.run_sync(
-                starting_agent,
-                input,
-                context=context,
-                max_turns=max_turns,
-                hooks=hooks,
-                run_config=run_config,
-                error_handlers=error_handlers,
-                previous_response_id=previous_response_id,
-                conversation_id=conversation_id,
-                session=session,
-                auto_previous_response_id=auto_previous_response_id,
-            )
+            with runner_invocation():
+                return runner.run_sync(
+                    starting_agent,
+                    input,
+                    context=context,
+                    max_turns=max_turns,
+                    hooks=hooks,
+                    run_config=run_config,
+                    error_handlers=error_handlers,
+                    previous_response_id=previous_response_id,
+                    conversation_id=conversation_id,
+                    session=session,
+                    auto_previous_response_id=auto_previous_response_id,
+                )
         except BaseException as error:
             if not _is_error_data_redacted(error):
                 raise
@@ -561,20 +566,47 @@ class Runner:
             stream events.
         """
 
-        runner = DEFAULT_AGENT_RUNNER
-        return runner.run_streamed(
-            starting_agent,
-            input,
-            context=context,
-            max_turns=max_turns,
-            hooks=hooks,
-            run_config=run_config,
-            error_handlers=error_handlers,
-            previous_response_id=previous_response_id,
-            auto_previous_response_id=auto_previous_response_id,
-            conversation_id=conversation_id,
-            session=session,
-        )
+        with runner_invocation():
+            return DEFAULT_AGENT_RUNNER.run_streamed(
+                starting_agent,
+                input,
+                context=context,
+                max_turns=max_turns,
+                hooks=hooks,
+                run_config=run_config,
+                error_handlers=error_handlers,
+                previous_response_id=previous_response_id,
+                auto_previous_response_id=auto_previous_response_id,
+                conversation_id=conversation_id,
+                session=session,
+            )
+
+
+_SDK_RUNNER_FUNCTIONS = {name: vars(Runner)[name].__func__ for name in ("run", "run_streamed")}
+
+
+class _ManagedRunner:
+    """Internal Agent-tool entry to the configured engine."""
+
+    @staticmethod
+    def run(
+        starting_agent: Agent[TContext],
+        input: str | list[TResponseInputItem] | RunState[TContext],
+        **options: Unpack[RunOptions[TContext]],
+    ) -> Awaitable[RunResult]:
+        def start() -> Awaitable[RunResult]:
+            run = DEFAULT_AGENT_RUNNER.run
+            return _run_scoped(lambda: run(starting_agent, input, **options))
+
+        return _await_data_redacted_error_boundary(start)
+
+    @staticmethod
+    def run_streamed(
+        starting_agent: Agent[TContext],
+        input: str | list[TResponseInputItem] | RunState[TContext],
+        **options: Unpack[RunOptions[TContext]],
+    ) -> RunResultStreaming:
+        return DEFAULT_AGENT_RUNNER.run_streamed(starting_agent, input, **options)
 
 
 class AgentRunner:
@@ -589,6 +621,7 @@ class AgentRunner:
         input: str | list[TResponseInputItem] | RunState[TContext],
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResult:
+        delegation = claimed_delegation()
         run_config, owns_model_provider = _normalize_run_config_for_runner(kwargs.get("run_config"))
         cast(dict[str, Any], kwargs)["run_config"] = run_config
         redacted_error: BaseException | None = None
@@ -627,16 +660,20 @@ class AgentRunner:
                         async with contextlib.AsyncExitStack() as resources:
                             return await self._run_impl(starting_agent, input, resources, **kwargs)
 
-                    with (
-                        agent_tool_configuration_run(configuration_agent),
-                        input_guardrail_tool_gate_scope(
-                            should_cancel_parallel_model_task_on_input_guardrail_trip
-                        ),
-                    ):
-                        return await _run_with_response_owner(
+                    with agent_tool_configuration_run(configuration_agent):
+                        async with plugin_run(
+                            run_config,
+                            starting_agent,
                             input if isinstance(input, RunState) else None,
-                            run_body,
-                        )
+                            delegation=delegation,
+                        ):
+                            with input_guardrail_tool_gate_scope(
+                                should_cancel_parallel_model_task_on_input_guardrail_trip
+                            ):
+                                return await _run_with_response_owner(
+                                    input if isinstance(input, RunState) else None,
+                                    run_body,
+                                )
                 except BaseException as error:
                     failed = True
                     if not _is_error_data_redacted(error):
@@ -1744,6 +1781,7 @@ class AgentRunner:
                     ):
                         run_state._current_turn_persisted_item_count = 0
 
+                    start_plugin_turn(current_turn)
                     logger.debug("Running agent %s (turn %s)", current_agent.name, current_turn)
 
                     if session_persistence_enabled:
@@ -2733,6 +2771,7 @@ class AgentRunner:
         input: str | list[TResponseInputItem] | RunState[TContext],
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResultStreaming:
+        delegation = claimed_delegation()
         context = kwargs.get("context")
         max_turns = kwargs.get("max_turns", DEFAULT_MAX_TURNS)
         hooks = cast(RunHooks[TContext], validate_run_hooks(kwargs.get("hooks")))
@@ -3002,6 +3041,13 @@ class AgentRunner:
                 )
             if sandbox_runtime.enabled:
                 sandbox_runtime.apply_result_metadata(streamed_result)
+            stream_plugins = plugin_run(
+                run_config,
+                starting_agent,
+                run_state,
+                delegation=delegation,
+                stream=streamed_result,
+            )
 
         # Kick off the actual agent loop in the background and return the streamed result object.
         @_computer_run_scope(context_wrapper, stream=streamed_result)
@@ -3017,36 +3063,39 @@ class AgentRunner:
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
                 agent_tool_configuration_run(configuration_agent),
-                input_guardrail_tool_gate_scope(),
-                track_span_usage(),
             ):
-                await start_streaming(
-                    starting_input=input_for_result,
-                    streamed_result=streamed_result,
-                    starting_agent=starting_agent,
-                    max_turns=max_turns,
-                    hooks=hooks,
-                    context_wrapper=context_wrapper,
-                    run_config=run_config,
-                    error_handlers=error_handlers,
-                    previous_response_id=previous_response_id,
-                    auto_previous_response_id=auto_previous_response_id,
-                    conversation_id=conversation_id,
-                    session=session,
-                    run_state=run_state,
-                    trace_workflow_name=trace_workflow_name,
-                    is_resumed_state=is_resumed_state,
-                    sandbox_runtime=sandbox_runtime,
-                )
+                async with stream_plugins:
+                    with (
+                        input_guardrail_tool_gate_scope(),
+                        track_span_usage(),
+                    ):
+                        await start_streaming(
+                            starting_input=input_for_result,
+                            streamed_result=streamed_result,
+                            starting_agent=starting_agent,
+                            max_turns=max_turns,
+                            hooks=hooks,
+                            context_wrapper=context_wrapper,
+                            run_config=run_config,
+                            error_handlers=error_handlers,
+                            previous_response_id=previous_response_id,
+                            auto_previous_response_id=auto_previous_response_id,
+                            conversation_id=conversation_id,
+                            session=session,
+                            run_state=run_state,
+                            trace_workflow_name=trace_workflow_name,
+                            is_resumed_state=is_resumed_state,
+                            sandbox_runtime=sandbox_runtime,
+                        )
 
         async def run_loop() -> None:
             try:
                 await run_body()
             except BaseException as error:
-                streamed_result._finalize_run_loop_failure(error)
+                streamed_result._finalize_run_loop(error)
                 raise
             else:
-                streamed_result._finalize_run_loop_failure(None)
+                streamed_result._finalize_run_loop(None)
 
         # Keep the outer task frame inside the boundary so it cannot retain run payloads.
         run_body = _stream_loop(

@@ -37,14 +37,15 @@ from ..tool import (
     ShellResult,
     resolve_computer,
 )
-from ..tool_context import ToolContext
+from ..tool_context import _IssuedToolContext
 from ..tracing import SpanError
 from ..util import _coro
 from ..util._approvals import evaluate_needs_approval_setting
 from ..util._asyncio_tasks import gather_with_cancel
 from ..util._custom_data import maybe_extract_custom_data
 from .items import apply_patch_rejection_item, shell_rejection_item
-from .run_cancellation import _raise_if_stopped, _require_tool_output
+from .plugin_scope import ToolDispatch
+from .run_cancellation import _invoke_tool_callback, _raise_if_stopped, _require_tool_output
 from .tool_execution import (
     _commit_tool_refusal,
     coerce_apply_patch_operations,
@@ -721,7 +722,7 @@ class CustomToolAction:
         if not isinstance(tool_input, str):
             raise ModelBehaviorError("Custom tool call is missing input.")
 
-        tool_context = ToolContext.from_agent_context(
+        tool_context = _IssuedToolContext.from_agent_context(
             context_wrapper,
             call_id,
             tool_name=custom_tool.name,
@@ -729,6 +730,7 @@ class CustomToolAction:
             agent=agent,
             run_config=config,
         )
+        dispatch = ToolDispatch(tool_context)
         current_item = ToolApprovalItem(
             agent=agent,
             raw_item=call.tool_call,
@@ -801,8 +803,11 @@ class CustomToolAction:
 
                 try:
                     _raise_if_stopped()
-                    result = custom_tool.on_invoke_tool(tool_context, tool_input)
-                    result = await result if inspect.isawaitable(result) else result
+                    with dispatch:
+                        result = _invoke_tool_callback(
+                            dispatch.on_entry, custom_tool.on_invoke_tool, tool_context, tool_input
+                        )
+                        result = await result if inspect.isawaitable(result) else result
                     _require_tool_output()
                     output_text = cls._normalize_output(result)
                 except Exception as exc:

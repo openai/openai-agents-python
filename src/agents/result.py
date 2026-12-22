@@ -982,7 +982,7 @@ class RunResultStreaming(RunResultBase):
         self._record_run_loop_failure(error, "input_guardrail")
         return error
 
-    def _finalize_run_loop_failure(self, error: BaseException | None) -> None:
+    def _finalize_run_loop(self, error: BaseException | None) -> None:
         # The task cannot expose cancellation through exception(). A delegated call
         # needs its actual outcome, even when it stopped during input preparation.
         if (
@@ -1002,6 +1002,10 @@ class RunResultStreaming(RunResultBase):
         )
         # A replacement error must not retain the original through this result.
         self._run_loop_failure = None
+        if not self.is_complete:
+            # Setup can fail before start_streaming has a chance to wake the reader.
+            self.is_complete = True
+            self._event_queue.put_nowait(QueueCompleteSentinel())
 
     @property
     def failure_stage(self) -> Literal["model", "input_guardrail", "output_guardrail"] | None:

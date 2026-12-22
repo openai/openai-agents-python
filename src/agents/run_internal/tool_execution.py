@@ -65,6 +65,7 @@ from ..exceptions import (
     _mark_error_data_redacted,
     _mark_tool_local_cancellation,
     _raise_data_redacted_error,
+    _reraise_plugin_error,
 )
 from ..items import (
     ItemHelpers,
@@ -94,6 +95,7 @@ from ..tool import (
     _computer_tool_uses_run_scoped_initializer,
     _consume_function_tool_default_failure,
     _invoke_function_tool_with_metadata,
+    _invoke_tool_error_formatter,
     _is_programmatic_tool_call,
     default_tool_error_function,
     get_function_tool_origin,
@@ -124,7 +126,7 @@ from .guardrails import (
     input_guardrail_rejection,
     raise_if_input_guardrail_rejected,
 )
-from .issued_calls import DispatchOrigin
+from .issued_calls import copy_dispatch_origin
 from .items import (
     REJECTION_MESSAGE,
     extract_mcp_request_id,
@@ -132,6 +134,7 @@ from .items import (
     function_rejection_item,
     function_tool_error_output,
 )
+from .plugin_scope import ToolDispatch
 from .run_cancellation import (
     _await_task_result,
     _create_callback_task,
@@ -163,6 +166,7 @@ if TYPE_CHECKING:
         ToolRunLocalShellCall,
         ToolRunShellCall,
     )
+    from .turn_resolution import _ToolOutputCommitter
 
 __all__ = [
     "maybe_reset_tool_choice",
@@ -1158,6 +1162,8 @@ def normalize_max_output_length(value: int | None) -> int | None:
 
 def format_shell_error(error: Exception | BaseException | Any) -> str:
     """Best-effort stringify of shell errors to keep tool failures readable."""
+    if isinstance(error, BaseException):
+        _reraise_plugin_error(error)
     if isinstance(error, Exception):
         message = str(error)
         return message or error.__class__.__name__
@@ -1386,25 +1392,22 @@ async def resolve_approval_rejection_message(
         else nullcontext()
     )
     with dispatch:
-        try:
-            maybe_message = formatter(
-                ToolErrorFormatterArgs(
-                    kind="approval_rejected",
-                    tool_type=tool_type,
-                    tool_name=tool_name,
-                    call_id=call_id,
-                    default_message=REJECTION_MESSAGE,
-                    run_context=context_wrapper,
-                )
-            )
-            message = await maybe_message if inspect.isawaitable(maybe_message) else maybe_message
-        except Exception as exc:
-            log_tool_action_error(
+        message = await _invoke_tool_error_formatter(
+            formatter,
+            ToolErrorFormatterArgs(
+                kind="approval_rejected",
+                tool_type=tool_type,
+                tool_name=tool_name,
+                call_id=call_id,
+                default_message=REJECTION_MESSAGE,
+                run_context=context_wrapper,
+            ),
+            log_failure=lambda exc: log_tool_action_error(
                 "Tool error formatter failed",
                 exc,
                 diagnostic_extra=functools.partial(_tool_name_diagnostic_extra, tool_name),
-            )
-            return REJECTION_MESSAGE
+            ),
+        )
 
     if message is None:
         return REJECTION_MESSAGE
@@ -1680,7 +1683,7 @@ class _FunctionToolBatchExecutor:
         isolate_parallel_failures: bool | None,
         sibling_category_failure: asyncio.Event | None,
         on_tool_error_selected: Callable[[], None] | None,
-        tool_output_committer: Callable[[RunItem], None] | None,
+        tool_output_committer: _ToolOutputCommitter | None,
         tool_input_guardrail_results: list[ToolInputGuardrailResult] | None,
         tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None,
     ) -> None:
@@ -1994,8 +1997,12 @@ class _FunctionToolBatchExecutor:
                 agent=self.public_agent,
                 run_config=self.config,
             )
-            issuer = DispatchOrigin(tool_context, raw_tool_call, self.tool_state_scope_id)
-            issuer.attach(tool_context)
+            admission = ToolDispatch(
+                tool_context,
+                self.tool_output_committer.track(task_state.tool_run)
+                if self.tool_output_committer is not None
+                else None,
+            )
             agent_hooks = self.public_agent.hooks
             if self.config.trace_include_sensitive_data:
                 span_fn.span_data.input = tool_call.arguments
@@ -2015,6 +2022,7 @@ class _FunctionToolBatchExecutor:
                     result = approval_result
                 else:
                     result = await self._execute_single_tool_body(
+                        admission=admission,
                         outer_task=outer_task,
                         task_state=task_state,
                         func_tool=func_tool,
@@ -2026,6 +2034,7 @@ class _FunctionToolBatchExecutor:
                 _mark_function_span_cancelled(span_fn)
                 raise
             except Exception as e:
+                _reraise_plugin_error(e)
                 trace_error = get_trace_tool_error(
                     trace_include_sensitive_data=self.config.trace_include_sensitive_data,
                     error_message=str(e),
@@ -2115,20 +2124,18 @@ class _FunctionToolBatchExecutor:
 
         if approval_status is None:
             if self._should_run_pre_approval_tool_input_guardrails():
-                tool_context_namespace = get_tool_call_namespace(raw_tool_call)
-                if tool_context_namespace is None:
-                    tool_context_namespace = get_tool_call_namespace(tool_call)
-                tool_context = ToolContext.from_agent_context(
+                pre_approval = _IssuedToolContext.from_agent_context(
                     self.context_wrapper,
                     tool_call.call_id,
                     tool_call=raw_tool_call,
-                    tool_namespace=tool_context_namespace,
+                    tool_namespace=tool_context.tool_namespace,
                     agent=self.public_agent,
                     run_config=self.config,
                 )
+                copy_dispatch_origin(tool_context, pre_approval)
                 rejected_message = await _execute_tool_input_guardrails(
                     func_tool=func_tool,
-                    tool_context=tool_context,
+                    tool_context=pre_approval,
                     agent=self.public_agent,
                     tool_input_guardrail_results=self.tool_input_guardrail_results,
                 )
@@ -2207,6 +2214,7 @@ class _FunctionToolBatchExecutor:
     async def _execute_single_tool_body(
         self,
         *,
+        admission: ToolDispatch,
         outer_task: asyncio.Task[Any] | None,
         task_state: _FunctionToolTaskState,
         func_tool: FunctionTool,
@@ -2256,6 +2264,7 @@ class _FunctionToolBatchExecutor:
             raise_if_input_guardrail_rejected()
             invoke_task = _create_callback_task(
                 self._invoke_tool_and_run_post_invoke(
+                    admission=admission,
                     outer_task=outer_task,
                     task_state=task_state,
                     func_tool=func_tool,
@@ -2313,6 +2322,7 @@ class _FunctionToolBatchExecutor:
     async def _invoke_tool_and_run_post_invoke(
         self,
         *,
+        admission: ToolDispatch,
         outer_task: asyncio.Task[Any] | None,
         task_state: _FunctionToolTaskState,
         func_tool: FunctionTool,
@@ -2336,13 +2346,15 @@ class _FunctionToolBatchExecutor:
                 task_state.in_post_invoke_phase = not _questions_to_offer(nested)
 
         try:
-            invocation_result = await _invoke_function_tool_with_metadata(
-                function_tool=func_tool,
-                context=tool_context,
-                arguments=tool_call.arguments,
-                producer=_tool_producer(),
-                on_timed_return=begin_settlement,
-            )
+            with admission:
+                invocation_result = await _invoke_function_tool_with_metadata(
+                    function_tool=func_tool,
+                    context=tool_context,
+                    arguments=tool_call.arguments,
+                    producer=_tool_producer(),
+                    on_timed_return=begin_settlement,
+                    on_entry=admission.on_entry,
+                )
             real_result = invocation_result.output
             bypass_output_schema = invocation_result.is_sdk_generated_error
         except asyncio.CancelledError as e:
@@ -2541,7 +2553,7 @@ async def execute_function_tool_calls(
     isolate_parallel_failures: bool | None = None,
     sibling_category_failure: asyncio.Event | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
-    tool_output_committer: Callable[[RunItem], None] | None = None,
+    tool_output_committer: _ToolOutputCommitter | None = None,
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
     tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None = None,
 ) -> tuple[

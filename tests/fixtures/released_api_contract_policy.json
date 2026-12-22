@@ -7,6 +7,24 @@
       "name": "InputItem"
     },
     {
+      "canonical_module": "agents",
+      "canonical_name": "ModelPatch",
+      "module": "agents.plugins",
+      "name": "ModelPatch"
+    },
+    {
+      "canonical_module": "agents",
+      "canonical_name": "Plugin",
+      "module": "agents.plugins",
+      "name": "Plugin"
+    },
+    {
+      "canonical_module": "agents",
+      "canonical_name": "PluginContext",
+      "module": "agents.plugins",
+      "name": "PluginContext"
+    },
+    {
       "canonical_module": "agents.testing.model",
       "canonical_name": "InvalidModelStep",
       "module": "agents.testing",
@@ -382,6 +400,10 @@
         "VercelSandboxSession": "vercel",
         "VercelSandboxSessionState": "vercel"
       }
+    },
+    "agents.plugins": {
+      "optional_bindings": {},
+      "optional_exports": {}
     },
     "agents.realtime.testing": {
       "optional_bindings": {},

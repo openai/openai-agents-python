@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Generic, Literal
@@ -27,8 +27,10 @@ from .memory.session_settings import (
 from .model_settings import ModelSettings, _coerce_model_settings, _declared_model_settings_type
 from .models.interface import Model, ModelProvider
 from .models.multi_provider import MultiProvider
+from .plugins import Plugin
 from .run_context import TContext
 from .run_error_handlers import RunErrorHandlers
+from .run_internal.plugins import resolve_plugins
 from .tracing import TracingConfig
 from .util._types import MaybeAwaitable
 
@@ -472,9 +474,10 @@ class RunConfig:
     (propagate errors), take precedence. Tools created by ``Agent.as_tool()`` and local MCP
     factories retain their existing ``failure_error_function`` policies; this callback
     does not format their exceptions. Timeouts, cancellation, and schema-backed
-    program-call failures retain their existing policies. A callback failure falls back
-    to the default message. Returned messages may enter model input, history, and traces;
-    return only application-approved details.
+    program-call failures retain their existing policies. An unhandled PluginError
+    stops the run. Other callback failures fall back to the default message.
+    Returned messages may enter model input, history and traces. Return only details
+    the app approves.
     """
 
     session_settings: SessionSettings | None = None
@@ -550,6 +553,19 @@ class RunConfig:
     be resumed.
     """
 
+    plugins: Sequence[Plugin[Any]] = field(default=(), kw_only=True)
+    """Install trusted plugins on this run, including handoffs and Agent.as_tool() calls.
+
+    Plugins require the SDK's original `Runner.run` and `Runner.run_streamed`.
+    See `agents.plugins` if your middleware replaces either method.
+
+    A specialist with its own RunConfig adds its plugins after yours. The active Agent's
+    plugins come next. The specialist's input filter runs last.
+
+    When your code calls Runner directly, supply the plugins you want on that run.
+    This also applies to Runner calls inside a tool, guardrail or plugin.
+    """
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -582,9 +598,12 @@ class RunConfig:
                 str | OutputGuardrailBlockedMessageFormatter | None
             ) = None,
             run_handoff_input_guardrails: bool = False,
+            *,
+            plugins: Sequence[Plugin[Any]] = (),
         ) -> None: ...
 
     def __post_init__(self) -> None:
+        resolve_plugins(self, "RunConfig.plugins", freeze=True)
         if not isinstance(self.run_handoff_input_guardrails, bool):
             raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):

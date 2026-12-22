@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .._config_coercion import coerce_pydantic_config
 from .._public_agent import get_public_agent
-from ..agent import Agent
+from ..agent import Agent, _AgentFields
 from ..run_context import RunContextWrapper, TContext
 from .capabilities import Capability
 from .capabilities.capabilities import Capabilities
@@ -22,19 +22,14 @@ if TYPE_CHECKING:
     from ..mcp import MCPServer
     from ..model_settings import ModelSettings
     from ..models.interface import Model
+    from ..plugins import Plugin
     from ..prompts import DynamicPromptFunction, Prompt
     from ..tool import Tool
     from ..util._types import MaybeAwaitable
 
 
 @dataclass
-class SandboxAgent(Agent[TContext]):
-    """An `Agent` with sandbox-specific configuration.
-
-    Runtime transport details such as the sandbox client, client options, and live session are
-    provided at run time through `RunConfig(sandbox=...)`, not stored on the agent itself.
-    """
-
+class _SandboxAgentFields(_AgentFields[TContext]):
     default_manifest: Manifest | None = None
     """Default sandbox manifest for new sessions created by `Runner` sandbox execution.
 
@@ -61,6 +56,17 @@ class SandboxAgent(Agent[TContext]):
     _sandbox_capability_tools: list[Tool] | None = field(
         default=None, init=False, repr=False, compare=False
     )
+
+
+# Dataclasses visit bases in reverse MRO. Collect the existing sandbox fields
+# before adding any new fields from Agent.
+@dataclass
+class SandboxAgent(Agent[TContext], _SandboxAgentFields[TContext]):
+    """An `Agent` with sandbox-specific configuration.
+
+    Runtime transport details such as the sandbox client, client options, and live session are
+    provided at run time through `RunConfig(sandbox=...)`, not stored on the agent itself.
+    """
 
     if TYPE_CHECKING:
 
@@ -104,6 +110,8 @@ class SandboxAgent(Agent[TContext]):
             ) = None,
             capabilities: Sequence[Capability] = ...,
             run_as: User | dict[str, Any] | str | None = None,
+            *,
+            plugins: Sequence[Plugin[TContext]] = (),
         ) -> None: ...
 
     async def get_all_tools(self, run_context: RunContextWrapper[TContext]) -> list[Tool]:

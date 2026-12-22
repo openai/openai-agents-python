@@ -164,6 +164,15 @@ class _Owner:
     async def wait_for_run(self, task: asyncio.Task[Any]) -> None:
         await wait_for_owned_tasks((task,))
 
+    async def join(self, task: asyncio.Task[Any]) -> None:
+        try:
+            await self.wait_for_run(task)
+        except asyncio.CancelledError:
+            await _finish_after_cancellation(task, lambda: self.cancel(object()))
+            if self.role != "stream_worker":
+                raise
+            # The stream was asked to stop. The reader still needs the actual outcome.
+
     async def drain_children(self) -> None:
         """Join the work this run scheduled before recovery or resource release."""
         while pending := self.children.keys() | self.callbacks.keys():
@@ -306,13 +315,7 @@ async def _run_in_scope(
             return error
 
     root = asyncio.create_task(run())
-    try:
-        await owner.wait_for_run(root)
-    except asyncio.CancelledError:
-        await _finish_after_cancellation(root, lambda: owner.cancel(object()))
-        if owner.role != "stream_worker":
-            raise
-        # The stream was asked to stop. The reader still needs the actual outcome.
+    await owner.join(root)
     result = await root
     if isinstance(result, BaseException):
         _reraise_redacted_task_cancellation(result)
@@ -517,7 +520,10 @@ def _recovery_stopped() -> bool:
 
 def _raise_if_stopped(*, settling_tool: bool = False) -> None:
     """Check immediately before dispatching work that can run ahead of its waiter."""
-    source = _stop_source()
+    _check_dispatch_source(_stop_source(), settling_tool=settling_tool)
+
+
+def _check_dispatch_source(source: _Owner | _Callback | None, *, settling_tool: bool) -> None:
     if source is not None and _dispatch_stopped(source, settling_tool=settling_tool):
         _deliver_stop(source)
 
@@ -819,6 +825,19 @@ class _ToolDispatch(AbstractContextManager[None]):
 
 
 _unobserved = nullcontext()
+
+
+def _invoke_tool_callback(
+    on_entry: Callable[[], None] | None,
+    callback: Callable[_P, _T],
+    /,
+    *args: _P.args,
+    **kwargs: _P.kwargs,
+) -> _T:
+    """Enter a tool or handoff after the last guard and any wait for a worker."""
+    if on_entry is not None:
+        on_entry()
+    return callback(*args, **kwargs)
 
 
 def _tool_dispatch(

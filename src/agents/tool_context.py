@@ -14,9 +14,9 @@ from .agent_tool_state import (
     record_agent_tool_resume_state,
     set_agent_tool_state_scope,
 )
-from .exceptions import UserError
+from .exceptions import PluginError, UserError
 from .run_context import RunContextWrapper, TContext, _IssuedRunContext
-from .run_internal.issued_calls import agent_tool_invocation, dispatch_origin
+from .run_internal.issued_calls import agent_tool_invocation, copy_dispatch_origin, dispatch_origin
 from .usage import Usage
 
 if TYPE_CHECKING:
@@ -209,13 +209,29 @@ class ToolContext(RunContextWrapper[TContext]):
         tool_namespace: str | None = None,
         run_config: RunConfig | dict[str, Any] | None = None,
     ) -> ToolContext:
-        """Create a tool's view of the app context.
+        """Create a tool context, preserving who issued an SDK invocation.
 
-        If you forward a Runner-issued context to an Agent tool in the same
-        process, Runner can still find its pending approval when you leave
-        out `tool_call`. The specialist receives the app data you forwarded.
-        To move an approval to a new worker, save the RunState.
+        For plugins, call this factory on ToolContext itself. A supplier can
+        forward the view to the selected invoker through an in-process queue,
+        including with dataclasses.replace. Await that work before returning.
+
+        A pickle of this view can't learn that a later delegate used a plugin.
+        A custom subclass can also lose the issuing call on replacement.
+        Either can start a fresh order on replay. If a call already needs
+        plugins, using this factory on a custom subclass raises PluginError.
+
+        To continue a paused order on another worker, save
+        result.to_state().to_string() and restore with RunState.from_string.
         """
+        factory: type[ToolContext[TContext]] = cls
+        if origin := dispatch_origin(context):
+            if cls is ToolContext:
+                factory = _IssuedToolContext
+            elif cls is not _IssuedToolContext and origin.configured:
+                raise PluginError(
+                    "A custom context subclass cannot copy this invocation's plugin policy. "
+                    "Forward the supplied context or use ToolContext.from_agent_context."
+                )
         # Grab the names of the RunContextWrapper's init=True fields
         base_values: dict[str, Any] = {
             f.name: getattr(context, f.name)
@@ -241,8 +257,6 @@ class ToolContext(RunContextWrapper[TContext]):
         if tool_run_config is None and isinstance(context, ToolContext):
             tool_run_config = context.run_config
 
-        origin = dispatch_origin(context)
-        factory = _IssuedToolContext if origin is not None and cls is ToolContext else cls
         tool_context = factory(
             tool_name=resolved_tool_name,
             tool_call_id=tool_call_id,
@@ -263,12 +277,12 @@ class ToolContext(RunContextWrapper[TContext]):
             **base_values,
         )
         context._share_tool_state_with(tool_context)
-        set_agent_tool_state_scope(tool_context, get_agent_tool_state_scope(context))
         if origin is not None:
-            origin.attach(tool_context)
+            copy_dispatch_origin(context, tool_context)
+        set_agent_tool_state_scope(tool_context, get_agent_tool_state_scope(context))
         return tool_context
 
 
 @dataclass(eq=False, init=False)
 class _IssuedToolContext(_IssuedRunContext[TContext], ToolContext[TContext]):
-    """A tool call that keeps its issuer across local context copies."""
+    """The SDK-issued view, including call metadata."""

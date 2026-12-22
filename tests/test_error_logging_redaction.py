@@ -44,6 +44,7 @@ from agents import (
     RunErrorHandlerInput,
     RunErrorHandlerResult,
     Runner,
+    RunResult,
     RunResultStreaming,
     UserError,
     function_tool,
@@ -68,8 +69,9 @@ from agents.logger import (
     log_tool_action_error as log_shared_tool_action_error,
     log_tool_action_warning,
 )
+from agents.plugins import Plugin, PluginError
 from agents.realtime import RealtimeAgent, realtime_handoff
-from agents.run import AgentRunner
+from agents.run import AgentRunner, get_default_agent_runner
 from agents.run_internal.run_cancellation import _run_with_cancellation
 from agents.run_internal.run_loop import _safe_redacted_persistence_error
 from agents.run_internal.tool_execution import (
@@ -1492,6 +1494,55 @@ async def test_scoped_sync_tool_preserves_redaction(
     _assert_secret_absent_from_agents_traceback(
         saved_error, _MODEL_OUTPUT_SECRET, require_agents_frames=False
     )
+
+
+@pytest.mark.asyncio
+async def test_stream_reports_unsupported_plugin_install_without_retaining_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(Runner, "run", staticmethod(partial(Runner.run)))
+    model = ScriptedModel([])
+    with pytest.raises(PluginError, match=r"Runner\.run\.") as failure:
+        result = Runner.run_streamed(
+            Agent(name="shop", model=model),
+            _MODEL_OUTPUT_SECRET,
+            run_config={"plugins": [Plugin(name="style", version="1")]},
+        )
+        async for _ in result.stream_events():
+            pass
+    assert not model.calls
+    _assert_secret_absent_from_agents_traceback(failure.value, _MODEL_OUTPUT_SECRET)
+
+
+@pytest.mark.asyncio
+async def test_agent_tool_validation_failure_drops_backend_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", True)
+    backend = get_default_agent_runner()
+    run = backend.run
+    issued: list[object] = []
+
+    async def courier_run(*args: Any, **kwargs: Any) -> RunResult:
+        credential = object()
+        issued.append(credential)
+        return await run(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "run", courier_run)
+    courier = Agent(
+        name="courier", output_type=_RequiredOutput, model=ScriptedModel([[get_text_message("{}")]])
+    )
+    tool = courier.as_tool("book", "Book a pickup", failure_error_function=None)
+    payload = '{"input": "Tuesday"}'
+    context = ToolContext(None, tool_name=tool.name, tool_call_id="1", tool_arguments=payload)
+
+    with pytest.raises(ModelBehaviorError) as raised:
+        await tool.on_invoke_tool(context, payload)
+
+    # A forwarding supplier can inspect the exception before an outer Runner sees it.
+    assert len(issued) == 1
+    for frame, _ in traceback.walk_tb(raised.value.__traceback__):
+        assert all(value is not issued[0] for value in frame.f_locals.values())
 
 
 @pytest.mark.asyncio
