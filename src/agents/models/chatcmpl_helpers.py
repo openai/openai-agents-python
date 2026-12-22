@@ -6,6 +6,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 from openai.types.chat.chat_completion_token_logprob import ChatCompletionTokenLogprob
+from openai.types.completion_usage import CompletionUsage
 from openai.types.responses.response_output_text import (
     Annotation as ResponseOutputTextAnnotation,
     AnnotationURLCitation,
@@ -40,6 +41,21 @@ HEADERS_OVERRIDE: ContextVar[dict[str, str] | None] = ContextVar(
 
 
 class ChatCmplHelpers:
+    @staticmethod
+    def get_total_tokens(usage: CompletionUsage) -> int:
+        # The OpenAI client parses both an omitted total and an explicit null as None.
+        if usage.total_tokens is not None:
+            return usage.total_tokens
+        fields = getattr(usage, "model_fields_set", None)
+        if (
+            fields is not None
+            and "total_tokens" not in fields
+            and isinstance(usage.prompt_tokens, int)
+            and isinstance(usage.completion_tokens, int)
+        ):
+            return usage.prompt_tokens + usage.completion_tokens
+        return 0
+
     @classmethod
     def is_openai(cls, client: AsyncOpenAI) -> bool:
         return is_official_openai_client(client)

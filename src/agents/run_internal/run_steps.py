@@ -221,6 +221,20 @@ class ProcessedResponse:
         default=None, init=False, repr=False, compare=False
     )
 
+    def _queued_calls(self) -> list[object]:
+        """Return the invocation payloads the runner checks on resume, including duplicates."""
+        return [
+            *(run.tool_call for run in self.functions),
+            *(run.tool_call for run in self.handoffs),
+            *(run.tool_call for run in self.computer_actions),
+            *(run.tool_call for run in self.custom_tool_calls),
+            *(run.tool_call for run in self.local_shell_calls),
+            *(run.tool_call for run in self.shell_calls),
+            *(run.tool_call for run in self.apply_patch_calls),
+            *(run.request_item for run in self.mcp_approval_requests),
+            *(run.tool_call for run in self.function_tools_not_found),
+        ]
+
     def _published(self) -> ProcessedResponse:
         """A newly offered approval owns an ordinary, published continuation."""
         # Retire init=False retry fields on the new checkpoint only.

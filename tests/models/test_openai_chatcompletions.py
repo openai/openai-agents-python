@@ -67,6 +67,7 @@ from agents.models._retry_runtime import provider_managed_retries_disabled
 from agents.models.chatcmpl_helpers import HEADERS_OVERRIDE, ChatCmplHelpers
 from agents.models.fake_id import FAKE_RESPONSES_ID
 from agents.tool import Tool
+from agents.usage import Usage
 from tests.testing_processor import fetch_ordered_spans
 
 
@@ -538,6 +539,102 @@ async def test_runner_normalizes_nullable_chat_usage(
     assert normalized.input_tokens_details.cached_tokens == (3 if counts is not None else 0)
     assert normalized.output_tokens_details.reasoning_tokens == (2 if counts is not None else 0)
     assert result.raw_responses[0].raw_usage == usage
+
+
+def _chat_usage_client(usage: dict[str, int | None], *, truncated: bool = False) -> AsyncOpenAI:
+    # Exercise the client's field-presence handling for both JSON and SSE.
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        content = None if truncated else "Hello"
+        reason = "length" if truncated else "stop"
+        if not json.loads(request.content).get("stream"):
+            payload = _minimal_chat_completion().model_dump()
+            payload["choices"][0]["message"]["content"] = content
+            payload["choices"][0]["finish_reason"] = reason
+            payload["usage"] = usage
+            return httpx2.Response(200, json=payload)
+
+        base = {"id": "resp-id", "created": 0, "model": "fake", "object": "chat.completion.chunk"}
+        choice = {"index": 0, "delta": {"content": content}, "finish_reason": reason}
+        chunks = [{**base, "choices": [choice]}, {**base, "choices": [], "usage": usage}]
+        body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        return httpx2.Response(
+            200, content=body + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"}
+        )
+
+    return AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://provider.example/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
+    )
+
+
+def _assert_chat_usage_total(normalized: Usage, expected: int) -> None:
+    assert normalized.requests == 1
+    assert normalized.total_tokens == expected
+    assert [entry.total_tokens for entry in normalized.request_usage_entries] == [expected]
+    spans = fetch_ordered_spans()
+    for kind in ("generation", "task"):
+        span = next(span for span in spans if span.span_data.type == kind)
+        assert span.span_data.usage is not None
+        assert span.span_data.usage["total_tokens"] == expected
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize(
+    ("stream", "usage", "expected"),
+    [
+        (False, {"prompt_tokens": 11, "completion_tokens": 7}, 18),
+        (True, {"prompt_tokens": 11, "completion_tokens": 7}, 18),
+        (True, {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": None}, 0),
+        (True, {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 0}, 0),
+        (False, {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 20}, 20),
+        (False, {"prompt_tokens": 11}, 0),
+    ],
+    ids=["json", "sse", "null", "zero", "reported", "partial"],
+)
+async def test_runner_chat_usage_total(
+    stream: bool, usage: dict[str, int | None], expected: int
+) -> None:
+    async with _chat_usage_client(usage) as client:
+        agent = Agent(
+            name="test",
+            model=OpenAIChatCompletionsModel("fake", client),
+            model_settings=ModelSettings(preserve_raw_usage=True),
+        )
+        if stream:
+            result = Runner.run_streamed(agent, "hi")
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(agent, "hi")
+
+    assert result.final_output == "Hello"
+    assert result.raw_responses[0].raw_usage == usage
+    assert result.raw_responses[0].usage.total_tokens == expected
+    normalized = result.context_wrapper.usage
+    assert (normalized.input_tokens, normalized.output_tokens) == (
+        11,
+        usage.get("completion_tokens", 0),
+    )
+    _assert_chat_usage_total(normalized, expected)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+async def test_truncated_chat_usage_without_total(stream: bool) -> None:
+    usage: dict[str, int | None] = {"prompt_tokens": 11, "completion_tokens": 7}
+    async with _chat_usage_client(usage, truncated=True) as client:
+        agent = Agent(name="test", model=OpenAIChatCompletionsModel("fake", client))
+        with pytest.raises(ModelBehaviorError, match="finish_reason='length'") as exc:
+            if stream:
+                result = Runner.run_streamed(agent, "hi")
+                async for _ in result.stream_events():
+                    pass
+            else:
+                await Runner.run(agent, "hi")
+
+    assert exc.value.run_data is not None
+    _assert_chat_usage_total(exc.value.run_data.context_wrapper.usage, 18)
 
 
 @pytest.mark.allow_call_model_methods
