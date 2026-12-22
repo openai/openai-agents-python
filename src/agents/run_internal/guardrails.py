@@ -5,18 +5,23 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from ..agent import Agent
-from ..exceptions import InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered
+from ..exceptions import (
+    InputGuardrailTripwireTriggered,
+    ModelBehaviorError,
+    OutputGuardrailTripwireTriggered,
+)
 from ..guardrail import (
     InputGuardrail,
     InputGuardrailResult,
     OutputGuardrail,
     OutputGuardrailResult,
 )
-from ..items import TResponseInputItem
+from ..items import ModelResponse, TResponseInputItem
 from ..model_settings import ModelSettings
+from ..models import _persistent_reasoning
 from ..result import RunResultStreaming
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import Span, SpanError, guardrail_span
@@ -102,6 +107,24 @@ def validate_run_settings(
         settings = settings.resolve(prepared_overrides).resolve(overrides)
     for check in gate.settings_checks:
         check(settings, items, model)
+
+
+def validate_provider_item(item: TResponseInputItem) -> None:
+    if delegated := _agent_tool_parent.get():
+        # A restored child has not entered its own tool gate yet.
+        delegated[1](None, [item], None)
+    else:
+        validate_run_settings(items=[item])
+    if _persistent_reasoning.is_persistent_update(item):
+        raise ModelBehaviorError("Only the application can renew a reasoning deadline.")
+
+
+def validate_provider_output(response: ModelResponse) -> None:
+    for output in response._ordered_output():
+        if _persistent_reasoning.is_replay_output(output):
+            validate_provider_item(
+                cast(TResponseInputItem, output.model_dump(exclude_unset=True, by_alias=True))
+            )
 
 
 async def wait_for_parent_input_guardrails() -> None:

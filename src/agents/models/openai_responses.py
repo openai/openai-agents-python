@@ -109,7 +109,7 @@ from ._persistent_reasoning import (
     configure_request,
     has_persistent_reasoning,
     is_completion,
-    require_stored_deadline,
+    require_deadline,
     response_end_turn,
 )
 from ._response_terminal import response_error_event_failure_error, response_terminal_failure_error
@@ -535,7 +535,7 @@ class OpenAIResponsesModel(Model):
     Implementation of `Model` that uses the OpenAI Responses API.
     """
 
-    _require_stored_deadline = staticmethod(require_stored_deadline)
+    _require_deadline = staticmethod(require_deadline)
 
     @staticmethod
     def persistent_reasoning_update() -> TResponseInputItem:
@@ -546,8 +546,8 @@ class OpenAIResponsesModel(Model):
         resume the state with the original turn budget. The runner checks the staged
         input with the configured input guardrails before the next request. If you
         add only this update, the guardrails receive no user message.
-        With `previous_response_id` or `auto_previous_response_id`, keep the
-        reasoning deadline in `ModelSettings` on each worker.
+        Set the deadline in `ModelSettings.reasoning` on each worker. An update
+        alone cannot enable persistent reasoning.
         """
         return {
             "type": "configuration_update",
@@ -685,7 +685,7 @@ class OpenAIResponsesModel(Model):
                     and not tracing.is_disabled()
                     and self._uses_official_openai_endpoint()
                 )
-                persistent = has_persistent_reasoning(model_settings, input)
+                persistent = has_persistent_reasoning(model_settings)
                 if on_dispatch is not None:
                     defer_model_dispatch(self, on_dispatch)
                 response = await self._fetch_response(
@@ -795,7 +795,7 @@ class OpenAIResponsesModel(Model):
                     and not tracing.is_disabled()
                     and self._uses_official_openai_endpoint()
                 )
-                persistent = has_persistent_reasoning(model_settings, input)
+                persistent = has_persistent_reasoning(model_settings)
                 streamed_output = StreamedOutput(persistent=persistent, tools=tools)
                 if on_dispatch is not None:
                     defer_model_dispatch(self, on_dispatch)
@@ -1016,7 +1016,7 @@ class OpenAIResponsesModel(Model):
             on_dispatch()
 
         if not stream:
-            persistent = has_persistent_reasoning(model_settings, input)
+            persistent = has_persistent_reasoning(model_settings)
             response = await client.responses.create(**create_kwargs)
             if persistent:
                 failed = not is_completion(response) and checkpoint_reason(response) is None
@@ -1097,12 +1097,9 @@ class OpenAIResponsesModel(Model):
         tool_choice = converted_tools.tool_choice
         converted_tools_payload = _materialize_responses_tool_params(converted_tools.tools)
         include_set: set[ResponseIncludable] = set(converted_tools.includes)
-        if has_persistent_reasoning(model_settings, input):
-            if previous_response_id:
-                self._require_stored_deadline(model_settings)
-            configure_request(
-                model_settings, conversation_id, list_input, converted_tools_payload, include_set
-            )
+        configure_request(
+            model_settings, conversation_id, list_input, converted_tools_payload, include_set
+        )
         parallel_tool_calls: bool | Omit = (
             self._non_null_or_omit(model_settings.parallel_tool_calls)
             if prompt is not None or converted_tools_payload
@@ -1480,7 +1477,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
             prompt=prompt,
         )
 
-        persistent = has_persistent_reasoning(model_settings, input)
+        persistent = has_persistent_reasoning(model_settings)
         # No await below needs the caller's settings object.
         del model_settings
         events = (
