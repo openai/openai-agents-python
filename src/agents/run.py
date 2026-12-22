@@ -676,6 +676,7 @@ class AgentRunner:
             try:
                 try:
                     if isinstance(input, RunState):
+                        input._validate_skill_access()
                         input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
                     if run_config.tracing_disabled:
                         workflow_name, trace_id, group_id, metadata, tracing = (
@@ -1366,6 +1367,8 @@ class AgentRunner:
                             output_type=output_type_name,
                         )
                         current_span.start(mark_as_current=True)
+                        if not run_config.tracing_disabled:
+                            current_agent._component_plan.trace_resolution()
 
                     if run_state is not None and run_state._current_step is not None:
                         if isinstance(run_state._current_step, NextStepInterruption):
@@ -3039,6 +3042,7 @@ class AgentRunner:
         session = kwargs.get("session")
 
         if isinstance(input, RunState):
+            input._validate_skill_access()
             input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
 
         # Synchronous setup can invoke application providers before the task starts.

@@ -1,0 +1,82 @@
+"""Apply the resolved tools, instructions and observers for one agent."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+from ..._tool_identity import (
+    get_function_tool_lookup_key_for_tool,
+    get_function_tool_qualified_name,
+)
+from ...exceptions import UserError
+from ...experimental.components import ToolEvent
+from ...tool import FunctionTool, Tool
+from ...tracing import custom_span
+from .skill_binding import SkillBinding
+
+
+@dataclass(frozen=True, kw_only=True)
+class ComponentPlan:
+    skills: SkillBinding | None
+    observers: tuple[Callable[[ToolEvent], None], ...]
+
+    selection: tuple[str, str] | None
+    plugin_count: int
+
+    # A sandbox adapter owns these session-bound tools, including the explicit empty selection.
+    sandbox_tools: tuple[Tool, ...] | None = None
+
+    def trace_resolution(self) -> None:
+        """Record a sanitized summary once per agent span, even if no tool runs."""
+        if not (self.selection or self.plugin_count or self.observers):
+            return
+        data: dict[str, object] = {
+            "plugins": self.plugin_count,
+            "observers": len(self.observers),
+        }
+        if self.selection:
+            data["skill_loader"], data["catalog"] = self.selection
+        with custom_span("component_resolution", data=data):
+            pass
+
+    def check_tools(self, tools: Sequence[Tool]) -> None:
+        if self.skills:
+            reserved = {("bare", tool.name) for tool in self.skills.tools}
+            if any(get_function_tool_lookup_key_for_tool(tool) in reserved for tool in tools):
+                raise UserError("A tool conflicts with a skill tool. Rename the application tool.")
+
+    def check_handoffs(self, names: Iterable[str]) -> None:
+        if self.skills:
+            reserved = {tool.name for tool in self.skills.tools}
+            if not reserved.isdisjoint(names):
+                raise UserError("Rename the handoff that conflicts with a direct skill tool.")
+
+    def check_workspace_names(self, names: Iterable[str]) -> None:
+        if self.skills and not self.skills.names.isdisjoint(names):
+            raise UserError("Direct and workspace skills overlap. Use distinct skill names.")
+
+    def append_instructions(self, prompt: str | None) -> str | None:
+        if not self.skills:
+            return prompt
+        self.skills.check_access()
+        return f"{prompt}\n\n{self.skills.instructions}" if prompt else self.skills.instructions
+
+    def notify(
+        self, phase: Literal["start", "end"], *, agent_name: str, tool: FunctionTool, call_id: str
+    ) -> None:
+        if not self.observers:
+            return
+        event = ToolEvent(
+            phase,
+            agent_name=agent_name,
+            tool_name=get_function_tool_qualified_name(tool) or tool.name,
+            call_id=call_id,
+        )
+        for emit in self.observers:
+            try:
+                emit(event)
+            except Exception:
+                # Optional observers cannot retry an action or expose callback exceptions.
+                continue

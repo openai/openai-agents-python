@@ -1868,6 +1868,8 @@ async def start_streaming(
                     output_type=output_type_name,
                 )
                 current_span.start(mark_as_current=True)
+                if not run_config.tracing_disabled:
+                    current_agent._component_plan.trace_resolution()
 
             if is_resumed_state and run_state is not None and run_state._current_step is not None:
                 if isinstance(run_state._current_step, NextStepInterruption):
@@ -3493,6 +3495,7 @@ async def run_single_turn_streamed(
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
+        public_agent._check_skill_access()
         items, settings = _prepare_model_attempt(
             model,
             filtered.input,
@@ -4065,6 +4068,7 @@ async def get_new_response(
 
     def get_model_response() -> Awaitable[ModelResponse]:
         nonlocal updated_effort
+        public_agent._check_skill_access()
         items, settings = _prepare_model_attempt(
             model,
             filtered.input,

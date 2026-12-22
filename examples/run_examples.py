@@ -59,6 +59,8 @@ COMMON_PATH_HINTS = (
 )
 
 DISCOVERY_EXCLUDE = {
+    # Uploading a temporary skill requires an explicit --create argument.
+    "examples/components/openai_skills.py",
     "examples/run_examples.py",
     "examples/sandbox/tutorials/data/dataroom/setup.py",
 }
@@ -517,8 +519,10 @@ def detect_tags(path: Path, source: str) -> set[str]:
     if any(keyword in lower_source for keyword in ("sounddevice", "microphone", "audioinput")):
         tags.add("audio")
 
-    if lower_parts[:3] == ["examples", "a2a", "client"] or any(
-        keyword in lower_source for keyword in ("redis", "dapr", "twilio", "playwright")
+    if (
+        lower_parts[:3] == ["examples", "a2a", "client"]
+        or lower_parts == ["examples", "components", "github_skill.py"]
+        or any(keyword in lower_source for keyword in ("redis", "dapr", "twilio", "playwright"))
     ):
         tags.add("external")
 

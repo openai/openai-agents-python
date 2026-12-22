@@ -1,0 +1,30 @@
+ferry	ferry booking	17	B71	J21	K42	P13	yes
+studio	studio reservation	6	R52	H17	N37	X33	no
+permit	street permit	14	W38	D21	A39	T63	yes
+locker	locker rental	8	U21	C52	L44	H90	no
+booth	exhibition booth booking	23	I33	L18	B62	G61	yes
+course	language course enrollment	10	Q41	F13	V34	Y82	no
+kayak	kayak rental	12	T71	Y43	D14	Q33	no
+clinic	dental appointment	3	P45	A32	E35	B82	yes
+grant	fieldwork grant application	27	I82	C21	Z13	K61	no
+parcel	parcel collection	9	R31	S18	U55	L12	yes
+hotel	hotel stay	13	H13	Q52	V77	P21	no
+coach	coach ticket	20	S27	T84	L11	W92	yes
+audition	theater audition	11	D88	R25	D14	Z43	yes
+tutor	math tutoring session	4	U49	I14	R73	S14	no
+warehouse	warehouse lease	45	L55	A21	W72	N34	yes
+flight	domestic flight	8	C57	Z12	J14	H32	no
+kitchen	shared kitchen booking	21	F12	Y71	A39	T84	yes
+school	school transfer application	16	V35	B24	S71	G49	no
+dive	diving lesson	7	H91	S24	P14	U37	no
+train	train ticket	18	L32	U17	R13	J25	yes
+bus	shuttle reservation	6	K61	C47	G53	Y39	no
+parking	parking pass	35	J42	H73	F21	R48	yes
+market	market stall rental	9	G17	E32	V35	Q12	no
+tour	museum tour	13	N38	Z75	M16	W48	yes
+cargo	air cargo shipment	24	R14	E76	N37	X91	yes
+visa	visa appointment	31	B71	Z16	T52	K44	no
+piano	piano rental	8	H21	L92	W38	P42	yes
+retreat	yoga retreat registration	15	U82	Q13	I24	Y61	no
+gallery	gallery exhibition	10	L47	C21	S68	G49	yes
+venue	wedding venue booking	52	P55	X72	D39	F23	no

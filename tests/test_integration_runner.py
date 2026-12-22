@@ -1093,3 +1093,21 @@ def test_external_opt_in_rejects_profiles_without_provider_tests(flag: str) -> N
     with pytest.raises(SystemExit) as error:
         parse_args(["--profile", "packaging", flag])
     assert error.value.code == 2
+
+
+def test_core_profile_excludes_manual_evaluations(monkeypatch: pytest.MonkeyPatch) -> None:
+    namespace = runpy.run_path(str(RUNNER))
+    main = cast(Callable[[], None], namespace["main"])
+    selections: list[str] = []
+    monkeypatch.setitem(main.__globals__, "prepare_profile_environment", lambda *a, **kw: None)
+    monkeypatch.setattr(sys, "argv", [str(RUNNER), "--profile", "core"])
+    monkeypatch.setitem(
+        main.__globals__, "build_distributions", lambda: (Path("wheel"), Path("sdist"))
+    )
+    monkeypatch.setitem(main.__globals__, "create_environment", lambda *a, **kw: "python")
+    monkeypatch.setitem(
+        main.__globals__, "run_suite", lambda *a, **kw: selections.append(kw["selection"])
+    )
+    monkeypatch.setattr(main.__globals__["shutil"], "rmtree", lambda *a, **kw: None)
+    main()
+    assert selections == ["packaging or (core and not manual)"]

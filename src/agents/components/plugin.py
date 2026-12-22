@@ -1,0 +1,137 @@
+"""Read an application-selected, trusted Agent Plugins package without executing it."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping
+from dataclasses import KW_ONLY, dataclass, field, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from .._config_coercion import coerce_dataclass_config
+from ..exceptions import UserError
+from .internal import plugin_manifest
+from .internal.archive import read_zip
+from .internal.plugin_mcp import bind_servers
+from .skill import Skill
+
+if TYPE_CHECKING:
+    from ..mcp import MCPServerStreamableHttp
+    from .sources import GitSource
+
+__all__ = ["Plugin"]
+
+
+@dataclass(frozen=True)
+class Plugin:
+    """A snapshot of trusted skills and application-owned, connected MCP clients.
+
+    Inspect 'skipped' before use if any entry is required. The application owns all
+    connection setup, credentials, approvals and cleanup.
+    """
+
+    name: str
+    _: KW_ONLY
+    skills: tuple[Skill, ...] = ()
+    servers: tuple[MCPServerStreamableHttp, ...] = field(default=(), repr=False)
+    skipped: tuple[str, ...] = ()
+
+    revision: str | None = field(default=None, repr=False)
+
+    @property
+    def sha256(self) -> str:
+        """Digest the effective skill catalog independently of archive compression and clients."""
+        rows = sorted(
+            (s.name, s.description, s.sha256 or "", s._binding or "") for s in self.skills
+        )
+        return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+    def __post_init__(self) -> None:
+        if not plugin_manifest.valid_name(self.name):
+            raise UserError("Invalid plugin name.")
+        if self.revision is not None and (
+            not isinstance(self.revision, str) or not self.revision.strip()
+        ):
+            raise UserError("A plugin revision must be a nonempty string.")
+        skills = []
+        for item in self.skills:
+            skill = coerce_dataclass_config(item, Skill, parameter_name="plugin.skills[]")
+            skills.append(skill if skill.source == self.name else replace(skill, source=self.name))
+        object.__setattr__(self, "skills", tuple(skills))
+        object.__setattr__(self, "servers", tuple(self.servers))
+        object.__setattr__(self, "skipped", tuple(self.skipped))
+
+    @classmethod
+    async def from_git(
+        cls,
+        git: GitSource,
+        *,
+        ref: str,
+        subpath: str = "",
+        servers: Mapping[str, MCPServerStreamableHttp] | None = None,
+        alias: str | None = None,
+    ) -> Plugin:
+        """Import the selected package at a concrete Git commit."""
+        sha, data = await git.archive(ref, subpath=subpath)
+        return cls.from_zip(data, servers=servers, alias=alias, revision=sha)
+
+    @classmethod
+    def from_zip(
+        cls,
+        data: bytes,
+        *,
+        subpath: str | None = None,
+        expected_sha256: str | None = None,
+        servers: Mapping[str, MCPServerStreamableHttp] | None = None,
+        alias: str | None = None,
+        revision: str | None = None,
+    ) -> Plugin:
+        """Inspect an in-memory bundle. The optional digest covers the original ZIP bytes."""
+        files = read_zip(
+            data, marker="plugin.json", subpath=subpath, expected_sha256=expected_sha256
+        )
+        skipped: list[str] = []
+        name = plugin_manifest.manifest_name(files["plugin.json"], skipped=skipped)
+        if alias is not None:
+            name = alias
+        entries = {key.partition("/")[0] for key in files}
+        skills = plugin_manifest.load_archive_skills(
+            files, name=name, revision=revision, skipped=skipped
+        )
+        bound = (
+            bind_servers(files.get("mcp.json", b""), servers=servers or {}, skipped=skipped)
+            if "mcp.json" in entries
+            else ()
+        )
+        if "hooks.json" in entries:
+            skipped.append("Executable hooks are unsupported.")
+        return cls(name, skills=skills, servers=bound, skipped=tuple(skipped), revision=revision)
+
+    @classmethod
+    def from_directory(
+        cls,
+        directory: str | Path,
+        *,
+        servers: Mapping[str, MCPServerStreamableHttp] | None = None,
+        alias: str | None = None,
+    ) -> Plugin:
+        """Inspect a trusted, stable local directory. Never connect or run package commands.
+
+        Use an alias to distinguish packages with the same name. Symlink entries are
+        unsupported. Only plain HTTPS Streamable HTTP declarations can bind by exact URL.
+        """
+        root = Path(directory).resolve()
+        skipped: list[str] = []
+        name = plugin_manifest.manifest_name(root / "plugin.json", skipped=skipped)
+        if alias is not None:
+            name = alias
+        skills = plugin_manifest.load_directory_skills(
+            root / "skills", source=name, skipped=skipped
+        )
+        bound = bind_servers(root / "mcp.json", servers=servers or {}, skipped=skipped)
+        # TODO: Support hooks only after defining permissions and lifecycle for every hook phase.
+        hooks = root / "hooks.json"
+        if hooks.is_symlink() or hooks.exists():
+            skipped.append("Executable hooks are unsupported.")
+        return cls(name, skills=skills, servers=bound, skipped=tuple(skipped))

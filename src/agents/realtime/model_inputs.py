@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, TypeAlias
 
@@ -89,6 +90,17 @@ class RealtimeModelSendToolOutput:
 
     start_response: bool
     """Whether to start a response."""
+
+
+# True allows the send, False withdraws it, and an unsettled update requires a fresh check.
+_ResponseGate: TypeAlias = Callable[[], bool | Awaitable[object]]
+
+
+@dataclass
+class _SkillToolOutput(RealtimeModelSendToolOutput):
+    """Recheck the session snapshot when a voice response waits behind another turn."""
+
+    response_gate: _ResponseGate
 
 
 @dataclass

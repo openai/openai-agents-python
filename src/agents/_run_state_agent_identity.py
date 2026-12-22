@@ -11,7 +11,11 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from ._tool_identity import get_function_tool_namespace, get_function_tool_qualified_name
+from ._tool_identity import (
+    get_function_tool_lookup_key_for_tool,
+    get_function_tool_namespace,
+    get_function_tool_qualified_name,
+)
 from .agent import Agent
 from .handoffs import Handoff
 from .logger import logger
@@ -40,68 +44,127 @@ def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
         seen_agent_ids.add(current_id)
         yield current
 
-        for handoff_item in current.handoffs:
-            handoff_agent: Any | None = None
-            handoff_agent_name: str | None = None
+        queue.extend(target for _, target in _agent_links(current))
 
-            if isinstance(handoff_item, Handoff):
-                # Some custom/mocked Handoff subclasses bypass dataclass initialization.
-                # Prefer agent_name, then legacy name fallback used in tests.
-                candidate_name = getattr(handoff_item, "agent_name", None) or getattr(
-                    handoff_item, "name", None
-                )
-                if isinstance(candidate_name, str):
-                    handoff_agent_name = candidate_name
 
-                handoff_ref = getattr(handoff_item, "_agent_ref", None)
-                handoff_agent = handoff_ref() if callable(handoff_ref) else None
-                if handoff_agent is None:
-                    # Backward-compatibility fallback for custom legacy handoff objects that store
-                    # the target directly on `.agent`. New code should prefer `handoff()` objects.
-                    legacy_agent = getattr(handoff_item, "agent", None)
-                    if legacy_agent is not None:
-                        handoff_agent = legacy_agent
-                        logger.debug(
-                            "Using legacy handoff `.agent` fallback while building agent map. "
-                            "This compatibility path is not recommended for new code."
-                        )
-                if handoff_agent_name is None:
-                    candidate_name = getattr(handoff_agent, "name", None)
-                    handoff_agent_name = candidate_name if isinstance(candidate_name, str) else None
-                if handoff_agent is None or not hasattr(handoff_agent, "handoffs"):
-                    if handoff_agent_name:
-                        logger.debug(
-                            "Skipping unresolved handoff target while building agent map: %s",
-                            handoff_agent_name,
-                        )
-                    continue
-            else:
-                # Backward-compatibility fallback for custom legacy handoff wrappers that expose
-                # the target directly on `.agent` without inheriting from `Handoff`.
+def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
+    """Use the same targets for traversal and checkpoint ownership checks."""
+    for handoff_item in current.handoffs:
+        handoff_agent: Any | None = None
+        handoff_agent_name: str | None = None
+
+        if isinstance(handoff_item, Handoff):
+            # Some custom/mocked Handoff subclasses bypass dataclass initialization.
+            # Prefer agent_name, then legacy name fallback used in tests.
+            candidate_name = getattr(handoff_item, "agent_name", None) or getattr(
+                handoff_item, "name", None
+            )
+            if isinstance(candidate_name, str):
+                handoff_agent_name = candidate_name
+
+            handoff_ref = getattr(handoff_item, "_agent_ref", None)
+            handoff_agent = handoff_ref() if callable(handoff_ref) else None
+            if handoff_agent is None:
+                # Backward-compatibility fallback for custom legacy handoff objects that store
+                # the target directly on `.agent`. New code should prefer `handoff()` objects.
                 legacy_agent = getattr(handoff_item, "agent", None)
                 if legacy_agent is not None:
                     handoff_agent = legacy_agent
                     logger.debug(
-                        "Using legacy non-`Handoff` `.agent` fallback while building agent map."
+                        "Using legacy handoff `.agent` fallback while building agent map. "
+                        "This compatibility path is not recommended for new code."
                     )
-                else:
-                    handoff_agent = handoff_item
+            if handoff_agent_name is None:
                 candidate_name = getattr(handoff_agent, "name", None)
                 handoff_agent_name = candidate_name if isinstance(candidate_name, str) else None
+            if handoff_agent is None or not hasattr(handoff_agent, "handoffs"):
+                if handoff_agent_name:
+                    logger.debug(
+                        "Skipping unresolved handoff target while building agent map: %s",
+                        handoff_agent_name,
+                    )
+                continue
+        else:
+            # Backward-compatibility fallback for custom legacy handoff wrappers that expose
+            # the target directly on `.agent` without inheriting from `Handoff`.
+            legacy_agent = getattr(handoff_item, "agent", None)
+            if legacy_agent is not None:
+                handoff_agent = legacy_agent
+                logger.debug(
+                    "Using legacy non-`Handoff` `.agent` fallback while building agent map."
+                )
+            else:
+                handoff_agent = handoff_item
+            candidate_name = getattr(handoff_agent, "name", None)
+            handoff_agent_name = candidate_name if isinstance(candidate_name, str) else None
 
-            if handoff_agent is not None and handoff_agent_name:
-                queue.append(cast(Agent[Any], handoff_agent))
+        if handoff_agent is not None and handoff_agent_name:
+            yield handoff_item, cast(Agent[Any], handoff_agent)
 
-        # Include agent-as-tool instances so nested approvals can be restored.
-        tools = getattr(current, "tools", None)
-        if tools:
-            for tool in tools:
-                if not getattr(tool, "_is_agent_tool", False):
-                    continue
-                tool_agent = getattr(tool, "_agent_instance", None)
-                tool_agent_name = getattr(tool_agent, "name", None)
-                if tool_agent is not None and tool_agent_name:
-                    queue.append(tool_agent)
+    # Include agent-as-tool instances so nested approvals can be restored.
+    tools = getattr(current, "tools", None)
+    if tools:
+        for tool in tools:
+            if not getattr(tool, "_is_agent_tool", False):
+                continue
+            tool_agent = getattr(tool, "_agent_instance", None)
+            tool_agent_name = getattr(tool_agent, "name", None)
+            if tool_agent is not None and tool_agent_name:
+                yield tool, tool_agent
+
+
+def _skill_owner_routes(
+    agents: Mapping[str, Agent[Any]], owners: set[str]
+) -> list[tuple[str | None, list[tuple[tuple[str, ...], int]]]] | None:
+    """Number the paths to same-name owners by route order, independently of agent ordinals."""
+    keys = {id(agent): key for key, agent in agents.items()}
+    parents: dict[str, set[str]] = {}
+    outgoing: dict[str, dict[tuple[str, ...], set[str]]] = {}
+    for key, agent in agents.items():
+        for link, target in _agent_links(agent):
+            child = keys[id(target)]
+            if isinstance(link, FunctionTool):
+                lookup = get_function_tool_lookup_key_for_tool(link)
+                if lookup is None:
+                    return None
+                route: tuple[str, ...] = ("tool", *lookup)
+            else:
+                route = (
+                    "handoff",
+                    getattr(link, "tool_name", None) or Handoff.default_tool_name(target),
+                )
+            parents.setdefault(child, set()).add(key)
+            outgoing.setdefault(key, {}).setdefault(route, set()).add(child)
+
+    # Keep only ancestors of the owners. Never evaluate enablement callbacks here.
+    relevant = set(owners)
+    pending = list(owners)
+    while pending:
+        for parent in parents.get(pending.pop(), set()):
+            if parent not in relevant:
+                relevant.add(parent)
+                pending.append(parent)
+
+    # The identity map starts with the root. Intermediate agents may have tied ordinals.
+    root = next(iter(agents))
+    positions = {root: 0}
+    queue = deque([root])
+    paths = []
+    while queue:
+        current = queue.popleft()
+        edges = []
+        for route, targets in sorted(outgoing.get(current, {}).items()):
+            if targets.isdisjoint(relevant):
+                continue
+            if len(targets) != 1:
+                return None
+            child = next(iter(targets))
+            if child not in positions:
+                positions[child] = len(positions)
+                queue.append(child)
+            edges.append((route, positions[child]))
+        paths.append((current if current in owners else None, edges))
+    return paths
 
 
 def _allocate_unique_agent_identity(agent_name: str, used_identities: set[str]) -> str:
@@ -412,10 +475,16 @@ def _agent_identity_signature(agent: Agent[Any]) -> str:
             _stable_identity_text(_handoff_identity_signature(handoff_item))
             for handoff_item in getattr(agent, "handoffs", [])
         ),
-        "mcp_servers": sorted(
-            _stable_identity_text(server) for server in getattr(agent, "mcp_servers", [])
-        ),
+        "mcp_servers": sorted(_stable_identity_text(server) for server in agent._all_mcp_servers()),
     }
+
+    if binding := agent._component_plan.skills:
+        signature["skill_tools"] = sorted(tool.name for tool in binding.tools)
+        # Only the ordinal derived from this ordering is persisted, never the skill snapshot.
+        signature["skills"] = sorted(
+            (s.source, s.name, s.description, s.markdown, s.revision or "", s._binding or "")
+            for s in agent._all_skills()
+        )
 
     default_manifest = getattr(agent, "default_manifest", None)
     if default_manifest is not None:
@@ -487,11 +556,40 @@ def _has_legacy_hook_identity_ambiguity(initial_agent: Agent[Any]) -> bool:
     return False
 
 
-def _has_ambiguous_hook_identities(initial_agent: Agent[Any]) -> bool:
-    """Whether removing hook state leaves an owner dependent on traversal order."""
+def _unresolved_component_owner(
+    initial_agent: Agent[Any], current: Agent[Any], agents: Mapping[str, Agent[Any]]
+) -> bool:
+    """A resumed tool call uses the active parent's binding, even for a nested approval."""
+    if any(current is agent for agent in agents.values()):
+        if sum(agent.name == current.name for agent in agents.values()) == 1:
+            return False
+        if id(current) not in _get_ambiguous_agent_ids(initial_agent):
+            return False
+
+    # Inspect all possible owners, including a name fallback to a generated identity.
+    candidates = [current]
+    candidates.extend(
+        agent
+        for key, agent in agents.items()
+        if agent is not current and current.name in (key, agent.name)
+    )
+    return any(
+        agent.plugins or agent._component_plan.skills or agent._component_plan.observers
+        for candidate in candidates
+        for agent in _iter_agent_graph(candidate)
+    )
+
+
+def _has_ambiguous_agent_owners(initial_agent: Agent[Any]) -> bool:
+    """Whether a hook, observer or skill owner would be selected by traversal order."""
     ambiguous = _get_ambiguous_agent_ids(initial_agent)
     return any(
-        id(agent) in ambiguous and agent.hooks is not None and not callable(agent.hooks)
+        id(agent) in ambiguous
+        and (
+            (agent.hooks is not None and not callable(agent.hooks))
+            or bool(agent._component_plan.observers)
+            or agent._component_plan.skills is not None
+        )
         for agent in _iter_agent_graph(initial_agent)
     )
 

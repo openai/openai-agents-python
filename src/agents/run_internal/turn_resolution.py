@@ -2685,7 +2685,7 @@ async def resolve_interrupted_turn(
         ]
     resolved_function_tools = [tool for tool in resolved_tools if isinstance(tool, FunctionTool)]
     local_function_tool_ids = {
-        id(tool) for tool in execution_agent.tools if isinstance(tool, FunctionTool)
+        id(tool) for tool in execution_agent._local_tools() if isinstance(tool, FunctionTool)
     }
     available_function_tools = [
         tool for tool in resolved_function_tools if id(tool) in local_function_tool_ids
@@ -2767,6 +2767,12 @@ async def resolve_interrupted_turn(
         run_config=replace(run_config, tool_not_found_behavior="return_error_to_model"),
         allow_apply_patch_function_fallback=False,
     )
+    # Completed reads were excluded above. A pending name has no durable source revision.
+    if binding := execution_agent._component_plan.skills:
+        if any(
+            run.function_tool is reader for run in classified.functions for reader in binding.tools
+        ):
+            raise UserError("Cannot resume a pending direct skill request. Select the skill again.")
     current_functions = {run.tool_call.call_id: run for run in classified.functions}
     current_handoffs = {run.tool_call.call_id: run for run in classified.handoffs}
     current_missing = {run.tool_call.call_id: run for run in classified.function_tools_not_found}

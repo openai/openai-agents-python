@@ -16,6 +16,7 @@ def test_discovery_tags_ignore_checkout_directory(
     root = tmp_path / checkout_name
     expected_tags = {
         "examples/basic.py": set(),
+        "examples/components/github_skill.py": {"external"},
         "examples/a2a/basic.py": set(),
         "examples/a2a/client/direct.py": {"external"},
         "examples/a2a/client/live_server.py": {"external", "server"},
@@ -31,6 +32,8 @@ def test_discovery_tags_ignore_checkout_directory(
         if relpath == "examples/from_source.py":
             source += '# input("Prompt"); uvicorn; sounddevice; redis\n'
         path.write_text(source, encoding="utf-8")
+    manual = root / "examples/components/openai_skills.py"
+    manual.write_text('if __name__ == "__main__":\n    pass\n', encoding="utf-8")
     monkeypatch.setattr(run_examples, "ROOT_DIR", root)
     monkeypatch.setattr(run_examples, "EXAMPLES_DIR", root / "examples")
     monkeypatch.delenv("EXAMPLES_UV_EXTRAS", raising=False)
@@ -48,6 +51,10 @@ def test_discovery_tags_ignore_checkout_directory(
             bool(expected_tags[example.relpath]),
             expected_tags[example.relpath],
         )
+    [public_skill] = run_examples.discover_examples(["components"])
+    assert run_examples.should_skip(
+        public_skill.tags, {"external"}, set(), public_skill.relpath, True
+    ) == (False, set())
     assert [example.relpath for example in run_examples.discover_examples(["BASIC"])] == [
         "examples/a2a/basic.py",
         "examples/basic.py",

@@ -257,6 +257,8 @@ class SandboxRuntime(Generic[TContext]):
         )
         with span_cm:
             _raise_if_stopped()
+            # Application tools and the capability selection may have changed since construction.
+            current_agent._validate_component_bindings()
             self._session_manager.acquire_agent(current_agent)
             cached_preparation = self._prepared_agents.get(id(current_agent))
             prepared_capabilities = clone_capabilities(current_agent.capabilities)

@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from functools import lru_cache
 from importlib.resources import files
-from typing import cast
 
 from .._public_agent import get_public_agent, set_public_agent
 from ..agent import Agent
@@ -16,7 +15,7 @@ from ..models.default_models import get_default_model
 from ..models.interface import Model
 from ..run_context import RunContextWrapper, TContext
 from ..run_internal.run_cancellation import _raise_if_stopped
-from .capabilities import Capability
+from .capabilities import Capability, Skills
 from .manifest import Manifest
 from .manifest_render import render_manifest_description
 from .remote_mount_policy import build_remote_mount_policy_instructions
@@ -103,7 +102,11 @@ def prepare_sandbox_agent(
             missing = ", ".join(sorted(missing_capability_types))
             raise UserError(f"{type(capability).__name__} requires missing capabilities: {missing}")
 
-    capability_tools = [tool for capability in capabilities for tool in capability.tools()]
+    # TODO: Evaluate a public sandbox preset only after custom capability and checkpoint parity.
+    # Adapt the selected bound capabilities once, preserving the application's complete selection.
+    capability_tools = tuple(tool for capability in capabilities for tool in capability.tools())
+    plan = replace(agent._component_plan, sandbox_tools=capability_tools)
+    plan.check_tools(capability_tools)
     model_settings = agent.model_settings
     extra_args = dict(model_settings.extra_args or {})
     resolved_model_name = resolve_sandbox_model_name(
@@ -129,9 +132,13 @@ def prepare_sandbox_agent(
             extra_args=extra_args if extra_args else None,
         ),
         tools=[*agent.tools, *capability_tools],
+        # Use the public declaration's resolved plan without registering its components again.
+        skills=(),
+        plugins=(),
+        experimental=None,
         capabilities=capabilities,
     )
-    cast(SandboxAgent[TContext], prepared_agent)._sandbox_capability_tools = capability_tools
+    prepared_agent._component_plan = plan
     set_public_agent(prepared_agent, agent)
     return prepared_agent
 
@@ -204,18 +211,24 @@ def build_sandbox_instructions(
         if base:
             parts.append(base)
 
+        additional = None
         if additional_instructions is not None:
             additional = await resolve_instructions(
                 instructions=additional_instructions,
                 run_context=run_context,
                 agent=public_agent,
             )
-            if additional:
-                parts.append(_instruction_section("Agent instructions", additional))
+        plan = public_agent._component_plan
+        additional = plan.append_instructions(additional)
+        if additional:
+            parts.append(_instruction_section("Agent instructions", additional))
 
         capability_fragments: list[str] = []
         for capability in capabilities:
             _raise_if_stopped()
+            if plan.skills and isinstance(capability, Skills):
+                metadata = await capability._skill_metadata(manifest)
+                plan.check_workspace_names(entry.name for entry in metadata)
             fragment = await capability.instructions(manifest)
             if fragment:
                 capability_fragments.append(fragment)

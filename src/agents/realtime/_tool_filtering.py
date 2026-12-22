@@ -8,6 +8,9 @@ from ..agent import AgentBase
 from ..run_context import RunContextWrapper
 from ..tool import FunctionTool, Tool
 from ..util._asyncio_tasks import gather_with_cancel
+from .agent import RealtimeAgent
+from .config import RealtimeSessionModelSettings
+from .handoffs import filter_enabled_handoffs
 
 
 async def filter_enabled_tools(
@@ -37,3 +40,26 @@ def filter_statically_enabled_tools(tools: Iterable[Tool]) -> list[Tool]:
     return [
         tool for tool in tools if not isinstance(tool, FunctionTool) or tool.is_enabled is not False
     ]
+
+
+async def apply_settings_overrides(
+    settings: RealtimeSessionModelSettings,
+    overrides: RealtimeSessionModelSettings,
+    context: RunContextWrapper[Any],
+    agent: RealtimeAgent[Any],
+) -> None:
+    """Apply session or SIP overrides while keeping the skill catalog and reader together."""
+    settings.update(overrides)
+    if "instructions" in overrides:
+        settings["instructions"] = (
+            agent._component_plan.append_instructions(overrides["instructions"]) or ""
+        )
+    if "tools" in overrides:
+        tools = await filter_enabled_tools(overrides.get("tools") or [], context, agent)
+        if binding := agent._component_plan.skills:
+            tools.extend(reader for reader in binding.tools if not any(t is reader for t in tools))
+        settings["tools"] = tools
+    if "handoffs" in overrides:
+        settings["handoffs"] = await filter_enabled_handoffs(
+            overrides.get("handoffs") or [], context, agent
+        )

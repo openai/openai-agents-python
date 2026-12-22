@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import hashlib
 import json
 import math
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cache
@@ -44,9 +45,11 @@ from ._run_state_agent_identity import (
     _build_agent_identity_map,
     _build_agent_map,
     _get_ambiguous_agent_ids,
-    _has_ambiguous_hook_identities,
+    _has_ambiguous_agent_owners,
     _has_legacy_hook_identity_ambiguity,
     _iter_agent_graph,
+    _skill_owner_routes,
+    _unresolved_component_owner,
 )
 from ._tool_identity import (
     FunctionToolLookupKey,
@@ -186,6 +189,10 @@ RunStateValidationErrorFactory = Callable[
 ]
 
 
+class _UnresolvedComponentOwner(UserError):
+    """An enclosing checkpoint must preserve this refusal even in best-effort mode."""
+
+
 class _HeldCurrentResponse(TypedDict):
     """The current logical turn's suffix within an ordered withheld batch."""
 
@@ -273,6 +280,7 @@ CURRENT_SCHEMA_VERSION = "1.26"
 MCP_APPROVAL_SCHEMA_VERSION = "1.27"
 RESPONSE_METADATA_SCHEMA_VERSION = "1.28"
 PROVIDER_ITEMS_SCHEMA_VERSION = "1.29"
+SKILL_CATALOG_SCHEMA_VERSION = "1.30"
 _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
@@ -341,6 +349,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
     "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
     "1.29": "Saves provider items, effort, checkpoints, turn decisions and unpublished approvals.",
+    "1.30": "Binds versioned and same-name skill owners to their original catalog.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -922,6 +931,7 @@ class RunState(Generic[TContext, TAgent]):
     require at least 1.28. Without delivery records, older snapshots can resend hosted
     MCP approvals or status-only patch results. Provider items, saved effort updates,
     checkpoints, turn decisions and approvals awaiting their first Session save require 1.29.
+    Pinned skill catalogs require schema 1.30.
     Use a worker that supports the highest version needed by this run or any nested run.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
@@ -1438,6 +1448,10 @@ class RunState(Generic[TContext, TAgent]):
         if current is not None and current._mcp_request_id != approval_item._mcp_request_id:
             raise UserError("Use the local MCP approval request issued by this run.")
         return current
+
+    def _validate_skill_access(self) -> None:
+        if self._starting_agent is not None:
+            _check_skill_access(_iter_agent_graph(self._starting_agent))
 
     def _validate_handoff_guardrails(self, enabled: bool) -> None:
         if self._requires_handoff_input_guardrails and not enabled:
@@ -2355,6 +2369,7 @@ class RunState(Generic[TContext, TAgent]):
         need 1.27. Strict MCP omissions, tool delivery records and pending compaction
         row IDs need 1.28. Provider items, saved effort updates, checkpoints, turn
         decisions and approvals awaiting their first Session save need 1.29.
+        Pinned skill catalogs require schema 1.30.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -2369,7 +2384,7 @@ class RunState(Generic[TContext, TAgent]):
 
         Raises:
             UserError: If required state (agent, context) is missing, same-name agents
-                cannot be distinguished without hook instance attributes, or saving
+                cannot be distinguished, a component owner cannot be identified, or saving
                 would lose information needed to finish an interrupted response. For
                 indistinguishable agents, use unique names before starting the run.
         """
@@ -2385,11 +2400,9 @@ class RunState(Generic[TContext, TAgent]):
         if self._context is None:
             raise UserError("Cannot serialize RunState: No context")
 
-        if self._starting_agent is not None and _has_ambiguous_hook_identities(
-            self._starting_agent
-        ):
+        if self._starting_agent is not None and _has_ambiguous_agent_owners(self._starting_agent):
             raise UserError(
-                "RunState cannot distinguish same-name agents without hook instance state. "
+                "RunState cannot distinguish same-name agents with hooks, observers or skills. "
                 "Use unique agent names before starting a persistable run."
             )
 
@@ -2423,6 +2436,13 @@ class RunState(Generic[TContext, TAgent]):
             else {}
         )
         agent_identity_keys_by_id = {id(agent): key for key, agent in agents.items()}
+        if self._starting_agent is not None and _unresolved_component_owner(
+            self._starting_agent, self._current_agent, agents
+        ):
+            raise _UnresolvedComponentOwner(
+                "RunState cannot identify the active component owner in the agent graph. "
+                "Use declared targets with unique names before starting a persistable run."
+            )
         function_tool_approvals = self._serialize_function_tool_approvals(agent_identity_keys_by_id)
         if function_tool_approvals:
             context_entry["function_tool_approvals"] = function_tool_approvals
@@ -2537,6 +2557,11 @@ class RunState(Generic[TContext, TAgent]):
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
         if not has_provider_items and _has_response_metadata(result):
             result["$schemaVersion"] = RESPONSE_METADATA_SCHEMA_VERSION
+        pin = _skill_pin(agents)
+        if pin or any("skill_catalog_digest" in child for child in _nested_run_states(result)):
+            result["$schemaVersion"] = SKILL_CATALOG_SCHEMA_VERSION
+            result["skill_catalog_digest"] = pin
+            result["mcp_approval_agents"] = policy_agents
         if self._requires_handoff_input_guardrails:
             result["requires_handoff_input_guardrails"] = True
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
@@ -3406,7 +3431,7 @@ def _checkpoint_invocations(response: ProcessedResponse, agent: Agent[Any]) -> I
 
     # Restore resolves actions before a sandbox supplies its tools. Discovery and
     # conditional enablement can also omit a tool on that one lookup.
-    tools = agent.tools
+    tools = agent._local_tools()
     fixed_functions = {
         get_function_tool_lookup_key_for_tool(tool)
         for tool in tools
@@ -3552,6 +3577,8 @@ def _serialize_pending_nested_agent_tool_runs(
                 strict_context=strict_context,
                 include_tracing_api_key=include_tracing_api_key,
             )
+        except _UnresolvedComponentOwner:
+            raise
         except Exception:
             if (
                 strict_context
@@ -4722,6 +4749,49 @@ def _deserialize_tool_output_guardrail_results(
     return deserialized
 
 
+def _check_skill_access(agents: Iterator[Agent[Any]]) -> None:
+    for agent in agents:
+        agent._check_skill_access()
+
+
+def _skill_pin(
+    agents: Mapping[str, Agent[Any]],
+    *,
+    validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
+) -> str | None:
+    # Even an unversioned skill edit can change a same-name approval owner's ordinal.
+    counts = Counter(agent.name for agent in agents.values())
+    names = {
+        agent.name
+        for agent in agents.values()
+        if counts[agent.name] > 1 and agent._component_plan.skills
+    }
+    owners = {key for key, agent in agents.items() if agent.name in names}
+    routes = _skill_owner_routes(agents, owners) if owners else []
+    if routes is None:
+        raise validation_error_factory(
+            "RunState cannot distinguish routes to skill owners. Use unique agent names.",
+            UserError,
+        )
+    # Opaque bindings distinguish tenants without serializing principals or fetch functions.
+    snapshots = sorted(
+        (key, s.source, s.name, s.description, s.revision, s._binding or "", s.sha256 or "")
+        for key, agent in agents.items()
+        for s in agent._all_skills()
+        if s.revision or key in owners
+    )
+    packages = sorted(
+        (key, plugin.name, plugin.revision, plugin.sha256)
+        for key, agent in agents.items()
+        for plugin in agent.plugins
+        if plugin.revision
+    )
+    if not snapshots and not packages:
+        return None
+    payload = [snapshots, packages, routes] if routes else [snapshots, packages]
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+
+
 def _has_response_metadata(saved: Mapping[str, Any]) -> bool:
     pending = saved.get("pending_session_write")
     if isinstance(pending, Mapping) and "compaction_tail_id" in pending:
@@ -4745,7 +4815,8 @@ def _protected_run_states(data: object) -> Iterator[Mapping[str, Any]]:
         if (
             "requires_handoff_input_guardrails" in saved
             or "mcp_approval_agents" in saved
-            or saved.get("$schemaVersion") == RESPONSE_METADATA_SCHEMA_VERSION
+            or saved.get("$schemaVersion")
+            in (RESPONSE_METADATA_SCHEMA_VERSION, SKILL_CATALOG_SCHEMA_VERSION)
         ):
             yield saved
 
@@ -4844,15 +4915,22 @@ def _validate_saved_run_state_versions(
         bindings = processed.get("mcp_tool_bindings") if isinstance(processed, Mapping) else None
         version = saved.get("$schemaVersion")
         has_response_metadata = _has_response_metadata(saved)
-        # Provider snapshots can also carry response metadata and always list approval agents.
+        has_pin = "skill_catalog_digest" in saved
+        if (version == SKILL_CATALOG_SCHEMA_VERSION) != has_pin or (
+            not has_pin
+            and any("skill_catalog_digest" in child for child in _nested_run_states(saved))
+        ):
+            raise validation_error_factory("Invalid skill catalog schema version.", UserError)
+        # Provider and skill snapshots can also carry response metadata.
         if (
-            version != PROVIDER_ITEMS_SCHEMA_VERSION
+            version not in (PROVIDER_ITEMS_SCHEMA_VERSION, SKILL_CATALOG_SCHEMA_VERSION)
             and (version == RESPONSE_METADATA_SCHEMA_VERSION) != has_response_metadata
         ):
             raise validation_error_factory("Invalid response metadata schema version.", UserError)
         requires_policy_list = version in (
             MCP_APPROVAL_SCHEMA_VERSION,
             PROVIDER_ITEMS_SCHEMA_VERSION,
+            SKILL_CATALOG_SCHEMA_VERSION,
         )
         if (
             version != RESPONSE_METADATA_SCHEMA_VERSION and requires_policy_list != has_mcp_policy
@@ -4872,6 +4950,7 @@ def _validate_saved_run_state_versions(
             raise validation_error_factory("Invalid local MCP approval schema version.", UserError)
         if (
             saved is not state_json
+            and not has_pin
             and not has_response_metadata
             and not has_guardrail_marker
             and not defaults
@@ -4918,7 +4997,7 @@ def _validate_run_state_schema_version(
         raise validation_error_factory(
             "Run state schema version is not supported. "
             f"Supported versions are: {supported_versions}. "
-            f"The latest supported version is {PROVIDER_ITEMS_SCHEMA_VERSION}.",
+            f"The latest supported version is {SKILL_CATALOG_SCHEMA_VERSION}.",
             UserError,
         )
     return schema_version
@@ -4972,14 +5051,22 @@ async def _build_run_state_from_json(
             UserError,
         )
 
-    if _has_ambiguous_hook_identities(initial_agent):
+    if _has_ambiguous_agent_owners(initial_agent):
         raise validation_error_factory(
-            "RunState cannot distinguish same-name agents without hook instance state. "
+            "RunState cannot distinguish same-name agents with hooks, observers or skills. "
             "Use unique agent names before starting a persistable run.",
             UserError,
         )
 
     agent_identity_map = _build_agent_identity_map(initial_agent)
+    if _skill_pin(
+        agent_identity_map, validation_error_factory=validation_error_factory
+    ) != state_json.get("skill_catalog_digest"):
+        raise validation_error_factory("Restore the original pinned skill catalog.", UserError)
+    try:
+        _check_skill_access(iter(agent_identity_map.values()))
+    except UserError:
+        raise validation_error_factory("Skill access denied.", UserError) from None
     agent_map = _build_agent_map(initial_agent)
     required_policies = state_json.get("mcp_approval_agents", [])
     if not isinstance(required_policies, list) or any(
@@ -6482,6 +6569,10 @@ def _clone_original_input(original_input: str | list[Any]) -> str | list[Any]:
 _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         _AMBIGUOUS_MCP_REJECTION,
+        "Invalid skill catalog schema version.",
+        "RunState cannot distinguish routes to skill owners. Use unique agent names.",
+        "Restore the original pinned skill catalog.",
+        "Skill access denied.",
         "Invalid local MCP approval schema version.",
         "Invalid response metadata schema version.",
         "Restore the original local MCP approval policy.",
@@ -6497,11 +6588,11 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         (
             "Run state schema version is not supported. "
             f"Supported versions are: {', '.join(sorted(SUPPORTED_SCHEMA_VERSIONS))}. "
-            f"The latest supported version is {PROVIDER_ITEMS_SCHEMA_VERSION}."
+            f"The latest supported version is {SKILL_CATALOG_SCHEMA_VERSION}."
         ),
         "Run state agent not found in agent map",
         (
-            "RunState cannot distinguish same-name agents without hook instance state. "
+            "RunState cannot distinguish same-name agents with hooks, observers or skills. "
             "Use unique agent names before starting a persistable run."
         ),
         (

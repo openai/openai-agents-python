@@ -25,6 +25,7 @@ class _DeliveryScope:
     update: RealtimeModelSendSessionUpdate | None = None
     update_unsent: bool = False
     sender: asyncio.Task[object] | None = None
+    connect_check: Callable[[], None] | None = None
 
 
 _DELIVERY_SCOPES: ContextVar[tuple[_DeliveryScope, ...]] = ContextVar(
@@ -40,6 +41,7 @@ def _blocking_delivery(scope: _DeliveryScope) -> Iterator[None]:
         yield
     finally:
         # Tasks can inherit the context and outlive the callback.
+        scope.connect_check = None
         scope.sender = None
         scope.model = None
         scope.update = None

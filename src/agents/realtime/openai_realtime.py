@@ -8,7 +8,7 @@ import json
 import math
 import os
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
@@ -110,7 +110,10 @@ from ..run_context import RunContextWrapper, TContext
 from ..tracing import get_trace_provider
 from ..usage import Usage
 from ..version import __version__
-from ._tool_filtering import filter_enabled_tools, filter_statically_enabled_tools
+from ._tool_filtering import (
+    apply_settings_overrides,
+    filter_statically_enabled_tools,
+)
 from ._tool_validation import validate_realtime_tool_names
 from .agent import RealtimeAgent
 from .config import (
@@ -118,7 +121,7 @@ from .config import (
     RealtimeRunConfig,
     RealtimeSessionModelSettings,
 )
-from .handoffs import collect_enabled_handoffs, filter_enabled_handoffs
+from .handoffs import collect_enabled_handoffs
 from .items import RealtimeMessageItem, RealtimeToolCallItem
 from .model import (
     _DELIVERY_SCOPES,
@@ -160,6 +163,8 @@ from .model_inputs import (
     RealtimeModelSendSessionUpdate,
     RealtimeModelSendToolOutput,
     RealtimeModelSendUserInput,
+    _ResponseGate,
+    _SkillToolOutput,
 )
 
 FormatInput: TypeAlias = str | AudioPCM | AudioPCMU | AudioPCMA | Mapping[str, Any] | None
@@ -246,7 +251,7 @@ class _ResponseCreateSequencer:
         self._active_cancel_token: object | None = None
         self._response_create_request_version = 0
         self._response_create_event_counter = 0
-        self._pending_request_versions: set[int] = set()
+        self._pending_requests: dict[int, _ResponseGate | None] = {}
         self._manual_response_create_versions: set[int] = set()
         self._pending_response_create: _PendingResponseCreate | None = None
         self._condition = asyncio.Condition()
@@ -272,7 +277,7 @@ class _ResponseCreateSequencer:
         )
 
     def _next_pending_request_version(self) -> int | None:
-        return min(self._pending_request_versions) if self._pending_request_versions else None
+        return min(self._pending_requests) if self._pending_requests else None
 
     def _auto_response_create_target_version(self, request_version: int) -> int:
         next_manual_version = min(
@@ -283,15 +288,11 @@ class _ResponseCreateSequencer:
             ),
             default=None,
         )
-        if next_manual_version is None:
-            eligible_versions = self._pending_request_versions
-        else:
-            eligible_versions = {
-                version
-                for version in self._pending_request_versions
-                if version < next_manual_version
-            }
-        return max(eligible_versions)
+        return max(
+            version
+            for version in self._pending_requests
+            if next_manual_version is None or version < next_manual_version
+        )
 
     def set_ongoing_response_for_test(self, value: bool) -> None:
         self._ongoing_response = value
@@ -334,7 +335,7 @@ class _ResponseCreateSequencer:
             self._ongoing_response = False
             self._ongoing_response_id = None
             self._pending_response_create = None
-            self._pending_request_versions.clear()
+            self._pending_requests.clear()
             self._manual_response_create_versions.clear()
             self._response_create_request_version = 0
             self._response_create_event_counter = 0
@@ -342,11 +343,13 @@ class _ResponseCreateSequencer:
             self._active_cancel_token = None
             self._condition.notify_all()
 
-    async def reserve_response_create_request(self, *, manual: bool = False) -> int:
+    async def reserve_response_create_request(
+        self, *, manual: bool = False, gate: _ResponseGate | None = None
+    ) -> int:
         async with self._condition:
             self._response_create_request_version += 1
             request_version = self._response_create_request_version
-            self._pending_request_versions.add(request_version)
+            self._pending_requests[request_version] = gate
             if manual:
                 self._manual_response_create_versions.add(request_version)
             self._condition.notify_all()
@@ -363,7 +366,7 @@ class _ResponseCreateSequencer:
                 return False
             # The caller only uses the no-event-id path for response.create-like
             # server errors, so clearing here won't release unrelated requests.
-            self._pending_request_versions.discard(self._pending_response_create.request_version)
+            self._pending_requests.pop(self._pending_response_create.request_version, None)
             if self._pending_response_create.is_manual:
                 self._manual_response_create_versions.discard(
                     self._pending_response_create.request_version
@@ -374,13 +377,22 @@ class _ResponseCreateSequencer:
             return True
 
     async def wait_for_response_create_slot(
-        self, request_version: int, *, manual: bool = False, event_id: str | None = None
+        self,
+        request_version: int,
+        *,
+        manual: bool = False,
+        event_id: str | None = None,
     ) -> _PendingResponseCreate | None:
+        update: Awaitable[object] | None = None
         while True:
+            if update is not None:
+                # Wait outside the lock and before reserving a slot. An automatic turn
+                # can start or finish while the session changes agents.
+                await asyncio.shield(update)
             async with self._condition:
                 await self._condition.wait_for(
                     lambda: (
-                        request_version not in self._pending_request_versions
+                        request_version not in self._pending_requests
                         or (
                             not self._ongoing_response
                             and self._response_control == "free"
@@ -388,8 +400,19 @@ class _ResponseCreateSequencer:
                         )
                     )
                 )
-                if request_version not in self._pending_request_versions:
+                if request_version not in self._pending_requests:
                     return None
+
+                gate = self._pending_requests[request_version]
+                if gate is not None:
+                    decision = gate()
+                    if not isinstance(decision, bool):
+                        update = decision
+                        continue
+                    if not decision:
+                        del self._pending_requests[request_version]
+                        self._condition.notify_all()
+                        return None
 
                 self._response_control = "create_requested"
                 resolved_event_id = event_id
@@ -415,11 +438,10 @@ class _ResponseCreateSequencer:
     async def mark_response_create_sent(self, pending: _PendingResponseCreate) -> None:
         async with self._condition:
             covered_versions = {
-                version
-                for version in self._pending_request_versions
-                if version <= pending.target_version
+                version for version in self._pending_requests if version <= pending.target_version
             }
-            self._pending_request_versions.difference_update(covered_versions)
+            for version in covered_versions:
+                del self._pending_requests[version]
             self._manual_response_create_versions.difference_update(covered_versions)
             self._condition.notify_all()
 
@@ -448,7 +470,12 @@ class _ResponseCreateSequencer:
 
     async def has_pending_response_create(self) -> bool:
         async with self._condition:
-            return bool(self._pending_request_versions) or self._pending_response_create is not None
+            # A queued reader can still be withdrawn after feedback is checked. Only an
+            # actual send or an unconditional request can stand in for guardrail recovery.
+            # If the reader survives, automatic requests coalesce when the turn ends.
+            return self._pending_response_create is not None or any(
+                gate is None for gate in self._pending_requests.values()
+            )
 
 
 def get_server_event_type_adapter() -> TypeAdapter[AllRealtimeServerEvents]:
@@ -520,19 +547,7 @@ async def _build_model_settings_from_agent(
     updated_settings["handoffs"] = handoffs or []
 
     if starting_settings:
-        updated_settings.update(starting_settings)
-        if "tools" in starting_settings:
-            updated_settings["tools"] = await filter_enabled_tools(
-                updated_settings.get("tools") or [],
-                context_wrapper,
-                agent,
-            )
-        if "handoffs" in starting_settings:
-            updated_settings["handoffs"] = await filter_enabled_handoffs(
-                updated_settings.get("handoffs") or [],
-                context_wrapper,
-                agent,
-            )
+        await apply_settings_overrides(updated_settings, starting_settings, context_wrapper, agent)
 
     if run_config and run_config.get("tracing_disabled", False):
         updated_settings["tracing"] = None
@@ -868,6 +883,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         if isinstance(event, OpenAISessionUpdateEvent):
             # The socket can write the frame before its flow-control wait completes.
             for scope in reversed(_DELIVERY_SCOPES.get()):
+                if scope.model is self and scope.connect_check is not None:
+                    scope.connect_check()
+                    break
                 if scope.model is self and scope.update is not None:
                     scope.update_unsent = False
                     break
@@ -1045,7 +1063,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         await self._emit_event(RealtimeModelItemUpdatedEvent(item=tool_item))
 
         if event.start_response:
-            request_version = await self._reserve_response_create_request()
+            gate = event.response_gate if isinstance(event, _SkillToolOutput) else None
+            request_version = await self._response_create_sequencer.reserve_response_create_request(
+                gate=gate
+            )
             self._start_response_create(request_version)
 
     def _get_playback_state(self) -> RealtimePlaybackState:
@@ -2021,20 +2042,9 @@ class OpenAIRealtimeSIPModel(OpenAIRealtimeWebSocketModel):
         )
 
         if overrides:
-            merged_settings.update(overrides)
-            if "tools" in overrides:
-                merged_settings["tools"] = await filter_enabled_tools(
-                    merged_settings.get("tools") or [],
-                    context_wrapper,
-                    agent,
-                )
-            if "handoffs" in overrides:
-                merged_settings["handoffs"] = await filter_enabled_handoffs(
-                    merged_settings.get("handoffs") or [],
-                    context_wrapper,
-                    agent,
-                )
+            await apply_settings_overrides(merged_settings, overrides, context_wrapper, agent)
 
+        agent._check_skill_access()
         model = OpenAIRealtimeWebSocketModel()
         return model._get_session_config(merged_settings)
 

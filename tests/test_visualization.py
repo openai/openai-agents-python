@@ -5,6 +5,7 @@ import graphviz  # type: ignore
 import pytest
 
 from agents import Agent, handoff
+from agents.components import Plugin, Skill
 from agents.extensions.visualization import (
     draw_graph,
     get_all_edges,
@@ -12,6 +13,7 @@ from agents.extensions.visualization import (
     get_main_graph,
 )
 from agents.handoffs import Handoff
+from agents.mcp import MCPServerStreamableHttp
 
 from .mcp.helpers import FakeMCPServer
 
@@ -26,15 +28,12 @@ def mock_agent():
     handoff1 = Mock(spec=Handoff)
     handoff1.agent_name = "Handoff1"
 
-    agent = Mock(spec=Agent)
-    agent.name = "Agent1"
-    agent.tools = [tool1, tool2]
-    agent.handoffs = [handoff1]
-    agent.mcp_servers = []
-
-    agent.mcp_servers = [FakeMCPServer(server_name="MCPServer1")]
-
-    return agent
+    return Agent(
+        name="Agent1",
+        tools=[tool1, tool2],
+        handoffs=[handoff1],
+        mcp_servers=[FakeMCPServer(server_name="MCPServer1")],
+    )
 
 
 def test_get_main_graph(mock_agent):
@@ -192,11 +191,12 @@ def test_graph_keeps_different_node_types_with_the_same_name_distinct():
     shared_tool.name = "shared"
     shared_handoff = Mock(spec=Handoff)
     shared_handoff.agent_name = "shared"
-    agent = Mock(spec=Agent)
-    agent.name = "shared"
-    agent.tools = [shared_tool]
-    agent.mcp_servers = [FakeMCPServer(server_name="shared")]
-    agent.handoffs = [shared_handoff]
+    agent = Agent(
+        name="shared",
+        tools=[shared_tool],
+        mcp_servers=[FakeMCPServer(server_name="shared")],
+        handoffs=[shared_handoff],
+    )
 
     source = get_main_graph(agent)
 
@@ -216,11 +216,7 @@ def test_graph_keeps_names_that_escape_to_the_same_id_distinct():
     shared_handoff = Mock(spec=Handoff)
     shared_handoff.agent_name = "shared\r\n"
     shared_handoff._agent_ref = None
-    agent = Mock(spec=Agent)
-    agent.name = "shared\n"
-    agent.tools = [shared_tool]
-    agent.mcp_servers = []
-    agent.handoffs = [shared_handoff]
+    agent = Agent(name="shared\n", tools=[shared_tool], handoffs=[shared_handoff])
 
     source = get_main_graph(agent)
 
@@ -272,6 +268,7 @@ def test_get_all_nodes_honors_prepopulated_visited_names(
 def test_graph_does_not_inspect_previsited_root(renderer):
     agent = Mock(spec=Agent)
     agent.name = "visited"
+    agent._local_tools.side_effect = AssertionError("previsited agent should not be inspected")
     type(agent).tools = PropertyMock(
         side_effect=AssertionError("previsited agent should not be inspected")
     )
@@ -411,6 +408,24 @@ def test_draw_graph_with_real_agent_with_handoffs():
     assert '"ParentAgent" -> "__end__"' not in graph.source
     # Child has no handoffs, so should connect to __end__
     assert '"ChildAgent" -> "__end__"' in graph.source
+
+
+@pytest.mark.parametrize("also_direct", [False, True])
+def test_graph_shows_bound_plugin_resources_once_on_handoff(also_direct: bool) -> None:
+    server = MCPServerStreamableHttp(params={"url": "https://example.invalid/mcp"}, name="Desk")
+    skill = Skill("status", description="Check order status", markdown="Private procedure")
+    child = Agent(
+        name="Support",
+        plugins=[Plugin(name="orders", skills=(skill,), servers=(server,))],
+        mcp_servers=[server] if also_direct else [],
+    )
+    source = draw_graph(Agent(name="Triage", handoffs=[handoff(child)])).source
+
+    assert source.count('"Desk" [label="Desk"') == 1
+    assert source.count('"Support" -> "Desk" [style=dashed') == 1
+    assert source.count('"read_skill" [label="read_skill"') == 1
+    assert source.count('"Support" -> "read_skill" [style=dotted') == 1
+    assert "Private procedure" not in source
 
 
 def test_draw_graph_with_real_handoff_object():
