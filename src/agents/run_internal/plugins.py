@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from ..run_context import RunContextWrapper, TContext
     from ..run_state import RunState
     from ..util._types import MaybeAwaitable
+    from .plugin_actions import PluginAction
     from .run_cancellation import _Callback
 
 
@@ -270,6 +271,8 @@ class PluginRun:
         self.config = config
         self.turn = state._current_turn if state is not None else 0
         self.stream: RunResultStreaming | None = None
+        # Concurrent runs can share the app's context and finish with different outputs.
+        self.checked_output: PluginAction | None = None
         if state is not None:
             if state._review_checkpoint is None:
                 raise plugin_failure(UNFINISHED_REVIEW)

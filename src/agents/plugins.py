@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import InitVar, dataclass, field
 from enum import Enum
-from typing import Any, Generic, TypeAlias
+from typing import Any, Generic, Literal, TypeAlias
 from weakref import ReferenceType, ref
 
 from typing_extensions import TypeVar
@@ -36,6 +36,7 @@ from .exceptions import (
     PluginDeniedError as PluginDeniedError,
     PluginError as PluginError,
 )
+from .handoffs import Handoff
 from .util._types import MaybeAwaitable
 
 __all__ = [
@@ -49,8 +50,10 @@ __all__ = [
     "PluginEntry",
     "PluginError",
     "PluginEvent",
+    "PluginHandoff",
     "PluginToolCall",
     "RequiredChecks",
+    "VetoDecision",
 ]
 
 # The context exposes the app's value. A plugin accepts that value through its callbacks.
@@ -67,6 +70,14 @@ class PluginDecision(Enum):
 
     REVIEW = "review"
     """Ask the app to decide this tool call through a ToolApprovalItem."""
+
+
+VetoDecision: TypeAlias = Literal[PluginDecision.DENY] | None
+"""Use as the return annotation on a veto hook, including an async one.
+
+Return PluginDecision.DENY to stop the action. None leaves other checks in force.
+Only check_tool can ask the app for review.
+"""
 
 
 @dataclass(frozen=True, eq=False)
@@ -98,7 +109,35 @@ class PluginToolCall:
         return (selected := self._selected()) is not None and selected is audited_tool
 
 
-_CHECK_HOOKS: tuple[str, ...] = ("check_tool",)
+@dataclass(frozen=True, eq=False, kw_only=True)
+class PluginHandoff:
+    """The selected transfer, including the tool name and declared destination.
+
+    To exempt a route, register `route = handoff(agent)` in the source agent's
+    handoffs and call `selection.matches(route)` in your check. Listing the Agent
+    directly lets Runner create the Handoff when it resolves the list.
+
+    Match the object you audited on this worker. If the supplier registers a copy,
+    the original won't match. Re-audit if the supplier changes that object in place.
+    """
+
+    handoff: InitVar[Handoff[Any, Any]]
+    tool_name: str = field(init=False)
+    agent_name: str = field(init=False)
+    _route: ref[Handoff[Any, Any]] = field(init=False, repr=False)
+
+    def __post_init__(self, handoff: Handoff[Any, Any]) -> None:
+        object.__setattr__(self, "tool_name", handoff.tool_name)
+        object.__setattr__(self, "agent_name", handoff.agent_name)
+        object.__setattr__(self, "_route", ref(handoff))
+
+    def matches(self, handoff: Handoff[Any, Any]) -> bool:
+        """Return True only for the exact selected Handoff while it is alive."""
+        selected = self._route()
+        return selected is not None and selected is handoff
+
+
+_CHECK_HOOKS: tuple[str, ...] = ("check_tool", "before_handoff", "before_output")
 
 
 @dataclass(frozen=True)
@@ -160,6 +199,11 @@ class PluginEvent:
     Consult your service's records to establish whether a payment went through.
     If a sibling fails while the supplier is closing a connection, the outcome
     can reach the original run's observer after Runner raises.
+
+    For before_handoff and before_output, "denied" means a veto and "failed" means a check error.
+    Passing checks report "started" if Runner entered the transfer callback or either end hook.
+    They report "not_run" if the action never started, for example when a later check vetoed it.
+    Use the app's delivery receipt to confirm whether it sent an email.
     """
 
     plugin_name: str
@@ -215,6 +259,35 @@ class Plugin(Generic[TContext]):
 
     Return None to leave other checks and the supplier's approvals in force.
     This hook receives no raw arguments. Provider-hosted tools execute outside this boundary.
+    """
+
+    before_handoff: (
+        Callable[[PluginContext[TContext], PluginHandoff], MaybeAwaitable[VetoDecision]] | None
+    ) = field(default=None, repr=False)
+    """Check the selected transfer on the source agent.
+
+    Use the route names or match an audited Handoff. This view has no public field
+    for the model's arguments or the supplier's callback.
+
+    Return PluginDecision.DENY to raise PluginDeniedError before the callback runs.
+    Return None to let the remaining checks decide.
+    A dynamic callback may return a different Agent. If RunConfig.run_handoff_input_guardrails
+    is enabled, Runner uses the returned Agent's input guardrails.
+    """
+
+    before_output: Callable[[PluginContext[TContext], Any], MaybeAwaitable[VetoDecision]] | None = (
+        field(default=None, repr=False)
+    )
+    """Inspect the final output, including output from tools and error handlers.
+
+    Use output types that support copy.deepcopy. Runner takes a snapshot for the result
+    and gives each check, end hook and output guardrail its own copy.
+    A mailer still owns what it sends. If several agents can send mail, require the check
+    on the starting Agent or RunConfig.
+    Return PluginDecision.DENY to stop both end hooks and raise PluginDeniedError to the caller.
+    Return None to continue. If copying or checking fails, Runner stops with a PluginError.
+    Clients may have received stream events already. Tools may have executed.
+    The default Agent.as_tool extractor preserves empty output that passed this check.
     """
 
     def __post_init__(self) -> None:

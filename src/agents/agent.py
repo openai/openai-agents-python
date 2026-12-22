@@ -1095,8 +1095,8 @@ class Agent(_AgentFields[TContext]):
 
             from .items import ItemHelpers, MessageOutputItem, ToolCallOutputItem
 
-            # Output guardrails validated the final output, not intermediate run items.
-            if run_result.output_guardrail_results:
+            # An empty checked final must reach the parent without substitution.
+            if run_result.output_guardrail_results or run_result._plugin_checked_final_output:
                 return run_result.final_output
 
             for item in reversed(run_result.new_items):

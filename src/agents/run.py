@@ -666,14 +666,18 @@ class AgentRunner:
                             starting_agent,
                             input if isinstance(input, RunState) else None,
                             delegation=delegation,
-                        ):
+                        ) as plugins:
                             with input_guardrail_tool_gate_scope(
                                 should_cancel_parallel_model_task_on_input_guardrail_trip
                             ):
-                                return await _run_with_response_owner(
+                                result = await _run_with_response_owner(
                                     input if isinstance(input, RunState) else None,
                                     run_body,
                                 )
+                                result._plugin_checked_final_output = (
+                                    plugins.checked_output is not None
+                                )
+                                return result
                 except BaseException as error:
                     failed = True
                     if not _is_error_data_redacted(error):
@@ -3067,7 +3071,7 @@ class AgentRunner:
                 else contextlib.nullcontext(),
                 agent_tool_configuration_run(configuration_agent),
             ):
-                async with stream_plugins:
+                async with stream_plugins as plugins:
                     with (
                         input_guardrail_tool_gate_scope(),
                         track_span_usage(),
@@ -3089,6 +3093,9 @@ class AgentRunner:
                             trace_workflow_name=trace_workflow_name,
                             is_resumed_state=is_resumed_state,
                             sandbox_runtime=sandbox_runtime,
+                        )
+                        streamed_result._plugin_checked_final_output = (
+                            plugins.checked_output is not None
                         )
 
         async def run_loop() -> None:

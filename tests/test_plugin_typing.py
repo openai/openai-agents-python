@@ -14,8 +14,10 @@ from agents.plugins import (
     Plugin,
     PluginContext,
     PluginDecision,
+    PluginHandoff,
     PluginToolCall,
     RequiredChecks,
+    VetoDecision,
 )
 from agents.run_config import ModelInputData
 from agents.testing import ScriptedModel, assistant_message
@@ -82,3 +84,26 @@ if TYPE_CHECKING:
     # A shop accepting any sale cannot promise the plugin a seat row.
     Agent[_Sale](name="Market", plugins=[seats])  # type: ignore[list-item]
     Plugin[_Sale](name="market", version="1", before_model=_seat)  # type: ignore[arg-type]
+
+    async def _local_sale(ctx: PluginContext[_Sale], value: object) -> VetoDecision:
+        return None if ctx.context.currency == "GBP" else PluginDecision.DENY
+
+    def _local_desk(ctx: PluginContext[_Sale], route: PluginHandoff) -> VetoDecision:
+        local = f"checkout_{ctx.context.currency.lower()}"
+        return None if route.tool_name == local else PluginDecision.DENY
+
+    local_only = Plugin(
+        name="local", version="1", before_handoff=_local_desk, before_output=_local_sale
+    )
+    assert_type(local_only, Plugin[_Sale])
+    Agent[_BookOrder](name="Books", plugins=[local_only])
+
+    def _needs_review(ctx: PluginContext[_Sale], value: object) -> PluginDecision | None:
+        return None if ctx.context.currency == "GBP" else PluginDecision.REVIEW
+
+    Plugin[_Sale](
+        name="local",
+        version="1",
+        before_handoff=_needs_review,  # type: ignore[arg-type]
+        before_output=_needs_review,  # type: ignore[arg-type]
+    )

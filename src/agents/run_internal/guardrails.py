@@ -20,6 +20,7 @@ from ..result import RunResultStreaming
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import Span, SpanError, guardrail_span
 from ..util import _error_tracing
+from .plugins import current_plugin_run
 from .run_cancellation import (
     _cancel_and_drain_turn_tasks,
     _close_tool_results,
@@ -177,6 +178,9 @@ async def run_single_output_guardrail(
     agent_output: Any,
     context: RunContextWrapper[TContext],
 ) -> OutputGuardrailResult:
+    run = current_plugin_run()
+    if run is not None and run.checked_output is not None:
+        agent_output = await run.checked_output.output_for_callback()
     with guardrail_span(guardrail.get_name()) as span_guardrail:
         result = await guardrail.run(agent=agent, agent_output=agent_output, context=context)
         span_guardrail.span_data.triggered = result.output.tripwire_triggered
