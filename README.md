@@ -160,8 +160,6 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-Explore the [examples](https://github.com/openai/openai-agents-python/tree/main/examples) directory to see the SDK in action, and read our [documentation](https://openai.github.io/openai-agents-python/) for more details.
-
 ## Contributing
 
 Please share bug reports and feature requests through [GitHub issues](https://github.com/openai/openai-agents-python/issues).
