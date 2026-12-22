@@ -2365,7 +2365,7 @@ class RunState(Generic[TContext, TAgent]):
             "current_turn": self._current_turn,
             "current_agent": current_agent_entry,
             "original_input": original_input_serialized,
-            "pending_input": self._serialize_input(self._pending_input),
+            "pending_input": self._serialize_input(self.pending_input),
             "model_responses": model_responses,
             "context": context_entry,
             "tool_use_tracker": copy.deepcopy(self._tool_use_tracker_snapshot),
@@ -2600,6 +2600,7 @@ class RunState(Generic[TContext, TAgent]):
 
         if isinstance(item, InputItem):
             result["input_id"] = item.input_id
+            result["raw_item"] = copy.deepcopy(raw_item_dict)
 
         # Add additional fields based on item type
         if hasattr(item, "output"):
@@ -5094,7 +5095,10 @@ async def _build_run_state_from_json(
         raise validation_error_factory("Run state pending_input must be a list", UserError)
     state._pending_input = cast(
         list[TResponseInputItem],
-        [dict(item) if isinstance(item, Mapping) else item for item in pending_input_raw],
+        [
+            copy.deepcopy(dict(item) if isinstance(item, Mapping) else item)
+            for item in pending_input_raw
+        ],
     )
     state._model_responses = _deserialize_model_responses(state_json.get("model_responses", []))
     if state._previous_response_id == FAKE_RESPONSES_ID:
@@ -5801,21 +5805,19 @@ def _validate_completed_tool_invocations(
             occurrences_by_call_id.setdefault(next(iter(call_ids)), []).append(occurrence)
 
     if reconstruct_legacy:
+        output_call_ids = {call_id for _, call_id in restored_outputs}
         for call_id, occurrences in occurrences_by_call_id.items():
             if call_id in state._context._tool_invocations or call_id in uncanonical_call_ids:
                 continue
-            output_types = {
-                invocation_type
-                for invocation_type, output_call_id in restored_outputs
-                if output_call_id == call_id
-            }
-            if not output_types:
+            if call_id not in output_call_ids:
                 continue
             common_identities = set(occurrences[0])
             for occurrence in occurrences[1:]:
                 common_identities.intersection_update(occurrence)
             completed_identities = [
-                identity for identity in common_identities if identity[0] in output_types
+                identity
+                for identity in common_identities
+                if (identity[0], call_id) in restored_outputs
             ]
             if completed_identities:
                 identity = next(
@@ -6046,6 +6048,7 @@ def _deserialize_items(
 
         try:
             if item_type == "input_item":
+                normalized_raw_item = copy.deepcopy(normalized_raw_item)
                 input_id = item_data.get("input_id")
                 if isinstance(input_id, str):
                     input_item = InputItem(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import stat
 import sys
 
 if sys.platform == "win32":  # pragma: no cover
@@ -40,6 +42,27 @@ class _UnixLocalFiles(_FileOps):
     def authorize(self, path: Path, *, for_write: bool = False) -> Path:
         # Reauthorize resolved paths against captured roots without following new symlinks.
         return self._policy.normalize_path(path, for_write=for_write)
+
+    def is_workspace_symlink(self, path: Path) -> bool:
+        # Non-strict resolution can return the original path for a symlink cycle.
+        try:
+            with self.parent(path, for_write=True) as (parent_fd, name):
+                entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISLNK(entry.st_mode):
+            return False
+        self._policy.absolute_workspace_path(path)
+        return True
+
+    @staticmethod
+    def symlink_target_exists(target: Path) -> bool:
+        # Only a dangling link can skip the selected user's target permission check.
+        try:
+            target.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        return True
 
     def rm(self, path: Path, *, recursive: bool) -> None:
         if recursive:

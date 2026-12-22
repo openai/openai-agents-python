@@ -18,7 +18,8 @@ from ...run_config import (
 from ...run_internal.run_cancellation import _begin_pre_stop_hook, _current_owner, _run_cleanup
 from .._mount_security import redact_mount_error_data, validate_manifest_mount_credential_boundaries
 from ..apply_patch import PatchFormat, WorkspaceEditor
-from ..entries import BaseEntry
+from ..entries import BaseEntry, Mount
+from ..entries.mounts.patterns import generated_mount_paths
 from ..errors import (
     ExecNonZeroError,
     ExecTransportError,
@@ -39,6 +40,7 @@ from ..util.parse_utils import parse_ls_la
 from ..workspace_paths import (
     WorkspacePathPolicy,
     coerce_posix_path,
+    linux_mount_path_identity,
     posix_path_as_path,
     posix_path_for_error,
     sandbox_path_str,
@@ -254,6 +256,7 @@ class BaseSandboxSession(abc.ABC):
                 raise
             raise wrapped from e
         await self._after_start()
+        self.state._resume_mount_paths = None
         self.state.workspace_root_ready = True
 
     def _set_concurrency_limits(self, limits: SandboxConcurrencyLimits) -> None:
@@ -302,7 +305,8 @@ class BaseSandboxSession(abc.ABC):
     def _mark_workspace_root_ready_from_probe(self) -> None:
         """Record that the preserved-backend workspace root was proven ready."""
 
-        self.state.workspace_root_ready = True
+        # A directory probe permits workspace reuse but cannot establish that start completed.
+        # Publish readiness only after the manifest and backend startup both succeed.
         self._start_workspace_root_ready = True
 
     def _set_start_state_preserved(self, workspace: bool, *, system: bool | None = None) -> None:
@@ -592,13 +596,15 @@ class BaseSandboxSession(abc.ABC):
         return lhs == rhs or lhs in rhs.parents or rhs in lhs.parents
 
     def _mount_relpaths_within_workspace(self) -> set[Path]:
-        root = self._workspace_root_path()
+        root = linux_mount_path_identity(self._workspace_root_path())
         mount_relpaths: set[Path] = set()
-        for _mount_entry, mount_path in self.state.manifest.mount_targets():
-            try:
-                mount_relpaths.add(mount_path.relative_to(root))
-            except ValueError:
-                continue
+        for _mount_entry, target in self.state.manifest.mount_targets():
+            mount_path = linux_mount_path_identity(target)
+            if root.is_relative_to(mount_path):
+                # An absolute volume target can contain the entire workspace.
+                mount_relpaths.add(Path("."))
+            elif mount_path.is_relative_to(root):
+                mount_relpaths.add(posix_path_as_path(mount_path.relative_to(root)))
         return mount_relpaths
 
     def _overlapping_mount_relpaths(self, rel_path: Path) -> set[Path]:
@@ -643,6 +649,13 @@ class BaseSandboxSession(abc.ABC):
 
     def _persist_workspace_skip_relpaths(self) -> set[Path]:
         skip_paths = set(self.state.manifest.ephemeral_persistence_paths())
+        # Runtime registrations belong to one session instance. Reconstruct the exclusions
+        # for retained attachments before fingerprinting or archiving a resumed workspace.
+        if self._workspace_state_preserved_on_start() or self.state.workspace_root_ready:
+            for mount, _ in self.state.manifest.mount_targets():
+                if not mount.ephemeral:
+                    pattern = getattr(mount.mount_strategy, "pattern", None)
+                    skip_paths.update(generated_mount_paths(pattern, self.state.session_id.hex))
         if self._runtime_persist_workspace_skip_relpaths:
             skip_paths.update(self._runtime_persist_workspace_skip_relpaths)
         return skip_paths
@@ -1399,6 +1412,18 @@ class BaseSandboxSession(abc.ABC):
     ) -> str:
         return await WorkspaceEditor(self).apply_patch(operations, patch_format=patch_format)
 
+    async def _delete_file(
+        self,
+        path: Path,
+        *,
+        user: str | User | None,
+        check_read: Callable[[Path], Awaitable[None]],
+    ) -> None:
+        """Check readability before removing the requested file in the workspace editor."""
+        destination = self.normalize_path(path)
+        await check_read(destination)
+        await self.rm(destination, user=user)
+
     def normalize_path(self, path: Path | str, *, for_write: bool = False) -> Path:
         policy = self._workspace_path_policy()
         return policy.normalize_path(path, for_write=for_write)
@@ -1442,6 +1467,10 @@ class BaseSandboxSession(abc.ABC):
     def _safe_zip_member_rel_path(member) -> Path | None:
         return archive_ops.safe_zip_member_rel_path(member)
 
+    async def _manifest_for_application(self) -> Manifest:
+        """Select entries for this pass without changing the session manifest."""
+        return self.state.manifest
+
     async def _apply_manifest(
         self,
         *,
@@ -1450,6 +1479,7 @@ class BaseSandboxSession(abc.ABC):
     ) -> MaterializationResult:
         return await manifest_ops.apply_manifest(
             self,
+            manifest=await self._manifest_for_application(),
             only_ephemeral=only_ephemeral,
             provision_accounts=provision_accounts,
         )
@@ -1564,6 +1594,11 @@ class BaseSandboxSession(abc.ABC):
         """Return a stable digest of the manifest state that affects resume correctness."""
 
         return snapshot_lifecycle.resume_manifest_digest(self)
+
+    async def _after_mount_applied(self, mount: Mount, dest: Path) -> None:
+        """Let the backend record ownership before the next entry runs."""
+
+        return
 
     async def _apply_entry_batch(
         self,

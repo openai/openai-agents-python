@@ -1022,6 +1022,7 @@ class AgentRunner:
 
                 pending_server_items: list[RunItem] | None = None
                 pending_input_admission_items: list[InputItem] = []
+                checked_input: list[TResponseInputItem] = []
                 input_guardrail_results: list[InputGuardrailResult] = (
                     list(run_state._input_guardrail_results) if run_state is not None else []
                 )
@@ -1044,6 +1045,7 @@ class AgentRunner:
                         run_state=run_state,
                         tracker=server_conversation_tracker,
                         admission_items=pending_input_admission_items,
+                        checked_input=checked_input,
                         generated_items=generated_items,
                         session_items=session_items,
                         model_response=model_response,
@@ -1655,8 +1657,8 @@ class AgentRunner:
                         if run_state._current_step is None:
                             run_state._current_step = NextStepRunAgain()
 
-                        pending_input = run_state.pending_input
-                        if pending_input:
+                        checked_input = list(run_state._pending_input)
+                        if checked_input:
                             pending_guardrails = current_agent.input_guardrails + (
                                 run_config.input_guardrails or []
                             )
@@ -1664,7 +1666,7 @@ class AgentRunner:
                                 await run_input_guardrails(
                                     current_agent,
                                     pending_guardrails,
-                                    pending_input,
+                                    run_state.pending_input,
                                     context_wrapper,
                                     input_guardrail_results,
                                 )
@@ -1675,26 +1677,25 @@ class AgentRunner:
                             max_turns is None or current_turn < max_turns
                         ):
                             await resume_pending_session_write(
-                                run_state, session, wrapper=context_wrapper
+                                run_state,
+                                session,
+                                wrapper=context_wrapper,
+                                checked_input=checked_input,
                             )
-                        if pending_input:
-                            admission_items = await admit_pending_input(
+                        if checked_input:
+                            pending_input_admission_items = await admit_pending_input(
                                 run_state=run_state,
+                                checked_input=checked_input,
                                 agent=current_agent,
                                 session=session,
                                 server_conversation_tracker=server_conversation_tracker,
                                 store=store_setting,
                                 wrapper=context_wrapper,
+                                generated_items=generated_items,
+                                session_items=session_items,
                             )
-                            generated_items.extend(admission_items)
-                            session_items.extend(admission_items)
                             if pending_server_items is not None:
-                                pending_server_items.extend(admission_items)
-                            pending_input_admission_items = [
-                                item for item in admission_items if isinstance(item, InputItem)
-                            ]
-                            if not run_state._pending_input:
-                                run_state._retain_history(list(generated_items), session_items)
+                                pending_server_items.extend(pending_input_admission_items)
                     current_turn += 1
                     if max_turns is not None and current_turn > max_turns:
                         _error_tracing.attach_error_to_span(
@@ -3137,7 +3138,7 @@ class AgentRunner:
                 sandbox_runtime.apply_result_metadata(streamed_result)
 
         # Kick off the actual agent loop in the background and return the streamed result object.
-        @_computer_run_scope(context_wrapper)
+        @_computer_run_scope(context_wrapper, stream=streamed_result)
         async def run_loop_impl() -> None:
             configuration_agent = (
                 run_state._current_agent

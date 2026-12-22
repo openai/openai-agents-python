@@ -42,17 +42,17 @@ class WorkspaceEditor:
         target = self._resolve(operation.path, ensure_parent=True)
         diff = operation.diff or ""
         content = apply_diff("", diff, mode="create")
-        target.write_text(content, encoding="utf-8")
+        target.write_bytes(content.encode("utf-8"))
         return ApplyPatchResult(output=f"Created {relative}")
 
     def update_file(self, operation: ApplyPatchOperation) -> ApplyPatchResult:
         relative = self._relative_path(operation.path)
         self._require_approval(operation, relative)
         target = self._resolve(operation.path)
-        original = target.read_text(encoding="utf-8")
+        original = target.read_bytes().decode("utf-8")
         diff = operation.diff or ""
         patched = apply_diff(original, diff)
-        target.write_text(patched, encoding="utf-8")
+        target.write_bytes(patched.encode("utf-8"))
         return ApplyPatchResult(output=f"Updated {relative}")
 
     def delete_file(self, operation: ApplyPatchOperation) -> ApplyPatchResult:

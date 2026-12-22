@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import bz2
 import errno
+import gzip
 import io
 import os
 import queue
@@ -14,6 +16,7 @@ import tarfile
 import threading
 import time
 import uuid
+import zipfile
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
@@ -26,11 +29,12 @@ import pytest
 from pydantic import Field, PrivateAttr
 
 import agents.sandbox.sandboxes.docker as docker_sandbox
-from agents import Agent
+from agents import Agent, RunConfig, Runner
 from agents.run_context import RunContextWrapper
 from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
-from agents.sandbox import SandboxPathGrant
+from agents.sandbox import SandboxAgent, SandboxPathGrant, SandboxRunConfig
 from agents.sandbox._mount_security import REDACTED_MOUNT_AUTHORITY_KEY
+from agents.sandbox.capabilities import Capability
 from agents.sandbox.config import DEFAULT_PYTHON_SANDBOX_IMAGE
 from agents.sandbox.entries import (
     AzureBlobMount,
@@ -72,8 +76,9 @@ from agents.sandbox.sandboxes.docker import (
 from agents.sandbox.session import SandboxSession
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_COMMAND
-from agents.sandbox.snapshot import NoopSnapshot
+from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
 from agents.sandbox.types import ExecResult, Permissions
+from agents.testing import ScriptedModel
 
 
 class _FakeDockerContainer:
@@ -1194,6 +1199,107 @@ async def test_stream_into_exec_requires_completed_exit_status() -> None:
 
 
 @pytest.mark.asyncio
+async def test_docker_extract_zip_avoids_decoded_spill(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Record actual Docker framing while stubbing unrelated container filesystem commands.
+    api = _RecordingStreamAPI()
+    session = _make_streaming_session(api)
+
+    async def validate(path: Path, **_kwargs: object) -> Path:
+        return path
+
+    async def execute(*args: object, **kwargs: object) -> ExecResult:
+        return ExecResult(stdout=b"", stderr=b"", exit_code=0)
+
+    def reject_rollover(*args: object, **kwargs: object) -> None:
+        pytest.fail("Decoded ZIP content spilled to host disk.")
+
+    monkeypatch.setattr(session, "_validate_path_access", validate)
+    monkeypatch.setattr(session, "exec", execute)
+    monkeypatch.setattr(docker_sandbox, "_STREAM_SPOOL_MAX_SIZE", 32)
+    monkeypatch.setattr(docker_sandbox.tempfile.SpooledTemporaryFile, "rollover", reject_rollover)
+    payload = b"member data" * 64
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("member.txt", payload)
+    data.seek(0)
+    await session.extract(Path("/workspace/input.zip"), data, archive_limits=None)
+    assert api.sock.sent == data.getvalue() + payload
+    assert [cast("list[str]", call["cmd"])[4] for call in api.exec_create_calls] == [
+        str(len(data.getvalue())),
+        str(len(payload)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_docker_write_checks_gzip_integrity_before_framing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The recording transport exposes the framed length and bytes sent to Docker.
+    api = _RecordingStreamAPI()
+    session = _make_streaming_session(api)
+
+    async def validate(path: Path, **_kwargs: object) -> Path:
+        return path
+
+    monkeypatch.setattr(session, "_validate_path_access", validate)
+    path = Path("/workspace/file")
+    monkeypatch.setattr(docker_sandbox, "_STREAM_SPOOL_MAX_SIZE", 8)
+    payload = b"compressed upload" * 8
+    compressed = gzip.compress(payload)
+    damaged = bytearray(compressed)
+    damaged[-8] ^= 1  # Corrupt the trailer CRC.
+    with gzip.GzipFile(fileobj=io.BytesIO(damaged)) as stream:
+        with pytest.raises(WorkspaceArchiveWriteError) as exc_info:
+            await session.write(path, stream, user="user")
+    assert isinstance(exc_info.value.cause, gzip.BadGzipFile)
+    assert not api.exec_create_calls
+
+    with io.BufferedReader(gzip.GzipFile(fileobj=io.BytesIO(compressed))) as stream:
+        assert stream.read(3) == payload[:3]
+        await session.write(path, stream, user="user")
+    framed = cast("list[str]", api.exec_create_calls[0]["cmd"])
+    assert framed[4] == str(len(payload[3:]))
+    assert bytes(api.sock.sent) == payload[3:]
+
+
+@pytest.mark.asyncio
+async def test_docker_write_bounds_one_way_decoder(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A gzip reader reports seekability even on a pipe, whereas a bzip2 reader does not.
+    class OneWay(io.BytesIO):
+        def seekable(self) -> bool:
+            return False
+
+        def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+            raise io.UnsupportedOperation("Cannot rewind this source")
+
+    api = _RecordingStreamAPI()
+    session = _make_streaming_session(api)
+
+    async def validate(path: Path, **_kwargs: object) -> Path:
+        return path
+
+    monkeypatch.setattr(session, "_validate_path_access", validate)
+    monkeypatch.setattr(docker_sandbox, "_STREAM_SPOOL_MAX_SIZE", 8)
+    path = Path("/workspace/file")
+    with gzip.GzipFile(fileobj=OneWay(gzip.compress(b"123456789"))) as stream:
+        with pytest.raises(WorkspaceArchiveWriteError) as exc_info:
+            await session.write(path, stream, user="user")
+        assert isinstance(exc_info.value.cause, io.UnsupportedOperation)
+        assert not stream.closed
+    assert not api.exec_create_calls
+    with gzip.GzipFile(fileobj=OneWay(gzip.compress(b"12345678"))) as stream:
+        await session.write(path, stream, user="user")
+        assert not stream.closed
+    assert bytes(api.sock.sent) == b"12345678"
+
+    # Explicitly non-seekable readers have always supported uploads beyond the memory threshold.
+    api.sock = _RecordingStreamSocket()
+    with bz2.BZ2File(OneWay(bz2.compress(b"123456789"))) as decoder:
+        await session.write(path, decoder, user="user")
+    assert bytes(api.sock.sent) == b"123456789"
+
+
+@pytest.mark.asyncio
 async def test_stream_into_exec_frames_non_seekable_stream() -> None:
     """A non-seekable stream is buffered so the byte count is still correct."""
 
@@ -1412,30 +1518,53 @@ async def test_docker_persist_workspace_prunes_mount_paths_without_mount_lifecyc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ancestor", [False, True])
 async def test_docker_persist_workspace_skips_workspace_root_mount_without_traversing_remote_data(
     tmp_path: Path,
+    ancestor: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host_root = tmp_path / "container"
-    workspace = host_root / "workspace"
+    root = "/mnt/data/work" if ancestor else "/workspace"
+    workspace = host_root / root.lstrip("/")
     workspace.mkdir(parents=True)
     (workspace / "remote.txt").write_text("remote", encoding="utf-8")
 
     session = _HostBackedDockerSession(
         host_root=host_root,
         manifest=Manifest(
-            root="/workspace",
+            root=root,
             entries={
-                "root-mount": _RecordingMount(mount_path=Path("/workspace")),
+                "root-mount": S3Mount(
+                    bucket="bucket",
+                    ephemeral=False,
+                    read_only=False,
+                    mount_path=Path("//mnt/data"),
+                    mount_strategy=DockerVolumeMountStrategy(driver="rclone"),
+                )
+                if ancestor
+                else _RecordingMount(mount_path=Path("/workspace")),
             },
         ),
     )
 
     archive = await session.persist_workspace()
 
-    names = _archive_member_names(archive)
+    payload = archive.read()
+    names = _archive_member_names(io.BytesIO(payload))
 
     assert "." in names
     assert "remote.txt" not in names
+
+    async def unexpected_extract(**kwargs: object) -> None:
+        pytest.fail("Extracting the staging directory would change mounted root metadata.")
+
+    monkeypatch.setattr(session, "_stream_into_exec", unexpected_extract)
+    await session._clear_workspace_root_on_resume()
+    await session.hydrate_workspace(io.BytesIO(payload))
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.hydrate_workspace(io.BytesIO(_tar_bytes("remote.txt")))
+    assert (workspace / "remote.txt").read_text(encoding="utf-8") == "remote"
 
 
 @pytest.mark.asyncio
@@ -1880,6 +2009,134 @@ async def test_docker_hydrate_workspace_rejects_unsafe_tar_members(
         "reason": reason,
         "member": member_name,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["remove", "move"])
+async def test_docker_resume_rejects_displaced_volume_before_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    # Back the reconnected volume with a real sentinel to expose recursive workspace cleanup.
+    host_root = tmp_path / "container"
+    sentinel = host_root / "workspace" / "data" / "report"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_bytes(b"external")
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        read_only=False,
+        mount_strategy=DockerVolumeMountStrategy(driver="rclone"),
+    )
+    session = _HostBackedDockerSession(
+        host_root=host_root, manifest=Manifest(root="/workspace", entries={"data": mount})
+    )
+    session.state.workspace_root_ready = True
+    snapshot = LocalSnapshot(id="docker-snapshot", base_path=tmp_path / "snapshots")
+    await snapshot.persist(io.BytesIO(_tar_bytes("restored")))
+    session.state.snapshot = snapshot
+
+    class Update(Capability):
+        def process_manifest(self, manifest: Manifest) -> Manifest:
+            old = manifest.entries.pop("data")
+            if change == "move":
+                manifest.entries["moved"] = old
+            return manifest
+
+    async def resume(state: DockerSandboxSessionState) -> DockerSandboxSession:
+        session.state.manifest = state.manifest
+        return session
+
+    client = DockerSandboxClient(docker_client=object())
+    monkeypatch.setattr(client, "resume", resume)
+    agent = SandboxAgent(
+        name="worker", capabilities=[Update(type="change-volume")], model=ScriptedModel([])
+    )
+    config = RunConfig(sandbox=SandboxRunConfig(client=client, session_state=session.state))
+    with pytest.raises(ValueError, match="existing mount"):
+        await Runner.run(agent, "go", run_config=config)
+    assert sentinel.read_bytes() == b"external"
+
+
+@pytest.mark.asyncio
+async def test_docker_resume_validates_before_clearing_live_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "container" / "workspace"
+    remote = workspace / "data" / "report"
+    remote.parent.mkdir(parents=True)
+    remote.write_bytes(b"external")
+    local = workspace / "local"
+    local.write_bytes(b"live")
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        mount_strategy=DockerVolumeMountStrategy(driver="rclone"),
+    )
+    session = _HostBackedDockerSession(
+        host_root=tmp_path / "container",
+        manifest=Manifest(root="/workspace", entries={"data": mount}),
+    )
+    snapshot = LocalSnapshot(id="docker-snapshot", base_path=tmp_path / "snapshots")
+    session.state.snapshot = snapshot
+    await snapshot.persist(io.BytesIO(_tar_bytes("data/report")))
+
+    # Use the host-backed filesystem for cleanup and record only the final container stream.
+    extracted: list[str] = []
+
+    async def extract(*, cmd: list[str], stream: io.IOBase, error_path: Path) -> None:
+        assert not local.exists()
+        with tarfile.open(fileobj=stream) as tar:
+            extracted.extend(tar.getnames())
+
+    monkeypatch.setattr(session, "_stream_into_exec", extract)
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.start()
+    assert local.read_bytes() == b"live"
+    assert remote.read_bytes() == b"external"
+    assert not extracted
+
+    await snapshot.persist(io.BytesIO(_tar_bytes("restored")))
+    await session.start()
+    assert extracted == ["restored"]
+    assert remote.read_bytes() == b"external"
+
+
+@pytest.mark.asyncio
+async def test_docker_hydration_rejects_legacy_archive_member_under_mount(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "container" / "workspace"
+    sentinel = workspace / "data" / "old-report"
+    sentinel.parent.mkdir(parents=True)
+    sentinel.write_bytes(b"external")
+    (workspace / "local").write_bytes(b"workspace")
+    mount = S3Mount(
+        bucket="bucket",
+        ephemeral=False,
+        read_only=False,
+        mount_path=Path("//workspace/data"),
+        mount_strategy=DockerVolumeMountStrategy(driver="rclone"),
+    )
+    session = _HostBackedDockerSession(
+        host_root=tmp_path / "container",
+        manifest=Manifest(root="/workspace", entries={"volume": mount}),
+    )
+
+    names = _archive_member_names(await session.persist_workspace())
+    assert "local" in names
+    assert "data/old-report" not in names
+    await session._clear_workspace_root_on_resume()
+    assert not (workspace / "local").exists()
+    assert sentinel.read_bytes() == b"external"
+
+    async def unexpected_extract(**kwargs: object) -> None:
+        pytest.fail("Mounted files must be rejected before streaming data into tar.")
+
+    monkeypatch.setattr(session, "_stream_into_exec", unexpected_extract)
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.hydrate_workspace(io.BytesIO(_tar_bytes("data/old-report")))
+    assert sentinel.read_bytes() == b"external"
 
 
 @pytest.mark.asyncio

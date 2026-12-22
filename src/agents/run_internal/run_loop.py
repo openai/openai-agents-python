@@ -1241,6 +1241,7 @@ async def start_streaming(
 
         pending_server_items: list[RunItem] | None = None
         pending_input_admission_items: list[InputItem] = []
+        checked_input: list[TResponseInputItem] = []
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
         def _commit_model_turn() -> None:
@@ -1258,6 +1259,7 @@ async def start_streaming(
                 run_state=run_state,
                 tracker=server_conversation_tracker,
                 admission_items=pending_input_admission_items,
+                checked_input=checked_input,
                 generated_items=streamed_result._model_input_items,
                 session_items=streamed_result.new_items,
                 model_response=model_response,
@@ -1833,7 +1835,8 @@ async def start_streaming(
             if streamed_result.is_complete:
                 break
 
-            if run_state is not None and run_state._pending_input:
+            checked_input = list(run_state._pending_input) if run_state is not None else []
+            if run_state is not None and checked_input:
                 if run_state._current_step is None:
                     run_state._current_step = NextStepRunAgain()
                 pending_input = run_state.pending_input
@@ -1872,29 +1875,26 @@ async def start_streaming(
                 and run_state.checkpoint_reason
                 and (max_turns is None or current_turn < max_turns)
             ):
-                await resume_pending_session_write(run_state, session, wrapper=context_wrapper)
-            if run_state is not None and run_state._pending_input:
+                await resume_pending_session_write(
+                    run_state, session, wrapper=context_wrapper, checked_input=checked_input
+                )
+            if run_state is not None and checked_input:
                 store_setting = current_agent.model_settings.resolve(
                     run_config.model_settings
                 ).store
-                admission_items = await admit_pending_input(
+                pending_input_admission_items = await admit_pending_input(
                     run_state=run_state,
+                    checked_input=checked_input,
                     agent=current_agent,
                     session=session,
                     server_conversation_tracker=server_conversation_tracker,
                     store=store_setting,
                     wrapper=context_wrapper,
+                    generated_items=streamed_result._model_input_items,
+                    session_items=streamed_result.new_items,
                 )
-                streamed_result._model_input_items.extend(admission_items)
-                streamed_result.new_items.extend(admission_items)
                 if pending_server_items is not None:
-                    pending_server_items.extend(admission_items)
-                pending_input_admission_items = [
-                    item for item in admission_items if isinstance(item, InputItem)
-                ]
-                if not run_state._pending_input:
-                    run_state._generated_items = list(streamed_result._model_input_items)
-                    run_state._session_items = list(streamed_result.new_items)
+                    pending_server_items.extend(pending_input_admission_items)
 
             current_turn += 1
             streamed_result._current_turn_persisted_item_count = 0

@@ -1,3 +1,4 @@
+import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from typing import Any
@@ -8,6 +9,7 @@ from pydantic import ValidationError
 
 from agents import ModelBehaviorError, UserError
 from agents.testing import ScriptedModel, assistant_message, function_call
+from examples.agent_patterns import langchain_citations
 from examples.agent_patterns.background_booking import (
     BookingRequest,
     DemoServices,
@@ -77,8 +79,8 @@ async def test_stream_preserves_the_original_question_answer_and_citations() -> 
 
     async def stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
         assert inputs == {"question": "Am I eligible?"}
-        yield {"answer": "Yes, "}
-        assert preview == ["Yes, "]
+        yield {"answer": "Yes,\x1b\u202e "}
+        assert preview == ["Yes,\x1b\u202e "]
         yield {"answer": "within 30 days.", "citations": [citation]}
 
     model = tool_call("search_documents")
@@ -87,8 +89,46 @@ async def test_stream_preserves_the_original_question_answer_and_citations() -> 
     settings = model.calls[0].model_settings
     assert settings.tool_choice == "required"
     assert settings.parallel_tool_calls is False
-    assert answer.model_dump() == {"answer": "Yes, within 30 days.", "citations": [citation]}
-    assert preview == ["Yes, ", "within 30 days."]
+    assert answer.model_dump() == {
+        "answer": "Yes,\x1b\u202e within 30 days.",
+        "citations": [citation],
+    }
+    assert preview == ["Yes,\x1b\u202e ", "within 30 days."]
+
+
+async def test_citation_display_escapes_controls_and_preserves_json(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    citation = {"document": "規約\u009b2K\u202e.pdf", "page": 3, "section": "\u2066返品\u2069"}
+
+    async def stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
+        yield {"answer": "返金\t\x1b"}
+        assert capsys.readouterr().out == "Preview: 返金\t\\u001b"
+        yield {"answer": "[2K\r可\n", "citations": [citation]}
+
+    monkeypatch.setattr(langchain_citations, "demo_stream", stream)
+    await langchain_citations.main()
+
+    preview, display = capsys.readouterr().out.split("\nFinal result: ")
+    assert preview == "[2K\\u000d可\n"
+    assert "規約\\u009b2K\\u202e.pdf" in display
+    assert "\\u2066返品\\u2069" in display
+    assert json.loads(display) == {"answer": "返金\t\x1b[2K\r可\n", "citations": [citation]}
+
+
+async def test_invalid_citations_leave_only_an_escaped_preview_and_warning(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    async def stream(inputs: dict[str, str]) -> AsyncIterator[dict[str, Any]]:
+        yield {"answer": "Uncited\u202e\x7f"}
+
+    monkeypatch.setattr(langchain_citations, "demo_stream", stream)
+    await langchain_citations.main()
+
+    assert capsys.readouterr().out == (
+        "Preview: Uncited\\u202e\\u007f\n"
+        "Discard the preview. The search did not return a valid cited answer.\n"
+    )
 
 
 async def test_mixed_preview_cannot_be_confirmed_by_the_first_search() -> None:

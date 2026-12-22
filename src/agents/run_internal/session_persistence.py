@@ -49,6 +49,7 @@ from ..memory import (
     Session,
     SessionInputCallback,
     SessionSettings,
+    await_session_mutation,
     is_openai_responses_compaction_aware_session,
 )
 from ..memory.openai_conversations_session import (
@@ -198,41 +199,59 @@ def record_compaction_model_response(
     )
 
 
+def _checked_input_ids(
+    run_state: RunState[Any], checked_input: list[TResponseInputItem]
+) -> set[int]:
+    # Guardrails and Session writes can await callbacks that stage or withdraw input.
+    checked = {id(raw) for raw in checked_input}
+    if not checked.issubset(map(id, run_state._pending_input)):
+        raise UserError("Pending input was removed during validation. Retry the run.")
+    return checked
+
+
 async def admit_pending_input(
     *,
     run_state: RunState[Any],
+    checked_input: list[TResponseInputItem],
     agent: Any,
     session: Session | None,
     server_conversation_tracker: OpenAIServerConversationTracker | None,
     store: bool | None,
     wrapper: RunContextWrapper[Any],
-) -> list[RunItem]:
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+) -> list[InputItem]:
     """Admit staged RunState input into the active conversation ownership boundary.
 
     The caller must run pending-input guardrails first. Client-managed sessions accept the input
     before the model call, while server-managed conversations keep it pending until a model
     response confirms that the server accepted the request.
     """
-    pending_input = run_state.pending_input
-    if not pending_input:
-        return []
+    checked = _checked_input_ids(run_state, checked_input)
+    pending_input = copy.deepcopy(checked_input)
 
     _raise_if_stopped()
-    admission_items: list[RunItem] = [
-        InputItem(agent=agent, raw_item=item) for item in pending_input
-    ]
+    admission_items = [InputItem(agent=agent, raw_item=item) for item in pending_input]
+    local_session = session if server_conversation_tracker is None else None
 
-    if session is not None and server_conversation_tracker is None:
-        await save_result_to_session(
-            session,
-            [],
-            admission_items,
-            None,
-            store=store,
-            wrapper=wrapper,
-        )
-    if server_conversation_tracker is None:
-        run_state.clear_pending_input()
+    async def admit() -> None:
+        if local_session is not None:
+            await save_result_to_session(
+                local_session, [], list(admission_items), None, store=store, wrapper=wrapper
+            )
+        generated_items.extend(admission_items)
+        session_items.extend(admission_items)
+        if server_conversation_tracker is None:
+            pending = run_state._pending_input
+            pending[:] = [raw for raw in pending if id(raw) not in checked]
+            run_state._retain_history(list(generated_items), session_items)
+
+    if local_session is not None:
+        # A Session can commit before propagating cancellation. Publish the same
+        # admission before the caller can recover these messages as pending.
+        await await_session_mutation(admit())
+    else:
+        await admit()
 
     return admission_items
 
@@ -263,6 +282,7 @@ def commit_server_response(
     run_state: RunState[Any],
     tracker: OpenAIServerConversationTracker,
     admission_items: list[InputItem],
+    checked_input: list[TResponseInputItem],
     generated_items: list[RunItem],
     session_items: list[RunItem],
     model_response: ModelResponse,
@@ -279,9 +299,13 @@ def commit_server_response(
             generated_items=generated_items,
             session_items=session_items,
         )
-        run_state._pending_input = copy.deepcopy(
-            [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
-        )
+        confirmed = {
+            id(raw)
+            for item, raw in zip(admission_items, checked_input, strict=True)
+            if item.input_id in accepted_ids
+        }
+        pending = run_state._pending_input
+        pending[:] = [raw for raw in pending if id(raw) not in confirmed]
 
     if not accepted_ids:
         if not resuming:
@@ -2036,6 +2060,7 @@ async def resume_pending_session_write(
     *,
     wrapper: RunContextWrapper[Any] | None = None,
     defer_held: bool = False,
+    checked_input: list[TResponseInputItem] | None = None,
 ) -> None:
     """Settle a resumed output batch before allowing further model work.
 
@@ -2059,6 +2084,8 @@ async def resume_pending_session_write(
             return
         if defer_held and run_state.checkpoint_reason:
             return
+        if checked_input:
+            _checked_input_ids(run_state, checked_input)
         # The entry settle offers the batch with no accompanying resolved items, so the
         # pairing contract applies against the batch alone: a call whose output a
         # detached handoff filter dropped must not land dangling here either.
