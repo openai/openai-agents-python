@@ -199,6 +199,33 @@
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/visualization/"/>
     </url>
     <url>
+        <loc>Nonea2a/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/"/>
+    </url>
+    <url>
+        <loc>Nonea2a/client/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/client/"/>
+    </url>
+    <url>
+        <loc>Nonea2a/executor/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/executor/"/>
+    </url>
+    <url>
         <loc>Nonemodels/</loc>
         <lastmod>2026-12-22</lastmod>
         <changefreq>daily</changefreq>
@@ -2807,6 +2834,33 @@
         <xhtml:link rel="alternate" hreflang="en" href="Nonevisualization/"/>
         <xhtml:link rel="alternate" hreflang="ko" href="Noneko/visualization/"/>
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/visualization/"/>
+    </url>
+    <url>
+        <loc>Noneja/a2a/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/"/>
+    </url>
+    <url>
+        <loc>Noneja/a2a/client/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/client/"/>
+    </url>
+    <url>
+        <loc>Noneja/a2a/executor/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/executor/"/>
     </url>
     <url>
         <loc>Noneja/models/</loc>
@@ -5419,6 +5473,33 @@
         <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/visualization/"/>
     </url>
     <url>
+        <loc>Noneko/a2a/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/"/>
+    </url>
+    <url>
+        <loc>Noneko/a2a/client/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/client/"/>
+    </url>
+    <url>
+        <loc>Noneko/a2a/executor/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/executor/"/>
+    </url>
+    <url>
         <loc>Noneko/models/</loc>
         <lastmod>2026-12-22</lastmod>
         <changefreq>daily</changefreq>
@@ -8027,6 +8108,33 @@
         <xhtml:link rel="alternate" hreflang="en" href="Nonevisualization/"/>
         <xhtml:link rel="alternate" hreflang="ja" href="Noneja/visualization/"/>
         <xhtml:link rel="alternate" hreflang="ko" href="Noneko/visualization/"/>
+    </url>
+    <url>
+        <loc>Nonezh/a2a/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/"/>
+    </url>
+    <url>
+        <loc>Nonezh/a2a/client/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/client/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/client/"/>
+    </url>
+    <url>
+        <loc>Nonezh/a2a/executor/</loc>
+        <lastmod>2026-12-22</lastmod>
+        <changefreq>daily</changefreq>
+        <xhtml:link rel="alternate" hreflang="zh" href="Nonezh/a2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="en" href="Nonea2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="ja" href="Noneja/a2a/executor/"/>
+        <xhtml:link rel="alternate" hreflang="ko" href="Noneko/a2a/executor/"/>
     </url>
     <url>
         <loc>Nonezh/models/</loc>
