@@ -12,7 +12,16 @@ from openai.types.responses.response_computer_tool_call import (
     ResponseComputerToolCall,
 )
 
-from agents import Agent, ComputerTool, InputItem, RunConfig, Runner, function_tool, tool_namespace
+from agents import (
+    Agent,
+    ComputerTool,
+    HandoffInputData,
+    InputItem,
+    RunConfig,
+    Runner,
+    function_tool,
+    tool_namespace,
+)
 from agents.exceptions import InputGuardrailTripwireTriggered, ModelBehaviorError, UserError
 from agents.guardrail import GuardrailFunctionOutput, InputGuardrail
 from agents.items import ModelResponse, TResponseInputItem
@@ -401,6 +410,100 @@ async def test_interruption_without_guaranteed_next_model_rejects_input(
     before = state.to_json()
     with pytest.raises(UserError, match="tool result may end the run"):
         state.add_input("Late input")
+    assert state.to_json() == before
+
+
+def _source_with_approval_and_handoff(
+    delegate: Agent[Any], calls: list[str], *, extra_handoff: bool = False
+) -> Agent[Any]:
+    @function_tool(needs_approval=True)
+    def guarded() -> str:
+        calls.append("guarded")
+        return "Tool result"
+
+    delegates = [delegate]
+    if extra_handoff:
+        delegates.append(Agent(name="other", model=ScriptedModel()))
+    return Agent(
+        name="source",
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call("guarded", "{}", "guarded-call"),
+                    *(get_handoff_tool_call(agent) for agent in delegates),
+                ]
+            ]
+        ),
+        tools=[guarded],
+        handoffs=list(delegates),
+        tool_use_behavior="stop_on_first_tool",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_pending_handoff_takes_precedence_over_stop_on_first_tool(streamed: bool) -> None:
+    calls: list[str] = []
+    delegate_model = ScriptedModel([[get_text_message("Delegate done")]])
+    delegate = Agent(name="delegate", model=delegate_model)
+    source = _source_with_approval_and_handoff(delegate, calls)
+    paused = await Runner.run(source, "Initial request")
+    state = paused.to_state()
+    state.add_input("Use the updated quote")
+    state = await RunState.from_string(source, state.to_string())
+    assert calls == []
+    state.approve(state.get_interruptions()[0])
+
+    if streamed:
+        resumed = Runner.run_streamed(source, state)
+        async for _event in resumed.stream_events():
+            pass
+    else:
+        resumed = await Runner.run(source, state)
+
+    assert calls == ["guarded"]
+    assert resumed.final_output == "Delegate done"
+    assert state.pending_input == []
+    assert len(delegate_model.calls) == 1
+    model_input = cast(list[TResponseInputItem], delegate_model.calls[0].input)
+    assert [_message_text(item) for item in model_input].count("Use the updated quote") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("guarded_destination", "extra_handoff"), [(True, False), (False, False), (False, True)]
+)
+async def test_failed_handoff_filter_does_not_leave_a_pending_transfer(
+    guarded_destination: bool,
+    extra_handoff: bool,
+) -> None:
+    def fail_filter(data: HandoffInputData) -> HandoffInputData:
+        raise RuntimeError("Filter failed")
+
+    delegate = Agent(
+        name="delegate",
+        model=ScriptedModel(),
+        tool_use_behavior="stop_on_first_tool",
+        input_guardrails=[
+            InputGuardrail(
+                lambda *_: GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+            )
+        ],
+    )
+    calls: list[str] = []
+    source = _source_with_approval_and_handoff(delegate, calls, extra_handoff=extra_handoff)
+    config = RunConfig(
+        handoff_input_filter=fail_filter, run_handoff_input_guardrails=guarded_destination
+    )
+    state = (await Runner.run(source, "Initial request", run_config=config)).to_state()
+    state.approve(state.get_interruptions()[0])
+    with pytest.raises(RuntimeError, match="Filter failed"):
+        await Runner.run(source, state, run_config=config)
+
+    assert calls == ["guarded"]
+    before = state.to_json()
+    with pytest.raises(UserError, match="tool result may end the run"):
+        state.add_input("Too late")
     assert state.to_json() == before
 
 

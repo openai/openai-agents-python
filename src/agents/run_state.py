@@ -1151,7 +1151,6 @@ class RunState(Generic[TContext, TAgent]):
                 if item.tool_name is not None
             }
             # Completed siblings also participate in the resumed turn's final-output decision.
-            # A pending handoff takes precedence and continues with the receiving agent instead.
             if (
                 self._last_processed_response is not None
                 and not self._last_processed_response.handoffs
@@ -1163,13 +1162,30 @@ class RunState(Generic[TContext, TAgent]):
                 isinstance(tool_use_behavior, dict)
                 and bool(response_tool_names & set(tool_use_behavior.get("stop_at_tool_names", [])))
             )
-            if stops_before_next_model or callable(tool_use_behavior):
+            if (
+                stops_before_next_model or callable(tool_use_behavior)
+            ) and not self._has_pending_handoff():
                 raise UserError(
                     "Cannot add input to an interrupted RunState whose tool result may end the run"
                 )
 
         normalized = ItemHelpers.input_to_new_input_list(input)
         self._pending_input.extend(copy.deepcopy(normalized))
+
+    def _has_pending_handoff(self) -> bool:
+        """An open transfer takes precedence over finalizing a tool result on resume."""
+        from .run_internal.tool_execution import extract_tool_call_id
+
+        response = self._last_processed_response
+        if response is None or not response.handoffs or not self._retry_step_open():
+            return False
+        # The runner chooses one handoff and ignores the rest. It can publish that choice
+        # before a hook or filter fails, leaving the original interruption in place.
+        call_ids = {run.tool_call.call_id for run in response.handoffs}
+        return not any(
+            isinstance(item, HandoffOutputItem) and extract_tool_call_id(item.raw_item) in call_ids
+            for item in self._generated_items
+        )
 
     def clear_pending_input(self) -> None:
         """Remove all input staged for the next resumed model call."""
