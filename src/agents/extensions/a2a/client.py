@@ -556,10 +556,12 @@ class A2AClient:
             refresh the snapshot.
         card_url: Same-origin URL from which to fetch and validate the card before each RPC.
         http_client: Caller-owned client for RPC requests, for example to supply authentication.
-        timeout: Positive finite deadline in seconds per public operation, including discovery and
-            preliminary reads. Defaults to 30 and overrides HTTP client timeouts. On failure,
-            cleanup can take up to one extra second per owned resource, capped per resource by this
-            timeout.
+        timeout: Positive finite timeout in seconds per public operation. For `send_message()`
+            and `continue_task()`, the timer starts after the client builds the local
+            `SendMessageRequest` and before JSON-RPC encoding. Discovery and preliminary task
+            reads share the same deadline. Defaults to 30 and overrides HTTP client timeouts.
+            On failure, cleanup can take up to one extra second per owned resource, capped per
+            resource by this timeout.
         card_http_client: Separate caller-owned client for `card_url`. Card retrieval is anonymous
             by default.
 
