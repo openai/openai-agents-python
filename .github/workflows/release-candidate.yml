@@ -83,6 +83,8 @@ jobs:
           name: generated-contract-${{ github.run_attempt }}
           path: tests/fixtures/released_api_contract.json
           retention-days: 1
+      - name: Run each plugin example with the installed candidate wheel
+        run: ./.github/scripts/test_plugin_examples.sh
 
   update:
     needs: [discover, contract]

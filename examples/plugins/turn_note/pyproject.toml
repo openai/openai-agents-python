@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agents-example-turn-note"
+dynamic = ["version"]
+description = "Add an instruction to one model request"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10,<3.15"
+dependencies = ["openai-agents>=0.30.0,<1"]
+keywords = ["openai-agents-plugin"]
+
+[project.urls]
+Issues = "https://github.com/openai/openai-agents-python/issues"
+
+[project.entry-points."openai_agents.plugins.v1"]
+"example.turn-note" = "example_turn_note:turn_note"
+
+[tool.hatch.version]
+path = "src/example_turn_note/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/example_turn_note"]
