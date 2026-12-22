@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Any, cast
+from uuid import uuid4
 
 from openai.types.responses import ResponseFunctionToolCall
 
@@ -126,6 +127,19 @@ class ToolContext(RunContextWrapper[TContext]):
     def qualified_tool_name(self) -> str:
         """Return the tool name qualified by namespace when available."""
         return tool_trace_name(self.tool_name, self.tool_namespace) or self.tool_name
+
+    @property
+    def invocation_id(self) -> str:
+        """Match this attempt's PluginEvents with its on_tool_start or on_tool_end hook.
+
+        Each attempt gets a fresh ID, even for the same provider call ID.
+        The SDK omits this ID from approval decisions and saved state.
+        """
+        owner = vars(dispatch_origin(self) or self)
+        if "_invocation_id" not in owner:
+            # Concurrent loggers can read this context before any listener has used the ID.
+            owner.setdefault("_invocation_id", uuid4().hex)
+        return cast(str, owner["_invocation_id"])
 
     def _owns_pending_approval(self, approval_item: ToolApprovalItem) -> bool:
         target_identity_and_scope = tool_invocation_identity_and_scope(

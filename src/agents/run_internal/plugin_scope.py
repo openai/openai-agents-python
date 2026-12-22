@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from ..run_config import RunOptions
     from ..run_context import _ToolInvocationRecord
     from ..tool_context import ToolContext
+    from .plugin_tool_wrappers import ToolWrappers
     from .plugins import PluginRun
 
 
@@ -131,6 +132,7 @@ class ToolDispatch(AbstractContextManager["ToolDispatch"]):
         self.reviews: set[_ToolInvocationRecord] = set()
         self.record: _ToolInvocationRecord | None = None
         self.record_entry = record_entry
+        self.wrappers: ToolWrappers | None = None
         self.check_stop: Callable[[bool], None] | None = None
         # Until Runner enters the invoker, an approval or guardrail has no authority to call it.
         self.origin.attach(context)

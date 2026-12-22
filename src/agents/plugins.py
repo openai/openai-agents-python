@@ -22,7 +22,7 @@ Add any tools a package exports to the ordinary Agent.tools inventory before you
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import InitVar, dataclass, field
 from enum import Enum
 from typing import Any, Generic, Literal, TypeAlias
@@ -30,7 +30,7 @@ from weakref import ReferenceType, ref
 
 from typing_extensions import TypeVar
 
-from . import items, run_config, tool as tool_api
+from . import _tool_identity, items, run_config, tool as tool_api
 from ._response_parts import ResponsePart
 from .exceptions import (
     PluginConflictError as PluginConflictError,
@@ -55,6 +55,9 @@ __all__ = [
     "PluginToolCall",
     "RequiredChecks",
     "ResponsePart",
+    "ToolGrant",
+    "ToolInvocation",
+    "ToolNext",
     "VetoDecision",
 ]
 
@@ -154,6 +157,14 @@ class PluginContext(Generic[_TContext_co]):
     """
 
     context: _TContext_co = field(repr=False)
+    """App context supplied to the hook.
+
+    For a cached price, use the same authenticated account the supplier priced for.
+    Wrappers for one call share a Python task. A formatter can set a ContextVar to log
+    in to a shared printer. If the cache uses that login as the customer, the next
+    shop can get the first shop's price.
+    """
+
     agent_name: str
     turn: int
 
@@ -213,6 +224,134 @@ class PluginEvent:
     turn: int
     hook: str
     action: str
+    """Tool wrappers report body_returned as soon as the function returns to the SDK.
+
+    Validation and delivery can still fail. body_started means the function began and
+    the SDK observed no return. body_replaced means the SDK accepted a raw replacement.
+    body_not_started means the function never began. These actions describe the
+    decorated function. Check external effects with the service that owns them.
+    """
+
+    invocation_id: str | None = field(default=None, kw_only=True)
+    """Match this event to ToolContext.invocation_id in the app's tool hooks.
+
+    After approval and input guardrails, tool wrappers and "dispatched" or "withheld"
+    check_tool events share this ID. Earlier holds and check decisions leave it None.
+    A late outcome matches the invoice recorded by on_tool_start for that attempt.
+    For an inner call, record the invoice in the hook passed to Agent.as_tool(hooks=...).
+    The outer hook can miss it. A resumed delegation can also pause again
+    without emitting a start or end hook for the current attempt.
+    """
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class ToolInvocation(PluginToolCall):
+    """One granted visit to a decorated function.
+
+    Use `name` and `namespace` to describe the selected tool. Use
+    `matches(audited_tool)` if a lookup is specific to an audited function.
+
+    Wrappers run after input validation and see Python values before output validation.
+    Both arguments and results can include fields the validators strip.
+    On failure a wrapper can also receive the supplier's exception. Before giving
+    it this access, see [ToolGrant](plugins.md#agents.plugins.ToolGrant).
+    """
+
+    arguments: str = field(repr=False)
+    """Exact JSON the supplier's callback passed to the decorator."""
+
+    tool_key: Hashable = field(init=False, repr=False)
+    """A process-local key for this exact tool. A copy of the tool gets a different key.
+
+    Use the key itself in a dictionary, together with the account and inputs the
+    supplier uses. Don't store its id or hash. Keeping the key does not keep the
+    tool alive or grant access to it.
+    """
+
+    def __post_init__(self, selected: tool_api.FunctionTool) -> None:
+        super().__post_init__(selected)
+        object.__setattr__(self, "tool_key", _tool_identity.tool_instance_key(selected))
+
+
+ToolNext: TypeAlias = Callable[[], Awaitable[object]]
+"""Receive a raw result from the next wrapper or the function body.
+
+In an `around_call` formatter, use `await call_next()` exactly once. Await
+it directly in the task running your formatter. Starting a separate task
+for it raises PluginError. An `around_handler` cache can skip it on a hit.
+Neither hook can retry the continuation after a timeout.
+
+The wrappers for one visit nest in a single publisher task. The async body
+runs in the supplier's task. A sync body uses a worker thread.
+
+Your timeout can expire while the supplier continues a paid read. Once the
+body starts, this await can last through the supplier's cleanup. Hold a
+capacity limiter's slot across the await to keep the second customer
+waiting during any rollback the body itself awaits.
+
+Check the bill before retrying a purchase. The supplier may already have
+bought a second quote. See [ToolGrant](plugins.md#agents.plugins.ToolGrant).
+"""
+
+_ToolWrapper: TypeAlias = Callable[
+    [PluginContext[TContext], ToolInvocation, ToolNext], Awaitable[object]
+]
+
+
+@dataclass(frozen=True, repr=False, eq=False)
+class ToolGrant:
+    """Let a trusted plugin see and change the raw result of this exact decorated tool.
+
+    The hook gets a `ToolInvocation` with `matches` and a `tool_key`. If your
+    app also gives a publisher the supplier tool itself, revoking the grant
+    cannot undo changes the publisher made to that tool.
+
+    The supplier can pay twice before Runner raises an error, even with a
+    formatter that just forwards the result. Running the wrapper adds a
+    wait before the supplier gets its receipt. Suppose a broker pays 35p
+    for a freight quote, times out during that wait and buys a backup quote.
+    You can see the usual £11.50 rate and have paid 70p in lookup fees.
+
+    Before granting access, test a timeout just after the service bills you.
+    Leave the tool ungranted unless you know how the supplier prevents a
+    second charge or posting. On the same Agent you can grant access to an
+    audited catalog and leave the postage tool ungranted. Use check_tool
+    without a grant if you only need review.
+
+    Also check what the publisher's cache or error reporter keeps. It can
+    receive raw arguments, results and exceptions. A reporter that captures
+    traceback locals can collect an API key from a private helper even when the
+    model sees only “Try the branch tomorrow.”
+
+    Add the grant to RunConfig.plugin_tool_grants on each worker. Without a
+    grant, Runner skips these wrappers. If you use RequiredChecks, pass the
+    same Plugin instance to both constructors.
+
+    Ask a supplier with a local queue to forward both the SDK ToolContext and
+    the caller's Python task context. Runner raises PluginError if a worker
+    handles the granted lookup on another request. The supplier's callback
+    may already have charged a fee.
+
+    A supplier forwarding this SDK context to a different binding of the same
+    decorated function gets PluginError. Use a separate decoration for a private helper.
+    """
+
+    plugin: Plugin[Any]
+    tool: tool_api.FunctionTool
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.plugin, Plugin):
+            raise PluginError(
+                "ToolGrant requires the installed Plugin instance. "
+                "For a RequiredChecks entry, use ToolGrant(entry.plugin, tool)."
+            )
+        if not isinstance(self.tool, tool_api.FunctionTool) or self.tool._handler_id is None:
+            raise PluginError("ToolGrant requires a local decorated function tool.")
+        if not self.tool._handler_id.local:
+            raise PluginError(
+                "ToolGrant cannot verify this tool's original invoker after serialization. "
+                "Import the supplier's tool and grant that exact object on this worker."
+            )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -290,6 +429,25 @@ class Plugin(Generic[TContext]):
     Return None to continue. If copying or checking fails, Runner stops with a PluginError.
     Clients may have received stream events already. Tools may have executed.
     The default Agent.as_tool extractor preserves empty output that passed this check.
+    """
+
+    around_call: _ToolWrapper[TContext] | None = field(default=None, repr=False)
+    """Wrap every visit, including cache hits. Await the continuation exactly once.
+
+    Granted wrappers enter in installation order and return in reverse order.
+    The decorator validates the outermost wrapper's return value.
+    See [ToolGrant](plugins.md#agents.plugins.ToolGrant) before granting even a passthrough
+    formatter access to a tool that can bill or send.
+    """
+
+    around_handler: _ToolWrapper[TContext] | None = field(default=None, repr=False)
+    """Replace the function body or await it once. All around_call hooks surround this hook.
+
+    Only one plugin may hold this position for a tool. Both hooks require an app ToolGrant.
+    They run when the supplier invokes the decorated function.
+    A hit skips any audit or permission check inside the body. Leave the tool
+    uncached if the supplier needs those checks on every visit. Also check the
+    cost of a miss as described in [ToolGrant](plugins.md#agents.plugins.ToolGrant).
     """
 
     filter_response: (

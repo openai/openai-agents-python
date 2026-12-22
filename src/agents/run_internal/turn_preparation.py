@@ -23,6 +23,7 @@ from ..tracing import SpanError
 from ..util import _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
 from .plugin_scope import plugin_failure
+from .plugin_tool_wrappers import validate_tool_wrappers
 from .plugins import (
     InstalledPlugin,
     active_plugins,
@@ -222,7 +223,9 @@ async def get_handoffs(agent: Agent[Any], context_wrapper: RunContextWrapper[Any
 async def get_all_tools(agent: Agent[Any], context_wrapper: RunContextWrapper[Any]) -> list[Tool]:
     """Fetch all tools available to the agent."""
     _raise_if_stopped()
-    return await agent.get_all_tools(context_wrapper)
+    tools = await agent.get_all_tools(context_wrapper)
+    validate_tool_wrappers(agent, context_wrapper, tools)
+    return tools
 
 
 def get_output_schema(agent: Agent[Any]) -> AgentOutputSchemaBase | None:

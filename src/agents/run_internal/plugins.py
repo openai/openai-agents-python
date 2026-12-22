@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -54,6 +54,7 @@ from .run_cancellation import (
 
 if TYPE_CHECKING:
     from ..agent import Agent
+    from ..plugins import ToolGrant
     from ..result import RunResultStreaming
     from ..run_config import RunConfig
     from ..run_context import RunContextWrapper, TContext
@@ -299,6 +300,10 @@ class PluginRun:
         if delegation is not None:
             delegation.admit(configured=self.configured)
 
+    @property
+    def tool_grants(self) -> Sequence[ToolGrant]:
+        return self.app_config.plugin_tool_grants if self.app_config is not None else ()
+
     def snapshot(self) -> InheritedPlugins:
         return InheritedPlugins(
             config=self.config,
@@ -448,6 +453,7 @@ def report_event(
     action: str,
     *,
     observers: tuple[_Subscription, ...] | None = None,
+    invocation_id: str | None = None,
 ) -> None:
     """Queue SDK-defined metadata for each subscriber."""
     if observers is None:
@@ -455,7 +461,9 @@ def report_event(
         observers = run.observers if run is not None else ()
     if not observers:
         return
-    event = PluginEvent(entry.plugin.name, entry.plugin.version, ctx.turn, hook, action)
+    event = PluginEvent(
+        entry.plugin.name, entry.plugin.version, ctx.turn, hook, action, invocation_id=invocation_id
+    )
     for observer in observers:
         observer.report(event)
 
@@ -499,7 +507,7 @@ class _PublisherOwner(_Owner, Generic[R]):
 
     def __init__(self) -> None:
         super().__init__()
-        self._done: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._caller_wait: asyncio.Future[None] = asyncio.get_running_loop().create_future()
         self._returned: tuple[R] | None = None
         self._error: BaseException | None = None
 
@@ -507,15 +515,17 @@ class _PublisherOwner(_Owner, Generic[R]):
     def cancelled(self) -> bool:
         # Task.cancel() withdraws the wait immediately. The publisher may be
         # next in the queue, ahead of the caller's cancellation handler.
-        return super().cancelled or (self._done.cancelled() and not self.can_save_after_stop)
+        return super().cancelled or (self._caller_wait.cancelled() and not self.can_save_after_stop)
 
-    def _wake_caller(self, _: asyncio.Task[Any]) -> None:
-        if not self._done.done():
-            self._done.set_result(None)
+    def _wake_caller(self, _: asyncio.Task[Any] | None = None) -> None:
+        if not self._caller_wait.done():
+            self._caller_wait.set_result(None)
 
     async def wait_for_run(self, task: asyncio.Task[Any]) -> None:
-        task.add_done_callback(self._wake_caller)
-        await follow_tool_progress((task,), self._done)
+        await follow_tool_progress((task,), self._caller_wait)
+
+    def check_result(self) -> None:
+        check_plugin_dispatch()
 
     async def _produce(
         self, parent: _Owner | _Callback | None, operation: Callable[[], Awaitable[R]]
@@ -540,9 +550,10 @@ class _PublisherOwner(_Owner, Generic[R]):
         self, operation: Callable[[], Awaitable[R]], failure: Callable[[], PluginError]
     ) -> R:
         task = asyncio.create_task(self._produce(_stop_source(), operation))
+        task.add_done_callback(self._wake_caller)
         try:
             await self.join(task)
-            check_plugin_dispatch()
+            self.check_result()
             if self._error is not None:
                 raise self._error
             if self._returned is None:

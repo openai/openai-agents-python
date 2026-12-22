@@ -136,6 +136,7 @@ from .items import (
 )
 from .plugin_scope import ToolDispatch, plugin_failure
 from .plugin_tool_review import CheckedDispatch, check_local_tool, has_tool_check
+from .plugin_tool_wrappers import plan_tool_wrappers
 from .run_cancellation import (
     _await_task_result,
     _create_callback_task,
@@ -147,6 +148,8 @@ from .run_cancellation import (
     _result_discarded,
     _resume_for,
     _resume_plan_for,
+    _run_scoped,
+    _run_with_cancellation,
     _start_if_active,
     _stop_allows_result,
     _stop_task,
@@ -249,7 +252,7 @@ class _FunctionToolTaskState:
     order: int
     invoke_task: asyncio.Task[Any] | None = None
     in_post_invoke_phase: bool = False
-    before_invoke: Callable[[str], None] | None = None
+    checked_dispatch: CheckedDispatch | None = None
 
 
 def _background_cleanup_task_exception_message(exc: BaseException) -> str | None:
@@ -1819,7 +1822,7 @@ class _FunctionToolBatchExecutor:
             dispatch = CheckedDispatch(
                 self.public_agent, self.context_wrapper, tool_run, self.teardown_cancelled_tasks
             )
-            task_state.before_invoke = dispatch.begin
+            task_state.checked_dispatch = dispatch
             worker = dispatch.observe(self._run_single_tool, task_state, tool, call)
         else:
             worker = self._run_single_tool(task_state, tool, call)
@@ -2011,7 +2014,7 @@ class _FunctionToolBatchExecutor:
                 if self.tool_output_committer is not None
                 else None,
                 handler=func_tool._handler_id,
-                checked=task_state.before_invoke is not None,
+                checked=task_state.checked_dispatch is not None,
             )
             agent_hooks = self.public_agent.hooks
             if self.config.trace_include_sensitive_data:
@@ -2274,6 +2277,9 @@ class _FunctionToolBatchExecutor:
                         self.schema_bypassed_tool_runs.add(id(task_state.tool_run))
                     return rejected_message
 
+            if task_state.checked_dispatch is not None:
+                task_state.checked_dispatch.record_invocation(tool_context)
+            if not is_nested_continuation:
                 await run_tool_start_hooks(
                     self.hooks, agent_hooks, tool_context, self.public_agent, func_tool
                 )
@@ -2362,17 +2368,34 @@ class _FunctionToolBatchExecutor:
                 )
                 task_state.in_post_invoke_phase = not _questions_to_offer(nested)
 
+        wrappers = plan_tool_wrappers(
+            self.public_agent,
+            tool_context,
+            func_tool,
+            begin_settlement,
+            lambda: outer_task in self.teardown_cancelled_tasks,
+        )
+        checked = task_state.checked_dispatch
         try:
             with admission:
-                invocation_result = await _invoke_function_tool_with_metadata(
+                admission.wrappers = wrappers
+                invoke_supplier = functools.partial(
+                    _invoke_function_tool_with_metadata,
                     function_tool=func_tool,
                     context=tool_context,
                     arguments=tool_call.arguments,
                     producer=_tool_producer(),
                     on_timed_return=begin_settlement,
                     on_entry=admission.on_entry,
-                    before_invoke=task_state.before_invoke,
+                    before_invoke=checked.begin if checked is not None else None,
                 )
+                if wrappers is not None and not _in_run_scope():
+                    # Give the supplier's deadline and nested runs their ordinary owners.
+                    invocation_result = await _run_with_cancellation(
+                        lambda: _run_scoped(invoke_supplier)
+                    )
+                else:
+                    invocation_result = await invoke_supplier()
             if admission.offered:
                 self.released[id(task_state.tool_run)] = admission.offered
             real_result = invocation_result.output

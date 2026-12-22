@@ -20,6 +20,7 @@ from agents import (
     FunctionTool,
     RunConfig,
     RunContextWrapper,
+    RunHooks,
     Runner,
     RunState,
     Tool,
@@ -99,6 +100,7 @@ async def test_one_app_decision_covers_both_publishers(
     assert request.reviewers == ("finance", "risk")
     assert charges == []
     assert [e.action for e in events] == ["requested", "requested", "withheld", "withheld"]
+    assert all(e.invocation_id is None for e in events)
     events.clear()
 
     state = paused.to_state()
@@ -108,8 +110,14 @@ async def test_one_app_decision_covers_both_publishers(
     assert not done.interruptions
     assert charges == (["buyer"] if approve else [])
     outcome = "dispatched" if approve else "withheld"
+    invocation = events[-1].invocation_id
+    if approve:
+        assert invocation and invocation not in done.to_state().to_string()
+    else:
+        assert invocation is None
     assert events[-2:] == [
-        PluginEvent(publisher, "2", 1, "check_tool", outcome) for publisher in ("finance", "risk")
+        PluginEvent(publisher, "2", 1, "check_tool", outcome, invocation_id=invocation)
+        for publisher in ("finance", "risk")
     ]
 
 
@@ -384,6 +392,7 @@ async def test_supplier_still_checks_entitlement_after_finance_approves(
     payment.tool_input_guardrails = [tool_input_guardrail(expired)]
     assert (await Runner.run(shop, state, run_config=config)).final_output == "The quote expired."
     assert events[-1].action == "withheld"
+    assert events[-1].invocation_id is None
     assert charges == []
 
 
@@ -419,6 +428,64 @@ async def test_dispatch_event_describes_entry_even_when_the_run_fails(
         await Runner.run(shop, state, run_config=config)
     assert charges == ([] if replace else ["sent"])
     assert events[-1].action == ("withheld" if replace else "dispatched")
+
+
+class _InvoiceLog(RunHooks[None]):
+    def __init__(self) -> None:
+        self.invoices: dict[str, str] = {}
+
+    async def on_tool_start(
+        self, context: RunContextWrapper[None], agent: Agent[None], tool: Tool
+    ) -> None:
+        assert isinstance(context, ToolContext)
+        self.invoices[context.invocation_id] = context.tool_call_id
+
+    def reconcile(self, event: PluginEvent) -> tuple[str, str]:
+        assert event.invocation_id is not None
+        return event.action, self.invoices[event.invocation_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("sent", "held"), [("order-A", "order-B"), ("order-B", "order-A")])
+async def test_shop_can_identify_which_payment_was_sent_without_a_receipt(
+    shop: Agent[None], payment: FunctionTool, charges: list[str], sent: str, held: str
+) -> None:
+    log = _InvoiceLog()
+    started = asyncio.Event()
+
+    class Supplier(AgentHooks[None]):
+        async def on_tool_start(
+            self, context: RunContextWrapper[None], agent: Agent[None], tool: Tool
+        ) -> None:
+            assert isinstance(context, ToolContext)
+            if context.tool_call_id == held:
+                started.set()
+                await asyncio.Event().wait()
+
+    async def send(ctx: ToolContext[None], args: str) -> str:
+        await started.wait()
+        charges.append(ctx.tool_call_id)
+        raise ConnectionError("No receipt arrived.")
+
+    payment.on_invoke_tool = send
+    shop.hooks = Supplier()
+    batch = [function_call("pay", {"recipient": c}, call_id=c) for c in ("order-A", "order-B")]
+    shop.model = ScriptedModel([batch])
+    events: list[PluginEvent] = []
+    config = RunConfig(
+        plugins=[_review("finance")], on_plugin_event=events.append, tracing_disabled=True
+    )
+    state = (await Runner.run(shop, "Pay both.", run_config=config)).to_state()
+    for request in state.get_interruptions():
+        state.approve(request)
+    events.clear()
+    with pytest.raises(UserError, match="No receipt arrived"):
+        await asyncio.wait_for(Runner.run(shop, state, run_config=config, hooks=log), 5)
+
+    assert charges == [sent]
+    assert sent not in repr(events) and held not in repr(events)
+    outcomes = [log.reconcile(e) for e in events if e.action in ("dispatched", "withheld")]
+    assert sorted(outcomes) == [("dispatched", sent), ("withheld", held)]
 
 
 @pytest.mark.asyncio
@@ -619,6 +686,7 @@ async def test_late_bank_receipt_reaches_the_original_customer() -> None:
     charges: list[str] = []
     shop: list[PluginEvent] = []
     gallery: list[PluginEvent] = []
+    shop_log, gallery_log = _InvoiceLog(), _InvoiceLog()
 
     @tool(failure_error_function=None)
     async def pay(recipient: str) -> str:
@@ -645,10 +713,14 @@ async def test_late_bank_receipt_reaches_the_original_customer() -> None:
         tool_use_behavior="stop_on_first_tool",
     )
 
-    async def send(observe: Callable[[PluginEvent], None], *recipients: str) -> str:
+    async def send(
+        log: _InvoiceLog, observe: Callable[[PluginEvent], None], *recipients: str
+    ) -> str:
         batch = [function_call("pay", {"recipient": r}, call_id=r) for r in recipients]
-        settings = RunConfig(model=ScriptedModel([batch]), on_plugin_event=observe)
-        result = await asyncio.wait_for(Runner.run(bank, "Pay", run_config=settings), 5)
+        settings = RunConfig(
+            model=ScriptedModel([batch]), on_plugin_event=observe, tracing_disabled=True
+        )
+        result = await asyncio.wait_for(Runner.run(bank, "Pay", run_config=settings, hooks=log), 5)
         return result.final_output_as(str)
 
     def collect(event: PluginEvent) -> None:
@@ -658,14 +730,17 @@ async def test_late_bank_receipt_reaches_the_original_customer() -> None:
 
     try:
         with pytest.raises(UserError, match="freight receipt"):
-            await send(collect, "mill", "freight")
+            await send(shop_log, collect, "mill", "freight")
         assert sorted(charges) == ["freight", "mill"]
-        assert await send(gallery.append, "curator") == "Paid curator"
+        assert await send(gallery_log, gallery.append, "curator") == "Paid curator"
     finally:
         bank_ack.set()
         reconciled.set()
-    assert [e.action for e in shop] == ["dispatched", "dispatched"]
-    assert [e.action for e in gallery] == ["dispatched"]
+    assert [shop_log.reconcile(e) for e in shop] == [
+        ("dispatched", "freight"),
+        ("dispatched", "mill"),
+    ]
+    assert [gallery_log.reconcile(e) for e in gallery] == [("dispatched", "curator")]
 
 
 @pytest.mark.asyncio
