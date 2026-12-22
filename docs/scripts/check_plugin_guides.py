@@ -202,6 +202,7 @@ if __name__ == "__main__":
             check("review_a_tool", source, fresh_app(Path(directory) / "finance"), source)
             check("authoring", source, receipt_app, source, "Stop a transfer or an email")
             check("protected_replies", source, fresh_app(Path(directory) / "pickup"), source)
+            check("cache", source, fresh_app(Path(directory) / "catalog"), source)
             check(
                 "packages",
                 source,

@@ -130,6 +130,9 @@ if TYPE_CHECKING:
     from .items import RunItem, ToolApprovalItem
     from .result import RunResultStreaming
     from .run_config import RunConfig, ToolErrorFormatter, ToolErrorFormatterArgs
+    from .run_internal.plugin_tool_wrappers import ToolWrappers
+
+    _GrantedInvocation = tuple[ToolContext[Any], ToolWrappers]
 
 
 ToolParams = ParamSpec("ToolParams")
@@ -490,6 +493,28 @@ class _FunctionToolWrappedCallableDescriptor:
         raise AttributeError("FunctionTool.__wrapped__ is read-only")
 
 
+@dataclass(eq=False)
+class _InvokerReference:
+    """The inner invoker a supplier may forward to after it wraps the tool."""
+
+    handler_id: DecorationId
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _InvokerReference:
+        return _InvokerReference(self.handler_id)
+
+
+@dataclass
+class _InvokerBinding:
+    reference: _InvokerReference
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _InvokerBinding:
+        # If the SDK invoker itself is copied, its FunctionTool needs a new
+        # binding. An opaque vendor callback alone can still call the original.
+        reference = copy.deepcopy(self.reference, memo)
+        reference.handler_id = reference.handler_id.rebind()
+        return _InvokerBinding(reference)
+
+
 @dataclass
 class FunctionTool:
     """A tool that wraps a function. In most cases, you should use  the `function_tool` helpers to
@@ -647,7 +672,13 @@ class FunctionTool:
     _mcp_annotations: ToolAnnotations | None = field(default=None, kw_only=True, repr=False)
 
     # Identify the inner invoker without retaining a callback the supplier may replace.
-    _handler_id: DecorationId | None = field(default=None, kw_only=True, repr=False, compare=False)
+    _inner_invoker: _InvokerReference | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
+
+    @property
+    def _handler_id(self) -> DecorationId | None:
+        return self._inner_invoker.handler_id if self._inner_invoker is not None else None
 
     @property
     def mcp_annotations(self) -> ToolAnnotations | None:
@@ -685,7 +716,8 @@ class FunctionTool:
         if callable(bind_to_function_tool):
             self.on_invoke_tool = bind_to_function_tool(self)
         if isinstance(self.on_invoke_tool, _FailureHandlingFunctionToolInvoker):
-            self._handler_id = self.on_invoke_tool.handler_id
+            binding = self.on_invoke_tool.binding
+            self._inner_invoker = binding.reference if binding is not None else None
         if self.strict_json_schema:
             self.params_json_schema = ensure_strict_json_schema(
                 _copy_json_schema(self.params_json_schema)
@@ -727,7 +759,13 @@ class _FailureHandlingFunctionToolInvoker:
             and self._get_wrapped_callable() is not _MISSING_FUNCTION_TOOL_WRAPPED_CALLABLE
         ):
             handler_id = DecorationId(object())
-        self.handler_id = handler_id
+        self.binding = (
+            _InvokerBinding(_InvokerReference(handler_id)) if handler_id is not None else None
+        )
+
+    @property
+    def handler_id(self) -> DecorationId | None:
+        return self.binding.reference.handler_id if self.binding is not None else None
 
     def _get_wrapped_callable(self) -> object:
         """Return wrapped-callable metadata from the invocation implementation, if present."""
@@ -762,8 +800,17 @@ class _FailureHandlingFunctionToolInvoker:
         if origin is not None:
             origin.check_failure()
         try:
-            if self.handler_id is not None and origin is not None:
-                origin.check_handler(self.handler_id)
+            if (
+                self.handler_id is not None
+                and origin is not None
+                and (grant := origin.check_handler(self.handler_id))
+            ):
+                # Only the decorator's implementation accepts this third argument.
+                invoke = cast(
+                    "Callable[[ToolContext[Any], str, _GrantedInvocation], Awaitable[Any]]",
+                    self._invoke_tool_impl,
+                )
+                return await invoke(ctx, input, grant)
             return await self._invoke_tool_impl(ctx, input)
         except _HandoffGuardrailConfigError:
             # Only the application can correct a nested resume's configuration.
@@ -2578,6 +2625,8 @@ async def _invoke_function_tool_with_metadata(
             before_invoke(arguments)
         return _invoke_tool_callback(on_entry, invoker, cast(Any, invoke_context), arguments)
 
+    scoped = _in_run_scope()
+
     async def invoke_scoped() -> Any:
         with producer if producer is not None else nullcontext():
             _raise_if_stopped()
@@ -2590,7 +2639,6 @@ async def _invoke_function_tool_with_metadata(
             on_timed_return()
         return result
 
-    scoped = _in_run_scope()
     if timeout_seconds is None:
         output = await (invoke_scoped() if scoped else invoke())
         return _FunctionToolInvocationResult(
@@ -3130,10 +3178,29 @@ def function_tool(
                 unchanged=inspect_approval and arguments_unchanged(parsed, json_data),
             )
 
-        async def _on_invoke_tool_impl(ctx: ToolContext[Any], input: str) -> Any:
+        async def _on_invoke_tool_impl(
+            ctx: ToolContext[Any],
+            input: str,
+            grant: _GrantedInvocation | None = None,
+        ) -> Any:
+            # Consume the SDK's prepared arguments once. Keep the supplier's
+            # view of the call, including any tool input it set for this visit.
+            issued = ctx
+            wrappers = None
+            if grant is not None:
+                issued, wrappers = grant
+                if not isinstance(ctx, ToolContext):
+                    ctx = ToolContext.from_agent_context(
+                        ctx,
+                        issued.tool_call_id,
+                        tool_call=issued.tool_call,
+                        tool_namespace=issued.tool_namespace,
+                        agent=issued.agent,
+                        run_config=issued.run_config,
+                    )
             tool_name = ctx.tool_name
-            prepared = ctx._function_tool_arguments
-            ctx._function_tool_arguments = None
+            prepared = issued._function_tool_arguments
+            issued._function_tool_arguments = None
             if prepared is None:
                 prepared = _prepare_arguments(input, tool_name)
             elif prepared.owner is not _prepare_arguments or prepared.arguments != input:
@@ -3144,7 +3211,11 @@ def function_tool(
             if not _debug.DONT_LOG_TOOL_DATA:
                 logger.debug("Tool call args: %s, kwargs: %s", args, kwargs_dict)
 
-            if not is_sync_function_tool:
+            if wrappers is not None:
+                handler_args = [ctx, *args] if schema.takes_context else args
+                body = functools.partial(the_func, *handler_args, **kwargs_dict)
+                result = await wrappers.invoke(input, body, sync=is_sync_function_tool)
+            elif not is_sync_function_tool:
                 if schema.takes_context:
                     result = await the_func(ctx, *args, **kwargs_dict)
                 else:

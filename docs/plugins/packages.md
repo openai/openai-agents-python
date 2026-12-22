@@ -43,7 +43,7 @@ To transfer a refund before any worker starts it, [queue the original question](
 
 ### Check what this worker installed
 
-Use the worker's interpreter. For example, `python -m pip show example-receipt-style` gives the installed version even if there's another wheel in your downloads. This guide uses receipt style 2.0.0 and finance review 1.0.1.
+Use the worker's interpreter. For example, `python -m pip show example-receipt-style` gives the installed version even if there's another wheel in your downloads. This guide uses receipt style 2.0.0, finance review 1.0.1 and catalog cache 0.2.0.
 
 If pip says a fixed wheel is already installed, check the version on each worker. Ask the publisher to give a new version to a changed wheel. With two wheels of the same name and version, pip can leave the old code in place.
 
@@ -55,6 +55,7 @@ If pip says a fixed wheel is already installed, check the version on each worker
 | [Put the amount first](index.md#install-the-receipt-formatter) | `receipt_style` | `example-receipt-style` | `receipt_style.amount_first` |
 | [Pick the turn and the instruction](#resolve-a-conflict-between-two-packages) | `turn_note` | `agents-example-turn-note` | `example_turn_note.turn_note` |
 | [Mask a pickup code](protected_replies.md) | `private_reply` | `example-private-reply` | `private_reply.mask_code` |
+| [Cache a typed lookup](cache.md) | `tool_cache` | `openai-agents-tool-cache` | `agents_tool_cache.cache_reads` |
 
 Independent publishers can supply wheels through PyPI, a private index, or a direct download. Look for the `openai-agents-plugin` keyword in a catalog you trust. Review the publisher before you install anything. Its code will have your app's Python privileges.
 

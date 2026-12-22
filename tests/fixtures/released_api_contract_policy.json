@@ -610,6 +610,13 @@
       ]
     },
     {
+      "class_name": "ToolContext",
+      "module": "agents.tool_context",
+      "names": [
+        "invocation_id"
+      ]
+    },
+    {
       "class_name": "RetryPolicyContext",
       "module": "agents.retry",
       "names": [

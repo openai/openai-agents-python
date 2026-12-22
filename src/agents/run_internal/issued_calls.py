@@ -17,6 +17,7 @@ from ..exceptions import PluginError, _raise_data_redacted_error
 if TYPE_CHECKING:
     from ..tool_context import ToolContext
     from .plugin_scope import ToolDispatch
+    from .plugin_tool_wrappers import ToolWrappers
 
 
 def _expired() -> PluginError:
@@ -38,6 +39,10 @@ class DecorationId:
 
     def rebind(self) -> DecorationId:
         return DecorationId(self._body)
+
+    @property
+    def local(self) -> bool:
+        return self._body is not None
 
     def may_share_body(self, other: DecorationId) -> bool:
         return self._body is None or other._body is None or self._body is other._body
@@ -145,11 +150,17 @@ class DispatchOrigin:
                 )
             )
 
-    def check_handler(self, handler: DecorationId) -> None:
+    def check_handler(self, handler: DecorationId) -> tuple[ToolContext[Any], ToolWrappers] | None:
         # Suppliers can call other, private helpers with the same context.
         selected = self._selected_handler
         if self.configured and selected is not None and selected.may_share_body(handler):
-            self.check_dispatch()
+            issued = self.check_dispatch()
+            if issued.wrappers is not None:
+                issued.require_request()
+                if selected is not handler:
+                    issued.wrappers.refuse_alias()
+                return issued.context, issued.wrappers
+        return None
 
     def _invocation(self) -> ToolDispatch | None:
         active = self._active

@@ -123,4 +123,5 @@ Realtime, voice, hosted history, UI and [workflow integrations such as Temporal]
 - [Stop a transfer or an email](authoring.md#stop-a-transfer-or-an-email). Count what reached the outbox.
 - [Mask a pickup code](protected_replies.md). Check what the screen and the reopened order show.
 - [Format an email confirmation](protected_replies.md#format-an-email-confirmation) without changing the email tool.
+- [Cache an audited catalog lookup](cache.md). Check the bill and audit log across visits.
 - [Choose a plugin hook or a native SDK feature](authoring.md#choose-a-hook) for something you want to build.

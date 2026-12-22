@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from ..items import ToolApprovalItem
     from ..run_context import RunContextWrapper
     from ..tool import FunctionTool
+    from ..tool_context import ToolContext
     from .run_steps import ToolRunFunction
 
 
@@ -61,13 +62,14 @@ class _ToolAttempt:
     def __init__(self, agent: Agent[Any], wrapper: RunContextWrapper[Any]) -> None:
         self._reporters = _tool_reporters(agent, wrapper)
         self._dispatched = False
+        self._invocation_id: str | None = None
         self._task: asyncio.Task[Any] | None = None
 
     def _report(self) -> None:
         reporters, self._reporters = self._reporters, ()
         action = "dispatched" if self._dispatched else "withheld"
         for report in reporters:
-            report(action)
+            report(action, invocation_id=self._invocation_id)
 
     async def observe(
         self, attempt: Callable[_P, Awaitable[_T]], *args: _P.args, **kwargs: _P.kwargs
@@ -103,6 +105,10 @@ class CheckedDispatch(_ToolAttempt):
         self._arguments = self._call.arguments
         self._review = wrapper._pending_tool_review(self._call.call_id)
         self._teardown = teardown
+
+    def record_invocation(self, context: ToolContext[Any]) -> None:
+        if self._reporters:
+            self._invocation_id = context.invocation_id
 
     def begin(self, arguments: str) -> None:
         if self._task in self._teardown:

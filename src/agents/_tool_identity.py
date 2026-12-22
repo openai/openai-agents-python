@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Hashable, Sequence
 from dataclasses import dataclass
+from threading import RLock
 from typing import TYPE_CHECKING, Any, Literal, cast
-from weakref import ReferenceType
+from weakref import ReferenceType, WeakValueDictionary, ref
 
 from typing_extensions import Required, TypedDict
 
@@ -13,6 +14,38 @@ from .logger import logger
 
 if TYPE_CHECKING:
     from .tool import FunctionTool
+
+
+class _InstanceKey:
+    """An in-memory cache can keep this key without keeping the supplier."""
+
+    __slots__ = ("__weakref__", "_selected")
+
+    def __init__(self, tool: FunctionTool) -> None:
+        self._selected = ref(tool)
+
+    def __copy__(self) -> _InstanceKey:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _InstanceKey:
+        return self
+
+
+_instance_keys: WeakValueDictionary[int, _InstanceKey] = WeakValueDictionary()
+_instance_lock = RLock()
+
+
+def tool_instance_key(tool: FunctionTool) -> Hashable:
+    """Reuse a key while a publisher still has it, including across concurrent runs."""
+    identity = id(tool)
+    with _instance_lock:
+        previous = _instance_keys.get(identity)
+        # A replacement supplier may have the old one's memory address.
+        if previous is not None and previous._selected() is tool:
+            return previous
+        key = _instance_keys[identity] = _InstanceKey(tool)
+        return key
+
 
 BareFunctionToolLookupKey = tuple[Literal["bare"], str]
 NamespacedFunctionToolLookupKey = tuple[Literal["namespaced"], str, str]

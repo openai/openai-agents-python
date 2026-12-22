@@ -27,7 +27,7 @@ from .memory.session_settings import (
 from .model_settings import ModelSettings, _coerce_model_settings, _declared_model_settings_type
 from .models.interface import Model, ModelProvider
 from .models.multi_provider import MultiProvider
-from .plugins import PluginEntry, PluginEvent
+from .plugins import PluginEntry, PluginEvent, ToolGrant
 from .run_context import TContext
 from .run_error_handlers import RunErrorHandlers
 from .run_internal.plugins import resolve_plugins
@@ -584,6 +584,20 @@ class RunConfig:
     later if the loop remains open. Ordinary subscriber errors leave decisions in force.
     """
 
+    plugin_tool_grants: Sequence[ToolGrant] = field(default=(), kw_only=True, repr=False)
+    """Raw access the app grants for each tool. Supply today's grants on every resume.
+
+    Before adding a ToolGrant, check the supplier's timeout recovery and who
+    receives the plugin's error reports. A supplier can buy the same quote
+    twice, and an error report can contain secrets from the supplier's traceback.
+
+    Handoffs and Agent.as_tool keep that app's grants. If a hook or tool calls
+    Runner directly, that independent run uses the grants in its own RunConfig.
+    A grant matches both objects by identity. It adds nothing to the tool inventory.
+    To revoke access, remove its grant. The Runner can then withhold a pending result.
+    Revocation cannot recall data a plugin already received or undo a tool's effects.
+    """
+
     if TYPE_CHECKING:
 
         def __init__(
@@ -619,12 +633,16 @@ class RunConfig:
             *,
             plugins: Sequence[PluginEntry[Any]] = (),
             on_plugin_event: Callable[[PluginEvent], None] | None = None,
+            plugin_tool_grants: Sequence[ToolGrant] = (),
         ) -> None: ...
 
     def __post_init__(self) -> None:
         resolve_plugins(self, "RunConfig.plugins", freeze=True)
         if inspect.iscoroutinefunction(self.on_plugin_event):
             raise TypeError("RunConfig.on_plugin_event must be synchronous.")
+        for index, grant in enumerate(self.plugin_tool_grants):
+            if not isinstance(grant, ToolGrant):
+                raise TypeError(f"RunConfig.plugin_tool_grants[{index}] requires a ToolGrant.")
         if not isinstance(self.run_handoff_input_guardrails, bool):
             raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):

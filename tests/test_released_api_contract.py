@@ -3683,6 +3683,11 @@ def test_repository_release_policy_declares_v020_contract_surfaces() -> None:
             "names": ["pending_input"],
         },
         {
+            "class_name": "ToolContext",
+            "module": "agents.tool_context",
+            "names": ["invocation_id"],
+        },
+        {
             "class_name": "RetryPolicyContext",
             "module": "agents.retry",
             "names": ["response_started", "replay_safety", "stateful_request"],
