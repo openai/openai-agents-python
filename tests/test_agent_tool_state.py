@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import gc
+import sys
 import weakref
-from types import SimpleNamespace
+from collections.abc import Sized
+from types import FrameType, SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -29,7 +31,7 @@ def test_drop_agent_tool_run_result_handles_cleared_globals(
     monkeypatch.setattr(tool_state, "_agent_tool_run_results_by_signature", None)
 
     # Should not raise even if globals are cleared during interpreter shutdown.
-    tool_state._drop_agent_tool_run_result(123)
+    tool_state._drop_agent_tool_run_result((None, 123))
 
 
 def test_agent_tool_state_scope_helpers_tolerate_missing_or_readonly_contexts() -> None:
@@ -110,7 +112,7 @@ def test_agent_tool_run_result_is_dropped_when_tool_call_is_collected() -> None:
 
     assert scoped_object in tool_state._agent_tool_run_results_by_obj
     assert scoped_object in tool_state._agent_tool_run_result_signature_by_obj
-    assert tool_call_obj_id in tool_state._agent_tool_call_refs_by_obj
+    assert scoped_object in tool_state._agent_tool_call_refs_by_obj
 
     del tool_call
     gc.collect()
@@ -118,4 +120,53 @@ def test_agent_tool_run_result_is_dropped_when_tool_call_is_collected() -> None:
     assert tool_call_ref() is None
     assert scoped_object not in tool_state._agent_tool_run_results_by_obj
     assert scoped_object not in tool_state._agent_tool_run_result_signature_by_obj
-    assert tool_call_obj_id not in tool_state._agent_tool_call_refs_by_obj
+    assert scoped_object not in tool_state._agent_tool_call_refs_by_obj
+
+
+def test_consume_result_during_collection_of_other_calls() -> None:
+    """Abandoned runs may be collected while a live order takes its paid result."""
+
+    def park(call_id: str, result: object) -> ResponseFunctionToolCall:
+        call = _function_tool_call("pay", "{}", call_id=call_id)
+        tool_state.record_agent_tool_run_result(call, cast(Any, result), scope_id=call_id)
+        return call
+
+    receipt = object()
+    owner = park("paid", receipt)
+    other_calls = [park(f"other-{i}", object()) for i in range(4)]
+    abandoned = weakref.ref(other_calls[-1])
+
+    def abandon_one(frame: FrameType, event: str, arg: Any) -> None:
+        # Run a real weakref callback at each call during synchronous consumption.
+        # This schedules collection without relying on the interpreter's GC thresholds.
+        if event == "call" and frame.f_globals is vars(tool_state) and other_calls:
+            other_calls.pop()
+            gc.collect()
+
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(abandon_one)
+        delivered = tool_state.consume_agent_tool_run_result(owner, scope_id="paid")
+    finally:
+        sys.setprofile(previous)
+
+    assert abandoned() is None
+    assert delivered is receipt
+    assert tool_state.peek_agent_tool_run_result(owner, scope_id="paid") is None
+
+
+def test_original_call_collected_during_signature_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    live = [_function_tool_call("pay", "{}", call_id="charge")]
+    tool_state.record_agent_tool_run_result(live[0], cast(Any, object()))
+    restored = _function_tool_call("pay", "{}", call_id="charge")
+
+    def count_then_release(matches: Sized) -> int:
+        count = len(matches)
+        live.clear()
+        gc.collect()
+        return count
+
+    # The last matching call can disappear after the SDK sees one candidate.
+    monkeypatch.setattr(tool_state, "len", count_then_release, raising=False)
+    assert tool_state.peek_agent_tool_run_result(restored) is None
+    assert live == []

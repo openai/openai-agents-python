@@ -180,7 +180,9 @@ _agent_tool_run_result_signature_by_obj: dict[
     ScopedToolCallObject,
     ScopedToolCallSignature,
 ] = {}
-_agent_tool_call_refs_by_obj: dict[int, weakref.ReferenceType[ResponseFunctionToolCall]] = {}
+_agent_tool_call_refs_by_obj: dict[
+    ScopedToolCallObject, weakref.ReferenceType[ResponseFunctionToolCall]
+] = {}
 
 
 def get_agent_tool_state_scope(context: Any) -> str | None:
@@ -238,14 +240,10 @@ def _index_agent_tool_run_result(
     _agent_tool_run_results_by_signature.setdefault(signature, set()).add(scoped_object)
 
 
-def _drop_agent_tool_run_result(scoped_object: ScopedToolCallObject | int) -> None:
+def _drop_agent_tool_run_result(scoped_object: ScopedToolCallObject) -> None:
     """Remove a tool call object from the fallback index."""
     signature_by_obj = _agent_tool_run_result_signature_by_obj
     if not isinstance(signature_by_obj, dict):
-        return
-    if isinstance(scoped_object, int):
-        for candidate in [key for key in signature_by_obj if key[1] == scoped_object]:
-            _drop_agent_tool_run_result(candidate)
         return
     signature = signature_by_obj.pop(scoped_object, None)
     if signature is None:
@@ -259,22 +257,21 @@ def _drop_agent_tool_run_result(scoped_object: ScopedToolCallObject | int) -> No
     candidate_ids.discard(scoped_object)
     if not candidate_ids:
         results_by_signature.pop(signature, None)
-    if not any(key[1] == scoped_object[1] for key in _agent_tool_run_results_by_obj):
-        _agent_tool_call_refs_by_obj.pop(scoped_object[1], None)
+    _agent_tool_call_refs_by_obj.pop(scoped_object, None)
 
 
-def _register_tool_call_ref(tool_call: ResponseFunctionToolCall, tool_call_obj_id: int) -> None:
-    """Tie cached nested run results to the tool call lifetime to avoid leaks."""
+def _register_tool_call_ref(
+    tool_call: ResponseFunctionToolCall, scoped_object: ScopedToolCallObject
+) -> None:
+    """Give each cached result its own cleanup, even when scopes share a call."""
 
     def _on_tool_call_gc(_ref: weakref.ReferenceType[ResponseFunctionToolCall]) -> None:
         run_results = _agent_tool_run_results_by_obj
         if isinstance(run_results, dict):
-            scoped_objects = [key for key in run_results if key[1] == tool_call_obj_id]
-            for scoped_object in scoped_objects:
-                run_results.pop(scoped_object, None)
-                _drop_agent_tool_run_result(scoped_object)
+            run_results.pop(scoped_object, None)
+            _drop_agent_tool_run_result(scoped_object)
 
-    _agent_tool_call_refs_by_obj[tool_call_obj_id] = weakref.ref(tool_call, _on_tool_call_gc)
+    _agent_tool_call_refs_by_obj[scoped_object] = weakref.ref(tool_call, _on_tool_call_gc)
 
 
 def record_agent_tool_run_result(
@@ -284,11 +281,10 @@ def record_agent_tool_run_result(
     scope_id: str | None = None,
 ) -> None:
     """Store the nested agent run result by tool call identity."""
-    tool_call_obj_id = id(tool_call)
-    scoped_object = (scope_id, tool_call_obj_id)
+    scoped_object = (scope_id, id(tool_call))
     _agent_tool_run_results_by_obj[scoped_object] = run_result
     _index_agent_tool_run_result(tool_call, scoped_object, scope_id=scope_id)
-    _register_tool_call_ref(tool_call, tool_call_obj_id)
+    _register_tool_call_ref(tool_call, scoped_object)
 
 
 def record_agent_tool_resume_state(
@@ -359,6 +355,18 @@ def agent_tool_resume_checkpoint_owns_approval(run_result: Any, approval_item: A
     return identity is not None and identity in run_result.approval_identities
 
 
+def _unique_signature_match(
+    tool_call: ResponseFunctionToolCall, scope_id: str | None
+) -> ScopedToolCallObject | None:
+    signature = _scoped_tool_call_signature(tool_call, scope_id=scope_id)
+    candidates = _agent_tool_run_results_by_signature.get(signature)
+    if candidates is None or len(candidates) != 1:
+        return None
+    # Collection of the original call can remove its key even during this lookup.
+    snapshot = candidates.copy()
+    return snapshot.pop() if len(snapshot) == 1 else None
+
+
 def consume_agent_tool_run_result(
     tool_call: ResponseFunctionToolCall,
     *,
@@ -371,14 +379,9 @@ def consume_agent_tool_run_result(
         _drop_agent_tool_run_result(scoped_object)
         return run_result
 
-    signature = _scoped_tool_call_signature(tool_call, scope_id=scope_id)
-    candidate_ids = _agent_tool_run_results_by_signature.get(signature)
-    if not candidate_ids:
+    candidate_id = _unique_signature_match(tool_call, scope_id)
+    if candidate_id is None:
         return None
-    if len(candidate_ids) != 1:
-        return None
-
-    candidate_id = next(iter(candidate_ids))
     run_result = _agent_tool_run_results_by_obj.pop(candidate_id, None)
     _drop_agent_tool_run_result(candidate_id)
     return run_result
@@ -395,14 +398,9 @@ def peek_agent_tool_run_result(
     if run_result is not None:
         return run_result
 
-    signature = _scoped_tool_call_signature(tool_call, scope_id=scope_id)
-    candidate_ids = _agent_tool_run_results_by_signature.get(signature)
-    if not candidate_ids:
+    candidate_id = _unique_signature_match(tool_call, scope_id)
+    if candidate_id is None:
         return None
-    if len(candidate_ids) != 1:
-        return None
-
-    candidate_id = next(iter(candidate_ids))
     return _agent_tool_run_results_by_obj.get(candidate_id)
 
 
@@ -412,19 +410,4 @@ def drop_agent_tool_run_result(
     scope_id: str | None = None,
 ) -> None:
     """Drop the stored nested agent run result, if present."""
-    scoped_object = (scope_id, id(tool_call))
-    run_result = _agent_tool_run_results_by_obj.pop(scoped_object, None)
-    if run_result is not None:
-        _drop_agent_tool_run_result(scoped_object)
-        return
-
-    signature = _scoped_tool_call_signature(tool_call, scope_id=scope_id)
-    candidate_ids = _agent_tool_run_results_by_signature.get(signature)
-    if not candidate_ids:
-        return
-    if len(candidate_ids) != 1:
-        return
-
-    candidate_id = next(iter(candidate_ids))
-    _agent_tool_run_results_by_obj.pop(candidate_id, None)
-    _drop_agent_tool_run_result(candidate_id)
+    consume_agent_tool_run_result(tool_call, scope_id=scope_id)
