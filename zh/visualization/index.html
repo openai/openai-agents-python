@@ -839,7 +839,7 @@
   <span class="md-ellipsis">
     
   
-    管道与工作流
+    流水线与工作流
   
 
     
@@ -1099,7 +1099,7 @@
   <span class="md-ellipsis">
     
   
-    结果
+    运行结果
   
 
     
@@ -1559,7 +1559,7 @@
   <a href="#understanding-the-visualization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        可视化解读
+        图示解读
       
     </span>
   </a>
@@ -1570,19 +1570,19 @@
   <a href="#customizing-the-graph" class="md-nav__link">
     <span class="md-ellipsis">
       
-        图的自定义
+        图的自定义设置
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="图的自定义">
+    <nav class="md-nav" aria-label="图的自定义设置">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
   <a href="#showing-the-graph" class="md-nav__link">
     <span class="md-ellipsis">
       
-        图的显示
+        显示图
       
     </span>
   </a>
@@ -1593,7 +1593,7 @@
   <a href="#saving-the-graph" class="md-nav__link">
     <span class="md-ellipsis">
       
-        图的保存
+        保存图
       
     </span>
   </a>
@@ -1656,7 +1656,7 @@
   <span class="md-ellipsis">
     
   
-    发布流程/变更日志
+    发布流程与变更日志
   
 
     
@@ -1746,7 +1746,7 @@
   <a href="#understanding-the-visualization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        可视化解读
+        图示解读
       
     </span>
   </a>
@@ -1757,19 +1757,19 @@
   <a href="#customizing-the-graph" class="md-nav__link">
     <span class="md-ellipsis">
       
-        图的自定义
+        图的自定义设置
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="图的自定义">
+    <nav class="md-nav" aria-label="图的自定义设置">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
   <a href="#showing-the-graph" class="md-nav__link">
     <span class="md-ellipsis">
       
-        图的显示
+        显示图
       
     </span>
   </a>
@@ -1780,7 +1780,7 @@
   <a href="#saving-the-graph" class="md-nav__link">
     <span class="md-ellipsis">
       
-        图的保存
+        保存图
       
     </span>
   </a>
@@ -1861,91 +1861,89 @@
 
 
 <h1 id="_1">智能体可视化</h1>
-<p>智能体可视化允许你使用 <strong>Graphviz</strong> 生成智能体及其与其他智能体、工具和 MCP服务器之间连接关系的结构化图形表示。这有助于理解应用程序中的智能体、工具和任务转移如何交互。</p>
+<p>智能体可视化功能使用 <strong>Graphviz</strong> 生成结构化图形，展示智能体以及它们与其他智能体、工具和MCP服务器之间的连接。这有助于理解应用中的智能体、工具和任务转移如何相互配合。</p>
 <h2 id="installation">安装</h2>
-<p>安装可选的 <code>viz</code> 依赖组：</p>
+<p>安装 SDK 时，请指定 <code>viz</code> extra，以安装 Python 的 <code>graphviz</code> 包。</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s2">&quot;openai-agents[viz]&quot;</span>
 </span></code></pre></div>
+<p>要渲染图像，请在运行 Python 的机器上<a href="https://graphviz.readthedocs.io/en/stable/manual.html#installation">安装 Graphviz</a>。在终端中运行 <code>dot -V</code> 检查是否安装成功。如果命令输出 Graphviz 的版本号，则说明可执行文件 <code>dot</code> 已在 <code>PATH</code> 中。</p>
 <h2 id="generating-a-graph">图的生成</h2>
-<p>你可以使用 <code>draw_graph</code> 函数生成智能体可视化图。此函数会创建一个有向图，其中：</p>
+<p>可以使用 <code>draw_graph</code> 函数生成智能体可视化图。该函数会创建一个有向图，其中：</p>
 <ul>
-<li><strong>智能体</strong>表示为黄色方框。</li>
-<li><strong>MCP服务器</strong>表示为灰色方框。</li>
-<li><strong>工具</strong>表示为绿色椭圆。</li>
-<li><strong>任务转移</strong>表示为从一个智能体指向另一个智能体的有向边。</li>
+<li><strong>智能体</strong>用黄色矩形表示。</li>
+<li><strong>MCP服务器</strong>用灰色矩形表示。</li>
+<li><strong>工具</strong>用绿色椭圆表示。</li>
+<li><strong>任务转移</strong>用从一个智能体指向另一个智能体的有向边表示。</li>
 </ul>
 <h3 id="example-usage">使用示例</h3>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">handoff</span>
-</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
-</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.mcp.server</span><span class="w"> </span><span class="kn">import</span> <span class="n">MCPServerStdio</span>
-</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.extensions.visualization</span><span class="w"> </span><span class="kn">import</span> <span class="n">draw_graph</span>
-</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>
-</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>
-</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="nd">@tool</span>
-</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_weather</span><span class="p">(</span><span class="n">city</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;The weather in </span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s2"> is sunny.&quot;</span>
-</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>
-</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>
-</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a><span class="n">spanish_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Spanish agent&quot;</span><span class="p">,</span>
-</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;You only speak Spanish.&quot;</span><span class="p">,</span>
-</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a><span class="p">)</span>
-</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a>
-</span><span id="__span-1-19"><a id="__codelineno-1-19" name="__codelineno-1-19" href="#__codelineno-1-19"></a><span class="n">english_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-1-20"><a id="__codelineno-1-20" name="__codelineno-1-20" href="#__codelineno-1-20"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;English agent&quot;</span><span class="p">,</span>
-</span><span id="__span-1-21"><a id="__codelineno-1-21" name="__codelineno-1-21" href="#__codelineno-1-21"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;You only speak English&quot;</span><span class="p">,</span>
-</span><span id="__span-1-22"><a id="__codelineno-1-22" name="__codelineno-1-22" href="#__codelineno-1-22"></a><span class="p">)</span>
-</span><span id="__span-1-23"><a id="__codelineno-1-23" name="__codelineno-1-23" href="#__codelineno-1-23"></a>
-</span><span id="__span-1-24"><a id="__codelineno-1-24" name="__codelineno-1-24" href="#__codelineno-1-24"></a><span class="n">current_dir</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">dirname</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">abspath</span><span class="p">(</span><span class="vm">__file__</span><span class="p">))</span>
-</span><span id="__span-1-25"><a id="__codelineno-1-25" name="__codelineno-1-25" href="#__codelineno-1-25"></a><span class="n">samples_dir</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">current_dir</span><span class="p">,</span> <span class="s2">&quot;sample_files&quot;</span><span class="p">)</span>
-</span><span id="__span-1-26"><a id="__codelineno-1-26" name="__codelineno-1-26" href="#__codelineno-1-26"></a><span class="n">mcp_server</span> <span class="o">=</span> <span class="n">MCPServerStdio</span><span class="p">(</span>
-</span><span id="__span-1-27"><a id="__codelineno-1-27" name="__codelineno-1-27" href="#__codelineno-1-27"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Filesystem Server, via npx&quot;</span><span class="p">,</span>
-</span><span id="__span-1-28"><a id="__codelineno-1-28" name="__codelineno-1-28" href="#__codelineno-1-28"></a>    <span class="n">params</span><span class="o">=</span><span class="p">{</span>
-</span><span id="__span-1-29"><a id="__codelineno-1-29" name="__codelineno-1-29" href="#__codelineno-1-29"></a>        <span class="s2">&quot;command&quot;</span><span class="p">:</span> <span class="s2">&quot;npx&quot;</span><span class="p">,</span>
-</span><span id="__span-1-30"><a id="__codelineno-1-30" name="__codelineno-1-30" href="#__codelineno-1-30"></a>        <span class="s2">&quot;args&quot;</span><span class="p">:</span> <span class="p">[</span><span class="s2">&quot;-y&quot;</span><span class="p">,</span> <span class="s2">&quot;@modelcontextprotocol/server-filesystem&quot;</span><span class="p">,</span> <span class="n">samples_dir</span><span class="p">],</span>
-</span><span id="__span-1-31"><a id="__codelineno-1-31" name="__codelineno-1-31" href="#__codelineno-1-31"></a>    <span class="p">},</span>
-</span><span id="__span-1-32"><a id="__codelineno-1-32" name="__codelineno-1-32" href="#__codelineno-1-32"></a><span class="p">)</span>
-</span><span id="__span-1-33"><a id="__codelineno-1-33" name="__codelineno-1-33" href="#__codelineno-1-33"></a>
-</span><span id="__span-1-34"><a id="__codelineno-1-34" name="__codelineno-1-34" href="#__codelineno-1-34"></a><span class="n">triage_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-1-35"><a id="__codelineno-1-35" name="__codelineno-1-35" href="#__codelineno-1-35"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Triage agent&quot;</span><span class="p">,</span>
-</span><span id="__span-1-36"><a id="__codelineno-1-36" name="__codelineno-1-36" href="#__codelineno-1-36"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Handoff to the appropriate agent based on the language of the request.&quot;</span><span class="p">,</span>
-</span><span id="__span-1-37"><a id="__codelineno-1-37" name="__codelineno-1-37" href="#__codelineno-1-37"></a>    <span class="n">handoffs</span><span class="o">=</span><span class="p">[</span><span class="n">handoff</span><span class="p">(</span><span class="n">spanish_agent</span><span class="p">),</span> <span class="n">handoff</span><span class="p">(</span><span class="n">english_agent</span><span class="p">)],</span>
-</span><span id="__span-1-38"><a id="__codelineno-1-38" name="__codelineno-1-38" href="#__codelineno-1-38"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
-</span><span id="__span-1-39"><a id="__codelineno-1-39" name="__codelineno-1-39" href="#__codelineno-1-39"></a>    <span class="n">mcp_servers</span><span class="o">=</span><span class="p">[</span><span class="n">mcp_server</span><span class="p">],</span>
-</span><span id="__span-1-40"><a id="__codelineno-1-40" name="__codelineno-1-40" href="#__codelineno-1-40"></a><span class="p">)</span>
-</span><span id="__span-1-41"><a id="__codelineno-1-41" name="__codelineno-1-41" href="#__codelineno-1-41"></a>
-</span><span id="__span-1-42"><a id="__codelineno-1-42" name="__codelineno-1-42" href="#__codelineno-1-42"></a><span class="n">draw_graph</span><span class="p">(</span><span class="n">triage_agent</span><span class="p">)</span>
+<p>此脚本会在工作目录中保存 <code>agent_graph.png</code>。生成图时不会运行智能体，也不会启动MCP服务器。</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">handoff</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.mcp.server</span><span class="w"> </span><span class="kn">import</span> <span class="n">MCPServerStdio</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.extensions.visualization</span><span class="w"> </span><span class="kn">import</span> <span class="n">draw_graph</span>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="nd">@tool</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_weather</span><span class="p">(</span><span class="n">city</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;The weather in </span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s2"> is sunny.&quot;</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a><span class="n">spanish_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Spanish agent&quot;</span><span class="p">,</span>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;You only speak Spanish.&quot;</span><span class="p">,</span>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="p">)</span>
+</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>
+</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a><span class="n">english_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;English agent&quot;</span><span class="p">,</span>
+</span><span id="__span-1-19"><a id="__codelineno-1-19" name="__codelineno-1-19" href="#__codelineno-1-19"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;You only speak English&quot;</span><span class="p">,</span>
+</span><span id="__span-1-20"><a id="__codelineno-1-20" name="__codelineno-1-20" href="#__codelineno-1-20"></a><span class="p">)</span>
+</span><span id="__span-1-21"><a id="__codelineno-1-21" name="__codelineno-1-21" href="#__codelineno-1-21"></a>
+</span><span id="__span-1-22"><a id="__codelineno-1-22" name="__codelineno-1-22" href="#__codelineno-1-22"></a><span class="n">mcp_server</span> <span class="o">=</span> <span class="n">MCPServerStdio</span><span class="p">(</span>
+</span><span id="__span-1-23"><a id="__codelineno-1-23" name="__codelineno-1-23" href="#__codelineno-1-23"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Filesystem Server, via npx&quot;</span><span class="p">,</span>
+</span><span id="__span-1-24"><a id="__codelineno-1-24" name="__codelineno-1-24" href="#__codelineno-1-24"></a>    <span class="n">params</span><span class="o">=</span><span class="p">{</span>
+</span><span id="__span-1-25"><a id="__codelineno-1-25" name="__codelineno-1-25" href="#__codelineno-1-25"></a>        <span class="s2">&quot;command&quot;</span><span class="p">:</span> <span class="s2">&quot;npx&quot;</span><span class="p">,</span>
+</span><span id="__span-1-26"><a id="__codelineno-1-26" name="__codelineno-1-26" href="#__codelineno-1-26"></a>        <span class="s2">&quot;args&quot;</span><span class="p">:</span> <span class="p">[</span><span class="s2">&quot;-y&quot;</span><span class="p">,</span> <span class="s2">&quot;@modelcontextprotocol/server-filesystem&quot;</span><span class="p">,</span> <span class="s2">&quot;sample_files&quot;</span><span class="p">],</span>
+</span><span id="__span-1-27"><a id="__codelineno-1-27" name="__codelineno-1-27" href="#__codelineno-1-27"></a>    <span class="p">},</span>
+</span><span id="__span-1-28"><a id="__codelineno-1-28" name="__codelineno-1-28" href="#__codelineno-1-28"></a><span class="p">)</span>
+</span><span id="__span-1-29"><a id="__codelineno-1-29" name="__codelineno-1-29" href="#__codelineno-1-29"></a>
+</span><span id="__span-1-30"><a id="__codelineno-1-30" name="__codelineno-1-30" href="#__codelineno-1-30"></a><span class="n">triage_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-1-31"><a id="__codelineno-1-31" name="__codelineno-1-31" href="#__codelineno-1-31"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Triage agent&quot;</span><span class="p">,</span>
+</span><span id="__span-1-32"><a id="__codelineno-1-32" name="__codelineno-1-32" href="#__codelineno-1-32"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Handoff to the appropriate agent based on the language of the request.&quot;</span><span class="p">,</span>
+</span><span id="__span-1-33"><a id="__codelineno-1-33" name="__codelineno-1-33" href="#__codelineno-1-33"></a>    <span class="n">handoffs</span><span class="o">=</span><span class="p">[</span><span class="n">handoff</span><span class="p">(</span><span class="n">spanish_agent</span><span class="p">),</span> <span class="n">handoff</span><span class="p">(</span><span class="n">english_agent</span><span class="p">)],</span>
+</span><span id="__span-1-34"><a id="__codelineno-1-34" name="__codelineno-1-34" href="#__codelineno-1-34"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
+</span><span id="__span-1-35"><a id="__codelineno-1-35" name="__codelineno-1-35" href="#__codelineno-1-35"></a>    <span class="n">mcp_servers</span><span class="o">=</span><span class="p">[</span><span class="n">mcp_server</span><span class="p">],</span>
+</span><span id="__span-1-36"><a id="__codelineno-1-36" name="__codelineno-1-36" href="#__codelineno-1-36"></a><span class="p">)</span>
+</span><span id="__span-1-37"><a id="__codelineno-1-37" name="__codelineno-1-37" href="#__codelineno-1-37"></a>
+</span><span id="__span-1-38"><a id="__codelineno-1-38" name="__codelineno-1-38" href="#__codelineno-1-38"></a><span class="n">draw_graph</span><span class="p">(</span><span class="n">triage_agent</span><span class="p">,</span> <span class="n">filename</span><span class="o">=</span><span class="s2">&quot;agent_graph&quot;</span><span class="p">)</span>
 </span></code></pre></div>
-<p><img alt="智能体图" src="../../assets/images/graph.png" /></p>
-<p>这会生成一个图，以直观方式展示<strong>分诊智能体</strong>的结构及其与子智能体和工具的连接关系。</p>
-<p><code>draw_graph()</code> 会递归展开直接提供给 <code>handoffs</code> 或通过 <code>handoff(agent)</code> 注册的目标智能体。对于这两种形式，图中都会包含每个目标的工具、MCP服务器和下游任务转移。若自定义 <code>Handoff</code> 没有可用的目标 <code>Agent</code>，则只会将其呈现为一个具名目标，因此图无法展开该目标背后的资源。</p>
-<p>图节点根据底层智能体、工具、MCP服务器或自定义任务转移对象来标识，而不是根据显示名称来标识。名称相同的不同对象仍会作为独立节点存在，并显示相同的可见标签；每条边都会连接到相应对象。</p>
-<h2 id="understanding-the-visualization">可视化解读</h2>
-<p>生成的图包括：</p>
+<p><img alt="智能体关系图" src="../../assets/images/graph.png" /></p>
+<p><code>draw_graph()</code> 会递归展开直接在 <code>handoffs</code> 中指定或通过 <code>handoff(agent)</code> 注册的目标智能体。无论采用哪种方式，图中都会包含每个目标智能体的工具、MCP服务器和下游任务转移。如果自定义 <code>Handoff</code> 没有可用的目标 <code>Agent</code>，则只会显示为一个带名称的目标节点，无法展开该目标背后的资源。</p>
+<p>图中的节点按对应的智能体、工具、MCP服务器或自定义任务转移对象区分，而不是按显示名称区分。名称相同的不同对象仍会显示为标签相同的独立节点，每条边都连接到相应的对象。</p>
+<h2 id="understanding-the-visualization">图示解读</h2>
+<p>生成的图包含：</p>
 <ul>
-<li>一个表示入口点的<strong>起始节点</strong>（<code>__start__</code>）。</li>
-<li>以黄色填充的<strong>矩形</strong>表示智能体。</li>
-<li>以绿色填充的<strong>椭圆</strong>表示工具。</li>
-<li>以灰色填充的<strong>矩形</strong>表示 MCP服务器。</li>
-<li>表示交互关系的有向边：</li>
+<li><strong>起始节点</strong>（<code>__start__</code>），表示执行入口。</li>
+<li>智能体，用黄色填充的<strong>矩形</strong>表示。</li>
+<li>工具，用绿色填充的<strong>椭圆</strong>表示。</li>
+<li>MCP服务器，用灰色填充的<strong>矩形</strong>表示。</li>
+<li>表示交互的有向边：</li>
 <li><strong>实线箭头</strong>表示智能体之间的任务转移。</li>
 <li><strong>点线箭头</strong>表示工具调用。</li>
-<li><strong>虚线箭头</strong>表示 MCP服务器调用。</li>
-<li>一个表示执行终止位置的<strong>结束节点</strong>（<code>__end__</code>）。</li>
+<li><strong>虚线箭头</strong>表示对MCP服务器的调用。</li>
+<li><strong>结束节点</strong>（<code>__end__</code>），表示执行结束的位置。</li>
 </ul>
-<p><strong>注意：</strong>在较新版本的 <code>agents</code> 软件包中会呈现 MCP服务器，包括已验证此行为的 <strong>v0.2.8</strong>。如果可视化图中没有显示 MCP方框，请升级到最新版本。</p>
-<h2 id="customizing-the-graph">图的自定义</h2>
-<h3 id="showing-the-graph">图的显示</h3>
-<p>默认情况下，<code>draw_graph</code> 会内联显示该图。若要在单独的窗口中显示该图，请编写以下代码：</p>
+<p><strong>注意：</strong>较新版本的 <code>agents</code> 包支持渲染MCP服务器，该行为已在 <strong>v0.2.8</strong> 中得到验证。如果图中没有显示MCP服务器对应的矩形，请升级到最新版本。</p>
+<h2 id="customizing-the-graph">图的自定义设置</h2>
+<h3 id="showing-the-graph">显示图</h3>
+<p>如果不指定文件名，<code>draw_graph</code> 会返回一个 <code>graphviz.Source</code> 对象。Python 脚本不会自动显示该对象。在 Jupyter Notebook 中，将 <code>draw_graph(triage_agent)</code> 放在单元格的最后一行，即可在单元格内显示图。</p>
+<p>若要在系统的默认查看器中打开图，请在返回的对象上调用 <code>.view()</code>。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">draw_graph</span><span class="p">(</span><span class="n">triage_agent</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">()</span>
 </span></code></pre></div>
-<h3 id="saving-the-graph">图的保存</h3>
-<p>默认情况下，<code>draw_graph</code> 会内联显示该图。若要将其保存为文件，请指定文件名：</p>
+<h3 id="saving-the-graph">保存图</h3>
+<p>要保存为 PNG，请传入不带 <code>.png</code> 扩展名的文件名。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">draw_graph</span><span class="p">(</span><span class="n">triage_agent</span><span class="p">,</span> <span class="n">filename</span><span class="o">=</span><span class="s2">&quot;agent_graph&quot;</span><span class="p">)</span>
 </span></code></pre></div>
-<p>这将在工作目录中生成 <code>agent_graph.png</code>。</p>
+<p>Graphviz 会将 <code>agent_graph.png</code> 写入工作目录。</p>
 
 
 

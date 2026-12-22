@@ -833,7 +833,7 @@
   <span class="md-ellipsis">
     
   
-    管道与工作流
+    流水线与工作流
   
 
     
@@ -1093,7 +1093,7 @@
   <span class="md-ellipsis">
     
   
-    结果
+    运行结果
   
 
     
@@ -1514,7 +1514,7 @@
   <span class="md-ellipsis">
     
   
-    发布流程/变更日志
+    发布流程与变更日志
   
 
     
@@ -1566,6 +1566,17 @@
     <span class="md-ellipsis">
       
         manifest_ops
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#agents.sandbox.session.manifest_ops.reapply_except_retained_mounts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        reapply_except_retained_mounts
       
     </span>
   </a>
@@ -1629,6 +1640,68 @@
 
 
 
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="agents.sandbox.session.manifest_ops.reapply_except_retained_mounts" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">reapply_except_retained_mounts</span>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-async"><code>async</code></small>
+  </span>
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">reapply_except_retained_mounts</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">session</span><span class="p">:</span> <span class="n"><a class="autorefs autorefs-internal" title="BaseSandboxSession (agents.sandbox.session.base_sandbox_session.BaseSandboxSession)" href="../../../../../ref/sandbox/session/base_sandbox_session/#agents.sandbox.session.base_sandbox_session.BaseSandboxSession">BaseSandboxSession</a></span><span class="p">,</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">retained</span><span class="p">:</span> <span class="n"><span title="collections.abc.Sequence">Sequence</span></span><span class="p">[</span><span class="n"><span title="tuple">tuple</span></span><span class="p">[</span><span class="n"><a class="autorefs autorefs-internal" title="Mount (agents.sandbox.entries.Mount)" href="../../../../../ref/sandbox/entries/#agents.sandbox.entries.Mount">Mount</a></span><span class="p">,</span> <span class="n"><span title="pathlib.Path">Path</span></span><span class="p">]],</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Reapply runtime entries without activating surviving or already restored mounts twice.</p>
+
+
+            <details class="mkdocstrings-source">
+              <summary>Source code in <code>src/agents/sandbox/session/manifest_ops.py</code></summary>
+              <div class="language-python highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#__codelineno-0-33">33</a></span>
+<span class="normal"><a href="#__codelineno-0-34">34</a></span>
+<span class="normal"><a href="#__codelineno-0-35">35</a></span>
+<span class="normal"><a href="#__codelineno-0-36">36</a></span>
+<span class="normal"><a href="#__codelineno-0-37">37</a></span>
+<span class="normal"><a href="#__codelineno-0-38">38</a></span>
+<span class="normal"><a href="#__codelineno-0-39">39</a></span>
+<span class="normal"><a href="#__codelineno-0-40">40</a></span>
+<span class="normal"><a href="#__codelineno-0-41">41</a></span>
+<span class="normal"><a href="#__codelineno-0-42">42</a></span>
+<span class="normal"><a href="#__codelineno-0-43">43</a></span>
+<span class="normal"><a href="#__codelineno-0-44">44</a></span>
+<span class="normal"><a href="#__codelineno-0-45">45</a></span>
+<span class="normal"><a href="#__codelineno-0-46">46</a></span>
+<span class="normal"><a href="#__codelineno-0-47">47</a></span>
+<span class="normal"><a href="#__codelineno-0-48">48</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="__span-0-33"><a id="__codelineno-0-33" name="__codelineno-0-33"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">reapply_except_retained_mounts</span><span class="p">(</span>
+</span><span id="__span-0-34"><a id="__codelineno-0-34" name="__codelineno-0-34"></a>    <span class="n">session</span><span class="p">:</span> <span class="n">BaseSandboxSession</span><span class="p">,</span>
+</span><span id="__span-0-35"><a id="__codelineno-0-35" name="__codelineno-0-35"></a>    <span class="n">retained</span><span class="p">:</span> <span class="n">Sequence</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="n">Mount</span><span class="p">,</span> <span class="n">Path</span><span class="p">]],</span>
+</span><span id="__span-0-36"><a id="__codelineno-0-36" name="__codelineno-0-36"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+</span><span id="__span-0-37"><a id="__codelineno-0-37" name="__codelineno-0-37"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Reapply runtime entries without activating surviving or already restored mounts twice.&quot;&quot;&quot;</span>
+</span><span id="__span-0-38"><a id="__codelineno-0-38" name="__codelineno-0-38"></a>    <span class="k">if</span> <span class="ow">not</span> <span class="n">retained</span><span class="p">:</span>
+</span><span id="__span-0-39"><a id="__codelineno-0-39" name="__codelineno-0-39"></a>        <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">apply_manifest</span><span class="p">(</span><span class="n">only_ephemeral</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+</span><span id="__span-0-40"><a id="__codelineno-0-40" name="__codelineno-0-40"></a>        <span class="k">return</span>
+</span><span id="__span-0-41"><a id="__codelineno-0-41" name="__codelineno-0-41"></a>
+</span><span id="__span-0-42"><a id="__codelineno-0-42" name="__codelineno-0-42"></a>    <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">_validate_manifest_application</span><span class="p">(</span><span class="n">only_ephemeral</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+</span><span id="__span-0-43"><a id="__codelineno-0-43" name="__codelineno-0-43"></a>    <span class="k">await</span> <span class="n">apply_manifest</span><span class="p">(</span>
+</span><span id="__span-0-44"><a id="__codelineno-0-44" name="__codelineno-0-44"></a>        <span class="n">session</span><span class="p">,</span>
+</span><span id="__span-0-45"><a id="__codelineno-0-45" name="__codelineno-0-45"></a>        <span class="n">manifest</span><span class="o">=</span><span class="n">without_retained_mounts</span><span class="p">(</span><span class="n">session</span><span class="o">.</span><span class="n">state</span><span class="o">.</span><span class="n">manifest</span><span class="p">,</span> <span class="n">retained</span><span class="p">),</span>
+</span><span id="__span-0-46"><a id="__codelineno-0-46" name="__codelineno-0-46"></a>        <span class="n">only_ephemeral</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+</span><span id="__span-0-47"><a id="__codelineno-0-47" name="__codelineno-0-47"></a>        <span class="n">provision_accounts</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+</span><span id="__span-0-48"><a id="__codelineno-0-48" name="__codelineno-0-48"></a>    <span class="p">)</span>
+</span></code></pre></div></td></tr></table></div>
+            </details>
+    </div>
+
+</div>
 
 
 

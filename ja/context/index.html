@@ -1388,7 +1388,7 @@
   <a href="#use-local-context-for-capability-visibility" class="md-nav__link">
     <span class="md-ellipsis">
       
-        ローカルコンテキストによる機能の可視性制御
+        ローカルコンテキストによる機能公開の制御
       
     </span>
   </a>
@@ -1399,7 +1399,7 @@
   <a href="#what-runcontextwrapper-exposes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        RunContextWrapper が公開する情報
+        RunContextWrapper からアクセスできる情報
       
     </span>
   </a>
@@ -1410,7 +1410,7 @@
   <a href="#advanced-toolcontext" class="md-nav__link">
     <span class="md-ellipsis">
       
-        高度な機能：ToolContext
+        応用: ToolContext
       
     </span>
   </a>
@@ -1426,7 +1426,7 @@
   <a href="#agentllm-context" class="md-nav__link">
     <span class="md-ellipsis">
       
-        エージェント / LLM コンテキスト
+        エージェント / LLMのコンテキスト
       
     </span>
   </a>
@@ -1624,7 +1624,7 @@
   <span class="md-ellipsis">
     
   
-    リリースプロセス／変更履歴
+    リリースプロセスと変更履歴
   
 
     
@@ -1687,7 +1687,7 @@
   <a href="#use-local-context-for-capability-visibility" class="md-nav__link">
     <span class="md-ellipsis">
       
-        ローカルコンテキストによる機能の可視性制御
+        ローカルコンテキストによる機能公開の制御
       
     </span>
   </a>
@@ -1698,7 +1698,7 @@
   <a href="#what-runcontextwrapper-exposes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        RunContextWrapper が公開する情報
+        RunContextWrapper からアクセスできる情報
       
     </span>
   </a>
@@ -1709,7 +1709,7 @@
   <a href="#advanced-toolcontext" class="md-nav__link">
     <span class="md-ellipsis">
       
-        高度な機能：ToolContext
+        応用: ToolContext
       
     </span>
   </a>
@@ -1725,7 +1725,7 @@
   <a href="#agentllm-context" class="md-nav__link">
     <span class="md-ellipsis">
       
-        エージェント / LLM コンテキスト
+        エージェント / LLMのコンテキスト
       
     </span>
   </a>
@@ -1801,43 +1801,43 @@
 
 
 <h1 id="_1">コンテキスト管理</h1>
-<p>コンテキストという用語には複数の意味があります。主に考慮すべきコンテキストには、次の 2 種類があります。</p>
+<p>「コンテキスト」という用語には複数の意味があります。ここで扱うコンテキストは、主に次の 2 種類です。</p>
 <ol>
-<li>コードがローカルで利用できるコンテキスト：ツール関数の実行時、<code>on_handoff</code> のようなコールバック内、ライフサイクルフック内などで必要になる可能性のあるデータや依存関係です。</li>
-<li>LLM が利用できるコンテキスト：レスポンスの生成時に LLM が参照するデータです。</li>
+<li>コードがローカルで利用できるコンテキスト: ツール関数の実行時や、<code>on_handoff</code> などのコールバックやライフサイクルフックの実行時に必要となるデータや依存関係です。</li>
+<li>LLM が利用できるコンテキスト: LLM が応答を生成する際に参照できるデータです。</li>
 </ol>
 <h2 id="local-context">ローカルコンテキスト</h2>
-<p>これは、<a class="autorefs autorefs-internal" title="RunContextWrapper
+<p>ローカルコンテキストは、<a class="autorefs autorefs-internal" title="RunContextWrapper
 
 
   
       dataclass
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> クラスと、その中の <a class="autorefs autorefs-internal" title="context
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> クラスと、その <a class="autorefs autorefs-internal" title="context
 
 
   
       instance-attribute
   " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>context</code></a> プロパティで表されます。仕組みは次のとおりです。</p>
 <ol>
-<li>任意の Python オブジェクトを作成します。一般的なパターンは、dataclass または Pydantic オブジェクトを使用することです。</li>
-<li>そのオブジェクトを各種実行メソッド（例：<code>Runner.run(..., context=whatever)</code>）に渡します。</li>
-<li>すべてのツール呼び出しやライフサイクルフックなどには、ラッパーオブジェクト <code>RunContextWrapper[T]</code> が渡されます。ここで、<code>T</code> はコンテキストオブジェクトの型を表し、オブジェクト自体には <code>wrapper.context</code> からアクセスできます。</li>
+<li>任意の Python オブジェクトを作成します。データクラスや Pydantic オブジェクトを使うのが一般的です。</li>
+<li>そのオブジェクトを、<code>Runner.run(..., context=whatever)</code> などの実行メソッドに渡します。</li>
+<li>すべてのツール呼び出しやライフサイクルフックなどに、ラッパーオブジェクト <code>RunContextWrapper[T]</code> が渡されます。<code>T</code> はコンテキストオブジェクトの型を表し、オブジェクト自体には <code>wrapper.context</code> からアクセスできます。</li>
 </ol>
-<p>ランタイム固有の一部のコールバックでは、SDK が <code>RunContextWrapper[T]</code> のより特化したサブクラスを渡す場合があります。たとえば、<code>FunctionTool</code> インスタンスのライフサイクルフックは通常 <code>ToolContext</code> を受け取り、<code>tool_call_id</code>、<code>tool_name</code>、<code>tool_arguments</code> などのツール呼び出しメタデータにもアクセスできます。</p>
-<p>認識すべき <strong>最も重要な</strong> 点は、特定のエージェント実行に関わるすべてのエージェント、ツール関数、ライフサイクルなどが、同じ <em>型</em> のコンテキストを使用する必要があることです。</p>
-<p>コンテキストは、次のような用途に使用できます。</p>
+<p>ランタイム固有の一部のコールバックには、SDK が <code>RunContextWrapper[T]</code> の特殊化されたサブクラスを渡すことがあります。たとえば、<code>FunctionTool</code> インスタンスのライフサイクルフックは通常、<code>ToolContext</code> を受け取ります。これを通じて、<code>tool_call_id</code>、<code>tool_name</code>、<code>tool_arguments</code> などのツール呼び出しのメタデータにもアクセスできます。</p>
+<p><strong>最も重要な点</strong> は、1 回のエージェント実行に関わるすべてのエージェント、ツール関数、ライフサイクルフックなどで、同じコンテキスト <em>型</em> を使う必要があることです。</p>
+<p>コンテキストは、たとえば次の用途に使えます。</p>
 <ul>
-<li>実行に関するコンテキストデータ（ユーザー名 / uid や、ユーザーに関するその他の情報など）</li>
-<li>依存関係（ロガーオブジェクトやデータフェッチャーなど）</li>
+<li>実行時に必要なデータ (ユーザー名や UID、その他のユーザー情報など)</li>
+<li>依存関係 (ロガーオブジェクトやデータ取得用オブジェクトなど)</li>
 <li>ヘルパー関数</li>
 </ul>
 <div class="admonition danger">
 <p class="admonition-title">注意</p>
-<p>コンテキストオブジェクトは LLM に <strong>送信されません</strong> 。これは純粋にローカルなオブジェクトであり、値の読み取りや書き込み、メソッドの呼び出しが可能です。</p>
+<p>コンテキストオブジェクトがLLMに送信されることは <strong>ありません</strong>。ローカルにのみ存在するオブジェクトであり、読み取りや書き込み、メソッドの呼び出しが可能です。</p>
 </div>
-<p>1 回の実行内では、派生したラッパーが同じ基盤のアプリケーションコンテキスト、承認状態、使用量追跡を共有します。ネストされた <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> の実行では、別の <code>tool_input</code> が関連付けられる場合がありますが、デフォルトではアプリケーション状態の分離されたコピーは作成されません。</p>
-<h3 id="use-local-context-for-capability-visibility">ローカルコンテキストによる機能の可視性制御</h3>
-<p>関数ツール、MCP ツール、ハンドオフが同じリクエストポリシーに依存する場合は、ポリシーの入力またはヘルパーをアプリケーションコンテキストに保持してください。SDK の各機能は、それぞれのコールバックを通じて現在の実行コンテキストを公開します。</p>
+<p>1 回の実行内では、派生したラッパーは、基になるアプリケーションコンテキスト、承認状態、使用量の追跡情報を共有します。ネストされた <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> の実行には別の <code>tool_input</code> が付与されることがありますが、デフォルトではアプリケーション状態の独立したコピーは作成されません。</p>
+<h3 id="use-local-context-for-capability-visibility">ローカルコンテキストによる機能公開の制御</h3>
+<p>関数ツール、MCPツール、ハンドオフが同じリクエストポリシーに従う場合は、ポリシーの判定に必要な入力やヘルパーをアプリケーションコンテキストに保持してください。SDK の各機能では、それぞれのコールバックを通じて現在の実行コンテキストにアクセスできます。</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="is_enabled
 
@@ -1858,52 +1858,52 @@
 
   
       dataclass
-  " href="../ref/mcp/util/#agents.mcp.util.ToolFilterContext"><code>ToolFilterContext</code></a> を受け取ります。その <code>run_context</code> プロパティには、現在の <code>RunContextWrapper</code> が含まれます。</li>
+  " href="../ref/mcp/util/#agents.mcp.util.ToolFilterContext"><code>ToolFilterContext</code></a> を受け取ります。その <code>run_context</code> プロパティには、現在の <code>RunContextWrapper</code> が格納されています。</li>
 </ul>
-<p>機能リストを個別に管理するのではなく、共有のアプリケーションポリシーをこれらのコールバックに適合させてください。コールバックは、SDK が現在の実行で公開する機能を制御しますが、モデルが生成した引数やリソースの選択を承認することはできません。関数ツールでは、ツールの実装内で、または必要に応じて<a href="../guardrails/#tool-guardrails">ツール入力ガードレール</a>や<a href="../human_in_the_loop/">承認</a>を使用して、それらの判断を適用してください。MCP サーバーは、保護された操作を自身で承認する必要があります。<code>input_type</code> を持つハンドオフでは、アプリケーション側の副作用が発生する前に、<code>on_handoff</code> の冒頭で解析済みの入力を確認し、承認に失敗した場合は値を返すのではなく例外を送出してください。ツール入力ガードレールはハンドオフでは実行されません。コールバックのライフサイクルについては、<a href="../handoffs/#handoff-inputs">ハンドオフ入力</a>を参照してください。</p>
-<h3 id="what-runcontextwrapper-exposes"><code>RunContextWrapper</code> が公開する情報</h3>
+<p>機能ごとに別々の一覧を管理するのではなく、アプリケーションの共通ポリシーを各コールバックで使えるようにしてください。これらのコールバックは、現在の実行で SDK が公開する機能を制御しますが、モデルが生成した引数やリソースの選択を認可することはできません。関数ツールでは、ツールの実装内で認可を強制するか、必要に応じて <a href="../guardrails/#tool-guardrails">ツール入力ガードレール</a> や <a href="../human_in_the_loop/">承認</a> を使用してください。MCPサーバーは、自身の保護対象の操作を自ら認可する必要があります。<code>input_type</code> を持つハンドオフでは、アプリケーションに副作用が生じる前に、<code>on_handoff</code> の冒頭で解析済みの入力を確認し、認可に失敗した場合は処理を戻すのではなく例外を送出してください。ツール入力ガードレールはハンドオフでは実行されません。コールバックのライフサイクルについては、<a href="../handoffs/#handoff-inputs">ハンドオフの入力</a> を参照してください。</p>
+<h3 id="what-runcontextwrapper-exposes"><code>RunContextWrapper</code> からアクセスできる情報</h3>
 <p><a class="autorefs autorefs-internal" title="RunContextWrapper
 
 
   
       dataclass
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> は、アプリケーションで定義したコンテキストオブジェクトのラッパーです。実際には、主に次のものを使用します。</p>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> は、アプリケーションで定義したコンテキストオブジェクトを包むラッパーです。主に使用するのは次の項目です。</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="context
 
 
   
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>wrapper.context</code></a>：独自の変更可能なアプリケーション状態と依存関係。</li>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>wrapper.context</code></a>: アプリケーション独自の変更可能な状態と依存関係にアクセスするために使います。</li>
 <li><a class="autorefs autorefs-internal" title="usage
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.usage"><code>wrapper.usage</code></a>：現在の実行全体で集計されたリクエストとトークンの使用量。</li>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.usage"><code>wrapper.usage</code></a>: 現在の実行全体で集計されたリクエスト数とトークン使用量を確認するために使います。</li>
 <li><a class="autorefs autorefs-internal" title="tool_input
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.tool_input"><code>wrapper.tool_input</code></a>：現在の実行が <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 内で行われている場合の構造化入力。</li>
-<li><a class="autorefs autorefs-internal" title="approve_tool" href="../../ref/run_context/#agents.run_context.RunContextWrapper.approve_tool"><code>wrapper.approve_tool(...)</code></a> / <a class="autorefs autorefs-internal" title="reject_tool" href="../../ref/run_context/#agents.run_context.RunContextWrapper.reject_tool"><code>wrapper.reject_tool(...)</code></a>：プログラムから承認状態を更新する必要がある場合に使用します。</li>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.tool_input"><code>wrapper.tool_input</code></a>: 現在の実行が <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 内で行われている場合に、構造化された入力にアクセスするために使います。</li>
+<li><a class="autorefs autorefs-internal" title="approve_tool" href="../../ref/run_context/#agents.run_context.RunContextWrapper.approve_tool"><code>wrapper.approve_tool(...)</code></a> / <a class="autorefs autorefs-internal" title="reject_tool" href="../../ref/run_context/#agents.run_context.RunContextWrapper.reject_tool"><code>wrapper.reject_tool(...)</code></a>: プログラムから承認状態を更新するために使います。</li>
 </ul>
-<p>アプリケーションで定義したオブジェクトは <code>wrapper.context</code> だけです。その他のフィールドは、SDK が管理するランタイムメタデータです。</p>
-<p>後で human-in-the-loop または永続ジョブのワークフローのために <a class="autorefs autorefs-internal" title="RunState
+<p>アプリケーションで定義するオブジェクトは <code>wrapper.context</code> だけです。他のフィールドは、SDK が管理するランタイムメタデータです。</p>
+<p>後で人間の介入を伴うワークフローや永続ジョブのワークフローのために <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a> をシリアライズすると、そのランタイムメタデータも状態とともに保存されます。シリアライズした状態を永続化または送信する予定がある場合は、<a class="autorefs autorefs-internal" title="context
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a> をシリアル化すると、このランタイムメタデータも状態とともに保存されます。シリアル化した状態を永続化または送信する予定がある場合は、<a class="autorefs autorefs-internal" title="context
 
 
   
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a> にシークレットを保存しないでください。</p>
-<p>会話状態は別の考慮事項です。会話ターンをどのように引き継ぐかに応じて、<code>result.to_input_list()</code>、<code>session</code>、<code>conversation_id</code>、または <code>previous_response_id</code> を使用してください。この判断については、<a href="../results/">実行結果</a>、<a href="../running_agents/">エージェントの実行</a>、<a href="../sessions/">セッション</a>を参照してください。</p>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a> にシークレットを格納しないでください。</p>
+<p>会話の状態は、実行コンテキストとは別に扱います。ターンをどのように引き継ぐかに応じて、<code>result.to_input_list()</code>、<code>session</code>、<code>conversation_id</code>、または <code>previous_response_id</code> を使ってください。選び方については、<a href="../results/">実行結果</a>、<a href="../running_agents/">エージェントの実行</a>、<a href="../sessions/">セッション</a> を参照してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
@@ -1945,16 +1945,16 @@
 </span><span id="__span-0-39"><a id="__codelineno-0-39" name="__codelineno-0-39" href="#__codelineno-0-39"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <ol>
-<li>これはコンテキストオブジェクトです。ここでは dataclass を使用していますが、任意の型を使用できます。</li>
-<li>これはツールです。<code>RunContextWrapper[UserInfo]</code> を受け取ることが分かります。ツールの実装はコンテキストから値を読み取ります。</li>
-<li>エージェントにジェネリック型 <code>UserInfo</code> を指定することで、型チェッカーがエラーを検出できるようにします（たとえば、異なるコンテキスト型を受け取るツールを渡そうとした場合）。</li>
-<li>コンテキストは <code>run</code> 関数に渡されます。</li>
-<li>エージェントはツールを正しく呼び出し、年齢を取得します。</li>
+<li>これがコンテキストオブジェクトです。ここではデータクラスを使っていますが、どのような型でも使用できます。</li>
+<li>これがツールです。<code>RunContextWrapper[UserInfo]</code> を引数として受け取り、ツールの実装はコンテキストからデータを読み取ります。</li>
+<li>エージェントの型をジェネリック型 <code>UserInfo</code> で指定すると、型チェッカーがエラーを検出できます。たとえば、別のコンテキスト型を受け取るツールを渡そうとした場合に検出できます。</li>
+<li>コンテキストを <code>run</code> 関数に渡します。</li>
+<li>エージェントがツールを正しく呼び出し、年齢を取得します。</li>
 </ol>
 <hr />
-<h3 id="advanced-toolcontext">高度な機能：<code>ToolContext</code></h3>
-<p>場合によっては、実行中のツールに関する追加のメタデータ（名前、呼び出し ID、生の引数文字列など）にアクセスしたいことがあります。<br />
-この場合は、<code>RunContextWrapper</code> を拡張する <a class="autorefs autorefs-internal" title="ToolContext
+<h3 id="advanced-toolcontext">応用: <code>ToolContext</code></h3>
+<p>実行中のツールについて、名前、呼び出し ID、引数の未加工文字列など、追加のメタデータが必要な場合があります。<br />
+その場合は、<code>RunContextWrapper</code> を継承する <a class="autorefs autorefs-internal" title="ToolContext
 
 
   
@@ -1993,25 +1993,25 @@
 </span><span id="__span-1-31"><a id="__codelineno-1-31" name="__codelineno-1-31" href="#__codelineno-1-31"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
 </span><span id="__span-1-32"><a id="__codelineno-1-32" name="__codelineno-1-32" href="#__codelineno-1-32"></a><span class="p">)</span>
 </span></code></pre></div>
-<p><code>ToolContext</code> は、<code>RunContextWrapper</code> と同じ <code>.context</code> プロパティを提供し、<br />
-さらに現在のツール呼び出しに固有の次のフィールドも提供します。</p>
+<p><code>ToolContext</code> には、<code>RunContextWrapper</code> と同じ <code>.context</code> プロパティがあります。<br />
+さらに、現在のツール呼び出しに固有のフィールドもあります。</p>
 <ul>
-<li><code>tool_name</code> – 呼び出されているツールの名前  </li>
-<li><code>tool_call_id</code> – このツール呼び出しの一意な識別子  </li>
-<li><code>tool_arguments</code> – ツールに渡された生の引数文字列  </li>
-<li><code>tool_namespace</code> – ツールが <code>tool_namespace()</code> または名前空間を持つ別の機能を通じて読み込まれた場合の、ツール呼び出しの Responses 名前空間  </li>
-<li><code>qualified_tool_name</code> – 名前空間が利用可能な場合に、その名前空間で修飾されたツール名  </li>
+<li><code>tool_name</code> – 呼び出されるツールの名前</li>
+<li><code>tool_call_id</code> – このツール呼び出しの一意の識別子</li>
+<li><code>tool_arguments</code> – ツールに渡された引数の未加工文字列</li>
+<li><code>tool_namespace</code> – ツールが <code>tool_namespace()</code> や、名前空間を持つ別のインターフェース経由で読み込まれた場合の、そのツール呼び出しの Responses 名前空間</li>
+<li><code>qualified_tool_name</code> – 名前空間がある場合に、その名前空間で修飾されたツール名</li>
 </ul>
-<p>実行中にツールレベルのメタデータが必要な場合は、<code>ToolContext</code> を使用してください。<br />
-エージェントとツール間で一般的なコンテキストを共有する場合は、引き続き <code>RunContextWrapper</code> で十分です。<code>ToolContext</code> は <code>RunContextWrapper</code> を拡張しているため、ネストされた <code>Agent.as_tool()</code> の実行から構造化入力が渡された場合は、<code>.tool_input</code> にもアクセスできます。</p>
+<p>実行中にツール単位のメタデータが必要な場合は、<code>ToolContext</code> を使用してください。<br />
+エージェントとツールの間で単にコンテキストを共有するだけなら、<code>RunContextWrapper</code> で十分です。<code>ToolContext</code> は <code>RunContextWrapper</code> を継承しているため、ネストされた <code>Agent.as_tool()</code> の実行で構造化された入力が渡された場合は、<code>.tool_input</code> にもアクセスできます。</p>
 <hr />
-<h2 id="agentllm-context">エージェント / LLM コンテキスト</h2>
-<p>LLM が呼び出されたとき、LLM が参照できるデータは会話履歴に含まれるもの <strong>だけ</strong> です。つまり、LLM が新しいデータを利用できるようにするには、そのデータを会話履歴に含める必要があります。これには、いくつかの方法があります。</p>
+<h2 id="agentllm-context">エージェント / LLMのコンテキスト</h2>
+<p>LLMが呼び出されたときに参照できるデータは、会話履歴に含まれるもの <strong>だけ</strong> です。そのため、新しいデータをLLMに参照させるには、会話履歴に含める必要があります。方法はいくつかあります。</p>
 <ol>
-<li>エージェントの <code>instructions</code> に追加できます。これは「システムプロンプト」または「開発者メッセージ」とも呼ばれます。システムプロンプトには静的な文字列を指定できるほか、コンテキストを受け取って文字列を出力する動的な関数も指定できます。これは、常に有用な情報（ユーザー名や現在の日付など）に対してよく使われる方法です。</li>
-<li><code>Runner.run</code> 関数を呼び出すときに、<code>input</code> に追加します。これは <code>instructions</code> を使用する方法と似ていますが、<a href="https://cdn.openai.com/spec/model-spec-2024-05-08.html#follow-the-chain-of-command">指示の優先順位</a>において優先度の低いメッセージを使用できます。</li>
-<li><code>FunctionTool</code> インスタンスを通じて公開します。これは <em>オンデマンド</em> コンテキストに有用です。LLM がデータを必要とするタイミングを判断し、ツールを呼び出してそのデータを取得できます。</li>
-<li>検索（retrieval）または Web 検索を使用します。これらは、ファイルやデータベースから関連データを取得する（retrieval）、または Web から取得する（Web 検索）ための特別なツールです。これは、関連するコンテキストデータに基づいてレスポンスを「根拠付け」する場合に有用です。</li>
+<li>エージェントの <code>instructions</code> に追加します。これは「システムプロンプト」または「開発者メッセージ」とも呼ばれます。システムプロンプトには、固定の文字列か、コンテキストを受け取って文字列を返す関数を使用できます。ユーザー名や現在の日付など、常に役立つ情報に適した一般的な方法です。</li>
+<li><code>Runner.run</code> 関数を呼び出す際に、<code>input</code> に追加します。<code>instructions</code> を使う方法に似ていますが、<a href="https://cdn.openai.com/spec/model-spec-2024-05-08.html#follow-the-chain-of-command">指示の優先順位</a> がより低いメッセージとして渡せます。</li>
+<li>モデルが <code>FunctionTool</code> を呼び出して、<em>必要に応じて</em> データを取得できるようにします。公開ホスティングせずに <a href="../tools/#returning-images-or-files-from-function-tools">ローカル画像を返す</a> には、<code>ToolOutputImage.image_url</code> に Base64 データ URL を設定します。SDK は画像をツールの結果とともに Responses API に送信します。</li>
+<li>検索 (retrieval) やWeb 検索を使います。これらは、ファイルやデータベースから関連データを取得する検索ツール、またはウェブから関連データを取得するWeb 検索ツールです。応答を関連するコンテキストデータに根拠づけるのに役立ちます。</li>
 </ol>
 
 

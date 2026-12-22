@@ -839,7 +839,7 @@
   <span class="md-ellipsis">
     
   
-    管道与工作流
+    流水线与工作流
   
 
     
@@ -1068,6 +1068,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#choose-what-to-show-users" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        面向用户的内容选择
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#raw-response-events" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1093,19 +1104,19 @@
   <a href="#cancel-streaming-after-the-current-turn" class="md-nav__link">
     <span class="md-ellipsis">
       
-        当前轮次结束后的流式传输取消
+        流式传输在当前轮结束后的取消
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="当前轮次结束后的流式传输取消">
+    <nav class="md-nav" aria-label="流式传输在当前轮结束后的取消">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
   <a href="#stop-when-your-event-consumer-exits-early" class="md-nav__link">
     <span class="md-ellipsis">
       
-        事件消费者提前退出时的停止机制
+        事件消费者提前退出时的运行停止
       
     </span>
   </a>
@@ -1224,7 +1235,7 @@
   <span class="md-ellipsis">
     
   
-    结果
+    运行结果
   
 
     
@@ -1645,7 +1656,7 @@
   <span class="md-ellipsis">
     
   
-    发布流程/变更日志
+    发布流程与变更日志
   
 
     
@@ -1693,6 +1704,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#choose-what-to-show-users" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        面向用户的内容选择
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#raw-response-events" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1718,19 +1740,19 @@
   <a href="#cancel-streaming-after-the-current-turn" class="md-nav__link">
     <span class="md-ellipsis">
       
-        当前轮次结束后的流式传输取消
+        流式传输在当前轮结束后的取消
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="当前轮次结束后的流式传输取消">
+    <nav class="md-nav" aria-label="流式传输在当前轮结束后的取消">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
   <a href="#stop-when-your-event-consumer-exits-early" class="md-nav__link">
     <span class="md-ellipsis">
       
-        事件消费者提前退出时的停止机制
+        事件消费者提前退出时的运行停止
       
     </span>
   </a>
@@ -1839,8 +1861,8 @@
 
 
 <h1 id="_1">流式传输</h1>
-<p>流式传输可让你订阅智能体运行过程中的更新。这对于向最终用户显示进度更新和部分响应非常有用。</p>
-<p>若要进行流式传输，可以调用 <a class="autorefs autorefs-internal" title="run_streamed
+<p>通过流式传输，你可以在智能体运行期间订阅运行更新。这有助于向最终用户展示进度更新和部分响应。</p>
+<p>要使用流式传输，可以调用 <a class="autorefs autorefs-internal" title="run_streamed
 
 
   
@@ -1850,123 +1872,138 @@
 
   
       dataclass
-  " href="../../ref/result/#agents.result.RunResultStreaming"><code>RunResultStreaming</code></a>。调用 <code>result.stream_events()</code> 会得到由 <a class="autorefs autorefs-internal" title="StreamEvent
+  " href="../../ref/result/#agents.result.RunResultStreaming"><code>RunResultStreaming</code></a>。调用 <code>result.stream_events()</code> 会返回一个由 <a class="autorefs autorefs-internal" title="StreamEvent
 
 
   
       module-attribute
-  " href="../../ref/stream_events/#agents.stream_events.StreamEvent"><code>StreamEvent</code></a> 对象组成的异步流，下文将对这些对象进行说明。</p>
-<p>持续消费 <code>result.stream_events()</code>，直至异步迭代器结束。只有迭代器结束后，流式运行才算完成；会话持久化、审批记录维护或历史压缩等后处理操作可能会在最后一个可见词元到达后才完成。循环退出时，<code>result.is_complete</code> 会反映最终的运行状态。</p>
+  " href="../../ref/stream_events/#agents.stream_events.StreamEvent"><code>StreamEvent</code></a> 对象组成的异步流。下文将介绍这些对象。</p>
+<p>请持续消费 <code>result.stream_events()</code>，直到异步迭代器结束。只有迭代器结束，流式运行才算完成。会话持久化、审批记录更新或历史记录压缩等后处理工作，可能在最后一个可见 token 到达后才完成。循环退出时，<code>result.is_complete</code> 反映运行的最终状态。</p>
+<h2 id="choose-what-to-show-users">面向用户的内容选择</h2>
+<p><code>message_output_created</code> 事件表示智能体已完成一条消息。智能体仍可调用工具并生成另一条消息。例如，它可能先起草一份报告，再调用工具保存报告，最后确认保存成功。流中会出现两条消息。在这个例子里，只有确认消息是<a href="../results/#final-output">最终输出</a>。</p>
+<p>如果一次运行中发生任务转移，你可能先收到第一个智能体的文本，再收到专用智能体的文本。如果应用分别运行路由智能体和专用智能体，每次运行都可以有各自的最终输出。向客户端发送消息之前，请先<a href="../results/#choose-which-messages-to-show-in-chat">选择要在聊天中显示的消息</a>。</p>
+<p>如果界面只需要最终答案，请等待 <code>result.stream_events()</code> 成功结束，并检查是否有<a href="#streaming-and-approvals">待处理的审批</a>，再读取 <code>result.final_output</code>。对于结构化输出，请从已验证的对象中选择要显示的字段。文本增量可能将一个 JSON 字段拆分到多个事件中，也可能同时包含多个字段的片段。</p>
+<p>请将 SDK 事件保留在服务器端。原始事件可能包含工具实参的片段，而运行项可能包含完整的实参或工具结果。<code>trace_include_sensitive_data=False</code> 等<a href="../tracing/#sensitive-data">追踪设置</a>不会改变事件流。即使是文本增量，也可能复述私密数据。请只发送应用已确认可向当前用户展示的内容。</p>
+<p>要报告进度，请为客户端单独构建消息。如果允许用户知道某个工具已运行，可以报告其进度，但不要发送工具名称、实参或输出。以下示例使用你配置的 <code>agent</code> 和应用中的异步函数 <code>send_to_client</code>。</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Runner</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="nb">input</span><span class="o">=</span><span class="s2">&quot;Check the order status.&quot;</span><span class="p">)</span>
+</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
+</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="k">if</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;run_item_stream_event&quot;</span> <span class="ow">and</span> <span class="n">event</span><span class="o">.</span><span class="n">name</span> <span class="o">==</span> <span class="s2">&quot;tool_output&quot;</span><span class="p">:</span>
+</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>        <span class="k">await</span> <span class="n">send_to_client</span><span class="p">({</span><span class="s2">&quot;status&quot;</span><span class="p">:</span> <span class="s2">&quot;Tool result received&quot;</span><span class="p">})</span>
+</span></code></pre></div>
+<p>如果客户端断开连接，请<a href="#stop-when-your-event-consumer-exits-early">停止运行并等待清理完成</a>。</p>
+<p>要在函数工具<em>运行期间</em>报告进度，请在<a href="../context/#local-context">本地上下文</a>中传入回调或队列。让工具通过回调或队列发布更新，并向智能体返回单个结果。运行器不会将本地上下文的变化或生成器产出的值转换成流事件。</p>
 <h2 id="raw-response-events">原始响应事件</h2>
 <p><a class="autorefs autorefs-internal" title="RawResponsesStreamEvent
 
 
   
       dataclass
-  " href="../../ref/stream_events/#agents.stream_events.RawResponsesStreamEvent"><code>RawResponsesStreamEvent</code></a> 对象封装了直接从LLM传递的原始事件。每个对象的 <code>data</code> 字段都包含一个OpenAI Responses API事件，其类型可能是 <code>response.created</code> 或 <code>response.output_text.delta</code>。如果你希望在响应消息生成后立即以流式方式将其传输给用户，这些事件会很有用。</p>
-<p>计算机工具原始事件与存储结果一样，保留了预览版与正式发布版（GA）之间的区别。预览版流程会流式传输包含一个 <code>action</code> 的 <code>computer_call</code> 项，而 <code>gpt-5.5</code> 可以流式传输包含批量 <code>actions[]</code> 的 <code>computer_call</code> 项。更高层级的 <a class="autorefs autorefs-internal" title="RunItemStreamEvent
+  " href="../../ref/stream_events/#agents.stream_events.RawResponsesStreamEvent"><code>RawResponsesStreamEvent</code></a> 对象封装模型发出的原始事件。每个对象的 <code>data</code> 字段都包含一个 OpenAI Responses API 事件，其类型可以是 <code>response.created</code> 或 <code>response.output_text.delta</code> 等。文本增量是消息的一个片段，可能在智能体调用工具或将任务转移给另一个智能体之前到达。</p>
+<p>与存储的结果一样，计算机工具的原始事件也区分预览版和正式发布版（GA）。预览版流程以流式方式传输包含一个 <code>action</code> 的 <code>computer_call</code> 项，而 <code>gpt-5.5</code> 可以流式传输包含批量 <code>actions[]</code> 的 <code>computer_call</code> 项。更高层的 <a class="autorefs autorefs-internal" title="RunItemStreamEvent
 
 
   
       dataclass
-  " href="../../ref/stream_events/#agents.stream_events.RunItemStreamEvent"><code>RunItemStreamEvent</code></a> 接口不会为此添加仅用于计算机工具的特殊事件名称：这两种形式仍然都以 <code>tool_called</code> 的形式呈现，而截图结果则以封装 <code>computer_call_output</code> 项的 <code>tool_output</code> 形式返回。</p>
-<p>例如，以下代码会逐词元输出LLM生成的文本。</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
-</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai.types.responses</span><span class="w"> </span><span class="kn">import</span> <span class="n">ResponseTextDeltaEvent</span>
-</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
-</span><span id="__span-0-4"><a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>
-</span><span id="__span-0-5"><a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>
-</span><span id="__span-0-6"><a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
-</span><span id="__span-0-7"><a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>        <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Joker&quot;</span><span class="p">,</span>
-</span><span id="__span-0-9"><a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a>        <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;You are a helpful assistant.&quot;</span><span class="p">,</span>
-</span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>    <span class="p">)</span>
-</span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>
-</span><span id="__span-0-12"><a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a>    <span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="nb">input</span><span class="o">=</span><span class="s2">&quot;Please tell me 5 jokes.&quot;</span><span class="p">)</span>
-</span><span id="__span-0-13"><a id="__codelineno-0-13" name="__codelineno-0-13" href="#__codelineno-0-13"></a>    <span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
-</span><span id="__span-0-14"><a id="__codelineno-0-14" name="__codelineno-0-14" href="#__codelineno-0-14"></a>        <span class="k">if</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;raw_response_event&quot;</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">event</span><span class="o">.</span><span class="n">data</span><span class="p">,</span> <span class="n">ResponseTextDeltaEvent</span><span class="p">):</span>
-</span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>            <span class="nb">print</span><span class="p">(</span><span class="n">event</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">delta</span><span class="p">,</span> <span class="n">end</span><span class="o">=</span><span class="s2">&quot;&quot;</span><span class="p">,</span> <span class="n">flush</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
-</span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a>
-</span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a>
-</span><span id="__span-0-18"><a id="__codelineno-0-18" name="__codelineno-0-18" href="#__codelineno-0-18"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
-</span><span id="__span-0-19"><a id="__codelineno-0-19" name="__codelineno-0-19" href="#__codelineno-0-19"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
+  " href="../../ref/stream_events/#agents.stream_events.RunItemStreamEvent"><code>RunItemStreamEvent</code></a> 接口不会为此添加计算机工具专用的事件名称：两种形式都以 <code>tool_called</code> 的形式呈现，截图结果则以 <code>tool_output</code> 的形式返回，其中封装了一个 <code>computer_call_output</code> 项。</p>
+<p>以下示例将每个文本增量都打印到本地终端，包括任何中间消息的文本增量。</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
+</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai.types.responses</span><span class="w"> </span><span class="kn">import</span> <span class="n">ResponseTextDeltaEvent</span>
+</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
+</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>
+</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>
+</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
+</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>        <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Joker&quot;</span><span class="p">,</span>
+</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>        <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;You are a helpful assistant.&quot;</span><span class="p">,</span>
+</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    <span class="p">)</span>
+</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>
+</span><span id="__span-1-12"><a id="__codelineno-1-12" name="__codelineno-1-12" href="#__codelineno-1-12"></a>    <span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="nb">input</span><span class="o">=</span><span class="s2">&quot;Please tell me 5 jokes.&quot;</span><span class="p">)</span>
+</span><span id="__span-1-13"><a id="__codelineno-1-13" name="__codelineno-1-13" href="#__codelineno-1-13"></a>    <span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
+</span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>        <span class="k">if</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;raw_response_event&quot;</span> <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">event</span><span class="o">.</span><span class="n">data</span><span class="p">,</span> <span class="n">ResponseTextDeltaEvent</span><span class="p">):</span>
+</span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a>            <span class="nb">print</span><span class="p">(</span><span class="n">event</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">delta</span><span class="p">,</span> <span class="n">end</span><span class="o">=</span><span class="s2">&quot;&quot;</span><span class="p">,</span> <span class="n">flush</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+</span><span id="__span-1-16"><a id="__codelineno-1-16" name="__codelineno-1-16" href="#__codelineno-1-16"></a>
+</span><span id="__span-1-17"><a id="__codelineno-1-17" name="__codelineno-1-17" href="#__codelineno-1-17"></a>
+</span><span id="__span-1-18"><a id="__codelineno-1-18" name="__codelineno-1-18" href="#__codelineno-1-18"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
+</span><span id="__span-1-19"><a id="__codelineno-1-19" name="__codelineno-1-19" href="#__codelineno-1-19"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <h2 id="streaming-and-approvals">流式传输与审批</h2>
-<p>流式传输兼容因工具审批而暂停的运行。如果某个工具需要审批，<code>result.stream_events()</code> 会结束，待处理的审批会显示在 <a class="autorefs autorefs-internal" title="interruptions
+<p>流式传输支持因工具审批而暂停的运行。如果某个工具需要审批，<code>result.stream_events()</code> 会结束，待处理的审批会通过 <a class="autorefs autorefs-internal" title="interruptions
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultStreaming.interruptions"><code>RunResultStreaming.interruptions</code></a> 中。使用 <code>result.to_state()</code> 将结果转换为 <a class="autorefs autorefs-internal" title="RunState
+  " href="../../ref/result/#agents.result.RunResultStreaming.interruptions"><code>RunResultStreaming.interruptions</code></a> 提供。使用 <code>result.to_state()</code> 将结果转换为 <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>，批准或拒绝中断，然后使用 <code>Runner.run_streamed(...)</code> 恢复运行。</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Delete temporary files if they are no longer needed.&quot;</span><span class="p">)</span>
-</span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="k">async</span> <span class="k">for</span> <span class="n">_event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
-</span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>    <span class="k">pass</span>
-</span><span id="__span-1-4"><a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>
-</span><span id="__span-1-5"><a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">interruptions</span><span class="p">:</span>
-</span><span id="__span-1-6"><a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="n">state</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">to_state</span><span class="p">()</span>
-</span><span id="__span-1-7"><a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="k">for</span> <span class="n">interruption</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">interruptions</span><span class="p">:</span>
-</span><span id="__span-1-8"><a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>        <span class="n">state</span><span class="o">.</span><span class="n">approve</span><span class="p">(</span><span class="n">interruption</span><span class="p">)</span>
-</span><span id="__span-1-9"><a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>    <span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="n">state</span><span class="p">)</span>
-</span><span id="__span-1-10"><a id="__codelineno-1-10" name="__codelineno-1-10" href="#__codelineno-1-10"></a>    <span class="k">async</span> <span class="k">for</span> <span class="n">_event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
-</span><span id="__span-1-11"><a id="__codelineno-1-11" name="__codelineno-1-11" href="#__codelineno-1-11"></a>        <span class="k">pass</span>
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>，批准或拒绝相应的中断请求，然后使用 <code>Runner.run_streamed(...)</code> 恢复运行。</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Delete temporary files if they are no longer needed.&quot;</span><span class="p">)</span>
+</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">async</span> <span class="k">for</span> <span class="n">_event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
+</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="k">pass</span>
+</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>
+</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">interruptions</span><span class="p">:</span>
+</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>    <span class="n">state</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">to_state</span><span class="p">()</span>
+</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>    <span class="k">for</span> <span class="n">interruption</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">interruptions</span><span class="p">:</span>
+</span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>        <span class="n">state</span><span class="o">.</span><span class="n">approve</span><span class="p">(</span><span class="n">interruption</span><span class="p">)</span>
+</span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>    <span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="n">state</span><span class="p">)</span>
+</span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="k">async</span> <span class="k">for</span> <span class="n">_event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
+</span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>        <span class="k">pass</span>
 </span></code></pre></div>
-<p>有关完整的暂停和恢复演练，请参阅<a href="../human_in_the_loop/">人在回路指南</a>。</p>
-<h2 id="cancel-streaming-after-the-current-turn">当前轮次结束后的流式传输取消</h2>
-<p>如果需要中途停止流式运行，请调用 <a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>result.cancel()</code></a>。默认情况下，这会立即停止运行。若要让当前轮次完整结束后再停止，请改为调用 <code>result.cancel(mode="after_turn")</code>。</p>
-<p>只有 <code>result.stream_events()</code> 结束后，流式运行才算完成。在最后一个可见词元到达后，SDK可能仍在持久化会话项、完成审批状态处理或压缩历史记录。</p>
-<p>如果你要从 <a class="autorefs autorefs-internal" title="to_input_list" href="../../ref/result/#agents.result.RunResultBase.to_input_list"><code>result.to_input_list(mode="normalized")</code></a> 手动继续运行，并且 <code>cancel(mode="after_turn")</code> 在工具轮次之后停止，请使用该规范化输入重新运行 <code>result.last_agent</code>，以继续尚未完成的现有用户轮次，而不是立即追加新的用户轮次。</p>
+<p>有关暂停和恢复的完整操作流程，请参阅<a href="../human_in_the_loop/">人工介入指南</a>。</p>
+<h2 id="cancel-streaming-after-the-current-turn">流式传输在当前轮结束后的取消</h2>
+<p>如果需要中途停止流式运行，请调用 <a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>result.cancel()</code></a>。默认情况下，这会立即停止运行。如果希望当前轮正常结束后再停止，请改用 <code>result.cancel(mode="after_turn")</code>。</p>
+<p>只有 <code>result.stream_events()</code> 结束后，流式运行才算完成。最后一个可见 token 到达后，SDK 可能仍在持久化会话项、确定最终审批状态或压缩历史记录。</p>
+<p>如果你使用 <a class="autorefs autorefs-internal" title="to_input_list" href="../../ref/result/#agents.result.RunResultBase.to_input_list"><code>result.to_input_list(mode="normalized")</code></a> 手动继续运行，且 <code>cancel(mode="after_turn")</code> 在一个工具轮结束后停止，请使用规范化后的输入重新运行 <code>result.last_agent</code>，以继续尚未完成的用户轮次，而不是立即追加一个新的用户轮次。</p>
 <ul>
-<li>如果在恢复尚未完成的运行之前收到了新的用户输入，请使用 <code>result.to_state()</code> 转换已消费完流的结果，调用 <a class="autorefs autorefs-internal" title="add_input" href="../../ref/run_state/#agents.run_state.RunState.add_input"><code>state.add_input(...)</code></a>，然后从该状态恢复运行。运行器会在下一次模型调用之前立即接纳暂存的输入；有关在重写重复消息后保存这些消息的示例，请参阅<a href="../results/#add-input-before-resuming">恢复前添加输入</a>。</li>
-<li>如果流式运行因工具审批而停止，请勿将其视为新的轮次。完成流的消费，检查 <code>result.interruptions</code>，然后从 <code>result.to_state()</code> 恢复运行。</li>
+<li>如果在恢复尚未完成的运行之前收到新的用户输入，请用 <code>result.to_state()</code> 转换已消费完事件流的运行结果，调用 <a class="autorefs autorefs-internal" title="add_input" href="../../ref/run_state/#agents.run_state.RunState.add_input"><code>state.add_input(...)</code></a>，再从该状态恢复运行。运行器会在下一次模型调用之前接纳暂存的输入；请参阅<a href="../results/#add-input-before-resuming">恢复运行前添加输入</a>。</li>
+<li>如果流式运行因工具审批而暂停，请不要将其视为新一轮。先消费完事件流，检查 <code>result.interruptions</code>，然后从 <code>result.to_state()</code> 恢复运行。</li>
 <li>使用 <a class="autorefs autorefs-internal" title="session_input_callback
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.session_input_callback"><code>RunConfig.session_input_callback</code></a> 可自定义在下一次模型调用之前合并检索到的会话历史记录与新用户输入的方式。有关在重写重复消息后保存这些消息的示例，请参阅<a href="../sessions/#control-how-history-and-new-input-merge">控制历史记录与新输入的合并方式</a>。</li>
+  " href="../../ref/run/#agents.run.RunConfig.session_input_callback"><code>RunConfig.session_input_callback</code></a> 自定义在下一次模型调用前如何合并取回的会话历史和新的用户输入。有关先改写重复消息再保存的示例，请参阅<a href="../sessions/#control-how-history-and-new-input-merge">控制历史记录与新输入的合并方式</a>。</li>
 </ul>
-<h3 id="stop-when-your-event-consumer-exits-early">事件消费者提前退出时的停止机制</h3>
-<p>后台运行与事件消费者具有各自独立的生命周期。如果应用程序跳出遍历事件的 <code>async for</code> 循环、在处理事件时引发异常，或者在消费者处理事件时取消消费者，运行仍可能继续执行模型调用和工具调用。仅使用 <code>aclose()</code> 关闭事件迭代器会等待运行结束，并不会请求取消。在消费者等待下一个事件时取消消费者，会请求取消运行，因此不要依赖取消发生的位置来停止不需要的工作。</p>
-<p>当一个消费者独占该运行时，请在提前退出时显式取消运行并等待清理完成。在此示例中，<code>agent</code> 是你的智能体，<code>forward(event)</code> 是应用程序的异步事件处理程序：</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Runner</span>
-</span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
-</span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="nb">input</span><span class="o">=</span><span class="s2">&quot;Please tell me 5 jokes.&quot;</span><span class="p">)</span>
-</span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="n">events</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">()</span>
-</span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="n">exhausted</span> <span class="o">=</span> <span class="kc">False</span>
-</span><span id="__span-2-6"><a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="k">try</span><span class="p">:</span>
-</span><span id="__span-2-7"><a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>    <span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">events</span><span class="p">:</span>
-</span><span id="__span-2-8"><a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>        <span class="k">await</span> <span class="n">forward</span><span class="p">(</span><span class="n">event</span><span class="p">)</span>
-</span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>    <span class="k">else</span><span class="p">:</span>
-</span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>        <span class="n">exhausted</span> <span class="o">=</span> <span class="kc">True</span>
-</span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="k">finally</span><span class="p">:</span>
-</span><span id="__span-2-12"><a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>    <span class="k">if</span> <span class="ow">not</span> <span class="n">exhausted</span><span class="p">:</span>
-</span><span id="__span-2-13"><a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a>        <span class="n">result</span><span class="o">.</span><span class="n">cancel</span><span class="p">()</span>
-</span><span id="__span-2-14"><a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>        <span class="k">await</span> <span class="n">events</span><span class="o">.</span><span class="n">aclose</span><span class="p">()</span>
-</span><span id="__span-2-15"><a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a>        <span class="c1"># Use a fresh iterator in case cancellation already closed the original.</span>
-</span><span id="__span-2-16"><a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>        <span class="k">async</span> <span class="k">for</span> <span class="n">_event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
-</span><span id="__span-2-17"><a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>            <span class="k">pass</span>
+<h3 id="stop-when-your-event-consumer-exits-early">事件消费者提前退出时的运行停止</h3>
+<p>后台运行和事件消费者各有独立的生命周期。如果应用提前退出遍历事件的 <code>async for</code> 循环、在处理事件时抛出异常，或在消费者处理事件时取消它，后台运行仍可能继续调用模型和工具。仅使用 <code>aclose()</code> 关闭事件迭代器只会等待运行结束，不会请求取消。如果在消费者等待下一个事件时取消它，则会请求取消运行。因此，不要依赖取消恰好发生在某个执行点来停止不需要的工作。</p>
+<p>如果运行由单个消费者负责，请在提前退出时显式取消运行，并等待清理完成。在以下示例中，<code>agent</code> 是你的智能体，<code>handle_event(event)</code> 在服务器端处理每个事件。</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Runner</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>
+</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="nb">input</span><span class="o">=</span><span class="s2">&quot;Please tell me 5 jokes.&quot;</span><span class="p">)</span>
+</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="n">events</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">()</span>
+</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a><span class="n">exhausted</span> <span class="o">=</span> <span class="kc">False</span>
+</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a><span class="k">try</span><span class="p">:</span>
+</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>    <span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">events</span><span class="p">:</span>
+</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a>        <span class="k">await</span> <span class="n">handle_event</span><span class="p">(</span><span class="n">event</span><span class="p">)</span>
+</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a>    <span class="k">else</span><span class="p">:</span>
+</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>        <span class="n">exhausted</span> <span class="o">=</span> <span class="kc">True</span>
+</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a><span class="k">finally</span><span class="p">:</span>
+</span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a>    <span class="k">if</span> <span class="ow">not</span> <span class="n">exhausted</span><span class="p">:</span>
+</span><span id="__span-3-13"><a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a>        <span class="n">result</span><span class="o">.</span><span class="n">cancel</span><span class="p">()</span>
+</span><span id="__span-3-14"><a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a>        <span class="k">await</span> <span class="n">events</span><span class="o">.</span><span class="n">aclose</span><span class="p">()</span>
+</span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>        <span class="c1"># Use a fresh iterator in case cancellation already closed the original.</span>
+</span><span id="__span-3-16"><a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a>        <span class="k">async</span> <span class="k">for</span> <span class="n">_event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
+</span><span id="__span-3-17"><a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a>            <span class="k">pass</span>
 </span></code></pre></div>
-<p>正常消费完毕不会改变结果。提前执行 <code>break</code>、处理程序发生异常或消费者被取消时，都会进入清理代码块。<code>cancel()</code> 会请求取消；消费清理流会执行SDK的流清理路径。无论是 <code>result.is_complete</code> 还是清理流处理完毕，都不能保证工具内部的每个异步终结器都已完成。依赖这些终结器的应用程序必须单独跟踪并等待工具清理完成。</p>
-<p>此示例假设只有一个消费者，并且异步工具采用协作式取消。清理期间再次取消可能会中断清理代码块，而清理失败可能会取代原始异常。必须处理这些情况的应用程序需要使用受监督的清理任务和明确的错误处理策略。取消操作无法撤销已经发生的工具影响。</p>
+<p>正常消费完事件流不会改变结果。提前执行 <code>break</code>、事件处理程序抛出异常或消费者被取消，都会进入清理代码块。<code>cancel()</code> 会请求取消运行；消费清理流会触发 SDK 的流清理流程。无论是 <code>result.is_complete</code> 还是消费完清理流，都不能保证工具内部的每个异步终结器都已执行完毕。依赖这些终结器的应用必须单独跟踪工具清理并等待其完成。</p>
+<p>此示例假定只有一个消费者，且异步工具支持协作式取消。清理期间再次发生取消可能会中断清理代码块，而清理失败可能会覆盖原始异常。需要处理这些情况的应用应对清理任务进行监督，并制定明确的错误处理策略。取消无法撤销工具已经产生的效果。</p>
 <h2 id="run-item-events-and-agent-events">运行项事件与智能体事件</h2>
 <p><a class="autorefs autorefs-internal" title="RunItemStreamEvent
 
 
   
       dataclass
-  " href="../../ref/stream_events/#agents.stream_events.RunItemStreamEvent"><code>RunItemStreamEvent</code></a> 是更高层级的事件。它们会在某个项完全生成后通知你。这样，你就可以按“消息已生成”“工具已运行”等层级推送进度更新，而不是逐词元推送。同样，<a class="autorefs autorefs-internal" title="AgentUpdatedStreamEvent
+  " href="../../ref/stream_events/#agents.stream_events.RunItemStreamEvent"><code>RunItemStreamEvent</code></a> 是较高层级的事件，会在某个运行项完整生成时通知你。这样，你就可以按“消息已生成”“工具已运行”等粒度推送进度更新，而不是逐个推送 token。同样，<a class="autorefs autorefs-internal" title="AgentUpdatedStreamEvent
 
 
   
       dataclass
-  " href="../../ref/stream_events/#agents.stream_events.AgentUpdatedStreamEvent"><code>AgentUpdatedStreamEvent</code></a> 会在当前智能体发生变化时向你提供更新（例如由任务转移导致的变化）。</p>
+  " href="../../ref/stream_events/#agents.stream_events.AgentUpdatedStreamEvent"><code>AgentUpdatedStreamEvent</code></a> 会在当前智能体发生变化时通知你，例如发生任务转移时。</p>
 <h3 id="run-item-event-names">运行项事件名称</h3>
 <p><code>RunItemStreamEvent.name</code> 使用一组固定的语义事件名称：</p>
 <ul>
@@ -1982,10 +2019,10 @@
 <li><code>mcp_approval_response</code></li>
 <li><code>mcp_list_tools</code></li>
 </ul>
-<p>为保持向后兼容，<code>handoff_occured</code> 是有意拼错的。</p>
-<p>任务转移调用只会以 <code>handoff_requested</code> 的形式发出；不会同时以 <code>tool_called</code> 的形式发出。同一轮次中的普通函数工具调用仍会发出 <code>tool_called</code>。</p>
-<p>使用托管工具搜索时，模型发出工具搜索请求时会发出 <code>tool_search_called</code>，而 Responses API 返回已加载的子集时会发出 <code>tool_search_output_created</code>。</p>
-<p>使用程序化工具调用时，生成的 <code>program</code> 和由程序拥有的普通子工具调用都会发出 <code>tool_called</code>。子工具输出以及与生成的 <code>program</code> 匹配的 <code>program_output</code> 都会发出 <code>tool_output</code>。由程序拥有的托管 MCP <code>mcp_approval_request</code> 和 <code>mcp_list_tools</code> 项属于例外：它们分别以 <code>mcp_approval_requested</code> 和 <code>mcp_list_tools</code> 的形式发出，并分别封装 <a class="autorefs autorefs-internal" title="MCPApprovalRequestItem
+<p>为保持向后兼容，<code>handoff_occured</code> 有意保留了拼写错误。</p>
+<p>任务转移调用只会发出 <code>handoff_requested</code>，不会同时发出 <code>tool_called</code>。同一轮中的普通函数工具调用仍会发出 <code>tool_called</code>。</p>
+<p>使用托管工具搜索时，模型发出工具搜索请求时会发出 <code>tool_search_called</code>，而 Responses API 返回已加载的工具子集时会发出 <code>tool_search_output_created</code>。</p>
+<p>使用程序化工具调用时，生成 <code>program</code> 或发生由程序发起的普通子工具调用，都会发出 <code>tool_called</code>。子工具返回输出，或出现与生成的 <code>program</code> 相匹配的 <code>program_output</code> 时，都会发出 <code>tool_output</code>。由程序发起的托管 MCP 项 <code>mcp_approval_request</code> 和 <code>mcp_list_tools</code> 是例外：它们分别以 <code>mcp_approval_requested</code> 和 <code>mcp_list_tools</code> 的形式发出，分别封装 <a class="autorefs autorefs-internal" title="MCPApprovalRequestItem
 
 
   
@@ -1995,56 +2032,56 @@
 
   
       dataclass
-  " href="../../ref/items/#agents.items.MCPListToolsItem"><code>MCPListToolsItem</code></a>。检查原始项的 <code>type</code> 可区分其余各项；由程序拥有的子调用还会带有类型为 <code>program</code> 的 <code>caller</code>，其调用方 ID 用于标识父程序。</p>
-<p>例如，以下代码会忽略原始事件，并以流式方式向用户传输更新。</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">random</span>
-</span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">ItemHelpers</span><span class="p">,</span> <span class="n">Runner</span>
-</span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
-</span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>
-</span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>
-</span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="nd">@tool</span>
-</span><span id="__span-3-8"><a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="k">def</span><span class="w"> </span><span class="nf">how_many_jokes</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-</span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a>    <span class="k">return</span> <span class="n">random</span><span class="o">.</span><span class="n">randint</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">10</span><span class="p">)</span>
-</span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>
-</span><span id="__span-3-11"><a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a>
-</span><span id="__span-3-12"><a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
-</span><span id="__span-3-13"><a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a>    <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-3-14"><a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a>        <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Joker&quot;</span><span class="p">,</span>
-</span><span id="__span-3-15"><a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>        <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;First call the `how_many_jokes` tool, then tell that many jokes.&quot;</span><span class="p">,</span>
-</span><span id="__span-3-16"><a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a>        <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">how_many_jokes</span><span class="p">],</span>
-</span><span id="__span-3-17"><a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a>    <span class="p">)</span>
-</span><span id="__span-3-18"><a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a>
-</span><span id="__span-3-19"><a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a>    <span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span>
-</span><span id="__span-3-20"><a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a>        <span class="n">agent</span><span class="p">,</span>
-</span><span id="__span-3-21"><a id="__codelineno-3-21" name="__codelineno-3-21" href="#__codelineno-3-21"></a>        <span class="nb">input</span><span class="o">=</span><span class="s2">&quot;Hello&quot;</span><span class="p">,</span>
-</span><span id="__span-3-22"><a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a>    <span class="p">)</span>
-</span><span id="__span-3-23"><a id="__codelineno-3-23" name="__codelineno-3-23" href="#__codelineno-3-23"></a>    <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;=== Run starting ===&quot;</span><span class="p">)</span>
-</span><span id="__span-3-24"><a id="__codelineno-3-24" name="__codelineno-3-24" href="#__codelineno-3-24"></a>
-</span><span id="__span-3-25"><a id="__codelineno-3-25" name="__codelineno-3-25" href="#__codelineno-3-25"></a>    <span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
-</span><span id="__span-3-26"><a id="__codelineno-3-26" name="__codelineno-3-26" href="#__codelineno-3-26"></a>        <span class="c1"># We&#39;ll ignore the raw responses event deltas</span>
-</span><span id="__span-3-27"><a id="__codelineno-3-27" name="__codelineno-3-27" href="#__codelineno-3-27"></a>        <span class="k">if</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;raw_response_event&quot;</span><span class="p">:</span>
-</span><span id="__span-3-28"><a id="__codelineno-3-28" name="__codelineno-3-28" href="#__codelineno-3-28"></a>            <span class="k">continue</span>
-</span><span id="__span-3-29"><a id="__codelineno-3-29" name="__codelineno-3-29" href="#__codelineno-3-29"></a>        <span class="c1"># When the agent updates, print that</span>
-</span><span id="__span-3-30"><a id="__codelineno-3-30" name="__codelineno-3-30" href="#__codelineno-3-30"></a>        <span class="k">elif</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;agent_updated_stream_event&quot;</span><span class="p">:</span>
-</span><span id="__span-3-31"><a id="__codelineno-3-31" name="__codelineno-3-31" href="#__codelineno-3-31"></a>            <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Agent updated: </span><span class="si">{</span><span class="n">event</span><span class="o">.</span><span class="n">new_agent</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
-</span><span id="__span-3-32"><a id="__codelineno-3-32" name="__codelineno-3-32" href="#__codelineno-3-32"></a>            <span class="k">continue</span>
-</span><span id="__span-3-33"><a id="__codelineno-3-33" name="__codelineno-3-33" href="#__codelineno-3-33"></a>        <span class="c1"># When items are generated, print them</span>
-</span><span id="__span-3-34"><a id="__codelineno-3-34" name="__codelineno-3-34" href="#__codelineno-3-34"></a>        <span class="k">elif</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;run_item_stream_event&quot;</span><span class="p">:</span>
-</span><span id="__span-3-35"><a id="__codelineno-3-35" name="__codelineno-3-35" href="#__codelineno-3-35"></a>            <span class="k">if</span> <span class="n">event</span><span class="o">.</span><span class="n">item</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;tool_call_item&quot;</span><span class="p">:</span>
-</span><span id="__span-3-36"><a id="__codelineno-3-36" name="__codelineno-3-36" href="#__codelineno-3-36"></a>                <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;-- Tool was called&quot;</span><span class="p">)</span>
-</span><span id="__span-3-37"><a id="__codelineno-3-37" name="__codelineno-3-37" href="#__codelineno-3-37"></a>            <span class="k">elif</span> <span class="n">event</span><span class="o">.</span><span class="n">item</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;tool_call_output_item&quot;</span><span class="p">:</span>
-</span><span id="__span-3-38"><a id="__codelineno-3-38" name="__codelineno-3-38" href="#__codelineno-3-38"></a>                <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;-- Tool output: </span><span class="si">{</span><span class="n">event</span><span class="o">.</span><span class="n">item</span><span class="o">.</span><span class="n">output</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
-</span><span id="__span-3-39"><a id="__codelineno-3-39" name="__codelineno-3-39" href="#__codelineno-3-39"></a>            <span class="k">elif</span> <span class="n">event</span><span class="o">.</span><span class="n">item</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;message_output_item&quot;</span><span class="p">:</span>
-</span><span id="__span-3-40"><a id="__codelineno-3-40" name="__codelineno-3-40" href="#__codelineno-3-40"></a>                <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;-- Message output:</span><span class="se">\n</span><span class="s2"> </span><span class="si">{</span><span class="n">ItemHelpers</span><span class="o">.</span><span class="n">text_message_output</span><span class="p">(</span><span class="n">event</span><span class="o">.</span><span class="n">item</span><span class="p">)</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
-</span><span id="__span-3-41"><a id="__codelineno-3-41" name="__codelineno-3-41" href="#__codelineno-3-41"></a>            <span class="k">else</span><span class="p">:</span>
-</span><span id="__span-3-42"><a id="__codelineno-3-42" name="__codelineno-3-42" href="#__codelineno-3-42"></a>                <span class="k">pass</span>  <span class="c1"># Ignore other event types</span>
-</span><span id="__span-3-43"><a id="__codelineno-3-43" name="__codelineno-3-43" href="#__codelineno-3-43"></a>
-</span><span id="__span-3-44"><a id="__codelineno-3-44" name="__codelineno-3-44" href="#__codelineno-3-44"></a>    <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;=== Run complete ===&quot;</span><span class="p">)</span>
-</span><span id="__span-3-45"><a id="__codelineno-3-45" name="__codelineno-3-45" href="#__codelineno-3-45"></a>
-</span><span id="__span-3-46"><a id="__codelineno-3-46" name="__codelineno-3-46" href="#__codelineno-3-46"></a>
-</span><span id="__span-3-47"><a id="__codelineno-3-47" name="__codelineno-3-47" href="#__codelineno-3-47"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
-</span><span id="__span-3-48"><a id="__codelineno-3-48" name="__codelineno-3-48" href="#__codelineno-3-48"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
+  " href="../../ref/items/#agents.items.MCPListToolsItem"><code>MCPListToolsItem</code></a>。请检查原始项的 <code>type</code> 以区分其余各项；由程序发起的子调用还会携带一个 <code>caller</code>，其类型为 <code>program</code>，其调用方 ID 标识父程序。</p>
+<p>以下示例将运行项和智能体变更打印到本地控制台，以便调试。它会跳过原始事件，但仍会打印工具结果和中间消息。</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
+</span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">random</span>
+</span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">ItemHelpers</span><span class="p">,</span> <span class="n">Runner</span>
+</span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
+</span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>
+</span><span id="__span-4-6"><a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>
+</span><span id="__span-4-7"><a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="nd">@tool</span>
+</span><span id="__span-4-8"><a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="k">def</span><span class="w"> </span><span class="nf">how_many_jokes</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+</span><span id="__span-4-9"><a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>    <span class="k">return</span> <span class="n">random</span><span class="o">.</span><span class="n">randint</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="mi">10</span><span class="p">)</span>
+</span><span id="__span-4-10"><a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>
+</span><span id="__span-4-11"><a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>
+</span><span id="__span-4-12"><a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">main</span><span class="p">():</span>
+</span><span id="__span-4-13"><a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a>    <span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a>        <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Joker&quot;</span><span class="p">,</span>
+</span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a>        <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;First call the `how_many_jokes` tool, then tell that many jokes.&quot;</span><span class="p">,</span>
+</span><span id="__span-4-16"><a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a>        <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">how_many_jokes</span><span class="p">],</span>
+</span><span id="__span-4-17"><a id="__codelineno-4-17" name="__codelineno-4-17" href="#__codelineno-4-17"></a>    <span class="p">)</span>
+</span><span id="__span-4-18"><a id="__codelineno-4-18" name="__codelineno-4-18" href="#__codelineno-4-18"></a>
+</span><span id="__span-4-19"><a id="__codelineno-4-19" name="__codelineno-4-19" href="#__codelineno-4-19"></a>    <span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_streamed</span><span class="p">(</span>
+</span><span id="__span-4-20"><a id="__codelineno-4-20" name="__codelineno-4-20" href="#__codelineno-4-20"></a>        <span class="n">agent</span><span class="p">,</span>
+</span><span id="__span-4-21"><a id="__codelineno-4-21" name="__codelineno-4-21" href="#__codelineno-4-21"></a>        <span class="nb">input</span><span class="o">=</span><span class="s2">&quot;Hello&quot;</span><span class="p">,</span>
+</span><span id="__span-4-22"><a id="__codelineno-4-22" name="__codelineno-4-22" href="#__codelineno-4-22"></a>    <span class="p">)</span>
+</span><span id="__span-4-23"><a id="__codelineno-4-23" name="__codelineno-4-23" href="#__codelineno-4-23"></a>    <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;=== Run starting ===&quot;</span><span class="p">)</span>
+</span><span id="__span-4-24"><a id="__codelineno-4-24" name="__codelineno-4-24" href="#__codelineno-4-24"></a>
+</span><span id="__span-4-25"><a id="__codelineno-4-25" name="__codelineno-4-25" href="#__codelineno-4-25"></a>    <span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream_events</span><span class="p">():</span>
+</span><span id="__span-4-26"><a id="__codelineno-4-26" name="__codelineno-4-26" href="#__codelineno-4-26"></a>        <span class="c1"># We&#39;ll ignore the raw responses event deltas</span>
+</span><span id="__span-4-27"><a id="__codelineno-4-27" name="__codelineno-4-27" href="#__codelineno-4-27"></a>        <span class="k">if</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;raw_response_event&quot;</span><span class="p">:</span>
+</span><span id="__span-4-28"><a id="__codelineno-4-28" name="__codelineno-4-28" href="#__codelineno-4-28"></a>            <span class="k">continue</span>
+</span><span id="__span-4-29"><a id="__codelineno-4-29" name="__codelineno-4-29" href="#__codelineno-4-29"></a>        <span class="c1"># When the agent updates, print that</span>
+</span><span id="__span-4-30"><a id="__codelineno-4-30" name="__codelineno-4-30" href="#__codelineno-4-30"></a>        <span class="k">elif</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;agent_updated_stream_event&quot;</span><span class="p">:</span>
+</span><span id="__span-4-31"><a id="__codelineno-4-31" name="__codelineno-4-31" href="#__codelineno-4-31"></a>            <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Agent updated: </span><span class="si">{</span><span class="n">event</span><span class="o">.</span><span class="n">new_agent</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+</span><span id="__span-4-32"><a id="__codelineno-4-32" name="__codelineno-4-32" href="#__codelineno-4-32"></a>            <span class="k">continue</span>
+</span><span id="__span-4-33"><a id="__codelineno-4-33" name="__codelineno-4-33" href="#__codelineno-4-33"></a>        <span class="c1"># When items are generated, print them</span>
+</span><span id="__span-4-34"><a id="__codelineno-4-34" name="__codelineno-4-34" href="#__codelineno-4-34"></a>        <span class="k">elif</span> <span class="n">event</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;run_item_stream_event&quot;</span><span class="p">:</span>
+</span><span id="__span-4-35"><a id="__codelineno-4-35" name="__codelineno-4-35" href="#__codelineno-4-35"></a>            <span class="k">if</span> <span class="n">event</span><span class="o">.</span><span class="n">item</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;tool_call_item&quot;</span><span class="p">:</span>
+</span><span id="__span-4-36"><a id="__codelineno-4-36" name="__codelineno-4-36" href="#__codelineno-4-36"></a>                <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;-- Tool was called&quot;</span><span class="p">)</span>
+</span><span id="__span-4-37"><a id="__codelineno-4-37" name="__codelineno-4-37" href="#__codelineno-4-37"></a>            <span class="k">elif</span> <span class="n">event</span><span class="o">.</span><span class="n">item</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;tool_call_output_item&quot;</span><span class="p">:</span>
+</span><span id="__span-4-38"><a id="__codelineno-4-38" name="__codelineno-4-38" href="#__codelineno-4-38"></a>                <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;-- Tool output: </span><span class="si">{</span><span class="n">event</span><span class="o">.</span><span class="n">item</span><span class="o">.</span><span class="n">output</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+</span><span id="__span-4-39"><a id="__codelineno-4-39" name="__codelineno-4-39" href="#__codelineno-4-39"></a>            <span class="k">elif</span> <span class="n">event</span><span class="o">.</span><span class="n">item</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">&quot;message_output_item&quot;</span><span class="p">:</span>
+</span><span id="__span-4-40"><a id="__codelineno-4-40" name="__codelineno-4-40" href="#__codelineno-4-40"></a>                <span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;-- Message output:</span><span class="se">\n</span><span class="s2"> </span><span class="si">{</span><span class="n">ItemHelpers</span><span class="o">.</span><span class="n">text_message_output</span><span class="p">(</span><span class="n">event</span><span class="o">.</span><span class="n">item</span><span class="p">)</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
+</span><span id="__span-4-41"><a id="__codelineno-4-41" name="__codelineno-4-41" href="#__codelineno-4-41"></a>            <span class="k">else</span><span class="p">:</span>
+</span><span id="__span-4-42"><a id="__codelineno-4-42" name="__codelineno-4-42" href="#__codelineno-4-42"></a>                <span class="k">pass</span>  <span class="c1"># Ignore other event types</span>
+</span><span id="__span-4-43"><a id="__codelineno-4-43" name="__codelineno-4-43" href="#__codelineno-4-43"></a>
+</span><span id="__span-4-44"><a id="__codelineno-4-44" name="__codelineno-4-44" href="#__codelineno-4-44"></a>    <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;=== Run complete ===&quot;</span><span class="p">)</span>
+</span><span id="__span-4-45"><a id="__codelineno-4-45" name="__codelineno-4-45" href="#__codelineno-4-45"></a>
+</span><span id="__span-4-46"><a id="__codelineno-4-46" name="__codelineno-4-46" href="#__codelineno-4-46"></a>
+</span><span id="__span-4-47"><a id="__codelineno-4-47" name="__codelineno-4-47" href="#__codelineno-4-47"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
+</span><span id="__span-4-48"><a id="__codelineno-4-48" name="__codelineno-4-48" href="#__codelineno-4-48"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 
 

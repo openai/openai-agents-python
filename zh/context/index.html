@@ -839,7 +839,7 @@
   <span class="md-ellipsis">
     
   
-    管道与工作流
+    流水线与工作流
   
 
     
@@ -1099,7 +1099,7 @@
   <span class="md-ellipsis">
     
   
-    结果
+    运行结果
   
 
     
@@ -1392,7 +1392,7 @@
   <a href="#use-local-context-for-capability-visibility" class="md-nav__link">
     <span class="md-ellipsis">
       
-        能力可见性中的本地上下文用法
+        使用本地上下文控制能力的可见性
       
     </span>
   </a>
@@ -1403,7 +1403,7 @@
   <a href="#what-runcontextwrapper-exposes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        RunContextWrapper 提供的内容
+        RunContextWrapper 提供的属性和方法
       
     </span>
   </a>
@@ -1414,7 +1414,7 @@
   <a href="#advanced-toolcontext" class="md-nav__link">
     <span class="md-ellipsis">
       
-        高级用法：ToolContext
+        进阶：ToolContext
       
     </span>
   </a>
@@ -1430,7 +1430,7 @@
   <a href="#agentllm-context" class="md-nav__link">
     <span class="md-ellipsis">
       
-        智能体/LLM上下文
+        智能体/LLM 的上下文
       
     </span>
   </a>
@@ -1628,7 +1628,7 @@
   <span class="md-ellipsis">
     
   
-    发布流程/变更日志
+    发布流程与变更日志
   
 
     
@@ -1691,7 +1691,7 @@
   <a href="#use-local-context-for-capability-visibility" class="md-nav__link">
     <span class="md-ellipsis">
       
-        能力可见性中的本地上下文用法
+        使用本地上下文控制能力的可见性
       
     </span>
   </a>
@@ -1702,7 +1702,7 @@
   <a href="#what-runcontextwrapper-exposes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        RunContextWrapper 提供的内容
+        RunContextWrapper 提供的属性和方法
       
     </span>
   </a>
@@ -1713,7 +1713,7 @@
   <a href="#advanced-toolcontext" class="md-nav__link">
     <span class="md-ellipsis">
       
-        高级用法：ToolContext
+        进阶：ToolContext
       
     </span>
   </a>
@@ -1729,7 +1729,7 @@
   <a href="#agentllm-context" class="md-nav__link">
     <span class="md-ellipsis">
       
-        智能体/LLM上下文
+        智能体/LLM 的上下文
       
     </span>
   </a>
@@ -1805,10 +1805,10 @@
 
 
 <h1 id="_1">上下文管理</h1>
-<p>上下文是一个含义多样的术语。你可能需要关注两类主要的上下文：</p>
+<p>“上下文”一词有多种含义。你可能需要关注两类上下文：</p>
 <ol>
-<li>代码本地可用的上下文：这是工具函数运行、执行 <code>on_handoff</code> 等回调、调用生命周期钩子时可能需要的数据和依赖项。</li>
-<li>LLM 可用的上下文：这是 LLM 生成响应时能够看到的数据。</li>
+<li>代码可在本地访问的上下文：包括运行工具函数、执行 <code>on_handoff</code> 等回调或调用生命周期钩子时可能需要的数据和依赖项。</li>
+<li>LLM 可访问的上下文：即 LLM 生成响应时能看到的数据。</li>
 </ol>
 <h2 id="local-context">本地上下文</h2>
 <p>本地上下文通过 <a class="autorefs autorefs-internal" title="RunContextWrapper
@@ -1816,32 +1816,32 @@
 
   
       dataclass
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> 类及其中的 <a class="autorefs autorefs-internal" title="context
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> 类及其 <a class="autorefs autorefs-internal" title="context
 
 
   
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>context</code></a> 属性表示。其工作方式如下：</p>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>context</code></a> 属性表示。使用方式如下：</p>
 <ol>
 <li>创建任意 Python 对象。常见做法是使用数据类或 Pydantic 对象。</li>
-<li>将该对象传给各种运行方法（例如 <code>Runner.run(..., context=whatever)</code>）。</li>
-<li>所有工具调用、生命周期钩子等都会收到一个包装器对象 <code>RunContextWrapper[T]</code>，其中 <code>T</code> 表示上下文对象的类型；该对象本身可通过 <code>wrapper.context</code> 获取。</li>
+<li>将该对象传给运行方法（例如 <code>Runner.run(..., context=whatever)</code>）。</li>
+<li>所有工具调用、生命周期钩子等都会收到一个包装对象 <code>RunContextWrapper[T]</code>，其中 <code>T</code> 表示上下文对象的类型，对象本身可通过 <code>wrapper.context</code> 访问。</li>
 </ol>
-<p>对于某些特定于运行时的回调，SDK 可能会传入 <code>RunContextWrapper[T]</code> 的更具体子类。例如，<code>FunctionTool</code> 实例的生命周期钩子通常会收到 <code>ToolContext</code>，后者还会提供 <code>tool_call_id</code>、<code>tool_name</code> 和 <code>tool_arguments</code> 等工具调用元数据。</p>
-<p>需要注意的<strong>最重要</strong>一点是：在一次智能体运行中，每个智能体、工具函数和生命周期钩子等都必须使用相同_类型_的上下文。</p>
-<p>上下文可用于：</p>
+<p>对于某些特定于运行时的回调，SDK 可能会传入 <code>RunContextWrapper[T]</code> 的更专用的子类。例如，<code>FunctionTool</code> 实例的生命周期钩子通常会收到 <code>ToolContext</code>，它还提供 <code>tool_call_id</code>、<code>tool_name</code> 和 <code>tool_arguments</code> 等工具调用元数据。</p>
+<p><strong>最重要</strong>的是，在一次智能体运行中，所有智能体、工具函数、生命周期钩子等都必须使用相同的上下文_类型_。</p>
+<p>上下文可用于存放：</p>
 <ul>
-<li>本次运行的上下文数据（例如用户名/uid 或其他用户信息）</li>
-<li>依赖项（例如日志记录器对象、数据获取器等）</li>
+<li>运行所需的上下文数据（例如用户名、用户 ID 或其他用户信息）</li>
+<li>依赖项（例如日志记录器、数据获取器等）</li>
 <li>辅助函数</li>
 </ul>
 <div class="admonition danger">
 <p class="admonition-title">注意</p>
-<p>上下文对象<strong>不会</strong>发送给 LLM。它完全是一个本地对象，你可以读取、写入该对象，也可以调用其方法。</p>
+<p>上下文对象<strong>不会</strong>发送给 LLM。它只是一个本地对象，你可以读取或写入它的数据，也可以调用它的方法。</p>
 </div>
-<p>在单次运行中，派生包装器共享同一底层应用上下文、审批状态和用量追踪。嵌套的 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 运行可能会附加不同的 <code>tool_input</code>，但默认不会获得应用状态的独立副本。</p>
-<h3 id="use-local-context-for-capability-visibility">能力可见性中的本地上下文用法</h3>
-<p>当函数工具、MCP 工具和任务转移依赖同一请求策略时，请将策略输入或辅助函数保存在应用上下文中。SDK 的各个接口分别通过各自的回调提供当前运行上下文：</p>
+<p>在同一次运行中，派生的包装对象共享底层应用上下文、审批状态和用量跟踪数据。嵌套的 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 运行可以附带不同的 <code>tool_input</code>，但默认不会获得独立的应用状态副本。</p>
+<h3 id="use-local-context-for-capability-visibility">使用本地上下文控制能力的可见性</h3>
+<p>当函数工具、MCP 工具和任务转移都依赖同一请求策略时，请将策略所需的输入或辅助函数保存在应用上下文中。SDK 的各个接口通过各自的回调提供当前运行上下文：</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="is_enabled
 
@@ -1849,65 +1849,65 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/tool/#agents.tool.FunctionTool.is_enabled"><code>FunctionTool.is_enabled</code></a> 接收一个 <code>RunContextWrapper</code>。</li>
+  " href="../../ref/tool/#agents.tool.FunctionTool.is_enabled"><code>FunctionTool.is_enabled</code></a> 接收 <code>RunContextWrapper</code>。</li>
 <li><a class="autorefs autorefs-internal" title="is_enabled
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/handoffs/#agents.handoffs.Handoff.is_enabled"><code>Handoff.is_enabled</code></a> 接收一个 <code>RunContextWrapper</code>。</li>
-<li>MCP <a href="../mcp/#dynamic-tool-filtering"><code>tool_filter</code></a> 接收一个 <a class="autorefs autorefs-internal" title="ToolFilterContext
+  " href="../../ref/handoffs/#agents.handoffs.Handoff.is_enabled"><code>Handoff.is_enabled</code></a> 接收 <code>RunContextWrapper</code>。</li>
+<li>MCP 的 <a href="../mcp/#dynamic-tool-filtering"><code>tool_filter</code></a> 接收 <a class="autorefs autorefs-internal" title="ToolFilterContext
 
 
   
       dataclass
   " href="../ref/mcp/util/#agents.mcp.util.ToolFilterContext"><code>ToolFilterContext</code></a>，其 <code>run_context</code> 属性包含当前的 <code>RunContextWrapper</code>。</li>
 </ul>
-<p>请让这些回调适配共享的应用策略，而不是维护单独的能力列表。这些回调用于控制 SDK 在当前运行中公开哪些能力；它们无法授权模型生成的参数或资源选择。对于函数工具，请在工具实现内部强制执行这些决策，或酌情使用<a href="../guardrails/#tool-guardrails">工具输入安全防护措施</a>和<a href="../human_in_the_loop/">审批</a>。MCP 服务器必须自行授权其受保护的操作。对于带有 <code>input_type</code> 的任务转移，请在 <code>on_handoff</code> 开始时、应用产生副作用之前检查解析后的输入，并在授权失败时抛出异常，而不是直接返回。工具输入安全防护措施不会对任务转移运行。有关回调生命周期，请参阅<a href="../handoffs/#handoff-inputs">任务转移输入</a>。</p>
-<h3 id="what-runcontextwrapper-exposes"><code>RunContextWrapper</code> 提供的内容</h3>
+<p>请在这些回调中复用应用的共享策略，而不是分别维护能力列表。这些回调只控制 SDK 在当前运行中公开哪些能力，不能对模型生成的参数或选择的资源进行授权。对于函数工具，请在工具实现中执行授权检查，或在适当情况下使用<a href="../guardrails/#tool-guardrails">工具输入安全防护措施</a>和<a href="../human_in_the_loop/">审批</a>。MCP 服务器必须自行对其受保护的操作进行授权。对于带有 <code>input_type</code> 的任务转移，请在 <code>on_handoff</code> 开始时检查解析后的输入，确保检查发生在应用产生任何副作用之前。授权失败时应抛出异常，而不是返回。工具输入安全防护措施不会在任务转移时运行。有关回调的执行时机，请参阅<a href="../handoffs/#handoff-inputs">任务转移输入</a>。</p>
+<h3 id="what-runcontextwrapper-exposes"><code>RunContextWrapper</code> 提供的属性和方法</h3>
 <p><a class="autorefs autorefs-internal" title="RunContextWrapper
 
 
   
       dataclass
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> 是应用自定义上下文对象的包装器。实际使用中，最常用的是：</p>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a> 封装了应用定义的上下文对象。实际使用中，最常用的是：</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="context
 
 
   
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>wrapper.context</code></a>：用于应用自身的可变状态和依赖项。</li>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>wrapper.context</code></a>：用于访问应用自身的可变状态和依赖项。</li>
 <li><a class="autorefs autorefs-internal" title="usage
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.usage"><code>wrapper.usage</code></a>：用于当前运行中汇总的请求和 token 用量。</li>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.usage"><code>wrapper.usage</code></a>：用于获取当前运行中汇总的请求用量和令牌用量。</li>
 <li><a class="autorefs autorefs-internal" title="tool_input
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.tool_input"><code>wrapper.tool_input</code></a>：用于当前运行在 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 内执行时的结构化输入。</li>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.tool_input"><code>wrapper.tool_input</code></a>：当前运行在 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 内执行时，用于访问结构化输入。</li>
 <li><a class="autorefs autorefs-internal" title="approve_tool" href="../../ref/run_context/#agents.run_context.RunContextWrapper.approve_tool"><code>wrapper.approve_tool(...)</code></a> / <a class="autorefs autorefs-internal" title="reject_tool" href="../../ref/run_context/#agents.run_context.RunContextWrapper.reject_tool"><code>wrapper.reject_tool(...)</code></a>：用于以编程方式更新审批状态。</li>
 </ul>
-<p>只有 <code>wrapper.context</code> 是应用自定义的对象。其他字段均为 SDK 管理的运行时元数据。</p>
-<p>如果之后要为人工介入或持久化任务工作流序列化 <a class="autorefs autorefs-internal" title="RunState
+<p>只有 <code>wrapper.context</code> 是应用定义的对象。其他字段都是由 SDK 管理的运行时元数据。</p>
+<p>如果之后为了人工介入或持久化任务工作流而序列化 <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>，这些运行时元数据也会随状态一同保存。如果计划持久化或传输序列化状态，请避免在 <a class="autorefs autorefs-internal" title="context
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>，这些运行时元数据会随状态一起保存。如果打算持久化存储或传输序列化后的状态，请避免将敏感信息放入 <a class="autorefs autorefs-internal" title="context
 
 
   
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a> 中存放机密信息。</p>
-<p>对话状态是另一个独立问题。请根据希望如何延续对话轮次，使用 <code>result.to_input_list()</code>、<code>session</code>、<code>conversation_id</code> 或 <code>previous_response_id</code>。有关如何选择，请参阅<a href="../results/">结果</a>、<a href="../running_agents/">运行智能体</a>和<a href="../sessions/">会话</a>。</p>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a>。</p>
+<p>对话状态与本地上下文是两回事。根据你希望如何在多轮对话中延续状态，选择使用 <code>result.to_input_list()</code>、<code>session</code>、<code>conversation_id</code> 或 <code>previous_response_id</code>。有关如何选择，请参阅<a href="../results/">运行结果</a>、<a href="../running_agents/">运行智能体</a>和<a href="../sessions/">会话</a>。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
@@ -1949,21 +1949,21 @@
 </span><span id="__span-0-39"><a id="__codelineno-0-39" name="__codelineno-0-39" href="#__codelineno-0-39"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <ol>
-<li>这是上下文对象。此处使用了数据类，但你可以使用任意类型。</li>
-<li>这是一个工具。可以看到，它接收一个 <code>RunContextWrapper[UserInfo]</code>。该工具的实现会读取上下文。</li>
-<li>我们为智能体标注泛型 <code>UserInfo</code>，以便类型检查器捕获错误（例如，尝试传入使用不同上下文类型的工具时）。</li>
-<li>上下文会传给 <code>run</code> 函数。</li>
+<li>这是上下文对象。这里使用了数据类，但你可以使用任何类型。</li>
+<li>这是一个工具。它接收 <code>RunContextWrapper[UserInfo]</code>，并在实现中读取上下文。</li>
+<li>我们用泛型 <code>UserInfo</code> 标注智能体，以便类型检查器发现错误（例如，传入的工具要求使用不同的上下文类型）。</li>
+<li>将上下文传给 <code>run</code> 函数。</li>
 <li>智能体正确调用工具并获取年龄。</li>
 </ol>
 <hr />
-<h3 id="advanced-toolcontext">高级用法：<code>ToolContext</code></h3>
-<p>在某些情况下，你可能希望访问有关正在执行的工具的额外元数据，例如工具名称、调用 ID 或原始参数字符串。<br />
-为此，可以使用 <a class="autorefs autorefs-internal" title="ToolContext
+<h3 id="advanced-toolcontext">进阶：<code>ToolContext</code></h3>
+<p>有时，你可能需要获取当前正在执行的工具的更多元数据，例如工具名称、调用 ID 或原始参数字符串。<br />
+这时可以使用 <a class="autorefs autorefs-internal" title="ToolContext
 
 
   
       dataclass
-  " href="../../ref/tool_context/#agents.tool_context.ToolContext"><code>ToolContext</code></a> 类，它扩展了 <code>RunContextWrapper</code>。</p>
+  " href="../../ref/tool_context/#agents.tool_context.ToolContext"><code>ToolContext</code></a> 类，它继承自 <code>RunContextWrapper</code>。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Annotated</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span><span class="p">,</span> <span class="n">Field</span>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
@@ -1998,24 +1998,24 @@
 </span><span id="__span-1-32"><a id="__codelineno-1-32" name="__codelineno-1-32" href="#__codelineno-1-32"></a><span class="p">)</span>
 </span></code></pre></div>
 <p><code>ToolContext</code> 提供与 <code>RunContextWrapper</code> 相同的 <code>.context</code> 属性，<br />
-此外还提供当前工具调用特有的字段：</p>
+以及当前工具调用特有的字段：</p>
 <ul>
-<li><code>tool_name</code> – 被调用工具的名称  </li>
-<li><code>tool_call_id</code> – 此工具调用的唯一标识符  </li>
-<li><code>tool_arguments</code> – 传给工具的原始参数字符串  </li>
-<li><code>tool_namespace</code> – 工具调用的 Responses 命名空间，仅当工具通过 <code>tool_namespace()</code> 或其他带命名空间的接口加载时提供  </li>
-<li><code>qualified_tool_name</code> – 存在命名空间时，以该命名空间限定的工具名称  </li>
+<li><code>tool_name</code> – 被调用的工具名称</li>
+<li><code>tool_call_id</code> – 此次工具调用的唯一标识符</li>
+<li><code>tool_arguments</code> – 传给工具的原始参数字符串</li>
+<li><code>tool_namespace</code> – 通过 <code>tool_namespace()</code> 或其他支持命名空间的接口加载工具时，此次工具调用所属的 Responses 命名空间</li>
+<li><code>qualified_tool_name</code> – 工具名称；如果有命名空间，则为包含命名空间的限定名称</li>
 </ul>
-<p>如果执行期间需要工具级元数据，请使用 <code>ToolContext</code>。<br />
-对于智能体与工具之间的一般上下文共享，<code>RunContextWrapper</code> 仍然足够。由于 <code>ToolContext</code> 扩展了 <code>RunContextWrapper</code>，因此当嵌套的 <code>Agent.as_tool()</code> 运行提供结构化输入时，它也可以提供 <code>.tool_input</code>。</p>
+<p>如果需要在执行期间获取工具级元数据，请使用 <code>ToolContext</code>。<br />
+如果只需在智能体和工具之间共享上下文，<code>RunContextWrapper</code> 就足够了。由于 <code>ToolContext</code> 继承自 <code>RunContextWrapper</code>，当嵌套的 <code>Agent.as_tool()</code> 运行提供了结构化输入时，它还可以通过 <code>.tool_input</code> 公开该输入。</p>
 <hr />
-<h2 id="agentllm-context">智能体/LLM上下文</h2>
-<p>调用 LLM 时，它<strong>唯一</strong>能看到的数据来自对话历史记录。这意味着，如果希望 LLM 能够访问某些新数据，必须以可将其纳入对话历史记录的方式提供这些数据。可通过以下几种方式实现：</p>
+<h2 id="agentllm-context">智能体/LLM 的上下文</h2>
+<p>调用 LLM 时，它能看到的数据<strong>仅</strong>来自对话历史。因此，要让 LLM 获取新数据，就必须设法将这些数据纳入对话历史。有以下几种方式：</p>
 <ol>
-<li>可以将数据添加到智能体的 <code>instructions</code> 中。这也称为“系统提示词”或“开发者消息”。系统提示词可以是静态字符串，也可以是接收上下文并输出字符串的动态函数。这是提供始终有用的信息（例如用户名或当前日期）的常用方法。</li>
-<li>调用 <code>Runner.run</code> 函数时，将数据添加到 <code>input</code>。这与 <code>instructions</code> 方法类似，但可以让消息在<a href="https://cdn.openai.com/spec/model-spec-2024-05-08.html#follow-the-chain-of-command">命令链</a>中处于更低层级。</li>
-<li>通过 <code>FunctionTool</code> 实例公开数据。这适用于_按需_上下文：LLM 自行决定何时需要某些数据，并可调用工具获取这些数据。</li>
-<li>使用检索或网络检索。这些特殊工具能够从文件或数据库中获取相关数据（检索），或从网络中获取相关数据（网络检索）。这有助于让响应以相关上下文数据为依据。</li>
+<li>将数据添加到智能体的 <code>instructions</code> 中。这也称为“系统提示词”或“开发者消息”。系统提示词可以是静态字符串，也可以是接收上下文并返回字符串的动态函数。这种方式常用于提供始终有用的信息（例如用户姓名或当前日期）。</li>
+<li>调用 <code>Runner.run</code> 函数时，将数据添加到 <code>input</code> 中。这与 <code>instructions</code> 的做法类似，但可以让消息处于<a href="https://cdn.openai.com/spec/model-spec-2024-05-08.html#follow-the-chain-of-command">指令优先级</a>中较低的层级。</li>
+<li>让模型调用 <code>FunctionTool</code> 来_按需_获取数据。若要<a href="../tools/#returning-images-or-files-from-function-tools">返回本地图片</a>而不公开托管该图片，请将 <code>ToolOutputImage.image_url</code> 设为 Base64 数据 URL。SDK 会将图片随工具结果一起发送给 Responses API。</li>
+<li>使用检索或网络检索。这些专用工具可以从文件或数据库（检索）或网络（网络检索）获取相关数据，让响应以相关的上下文数据为依据。</li>
 </ol>
 
 

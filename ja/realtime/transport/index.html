@@ -1510,7 +1510,7 @@
   <span class="md-ellipsis">
     
   
-    リリースプロセス／変更履歴
+    リリースプロセスと変更履歴
   
 
     
@@ -1572,19 +1572,30 @@
   <a href="#server-side-websocket-is-the-default-python-path" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Python のデフォルトパスとなるサーバー側 WebSocket
+        Python のデフォルトトランスポート: サーバー側の WebSocket
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Python のデフォルトパスとなるサーバー側 WebSocket">
+    <nav class="md-nav" aria-label="Python のデフォルトトランスポート: サーバー側の WebSocket">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#complete-tool-calls-in-a-custom-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        カスタムモデルでのツール呼び出しの完了
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#low-level-websocket-tuning" class="md-nav__link">
     <span class="md-ellipsis">
       
-        低レベル WebSocket の調整
+        WebSocket の低レベル設定
       
     </span>
   </a>
@@ -1600,7 +1611,7 @@
   <a href="#sip-attach-is-the-telephony-path" class="md-nav__link">
     <span class="md-ellipsis">
       
-        電話通信向けの SIP 接続
+        電話連携のための SIP 通話への接続
       
     </span>
   </a>
@@ -1611,7 +1622,7 @@
   <a href="#browser-webrtc-is-outside-this-sdk" class="md-nav__link">
     <span class="md-ellipsis">
       
-        SDK の対象外となるブラウザー WebRTC
+        SDK の対象外: ブラウザーでの WebRTC
       
     </span>
   </a>
@@ -1622,7 +1633,7 @@
   <a href="#custom-endpoints-and-attach-points" class="md-nav__link">
     <span class="md-ellipsis">
       
-        カスタムエンドポイントと接続ポイント
+        カスタムエンドポイントと接続先
       
     </span>
   </a>
@@ -1658,56 +1669,69 @@
 
 
 <h1 id="_1">リアルタイムトランスポート</h1>
-<p>リアルタイムエージェントを Python アプリケーションにどのように組み込むかを判断する際は、このページを参照してください。</p>
+<p>このページでは、Python アプリケーションにリアルタイムエージェントを組み込む方法を選択できます。</p>
 <div class="admonition note">
-<p class="admonition-title">Python SDK の境界</p>
-<p>Python SDK には、ブラウザー向け WebRTC トランスポートは <strong>含まれていません</strong> 。このページでは、Python SDK のトランスポートの選択肢である、サーバー側 WebSocket と SIP 接続フローのみを扱います。ブラウザー WebRTC は別のプラットフォームトピックであり、公式の <a href="https://developers.openai.com/api/docs/guides/realtime-webrtc/">WebRTC を使用する Realtime API</a> ガイドに記載されています。</p>
+<p class="admonition-title">Python SDK の対象範囲</p>
+<p>Python SDK には、ブラウザー向けの WebRTC トランスポートは <strong>含まれていません</strong>。このページでは、Python SDK で選択できるトランスポート、つまりサーバー側の WebSocket と SIP 通話への接続フローのみを扱います。ブラウザーでの WebRTC は別のプラットフォームのトピックです。詳しくは、公式の <a href="https://developers.openai.com/api/docs/guides/realtime-webrtc/">WebRTC を使ったRealtime API</a> ガイドを参照してください。</p>
 </div>
 <h2 id="decision-guide">選択ガイド</h2>
 <table>
 <thead>
 <tr>
 <th>目的</th>
-<th>最初に参照するもの</th>
+<th>最初に参照する資料</th>
 <th>理由</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>サーバー管理型のリアルタイムアプリを構築する</td>
+<td>サーバーで管理するリアルタイムアプリケーションを構築する</td>
 <td><a href="../quickstart/">クイックスタート</a></td>
-<td>Python のデフォルトパスは、<code>RealtimeRunner</code> によって管理されるサーバー側 WebSocket セッションです。</td>
+<td>Python のデフォルト構成では、<code>RealtimeRunner</code> がサーバー側の WebSocket セッションを管理します。</td>
 </tr>
 <tr>
-<td>選択すべきトランスポートとデプロイ構成を理解する</td>
+<td>トランスポートとデプロイ構成の選び方を把握する</td>
 <td>このページ</td>
-<td>トランスポートまたはデプロイ構成を決定する前に、このページを参照してください。</td>
+<td>トランスポートやデプロイ構成を決める前に、このページを参照してください。</td>
 </tr>
 <tr>
-<td>エージェントを電話または SIP 通話に接続する</td>
-<td><a href="../guide/">リアルタイムガイド</a>および <a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip"><code>examples/realtime/twilio_sip</code></a></td>
-<td>このリポジトリには、<code>call_id</code> によって駆動される SIP 接続フローが含まれています。</td>
+<td>エージェントを電話や SIP の通話に接続する</td>
+<td><a href="../guide/">リアルタイムガイド</a>と <a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip"><code>examples/realtime/twilio_sip</code></a></td>
+<td>リポジトリには、<code>call_id</code> を使って SIP 通話に接続するフローが含まれています。</td>
 </tr>
 </tbody>
 </table>
-<h2 id="server-side-websocket-is-the-default-python-path">Python のデフォルトパスとなるサーバー側 WebSocket</h2>
-<p>カスタムの <code>RealtimeModel</code> を渡さない限り、<code>RealtimeRunner</code> は <code>OpenAIRealtimeWebSocketModel</code> を使用します。</p>
-<p>したがって、標準的な Python トポロジーは次のようになります。</p>
+<h2 id="server-side-websocket-is-the-default-python-path">Python のデフォルトトランスポート: サーバー側の WebSocket</h2>
+<p><code>RealtimeRunner</code> は、カスタムの <code>RealtimeModel</code> を渡さない限り、<code>OpenAIRealtimeWebSocketModel</code> を使用します。</p>
+<p>そのため、Python の標準構成では次のように処理が進みます。</p>
 <ol>
 <li>Python サービスが <code>RealtimeRunner</code> を作成します。</li>
 <li><code>await runner.run()</code> が <code>RealtimeSession</code> を返します。</li>
-<li><code>RealtimeSession</code> を非同期コンテキストマネージャーとして開始し、テキスト、構造化メッセージ、または音声を送信します。</li>
-<li><code>RealtimeSessionEvent</code> の項目を処理し、音声または文字起こしをアプリケーションに転送します。</li>
+<li><code>RealtimeSession</code> に非同期コンテキストマネージャーとして入り、テキスト、構造化メッセージ、または音声を送信します。</li>
+<li><code>RealtimeSessionEvent</code> の各項目を処理し、音声や文字起こしをアプリケーションに転送します。</li>
 </ol>
-<p>これは、コアデモアプリ、CLI のコード例、および Twilio Media Streams のコード例で使用されているトポロジーです。</p>
+<p>この構成は、主要なデモアプリ、CLI のコード例、Twilio Media Streams のコード例で使用されています。</p>
 <ul>
 <li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/app"><code>examples/realtime/app</code></a></li>
 <li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/cli"><code>examples/realtime/cli</code></a></li>
 <li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio"><code>examples/realtime/twilio</code></a></li>
 </ul>
-<p>サーバーが音声パイプライン、ツール実行、承認フロー、および履歴処理を担う場合は、このパスを使用してください。</p>
-<h3 id="low-level-websocket-tuning">低レベル WebSocket の調整</h3>
-<p>基盤となるサーバー側 WebSocket 接続を調整する必要がある場合は、<code>OpenAIRealtimeWebSocketModel</code> に <code>transport_config</code> を渡します。</p>
+<p>音声パイプライン、ツールの実行、承認フロー、履歴の処理をサーバーで管理する場合は、この構成を使用します。</p>
+<h3 id="complete-tool-calls-in-a-custom-model">カスタムモデルでのツール呼び出しの完了</h3>
+<p>カスタムモデルが <code>OpenAIRealtimeWebSocketModel</code> を使ってツールの出力を送信する場合は、<a class="autorefs autorefs-internal" title="RealtimeModelToolCallEvent
+
+
+  
+      dataclass
+  " href="../../../ref/realtime/model_events/#agents.realtime.model_events.RealtimeModelToolCallEvent"><code>RealtimeModelToolCallEvent</code></a> を発行するときに両方の ID を設定します。</p>
+<ul>
+<li><code>id</code> には、先に <code>RealtimeModelItemUpdatedEvent</code> で発行した <code>in_progress</code> ツール呼び出しの <code>item_id</code> を設定します。<code>RealtimeSession</code> はこの項目 ID を使って、保留中の項目を、出力を含む完了済みの項目に置き換えます。結果は <code>history_updated</code> イベントで確認できます。</li>
+<li><code>call_id</code> には、関数呼び出し ID を設定します。WebSocket モデルはこの値を <code>function_call_output</code> 項目の <code>call_id</code> として送信します。</li>
+</ul>
+<p>ゲートウェイが両方の用途に同じ ID を使用する場合は、両方のフィールドにその値を設定します。<code>id</code> を省略すると、モデルが出力を送信した後も、元の項目が <code>in_progress</code> のままになることがあります。これは、自動で承認された呼び出しにも、手動で承認された呼び出しにも当てはまります。</p>
+<p>履歴の更新を独自に管理するカスタムの <code>RealtimeModel</code> では、保留中の項目を別途追跡している場合、<code>id</code> を省略できます。セッション履歴を更新するには、同じ <code>item_id</code> を持つ完了済みの項目を発行します。</p>
+<h3 id="low-level-websocket-tuning">WebSocket の低レベル設定</h3>
+<p>サーバー側の基盤となる WebSocket 接続を調整する必要がある場合は、<code>OpenAIRealtimeWebSocketModel</code> に <code>transport_config</code> を渡します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.realtime</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">OpenAIRealtimeWebSocketModel</span><span class="p">,</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">RealtimeAgent</span><span class="p">,</span>
@@ -1727,42 +1751,42 @@
 </span></code></pre></div>
 <p>サポートされているオプションは次のとおりです。</p>
 <ul>
-<li><code>ping_interval</code>: クライアントのキープアライブ ping 間隔（秒）です。ping を無効にするには、<code>None</code> に設定します。</li>
-<li><code>ping_timeout</code>: 切断するまで pong を待機する秒数です。ハートビートのタイムアウトを発生させずに pong の遅延を許容するには、<code>None</code> に設定します。</li>
-<li><code>handshake_timeout</code>: 最初の接続ハンドシェイクを待機する秒数です。</li>
-<li><code>max_size</code>: 受信 WebSocket メッセージの最大サイズ（バイト）です。SDK のデフォルトは <code>None</code> で、受信メッセージのサイズは無制限になります。メッセージごとのメモリ使用量を制限する必要がある場合は、明示的な上限を設定してください。</li>
+<li><code>ping_interval</code>: クライアントが接続を維持するために送信する ping の間隔（秒）。ping を無効にするには <code>None</code> を設定します。</li>
+<li><code>ping_timeout</code>: pong を待ってから切断するまでの時間（秒）。pong が遅れてもハートビートでタイムアウトしないようにするには、<code>None</code> を設定します。</li>
+<li><code>handshake_timeout</code>: 初回接続時のハンドシェイクを待つ時間（秒）。</li>
+<li><code>max_size</code> は、受信する WebSocket メッセージ 1 件あたりのサイズ上限をバイト単位で設定します。デフォルトは 8 MiB です。メッセージが上限を超えると、クライアントは接続を閉じます。上限を無効にするには、<code>max_size</code> に <code>None</code> を設定します。</li>
 </ul>
-<p>これらの設定は Realtime APIセッションではなく、クライアント接続を構成します。エンドポイント、認証、通話への接続、および再生設定には、引き続き <code>RealtimeModelConfig</code> を使用してください。</p>
-<h2 id="sip-attach-is-the-telephony-path">電話通信向けの SIP 接続</h2>
-<p>このリポジトリに記載されている電話通信フローでは、Python SDK は <code>call_id</code> を介して既存のリアルタイム通話に接続します。</p>
-<p>このトポロジーは次のようになります。</p>
+<p>これらの設定は、Realtime APIのセッションではなく、クライアント接続に適用されます。エンドポイント、認証、通話への接続、再生の設定には、引き続き <code>RealtimeModelConfig</code> を使用します。</p>
+<h2 id="sip-attach-is-the-telephony-path">電話連携のための SIP 通話への接続</h2>
+<p>このリポジトリで説明している電話連携フローでは、Python SDK が <code>call_id</code> を介して既存のリアルタイム通話に接続します。</p>
+<p>この構成では、次のように処理が進みます。</p>
 <ol>
 <li>OpenAIが <code>realtime.call.incoming</code> などの Webhook をサービスに送信します。</li>
-<li>サービスが Realtime Calls API を介して通話を受け付けます。</li>
+<li>サービスが Realtime Calls API を通じて通話を受け付けます。</li>
 <li>Python サービスが <code>RealtimeRunner(..., model=OpenAIRealtimeSIPModel())</code> を開始します。</li>
-<li>セッションが <code>model_config={"call_id": ...}</code> を使用して接続し、その後は他のリアルタイムセッションと同様にイベントを処理します。</li>
+<li>セッションが <code>model_config={"call_id": ...}</code> を使って接続し、以降は他のリアルタイムセッションと同じようにイベントを処理します。</li>
 </ol>
-<p>これは、<a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip"><code>examples/realtime/twilio_sip</code></a> に示されているトポロジーです。</p>
-<p>より広範な Realtime APIでは、一部のサーバー側制御パターンに <code>call_id</code> も使用しますが、このリポジトリに含まれる接続のコード例では SIP を使用しています。</p>
-<h2 id="browser-webrtc-is-outside-this-sdk">SDK の対象外となるブラウザー WebRTC</h2>
-<p>アプリの主要クライアントが Realtime WebRTC を使用するブラウザーである場合は、次の点に注意してください。</p>
+<p>この構成は、<a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip"><code>examples/realtime/twilio_sip</code></a> で確認できます。</p>
+<p>Realtime API全体では、一部のサーバー側制御パターンにも <code>call_id</code> を使用しますが、このリポジトリに含まれる接続のコード例は SIP 向けです。</p>
+<h2 id="browser-webrtc-is-outside-this-sdk">SDK の対象外: ブラウザーでの WebRTC</h2>
+<p>アプリケーションの主要なクライアントが、WebRTC でRealtime APIに接続するブラウザーの場合は、次の点に留意してください。</p>
 <ul>
-<li>このリポジトリの Python SDK ドキュメントの対象外として扱ってください。</li>
-<li>クライアント側のフローとイベントモデルについては、公式の <a href="https://developers.openai.com/api/docs/guides/realtime-webrtc/">WebRTC を使用する Realtime API</a>および<a href="https://developers.openai.com/api/docs/guides/realtime-conversations/">リアルタイム会話</a>のドキュメントを参照してください。</li>
-<li>ブラウザー WebRTC クライアントに加えてサイドバンドサーバー接続が必要な場合は、公式の <a href="https://developers.openai.com/api/docs/guides/realtime-server-controls/">Realtime のサーバー側制御</a>ガイドを参照してください。</li>
-<li>このリポジトリでは、ブラウザー側の <code>RTCPeerConnection</code> 抽象化や、すぐに利用できるブラウザー WebRTC のコード例は提供されていません。</li>
+<li>この構成は、このリポジトリの Python SDK ドキュメントの対象外です。</li>
+<li>クライアント側のフローとイベントモデルについては、公式の <a href="https://developers.openai.com/api/docs/guides/realtime-webrtc/">WebRTC を使ったRealtime API</a> および <a href="https://developers.openai.com/api/docs/guides/realtime-conversations/">リアルタイム会話</a> のドキュメントを参照してください。</li>
+<li>ブラウザーの WebRTC クライアントに加えて、サーバーへのサイドバンド接続が必要な場合は、公式の <a href="https://developers.openai.com/api/docs/guides/realtime-server-controls/">Realtime のサーバー側制御</a> ガイドを参照してください。</li>
+<li>このリポジトリには、ブラウザー側の <code>RTCPeerConnection</code> の抽象化や、そのまま使えるブラウザー向けの WebRTC サンプルコードは含まれていません。</li>
 </ul>
-<p>また、このリポジトリには現在、ブラウザー WebRTC と Python サイドバンドを組み合わせたコード例も含まれていません。</p>
-<h2 id="custom-endpoints-and-attach-points">カスタムエンドポイントと接続ポイント</h2>
-<p><a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.model.RealtimeModelConfig"><code>RealtimeModelConfig</code></a> のトランスポート設定インターフェースを使用すると、デフォルトのトランスポート動作をカスタマイズできます。</p>
+<p>また、このリポジトリには現在、ブラウザーでの WebRTC と Python によるサイドバンド接続を組み合わせたコード例も含まれていません。</p>
+<h2 id="custom-endpoints-and-attach-points">カスタムエンドポイントと接続先</h2>
+<p><a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.model.RealtimeModelConfig"><code>RealtimeModelConfig</code></a> のトランスポート設定を使って、デフォルトのトランスポートの動作をカスタマイズできます。</p>
 <ul>
 <li><code>url</code>: WebSocket エンドポイントを上書きします</li>
-<li><code>headers</code>: Azure 認証ヘッダーなどの明示的なヘッダーを指定します</li>
+<li><code>headers</code>: Azure の認証ヘッダーなど、明示的にヘッダーを指定します</li>
 <li><code>api_key</code>: API キーを直接、またはコールバック経由で渡します</li>
-<li><code>call_id</code>: 既存のリアルタイム通話に接続します。このリポジトリに記載されているコード例では SIP を使用します。</li>
-<li><code>playback_tracker</code>: 割り込み処理のために実際の再生進行状況を報告します</li>
+<li><code>call_id</code>: 既存のリアルタイム通話に接続します。このリポジトリでは、SIP のコード例を紹介しています。</li>
+<li><code>playback_tracker</code>: 割り込み処理のために、実際の再生の進捗を報告します</li>
 </ul>
-<p>トポロジーを選択した後の詳細なライフサイクルと機能範囲については、<a href="../guide/">リアルタイムエージェントガイド</a>を参照してください。</p>
+<p>構成を選んだら、ライフサイクルの詳細と利用できる機能について、<a href="../guide/">リアルタイムエージェントガイド</a>を参照してください。</p>
 
 
 

@@ -1512,7 +1512,7 @@
   <span class="md-ellipsis">
     
   
-    릴리스 프로세스/변경 로그
+    릴리스 프로세스 및 변경 이력
   
 
     
@@ -1564,6 +1564,17 @@
     <span class="md-ellipsis">
       
         tar_workspace
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#agents.sandbox.session.tar_workspace.validate_workspace_tar_for_extraction" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        validate_workspace_tar_for_extraction
       
     </span>
   </a>
@@ -1627,6 +1638,41 @@
 
 
 
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="agents.sandbox.session.tar_workspace.validate_workspace_tar_for_extraction" class="doc doc-heading">
+            <span class="doc doc-object-name doc-function-name">validate_workspace_tar_for_extraction</span>
+
+
+</h3>
+<div class="language-python doc-signature highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="nf">validate_workspace_tar_for_extraction</span><span class="p">(</span>
+</span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">data</span><span class="p">:</span> <span class="n"><span title="bytes">bytes</span></span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">protected</span><span class="p">:</span> <span class="n"><span title="set">set</span></span><span class="p">[</span><span class="n"><span title="pathlib.Path">Path</span></span><span class="p">]</span>
+</span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n"><span title="bool">bool</span></span>
+</span></code></pre></div>
+
+    <div class="doc doc-contents ">
+
+        <p>Validate every member and return whether the destination permits extraction.</p>
+
+
+            <details class="mkdocstrings-source">
+              <summary>ソースコード位置： <code>src/agents/sandbox/session/tar_workspace.py</code></summary>
+              <div class="language-python highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal"><a href="#__codelineno-0-93">93</a></span>
+<span class="normal"><a href="#__codelineno-0-94">94</a></span>
+<span class="normal"><a href="#__codelineno-0-95">95</a></span>
+<span class="normal"><a href="#__codelineno-0-96">96</a></span>
+<span class="normal"><a href="#__codelineno-0-97">97</a></span></pre></div></td><td class="code"><div><pre><span></span><code><span id="__span-0-93"><a id="__codelineno-0-93" name="__codelineno-0-93"></a><span class="k">def</span><span class="w"> </span><span class="nf">validate_workspace_tar_for_extraction</span><span class="p">(</span><span class="n">data</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">protected</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="n">Path</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+</span><span id="__span-0-94"><a id="__codelineno-0-94" name="__codelineno-0-94"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Validate every member and return whether the destination permits extraction.&quot;&quot;&quot;</span>
+</span><span id="__span-0-95"><a id="__codelineno-0-95" name="__codelineno-0-95"></a>    <span class="n">validate_tar_bytes</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="n">reject_rel_paths</span><span class="o">=</span><span class="n">protected</span><span class="p">,</span> <span class="n">allow_external_symlink_targets</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+</span><span id="__span-0-96"><a id="__codelineno-0-96" name="__codelineno-0-96"></a>    <span class="c1"># Even a directory header for &quot;.&quot; can change a mounted root&#39;s permissions and timestamps.</span>
+</span><span id="__span-0-97"><a id="__codelineno-0-97" name="__codelineno-0-97"></a>    <span class="k">return</span> <span class="n">Path</span><span class="p">(</span><span class="s2">&quot;.&quot;</span><span class="p">)</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">protected</span>
+</span></code></pre></div></td></tr></table></div>
+            </details>
+    </div>
+
+</div>
 
 
 

@@ -1400,7 +1400,7 @@
   <a href="#ttl-time-to-live" class="md-nav__link">
     <span class="md-ellipsis">
       
-        TTL (유효 기간)
+        TTL(유효 기간)
       
     </span>
   </a>
@@ -1416,12 +1416,12 @@
   <a href="#usage-with-different-session-types" class="md-nav__link">
     <span class="md-ellipsis">
       
-        다양한 세션 유형에서의 사용
+        세션 유형별 사용법
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="다양한 세션 유형에서의 사용">
+    <nav class="md-nav" aria-label="세션 유형별 사용법">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1711,7 +1711,7 @@
   <span class="md-ellipsis">
     
   
-    릴리스 프로세스/변경 로그
+    릴리스 프로세스 및 변경 이력
   
 
     
@@ -1818,7 +1818,7 @@
   <a href="#ttl-time-to-live" class="md-nav__link">
     <span class="md-ellipsis">
       
-        TTL (유효 기간)
+        TTL(유효 기간)
       
     </span>
   </a>
@@ -1834,12 +1834,12 @@
   <a href="#usage-with-different-session-types" class="md-nav__link">
     <span class="md-ellipsis">
       
-        다양한 세션 유형에서의 사용
+        세션 유형별 사용법
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="다양한 세션 유형에서의 사용">
+    <nav class="md-nav" aria-label="세션 유형별 사용법">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1989,20 +1989,20 @@
 
 
 <h1 id="_1">암호화된 세션</h1>
-<p><code>EncryptedSession</code> 기능은 모든 세션 구현에 투명한 암호화를 제공하며, 오래된 항목을 자동으로 만료시켜 대화 데이터를 보호합니다.</p>
+<p><code>EncryptedSession</code>은 모든 세션 구현에 투명한 암호화를 제공하여 대화 데이터를 보호하고 오래된 항목을 자동으로 만료시킵니다.</p>
 <h2 id="features">기능</h2>
 <ul>
-<li><strong>투명한 암호화</strong>: 모든 세션을 Fernet 암호화로 래핑</li>
-<li><strong>세션별 키</strong>: HKDF 키 파생을 사용하여 세션마다 고유하게 암호화</li>
-<li><strong>자동 만료</strong>: TTL이 만료되면 오래된 항목을 자동으로 건너뜀</li>
-<li><strong>드롭인 대체</strong>: 기존의 모든 세션 구현과 호환</li>
+<li><strong>투명한 암호화</strong>: 모든 세션을 래핑하여 Fernet 암호화 적용</li>
+<li><strong>세션별 키</strong>: HKDF 키 파생을 통해 세션마다 고유한 암호화 키 사용</li>
+<li><strong>자동 만료</strong>: TTL이 지나면 오래된 항목을 별도 알림 없이 건너뜀</li>
+<li><strong>즉시 교체 가능</strong>: 기존의 모든 세션 구현과 호환</li>
 </ul>
 <h2 id="installation">설치</h2>
-<p>암호화된 세션에는 <code>encrypt</code> extra가 필요합니다.</p>
+<p>암호화된 세션을 사용하려면 <code>encrypt</code> extra가 필요합니다.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s1">&#39;openai-agents[encrypt]&#39;</span>
 </span></code></pre></div>
 <h2 id="quick-start">빠른 시작</h2>
-<p>이 예제에서는 인메모리 <code>SQLiteSession</code> 구현을 사용하고 실행할 때마다 새로운 암호화 키를 생성합니다. 기본 제공 세션에는 별도의 데이터베이스 드라이버가 필요하지 않습니다. 영구 저장소를 사용하는 경우 프로세스가 다시 시작되어도 키를 보존하고 재사용할 수 있도록 <a href="#encryption-key">암호화 키 지침</a>을 따르세요.</p>
+<p>이 예제에서는 인메모리 <code>SQLiteSession</code>를 사용하며 실행할 때마다 새 암호화 키를 생성합니다. 기본 제공 세션에는 별도의 데이터베이스 드라이버가 필요하지 않습니다. 영구 저장소를 사용하는 경우 <a href="#encryption-key">암호화 키 지침</a>에 따라 키를 보관하고 프로세스를 재시작해도 같은 키를 재사용하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">cryptography.fernet</span><span class="w"> </span><span class="kn">import</span> <span class="n">Fernet</span>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SQLiteSession</span>
@@ -2033,13 +2033,13 @@
 </span></code></pre></div>
 <h2 id="configuration">구성</h2>
 <h3 id="encryption-key">암호화 키</h3>
-<p><a href="https://cryptography.io/en/latest/fernet/#cryptography.fernet.Fernet.generate_key"><code>Fernet.generate_key()</code></a> 기능으로 생성한 키나 애플리케이션의 비밀 관리 시스템에서 프로비저닝한 엔트로피가 높은 무작위 비밀 값처럼, 암호학적으로 안전한 고엔트로피 마스터 키를 사용하세요. 비밀번호, 기억하기 쉬운 문구 또는 하드 코딩된 샘플 값을 암호화 키로 사용하지 마세요.</p>
+<p><a href="https://cryptography.io/en/latest/fernet/#cryptography.fernet.Fernet.generate_key"><code>Fernet.generate_key()</code></a>로 생성한 키나 애플리케이션의 시크릿 관리 시스템에서 제공하는 고엔트로피 무작위 시크릿처럼, 암호학적으로 안전한 고엔트로피 무작위 마스터 키를 사용하세요. 비밀번호, 기억하기 쉬운 문구, 하드코딩된 예시 값을 암호화 키로 사용하지 마세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">cryptography.fernet</span><span class="w"> </span><span class="kn">import</span> <span class="n">Fernet</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="c1"># Generate once when provisioning a new key, then store the value securely.</span>
 </span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a><span class="n">encryption_key</span> <span class="o">=</span> <span class="n">Fernet</span><span class="o">.</span><span class="n">generate_key</span><span class="p">()</span><span class="o">.</span><span class="n">decode</span><span class="p">(</span><span class="s2">&quot;ascii&quot;</span><span class="p">)</span>
 </span></code></pre></div>
-<p>영구 저장소를 사용하는 경우 키를 한 번 생성한 후, 이 키로 데이터를 암호화하기 전에 비밀 관리자나 다른 안전한 저장소에 값을 저장하세요. 프로세스를 시작할 때마다 동일한 키를 로드하세요. 다음 스니펫에서는 배포 환경이 저장된 키를 <code>SESSION_ENCRYPTION_KEY</code> 값으로 주입한다고 가정합니다. 환경 변수 이름은 애플리케이션에서 정한 관례이며 SDK 설정이 아닙니다.</p>
+<p>영구 저장소를 사용하는 경우 키를 한 번만 생성하고, 데이터를 암호화하는 데 사용하기 전에 그 값을 시크릿 관리자나 다른 보안 저장소에 저장하세요. 프로세스를 시작할 때마다 같은 키를 불러오세요. 다음 코드에서는 배포 환경이 저장된 키를 <code>SESSION_ENCRYPTION_KEY</code>로 주입한다고 가정합니다. 이 환경 변수 이름은 애플리케이션에서 정한 것이며 SDK 설정이 아닙니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.extensions.memory</span><span class="w"> </span><span class="kn">import</span> <span class="n">EncryptedSession</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
@@ -2051,10 +2051,10 @@
 </span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a>    <span class="n">ttl</span><span class="o">=</span><span class="mi">600</span><span class="p">,</span>
 </span><span id="__span-3-10"><a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>키를 비밀로 유지하고 암호화된 세션 데이터베이스와 분리해서 보관하세요. 다시 시작한 후 기존 데이터를 읽으려면 동일한 마스터 키와 동일한 <code>session_id</code> 값을 사용하세요. 시작 시 대체 키를 새로 생성하면 애플리케이션에서 기존 레코드를 복호화할 수 없습니다. <code>encryption_key</code> 값을 변경해도 저장된 레코드는 다시 암호화되지 않습니다. 기존 레코드에는 여전히 원래 키가 필요하며 TTL도 계속 적용됩니다.</p>
-<p><code>EncryptedSession</code> 기능은 하위 호환성을 위해 raw 문자열도 계속 허용합니다. 이를 허용한다고 해서 비밀번호나 엔트로피가 낮은 다른 비밀 값을 사용하도록 권장하는 것은 아닙니다. SDK는 세션별 키 파생에 HKDF를 사용하며, 비밀번호를 강화하는 용도로 사용하지 않습니다. 세션 ID 솔트는 세션 키를 분리하지만 비밀 엔트로피를 추가하지 않습니다. 아래의 <a href="#key-derivation">키 파생</a>을 참고하세요.</p>
-<h3 id="ttl-time-to-live">TTL (유효 기간)</h3>
-<p>암호화된 항목이 유효한 기간을 설정합니다. 다음 스니펫에서는 위에서 로드한 <code>encryption_key</code> 값을 재사용합니다.</p>
+<p>키를 비밀로 유지하고 암호화된 세션 데이터베이스와 별도로 보관하세요. 재시작 후 기존 데이터를 읽으려면 같은 마스터 키와 같은 <code>session_id</code>를 사용하세요. 시작할 때 새 키를 생성하면 애플리케이션이 기존 레코드를 복호화할 수 없습니다. <code>encryption_key</code>을 변경해도 저장된 레코드는 다시 암호화되지 않습니다. 기존 레코드에는 여전히 원래 키가 필요하며 기존 TTL도 계속 적용됩니다.</p>
+<p><code>EncryptedSession</code>은 하위 호환성을 위해 가공되지 않은 문자열도 계속 허용합니다. 그렇다고 비밀번호나 기타 저엔트로피 시크릿을 사용해도 된다는 뜻은 아닙니다. SDK는 비밀번호 강화가 아니라 세션별 키 파생에 HKDF를 사용합니다. 솔트로 쓰이는 세션 ID는 세션별 키를 구분하지만 비밀 엔트로피를 추가하지는 않습니다. 아래 <a href="#key-derivation">키 파생</a>을 참조하세요.</p>
+<h3 id="ttl-time-to-live">TTL(유효 기간)</h3>
+<p>암호화된 항목이 유효한 기간을 설정하세요. 다음 코드에서는 위에서 불러온 <code>encryption_key</code>을 재사용합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="c1"># Items expire after 1 hour</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">session</span> <span class="o">=</span> <span class="n">EncryptedSession</span><span class="p">(</span>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>    <span class="n">session_id</span><span class="o">=</span><span class="s2">&quot;user-123&quot;</span><span class="p">,</span>
@@ -2071,7 +2071,7 @@
 </span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a>    <span class="n">ttl</span><span class="o">=</span><span class="mi">86400</span><span class="p">,</span>  <span class="c1"># 24 hours in seconds</span>
 </span><span id="__span-4-15"><a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="p">)</span>
 </span></code></pre></div>
-<h2 id="usage-with-different-session-types">다양한 세션 유형에서의 사용</h2>
+<h2 id="usage-with-different-session-types">세션 유형별 사용법</h2>
 <h3 id="with-sqlite-sessions">SQLite 세션 사용</h3>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">SQLiteSession</span>
@@ -2088,7 +2088,7 @@
 </span><span id="__span-5-13"><a id="__codelineno-5-13" name="__codelineno-5-13" href="#__codelineno-5-13"></a><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="with-sqlalchemy-sessions">SQLAlchemy 세션 사용</h3>
-<p>아래 PostgreSQL 예제를 사용하려면 <code>encrypt</code> 및 <code>sqlalchemy</code> extras를 설치하세요. <code>sqlalchemy</code> extra에는 <code>postgresql+asyncpg://</code> URL에서 사용하는 <code>asyncpg</code> 드라이버가 포함되어 있습니다.</p>
+<p>아래 PostgreSQL 예제를 실행하려면 <code>encrypt</code> 및 <code>sqlalchemy</code> extras를 설치하세요. <code>sqlalchemy</code> extra에는 <code>postgresql+asyncpg://</code> URL에서 사용하는 <code>asyncpg</code> 드라이버가 포함되어 있습니다.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a>pip<span class="w"> </span>install<span class="w"> </span><span class="s1">&#39;openai-agents[encrypt,sqlalchemy]&#39;</span>
 </span></code></pre></div>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">os</span>
@@ -2106,36 +2106,42 @@
 </span><span id="__span-7-13"><a id="__codelineno-7-13" name="__codelineno-7-13" href="#__codelineno-7-13"></a>    <span class="n">session_id</span><span class="o">=</span><span class="s2">&quot;user-123&quot;</span><span class="p">,</span> <span class="n">underlying_session</span><span class="o">=</span><span class="n">underlying</span><span class="p">,</span> <span class="n">encryption_key</span><span class="o">=</span><span class="n">encryption_key</span>
 </span><span id="__span-7-14"><a id="__codelineno-7-14" name="__codelineno-7-14" href="#__codelineno-7-14"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>애플리케이션은 <code>SQLAlchemySession.from_url()</code> 호출로 생성된 엔진을 폐기할 책임이 있습니다. 해당 엔진을 사용하는 모든 <code>SQLAlchemySession</code> 인스턴스가 더 이상 필요하지 않으면 실행이 실패한 경우에도 애플리케이션의 정리 경로에서 <code>await underlying.engine.dispose()</code> 호출을 수행하세요.</p>
+<p><code>SQLAlchemySession.from_url()</code>로 생성한 엔진을 정리하는 것은 애플리케이션의 책임입니다. 해당 엔진을 사용하는 모든 <code>SQLAlchemySession</code> 인스턴스가 더 이상 필요하지 않으면, 실행이 실패하더라도 애플리케이션의 정리 경로에서 <code>await underlying.engine.dispose()</code>을 호출하세요.</p>
 <div class="admonition warning">
 <p class="admonition-title">고급 세션 기능</p>
-<p><code>AdvancedSQLiteSession</code> 같은 고급 세션 구현과 함께 <code>EncryptedSession</code> 기능을 사용할 때는 다음 사항에 유의하세요.</p>
+<p><code>EncryptedSession</code>을 <code>AdvancedSQLiteSession</code>과 같은 고급 세션 구현과 함께 사용할 때는 다음 사항에 유의하세요.</p>
 <ul>
-<li>메시지 콘텐츠가 암호화되므로 <code>find_turns_by_content()</code> 같은 메서드는 효과적으로 작동하지 않습니다</li>
-<li>콘텐츠 기반 검색은 암호화된 데이터를 대상으로 수행되므로 효율성이 제한됩니다</li>
+<li>메시지 내용이 암호화되어 <code>find_turns_by_content()</code> 같은 메서드가 제대로 작동하지 않습니다.</li>
+<li>내용 기반 검색은 암호화된 데이터를 대상으로 하므로 검색 효과가 제한됩니다.</li>
 </ul>
 </div>
 <h2 id="key-derivation">키 파생</h2>
-<p>EncryptedSession은 HKDF(HMAC 기반 키 파생 함수)를 사용하여 세션별로 고유한 암호화 키를 파생합니다.</p>
+<p>EncryptedSession은 HKDF(HMAC 기반 키 파생 함수)를 사용하여 세션마다 고유한 암호화 키를 파생합니다.</p>
 <ul>
 <li><strong>마스터 키</strong>: 사용자가 제공한 암호화 키</li>
 <li><strong>세션 솔트</strong>: 세션 ID</li>
-<li><strong>정보 문자열</strong>: <code>"agents.session-store.hkdf.v1"</code></li>
+<li><strong>info 문자열</strong>: <code>"agents.session-store.hkdf.v1"</code></li>
 <li><strong>출력</strong>: 32바이트 Fernet 키</li>
 </ul>
-<p>엔트로피가 높은 마스터 키를 사용하면 서로 다른 세션 ID에서 서로 다른 키가 파생됩니다. 동일한 마스터 키와 세션 ID를 재사용하면 동일한 키가 파생되므로, 애플리케이션에서 이전에 저장된 만료되지 않은 항목을 복호화할 수 있습니다.</p>
-<p>HKDF를 사용하더라도 취약한 마스터 키가 비밀번호 추측 공격에 강해지지는 않습니다. 세션 ID는 비밀이 아닌 솔트이며, 추가적인 비밀 키 자료가 아닙니다. 키 파생과 비밀번호 강화의 차이점은 <a href="https://cryptography.io/en/latest/hazmat/primitives/key-derivation-functions/#hkdf">cryptography HKDF 문서</a>를 참고하세요.</p>
+<p>고엔트로피 마스터 키를 사용하면 세션 ID마다 서로 다른 파생 키가 생성됩니다. 같은 마스터 키와 세션 ID를 재사용하면 동일한 키가 파생되므로 애플리케이션이 이전에 저장한 항목 중 아직 만료되지 않은 항목을 복호화할 수 있습니다.</p>
+<p>HKDF를 사용하더라도 약한 마스터 키가 비밀번호 추측 공격에 강해지지는 않습니다. 세션 ID는 비밀이 아닌 솔트이며, 추가적인 비밀 키 재료가 아닙니다. 키 파생과 비밀번호 강화의 차이는 <a href="https://cryptography.io/en/latest/hazmat/primitives/key-derivation-functions/#hkdf">cryptography HKDF 문서</a>를 참조하세요.</p>
 <h2 id="automatic-expiration">자동 만료</h2>
-<p>항목이 TTL을 초과하면 조회 중에 자동으로 건너뜁니다.</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="c1"># Items older than TTL are silently ignored</span>
-</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="n">items</span> <span class="o">=</span> <span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">get_items</span><span class="p">()</span>  <span class="c1"># Only returns non-expired items</span>
-</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
-</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a><span class="c1"># Expired items don&#39;t affect session behavior</span>
-</span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Continue conversation&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">)</span>
+<p>각 항목은 개별적으로 만료됩니다. <code>session.get_items()</code>은 만료된 항목을 건너뛰지만 기본 저장소에서 삭제하지는 않습니다.</p>
+<p>승인을 기다리느라 실행이 일시 중지되면 함수 호출이 그 결과보다 먼저 만료될 수 있습니다. 그러면 다음 실행에서 호출 없이 결과만 전송될 수 있으며, Responses API가 HTTP 400으로 요청을 거부할 수 있습니다. 도구는 이미 실행되었을 수 있으므로 작업을 재시도하기 전에 결과를 확인하세요.</p>
+<p>앱에서 <a href="../#limiting-retrieved-history">전송할 기록을 제한</a>할 수 있다면 새로 실행할 때마다 항목 수 제한을 양수로 설정하세요. 기본 기록 처리 방식에서는 러너가 해당 기록에 일치하는 호출이 없는 함수 결과를 제외합니다. 이 예제는 열려 있는 암호화된 <code>session</code>에서 아직 만료되지 않은 항목을 최대 20개 사용합니다.</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">RunConfig</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SessionSettings</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
+</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>    <span class="n">agent</span><span class="p">,</span>
+</span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a>    <span class="s2">&quot;Continue the conversation&quot;</span><span class="p">,</span>
+</span><span id="__span-8-6"><a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a>    <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">,</span>
+</span><span id="__span-8-7"><a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a>    <span class="n">run_config</span><span class="o">=</span><span class="n">RunConfig</span><span class="p">(</span><span class="n">session_settings</span><span class="o">=</span><span class="n">SessionSettings</span><span class="p">(</span><span class="n">limit</span><span class="o">=</span><span class="mi">20</span><span class="p">)),</span>
+</span><span id="__span-8-8"><a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a><span class="p">)</span>
 </span></code></pre></div>
+<p>항목 수를 제한하면 턴의 일부만 포함되거나 이전 맥락이 누락될 수 있습니다. <code>session_input_callback</code>을 설정하면 러너는 이 검사를 건너뜁니다. 일치하는 호출이 없는 결과를 어떻게 처리할지는 콜백에서 결정해야 합니다.</p>
 <h2 id="api-reference">API 레퍼런스</h2>
 <ul>
-<li><a class="autorefs autorefs-internal" href="../../../ref/extensions/memory/encrypt_session/#agents.extensions.memory.encrypt_session.EncryptedSession"><code>EncryptedSession</code></a> - 주요 클래스</li>
+<li><a class="autorefs autorefs-internal" href="../../../ref/extensions/memory/encrypt_session/#agents.extensions.memory.encrypt_session.EncryptedSession"><code>EncryptedSession</code></a> - 기본 클래스</li>
 <li><a class="autorefs autorefs-internal" title="Session" href="../../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a> - 기본 세션 프로토콜</li>
 </ul>
 

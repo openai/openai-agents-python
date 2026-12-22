@@ -833,7 +833,7 @@
   <span class="md-ellipsis">
     
   
-    管道与工作流
+    流水线与工作流
   
 
     
@@ -1093,7 +1093,7 @@
   <span class="md-ellipsis">
     
   
-    结果
+    运行结果
   
 
     
@@ -1514,7 +1514,7 @@
   <span class="md-ellipsis">
     
   
-    发布流程/变更日志
+    发布流程与变更日志
   
 
     
@@ -1565,7 +1565,7 @@
   <a href="#decision-guide" class="md-nav__link">
     <span class="md-ellipsis">
       
-        选择指南
+        选型指南
       
     </span>
   </a>
@@ -1576,19 +1576,30 @@
   <a href="#server-side-websocket-is-the-default-python-path" class="md-nav__link">
     <span class="md-ellipsis">
       
-        默认的 Python 路径：服务器端 WebSocket
+        默认的 Python 传输方式：服务端 WebSocket
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="默认的 Python 路径：服务器端 WebSocket">
+    <nav class="md-nav" aria-label="默认的 Python 传输方式：服务端 WebSocket">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#complete-tool-calls-in-a-custom-model" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        自定义模型中的工具调用完成机制
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#low-level-websocket-tuning" class="md-nav__link">
     <span class="md-ellipsis">
       
-        底层 WebSocket 调优
+        WebSocket 底层连接调优
       
     </span>
   </a>
@@ -1604,7 +1615,7 @@
   <a href="#sip-attach-is-the-telephony-path" class="md-nav__link">
     <span class="md-ellipsis">
       
-        电话通信路径：SIP 接入
+        电话接入方式：SIP
       
     </span>
   </a>
@@ -1615,7 +1626,7 @@
   <a href="#browser-webrtc-is-outside-this-sdk" class="md-nav__link">
     <span class="md-ellipsis">
       
-        SDK 范围之外的浏览器 WebRTC
+        浏览器 WebRTC：不在此 SDK 的支持范围内
       
     </span>
   </a>
@@ -1662,17 +1673,17 @@
 
 
 <h1 id="_1">实时传输</h1>
-<p>使用本页面确定如何将实时智能体集成到 Python 应用程序中。</p>
+<p>本页帮助你确定如何在 Python 应用中集成实时智能体。</p>
 <div class="admonition note">
-<p class="admonition-title">Python SDK 边界</p>
-<p>Python SDK <strong>不</strong>包含浏览器 WebRTC 传输。本页面仅介绍 Python SDK 的传输选择：服务器端 WebSocket 和 SIP 接入流程。浏览器 WebRTC 属于独立的平台主题，相关内容请参阅官方 <a href="https://developers.openai.com/api/docs/guides/realtime-webrtc/">Realtime API 与 WebRTC</a>指南。</p>
+<p class="admonition-title">Python SDK 的适用范围</p>
+<p>Python SDK <strong>不包含</strong>浏览器 WebRTC 传输支持。本页仅介绍 Python SDK 的传输选项：服务端 WebSocket 和 SIP 接入流程。浏览器 WebRTC 属于独立的平台主题，请参阅官方<a href="https://developers.openai.com/api/docs/guides/realtime-webrtc/">通过 WebRTC 使用Realtime API</a>指南。</p>
 </div>
-<h2 id="decision-guide">选择指南</h2>
+<h2 id="decision-guide">选型指南</h2>
 <table>
 <thead>
 <tr>
 <th>目标</th>
-<th>入门资源</th>
+<th>从这里开始</th>
 <th>原因</th>
 </tr>
 </thead>
@@ -1680,38 +1691,51 @@
 <tr>
 <td>构建由服务器管理的实时应用</td>
 <td><a href="../quickstart/">快速入门</a></td>
-<td>默认的 Python 路径是由 <code>RealtimeRunner</code> 管理的服务器端 WebSocket 会话。</td>
+<td>Python 的默认方案是使用由 <code>RealtimeRunner</code> 管理的服务端 WebSocket 会话。</td>
 </tr>
 <tr>
-<td>了解应选择的传输方式和部署形态</td>
-<td>本页面</td>
-<td>在确定传输方式或部署形态之前，请先阅读本页面。</td>
+<td>了解如何选择传输方式和部署架构</td>
+<td>本页</td>
+<td>在确定传输方式或部署架构之前，请先阅读本页。</td>
 </tr>
 <tr>
 <td>将智能体接入电话或 SIP 通话</td>
-<td><a href="../guide/">实时指南</a>和 <a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip"><code>examples/realtime/twilio_sip</code></a></td>
-<td>该仓库提供了由 <code>call_id</code> 驱动的 SIP 接入流程。</td>
+<td><a href="../guide/">实时指南</a>和<a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip"><code>examples/realtime/twilio_sip</code></a></td>
+<td>此仓库提供了一个由 <code>call_id</code> 驱动的 SIP 接入流程。</td>
 </tr>
 </tbody>
 </table>
-<h2 id="server-side-websocket-is-the-default-python-path">默认的 Python 路径：服务器端 WebSocket</h2>
-<p>除非传入自定义 <code>RealtimeModel</code>，否则 <code>RealtimeRunner</code> 会使用 <code>OpenAIRealtimeWebSocketModel</code>。</p>
-<p>这意味着标准 Python 拓扑如下：</p>
+<h2 id="server-side-websocket-is-the-default-python-path">默认的 Python 传输方式：服务端 WebSocket</h2>
+<p>除非你传入自定义的 <code>RealtimeModel</code>，否则 <code>RealtimeRunner</code> 会使用 <code>OpenAIRealtimeWebSocketModel</code>。</p>
+<p>因此，标准的 Python 架构如下：</p>
 <ol>
-<li>您的 Python 服务创建一个 <code>RealtimeRunner</code>。</li>
+<li>你的 Python 服务创建一个 <code>RealtimeRunner</code>。</li>
 <li><code>await runner.run()</code> 返回一个 <code>RealtimeSession</code>。</li>
-<li>将 <code>RealtimeSession</code> 作为异步上下文管理器进入，然后发送文本、结构化消息或音频。</li>
-<li>消费 <code>RealtimeSessionEvent</code> 项，并将音频或转录文本转发到您的应用程序。</li>
+<li>将 <code>RealtimeSession</code> 用作异步上下文管理器，进入上下文后发送文本、结构化消息或音频。</li>
+<li>处理 <code>RealtimeSessionEvent</code> 条目，并将音频或转录文本转发给你的应用。</li>
 </ol>
-<p>核心演示应用、CLI 示例和 Twilio Media Streams 示例均使用此拓扑：</p>
+<p>主演示应用、CLI 代码示例和 Twilio Media Streams 代码示例均采用此架构：</p>
 <ul>
 <li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/app"><code>examples/realtime/app</code></a></li>
 <li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/cli"><code>examples/realtime/cli</code></a></li>
 <li><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio"><code>examples/realtime/twilio</code></a></li>
 </ul>
-<p>当您的服务器负责音频管线、工具执行、审批流程和历史记录处理时，请使用此路径。</p>
-<h3 id="low-level-websocket-tuning">底层 WebSocket 调优</h3>
-<p>需要调优底层服务器端 WebSocket 连接时，请将 <code>transport_config</code> 传递给 <code>OpenAIRealtimeWebSocketModel</code>：</p>
+<p>如果你的服务器负责管理音频处理流程、工具执行、审批流程和历史记录，请采用此方案。</p>
+<h3 id="complete-tool-calls-in-a-custom-model">自定义模型中的工具调用完成机制</h3>
+<p>如果你的自定义模型使用 <code>OpenAIRealtimeWebSocketModel</code> 发送工具输出，请在发出<a class="autorefs autorefs-internal" title="RealtimeModelToolCallEvent
+
+
+  
+      dataclass
+  " href="../../../ref/realtime/model_events/#agents.realtime.model_events.RealtimeModelToolCallEvent"><code>RealtimeModelToolCallEvent</code></a>时设置两个 ID。</p>
+<ul>
+<li>将 <code>id</code> 设为 <code>item_id</code> 的值；该值来自你之前在 <code>RealtimeModelItemUpdatedEvent</code> 中发出的 <code>in_progress</code> 工具调用。<code>RealtimeSession</code> 使用此条目 ID，将待完成的条目替换为包含输出的已完成条目。你可以在 <code>history_updated</code> 事件中看到结果。</li>
+<li>将 <code>call_id</code> 设为函数调用 ID。WebSocket 模型会在 <code>function_call_output</code> 条目中将此值作为 <code>call_id</code> 发送。</li>
+</ul>
+<p>如果你的网关对这两种用途使用同一个 ID，请将两个字段设为同一个值。如果省略 <code>id</code>，即使模型已发送输出，原条目也可能仍处于 <code>in_progress</code> 状态。这既适用于自动执行的调用，也适用于手动批准的调用。</p>
+<p>如果自定义的 <code>RealtimeModel</code> 自行管理历史记录更新，并单独跟踪待完成的条目，则可以省略 <code>id</code>。要更新会话历史记录，请发出具有相同 <code>item_id</code> 的已完成条目。</p>
+<h3 id="low-level-websocket-tuning">WebSocket 底层连接调优</h3>
+<p>如果需要调整底层服务端 WebSocket 连接，请将 <code>transport_config</code> 传给 <code>OpenAIRealtimeWebSocketModel</code>：</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.realtime</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>    <span class="n">OpenAIRealtimeWebSocketModel</span><span class="p">,</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>    <span class="n">RealtimeAgent</span><span class="p">,</span>
@@ -1729,44 +1753,44 @@
 </span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a><span class="p">)</span>
 </span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="n">runner</span> <span class="o">=</span> <span class="n">RealtimeRunner</span><span class="p">(</span><span class="n">starting_agent</span><span class="o">=</span><span class="n">agent</span><span class="p">,</span> <span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">)</span>
 </span></code></pre></div>
-<p>支持的选项包括：</p>
+<p>支持以下选项：</p>
 <ul>
-<li><code>ping_interval</code>：客户端保活 ping 之间的秒数。设置为 <code>None</code> 可禁用 ping。</li>
-<li><code>ping_timeout</code>：断开连接前等待 pong 的秒数。设置为 <code>None</code> 可容忍延迟的 pong，而不会触发心跳超时。</li>
-<li><code>handshake_timeout</code>：等待初始连接握手的秒数。</li>
-<li><code>max_size</code>：传入 WebSocket 消息的最大字节数。SDK 默认值为 <code>None</code>，即不限制传入消息的大小；如需限制每条消息的内存使用量，请设置明确的上限。</li>
+<li><code>ping_interval</code>：客户端发送保活 ping 的间隔（秒）。设为 <code>None</code> 可禁用 ping。</li>
+<li><code>ping_timeout</code>：断开连接前等待 pong 的时长（秒）。设为 <code>None</code> 可允许 pong 延迟返回，而不触发心跳超时。</li>
+<li><code>handshake_timeout</code>：等待初始连接握手完成的时长（秒）。</li>
+<li><code>max_size</code> 用于设置每条传入 WebSocket 消息的大小上限（字节）。默认值为 8 MiB。如果消息超出上限，客户端会关闭连接。将 <code>max_size</code> 设为 <code>None</code> 可取消此限制。</li>
 </ul>
-<p>这些设置配置的是客户端连接，而不是 Realtime API 会话。端点、身份验证、通话接入和播放设置仍应使用 <code>RealtimeModelConfig</code>。</p>
-<h2 id="sip-attach-is-the-telephony-path">电话通信路径：SIP 接入</h2>
-<p>对于本仓库中记录的电话通信流程，Python SDK 通过 <code>call_id</code> 接入现有的实时通话。</p>
-<p>此拓扑如下：</p>
+<p>这些设置用于配置客户端连接，而非Realtime API会话。端点、身份验证、通话接入和播放设置仍应通过 <code>RealtimeModelConfig</code> 配置。</p>
+<h2 id="sip-attach-is-the-telephony-path">电话接入方式：SIP</h2>
+<p>在此仓库所记录的电话接入流程中，Python SDK 通过 <code>call_id</code> 接入已有的实时通话。</p>
+<p>此架构的流程如下：</p>
 <ol>
-<li>OpenAI 向您的服务发送 Webhook，例如 <code>realtime.call.incoming</code>。</li>
-<li>您的服务通过 Realtime Calls API 接听通话。</li>
-<li>您的 Python 服务启动一个 <code>RealtimeRunner(..., model=OpenAIRealtimeSIPModel())</code>。</li>
-<li>会话通过 <code>model_config={"call_id": ...}</code> 建立连接，然后像其他实时会话一样处理事件。</li>
+<li>OpenAI向你的服务发送 Webhook，例如 <code>realtime.call.incoming</code>。</li>
+<li>你的服务通过 Realtime Calls API 接听通话。</li>
+<li>你的 Python 服务启动一个 <code>RealtimeRunner(..., model=OpenAIRealtimeSIPModel())</code>。</li>
+<li>会话使用 <code>model_config={"call_id": ...}</code> 建立连接，随后像其他实时会话一样处理事件。</li>
 </ol>
-<p><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip"><code>examples/realtime/twilio_sip</code></a> 展示了此拓扑。</p>
-<p>更广泛的 Realtime API 也会将 <code>call_id</code> 用于某些服务器端控制模式，但本仓库提供的接入示例使用的是 SIP。</p>
-<h2 id="browser-webrtc-is-outside-this-sdk">SDK 范围之外的浏览器 WebRTC</h2>
-<p>如果您的应用主要使用 Realtime WebRTC 浏览器客户端：</p>
+<p><a href="https://github.com/openai/openai-agents-python/tree/main/examples/realtime/twilio_sip"><code>examples/realtime/twilio_sip</code></a>展示了此架构。</p>
+<p>Realtime API还在某些服务端控制模式中使用 <code>call_id</code>，但此仓库随附的接入代码示例采用 SIP。</p>
+<h2 id="browser-webrtc-is-outside-this-sdk">浏览器 WebRTC：不在此 SDK 的支持范围内</h2>
+<p>如果你的应用以使用实时 WebRTC 的浏览器为主要客户端：</p>
 <ul>
-<li>请将其视为不在本仓库 Python SDK 文档的范围内。</li>
-<li>有关客户端流程和事件模型，请参阅官方 <a href="https://developers.openai.com/api/docs/guides/realtime-webrtc/">Realtime API 与 WebRTC</a>和<a href="https://developers.openai.com/api/docs/guides/realtime-conversations/">实时对话</a>文档。</li>
-<li>如果除浏览器 WebRTC 客户端外还需要旁路服务器连接，请参阅官方<a href="https://developers.openai.com/api/docs/guides/realtime-server-controls/">实时服务器端控制</a>指南。</li>
-<li>不要期望本仓库提供浏览器端 <code>RTCPeerConnection</code> 抽象或现成的浏览器 WebRTC 示例。</li>
+<li>此用法不在本仓库的 Python SDK 文档范围内。</li>
+<li>有关客户端流程和事件模型，请参阅官方的<a href="https://developers.openai.com/api/docs/guides/realtime-webrtc/">通过 WebRTC 使用Realtime API</a>和<a href="https://developers.openai.com/api/docs/guides/realtime-conversations/">实时对话</a>文档。</li>
+<li>如果除了浏览器 WebRTC 客户端之外，还需要建立服务端旁路连接，请参阅官方的<a href="https://developers.openai.com/api/docs/guides/realtime-server-controls/">实时服务端控制</a>指南。</li>
+<li>此仓库不提供浏览器端的 <code>RTCPeerConnection</code> 抽象，也不提供可直接使用的浏览器 WebRTC 代码示例。</li>
 </ul>
-<p>本仓库目前也未提供浏览器 WebRTC 与 Python 旁路连接结合使用的示例。</p>
+<p>此仓库目前也没有提供将浏览器 WebRTC 与 Python 旁路连接结合使用的代码示例。</p>
 <h2 id="custom-endpoints-and-attach-points">自定义端点和接入点</h2>
-<p><a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.model.RealtimeModelConfig"><code>RealtimeModelConfig</code></a> 中的传输配置接口允许您自定义默认传输行为：</p>
+<p><a class="autorefs autorefs-internal" href="../../../ref/realtime/config/#agents.realtime.model.RealtimeModelConfig"><code>RealtimeModelConfig</code></a> 中的传输配置选项可用于自定义默认传输行为：</p>
 <ul>
 <li><code>url</code>：覆盖 WebSocket 端点</li>
-<li><code>headers</code>：提供显式请求头，例如 Azure 身份验证请求头</li>
-<li><code>api_key</code>：直接传入 API 密钥，或通过回调传入</li>
-<li><code>call_id</code>：接入现有实时通话。本仓库记录的示例使用 SIP。</li>
-<li><code>playback_tracker</code>：报告实际播放进度，以便处理中断</li>
+<li><code>headers</code>：显式提供请求头，例如 Azure 身份验证请求头</li>
+<li><code>api_key</code>：直接或通过回调传入 API 密钥</li>
+<li><code>call_id</code>：接入已有的实时通话。此仓库文档中的代码示例采用 SIP。</li>
+<li><code>playback_tracker</code>：报告实际播放进度，以便处理打断</li>
 </ul>
-<p>选择拓扑后，请参阅<a href="../guide/">实时智能体指南</a>，了解详细的生命周期和功能接口。</p>
+<p>选定架构后，请参阅<a href="../guide/">实时智能体指南</a>，详细了解会话生命周期和支持的功能。</p>
 
 
 

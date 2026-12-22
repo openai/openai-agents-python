@@ -29,7 +29,7 @@
     
     
       
-        <title>リリースプロセス／変更履歴 - OpenAI Agents SDK</title>
+        <title>リリースプロセスと変更履歴 - OpenAI Agents SDK</title>
       
     
     
@@ -119,7 +119,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              リリースプロセス／変更履歴
+              リリースプロセスと変更履歴
             
           </span>
         </div>
@@ -1523,7 +1523,7 @@
   <span class="md-ellipsis">
     
   
-    リリースプロセス／変更履歴
+    リリースプロセスと変更履歴
   
 
     
@@ -1541,7 +1541,7 @@
   <span class="md-ellipsis">
     
   
-    リリースプロセス／変更履歴
+    リリースプロセスと変更履歴
   
 
     
@@ -1570,7 +1570,7 @@
   <a href="#minor-y-versions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        マイナー（Y）バージョン
+        マイナー (Y) バージョン
       
     </span>
   </a>
@@ -1581,7 +1581,7 @@
   <a href="#patch-z-versions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        パッチ（Z）バージョン
+        パッチ (Z) バージョン
       
     </span>
   </a>
@@ -1599,6 +1599,17 @@
   
     <nav class="md-nav" aria-label="破壊的変更の履歴">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#0280" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0.28.0
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#0220" class="md-nav__link">
@@ -1893,7 +1904,7 @@
   <a href="#minor-y-versions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        マイナー（Y）バージョン
+        マイナー (Y) バージョン
       
     </span>
   </a>
@@ -1904,7 +1915,7 @@
   <a href="#patch-z-versions" class="md-nav__link">
     <span class="md-ellipsis">
       
-        パッチ（Z）バージョン
+        パッチ (Z) バージョン
       
     </span>
   </a>
@@ -1922,6 +1933,17 @@
   
     <nav class="md-nav" aria-label="破壊的変更の履歴">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#0280" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        0.28.0
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#0220" class="md-nav__link">
@@ -2238,80 +2260,86 @@
   
 
 
-<h1 id="_1">リリースプロセス／変更履歴</h1>
-<p>このプロジェクトでは、<code>0.Y.Z</code> 形式を使用した、セマンティックバージョニングを一部変更した方式に従います。先頭の <code>0</code> は、SDK が現在も急速に進化していることを示します。各構成要素は次のように増分します。</p>
-<h2 id="minor-y-versions">マイナー（<code>Y</code>）バージョン</h2>
-<p>ベータと明記されていない公開インターフェースに <strong>破壊的変更</strong> が加えられる場合、マイナーバージョン <code>Y</code> を増分します。たとえば、<code>0.0.x</code> から <code>0.1.x</code> への変更には、破壊的変更が含まれる可能性があります。</p>
-<p>破壊的変更を避けたい場合は、プロジェクトで <code>0.0.x</code> バージョンに固定することをお勧めします。</p>
-<h2 id="patch-z-versions">パッチ（<code>Z</code>）バージョン</h2>
-<p>非破壊的変更では <code>Z</code> を増分します。</p>
+<h1 id="_1">リリースプロセスと変更履歴</h1>
+<p>このプロジェクトでは、セマンティックバージョニングを一部変更し、<code>0.Y.Z</code> 形式を採用しています。先頭の <code>0</code> は、SDK がまだ急速に進化していることを示します。各要素は、次のルールに従って繰り上げます。</p>
+<h2 id="minor-y-versions">マイナー (<code>Y</code>) バージョン</h2>
+<p>ベータと明記されていない公開インターフェースに <strong>破壊的変更</strong> がある場合は、マイナーバージョン <code>Y</code> を繰り上げます。たとえば、<code>0.0.x</code> から <code>0.1.x</code> への更新には破壊的変更が含まれる可能性があります。</p>
+<p>破壊的変更を避けたい場合は、プロジェクトの依存関係を <code>0.0.x</code> の範囲に固定することをお勧めします。</p>
+<h2 id="patch-z-versions">パッチ (<code>Z</code>) バージョン</h2>
+<p>互換性を損なわない変更では、<code>Z</code> を繰り上げます。</p>
 <ul>
 <li>バグ修正</li>
 <li>新機能</li>
-<li>非公開インターフェースへの変更</li>
+<li>非公開インターフェースの変更</li>
 <li>ベータ機能の更新</li>
 </ul>
 <h2 id="breaking-change-changelog">破壊的変更の履歴</h2>
-<h3 id="0220">0.22.0</h3>
-<p>バージョン 0.22.0 では、既存の複数の API に対する失敗処理とデータ分離が強化されました。明示的なクライアントを指定して <code>OpenAIProvider</code> を構築し、さらにプロバイダーへ <code>organization</code> または <code>project</code> を渡しているアプリケーションでは、重複するこれらの引数を削除する必要があります。</p>
-<p>主な変更点：</p>
+<h3 id="0280">0.28.0</h3>
 <ul>
-<li>エージェントレベルの出力ガードレールが、終端関数ツールによって直接生成された最終出力をブロックした場合、検証済みフィールドによって安全に再構築できる場合に限り、SDK は再実行可能な呼び出し／出力ペアを保持します。元の <code>function_call_output</code> ペイロードは、セッション履歴、<code>RunState</code>、およびストリーミングされた実行結果の状態において、固定テキスト <code>"Output withheld by an output guardrail."</code> に置き換えられます。また、ペイロードを含む現在のレスポンスのガードレールメタデータは、消去または置換されます。現在のレスポンスに推論やその他の未対応形式が含まれる場合、SDK は代わりに現在のレスポンスの接尾部分全体を破棄します。以前に受理されたターンとガードレールの結果は引き続き利用できます。<a href="../guardrails/#output-guardrails">出力ガードレール</a>を参照してください。</li>
-<li>非ストリーミングの OpenAI Responses 呼び出しでは、返されたレスポンスの終端ステータスが <code>failed</code> または <code>incomplete</code> の場合、既存のストリーミング終端イベント処理と同様に <code>ModelBehaviorError</code> が送出されるようになりました。これは、<code>OpenAIResponsesModel</code> と <code>AnyLLMModel</code> の Responses 経路に適用されます。<a href="../running_agents/#exceptions">例外</a>を参照してください。</li>
-<li><a class="autorefs autorefs-internal" title="OpenAIProvider" href="../../ref/models/openai_provider/#agents.models.openai_provider.OpenAIProvider"><code>OpenAIProvider</code></a> は、<code>openai_client</code> と <code>organization</code> または <code>project</code> を組み合わせた場合にも <code>UserError</code> を送出するようになりました。既存の <code>api_key</code>、<code>base_url</code>、<code>websocket_base_url</code> との競合に変更はありません。代わりに、明示的な <code>AsyncOpenAI</code> クライアントでこれらの値を設定してください。<a href="../config/#api-keys-and-clients">API キーとクライアント</a>を参照してください。</li>
-<li>各 <code>RunResult.to_state()</code> チェックポイントが、独立した使用量スナップショットを保持するようになりました。再開された実行結果はチェックポイントの合計値から始まり、元の実行結果や同階層のチェックポイントを変更することなく、それ自体のモデル呼び出しを加算します。ネストされた <code>Agent.as_tool()</code> の再開では、再開後の使用量が引き続きアクティブな外側の実行に集約されます。<a href="../usage/#usage-in-runstate-checkpoints">RunState チェックポイントでの使用量</a>を参照してください。</li>
-<li>エージェントの可視化では、<code>handoff(agent)</code> で登録された対象のツール、MCP サーバー、および後続のハンドオフが再帰的に展開されるようになりました。これは、エージェントの <code>handoffs</code> リスト内の直接的な <code>Agent</code> エントリと同じ動作です。<a href="../visualization/#generating-a-graph">グラフの生成</a>を参照してください。</li>
-<li><code>Agent.clone()</code> および <code>RealtimeAgent.clone()</code> の API ガイダンスでは、既存のシャローコピー動作を正確に説明するようになりました。オーバーライドされていないリスト属性は、同じリストオブジェクトのままです。クローンがコンテナーを独立して所有する必要がある場合は、新しいリストを渡してください。<a href="../agents/#cloningcopying-agents">エージェントのクローン／コピー</a>を参照してください。</li>
+<li>SDK では、Python パッケージ <code>openai</code> のバージョン <code>3.48.0</code> 以上、<code>4.0.0</code> 未満が必要になりました。</li>
+<li><a href="../voice/pipeline/#configure-openai-speech-models">音声パイプライン</a>では、音声合成に <code>gpt-realtime-2.1-mini</code> をデフォルトで使用するようになりました。アップグレード時は、音声と読み上げ速度の設定を確認してください。</li>
+<li><a href="../realtime/guide/#input-transcription-settings">Realtime セッション</a>では、入力音声の文字起こしに <code>gpt-live-transcribe</code> をデフォルトで使用するようになりました。</li>
+</ul>
+<h3 id="0220">0.22.0</h3>
+<p>バージョン 0.22.0 では、いくつかの既存 API で失敗時の処理とデータの分離が強化されています。明示的なクライアントを指定して <code>OpenAIProvider</code> を作成し、プロバイダーにも <code>organization</code> または <code>project</code> を渡しているアプリケーションでは、これらの重複した引数を削除する必要があります。</p>
+<p>主な変更点:</p>
+<ul>
+<li>エージェントレベルの出力ガードレールが、実行を終了させる関数ツールから直接生成された最終出力をブロックした場合、SDK は、検証済みフィールドから安全に再構築できる場合に限り、再生可能な呼び出しと出力のペアを保持します。セッション履歴、<code>RunState</code>、およびストリーミングされた実行結果の状態では、元の <code>function_call_output</code> ペイロードが固定テキスト <code>"Output withheld by an output guardrail."</code> に置き換えられます。また、ペイロードを含む現在のレスポンスのガードレールメタデータは、消去または置換されます。現在のレスポンスに推論やその他の未対応の形式が含まれる場合、SDK は現在のレスポンスに対応する末尾部分を丸ごと破棄します。それ以前に受け入れられたターンとガードレールの結果は引き続き利用できます。<a href="../guardrails/#output-guardrails">出力ガードレール</a>を参照してください。</li>
+<li>ストリーミングを使用しないOpenAI Responses の呼び出しでも、返されたレスポンスの終了ステータスが <code>failed</code> または <code>incomplete</code> の場合は、<code>ModelBehaviorError</code> が発生するようになりました。これにより、ストリーミング時の既存の終了イベント処理と動作が揃います。この変更は、<code>OpenAIResponsesModel</code> と <code>AnyLLMModel</code> の Responses 経路に適用されます。<a href="../running_agents/#exceptions">例外</a>を参照してください。</li>
+<li><a class="autorefs autorefs-internal" title="OpenAIProvider" href="../../ref/models/openai_provider/#agents.models.openai_provider.OpenAIProvider"><code>OpenAIProvider</code></a> は、<code>openai_client</code> を <code>organization</code> または <code>project</code> と併用した場合にも、<code>UserError</code> を発生させるようになりました。<code>api_key</code>、<code>base_url</code>、<code>websocket_base_url</code> との既存の競合条件に変更はありません。これらの値は、代わりに明示的に指定する <code>AsyncOpenAI</code> クライアントに設定してください。<a href="../config/#api-keys-and-clients">API キーとクライアント</a>を参照してください。</li>
+<li>各 <code>RunResult.to_state()</code> チェックポイントが、独立した使用量のスナップショットを保持するようになりました。再開後の実行結果は、チェックポイントの合計値を引き継いで自身のモデル呼び出し分を加算しますが、元の実行結果や同階層のチェックポイントは変更しません。ネストされた <code>Agent.as_tool()</code> の再開では、引き続き再開後の使用量が実行中の外側の実行に集計されます。<a href="../usage/#usage-in-runstate-checkpoints">RunState チェックポイントでの使用量</a>を参照してください。</li>
+<li>エージェントの可視化では、<code>handoff(agent)</code> で登録された対象についても、ツール、MCP サーバー、その先のハンドオフを再帰的に展開するようになりました。これは、エージェントの <code>handoffs</code> リストに直接登録された <code>Agent</code> の項目と同じ動作です。<a href="../visualization/#generating-a-graph">グラフの生成</a>を参照してください。</li>
+<li><code>Agent.clone()</code> と <code>RealtimeAgent.clone()</code> の API ガイドでは、従来のシャローコピーの動作をより正確に説明するようになりました。上書きしないリスト属性は、元と同じリストオブジェクトを参照します。複製先でコンテナーを独立して保持する必要がある場合は、新しいリストを渡してください。<a href="../agents/#cloningcopying-agents">エージェントのクローンとコピー</a>を参照してください。</li>
 </ul>
 <h3 id="0210">0.21.0</h3>
-<p>バージョン 0.21.0 では <code>openai</code> v3 が必須となり、Agents SDK の OpenAI HTTP 統合が HTTPX2 に移行されました。デフォルトの OpenAI クライアントを使用するアプリケーションではクライアント設定を変更する必要はありませんが、OpenAI HTTP レイヤーをカスタマイズしているアプリケーションでは、トランスポート関連コードの移行が必要になる場合があります。</p>
-<p>主な変更点：</p>
+<p>バージョン 0.21.0 では <code>openai</code> v3 が必要になり、Agents SDK のOpenAI HTTP 連携は HTTPX2 に移行します。デフォルトのOpenAIクライアントを使うアプリケーションでは、クライアントの設定を変更する必要はありません。ただし、OpenAIの HTTP レイヤーをカスタマイズしている場合は、トランスポートを扱うコードの移行が必要になることがあります。</p>
+<p>主な変更点:</p>
 <ul>
-<li>必須の OpenAI 依存関係は <code>openai&gt;=3.0.0,&lt;4</code> になりました。クリーンなコアインストールでは HTTPX2 が使用され、従来の <code>httpx</code> は直接依存関係としてインストールされなくなりました。</li>
-<li>デフォルトの OpenAI プロバイダー、音声プロバイダー、Responses WebSocket サポート、トレーシングエクスポーター、およびプロバイダーのリトライ正規化で HTTPX2 が使用されるようになりました。既存の Agents SDK の公開設定と実行時動作に変更はありません。</li>
-<li><code>AsyncOpenAI</code> に <code>http_client=</code> を渡すアプリケーションでは、カスタムクライアント、トランスポート、認証、イベントフック、モックトランスポート、タイムアウト値、URL、リクエスト、レスポンス、およびトランスポート例外処理を <code>httpx</code> から <code>httpx2</code> へ移行してください。OpenAI クライアントのデフォルト設定とカスタム HTTP オプションの両方が必要な場合は、OpenAI Python SDK の <code>DefaultAsyncHttpx2Client</code> を使用することを推奨します。<a href="../config/#custom-http-clients-with-openai-v3"><code>openai</code> v3 でのカスタム HTTP クライアント</a>を参照してください。</li>
-<li>Agents SDK は、従来の任意の HTTPX オブジェクトを HTTPX2 に変換しません。OpenAI Python SDK の一時的なレガシークライアント互換経路では、<code>httpx</code> を明示的にインストールする必要があり、移行のための橋渡しとして扱う必要があります。</li>
-<li>ローカル MCP の HTTP カスタマイズでは、引き続きインストール済みの MCP パッケージに従います。MCP Python SDK v1 は従来の <code>httpx</code> を提供して使用し、MCP Python SDK v2 は <code>httpx2</code> を使用します。通常の MCP 接続では、アプリケーションを変更する必要はありません。<a href="../mcp/#mcp-python-sdk-v1-and-v2">MCP Python SDK v1 および v2</a>を参照してください。</li>
-<li>公開されたプロバイダー非依存のテストユーティリティで、プロバイダーやプロセスへの依存なしに、エージェントモデル、サンドボックスセッション、Realtime セッション、および音声パイプラインのワークフローを扱えるようになりました。実際のプロバイダーアダプターまたは統合境界を維持すべき場合のレシピとガイダンスについては、<a href="../testing/">テスト</a>を参照してください。</li>
+<li>必須のOpenAI依存関係は <code>openai&gt;=3.0.0,&lt;4</code> になりました。コアパッケージを新規インストールすると HTTPX2 が使用され、従来の <code>httpx</code> は直接依存関係としてインストールされなくなります。</li>
+<li>デフォルトのOpenAIプロバイダー、音声プロバイダー、Responses の WebSocket サポート、トレーシングエクスポーター、およびプロバイダーのリトライ処理の正規化で HTTPX2 が使われるようになりました。Agents SDK の既存の公開設定と実行時の動作は変わりません。</li>
+<li><code>AsyncOpenAI</code> に <code>http_client=</code> を渡すアプリケーションでは、カスタムクライアント、トランスポート、認証、イベントフック、モックトランスポート、タイムアウト値、URL、リクエスト、レスポンス、およびトランスポート例外処理を <code>httpx</code> から <code>httpx2</code> に移行してください。OpenAIクライアントのデフォルト設定に独自の HTTP オプションを追加する場合は、OpenAI Python SDK の <code>DefaultAsyncHttpx2Client</code> を推奨します。<a href="../config/#custom-http-clients-with-openai-v3"><code>openai</code> v3 でのカスタム HTTP クライアント</a>を参照してください。</li>
+<li>Agents SDK は、任意の従来の HTTPX オブジェクトを HTTPX2 に変換しません。OpenAI Python SDK が提供する従来のクライアントとの一時的な互換機能を使うには、<code>httpx</code> を明示的にインストールする必要があります。この機能は移行期間中に限って使用してください。</li>
+<li>ローカルMCPの HTTP カスタマイズには、引き続きインストール済みのMCPパッケージの仕様が適用されます。MCP Python SDK v1 は従来の <code>httpx</code> を提供して使用しますが、MCP Python SDK v2 は <code>httpx2</code> を使用します。通常のMCP接続では、アプリケーションを変更する必要はありません。<a href="../mcp/#mcp-python-sdk-v1-and-v2">MCP Python SDK v1 と v2</a>を参照してください。</li>
+<li>プロバイダーに依存しない公開テストユーティリティで、エージェントのモデル、Sandbox セッション、Realtime セッション、音声パイプラインのワークフローを、プロバイダーやプロセスに依存せずテストできるようになりました。具体的な手順や、実際のプロバイダーアダプターや統合境界をテストに残すべき場合については、<a href="../testing/">テスト</a>を参照してください。</li>
 </ul>
 <h3 id="0200">0.20.0</h3>
-<p>バージョン 0.20.0 には、ローカル MCP HTTP トランスポートをカスタマイズするアプリケーションにとって破壊的となる可能性がある MCP 依存関係の移行が含まれます。また、エージェントまたは実行でモデルを明示的に選択しない場合に使用される SDK のデフォルトモデルも更新されました。</p>
-<p>主な変更点：</p>
+<p>バージョン 0.20.0 では、ローカルMCPの HTTP トランスポートをカスタマイズするアプリケーションにとって破壊的変更となり得る、MCP依存関係の移行が含まれています。また、エージェントや実行でモデルを明示的に指定しない場合に使われる SDK のデフォルトモデルも更新されます。</p>
+<p>主な変更点:</p>
 <ul>
-<li>SDK のデフォルトモデルは、<code>gpt-5.4-mini</code> から <code>gpt-5.6-luna</code> に変更されました。デフォルトの <code>reasoning.effort="none"</code> および <code>verbosity="low"</code> 設定に変更はありません。</li>
-<li>明示的なエージェントモデル、実行レベルのモデルオーバーライド、および <code>OPENAI_DEFAULT_MODEL</code> 環境変数は、引き続き SDK のデフォルトより優先されます。</li>
-<li>Realtime 入力文字起こし設定で、<code>gpt-transcribe</code>、<code>gpt-live-transcribe</code>、<code>gpt-realtime-whisper</code> が認識されるようになりました。低レイテンシーの <code>gpt-live-transcribe</code> セッションでは、ネストされた <code>audio.input.transcription</code> 設定で <code>prompt</code>、<code>keywords</code>、および複数の想定 <code>languages</code> を指定できます。この SDK が固定している OpenAI クライアントのバージョンでは、<code>delay</code> のレイテンシー／精度レベルは <code>gpt-realtime-whisper</code> でのみサポートされます。確定済みの音声ターン後の文字起こし、または検出言語の出力には、WebSocket 経由で <code>gpt-transcribe</code> を使用してください。<code>audio.input.turn_detection=None</code> を明示的に設定すると、自動ターン検出が無効になります。<a href="../realtime/guide/#input-transcription-settings">入力文字起こし設定</a>を参照してください。</li>
-<li>Agents SDK によって作成されるローカル MCP 接続では、<code>mcp&gt;=1.19.0,&lt;3</code> による v1 互換性を維持しながら、MCP Python SDK v2 がサポートされるようになりました。Agents SDK は通常の stdio、SSE、および Streamable HTTP 接続を自動的に適応させます。MCP v2 がインストールされている場合、これらの接続は <code>mcp.Client(mode="auto")</code> を使用してサポート対象の最新プロトコルを探索し、古いサーバーでは従来の <code>initialize</code> ハンドシェイクへフォールバックします。依存関係の解決で MCP v2 が選択された場合、カスタム <code>httpx.Auth</code> オブジェクトまたは <code>httpx.AsyncClient</code> ファクトリーを提供するアプリケーションでは、それらの値を <code>httpx2</code> に移行するか、v1 HTTP スタックを維持するために <code>mcp&lt;2</code> に固定する必要があります。<code>MCPServerStreamableHttp</code> の <code>params["ignore_initialized_notification_failure"] = True</code> オプションも引き続き v1 専用です。移行の詳細については、<a href="../mcp/#mcp-python-sdk-v1-and-v2">MCP Python SDK v1 および v2</a>を参照してください。</li>
-<li>サンドボックスのマウント検証では、サンドボックスまたはマウントヘルパーの副作用が発生する前に、安全でない認証情報の配置を拒否するようになりました。信頼済みアプリケーションでは、ストレージ機能テーブルを変更せずに、コンテナー内の正確なマウントパスに対するマウント範囲または広範な認証情報の公開を承認できます。これらの承認は実行時にのみ有効であり、シリアライズされたサンドボックス状態自体が認証情報への権限を付与することはありません。保護されたマウント境界では、SDK は新しい秘匿化済み例外を返します。元の例外が正確に認識された SDK サンドボックスエラーであり、承認済みの構造化フィールドが検証に合格した場合、置換後もそのサブタイプと検証済みの安全なフィールドが維持されます。認識された <code>MountConfigError</code> では、SDK が生成した安全な検証メッセージも維持できます。それ以外の場合、SDK は新しい汎用の秘匿化済みエラーを返します。プロバイダーによって制御されるメッセージや、その他の未承認のメッセージ、コマンドデータ、注記、コンテキスト、原因、および元のトレースバック状態は保持されません。<a href="../sandbox/clients/#mounts-and-remote-storage">マウントとリモートストレージ</a>および<a href="../sandbox/guide/#resume-from-session-state">セッション状態からの再開</a>を参照してください。</li>
-<li>リトライポリシーでは、安定した再実行安全性の情報を確認し、プロバイダーが安全でないと判断した非ストリーミングリクエストに対して <code>RetryDecision(approve_unsafe_replay=True)</code> を明示的に設定できます。この承認によって、中止、送出済みのストリーミング出力、または Programmatic Tool Calling などの別個のローカル副作用拒否を回避することはできません。<a href="../models/#runner-managed-retries">Runner が管理するリトライ</a>を参照してください。</li>
-<li>再開可能な <code>RunState</code> オブジェクトでは、次回のモデル呼び出し前に <code>add_input()</code> を使用して永続的なユーザー入力を準備できるようになりました。準備された入力はシリアライズ後も保持され、入力ガードレールを通過し、ローカルセッションおよびサーバー管理の会話全体で永続的な SDK 入力を 1 回生成します。安全でない再実行が明示的に承認されている場合、入力がプロバイダーへ再送信され、プロバイダー側の処理が繰り返される可能性があります。<a href="../results/#add-input-before-resuming">再開前の入力追加</a>を参照してください。</li>
-<li>実行時の信頼性修正により、ストリーミングと非ストリーミングの<a href="../guardrails/#output-guardrails">出力ガードレールのセッション永続化</a>が統一され、コピーおよび名前空間化の際に <code>FunctionTool</code> のサブクラスが維持されるようになりました。また、<a href="../models/#chat-completions-compatibility-options">未対応の Chat Completions 音声出力</a>では、空のストリームを暗黙的に完了する代わりに、明示的なエラーが送出されるようになりました。<code>OpenAIResponsesCompactionSession</code> ラッパーは、キャンセルが呼び出し元へ到達する前に、<a href="../sessions/#auto-compaction-can-block-streaming">コンパクション前の履歴復元</a>を試行して完了を待ちます。<a href="../voice/pipeline/#results"><code>VoicePipeline</code></a> のコンシューマーは、正常な実行後に文字起こしセッションのクローズが失敗した場合、その失敗を受け取るようになりました。一方、先に発生したターンの失敗は、後から発生したクローズの失敗より優先されます。<code>RunState</code> のラウンドトリップでは、ローカルシェル出力、承認済みのコンピューター安全性チェック、デフォルト値のツール出力フィールド、および辞書、リスト、タプルの走査中に検出された Pydantic モデルまたは dataclass の出力が維持されるようになりました。MCP 変換では、自由形式のオブジェクトスキーマと画像出力が維持され、音声ブロックやリソースブロックなど、その他の raw コンテンツブロックは有効な JSON テキストとしてシリアライズされます。<code>MCPServerManager</code> は、重複するライフサイクル操作を直列化し、接続とクリーンアップに有限のデフォルトタイムアウトを適用します。モデルの再実行では、出力項目を入力として使用する前に、サーバー所有の <code>created_by</code> メタデータが削除されます。</li>
+<li>SDK のデフォルトモデルが <code>gpt-5.4-mini</code> から <code>gpt-5.6-luna</code> に変わりました。<code>reasoning.effort="none"</code> と <code>verbosity="low"</code> のデフォルト設定は変わりません。</li>
+<li>エージェントで明示的に指定したモデル、実行単位のモデルの上書き、環境変数 <code>OPENAI_DEFAULT_MODEL</code> は、引き続き SDK のデフォルトより優先されます。</li>
+<li>Realtime の入力音声の文字起こし設定で、<code>gpt-transcribe</code>、<code>gpt-live-transcribe</code>、<code>gpt-realtime-whisper</code> が認識されるようになりました。低レイテンシーの <code>gpt-live-transcribe</code> セッションでは、ネストされた <code>audio.input.transcription</code> 設定で <code>prompt</code>、<code>keywords</code>、および複数の想定される <code>languages</code> を指定できます。この SDK が固定しているバージョンのOpenAIクライアントでは、レイテンシーと精度のレベル <code>delay</code> は <code>gpt-realtime-whisper</code> でのみサポートされます。確定済みの音声ターンの文字起こしや、検出された言語の出力には、WebSocket 経由で <code>gpt-transcribe</code> を使用してください。<code>audio.input.turn_detection=None</code> を設定すると、自動ターン検出が明示的に無効になります。<a href="../realtime/guide/#input-transcription-settings">入力音声の文字起こし設定</a>を参照してください。</li>
+<li>Agents SDK が作成するローカルMCP接続は、<code>mcp&gt;=1.19.0,&lt;3</code> による v1 互換性を維持しつつ、MCP Python SDK v2 に対応するようになりました。Agents SDK は、通常の stdio、SSE、Streamable HTTP 接続を自動的に適応させます。MCP v2 がインストールされている場合、これらの接続は <code>mcp.Client(mode="auto")</code> でサポートされている最新のプロトコルを探り、古いサーバーでは従来の <code>initialize</code> ハンドシェイクにフォールバックします。依存関係の解決でMCP v2 が選択された場合、カスタムの <code>httpx.Auth</code> オブジェクトや <code>httpx.AsyncClient</code> ファクトリーを渡すアプリケーションでは、これらの値を <code>httpx2</code> に移行するか、<code>mcp&lt;2</code> に固定して v1 の HTTP スタックを維持する必要があります。また、<code>MCPServerStreamableHttp</code> の <code>params["ignore_initialized_notification_failure"] = True</code> オプションは引き続き v1 専用です。移行の詳細は、<a href="../mcp/#mcp-python-sdk-v1-and-v2">MCP Python SDK v1 と v2</a>を参照してください。</li>
+<li>サンドボックスのマウント検証では、サンドボックスやマウントヘルパーによる副作用が発生する前に、安全でない認証情報の配置を拒否するようになりました。信頼されたアプリケーションは、ストレージの機能テーブルを変更せずに、コンテナー内の特定のマウントパスについて、認証情報の公開範囲がマウントに限定される場合も、より広範に及ぶ場合も、その公開を承認できます。この承認は実行時にのみ有効であり、シリアライズされたサンドボックス状態だけで認証情報を使用する権限が付与されることはありません。保護対象のマウント境界では、SDK は機密情報を除いた新しい例外を返します。元の例外の型が SDK の認識するサンドボックスエラーの型と完全に一致し、許可された構造化フィールドが検証を通過した場合、置換後の例外には同じサブタイプと、安全性を確認済みのフィールドが保持されます。認識対象の <code>MountConfigError</code> では、SDK が生成した安全な検証メッセージも保持されることがあります。それ以外の場合、SDK は機密情報を除いた新しい汎用エラーを返します。プロバイダーが制御するメッセージやその他の未承認のメッセージ、コマンドデータ、注記、コンテキスト、原因、元のトレースバックの状態は保持されません。<a href="../sandbox/clients/#mounts-and-remote-storage">マウントとリモートストレージ</a>および<a href="../sandbox/guide/#resume-from-session-state">セッション状態からの再開</a>を参照してください。</li>
+<li>リトライポリシーでは、再送の安全性に関する安定した情報を確認し、プロバイダーが安全でないと判定した非ストリーミングリクエストに対して <code>RetryDecision(approve_unsafe_replay=True)</code> を明示的に設定できるようになりました。この承認によって、中止済みであること、ストリーミング出力がすでに送出されていること、またはプログラムによるツール呼び出しなどでローカルの副作用を理由に再送が別途禁止されていることによる制約が解除されるわけではありません。<a href="../models/#runner-managed-retries">Runner が管理するリトライ</a>を参照してください。</li>
+<li>再開可能な <code>RunState</code> オブジェクトでは、次のモデル呼び出しの前に <code>add_input()</code> を使って、永続化するユーザー入力を事前に登録できるようになりました。登録した入力はシリアライズ後も保持され、入力ガードレールのチェックを受け、ローカルセッションとサーバー管理の会話のいずれでも SDK の入力として一度だけ永続的に記録されます。ただし、安全でない再送を明示的に承認した場合は、入力がプロバイダーに再送され、プロバイダー側の処理が繰り返されることがあります。<a href="../results/#add-input-before-resuming">再開前の入力の追加</a>を参照してください。</li>
+<li>実行時の信頼性に関する修正により、ストリーミングの有無にかかわらず<a href="../guardrails/#output-guardrails">出力ガードレール適用時のセッション保存</a>の動作が揃い、コピーや名前空間の適用時に <code>FunctionTool</code> のサブクラスが保持されるようになりました。また、<a href="../models/#chat-completions-compatibility-options">未対応の Chat Completions 音声出力</a>では、空のストリームを何も通知せずに完了するのではなく、明示的にエラーを発生させるようになりました。<code>OpenAIResponsesCompactionSession</code> ラッパーは、キャンセルが呼び出し元に伝わる前に<a href="../sessions/#auto-compaction-can-block-streaming">圧縮前の履歴の復元</a>を試み、その完了を待ちます。<a href="../voice/pipeline/#results"><code>VoicePipeline</code></a> の利用側には、実行自体が正常に完了した場合に文字起こしセッションの終了処理の失敗が伝わるようになりました。一方、それ以前にターンが失敗していた場合は、その失敗が後続の終了処理の失敗よりも優先されます。<code>RunState</code> の往復変換では、ローカルシェルの出力、確認済みのコンピューター操作の安全性チェック、デフォルト値を持つツール出力フィールド、および辞書、リスト、タプルの走査中に見つかった Pydantic モデルやデータクラスの出力が保持されるようになりました。MCP変換では、自由形式のオブジェクトスキーマと画像出力を保持し、音声やリソースのブロックなど、その他の未加工のコンテンツブロックは有効な JSON テキストにシリアライズします。<code>MCPServerManager</code> は、重複するライフサイクル操作を順次実行し、接続とクリーンアップに有限のデフォルトタイムアウトを適用します。モデル呼び出しの再生時には、出力項目を入力として再利用する前に、サーバーが管理する <code>created_by</code> メタデータが削除されます。</li>
 </ul>
 <h3 id="0190">0.19.0</h3>
-<p>このマイナーリリースでは、破壊的変更は導入されて <strong>いません</strong>。マイナーバージョンの増分は、OpenAI Responses の重要な新機能領域である Programmatic Tool Calling を反映したものです。</p>
-<p>主な変更点：</p>
+<p>このマイナーリリースには、破壊的変更は <strong>含まれません</strong>。マイナーバージョンの繰り上げは、OpenAI Responses の主要な新機能であるプログラムによるツール呼び出しの追加に伴うものです。</p>
+<p>主な変更点:</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="ProgrammaticToolCallingTool
 
 
   
       dataclass
-  " href="../../ref/tool/#agents.tool.ProgrammaticToolCallingTool"><code>ProgrammaticToolCallingTool</code></a> が追加されました。これにより、対応する OpenAI Responses モデルは JavaScript を生成し、Programmatic Tool Calling の対象となるツールを連携させることができます。ツール単位の <code>allowed_callers</code>、<code>FunctionTool</code> インスタンスからの structured outputs、Runner のストリーミング、ガードレール、承認、セッション、および <code>RunState</code> との統合をサポートします。設定と制約については、<a href="../tools/#programmatic-tool-calling">Programmatic Tool Calling</a>を参照してください。</li>
-<li>公開 <code>agents.decorators</code> モジュール、および既存のガードレールデコレーターとともに、既存の <code>@function_tool</code> デコレーターの短い別名として <code>@tool</code> が追加されました。<code>FunctionTool</code> インスタンスでは、非同期呼び出し可能オブジェクトもサポートされるようになりました。</li>
-<li>SDK 設定では、エージェント、実行、モデル、セッション、サンドボックス、音声パイプラインの全体で、型付き設定オブジェクトまたは辞書のいずれかを一貫して受け入れるようになり、不明な設定も検証されます。</li>
-<li>モデル、ツール、MCP、Realtime、セッション、サンドボックス、およびトレーシング全体のエラーと診断ログが強化され、有用なデバッグコンテキストを維持しながら、raw の機密ペイロードが公開されないようになりました。</li>
-<li>AnyLLM、LiteLLM、および Chat Completions の互換性が向上し、モデルのリトライ間でセッション履歴が維持されるようになりました。また、レスポンス開始前に発生した WebSocket の過負荷に関するプロバイダーのリトライガイダンスが追加され、オプトインした Runner のリトライポリシーで、許可されている場合に失敗した試行を再実行できるようになりました。</li>
-<li><code>VercelCloudBucketMountStrategy</code> を通じて、<a href="../sandbox/clients/#mounts-and-remote-storage">Vercel サンドボックスの作成時にのみ設定できる S3 マウント</a>が追加されました。マウントされたセッションでは、バケットの内容がワークスペースの永続化から除外され、動的なマウント変更やセッション再開は意図的にサポートされません。</li>
+  " href="../../ref/tool/#agents.tool.ProgrammaticToolCallingTool"><code>ProgrammaticToolCallingTool</code></a> を追加しました。対応するOpenAI Responses モデルは、JavaScript を生成し、プログラムによる呼び出しに対応したツールを連携させることができます。ツールごとの <code>allowed_callers</code>、<code>FunctionTool</code> インスタンスからの structured outputs、および Runner のストリーミング、ガードレール、承認、セッション、<code>RunState</code> との統合をサポートします。設定方法と制約については、<a href="../tools/#programmatic-tool-calling">プログラムによるツール呼び出し</a>を参照してください。</li>
+<li>公開モジュール <code>agents.decorators</code> を追加し、既存のガードレールデコレーターに加え、既存の <code>@function_tool</code> デコレーターの短い別名として <code>@tool</code> を追加しました。<code>FunctionTool</code> インスタンスは、非同期の呼び出し可能オブジェクトにも対応するようになりました。</li>
+<li>SDK の設定では、エージェント、実行、モデル、セッション、サンドボックス、音声パイプラインのいずれでも、型付きの設定オブジェクトまたは辞書を一貫して使用できるようになりました。不明な設定項目は検証で検出されます。</li>
+<li>モデル、ツール、MCP、Realtime、セッション、サンドボックス、トレーシングのエラーログと診断ログを強化し、デバッグに役立つコンテキストを保ちながら、機密性の高いペイロードがそのまま露出しないようにしました。</li>
+<li>AnyLLM、LiteLLM、Chat Completions との互換性を改善し、モデル呼び出しのリトライ時にセッション履歴を保持するようにしました。また、レスポンス開始前に WebSocket が過負荷になった場合のプロバイダーからのリトライ指針を追加しました。これにより、明示的に有効にした Runner のリトライポリシーは、許可される場合に失敗した試行を再実行できます。</li>
+<li><code>VercelCloudBucketMountStrategy</code> を介して、<a href="../sandbox/clients/#mounts-and-remote-storage">Vercel サンドボックスの作成時にのみ設定可能な S3 マウント</a>を追加しました。マウントを使用するセッションでは、バケットの内容はワークスペースの永続化対象から除外されます。また、マウントの動的な変更やセッションの再開には意図的に対応していません。</li>
 </ul>
 <h3 id="0180">0.18.0</h3>
-<p>このマイナーリリースでは、破壊的変更は導入されて <strong>いません</strong>。マイナーバージョンの増分は、Realtime エージェントのデフォルトモデル更新のみを目的としています。</p>
-<p>主な変更点：</p>
+<p>このマイナーリリースには、破壊的変更は <strong>含まれません</strong>。マイナーバージョンの繰り上げは、Realtime エージェントのデフォルトモデルの更新によるものです。</p>
+<p>主な変更点:</p>
 <ul>
-<li>Realtime エージェントのデフォルトモデルとして <code>gpt-realtime-2.1</code> が使用されるようになり、新しい Realtime 設定では追加設定なしで最新の推奨モデルが使用されます。</li>
+<li>Realtime エージェントでは、<code>gpt-realtime-2.1</code> をデフォルトモデルとして使用するようになりました。これにより、新規の Realtime 環境では、追加設定なしで最新の推奨モデルを使用できます。</li>
 </ul>
 <h3 id="0170">0.17.0</h3>
-<p>このバージョンでは、ソースパスが <code>Manifest.extra_path_grants</code> の対象でない限り、サンドボックスのローカルソースの実体化において、<code>LocalFile.src</code> と <code>LocalDir.src</code> が実体化の <code>base_dir</code> 内に保持されます。<code>base_dir</code> は、マニフェストが適用される時点での SDK プロセスの現在の作業ディレクトリです。相対ローカルソースはそのディレクトリを基準に解決されますが、絶対ローカルソースは、すでにそのディレクトリ内または明示的に許可された範囲内に存在する必要があります。これによりローカルアーティファクトの境界に関する問題は解消されますが、信頼済みホストのファイルまたはディレクトリを、そのベースディレクトリの外部からサンドボックスワークスペースへ意図的にコピーするアプリケーションに影響する可能性があります。</p>
-<p>移行するには、マニフェストレベルで <code>SandboxPathGrant</code> を使用して信頼済みホストのルートを許可してください。サンドボックスでそれらのファイルを読み取るだけの場合は、読み取り専用にすることを推奨します。</p>
+<p>このバージョンでは、サンドボックスにローカルソースを展開する際、ソースパスが <code>Manifest.extra_path_grants</code> の対象でない限り、<code>LocalFile.src</code> と <code>LocalDir.src</code> は展開時の <code>base_dir</code> の範囲内に制限されます。<code>base_dir</code> は、マニフェストを適用する時点での SDK プロセスのカレントワーキングディレクトリです。ローカルソースの相対パスはこのディレクトリを基準に解決され、絶対パスはもともとこのディレクトリの配下にあるか、明示的に許可された範囲内にある必要があります。この変更により、ローカル成果物へのアクセス境界に関する問題が解消されますが、この基準ディレクトリの外にある信頼済みのホストファイルやディレクトリを意図的にサンドボックスのワークスペースにコピーしているアプリケーションには影響する可能性があります。</p>
+<p>移行するには、<code>SandboxPathGrant</code> を使って、信頼できるホスト上のルートディレクトリへのアクセスをマニフェストレベルで許可してください。サンドボックスがファイルを読み取るだけでよい場合は、読み取り専用での許可を推奨します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.sandbox</span><span class="w"> </span><span class="kn">import</span> <span class="n">Manifest</span><span class="p">,</span> <span class="n">SandboxPathGrant</span>
@@ -2335,91 +2363,91 @@
 </span><span id="__span-0-21"><a id="__codelineno-0-21" name="__codelineno-0-21" href="#__codelineno-0-21"></a>    <span class="p">},</span>
 </span><span id="__span-0-22"><a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a><span class="p">)</span>
 </span></code></pre></div>
-<p><code>extra_path_grants</code> は、信頼済みアプリケーション設定として扱ってください。アプリケーションが対象のホストパスを事前に承認していない限り、モデル出力やその他の信頼できないマニフェスト入力から許可設定を作成しないでください。</p>
+<p><code>extra_path_grants</code> は、信頼されたアプリケーション設定として扱ってください。アプリケーションが該当するホストパスをすでに承認していない限り、モデルの出力やその他の信頼できないマニフェスト入力をもとにアクセス許可を設定しないでください。</p>
 <h3 id="0160">0.16.0</h3>
-<p>このバージョンでは、SDK のデフォルトモデルが <code>gpt-4.1</code> から <code>gpt-5.4-mini</code> に変更されました。これは、モデルを明示的に設定していないエージェントと実行に影響します。新しいデフォルトは GPT-5 モデルであるため、暗黙的なデフォルトモデル設定には、<code>reasoning.effort="none"</code> や <code>verbosity="low"</code> などの GPT-5 のデフォルトが含まれるようになりました。</p>
-<p>以前のデフォルトモデルの動作を維持する必要がある場合は、エージェントまたは実行設定でモデルを明示的に指定するか、<code>OPENAI_DEFAULT_MODEL</code> 環境変数を設定してください。</p>
+<p>このバージョンでは、SDK のデフォルトモデルが <code>gpt-4.1</code> から <code>gpt-5.4-mini</code> に変わりました。この変更は、モデルを明示的に指定していないエージェントや実行に影響します。新しいデフォルトは GPT-5 モデルであるため、モデル設定を明示しない場合は、<code>reasoning.effort="none"</code> や <code>verbosity="low"</code> などの GPT-5 のデフォルト設定が適用されます。</p>
+<p>以前のデフォルトモデルの動作を維持する必要がある場合は、エージェントまたは実行設定でモデルを明示的に指定するか、環境変数 <code>OPENAI_DEFAULT_MODEL</code> を設定してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">,</span> <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-4.1&quot;</span><span class="p">)</span>
 </span></code></pre></div>
-<p>主な変更点：</p>
+<p>主な変更点:</p>
 <ul>
-<li><code>Runner.run</code>、<code>Runner.run_sync</code>、<code>Runner.run_streamed</code> では、ターン制限を無効にするための <code>max_turns=None</code> を受け入れるようになりました。</li>
-<li>サンドボックスワークスペースのハイドレーションでは、ローカル、Docker、プロバイダー対応の各サンドボックス実装において、絶対シンボリックリンク先を含め、アーカイブルートの外部を指すシンボリックリンクを含む tar アーカイブを拒否するようになりました。</li>
+<li><code>Runner.run</code>、<code>Runner.run_sync</code>、<code>Runner.run_streamed</code> で <code>max_turns=None</code> を指定して、ターン数の上限を無効にできるようになりました。</li>
+<li>サンドボックスのワークスペースを復元する際、アーカイブのルート外を指すシンボリックリンクを含む tar アーカイブは拒否されるようになりました。絶対パスを指すシンボリックリンクも対象であり、この動作はローカル、Docker、プロバイダー提供のすべてのサンドボックス実装に適用されます。</li>
 </ul>
 <h3 id="0150">0.15.0</h3>
-<p>このバージョンでは、モデルによる拒否が空のテキスト出力として扱われたり、structured outputs の場合に実行ループが <code>MaxTurnsExceeded</code> までリトライされたりする代わりに、<code>ModelRefusalError</code> として明示的に提示されるようになりました。</p>
-<p>これは、拒否のみのモデルレスポンスが <code>final_output == ""</code> で完了することを以前に想定していたコードに影響します。例外を送出せずに拒否を処理するには、<code>model_refusal</code> 実行エラーハンドラーを指定してください。</p>
+<p>このバージョンでは、モデルによる拒否を、空のテキスト出力として扱ったり、structured outputs の場合に <code>MaxTurnsExceeded</code> に達するまで実行ループをリトライしたりするのではなく、<code>ModelRefusalError</code> として明示的に通知するようになりました。</p>
+<p>この変更は、拒否のみを含むモデルレスポンスが <code>final_output == ""</code> で完了することを前提としていたコードに影響します。例外を発生させずに拒否を処理するには、<code>model_refusal</code> の実行エラーハンドラーを指定してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">result</span> <span class="o">=</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run_sync</span><span class="p">(</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>    <span class="n">agent</span><span class="p">,</span>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="nb">input</span><span class="p">,</span>
 </span><span id="__span-2-4"><a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>    <span class="n">error_handlers</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;model_refusal&quot;</span><span class="p">:</span> <span class="k">lambda</span> <span class="n">data</span><span class="p">:</span> <span class="n">data</span><span class="o">.</span><span class="n">error</span><span class="o">.</span><span class="n">refusal</span><span class="p">},</span>
 </span><span id="__span-2-5"><a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>structured outputs を使用するエージェントでは、ハンドラーはエージェントの出力スキーマに一致する値を返すことができ、SDK は他の実行エラーハンドラーの最終出力と同様にその値を検証します。</p>
+<p>structured outputs を使用するエージェントの場合、ハンドラーはエージェントの出力スキーマに一致する値を返すことができます。SDK は、他の実行エラーハンドラーの最終出力と同様に、その値を検証します。</p>
 <h3 id="0140">0.14.0</h3>
-<p>このマイナーリリースでは、破壊的変更は導入されて <strong>いません</strong>。ただし、主要な新しいベータ機能領域であるサンドボックスエージェントに加え、ローカル、コンテナー化、ホスト環境で使用するために必要なランタイム、バックエンド、ドキュメントのサポートが追加されています。</p>
-<p>主な変更点：</p>
+<p>このマイナーリリースには、破壊的変更は <strong>含まれません</strong>。主要な新規ベータ機能として Sandbox エージェントを追加し、ローカル環境、コンテナー環境、ホスト環境で使用するためのランタイム、バックエンド、ドキュメントも追加しました。</p>
+<p>主な変更点:</p>
 <ul>
-<li><code>SandboxAgent</code>、<code>Manifest</code>、<code>SandboxRunConfig</code> を中心とする新しいベータ版サンドボックスランタイムインターフェースが追加され、エージェントがファイル、ディレクトリ、Git リポジトリ、マウント、スナップショット、再開サポートを備えた永続的な分離ワークスペース内で作業できるようになりました。</li>
-<li><code>UnixLocalSandboxClient</code> と <code>DockerSandboxClient</code> を通じたローカルおよびコンテナー化された開発向けのサンドボックス実行バックエンドに加え、Python パッケージのオプション依存関係 extras を通じて、Blaxel、Cloudflare、Daytona、E2B、Modal、Runloop、Vercel 向けのホスト型プロバイダー統合が追加されました。</li>
-<li>サンドボックスのメモリサポートが追加され、段階的開示、複数ターンのグループ化、設定可能な分離境界、S3 を利用したワークフローを含む永続メモリのコード例により、将来の実行で以前の実行から得た知見を再利用できるようになりました。</li>
-<li>ローカルおよび合成ワークスペースエントリ、S3／R2／GCS／Azure Blob Storage／S3 Files 向けのリモートストレージマウント、移植可能なスナップショット、<code>RunState</code>、<code>SandboxSessionState</code>、または保存済みスナップショットを使用する再開フローを含む、より包括的なワークスペースおよび再開モデルが追加されました。</li>
-<li><code>examples/sandbox/</code> 配下に、多数のサンドボックスのコード例とチュートリアルが追加されました。スキル、ハンドオフ、メモリを使用するコーディングタスク、プロバイダー固有の設定、コードレビュー、データルーム QA、Web サイトのクローン作成などのエンドツーエンドワークフローを扱います。</li>
-<li>サンドボックス対応のセッション準備、機能のバインド、状態のシリアライズ、統合トレーシング、プロンプトキャッシュキーデフォルト、および機密性の高い MCP 出力のより安全な秘匿化により、コアランタイムとトレーシングスタックが拡張されました。</li>
+<li><code>SandboxAgent</code>、<code>Manifest</code>、<code>SandboxRunConfig</code> を中心とする、新しいベータ版のサンドボックスランタイムインターフェースを追加しました。これにより、エージェントは、ファイル、ディレクトリ、Git リポジトリ、マウント、スナップショット、再開機能を備えた、永続的で隔離されたワークスペースで作業できます。</li>
+<li>ローカル環境およびコンテナー環境での開発向けに、<code>UnixLocalSandboxClient</code> と <code>DockerSandboxClient</code> によるサンドボックス実行バックエンドを追加しました。また、Python パッケージのオプション依存関係である extras を通じて、Blaxel、Cloudflare、Daytona、E2B、Modal、Runloop、Vercel のホスト型プロバイダーとの連携を追加しました。</li>
+<li>過去の実行で得た知見を以降の実行で再利用できるように、サンドボックスメモリを追加しました。段階的な情報開示、複数ターンのグループ化、設定可能な分離境界に対応し、S3 を利用するワークフローなど、メモリの永続化のコード例も用意しました。</li>
+<li>ワークスペースと再開の仕組みを拡張し、ローカルおよび合成ワークスペースエントリー、S3/R2/GCS/Azure Blob Storage/S3 Files のリモートストレージマウント、ポータブルなスナップショット、<code>RunState</code>、<code>SandboxSessionState</code>、または保存済みのスナップショットを使った再開フローを追加しました。</li>
+<li><code>examples/sandbox/</code> にサンドボックスのコード例とチュートリアルを多数追加しました。スキルを使ったコーディングタスク、ハンドオフ、メモリ、プロバイダー固有の設定に加え、コードレビュー、データルームでの質疑応答、Web サイトの複製などのエンドツーエンドのワークフローを取り上げています。</li>
+<li>コアランタイムとトレーシング基盤を拡張し、サンドボックスを考慮したセッションの準備、機能のバインド、状態のシリアライズ、統合トレーシング、プロンプトキャッシュキーのデフォルト設定、および機密性の高いMCP出力のより安全な秘匿処理に対応しました。</li>
 </ul>
 <h3 id="0130">0.13.0</h3>
-<p>このマイナーリリースでは、破壊的変更は導入されて <strong>いません</strong>。ただし、注目すべき Realtime のデフォルト更新、新しい MCP 機能、およびランタイムの安定性修正が含まれます。</p>
-<p>主な変更点：</p>
+<p>このマイナーリリースには、破壊的変更は <strong>含まれません</strong>。Realtime のデフォルトに関する重要な更新のほか、新しいMCP機能とランタイムの安定性に関する修正が含まれています。</p>
+<p>主な変更点:</p>
 <ul>
-<li>デフォルトの WebSocket Realtime モデルが <code>gpt-realtime-1.5</code> になり、新しい Realtime エージェント設定では追加設定なしで新しいモデルが使用されます。</li>
-<li><code>MCPServer</code> では <code>list_resources()</code>、<code>list_resource_templates()</code>、<code>read_resource()</code> が公開され、<code>MCPServerStreamableHttp</code> では <code>session_id</code> が公開されるようになりました。これにより、MCP Streamable HTTP トランスポートを使用するセッションを、再接続やステートレスワーカーをまたいで再開できます。</li>
-<li>Chat Completions 統合では、<code>should_replay_reasoning_content</code> を使用して既存の推論内容を再送信することをオプトインできるようになり、LiteLLM／DeepSeek などのアダプターで、プロバイダー固有の推論およびツール呼び出しの連続性が向上しました。</li>
-<li><code>SQLAlchemySession</code> での同時初回書き込み、推論除去後に孤立した assistant メッセージ ID を含むコンパクションリクエスト、MCP／推論項目を残す <code>remove_all_tools()</code>、<code>FunctionTool</code> インスタンス向けバッチエグゼキューターの競合状態など、複数のランタイムおよびセッションのエッジケースが修正されました。</li>
+<li>WebSocket で使用するデフォルトの Realtime モデルが <code>gpt-realtime-1.5</code> になりました。これにより、新規の Realtime エージェントでは、追加設定なしで新しいモデルを使用できます。</li>
+<li><code>MCPServer</code> では <code>list_resources()</code>、<code>list_resource_templates()</code>、<code>read_resource()</code> が公開され、<code>MCPServerStreamableHttp</code> では <code>session_id</code> が公開されました。これにより、MCPの Streamable HTTP トランスポートを使用するセッションを、再接続時やステートレスなワーカー間で再開できます。</li>
+<li>Chat Completions 連携では、<code>should_replay_reasoning_content</code> を使用して既存の推論内容を再送するように設定できるようになりました。これにより、LiteLLM/DeepSeek などのアダプターで、プロバイダー固有の推論やツール呼び出しの継続性が向上します。</li>
+<li>ランタイムとセッションに関するいくつかの特殊なケースを修正しました。これには、<code>SQLAlchemySession</code> で初回の書き込みが同時に行われるケース、推論内容の除去後に対応先のないアシスタントメッセージ ID が圧縮リクエストに含まれるケース、<code>remove_all_tools()</code> がMCPや推論の項目を残してしまうケース、および <code>FunctionTool</code> インスタンスのバッチ実行処理で発生する競合が含まれます。</li>
 </ul>
 <h3 id="0120">0.12.0</h3>
-<p>このマイナーリリースでは、破壊的変更は導入されて <strong>いません</strong>。主要な機能追加については、<a href="https://github.com/openai/openai-agents-python/releases/tag/v0.12.0">リリースノート</a>を確認してください。</p>
+<p>このマイナーリリースには、破壊的変更は <strong>含まれません</strong>。主な機能追加については、<a href="https://github.com/openai/openai-agents-python/releases/tag/v0.12.0">リリースノート</a>を参照してください。</p>
 <h3 id="0110">0.11.0</h3>
-<p>このマイナーリリースでは、破壊的変更は導入されて <strong>いません</strong>。主要な機能追加については、<a href="https://github.com/openai/openai-agents-python/releases/tag/v0.11.0">リリースノート</a>を確認してください。</p>
+<p>このマイナーリリースには、破壊的変更は <strong>含まれません</strong>。主な機能追加については、<a href="https://github.com/openai/openai-agents-python/releases/tag/v0.11.0">リリースノート</a>を参照してください。</p>
 <h3 id="0100">0.10.0</h3>
-<p>このマイナーリリースでは、破壊的変更は導入されて <strong>いません</strong>。ただし、OpenAI Responses のユーザー向けに、Responses API の WebSocket トランスポートサポートという重要な新機能領域が含まれます。</p>
-<p>主な変更点：</p>
+<p>このマイナーリリースには、破壊的変更は <strong>含まれません</strong>。OpenAI Responses のユーザー向けの主要な新機能として、Responses API に WebSocket トランスポートのサポートが追加されました。</p>
+<p>主な変更点:</p>
 <ul>
-<li>OpenAI Responses モデル向けの WebSocket トランスポートサポートが追加されました（オプトイン方式であり、HTTP は引き続きデフォルトのトランスポートです）。</li>
-<li>複数ターンの実行にわたって、WebSocket 対応の共有プロバイダーと <code>RunConfig</code> を再利用するための <code>responses_websocket_session()</code> ヘルパー／<code>ResponsesWebSocketSession</code> が追加されました。</li>
-<li>ストリーミング、ツール、承認、後続ターンを扱う新しい WebSocket ストリーミングのコード例（<code>examples/basic/stream_ws.py</code>）が追加されました。</li>
+<li>OpenAI Responses モデルに WebSocket トランスポートのサポートを追加しました。明示的に有効にする必要があり、デフォルトのトランスポートは引き続き HTTP です。</li>
+<li>複数ターンにわたる実行で、WebSocket 対応の共有プロバイダーと <code>RunConfig</code> を再利用するための <code>responses_websocket_session()</code> ヘルパー / <code>ResponsesWebSocketSession</code> を追加しました。</li>
+<li>ストリーミング、ツール、承認、後続ターンを扱う新しい WebSocket ストリーミングのコード例 (<code>examples/basic/stream_ws.py</code>) を追加しました。</li>
 </ul>
 <h3 id="090">0.9.0</h3>
-<p>このバージョンでは、このメジャーバージョンが 3 か月前に EOL を迎えたため、Python 3.9 はサポートされなくなりました。より新しいランタイムバージョンへアップグレードしてください。</p>
-<p>さらに、<code>Agent#as_tool()</code> メソッドから返される値の型ヒントが、<code>Tool</code> から <code>FunctionTool</code> に絞り込まれました。通常、この変更によって破壊的な問題が発生することはありませんが、コードがより広いユニオン型に依存している場合は、調整が必要になる可能性があります。</p>
+<p>Python 3.9 は 3 か月前にサポート終了を迎えたため、このバージョンからサポート対象外になりました。新しいバージョンのランタイムにアップグレードしてください。</p>
+<p>また、<code>Agent#as_tool()</code> メソッドの戻り値の型ヒントが <code>Tool</code> から <code>FunctionTool</code> に絞り込まれました。通常、この変更で互換性の問題は発生しませんが、より広いユニオン型に依存するコードでは調整が必要になる場合があります。</p>
 <h3 id="080">0.8.0</h3>
-<p>このバージョンでは、2 つのランタイム動作の変更により、移行作業が必要になる場合があります。</p>
+<p>このバージョンでは、実行時の動作に 2 つの変更があり、移行作業が必要になる場合があります。</p>
 <ul>
-<li><code>FunctionTool</code> インスタンスがラップする <strong>同期</strong> Python callable は、イベントループスレッド上で実行される代わりに、<code>asyncio.to_thread(...)</code> を介してワーカースレッド上で実行されるようになりました。ツールロジックがスレッドローカル状態またはスレッドアフィニティを持つリソースに依存している場合は、非同期ツール実装へ移行するか、ツールコード内でスレッドアフィニティを明示してください。</li>
-<li>ローカル MCP ツールの失敗処理が設定可能になり、デフォルト動作では実行全体を失敗させる代わりに、モデルから参照可能なエラー出力を返せるようになりました。即時失敗のセマンティクスに依存している場合は、<code>mcp_config={"failure_error_function": None}</code> を設定してください。サーバーレベルの <code>failure_error_function</code> 値はエージェントレベルの設定をオーバーライドするため、明示的なハンドラーを持つ各ローカル MCP サーバーで <code>failure_error_function=None</code> を設定してください。</li>
+<li><strong>同期</strong> Python 呼び出し可能オブジェクトをラップする <code>FunctionTool</code> インスタンスは、イベントループのスレッドではなく、<code>asyncio.to_thread(...)</code> を介してワーカースレッドで実行されるようになりました。ツールのロジックがスレッドローカルな状態や特定のスレッドに紐づくリソースに依存する場合は、非同期ツールの実装に移行するか、ツールのコードでスレッドへの紐づけを明示してください。</li>
+<li>ローカルMCPツールが失敗した場合の処理を設定できるようになりました。デフォルトでは、実行全体を失敗させる代わりに、モデルが参照できるエラー出力を返すことがあります。失敗時に即座に実行を終了する動作に依存している場合は、<code>mcp_config={"failure_error_function": None}</code> を設定してください。サーバーレベルの <code>failure_error_function</code> の値はエージェントレベルの設定よりも優先されます。そのため、ハンドラーを明示的に指定しているローカルMCPサーバーごとに <code>failure_error_function=None</code> を設定してください。</li>
 </ul>
 <h3 id="070">0.7.0</h3>
-<p>このバージョンでは、既存のアプリケーションに影響する可能性がある動作変更がいくつかあります。</p>
+<p>このバージョンでは、既存のアプリケーションに影響する可能性のある動作の変更がいくつかあります。</p>
 <ul>
-<li>ネストされたハンドオフ履歴は、<strong>オプトイン</strong> 方式（デフォルトでは無効）になりました。v0.6.x のデフォルトのネスト動作に依存していた場合は、<code>RunConfig(nest_handoff_history=True)</code> を明示的に設定してください。</li>
-<li><code>gpt-5.1</code>／<code>gpt-5.2</code> のデフォルトの <code>reasoning.effort</code> が、SDK のデフォルトで設定されていた以前のデフォルト <code>"low"</code> から <code>"none"</code> に変更されました。プロンプトまたは品質／コストの特性が <code>"low"</code> に依存していた場合は、<code>model_settings</code> で明示的に設定してください。</li>
+<li>ネストされたハンドオフ履歴は、デフォルトでは無効になり、<strong>明示的な有効化が必要</strong> になりました。v0.6.x でデフォルトだったネスト動作に依存している場合は、<code>RunConfig(nest_handoff_history=True)</code> を明示的に設定してください。</li>
+<li><code>gpt-5.1</code> / <code>gpt-5.2</code> のデフォルトの <code>reasoning.effort</code> が、SDK のデフォルト設定で指定されていた従来の <code>"low"</code> から <code>"none"</code> に変わりました。プロンプトや、品質とコストのバランスが <code>"low"</code> に依存していた場合は、<code>model_settings</code> で明示的に設定してください。</li>
 </ul>
 <h3 id="060">0.6.0</h3>
-<p>このバージョンでは、ユーザーと assistant の各ターンを別々のメッセージとして渡す代わりに、デフォルトのハンドオフ履歴が単一の assistant メッセージにまとめられるようになり、後続のエージェントに簡潔で予測可能な要約が提供されます
-- 既存の単一メッセージによるハンドオフのトランスクリプトは、デフォルトで <code>&lt;CONVERSATION HISTORY&gt;</code> ブロックの前に正確なリテラルテキスト <code>For context, here is the conversation so far between the user and the previous agent:</code> から始まるようになり、後続のエージェントに明確なラベル付きの要約が提供されます</p>
+<p>このバージョンでは、デフォルトのハンドオフ履歴でユーザーとアシスタントの各ターンを個別のメッセージとして渡す代わりに、1 つのアシスタントメッセージにまとめるようになりました。これにより、引き継ぎ先のエージェントは簡潔で形式の一貫した要約を受け取れます。
+- 既存の単一メッセージ形式のハンドオフ履歴では、デフォルトで <code>&lt;CONVERSATION HISTORY&gt;</code> ブロックの前にリテラルテキスト <code>For context, here is the conversation so far between the user and the previous agent:</code> がそのまま付くようになりました。これにより、引き継ぎ先のエージェントは、要約であることが明示された内容を受け取れます。</p>
 <h3 id="050">0.5.0</h3>
-<p>このバージョンでは、目に見える破壊的変更は導入されていませんが、新機能と内部の重要な更新がいくつか含まれています。</p>
+<p>このバージョンには、ユーザーから見える破壊的変更はありませんが、新機能といくつかの重要な内部更新が含まれています。</p>
 <ul>
-<li><code>RealtimeRunner</code> に、<a href="https://platform.openai.com/docs/guides/realtime-sip">SIP プロトコル接続</a>を処理するためのサポートが追加されました。</li>
-<li>Python 3.14 との互換性のため、<code>Runner#run_sync</code> の内部ロジックが大幅に改訂されました</li>
+<li><code>RealtimeRunner</code> に、<a href="https://platform.openai.com/docs/guides/realtime-sip">SIP プロトコル接続</a>の処理を追加しました。</li>
+<li>Python 3.14 との互換性を確保するため、<code>Runner#run_sync</code> の内部ロジックを大幅に見直しました。</li>
 </ul>
 <h3 id="040">0.4.0</h3>
-<p>このバージョンでは、<a href="https://pypi.org/project/openai/">openai</a> パッケージの v1.x バージョンはサポートされなくなりました。この SDK とともに openai v2.x を使用してください。</p>
+<p>このバージョンでは、<a href="https://pypi.org/project/openai/">openai</a> パッケージの v1.x はサポートされなくなりました。この SDK では openai v2.x を使用してください。</p>
 <h3 id="030">0.3.0</h3>
-<p>このバージョンでは、Realtime API のサポートが gpt-realtime モデルとその API インターフェース（GA バージョン）へ移行します。</p>
+<p>このバージョンでは、Realtime API のサポートが gpt-realtime モデルとその API インターフェース (一般提供版) に移行します。</p>
 <h3 id="020">0.2.0</h3>
-<p>このバージョンでは、以前は引数として <code>Agent</code> を受け取っていた箇所の一部が、代わりに <code>AgentBase</code> を受け取るようになりました。たとえば、これは MCP サーバーの <code>list_tools()</code> メソッドシグネチャに適用されます。これは型指定のみの変更であり、引き続き <code>Agent</code> オブジェクトを受け取ります。更新するには、<code>Agent</code> を <code>AgentBase</code> に置き換えて型エラーを修正してください。</p>
+<p>このバージョンでは、これまで引数として <code>Agent</code> を受け取っていた箇所の一部で、代わりに <code>AgentBase</code> を受け取るようになりました。たとえば、MCPサーバーの <code>list_tools()</code> メソッドのシグネチャが該当します。これは型指定のみの変更であり、実際には引き続き <code>Agent</code> オブジェクトを受け取ります。更新するには、<code>Agent</code> を <code>AgentBase</code> に置き換えて型エラーを修正するだけです。</p>
 <h3 id="010">0.1.0</h3>
-<p>このバージョンでは、<a class="autorefs autorefs-internal" title="MCPServer" href="../../ref/mcp/server/#agents.mcp.server.MCPServer"><code>MCPServer.list_tools()</code></a> に <code>run_context</code> と <code>agent</code> という 2 つの新しいパラメーターが追加されました。<code>MCPServer</code> のサブクラスでオーバーライドされているすべての <code>MCPServer.list_tools()</code> メソッドに、これらのパラメーターを追加する必要があります。</p>
+<p>このバージョンでは、<a class="autorefs autorefs-internal" title="MCPServer" href="../../ref/mcp/server/#agents.mcp.server.MCPServer"><code>MCPServer.list_tools()</code></a> に 2 つの新しいパラメーター、<code>run_context</code> と <code>agent</code> が追加されました。<code>MCPServer</code> のサブクラスでオーバーライドしているすべての <code>MCPServer.list_tools()</code> メソッドに、これらのパラメーターを追加する必要があります。</p>
 
 
 
