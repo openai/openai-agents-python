@@ -32,6 +32,7 @@ from ..tool import DEFAULT_APPROVAL_REJECTION_MESSAGE
 
 if TYPE_CHECKING:
     from ..model_settings import ModelSettings
+    from ..run_config import RunConfig
 
 REJECTION_MESSAGE = DEFAULT_APPROVAL_REJECTION_MESSAGE
 TOOL_CALL_SESSION_DESCRIPTION_KEY = "_agents_tool_description"
@@ -77,6 +78,7 @@ __all__ = [
     "drop_orphan_function_calls",
     "has_opaque_model_history",
     "ensure_input_item_format",
+    "prepare_initial_guardrail_input",
     "prepare_model_input_items",
     "run_item_to_input_item",
     "run_items_to_input_items",
@@ -202,6 +204,16 @@ ReasoningItemIdPolicy = Literal["preserve", "omit"]
 def copy_input_items(value: str | list[TResponseInputItem]) -> str | list[TResponseInputItem]:
     """Return a shallow copy of input items so mutations do not leak between turns."""
     return value if isinstance(value, str) else value.copy()
+
+
+def prepare_initial_guardrail_input(
+    value: str | list[TResponseInputItem], run_config: RunConfig, *, streamed: bool
+) -> str | list[TResponseInputItem]:
+    """Apply the requested string format while retaining each runner's list-copy behavior."""
+    as_items = streamed
+    if isinstance(value, str) and run_config.input_guardrail_input_format is not None:
+        as_items = run_config.input_guardrail_input_format == "input_items"
+    return ItemHelpers.input_to_new_input_list(value) if as_items else copy_input_items(value)
 
 
 def run_item_to_input_item(

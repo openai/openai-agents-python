@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import pytest
@@ -23,12 +23,13 @@ from agents import (
     function_tool,
 )
 from agents.guardrail import input_guardrail, output_guardrail
-from agents.result import RunResultStreaming
+from agents.result import RunResultBase, RunResultStreaming
 from agents.run_internal.guardrails import run_input_guardrails, run_input_guardrails_with_queue
 from agents.testing import ScriptedModel
 
 from .test_responses import get_function_tool_call, get_text_message
 from .testing_processor import fetch_events
+from .utils.simple_session import SimpleListSession
 
 SHORT_DELAY = 0.01
 MEDIUM_DELAY = 0.03
@@ -418,6 +419,82 @@ async def test_parallel_guardrail_runs_concurrently_with_agent_streaming():
     assert guardrail_executed is True
     assert received_events is True
     assert bool(model.calls), "Model should have been called in parallel mode"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "streamed"])
+@pytest.mark.parametrize("parallel", [False, True], ids=["blocking", "parallel"])
+@pytest.mark.parametrize("input_format", [None, "preserve", "input_items"])
+async def test_initial_guardrail_input_format(
+    streamed: bool, parallel: bool, input_format: Literal["preserve", "input_items"] | None
+) -> None:
+    @input_guardrail(run_in_parallel=parallel)
+    def check(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], input: str | list[TResponseInputItem]
+    ) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=input, tripwire_triggered="BLOCK" in input)
+
+    model = ScriptedModel([[get_text_message("done")]])
+    agent = Agent(name="test", model=model, input_guardrails=[check])
+    config = RunConfig(input_guardrail_input_format=input_format)
+
+    async def run() -> RunResultBase:
+        if streamed:
+            result = Runner.run_streamed(agent, "hello BLOCK", run_config=config)
+            async for _ in result.stream_events():
+                pass
+            return result
+        return await Runner.run(agent, "hello BLOCK", run_config=config)
+
+    if input_format == "input_items" or (input_format is None and streamed):
+        result = await run()
+        assert result.input_guardrail_results[0].output.output_info == [
+            {"role": "user", "content": "hello BLOCK"}
+        ]
+        assert result.input == "hello BLOCK"
+        assert result.final_output == "done"
+    else:
+        with pytest.raises(InputGuardrailTripwireTriggered) as exc:
+            await run()
+        assert exc.value.guardrail_result.output.output_info == "hello BLOCK"
+        if not parallel:
+            assert not model.calls
+
+
+@pytest.mark.asyncio
+async def test_initial_guardrail_input_format_preserves_session_history() -> None:
+    session = SimpleListSession(history=[{"role": "user", "content": "previous"}])
+
+    @input_guardrail(run_in_parallel=False)
+    def check(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], input: str | list[TResponseInputItem]
+    ) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=input, tripwire_triggered=True)
+
+    model = ScriptedModel()
+    result = Runner.run_streamed(
+        Agent(name="test", model=model),
+        "next",
+        session=session,
+        run_config={"input_guardrail_input_format": "preserve", "input_guardrails": [check]},
+    )
+    with pytest.raises(InputGuardrailTripwireTriggered) as exc:
+        async for _ in result.stream_events():
+            pass
+    assert exc.value.guardrail_result.output.output_info == [
+        {"role": "user", "content": "previous"},
+        {"role": "user", "content": "next"},
+    ]
+    assert not model.calls
+
+
+def test_invalid_initial_guardrail_input_format() -> None:
+    with pytest.raises(ValueError, match="input_guardrail_input_format"):
+        Runner.run_streamed(
+            Agent(name="test", model=ScriptedModel()),
+            "hello",
+            run_config={"input_guardrail_input_format": "typo"},
+        )
 
 
 @pytest.mark.asyncio
