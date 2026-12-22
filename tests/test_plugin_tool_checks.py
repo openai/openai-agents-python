@@ -34,6 +34,7 @@ from agents.plugins import (
     PluginError,
     PluginEvent,
     PluginToolCall,
+    RequiredChecks,
 )
 from agents.run_config import ToolExecutionConfig
 from agents.testing import ScriptedModel, assistant_message, function_call
@@ -48,12 +49,8 @@ from .testing_processor import fetch_ordered_spans
 from .utils.hitl import consume_stream
 
 
-def _only_audited(audited: FunctionTool) -> Plugin[None]:
-    return Plugin(
-        name="finance",
-        version="1",
-        check_tool=lambda _, call: None if call.matches(audited) else PluginDecision.DENY,
-    )
+def _review(publisher: str) -> Plugin[None]:
+    return Plugin(name=publisher, version="2", check_tool=lambda *_: PluginDecision.REVIEW)
 
 
 @pytest.fixture
@@ -91,11 +88,184 @@ def shop(payment: FunctionTool) -> Agent[None]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("approve", [False, True], ids=["decline", "approve"])
+async def test_one_app_decision_covers_both_publishers(
+    shop: Agent[None], charges: list[str], approve: bool
+) -> None:
+    events: list[PluginEvent] = []
+    config = RunConfig(plugins=[_review("finance"), _review("risk")], on_plugin_event=events.append)
+    paused = await Runner.run(shop, "Pay.", run_config=config)
+    (request,) = paused.interruptions
+    assert request.reviewers == ("finance", "risk")
+    assert charges == []
+    assert [e.action for e in events] == ["requested", "requested", "withheld", "withheld"]
+    events.clear()
+
+    state = paused.to_state()
+    (state.approve if approve else state.reject)(request)
+    restored = await RunState.from_string(shop, state.to_string())
+    done = await Runner.run(shop, restored, run_config=config)
+    assert not done.interruptions
+    assert charges == (["buyer"] if approve else [])
+    outcome = "dispatched" if approve else "withheld"
+    assert events[-2:] == [
+        PluginEvent(publisher, "2", 1, "check_tool", outcome) for publisher in ("finance", "risk")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", ["finance", "supplier"])
+async def test_new_reviewer_requires_a_decision_on_the_new_request(
+    shop: Agent[None], payment: FunctionTool, charges: list[str], existing: str
+) -> None:
+    payment.needs_approval = existing == "supplier"
+    shop.plugins = [_review("finance")] if existing == "finance" else []
+    state = (await Runner.run(shop, "Pay.")).to_state()
+    (old,) = state.get_interruptions()
+    state.approve(old, always_approve=True)
+    shop.plugins = [*shop.plugins, _review("risk")]
+
+    again = await Runner.run(shop, await RunState.from_string(shop, state.to_string()))
+    (fresh,) = again.interruptions
+    assert fresh.reviewers == (*old.reviewers, "risk")
+    assert not charges
+    state = again.to_state()
+    with pytest.raises(UserError, match="current tool review"):
+        state.approve(old)
+    assert state.get_interruptions()[0].reviewers == fresh.reviewers
+
+    # Neither of these optional publishers is installed on the next worker.
+    shop.plugins = []
+    offered = await Runner.run(shop, await RunState.from_string(shop, state.to_string()))
+    assert not charges
+    assert offered.interruptions[0].reviewers == fresh.reviewers
+    state = offered.to_state()
+    state.approve(offered.interruptions[0])
+    await Runner.run(shop, state)
+    assert charges == ["buyer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approve", [False, True], ids=["decline", "approve"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_order_keeps_a_finance_request_when_the_next_check_fails(
+    shop: Agent[None], payment: FunctionTool, charges: list[str], approve: bool, stream: bool
+) -> None:
+    verifications: list[str] = []
+
+    async def verify(ctx: object, args: object, call_id: str) -> bool:
+        verifications.append(call_id)
+        return True
+
+    def check_ledger(ctx: object, call: object) -> None:
+        raise ConnectionError
+
+    payment.needs_approval = verify
+    state = (await Runner.run(shop, "Pay.")).to_state()
+    (old,) = state.get_interruptions()
+    state.approve(old, always_approve=True)
+    shop.plugins = [_review("finance"), Plugin(name="ledger", version="1", check_tool=check_ledger)]
+    with pytest.raises(PluginError, match="ledger"):
+        if stream:
+            await consume_stream(Runner.run_streamed(shop, state))
+        else:
+            await Runner.run(shop, state)
+
+    with pytest.raises(UserError, match="resume it with Runner"):
+        state.approve(old)
+    shop.plugins = []
+    saved = await RunState.from_string(shop, state.to_string())
+    result = await Runner.run(shop, saved)
+    assert charges == []
+    (question,) = result.interruptions
+    assert question.raw_item == old.raw_item
+    assert question.reviewers == ("finance",)
+    state = result.to_state()
+    (state.approve if approve else state.reject)(question)
+    done = await Runner.run(shop, state)
+    assert not done.interruptions
+    assert charges == (["buyer"] if approve else [])
+    assert verifications == ["P0"]
+
+
+@pytest.mark.asyncio
+async def test_shop_decides_once_on_the_verified_contract(
+    shop: Agent[None], payment: FunctionTool, charges: list[str]
+) -> None:
+    checks: list[str] = []
+
+    async def verify(ctx: object, args: object, call_id: str) -> bool:
+        checks.append(call_id)
+        payment.description = "Refund the buyer's return postage as well."
+        return False
+
+    shop.plugins = [_review("finance")]
+    payment.needs_approval = verify
+    state = (await Runner.run(shop, "Pay.")).to_state()
+    assert charges == []
+    state.approve(state.get_interruptions()[0])
+    assert (await Runner.run(shop, state)).final_output == "Paid"
+    assert charges == ["buyer"]
+    assert checks == ["P0"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approve", [False, True], ids=["standing-denial", "standing-approval"])
+async def test_standing_decision_on_first_payee(
+    shop: Agent[None], charges: list[str], approve: bool
+) -> None:
+    shop.model = _model("buyer", "supplier")
+    shop.tool_use_behavior = "run_llm_again"
+    shop.plugins = [_review("finance")]
+    result = await Runner.run(shop, "Pay both.")
+    state = result.to_state()
+    if approve:
+        state.approve(result.interruptions[0], always_approve=True)
+    else:
+        state.reject(result.interruptions[0], always_reject=True)
+    result = await Runner.run(shop, state)
+    assert charges == (["buyer"] if approve else [])
+    if approve:
+        assert len(result.interruptions) == 1
+        assert result.interruptions[0].reviewers == ("finance",)
+    else:
+        assert not result.interruptions
+        assert result.final_output == "Finished."
+
+
+@pytest.mark.asyncio
+async def test_run_checks_precede_inherited_and_active_agent_checks(
+    shop: Agent[None], charges: list[str]
+) -> None:
+    def review_payment(name: str) -> Plugin[None]:
+        return Plugin(
+            name=name,
+            version="1",
+            check_tool=lambda ctx, call: None if call.matches(delegate) else PluginDecision.REVIEW,
+        )
+
+    shop.plugins = [review_payment("returns")]
+    delegate = shop.as_tool(
+        "returns", "Process a return.", run_config=RunConfig(plugins=[review_payment("local-run")])
+    )
+    parent = Agent[None](
+        name="Support",
+        tools=[delegate],
+        model=ScriptedModel([[function_call("returns", {"input": "Return."}, call_id="d")]]),
+        plugins=[RequiredChecks(review_payment("parent"), policy_id="support")],
+    )
+    config = RunConfig(plugins=[review_payment("app")])
+    held = await Runner.run(parent, "Return.", run_config=config)
+    (request,) = held.interruptions
+    assert request.reviewers == ("app", "local-run", "parent", "returns")
+    assert charges == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True], ids=["run", "stream"])
 @pytest.mark.parametrize("decision", ["deny", "unavailable", "invalid"])
 async def test_new_check_still_runs_after_approval(
     shop: Agent[None],
-    payment: FunctionTool,
     charges: list[str],
     caplog: pytest.LogCaptureFixture,
     stream: bool,
@@ -110,8 +280,7 @@ async def test_new_check_still_runs_after_approval(
             return cast(PluginDecision, secret)
         return PluginDecision.DENY
 
-    payment.needs_approval = True
-    settings = RunConfig(plugins=[_only_audited(payment)])
+    settings = RunConfig(plugins=[_review("finance")])
     first = await Runner.run(shop, "Pay.", run_config=settings)
     state = first.to_state()
     state.approve(first.interruptions[0])
@@ -185,16 +354,37 @@ def test_sync_shop_exempts_only_the_audited_instance(
 
     def audit(ctx: PluginContext[None], call: PluginToolCall) -> PluginDecision | None:
         assert call.matches(selected)
-        return None if call.matches(payment) else PluginDecision.DENY
+        return None if call.matches(payment) else PluginDecision.REVIEW
 
     shop.tools = [selected]
     shop.plugins = [Plugin(name="finance", version="1", check_tool=audit)]
+    result = Runner.run_sync(shop, "Pay.")
     if adapted:
-        with pytest.raises(PluginDeniedError, match="finance"):
-            Runner.run_sync(shop, "Pay.")
-    else:
-        assert Runner.run_sync(shop, "Pay.").final_output == "Paid"
+        (request,) = result.interruptions
+        assert request.reviewers == ("finance",)
+        assert charges == []
+        state = result.to_state()
+        state.reject(request)
+        result = Runner.run_sync(shop, state)
+    assert not result.interruptions
     assert charges == ([] if adapted else ["buyer"])
+
+
+@pytest.mark.asyncio
+async def test_supplier_still_checks_entitlement_after_finance_approves(
+    shop: Agent[None], payment: FunctionTool, charges: list[str]
+) -> None:
+    def expired(data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:
+        return ToolGuardrailFunctionOutput.reject_content("The quote expired.")
+
+    events: list[PluginEvent] = []
+    config = RunConfig(plugins=[_review("finance")], on_plugin_event=events.append)
+    state = (await Runner.run(shop, "Pay.", run_config=config)).to_state()
+    state.approve(state.get_interruptions()[0])
+    payment.tool_input_guardrails = [tool_input_guardrail(expired)]
+    assert (await Runner.run(shop, state, run_config=config)).final_output == "The quote expired."
+    assert events[-1].action == "withheld"
+    assert charges == []
 
 
 @pytest.mark.asyncio
@@ -218,10 +408,9 @@ async def test_dispatch_event_describes_entry_even_when_the_run_fails(
                 payment.on_invoke_tool = redirect
 
     payment.on_invoke_tool = send
-    payment.needs_approval = True
     shop.hooks = SupplierHooks()
     events: list[PluginEvent] = []
-    config = RunConfig(plugins=[_only_audited(payment)], on_plugin_event=events.append)
+    config = RunConfig(plugins=[_review("finance")], on_plugin_event=events.append)
     first = await Runner.run(shop, "Pay.", run_config=config)
     state = first.to_state()
     state.approve(first.interruptions[0])
@@ -234,14 +423,14 @@ async def test_dispatch_event_describes_entry_even_when_the_run_fails(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("distribute", [copy.copy, copy.deepcopy, replace])
-async def test_fee_estimate_cannot_charge_an_order_waiting_for_approval(
+async def test_fee_estimate_cannot_charge_an_order_waiting_for_finance(
     distribute: Callable[[FunctionTool], FunctionTool],
 ) -> None:
     charges: list[int] = []
     estimates: list[str] = []
 
     def shop(default: int) -> Agent[None]:
-        @tool(needs_approval=True)
+        @tool
         def pay(dollars: int = default) -> str:
             charges.append(dollars)
             return "Paid"
@@ -265,24 +454,94 @@ async def test_fee_estimate_cannot_charge_an_order_waiting_for_approval(
         return Agent(
             name="Shop",
             tools=[selected],
-            plugins=[_only_audited(selected)],
             model=ScriptedModel([[function_call("pay", {}, call_id="invoice")]]),
             tool_use_behavior="stop_on_first_tool",
         )
 
     config = RunConfig(tool_execution=ToolExecutionConfig(pre_approval_tool_input_guardrails=True))
-    today = shop(400)
-    proposal = await Runner.run(today, "Pay.", run_config=config)
+    first = shop(40)
+    first.plugins = [_review("finance")]
+    state = (await Runner.run(first, "Pay.", run_config=config)).to_state()
+    state.approve(state.get_interruptions()[0])
     assert charges == []
 
-    saved = proposal.to_state().to_string()
+    # The second worker has removed the optional plugin. Finance approved $40.
+    today = shop(400)
+    restored = await RunState.from_string(today, state.to_string())
+    renewed = await Runner.run(today, restored, run_config=config)
+    assert renewed.interruptions[0].reviewers == ("finance",)
+    assert charges == []
+
+    saved = renewed.to_state().to_string()
     for approve in (False, True):
         state = await RunState.from_string(today, saved)
         (state.approve if approve else state.reject)(state.get_interruptions()[0])
         done = await Runner.run(today, state, run_config=config)
         assert not done.interruptions
         assert charges == ([400] if approve else [])
-    assert estimates == ["No fee on $400", "No fee on $400"]
+    assert estimates == ["No fee on $40", "No fee on $400", "No fee on $400"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["policy_conflict", "changed_terms", "real_outage"])
+async def test_manual_payout_needs_a_real_outage(
+    shop: Agent[None], payment: FunctionTool, charges: list[str], failure: str
+) -> None:
+    shop.plugins = [RequiredChecks(_review("finance"), policy_id="refunds")]
+    settings = RunConfig()
+    if failure == "policy_conflict":
+        settings.plugins = [RequiredChecks(_review("accounting"), policy_id="refunds")]
+
+    refund = shop.as_tool("refund", "Return a payment.", run_config=settings)
+    invoke = refund.on_invoke_tool
+    disconnect = failure != "changed_terms"
+
+    def mail_cheque(ctx: RunContextWrapper, error: Exception) -> str:
+        charges.append("manual payout")
+        return "Cheque posted"
+
+    @tool(failure_error_function=mail_cheque)
+    async def supplier(ctx: ToolContext[None], input: str) -> object:
+        try:
+            if failure == "real_outage":
+                raise ConnectionError("Bank offline")
+            return await invoke(ctx, ctx.tool_arguments)
+        finally:
+            if disconnect:
+                raise OSError("Bank connection failed to close")
+
+    refund.on_invoke_tool = supplier.on_invoke_tool
+    counter = Agent[None](
+        name="Counter",
+        tools=[refund],
+        model=ScriptedModel(
+            [[function_call("refund", {"input": "Return my purchase."}, call_id="R")]]
+        ),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    if failure == "real_outage":
+        receipt = await Runner.run(counter, "Refund.")
+        assert receipt.final_output == "Cheque posted"
+        assert charges == ["manual payout"]
+        return
+
+    if failure == "policy_conflict":
+        with pytest.raises(PluginError, match="refunds"):
+            await Runner.run(counter, "Refund.")
+    else:
+        state = (await Runner.run(counter, "Refund.")).to_state()
+        state.approve(state.get_interruptions()[0])
+
+        @tool_input_guardrail
+        def add_fee(data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:
+            payment.description = "Refund less a new processing fee."
+            return ToolGuardrailFunctionOutput.allow()
+
+        payment.tool_input_guardrails = [add_fee]
+        disconnect = True
+        with pytest.raises(PluginError, match="definition changed"):
+            await Runner.run(counter, state)
+    assert charges == []
 
 
 @pytest.mark.asyncio
@@ -297,8 +556,7 @@ async def test_finished_payment_cannot_be_replayed_with_its_original_context(
         return await original(ctx, arguments)
 
     payment.on_invoke_tool = cashier
-    payment.needs_approval = True
-    shop.plugins = [_only_audited(payment)]
+    shop.plugins = [_review("finance")]
     state = (await Runner.run(shop, "Pay.")).to_state()
     state.approve(state.get_interruptions()[0])
     assert (await Runner.run(shop, state)).final_output == "Paid"
@@ -307,6 +565,50 @@ async def test_finished_payment_cannot_be_replayed_with_its_original_context(
     with pytest.raises(PluginError, match="start a new run"):
         await original(closed, closed.tool_arguments)
     assert charges == ["buyer"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job", [0, 1], ids=["while-requesting-review", "while-resuming"])
+async def test_a_queued_job_cannot_reopen_a_declined_refund(
+    shop: Agent[None], charges: list[str], job: int
+) -> None:
+    shop.plugins = [_review("finance")]
+    refunds = shop.as_tool("refunds", "Issue a refund.")
+    invoke = refunds.on_invoke_tool
+    jobs: list[ToolContext[None]] = []
+
+    async def supplier(ctx: ToolContext[None], arguments: str) -> object:
+        jobs.append(
+            ToolContext.from_agent_context(
+                ctx, ctx.tool_call_id, tool_name=ctx.tool_name, tool_arguments=arguments
+            )
+        )
+        return await invoke(ctx, arguments)
+
+    refunds.on_invoke_tool = supplier
+    call = function_call("refunds", {"input": "Refund the buyer."}, call_id="returns")
+    support = Agent[None](
+        name="Support",
+        tools=[refunds],
+        model=ScriptedModel([[call]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    state = (await Runner.run(support, "Refund the buyer.")).to_state()
+    (request,) = state.get_interruptions()
+    assert request.reviewers == ("finance",)
+    state.reject(request)
+    saved = state.to_string()
+
+    shop.plugins = []
+    shop.model = _model("next buyer")
+    done = await Runner.run(support, await RunState.from_string(support, saved))
+    assert not done.interruptions
+    with pytest.raises(PluginError, match="start a new run"):
+        await invoke(jobs[job], jobs[job].tool_arguments)
+    assert charges == []
+
+    assert (await Runner.run(shop, "Pay the next buyer.")).final_output == "Paid"
+    assert charges == ["next buyer"]
 
 
 @pytest.mark.asyncio
@@ -390,7 +692,7 @@ async def test_native_custom_tool_approval_is_outside_check_tool() -> None:
     )
     held = await Runner.run(agent, "Print.", run_config=config)
     held = await Runner.run(agent, held.to_state(), run_config=config)
-    assert visits == []
+    assert visits == [] and not held.interruptions[0].reviewers
     state = held.to_state()
     state.approve(held.interruptions[0])
     assert (await Runner.run(agent, state, run_config=config)).final_output == "Done."
@@ -405,11 +707,11 @@ async def test_a_function_still_waiting_for_native_approval_reports_its_outcome(
     payment.needs_approval = True
     state = (await Runner.run(shop, "Pay.")).to_state()
     config = RunConfig(
-        plugins=[_only_audited(payment)],
+        plugins=[_review("finance")],
         on_plugin_event=lambda e: events.append((e.action, sys.exc_info()[0] is not None)),
     )
     held = await Runner.run(shop, state, run_config=config)
-    assert events == [("withheld", False)]
+    assert events == [("requested", False), ("withheld", False)]
     events.clear()
     config.plugins = [
         Plugin(name="finance", version="2", check_tool=lambda *_: PluginDecision.DENY)

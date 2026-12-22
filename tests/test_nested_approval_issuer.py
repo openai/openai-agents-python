@@ -7,6 +7,7 @@ from openai.types.responses.response_output_item import McpApprovalRequest
 
 from agents import (
     Agent,
+    FunctionTool,
     HostedMCPTool,
     RunConfig,
     Runner,
@@ -109,6 +110,41 @@ async def test_missing_local_tool_can_return_an_error_to_the_model() -> None:
     result = await Runner.run(desk, state, run_config=settings)
     assert result.final_output == "Refunds are closed."
     assert not paid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approve", [False, True])
+async def test_question_still_goes_to_finance_after_restart(approve: bool) -> None:
+    from agents.plugins import Plugin, PluginDecision, RequiredChecks
+
+    paid: list[int] = []
+    desk = help_desk(paid)
+    old = await Runner.run(desk, "Too small!")
+    (stale,) = old.interruptions
+    assert not stale.reviewers
+    carry = old.to_state()
+    carry.approve(stale)
+    snapshot = carry.to_string()
+
+    delegate = desk.tools[-1]
+    assert isinstance(delegate, FunctionTool)
+    finance = Plugin[None](
+        name="finance.refunds",
+        version="1",
+        check_tool=lambda _, call: None if call.matches(delegate) else PluginDecision.REVIEW,
+    )
+    desk.plugins = [RequiredChecks(finance, policy_id="shop.finance")]
+    held = await Runner.run(desk, await RunState.from_string(desk, snapshot))
+    state = await RunState.from_string(desk, held.to_state().to_string())
+    (shown,) = state.get_interruptions()
+    assert shown.agent is desk and shown.reviewers == ("finance.refunds",)
+    with pytest.raises(UserError, match="current tool review"):
+        state.approve(stale)
+
+    assert not paid
+    (state.approve if approve else state.reject)(shown)
+    assert not (await Runner.run(desk, state)).interruptions
+    assert paid == ([40] if approve else [])
 
 
 @pytest.mark.asyncio

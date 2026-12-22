@@ -602,6 +602,7 @@ def update_run_state_for_interruption(
     run_state._current_step = next_step
     run_state._current_turn = current_turn
     run_state._retain_history(generated_items, session_items)
+    run_state._commit_review()
 
 
 async def save_turn_items_if_needed(

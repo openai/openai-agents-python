@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from types import MethodType
@@ -20,8 +20,10 @@ from .issued_calls import (
 )
 
 if TYPE_CHECKING:
+    from ..items import ToolApprovalItem
     from ..run import Runner, _ManagedRunner
     from ..run_config import RunOptions
+    from ..run_context import _ToolInvocationRecord
     from ..tool_context import ToolContext
     from .plugins import PluginRun
 
@@ -101,6 +103,8 @@ def plugin_failure(message: str, kind: type[PluginError] = PluginError) -> Plugi
 class ToolDispatch(AbstractContextManager["ToolDispatch"]):
     """Runner owns this record from tool selection through supplier invocation."""
 
+    offered: tuple[ToolApprovalItem, ...] = ()
+
     def __init__(
         self,
         context: ToolContext[Any],
@@ -114,6 +118,7 @@ class ToolDispatch(AbstractContextManager["ToolDispatch"]):
         scope = caller.scope
         if scope is None and checked:
             raise _expired()
+        # An issued review still needs consent after the shop removes an optional plugin.
         protected = checked or (scope is not None and scope.configured)
         self.origin = DispatchOrigin(
             protected,
@@ -123,6 +128,8 @@ class ToolDispatch(AbstractContextManager["ToolDispatch"]):
         )
         self.caller = _Caller(scope, self.origin)
         self.failure_detail: str | None = None
+        self.reviews: set[_ToolInvocationRecord] = set()
+        self.record: _ToolInvocationRecord | None = None
         self.record_entry = record_entry
         self.check_stop: Callable[[bool], None] | None = None
         # Until Runner enters the invoker, an approval or guardrail has no authority to call it.
@@ -135,6 +142,42 @@ class ToolDispatch(AbstractContextManager["ToolDispatch"]):
     def require_request(self) -> None:
         _require_request(self.caller.is_current)
 
+    def expect_review(self, review: _ToolInvocationRecord | None) -> None:
+        with self.origin._lock:
+            if self.record is not None and self.check_stop is not None:
+                self.record.mark_reviewed_delegation()
+                if review is not None:
+                    self.reviews.add(review)
+                return
+        raise self.origin.fail(
+            "Cannot verify the enclosing call for tool review. "
+            "Check the service ledger for this order. Don't replay an older snapshot."
+        )
+
+    def check_delivery(self, *, returned: bool) -> None:
+        """Return the child's issued questions or its settled result.
+
+        An enclosing error handler could itself place a replacement order.
+        The app's decision covers the tool it reviewed, including that tool's
+        own recovery. A caller's fallback needs the app to reconcile the order.
+        """
+        if self.origin.failed:
+            return
+        if self.record is None or not self.record.reviewed_delegation:
+            return
+        if returned:
+            due = {
+                review.request_id
+                for record in self.reviews
+                if not record.completed and (review := record.plugin_review) and not review.approved
+            }
+            if due.issubset(q._review_id for q in self.offered):
+                return
+        self.origin.fail(
+            "The supplier couldn't finish an order with a check_tool review. "
+            "Check the service ledger for this order. Don't replay an older snapshot."
+        )
+
     def on_entry(self) -> None:
         from .plugins import capture_dispatch_check
 
@@ -144,12 +187,24 @@ class ToolDispatch(AbstractContextManager["ToolDispatch"]):
             self.origin.live_invocation()
         if self.record_entry is not None:
             self.record_entry()
+        if (record := self.record) is not None and (
+            record.plugin_review is not None or record.reviewed_delegation
+        ):
+            # The native plan keeps the execution record and even partial receipts
+            # for this proposal. A caller on a new response still needs that response.
+            prepare_review().close()
 
     def __exit__(
         self, exc_type: type[BaseException] | None, error: BaseException | None, tb: object
     ) -> None:
-        self.origin.close()
         try:
+            # Stop accepting work, then record the outcome while the caller still owns it.
+            with self.origin._lock:
+                self.check_stop = None
+            try:
+                self.check_delivery(returned=exc_type is None)
+            finally:
+                self.origin.close()
             if exc_type is None:
                 self.origin.check_failure()
             elif self.origin.failed and error is not None and issubclass(exc_type, Exception):
@@ -162,7 +217,6 @@ class ToolDispatch(AbstractContextManager["ToolDispatch"]):
                     self.origin.check_failure()
         finally:
             self.origin._active = None
-            self.check_stop = None
             self.record_entry = None
             _current.reset(self._token)
             del self._token
@@ -214,6 +268,27 @@ def record_returned_plugin_error(origin: DispatchOrigin) -> None:
             "An installed plugin was refused. Check the service ledger before retrying."
         )
     origin.record_plugin_use(failure)
+
+
+def prepare_review(request: _ToolInvocationRecord | None = None) -> ExitStack:
+    """Hold the affected orders. Close after their ledgers have recorded this review."""
+    recorded = ExitStack()
+    scope = _current.get().scope
+    if scope is None or scope.run is None:
+        return recorded
+    until_recorded = scope.run.required.require_reviewed_result(recorded)
+    callers = []
+    origin: DispatchOrigin | None = scope.origin
+    while origin is not None:
+        if (call := origin._invocation()) is not None:
+            if (run := call.caller.run) is not None:
+                until_recorded = run.required.require_reviewed_result(until_recorded)
+            callers.append(call)
+        origin = origin._parent
+    # Reserve every affected order before any ledger can publish the new question.
+    for call in callers:
+        call.expect_review(request)
+    return recorded
 
 
 def replaced_runner_method() -> str | None:

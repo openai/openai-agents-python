@@ -2381,6 +2381,7 @@ async def start_streaming(
                         run_state._current_turn_persisted_item_count = (
                             streamed_result._current_turn_persisted_item_count
                         )
+                        run_state._commit_review()
                     parked_items_deferred = _should_defer_interrupted_session_items(
                         current_agent,
                         run_config,

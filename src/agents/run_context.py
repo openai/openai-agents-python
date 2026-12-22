@@ -20,6 +20,7 @@ from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticSerializationUnexpectedValue, core_schema
 from typing_extensions import Self, TypeVar
 
+from ._plugin_state import Reviewer, ToolReview
 from ._tool_identity import (
     FunctionToolLookupKey,
     HostedMCPApprovalKey,
@@ -163,19 +164,31 @@ class _ToolInvocationRecord:
     executed: bool = False
     completed: bool = False
     mcp_protected: bool = False
+    tool_check_reserved: bool = False
+    plugin_review: ToolReview | None = field(default=None, repr=False)
     reserved_from_history: bool = False
+    reviewed_delegation: bool = False
 
     def __post_init__(self) -> None:
         # Context converters carry the reservation, never the live request identity.
         self.mcp_request_id: str | None = uuid4().hex if self.mcp_protected else None
-        # Protect concurrent users of this ledger without changing saved contexts.
-        self.tool_check_reserved = False
 
     def reserve_mcp_request(self) -> str:
         if self.mcp_request_id is None:
             self.mcp_protected = True
             self.mcp_request_id = uuid4().hex
         return self.mcp_request_id
+
+    def bind_review(self, review: ToolReview) -> None:
+        self.plugin_review = review
+        self.tool_check_reserved = True
+        if review.local_mcp:
+            # JSON can identify the discovered tool but cannot carry its live server grant.
+            self.reserve_mcp_request()
+
+    def mark_reviewed_delegation(self) -> None:
+        self.reviewed_delegation = True
+        self.tool_check_reserved = True
 
     def identity(self, call_id: str) -> InvocationIdentity:
         return self.invocation_type, call_id, self.approval_scope, self.fingerprint
@@ -1041,6 +1054,9 @@ class RunContextWrapper(Generic[TContext]):
 
         exact = self._get_per_call_approval_status_for_record(approval_entry, call_id)
         status = exact if exact is not None else approval_entry.default_decision
+        if status and (review := self._pending_tool_review(call_id)) is not None:
+            if exact is None or not review.approved:
+                return None
         # Inspection and dispatch honor denials but require a live grant for protected calls.
         if (
             status
@@ -1235,6 +1251,10 @@ class RunContextWrapper(Generic[TContext]):
         record = self._tool_invocations.get(call_id)
         return record is not None and record.mcp_request_id is not None and not record.completed
 
+    def _pending_tool_review(self, call_id: str) -> ToolReview | None:
+        record = self._tool_invocations.get(call_id)
+        return record.plugin_review if record is not None and not record.completed else None
+
     def _function_approval_status(
         self, tool: FunctionTool, call_id: str, item: ToolApprovalItem
     ) -> bool | None:
@@ -1245,6 +1265,30 @@ class RunContextWrapper(Generic[TContext]):
             tool_lookup_key=item.tool_lookup_key,
             current_invocation=item,
         )
+
+    def _bind_tool_review(
+        self, item: ToolApprovalItem, reviewers: tuple[Reviewer, ...], tool: FunctionTool
+    ) -> None:
+        status = self._tool_invocation_status(
+            item.raw_item,
+            tool_lookup_key=item.tool_lookup_key,
+            tool_name=item.tool_name,
+            check_tool=True,
+        )
+        if status is None:
+            from .run_internal.plugin_scope import plugin_failure
+
+            raise plugin_failure("Cannot verify the call for review. Restore the original order.")
+        record = self._tool_invocations[status[0][1]]
+        from .run_internal.plugin_scope import prepare_review
+
+        binding = prepare_review(record)
+        review = ToolReview.request(item.raw_item, tool, reviewers, record.plugin_review)
+        record.bind_review(review)
+        item._plugin_review = review.on_form()
+        item._mcp_request_id = record.mcp_request_id
+        # If binding failed, keep the affected orders on hold.
+        binding.close()
 
     def _bind_mcp_request(self, item: ToolApprovalItem) -> None:
         """Bind a local MCP request to this invocation, including detached item copies."""
@@ -1281,6 +1325,13 @@ class RunContextWrapper(Generic[TContext]):
             hosted_identity = None
 
         pending = self._tool_invocations.get(call_id) if call_id else None
+        review = pending.plugin_review if pending is not None else None
+        if approve or approval_item._plugin_review is not None:
+            approval_item._validate_review(review.on_form() if review is not None else None)
+            if review is not None:
+                from .exceptions import PluginError
+
+                review.validate_call(approval_item.raw_item, PluginError)
         request_id = pending.mcp_request_id if pending is not None else None
         if approval_item._mcp_request_id != request_id:
             raise UserError("Use the local MCP approval request issued by this run.")
@@ -1393,6 +1444,9 @@ class RunContextWrapper(Generic[TContext]):
                 call_id, approve, rejection_message, live_grant=request_id is not None and approve
             )
 
+        if pending is not None and review is not None:
+            pending.plugin_review = review.model_copy(update={"approved": approve})
+
         if invocation is not None:
             assert call_id is not None
             self._restored_unbound_approval_call_ids.discard(call_id)
@@ -1401,6 +1455,7 @@ class RunContextWrapper(Generic[TContext]):
         """Approve a tool call, optionally for future calls.
 
         Permanent function-tool decisions apply only to the approval item's agent.
+        Each new plugin review still needs the app's decision.
         """
         self._apply_approval_decision(
             approval_item,
@@ -1485,7 +1540,9 @@ class RunContextWrapper(Generic[TContext]):
         status = self._get_per_call_approval_status_for_record(record, call_id)
         if status is None and not exact_only:
             status = self._get_approval_status_for_record(record, call_id)
-        if status and self._is_pending_mcp_request(call_id):
+        if status and (
+            self._is_pending_mcp_request(call_id) or self._pending_tool_review(call_id) is not None
+        ):
             return None
         if status is not None and bound is not None and bound.approval_scope == scope:
             if bound.identity(call_id) != identity or bound.executed or bound.completed:

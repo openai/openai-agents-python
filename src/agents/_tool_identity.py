@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from weakref import ReferenceType
 
 from typing_extensions import Required, TypedDict
@@ -10,6 +10,9 @@ from typing_extensions import Required, TypedDict
 from . import _debug
 from .exceptions import UserError
 from .logger import logger
+
+if TYPE_CHECKING:
+    from .tool import FunctionTool
 
 BareFunctionToolLookupKey = tuple[Literal["bare"], str]
 NamespacedFunctionToolLookupKey = tuple[Literal["namespaced"], str, str]
@@ -55,6 +58,28 @@ def is_same_mcp_server(
     """Compare live recipients by identity even when server instances compare equal."""
     server = original() if original is not None else None
     return server is not None and current is not None and current() is server
+
+
+def matches_mcp_recipient(
+    original: MCPToolBinding | None,
+    previous: FunctionTool | None,
+    current: FunctionTool,
+    reviewed_definition: str | None,
+) -> bool:
+    if original != current._mcp_tool_binding:
+        return False
+    if reviewed_definition is None and not has_mcp_approval_policy(original):
+        return True
+    # Restoration binds to the server discovered at restore time before fresh approval.
+    if previous is None or not is_same_mcp_server(
+        previous._mcp_server_ref, current._mcp_server_ref
+    ):
+        return False
+    if reviewed_definition is None:
+        return True
+    from .mcp.util import _discovered_definition_digest
+
+    return reviewed_definition == _discovered_definition_digest(current)
 
 
 NamedToolLookupKey = FunctionToolLookupKey | str

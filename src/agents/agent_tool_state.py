@@ -113,7 +113,13 @@ def _nested_decision_state(result: Any, *, detach: bool = True) -> RunState:
     return result.to_state() if state is None else state
 
 
-def child_ready_to_resume(parent: RunContextWrapper[Any], result: Any, *, planning: bool) -> bool:
+def child_ready_to_resume(
+    parent: RunContextWrapper[Any],
+    result: Any,
+    *,
+    planning: bool,
+    offers: set[str] | None = None,
+) -> bool:
     """Read decisions from the run that issued each question.
 
     The planner waits for all answers. Once dispatched, the child can process partial
@@ -122,7 +128,7 @@ def child_ready_to_resume(parent: RunContextWrapper[Any], result: Any, *, planni
     from .run_state import RunState
 
     state = _nested_decision_state(result, detach=not planning)
-    pending = approved = False
+    pending = ready = False
     for question in _questions_to_offer(result):
         nested = (
             state._find_nested_approval_owner(question, mode="plan" if planning else "decide")
@@ -142,11 +148,16 @@ def child_ready_to_resume(parent: RunContextWrapper[Any], result: Any, *, planni
             status = context._legacy_decision(parent, item, apply=not planning)
         if status is False:
             return True
-        if status is True:
-            approved = True
-        else:
-            pending = True
-    return not pending or (approved and not planning)
+        if status is None:
+            review = context._pending_tool_review(call_id)
+            if question._matches_review(review) and (
+                review is None or offers is None or review.request_id in offers
+            ):
+                pending = True
+                continue
+            # Let the supplier deliver a review the caller hasn't seen.
+        ready = True
+    return not pending or (ready and not planning)
 
 
 def _checkpoint_for_parent(result: Any, *, detach: bool) -> RunState | None:

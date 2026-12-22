@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from ..mcp import MCPServer
     from ..model_settings import ModelSettings
     from ..models.interface import Model
-    from ..plugins import Plugin
+    from ..plugins import PluginEntry
     from ..prompts import DynamicPromptFunction, Prompt
     from ..tool import Tool
     from ..util._types import MaybeAwaitable
@@ -111,7 +111,7 @@ class SandboxAgent(Agent[TContext], _SandboxAgentFields[TContext]):
             capabilities: Sequence[Capability] = ...,
             run_as: User | dict[str, Any] | str | None = None,
             *,
-            plugins: Sequence[Plugin[TContext]] = (),
+            plugins: Sequence[PluginEntry[TContext]] = (),
         ) -> None: ...
 
     async def get_all_tools(self, run_context: RunContextWrapper[TContext]) -> list[Tool]:

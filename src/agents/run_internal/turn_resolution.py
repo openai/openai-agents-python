@@ -47,12 +47,13 @@ from .._tool_identity import (
     get_tool_call_trace_name,
     get_tool_trace_name_for_tool,
     has_mcp_approval_policy,
-    is_same_mcp_server,
+    matches_mcp_recipient,
     resolve_tool_name_collisions,
     restore_tool_call_routing_identity,
     should_allow_bare_name_approval_alias,
 )
 from .._tool_invocation import (
+    tool_approval_identity,
     tool_invocation_call_id,
     tool_invocation_identity_and_scope,
     tool_output_identity,
@@ -174,8 +175,10 @@ from .items import (
     run_item_to_input_item,
     shell_rejection_item,
 )
+from .plugin_delegation import reserve_paused_delegates, validate_paused_delegates
 from .plugin_scope import current_origin
 from .plugin_tool_review import report_tool_refusal
+from .plugins import current_plugin_run
 from .run_cancellation import (
     _close_tool_results,
     _in_run_scope,
@@ -684,6 +687,8 @@ async def execute_handoffs(
                     tool_output_guardrail_results=list(tool_output_guardrail_results or []),
                 )
         register_agent_tool_configuration(new_agent)
+        if plugins := current_plugin_run():
+            plugins.enter_agent(new_agent)
         span_handoff.span_data.to_agent = new_agent.name
         if multiple_handoffs:
             requested_agents = [handoff.handoff.agent_name for handoff in run_handoffs]
@@ -1697,6 +1702,7 @@ async def resolve_interrupted_turn(
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     """Continue a turn that was previously interrupted waiting for tool approval."""
+    delegates = reserve_paused_delegates(run_state) if run_state is not None else ()
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
     output_index = _build_tool_output_index(original_pre_step_items)
@@ -1907,6 +1913,10 @@ async def resolve_interrupted_turn(
     def _approval_matches_agent(approval: ToolApprovalItem) -> bool:
         if approval in forwarded:
             return False
+        if approval._plugin_review is not None:
+            record = context_wrapper._recorded_invocation(tool_approval_identity(approval))
+            if record is None or record.completed or record.plugin_review is None:
+                return False
         approval_agent = approval.agent
         if approval_agent is None:
             return False
@@ -2082,6 +2092,8 @@ async def resolve_interrupted_turn(
     def _computer_output_exists(call_id: str) -> bool:
         return _has_output_item(call_id, "computer_call_output")
 
+    offered_reviews = {q._review_id for q in forwarded if q._review_id is not None}
+
     def _function_output_exists(run: ToolRunFunction) -> bool:
         call_id = extract_tool_call_id(run.tool_call)
         if not call_id:
@@ -2097,7 +2109,9 @@ async def resolve_interrupted_turn(
             scope_id=tool_state_scope_id,
         )
         if pending_run_result and getattr(pending_run_result, "interruptions", None):
-            if child_ready_to_resume(context_wrapper, pending_run_result, planning=True):
+            if child_ready_to_resume(
+                context_wrapper, pending_run_result, planning=True, offers=offered_reviews
+            ):
                 rerun_function_call_ids.add(call_id)
                 return False
             return True
@@ -2569,6 +2583,8 @@ async def resolve_interrupted_turn(
         available_handoffs,
         collision_policy=run_config.tool_name_collision_policy,
     )
+    if delegates and run_state is not None:
+        validate_paused_delegates(run_state, resolved_tools, delegates)
     configured_native_tools = tuple(
         tool
         for tool in snapshot_agent_tools(execution_agent)
@@ -2897,24 +2913,22 @@ async def resolve_interrupted_turn(
         original_binding = processed_response.mcp_tool_bindings.get(call_id)
         current_function = current_functions.get(call_id)
         if current_function is not None:
-            current_binding = current_function.function_tool._mcp_tool_binding
             missing_mcp_binding = (
                 original_binding is None
                 and approval_record is not None
                 and approval_record.tool_origin is not None
                 and approval_record.tool_origin.type == ToolOriginType.MCP
             )
-            # A restored run binds to the server discovered at restore time before fresh approval.
-            changed_server = has_mcp_approval_policy(original_binding) and (
-                stale_function is None
-                or not is_same_mcp_server(
-                    stale_function.function_tool._mcp_server_ref,
-                    current_function.function_tool._mcp_server_ref,
-                )
-            )
+            review = context_wrapper._pending_tool_review(call_id)
             # Rejected calls cannot execute.
             if approval_status is not False and (
-                missing_mcp_binding or original_binding != current_binding or changed_server
+                missing_mcp_binding
+                or not matches_mcp_recipient(
+                    original_binding,
+                    stale_function.function_tool if stale_function else None,
+                    current_function.function_tool,
+                    review.mcp_definition if review else None,
+                )
             ):
                 raise UserError(
                     "Cannot resume a local MCP tool call with a missing or different recipient "
@@ -3021,7 +3035,7 @@ async def resolve_interrupted_turn(
         if not _approval_matches_agent(original_approval):
             nested_approval = forwarded.get(original_approval)
             if nested_approval is None:
-                if any(
+                if original_approval._plugin_review is not None or any(
                     agent_tool_resume_checkpoint_owns_approval(
                         nested_result,
                         original_approval,
@@ -3049,6 +3063,14 @@ async def resolve_interrupted_turn(
                 else None
             )
             if nested_status is None:
+                if (
+                    nested_context is not None
+                    and nested_call_id is not None
+                    and not original_approval._matches_review(
+                        nested_context._pending_tool_review(nested_call_id)
+                    )
+                ):
+                    continue
                 _add_pending_interruption(original_approval, nested_owner=nested_approval)
             continue
         approval_snapshot = validated_function_approval_items.get(original_approval)
@@ -3285,6 +3307,12 @@ async def resolve_interrupted_turn(
             item: owner.item
             for item, owner in carried_nested_interruptions.items()
             if id(owner.child_result) in replaced_child_results
+            or (
+                # Offer the delegation's new review before questions inside it.
+                (parent := context_wrapper._tool_invocations.get(owner.enclosing_call_id))
+                and parent.plugin_review
+                and parent.plugin_review.approved is not True
+            )
         }
         if superseded_items:
             pending_interruptions[:] = [

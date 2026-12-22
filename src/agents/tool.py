@@ -518,8 +518,8 @@ class FunctionTool:
     return a string error message (which will be sent back to the LLM).
 
     To forward to a decorated tool's original invoker, await it inside this callback.
-    With plugins installed, using this context to call the invoker before
-    dispatch or after the invocation ends raises PluginError.
+    With plugins installed or an outstanding plugin review, using this context to call
+    the invoker before dispatch or after the invocation ends raises PluginError.
     """
 
     strict_json_schema: bool = True
@@ -791,6 +791,34 @@ class _FailureHandlingFunctionToolInvoker:
 
             self._on_handled_error(self._function_tool, cast(Exception, e), input, ctx)
             return result
+
+
+@dataclass(frozen=True, eq=False, repr=False)
+class _AgentToolInvoker:
+    """Keep the declaration with the callable Runner will actually invoke."""
+
+    agent: Agent[Any]
+    config: RunConfig | None
+    invoke: Callable[[_AgentToolInvoker, ToolContext[Any], str], Awaitable[Any]]
+
+    def __call__(self, ctx: ToolContext[Any], arguments: str) -> Awaitable[Any]:
+        return self.invoke(self, ctx, arguments)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _AgentToolInvoker:
+        # Agent.as_tool copies have always referred to the original Agent and settings.
+        return self
+
+    def settings(self, parent: RunConfig | None) -> RunConfig | None:
+        return self.config if self.config is not None else parent
+
+
+def _declared_delegate_config(tool: FunctionTool, agent: Agent[Any]) -> RunConfig | None:
+    callback = tool.on_invoke_tool
+    if type(callback) is _FailureHandlingFunctionToolInvoker:
+        impl = callback._invoke_tool_impl
+        if type(impl) is _AgentToolInvoker and impl.agent is agent:
+            return impl.config
+    return None
 
 
 def with_function_tool_failure_error_handler(
@@ -2353,6 +2381,8 @@ async def maybe_invoke_function_tool_failure_error_function(
     if _recovery_stopped():
         return None
 
+    if origin is not None:
+        origin.check_recovery()
     if _in_run_scope():
         _detach_data_redacted_error_traceback(error)
     formatter_error = _coerce_tool_error_for_failure_error_function(error)
@@ -2601,7 +2631,7 @@ async def _invoke_function_tool_with_metadata(
             raise timeout_error from exc
 
         if (origin := dispatch_origin(context)) is not None:
-            origin.check_failure()
+            origin.check_recovery()
         timeout_error_function = function_tool.timeout_error_function
         if timeout_error_function is None:
             return _FunctionToolInvocationResult(

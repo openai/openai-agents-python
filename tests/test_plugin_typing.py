@@ -9,7 +9,14 @@ import pytest
 from typing_extensions import assert_type
 
 from agents import Agent, Runner
-from agents.plugins import ModelPatch, Plugin, PluginContext
+from agents.plugins import (
+    ModelPatch,
+    Plugin,
+    PluginContext,
+    PluginDecision,
+    PluginToolCall,
+    RequiredChecks,
+)
 from agents.run_config import ModelInputData
 from agents.testing import ScriptedModel, assistant_message
 
@@ -54,6 +61,16 @@ async def test_bookseller_and_theater_install_the_same_protocol_plugin() -> None
 
 
 if TYPE_CHECKING:
+
+    def _currency_check(ctx: PluginContext[_Sale], call: PluginToolCall) -> PluginDecision | None:
+        return None if ctx.context.currency == "GBP" else PluginDecision.REVIEW
+
+    finance = Plugin(name="finance", version="1", check_tool=_currency_check)
+    required = RequiredChecks(finance, policy_id="shop.purchases")
+    assert_type(required, RequiredChecks[_Sale])
+    Agent[_BookOrder](name="Books", plugins=[_formatter, required])
+    Agent[object](name="Market", plugins=[required])  # type: ignore[list-item]
+
     # A theater can reuse a callback that only needs the sale currency.
     Plugin[_Ticket](name="ticket.price", version="1", before_model=_format)
 

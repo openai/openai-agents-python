@@ -40,6 +40,7 @@ from openai.types.responses.response_output_item import (
 from pydantic import BaseModel, StringConstraints, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, TypedDict, TypeVar
 
+from ._plugin_state import HandoffAgentRef, RequiredCheck, ReviewForm, SavedPluginChecks
 from ._run_state_agent_identity import (
     _build_agent_identity_keys_by_id,
     _build_agent_identity_map,
@@ -77,6 +78,7 @@ from .agent import Agent
 from .agent_tool_state import _approval_owner_state, _nested_decision_state
 from .exceptions import (
     ModelBehaviorError,
+    PluginError,
     UserError,
     _detach_source_exception_traceback,
     _HandoffGuardrailConfigError,
@@ -145,6 +147,7 @@ from .run_internal.items import (
     nested_history_run_item_occurrence_key,
     run_item_to_input_item,
 )
+from .run_internal.plugin_checks import INITIAL_CHECKPOINT, checked_snapshot
 from .run_internal.run_cancellation import _record_retained_history
 from .run_internal.tool_caller import (
     ensure_programmatic_tool_call_parent,
@@ -287,6 +290,14 @@ def _uses_local_mcp_approval(agent: Agent[Any]) -> bool:
 CURRENT_SCHEMA_VERSION = "1.26"
 MCP_APPROVAL_SCHEMA_VERSION = "1.27"
 RESPONSE_METADATA_SCHEMA_VERSION = "1.28"
+PLUGIN_CHECK_SCHEMA_VERSION = "1.29"
+_CHANGED_PLUGIN_AGENT = (
+    "Cannot identify the Agent handling this protected order. "
+    "Restore with the original Agents and tool registrations. If it still fails, "
+    "keep the order pending and ask the supplier whether a function calls another "
+    "Agent internally. For new orders, register delegates with Agent.as_tool "
+    "and use distinct names for handoff destinations."
+)
 _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
@@ -354,6 +365,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
     "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
+    "1.29": "Preserves required plugin checks and outstanding reviews across delegation.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -911,7 +923,9 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
-    Saves use schema 1.26 by default. Route snapshots to workers that support 1.28 when
+    Saves use schema 1.26 by default. A required plugin check or pending plugin review
+    on this run or any saved delegate requires a worker that supports 1.29. Supply
+    today's RequiredChecks entries on resume. Use at least 1.28 when
     this run or a nested run records strict MCP argument omissions or delivery of hosted
     MCP approval responses or status-only patch results, or retains a pending compaction row ID.
     Earlier snapshots can still
@@ -1032,6 +1046,10 @@ class RunState(Generic[TContext, TAgent]):
     _sandbox: dict[str, Any] | None = field(default=None, repr=False)
     """Serialized sandbox resume payload for sandbox-aware runs."""
 
+    _bound_plugin_checks: tuple[RequiredCheck, ...] | None = field(
+        default=None, init=False, repr=False
+    )
+
     _schema_version: str = field(default=CURRENT_SCHEMA_VERSION, repr=False)
     """Schema version the snapshot was loaded from for schema-gated resume compatibility."""
 
@@ -1048,6 +1066,10 @@ class RunState(Generic[TContext, TAgent]):
     _handoff_guardrails_pending: bool = field(default=False, repr=False)
 
     _terminal_unrecoverable: bool = field(default=False, repr=False)
+    _last_review: object = field(default=INITIAL_CHECKPOINT, init=False, repr=False, compare=False)
+    # Concurrent delegates can be writing separate proposals. None means that even
+    # after they finish, the order needs a new response to represent their work.
+    _unrecorded_reviews: set[object | None] = field(init=False, repr=False, compare=False)
     """Set once a final output, its guardrails, and its terminal hooks have all completed.
 
     It closes the state for the window where the run owns an accepted result that no resume can
@@ -1097,6 +1119,7 @@ class RunState(Generic[TContext, TAgent]):
         self._pending_session_write = None
         self._session_write_in_progress = False
         self._terminal_unrecoverable = False
+        self._unrecorded_reviews = set()
         from .agent_tool_state import get_agent_tool_state_scope
 
         self._agent_tool_state_scope_id = get_agent_tool_state_scope(context)
@@ -1364,6 +1387,8 @@ class RunState(Generic[TContext, TAgent]):
         current = canonical_matches[0] if canonical_matches else None
         if current is not None and current._mcp_request_id != approval_item._mcp_request_id:
             raise UserError("Use the local MCP approval request issued by this run.")
+        if current is not None:
+            approval_item._validate_form_copy(current)
         return current
 
     def _validate_handoff_guardrails(self, enabled: bool) -> None:
@@ -1447,14 +1472,46 @@ class RunState(Generic[TContext, TAgent]):
             for item in boundary.pending_items(self._generated_items, self._session_items[start:])
         )
 
+    @property
+    def _required_plugin_checks(self) -> tuple[RequiredCheck, ...]:
+        if self._bound_plugin_checks is None:
+            # A manually constructed order has no Runner installation until its first use.
+            root = self._starting_agent
+            if root is None:
+                self._bound_plugin_checks = ()
+            else:
+                from .run_config import RunConfig
+                from .run_internal.plugins import PluginRun
+
+                self._bound_plugin_checks = PluginRun(
+                    RunConfig(), root, None, None
+                ).required.records
+        return self._bound_plugin_checks
+
+    def _reviewed_invocations(self) -> Iterator[tuple[str, _ToolInvocationRecord]]:
+        if self._context is not None:
+            for key, record in self._context._tool_invocations.items():
+                if not record.completed and (
+                    record.plugin_review is not None or record.reviewed_delegation
+                ):
+                    yield key, record
+
+    def _has_plugin_checks(self, *, recorded_only: bool = False) -> bool:
+        checks = self._bound_plugin_checks if recorded_only else self._required_plugin_checks
+        return bool(checks) or any(self._reviewed_invocations())
+
+    def _checkpoint_tree(self) -> Iterator[RunState[Any, Any]]:
+        yield self
+        for child in self._child_checkpoints(active_only=False):
+            yield from child._checkpoint_tree()
+
     def _has_checkpoint_requirement(self, *, include_unsettled: bool) -> bool:
-        return (
-            self._requires_handoff_input_guardrails
-            or (include_unsettled and self._requires_live_response())
-            or any(
-                child._has_checkpoint_requirement(include_unsettled=include_unsettled)
-                for child in self._child_checkpoints(active_only=False)
-            )
+        return any(
+            s._requires_handoff_input_guardrails
+            or s._has_plugin_checks()
+            or s._review_checkpoint is None
+            or (include_unsettled and s._requires_live_response())
+            for s in self._checkpoint_tree()
         )
 
     def _processed_responses(self) -> Sequence[ModelResponse]:
@@ -1638,6 +1695,8 @@ class RunState(Generic[TContext, TAgent]):
         """Approve a tool call and rerun with this state to continue.
 
         For function tools, ``always_approve`` applies only to the approval item's agent.
+        Each new plugin review still needs the app's decision. Use the item's ``reviewers``
+        to find the publishers that requested it.
         """
         if self._context is None:
             raise UserError("Cannot approve tool: RunState has no context")
@@ -1730,7 +1789,7 @@ class RunState(Generic[TContext, TAgent]):
                 # A shared wrapper can also contain pending denials from unrelated runs.
                 response = self._last_processed_response
                 if response is not None and any(
-                    has_mcp_approval_policy(response.mcp_tool_bindings.get(call_id))
+                    call_id in response.mcp_tool_bindings
                     and self._context._is_pending_mcp_request(call_id)
                     for call_id in record.rejected
                 ):
@@ -1777,6 +1836,7 @@ class RunState(Generic[TContext, TAgent]):
                 invocation.executed
                 and (invocation.invocation_type, call_id, invocation.fingerprint) not in continuing
             )
+            or invocation.plugin_review is not None
         }
         unbound = receipts.keys() & self._context._restored_unbound_approval_call_ids
         if unbound and not receipts_preserve_votes(
@@ -2156,6 +2216,17 @@ class RunState(Generic[TContext, TAgent]):
             self._session_items = list(session_items)
         _record_retained_history(self, pending_interruption=pending_interruption)
 
+    @property
+    def _review_checkpoint(self) -> object | None:
+        last = self._last_review
+        return None if self._unrecorded_reviews else last
+
+    def _commit_review(self) -> None:
+        """A full step and its replay history now represent the review."""
+        if self._unrecorded_reviews and self._unrecorded_reviews == {None}:
+            self._last_review = object()
+            self._unrecorded_reviews = set()
+
     def _mark_generated_items_merged_with_last_processed(self) -> None:
         """Remember that _generated_items already include the current processed response."""
         self._generated_items_last_processed_marker = self._current_generated_items_merge_marker()
@@ -2240,6 +2311,7 @@ class RunState(Generic[TContext, TAgent]):
             self._generated_items_last_processed_marker = current_merge_marker
         return generated_items
 
+    @checked_snapshot
     def to_json(
         self,
         *,
@@ -2249,8 +2321,10 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        Strict MCP omissions, tool delivery records and compaction row IDs require schema 1.28.
-        Local MCP approval policies require at least 1.27. Other runs use 1.26.
+        A required plugin check or outstanding tool review on this order or a saved
+        delegate requires schema 1.29 and an identifiable active agent. Strict MCP
+        omissions, tool delivery records and compaction row IDs require at least 1.28.
+        Local MCP approval policies require at least 1.27. The default is 1.26.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -2264,10 +2338,10 @@ class RunState(Generic[TContext, TAgent]):
             A dictionary representation of the run state.
 
         Raises:
-            UserError: If required state (agent, context) is missing, same-name agents
-                cannot be distinguished without hook instance attributes, or saving
-                would lose information needed to finish an interrupted response. For
-                indistinguishable agents, use unique names before starting the run.
+            UserError: If required state (agent, context) is missing, the graph cannot
+                distinguish agents needed on restore, or saving would lose information
+                needed to finish an interrupted response. Use unique agent names when
+                starting a run that you plan to save.
         """
         if self._requires_live_response():
             raise UserError(
@@ -2383,7 +2457,8 @@ class RunState(Generic[TContext, TAgent]):
             self._serialize_item(item, agent_identity_keys_by_id=agent_identity_keys_by_id)
             for item in list(self._session_items)
         ]
-        result["current_step"] = self._serialize_current_step()
+        offers: list[tuple[dict[str, Any], ReviewForm]] = []
+        result["current_step"] = self._serialize_current_step(agent_identity_keys_by_id, offers)
         result["last_model_response"] = _serialize_last_model_response(model_responses)
         saved_response = (
             self._serialize_processed_response(
@@ -2424,6 +2499,32 @@ class RunState(Generic[TContext, TAgent]):
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
         if _has_response_metadata(result):
             result["$schemaVersion"] = RESPONSE_METADATA_SCHEMA_VERSION
+        outstanding = dict(self._reviewed_invocations())
+        if self._required_plugin_checks or outstanding or _has_child_plugin_checks(result):
+            root = self._starting_agent
+            active = HandoffAgentRef.capture(root, agents, self._current_agent)
+            if active is None and self._current_agent is not root:
+                raise UserError(
+                    "Cannot save this protected order without an identifiable active Agent. "
+                    "Keep the live RunState. Include the active Agent in the approved graph "
+                    "and give same-named Agents distinct names before serializing."
+                )
+            # Older readers can discard an unrecognized child. Protect the enclosing state too.
+            result["$schemaVersion"] = PLUGIN_CHECK_SCHEMA_VERSION
+            result["plugin_checks"] = SavedPluginChecks(
+                active_agent=active,
+                requirements=self._required_plugin_checks,
+                reviews={
+                    key: call.plugin_review
+                    for key, call in outstanding.items()
+                    if call.plugin_review is not None
+                },
+                reviewed_delegations=tuple(
+                    key for key, call in outstanding.items() if call.reviewed_delegation
+                ),
+            ).model_dump(mode="json")
+            for entry, form in offers:
+                entry["plugin_review"] = form.model_dump(mode="json")
         if self._requires_handoff_input_guardrails:
             result["requires_handoff_input_guardrails"] = True
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
@@ -2504,16 +2605,14 @@ class RunState(Generic[TContext, TAgent]):
             )
         return result
 
-    def _serialize_current_step(self) -> dict[str, Any] | None:
-        """Serialize the current resumable step."""
+    def _serialize_current_step(
+        self,
+        agent_identity_keys_by_id: Mapping[int, str],
+        offers: list[tuple[dict[str, Any], ReviewForm]],
+    ) -> dict[str, Any] | None:
+        """Keep the forms issued with this step so protected saves can include them."""
         # Import at runtime to avoid circular import
         from .run_internal.run_steps import NextStepInterruption, NextStepRunAgain
-
-        agent_identity_keys_by_id = (
-            _build_agent_identity_keys_by_id(cast(Agent[Any], self._starting_agent))
-            if self._starting_agent is not None
-            else None
-        )
 
         if isinstance(self._current_step, NextStepRunAgain):
             return {"type": "next_step_run_again"}
@@ -2521,15 +2620,18 @@ class RunState(Generic[TContext, TAgent]):
         if self._current_step is None or not isinstance(self._current_step, NextStepInterruption):
             return None
 
-        interruptions_data = [
-            _serialize_tool_approval_interruption(
+        interruptions_data = []
+        for item in self._current_step.interruptions:
+            if not isinstance(item, ToolApprovalItem):
+                continue
+            entry = _serialize_tool_approval_interruption(
                 item,
                 include_tool_name=item.tool_name is not None,
                 agent_identity_keys_by_id=agent_identity_keys_by_id,
             )
-            for item in self._current_step.interruptions
-            if isinstance(item, ToolApprovalItem)
-        ]
+            if item._plugin_review is not None:
+                offers.append((entry, item._plugin_review))
+            interruptions_data.append(entry)
 
         return {
             "type": "next_step_interruption",
@@ -2649,6 +2751,7 @@ class RunState(Generic[TContext, TAgent]):
 
         return ""
 
+    @checked_snapshot
     def to_string(
         self,
         *,
@@ -3392,7 +3495,10 @@ def _validate_nested_checkpoint(functions: Sequence[ToolRunFunction], scope_id: 
         # A detached checkpoint cannot represent these requirements without an interruption.
         if not live.get_interruptions():
             reason = None
-            if live._has_checkpoint_requirement(include_unsettled=False):
+            if live._has_plugin_checks():
+                reason = "with plugin checks"
+                recovery = "Retry the original in-memory state with the required configuration."
+            elif live._has_checkpoint_requirement(include_unsettled=False):
                 reason = "with handoff input guardrails"
                 recovery = "Retry the original in-memory state with the required configuration."
             elif agent_tool_resume_has_mcp_approval(pending):
@@ -3446,13 +3552,21 @@ def _serialize_pending_nested_agent_tool_runs(
             continue
 
         protected = any(
-            isinstance(item, ToolApprovalItem) and item._mcp_request_id is not None
+            isinstance(item, ToolApprovalItem)
+            and (item._mcp_request_id is not None or item._plugin_review is not None)
             for item in interruptions
         )
         try:
             nested_state = _checkpoint_for_parent(pending_run_result, detach=False)
+        except PluginError:
+            raise
         except Exception:
-            if strict_context or protected:
+            live = _existing_child_state(pending_run_result)
+            if (
+                strict_context
+                or protected
+                or (live is not None and live._has_checkpoint_requirement(include_unsettled=True))
+            ):
                 raise
             logger.warning(
                 "Failed to capture nested agent run state for tool call %s.",
@@ -3472,7 +3586,7 @@ def _serialize_pending_nested_agent_tool_runs(
                 strict_context=strict_context,
                 include_tracing_api_key=include_tracing_api_key,
             )
-        except AmbiguousSavedDecision:
+        except (AmbiguousSavedDecision, PluginError):
             raise
         except Exception:
             if (
@@ -4723,6 +4837,7 @@ def _protected_run_states(data: object) -> Iterator[Mapping[str, Any]]:
         if (
             "requires_handoff_input_guardrails" in saved
             or "mcp_approval_agents" in saved
+            or "plugin_checks" in saved
             or saved.get("$schemaVersion") == RESPONSE_METADATA_SCHEMA_VERSION
         ):
             yield saved
@@ -4744,6 +4859,38 @@ def _nested_run_states(data: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
                 child = entry.get("agent_run_state")
                 if isinstance(child, Mapping):
                     yield child
+
+
+def _has_child_plugin_checks(data: Mapping[str, Any]) -> bool:
+    return any("plugin_checks" in child for child in _nested_run_states(data))
+
+
+def _read_review_form(
+    data: object, validation_error_factory: RunStateValidationErrorFactory
+) -> ReviewForm:
+    try:
+        return ReviewForm.model_validate(data)
+    except ValidationError:
+        pass
+    raise validation_error_factory("Invalid saved review interruption.", UserError)
+
+
+def _read_plugin_checks(
+    saved: Mapping[str, Any], validation_error_factory: RunStateValidationErrorFactory
+) -> SavedPluginChecks:
+    try:
+        checks = SavedPluginChecks.model_validate(saved.get("plugin_checks"))
+    except ValidationError:
+        pass
+    else:
+        if (
+            checks.requirements
+            or checks.reviews
+            or checks.reviewed_delegations
+            or _has_child_plugin_checks(saved)
+        ):
+            return checks
+    raise validation_error_factory("Invalid saved plugin checks.", UserError)
 
 
 def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
@@ -4776,12 +4923,22 @@ def _validate_saved_run_state_versions(
         processed = saved.get("last_processed_response")
         bindings = processed.get("mcp_tool_bindings") if isinstance(processed, Mapping) else None
         has_response_metadata = _has_response_metadata(saved)
-        if (
-            saved.get("$schemaVersion") == RESPONSE_METADATA_SCHEMA_VERSION
-        ) != has_response_metadata:
+        has_plugins = "plugin_checks" in saved
+        label = saved.get("$schemaVersion")
+        if (label == PLUGIN_CHECK_SCHEMA_VERSION) != has_plugins or (
+            not has_plugins and _has_child_plugin_checks(saved)
+        ):
+            raise validation_error_factory("Invalid plugin checks schema version.", UserError)
+        if has_plugins and saved is not state_json:
+            # Reject a child's unknown check kind before restoring the parent's context.
+            _read_plugin_checks(saved, validation_error_factory)
+        if not has_plugins and (
+            (label == RESPONSE_METADATA_SCHEMA_VERSION) != has_response_metadata
+        ):
             raise validation_error_factory("Invalid response metadata schema version.", UserError)
         if (
-            not has_response_metadata
+            not has_plugins
+            and not has_response_metadata
             and (saved.get("$schemaVersion") == MCP_APPROVAL_SCHEMA_VERSION) != has_mcp_policy
         ) or (
             not has_mcp_policy
@@ -4799,6 +4956,7 @@ def _validate_saved_run_state_versions(
             raise validation_error_factory("Invalid local MCP approval schema version.", UserError)
         if (
             saved is not state_json
+            and not has_plugins
             and not has_response_metadata
             and not has_guardrail_marker
             and not defaults
@@ -4840,7 +4998,7 @@ def _validate_run_state_schema_version(
         raise validation_error_factory(
             "Run state schema version is not supported. "
             f"Supported versions are: {supported_versions}. "
-            f"The latest supported version is {RESPONSE_METADATA_SCHEMA_VERSION}.",
+            f"The latest supported version is {PLUGIN_CHECK_SCHEMA_VERSION}.",
             UserError,
         )
     return schema_version
@@ -4869,6 +5027,11 @@ async def _build_run_state_from_json(
     schema_version = _validate_run_state_schema_version(
         state_json,
         validation_error_factory=validation_error_factory,
+    )
+    checks = (
+        _read_plugin_checks(state_json, validation_error_factory)
+        if schema_version == PLUGIN_CHECK_SCHEMA_VERSION
+        else None
     )
     schema_major, schema_minor = (int(part) for part in schema_version.split(".", maxsplit=1))
     programmatic_major, programmatic_minor = (
@@ -4921,6 +5084,13 @@ async def _build_run_state_from_json(
     )
     if current_agent is None:
         raise validation_error_factory("Run state agent not found in agent map", UserError)
+    if checks is not None:
+        active = checks.active_agent
+        expected = (
+            initial_agent if active is None else active.resolve(initial_agent, agent_identity_map)
+        )
+        if current_agent is not expected:
+            raise validation_error_factory(_CHANGED_PLUGIN_AGENT, UserError)
 
     context_data = state_json["context"]
     usage = deserialize_usage(context_data.get("usage", {}))
@@ -4986,6 +5156,7 @@ async def _build_run_state_from_json(
             record.mcp_request_id is not None
             or record.tool_check_reserved
             or "mcp_approval_agents" in state_json
+            or "plugin_checks" in state_json
         )
         for record in context._tool_invocations.values()
     ):
@@ -5046,7 +5217,7 @@ async def _build_run_state_from_json(
             )
         # Traversal-derived suffixes cannot authorize indistinguishable owners.
         if id(owner) in ambiguous_approval_owners:
-            if "mcp_approval_agents" in state_json:
+            if "mcp_approval_agents" in state_json or "plugin_checks" in state_json:
                 ambiguous_rejections.update(
                     context._restore_approval_record(entry["decision"]).rejected
                 )
@@ -5084,6 +5255,21 @@ async def _build_run_state_from_json(
     )
     state._starting_agent = initial_agent
     state._schema_version = schema_version
+    if checks is not None:
+        state._bound_plugin_checks = checks.requirements
+        if any(required.hook == "check_tool" for required in checks.requirements):
+            for reserved in context._tool_invocations.values():
+                if reserved.invocation_type == "function_call" and not reserved.completed:
+                    reserved.tool_check_reserved = True
+        for review_call_id, review in checks.reviews.items():
+            invocation = context._tool_invocations.get(review_call_id)
+            if (
+                invocation is None
+                or invocation.invocation_type != "function_call"
+                or invocation.completed
+            ):
+                raise validation_error_factory("Invalid saved plugin checks.", UserError)
+            invocation.bind_review(review)
     state._requires_handoff_input_guardrails = state_json.get(
         "requires_handoff_input_guardrails", False
     )
@@ -5331,6 +5517,10 @@ async def _build_run_state_from_json(
             )
             if approval_item is not None:
                 interruptions.append(approval_item)
+                if checks is not None and "plugin_review" in item_data:
+                    approval_item._plugin_review = _read_review_form(
+                        item_data["plugin_review"], validation_error_factory
+                    )
 
         from .run_internal.run_steps import NextStepInterruption
 
@@ -5365,7 +5555,7 @@ async def _build_run_state_from_json(
         if state._current_step.response_accepted:
             state._clear_generated_items_last_processed_marker()
         questions = state._current_step.interruptions
-        protected = "mcp_approval_agents" in state_json
+        protected = "mcp_approval_agents" in state_json or checks is not None
         candidates: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]] = {}
         forwarded = []
         for index, approval_item in enumerate(questions):
@@ -5381,10 +5571,12 @@ async def _build_run_state_from_json(
                 continue
             if issuer is not None:
                 forwarded.append((issuer.state, issuer.item))
-                # Keep the parent's raw item detached and the child's decision metadata current.
                 if protected:
+                    # Keep the review the caller actually received.
                     questions[index] = dataclasses.replace(
-                        issuer.item, raw_item=approval_item.raw_item
+                        issuer.item,
+                        raw_item=approval_item.raw_item,
+                        _plugin_review=approval_item._plugin_review,
                     )
                 continue
             local_pending.append(approval_item)
@@ -5569,6 +5761,7 @@ async def _build_run_state_from_json(
         state,
         local_pending=local_pending,
         reconstruct_legacy=(schema_major, schema_minor) < (1, 15),
+        reviewed_delegations=checks.reviewed_delegations if checks else (),
         validation_error_factory=validation_error_factory,
     )
 
@@ -5613,11 +5806,18 @@ def _reconcile_mcp_arguments(
         return call
 
 
+_INVALID_REVIEWED_DELEGATION = (
+    "Cannot verify the reviewed delegation in this order. "
+    "Use the latest snapshot from the worker that paused it."
+)
+
+
 def _validate_completed_tool_invocations(
     state: RunState[Any, Agent[Any]],
     *,
     local_pending: Sequence[ToolApprovalItem],
     reconstruct_legacy: bool = False,
+    reviewed_delegations: tuple[str, ...] = (),
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
 ) -> None:
     """Reconcile invocation bindings with restored calls and outputs."""
@@ -5919,14 +6119,23 @@ def _validate_completed_tool_invocations(
             if not receipts_preserve_votes(state, state._context, entered_unbound):
                 raise AmbiguousSavedDecision
 
-    for call_id, record in completed_records.items():
+    def matches_call(call_id: str, record: _ToolInvocationRecord, *, allow_handoff: bool) -> bool:
         expected_call = (record.invocation_type, call_id, record.fingerprint)
-        expected_output = (record.invocation_type, call_id)
         occurrences = occurrences_by_call_id.get(call_id, [])
+        return (
+            bool(occurrences)
+            and call_id not in uncanonical_call_ids
+            and all(
+                expected_call in occurrence
+                and (allow_handoff or occurrence[expected_call][3] != "handoff")
+                for occurrence in occurrences
+            )
+        )
+
+    for call_id, record in completed_records.items():
+        expected_output = (record.invocation_type, call_id)
         if (
-            not occurrences
-            or call_id in uncanonical_call_ids
-            or any(expected_call not in occurrence for occurrence in occurrences)
+            not matches_call(call_id, record, allow_handoff=True)
             or expected_output not in restored_outputs
         ):
             raise validation_error_factory(
@@ -5934,6 +6143,18 @@ def _validate_completed_tool_invocations(
                 "and output.",
                 UserError,
             )
+
+    for caller_id in reviewed_delegations:
+        caller = state._context._tool_invocations.get(caller_id)
+        if (
+            caller is None
+            or caller.invocation_type not in ("function_call", "custom_tool_call")
+            or caller.completed
+            or not matches_call(caller_id, caller, allow_handoff=False)
+            or (caller.invocation_type, caller_id) in restored_outputs
+        ):
+            raise validation_error_factory(_INVALID_REVIEWED_DELEGATION, UserError)
+        caller.mark_reviewed_delegation()
 
 
 def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[ModelResponse]:
@@ -6436,6 +6657,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         _MISSING_APPROVAL_ISSUER,
         AMBIGUOUS_SAVED_DECISION,
         _AMBIGUOUS_MCP_REJECTION,
+        _CHANGED_PLUGIN_AGENT,
         "Invalid local MCP approval schema version.",
         "Invalid response metadata schema version.",
         "Restore the original local MCP approval policy.",
@@ -6444,13 +6666,16 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         "Run state handoff input guardrail marker is invalid",
         "Run state approval default requires schema 1.26 or later.",
         "Run state approval default must be a boolean.",
+        "Invalid plugin checks schema version.",
+        "Invalid saved plugin checks.",
+        _INVALID_REVIEWED_DELEGATION,
         "Cannot restore a protected nested agent tool. Provide the matching "
         "tool on the parent when loading the state, or retry the original in-memory state.",
         "Run state schema version has an invalid type",
         (
             "Run state schema version is not supported. "
             f"Supported versions are: {', '.join(sorted(SUPPORTED_SCHEMA_VERSIONS))}. "
-            f"The latest supported version is {RESPONSE_METADATA_SCHEMA_VERSION}."
+            f"The latest supported version is {PLUGIN_CHECK_SCHEMA_VERSION}."
         ),
         "Run state agent not found in agent map",
         (
