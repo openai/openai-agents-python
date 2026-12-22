@@ -14,6 +14,7 @@ A shop can stop a direct refund by raising an exception in `RunHooks.on_tool_sta
 | Stop an end hook from sending a report | [`before_output`](#stop-a-transfer-or-an-email) | Earlier stream events and tool traces may already contain the report. If a tool sends it, check that tool. |
 | Format an email confirmation | [`filter_response` on the assistant's reply](protected_replies.md#format-an-email-confirmation) | You need no access to the email tool. If the app displays the tool result itself, format it in the app. |
 | Keep a private value off the client's screen | [`filter_response` to edit, `check_response` to veto release](protected_replies.md) | This waits for the completed reply and requires a supported adapter. |
+| Cache a lookup and format each visit | [`around_handler` for the cache, `around_call` for the formatter](cache.md) | [Without a grant](cache.md#what-happens-if-a-worker-forgets-the-grant), that wrapper is skipped. On a paying tool, [even a formatter can delay the receipt enough to trigger a second charge](cache.md#try-the-cache). |
 
 ## Ask for review of an unfamiliar tool
 
@@ -116,7 +117,7 @@ Model turns start at one. A handoff continues that count. An `Agent.as_tool()` c
 
 ## Decide how far a check should apply
 
-An ordinary agent plugin applies while its agent is active. Run plugins follow handoffs and `Agent.as_tool()` calls, even to a specialist with its own run settings. So do required checks and observers.
+An ordinary agent plugin applies while its agent is active. Run plugins follow handoffs and `Agent.as_tool()` calls, even to a specialist with its own run settings. So do required checks, observers, and the outer app's tool grants.
 
 A direct `Runner.run()` call starts an independent installation, even inside a hook. If your app orchestrates several runs, install its policies on each one.
 
@@ -134,7 +135,7 @@ Suppose you save an order while Bank waits for finance to review a refund. Couri
 
 Bank's check follows agents that Bank delegates to. Courier is a sibling of Bank, so it keeps its own checks. If you install finance only on Bank, a worker without finance can resume an order saved before Bank's first visit or after Bank finishes. To require finance at those points too, install it at checkout.
 
-A saved `RunState` can't load a plugin or authorize a payment. Supply today's approved Agent and exemptions on each worker. See [how to recover a held order](compatibility.md#choose-a-resume-worker-when-adding-plugins).
+A saved `RunState` can't load a plugin or grant tool access. Supply today's approved Agent, exemptions and grants on each worker. See [how to recover a held order](compatibility.md#choose-a-resume-worker-when-adding-plugins).
 
 ### What if the supplier queues calls?
 
@@ -145,7 +146,7 @@ async with slots:
     return await invoke(ctx, args)
 ```
 
-This keeps the call in the requesting task. If you forward a delegate with plugins to an existing worker, passing its `ToolContext` alone isn't enough. The Runner refuses to run the plugin in another call's Python context, even within one order. An ordinary queued function can still use `check_tool` for finance review.
+This keeps the call in the requesting task. If you forward a granted wrapper or a delegate with plugins to an existing worker, passing its `ToolContext` alone isn't enough. The Runner refuses to run the plugin in another call's Python context, even within one order. An ordinary queued function can still use `check_tool` for finance review without a grant.
 
 ??? note "Forwarding to an existing worker"
 
@@ -171,7 +172,7 @@ This keeps the call in the requesting task. If you forward a delegate with plugi
 
 If the next worker is in **another process**, [save and restore the order with `RunState`](compatibility.md#can-i-save-a-tool-context-for-another-worker). Replaying a pickled tool context can start a new payment without review.
 
-Try a full order through the approved supplier on a test ledger. If the supplier bought a shipping label before forwarding the ticket, a refusal at that point can't undo the charge. Check the service's ledger before retrying.
+Try a full order through the approved supplier before granting raw tool access in production. If the supplier bought a shipping label before forwarding the ticket, a refusal at that point can't undo the charge. Check the service's ledger before retrying.
 
 ## Stop a transfer or an email
 
@@ -256,7 +257,7 @@ For the single proposed payment in the [refund tutorial](refund_review.md), foll
 | What the shop wants to know | Where to look |
 | --- | --- |
 | Did finance request review? | Look for `hook="check_tool"` and `action="requested"`. The tool may never run. |
-| Did the Runner dispatch the tool? | `check_tool` reports `withheld` if the Runner never invoked the tool on that attempt. `dispatched` means it invoked the tool. The call can still fail. |
+| Did the Runner dispatch the tool? | `check_tool` reports `withheld` if the Runner never invoked the tool on that attempt. `dispatched` means it invoked the tool. The call can still fail, or a wrapper can skip the body. |
 | Did money move? | Check the payment service's ledger. Even after a debit, [the run can still be waiting](compatibility.md#why-is-the-run-still-waiting-after-a-payment). |
 
 ??? note "When and where will my listener run?"
@@ -265,7 +266,28 @@ For the single proposed payment in the [refund tutorial](refund_review.md), foll
 
     Each distinct listener is called once per event. On a shared loop, the shop's listener runs first. The run that installed a listener delivers its queued notices before it returns, pauses for approval, or raises. For a streamed run, wait for the stream to finish. Work still finishing can report later if the loop stays open.
 
-If two payments run concurrently, these events alone won't tell you which one was dispatched. Check the orders at the payment service.
+### Which of two concurrent payments did the Runner dispatch?
+
+You can match an outcome to an individual call **if you or the supplier observed that call's `ToolContext`**. In that tutorial, your outer hook sees the `ask_returns` delegation. For payments inside the returns desk, ask the supplier for the mapping. The supplier can pass `hooks=` to [`Agent.as_tool()`](../ref/agent.md#agents.agent.Agent.as_tool) to observe those payments.
+
+Keep a `call_ids` dictionary with that desk's run. Two orders can have the same `tool_call_id`. In [`on_tool_start`](../ref/lifecycle.md#agents.lifecycle.RunHooksBase.on_tool_start), record both IDs.
+
+```python
+from agents.tool_context import ToolContext
+
+if isinstance(context, ToolContext):
+    call_ids[context.invocation_id] = context.tool_call_id
+```
+
+At this point, approvals and tool input guardrails have passed. A final argument check can still refuse the call. Keep the mapping through the run, even after `on_tool_end`. When you receive a `dispatched` or `withheld` event, look up its `invocation_id`. This works with tracing off.
+
+If you have no match, leave the event unassigned. You can still approve or decline the refund. If a bank sends the money and the connection closes before it replies, check that order's ledger entry before retrying.
+
+??? note "Why might an event or ID be missing?"
+
+    Earlier holds and decisions have no invocation ID. A resumed delegation can continue without a fresh start hook and pause again without an end hook. Immediate cancellation can leave you without an outcome event.
+
+The same mapping tells you which of two concurrent [catalog reads](cache.md) was a cache hit. The example cache's `body_replaced` event identifies the read that skipped the backend. Validation and delivery can still fail afterward.
 
 ## Give your customer a wheel
 
