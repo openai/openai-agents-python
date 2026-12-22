@@ -3058,6 +3058,46 @@ async def test_e2b_delete_after_shutdown_does_not_pause_again(
 
 
 @pytest.mark.asyncio
+async def test_e2b_pre_stop_hook_rejects_child_cleanup_while_independent_delete_waits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sandbox = _FakeE2BSandbox()
+    client, session = await _create_e2b_session(
+        monkeypatch, sandbox, snapshot=LocalSnapshotSpec(base_path=tmp_path)
+    )
+    await session.start()
+    entered = asyncio.Event()
+    deleting = asyncio.Event()
+    flushed = asyncio.Event()
+
+    async def flush() -> None:
+        entered.set()
+        await deleting.wait()
+        with pytest.raises(RuntimeError, match="recursive.*delete"):
+            await asyncio.gather(client.delete(session))
+        with pytest.raises(RuntimeError, match="recursive.*aclose"):
+            await asyncio.gather(session.aclose())
+        with pytest.raises(RuntimeError, match="E2B cleanup"):
+            await asyncio.gather(session.shutdown())
+        assert sandbox.kill_calls == 0
+        sandbox.commands.next_result = _FakeE2BResult(
+            stdout=base64.b64encode(_tar_bytes()).decode()
+        )
+        flushed.set()
+
+    async def delete() -> None:
+        await entered.wait()
+        deleting.set()
+        await client.delete(session)
+        assert flushed.is_set()
+        assert await session.state.snapshot.restorable()
+
+    session.register_pre_stop_hook(flush)
+    await asyncio.wait_for(asyncio.gather(session.aclose(), delete()), timeout=5)
+    assert sandbox.kill_calls == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "operation, restart, failed_kill",
     [

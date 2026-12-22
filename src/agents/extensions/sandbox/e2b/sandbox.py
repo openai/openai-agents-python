@@ -772,9 +772,14 @@ class _E2BCloseLock(asyncio.Lock):
             for identity, step in self._cleanup_steps.items()
         )
 
+    def _inherited_close(self) -> bool:
+        # Separate closes can target the same start and restore generation.
+        return self.owner is not None and any(
+            identity is self._owner_target for identity in _inline_operations.get()
+        )
+
     def check_recursive_close(self, operation: Literal["aclose", "delete"]) -> None:
-        # Neither operation can share an active close or wait for its own callback.
-        if self.owns_close() or self.in_cleanup():
+        if self.owns_close() or self._inherited_close():
             raise RuntimeError(f"Cannot make a recursive {operation}() call during E2B cleanup.")
 
     def check_shutdown(self) -> None:
@@ -793,6 +798,8 @@ class _E2BCloseLock(asyncio.Lock):
         return _CleanupTarget(self.requested_start, self.restore_generation)
 
     async def acquire(self) -> Literal[True]:
+        if self._inherited_close():
+            raise RuntimeError("Cannot wait for E2B cleanup from its own callback.")
         target = self.target()
         await super().acquire()
         try:
@@ -800,12 +807,16 @@ class _E2BCloseLock(asyncio.Lock):
             async with self._lifecycle_lock:
                 self.owner = asyncio.current_task()
                 self._owner_target = target
+                # Include pre-stop hooks and dependency cleanup without granting shutdown access.
+                self._owner_token = _inline_operations.set((*_inline_operations.get(), target))
         except BaseException:
             super().release()
             raise
         return True
 
     def release(self) -> None:
+        _inline_operations.reset(self._owner_token)
+        del self._owner_token
         self.owner = None
         super().release()
 
