@@ -772,10 +772,10 @@ class _E2BCloseLock(asyncio.Lock):
             for identity, step in self._cleanup_steps.items()
         )
 
-    def check_recursive_close(self) -> None:
-        # Only a full close repeats persistence. An independent delete must still queue.
+    def check_recursive_close(self, operation: Literal["aclose", "delete"]) -> None:
+        # Neither operation can share an active close or wait for its own callback.
         if self.owns_close() or self.in_cleanup():
-            raise RuntimeError("Cannot make a recursive aclose() call during E2B cleanup.")
+            raise RuntimeError(f"Cannot make a recursive {operation}() call during E2B cleanup.")
 
     def check_shutdown(self) -> None:
         # Waiting here can deadlock the callback, and releasing now would skip persistence.
@@ -1060,7 +1060,7 @@ class E2BSandboxSession(BaseSandboxSession):
         )
 
     async def aclose(self) -> None:
-        self._close_lock.check_recursive_close()
+        self._close_lock.check_recursive_close("aclose")
         await super().aclose()
 
     async def stop(self) -> None:
@@ -2123,7 +2123,7 @@ class _E2BSandboxSessionWrapper(SandboxSession):
         # Keep the provider and dependency cleanup together, but let delete retry an
         # interrupted pause even if a background observer is still waiting for finish.
         lock = cast(E2BSandboxSession, self._inner)._close_lock
-        lock.check_recursive_close()
+        lock.check_recursive_close("aclose")
         await lock.acquire()
         try:
             await BaseSandboxSession._aclose_impl(self)
@@ -2262,6 +2262,7 @@ class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
         inner = session._inner
         if not isinstance(inner, E2BSandboxSession):
             raise TypeError("E2BSandboxClient.delete expects an E2BSandboxSession")
+        inner._close_lock.check_recursive_close("delete")
         await inner._shutdown(deleting=True)
         return session
 

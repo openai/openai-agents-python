@@ -2745,7 +2745,7 @@ async def test_e2b_stop_finish_rejects_recursive_close(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("context_exit", [False, True], ids=["stop", "context-exit"])
 @pytest.mark.parametrize("phase", ["start", "finish"])
-async def test_e2b_stop_callback_can_await_shutdown_child(
+async def test_e2b_stop_callback_rejects_delete_and_allows_shutdown_after_save(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, context_exit: bool, phase: str
 ) -> None:
     entered = asyncio.Event()
@@ -2757,6 +2757,12 @@ async def test_e2b_stop_callback_can_await_shutdown_child(
         if event.op == "stop" and event.phase == phase:
             entered.set()
             await deleting.wait()
+            assert sandbox.kill_calls == 0
+            with pytest.raises(RuntimeError, match="recursive.*delete"):
+                if phase == "start":
+                    await client.delete(session)
+                else:
+                    await asyncio.gather(client.delete(session))
             assert sandbox.kill_calls == 0
             if phase == "start":
                 with pytest.raises(RuntimeError, match="start callback"):
@@ -3851,7 +3857,7 @@ async def test_e2b_delete_waits_for_public_lifecycle_event(
         nonlocal child
         if event.op == ("stop" if saving else "start") and event.phase == "start":
             if operation == "stop-child":
-                # The spawned delete inherits the callback context but must wait for persistence.
+                # The child inherits the active callback even when the parent does not await it.
                 child = asyncio.create_task(cleanup())
             entered.set()
             await release.wait()
@@ -3892,7 +3898,12 @@ async def test_e2b_delete_waits_for_public_lifecycle_event(
             await pending
     else:
         await pending
-    await asyncio.wait_for(deletion, timeout=5)
+    if operation == "stop-child":
+        with pytest.raises(RuntimeError, match="recursive.*delete"):
+            await asyncio.wait_for(deletion, timeout=5)
+        await client.delete(session)
+    else:
+        await asyncio.wait_for(deletion, timeout=5)
     assert released_during_notification == 0
     if saving:
         assert await session.state.snapshot.restorable()
