@@ -1412,6 +1412,18 @@ class BaseSandboxSession(abc.ABC):
     ) -> str:
         return await WorkspaceEditor(self).apply_patch(operations, patch_format=patch_format)
 
+    async def _delete_file(
+        self,
+        path: Path,
+        *,
+        user: str | User | None,
+        check_read: Callable[[Path], Awaitable[None]],
+    ) -> None:
+        """Check readability before removing the requested file in the workspace editor."""
+        destination = self.normalize_path(path)
+        await check_read(destination)
+        await self.rm(destination, user=user)
+
     def normalize_path(self, path: Path | str, *, for_write: bool = False) -> Path:
         policy = self._workspace_path_policy()
         return policy.normalize_path(path, for_write=for_write)
