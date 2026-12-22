@@ -11,6 +11,7 @@ from openai.types.responses.response_computer_tool_call import (
     ActionScreenshot,
     ResponseComputerToolCall,
 )
+from openai.types.responses.response_input_param import ComputerCallOutput
 
 import agents._debug as _debug
 from agents import (
@@ -23,6 +24,7 @@ from agents import (
     RunContextWrapper,
     RunHooks,
     Runner,
+    ToolCallOutputItem,
     TResponseInputItem,
     UserError,
     dispose_resolved_computers,
@@ -31,9 +33,11 @@ from agents import (
 from agents.computer import AsyncComputer, Button, Computer, Environment
 from agents.decorators import tool as agent_tool
 from agents.models.openai_responses import Converter
+from agents.run import CallModelData, ModelInputData
 from agents.testing import ModelCall, ModelStep, ScriptedModel, function_call
 from agents.tool_context import ToolContext
 from tests.memory.test_session_context_wrapper import ContextAwareSession, TenantContext
+from tests.model_test_helpers import get_exact_output_stream_step
 
 
 class FakeComputer(Computer):
@@ -303,6 +307,47 @@ async def test_runner_preserves_concrete_computer_tool_identity_for_hooks() -> N
     assert model.calls[0].tools[0] is tool
     assert hooks.started == [tool]
     assert hooks.ended == [tool]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
+async def test_call_model_input_filter_preserves_computer_screenshot(streamed: bool) -> None:
+    original = "data:image/png;base64,img"
+    replacement = "data:image/png;base64,filtered"
+
+    def redact(data: CallModelData[Any]) -> ModelInputData:
+        for item in data.model_data.input:
+            if item.get("type") == "computer_call_output":
+                cast(ComputerCallOutput, item)["output"]["image_url"] = replacement
+        return data.model_data
+
+    def screenshot(items: list[TResponseInputItem]) -> str | None:
+        (item,) = [item for item in items if item.get("type") == "computer_call_output"]
+        return cast(ComputerCallOutput, item)["output"].get("image_url")
+
+    call = _screenshot_call()
+    model = ScriptedModel(
+        [get_exact_output_stream_step([call]) if streamed else [call], [_make_message("done")]]
+    )
+    agent = Agent(name="ComputerAgent", model=model, tools=[ComputerTool(computer=FakeComputer())])
+    config = RunConfig(call_model_input_filter=redact)
+    if streamed:
+        result = Runner.run_streamed(agent, "Take a screenshot.", run_config=config)
+        async for _ in result.stream_events():
+            pass
+    else:
+        result = await Runner.run(agent, "Take a screenshot.", run_config=config)
+
+    assert screenshot(model.calls[-1].input) == replacement
+    (recorded,) = [item for item in result.new_items if isinstance(item, ToolCallOutputItem)]
+    assert cast(ComputerCallOutput, recorded.raw_item)["output"].get("image_url") == original
+    assert screenshot(result.to_input_list()) == original
+    replay = result.to_input_list(mode="normalized")
+    assert screenshot(replay) == original
+
+    model.enqueue([_make_message("follow-up")])
+    await Runner.run(agent, [*replay, {"role": "user", "content": "Describe the screenshot."}])
+    assert screenshot(model.calls[-1].input) == original
 
 
 @pytest.mark.asyncio
