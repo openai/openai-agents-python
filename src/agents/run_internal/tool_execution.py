@@ -1701,10 +1701,7 @@ class _FunctionToolBatchExecutor:
         self.executions = executions
         self.disabled_call: int | None = None
         # Callbacks receive mutable call objects. Capture identity before they run.
-        self.call_identities = [
-            (getattr(run.tool_call, "call_id", None), get_tool_call_trace_name(run.tool_call))
-            for run in tool_runs
-        ]
+        self.calls = [copy.copy(run.tool_call) for run in tool_runs]
         self.isolate_parallel_failures = (
             len(tool_runs) > 1 if isolate_parallel_failures is None else isolate_parallel_failures
         )
@@ -1754,17 +1751,19 @@ class _FunctionToolBatchExecutor:
     def _record_outcomes(self, executions: _ToolExecutions) -> None:
         # Publish once per batch. Detached tasks can keep running after cancellation.
         for task, state in self.task_states.items():
-            identity = self.call_identities[state.order]
+            call = self.calls[state.order]
             if not self._outcome_is_final(state) and (not task.done() or task.cancelled()):
-                executions.record_outcome(*identity, "cancelled")
+                executions.record(call, "cancelled")
             else:
-                executions.record_outcome(*identity, state.status, state.rejection_reason)
+                executions.record(call, state.status, state.rejection_reason)
         # The concurrency limit can leave calls queued when a sibling fails.
         for order in range(len(self.task_states), len(self.tool_runs)):
             if order == self.disabled_call:
-                executions.record_outcome(*self.call_identities[order], "rejected", "disabled")
+                executions.record(self.calls[order], "rejected", "disabled")
             else:
-                executions.record_outcome(*self.call_identities[order], "cancelled")
+                executions.record_unstarted(
+                    self.context_wrapper, self.public_agent, self.calls[order]
+                )
 
     def _cancel_tools_for_input_rejection(self) -> None:
         self._stop_pending_tools(sibling_failure=False)

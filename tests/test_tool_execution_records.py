@@ -34,10 +34,12 @@ from agents import (
     UserError,
     function_tool,
     get_tool_executions,
+    handoff,
     input_guardrail,
     tool_input_guardrail,
     tool_output_guardrail,
 )
+from agents.extensions.handoff_filters import remove_all_tools
 from agents.testing import ScriptedModel
 from agents.tool_context import ToolContext
 
@@ -264,7 +266,14 @@ async def test_result_copies_keep_observations():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("restore", [False, True])
 async def test_resume_missing_tool_accounts_for_siblings(restore: bool):
-    @function_tool(needs_approval=True)
+    offline = False
+
+    def enabled(ctx: Any, agent: Agent[Any]) -> bool:
+        if offline:
+            raise UserError("discovery failed")
+        return True
+
+    @function_tool(needs_approval=True, is_enabled=enabled)
     def send() -> str:
         pytest.fail("The missing tool stops the batch before dispatch.")
 
@@ -298,9 +307,14 @@ async def test_resume_missing_tool_accounts_for_siblings(restore: bool):
     }
     assert all(record.status == "awaiting_approval" for record in get_tool_executions(paused))
 
-    # Restore the missing tool and change a decision. A second failure must
-    # describe this attempt and leave the first stream's snapshot intact.
+    # Discovery fails before the next attempt can refresh the tool list.
     earlier = get_tool_executions(failed)
+    offline = True
+    interrupted = await _failed_stream(agent, UserError, "discovery failed", input=state)
+    assert get_tool_executions(interrupted) == earlier
+
+    # The next completed discovery should reflect the new tools and decisions.
+    offline = False
     agent.tools = [removed]
     decisions = {item.call_id: item for item in state.get_interruptions()}
     state.reject(decisions["approved"])
@@ -380,6 +394,177 @@ async def test_missing_tool_during_child_approval(
             ToolExecutionRecord("sibling", "other", "rejected", "unknown_tool"),
         }
     assert all(record.status == "awaiting_approval" for record in get_tool_executions(first))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["discovery", "binding", "binding_after_restore"])
+async def test_resume_decisions_survive_early_planning_error(failure: str):
+    discovery_fails = False
+    available = True
+
+    def enabled(ctx: Any, agent: Agent[Any]) -> bool:
+        if discovery_fails:
+            raise UserError("discovery failed")
+        return available
+
+    @function_tool(needs_approval=True, is_enabled=enabled)
+    def send() -> str:
+        pytest.fail("The rejected function must not run.")
+
+    original = Mock(return_value="ok")
+    replacement = Mock(return_value="ok")
+    shell = ShellTool(executor=original, needs_approval=True)
+    model = _model(get_function_tool_call("send", "{}", "function"), make_shell_call("shell"))
+    agent = Agent(name="a", tools=[send, shell], model=model)
+    paused = await Runner.run(agent, "go")
+    state = paused.to_state()
+    if failure == "binding_after_restore":
+        # The approval survives even if the function is unavailable during restore.
+        available = False
+        state = await RunState.from_json(agent, state.to_json())
+        available = True
+    approvals = {item.call_id: item for item in state.get_interruptions()}
+    state.reject(approvals["function"])
+    state.approve(approvals["shell"])
+
+    if failure == "discovery":
+        discovery_fails = True
+        message = "discovery failed"
+    else:
+        shell.executor = replacement
+        message = "Restore the original tool configuration"
+
+    failed = await _failed_stream(agent, UserError, message, input=state)
+    original.assert_not_called()
+    replacement.assert_not_called()
+    assert len(model.calls) == 1
+    assert get_tool_executions(paused) == (
+        ToolExecutionRecord("function", "send", "awaiting_approval"),
+    )
+    rejected = (ToolExecutionRecord("function", "send", "rejected", "approval"),)
+    assert get_tool_executions(failed) == rejected
+
+    discovery_fails = False
+    shell.executor = original
+    resumed = await Runner.run(agent, state)
+    assert resumed.final_output == "done"
+    assert get_tool_executions(resumed) == rejected
+    original.assert_called_once()
+    replacement.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rename", [False, True])
+async def test_resume_keeps_original_role_on_planning_error(rename: bool):
+    effects: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def route(order: int) -> str:
+        effects.append(f"route {order}")
+        return "ok"
+
+    @function_tool
+    def transfer() -> str:
+        pytest.fail("A pending handoff must never run as a function.")
+
+    target = Agent(name="target", model=ScriptedModel(steps=[[get_text_message("done")]]))
+    original = handoff(
+        target, tool_name_override="transfer", on_handoff=lambda _: effects.append("handoff")
+    )
+    model = _model(
+        get_function_tool_call("route", '{"order":1}', "yes"),
+        get_function_tool_call("route", '{"order":2}', "no"),
+        get_function_tool_call("transfer", "{}", "handoff"),
+    )
+    agent = Agent(name="a", tools=[route], handoffs=[original], model=model)
+    paused = await Runner.run(agent, "go")
+    state = paused.to_state()
+    if rename:
+        state = await RunState.from_json(agent, state.to_json())
+        route.name = "archived_route"
+    approvals = {item.call_id: item for item in state.get_interruptions()}
+    state.approve(approvals["yes"])
+    state.reject(approvals["no"])
+
+    agent.tools = [transfer]
+    agent.handoffs = [handoff(target, tool_name_override="route")]
+    failed = await _failed_stream(agent, ModelBehaviorError, "different invocation", input=state)
+    assert effects == []
+    assert len(model.calls) == 1
+    rejected = ToolExecutionRecord("no", "route", "rejected", "approval")
+    assert set(get_tool_executions(failed)) == {
+        ToolExecutionRecord("yes", "route", "cancelled"),
+        rejected,
+    }
+
+    route.name = "route"
+    agent.tools = [route]
+    agent.handoffs = [original]
+    retry = await Runner.run(agent, state)
+    assert effects == ["route 1", "handoff"]
+    assert set(get_tool_executions(retry)) == {
+        ToolExecutionRecord("yes", "route", "succeeded"),
+        rejected,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [False, True])
+async def test_failed_resume_preserves_filtered_outcome(restore: bool):
+    effects: list[str] = []
+    offline = False
+
+    @function_tool(needs_approval=True)
+    def read() -> str:
+        effects.append("read")
+        return "ok"
+
+    def enabled(ctx: Any, agent: Agent[Any]) -> bool:
+        if offline:
+            raise UserError("offline")
+        return True
+
+    @function_tool(needs_approval=True, is_enabled=enabled)
+    def send() -> str:
+        pytest.fail("The rejected function must not run.")
+
+    # The second agent receives an exact replay after the filter removed the output.
+    target = Agent(
+        name="target",
+        tools=[read, send],
+        model=_model(
+            get_function_tool_call("read", "{}", "r"), get_function_tool_call("send", "{}", "s")
+        ),
+    )
+    agent = Agent(
+        name="a",
+        tools=[read],
+        handoffs=[handoff(target, tool_name_override="route", input_filter=remove_all_tools)],
+        model=ScriptedModel(
+            steps=[
+                [get_function_tool_call("read", "{}", "r")],
+                [get_function_tool_call("route", "{}", "h")],
+            ]
+        ),
+    )
+    first = (await Runner.run(agent, "go")).to_state()
+    first.approve(first.get_interruptions()[0])
+    state = (await Runner.run(agent, first)).to_state()
+    if restore:
+        state = await RunState.from_json(agent, state.to_json())
+    (request,) = state.get_interruptions()
+    assert request.call_id == "s"
+    state.reject(request)
+    offline = True
+    failed = await _failed_stream(agent, UserError, "offline", input=state)
+    expected = {ToolExecutionRecord("s", "send", "rejected", "approval")}
+    if not restore:
+        expected.add(ToolExecutionRecord("r", "read", "succeeded"))
+    assert set(get_tool_executions(failed)) == expected
+    offline = False
+    retry = await Runner.run(agent, state)
+    assert set(get_tool_executions(retry)) == expected
+    assert effects == ["read"]
 
 
 @pytest.mark.asyncio
@@ -478,13 +663,21 @@ async def test_cancelled_while_formatting_standing_denial():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["formatter", "sibling"])
-async def test_resume_keeps_standing_denial_if_planning_stops(stop: str):
+@pytest.mark.parametrize("stop", ["formatter", "sibling", "sibling_first", "per_call", "deferred"])
+async def test_resume_keeps_denial_if_planning_stops(stop: str):
+    deferred = stop == "deferred"
+    per_call = stop == "per_call" or deferred
+    namespace = "send" if deferred else None
+
     class Offline(RunHooks):
-        async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+        async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
+            if per_call:
+                context.reject_tool(
+                    agents.ToolApprovalItem(agent=agent, raw_item=response.output[-1])
+                )
             raise UserError("offline")
 
-    @function_tool(needs_approval=True)
+    @function_tool(needs_approval=True, defer_loading=deferred)
     async def send() -> str:
         pytest.fail("The user denied the call.")
 
@@ -495,33 +688,123 @@ async def test_resume_keeps_standing_denial_if_planning_stops(stop: str):
     async def confirm() -> str:
         pytest.fail("The policy failed before dispatch.")
 
+    calls = [
+        get_function_tool_call("send", "{}", "again", namespace=namespace),
+        get_function_tool_call("confirm", "{}", "sibling"),
+    ]
+    if stop == "sibling_first" or per_call:
+        calls.reverse()
+    model = ScriptedModel(
+        steps=[[get_function_tool_call("send", "{}", "first", namespace=namespace)], calls]
+    )
+    agent = Agent(name="a", tools=[send, confirm], model=model)
+    if deferred:
+        agent.tools.append(agents.ToolSearchTool())
+    first = await Runner.run(agent, "go", auto_previous_response_id=True)
+    state = first.to_state()
+    state.reject(first.interruptions[0], always_reject=not per_call)
+    state.add_input("again")
+    # Check the accepted response on its first attempt and when planning it again.
+    initial = await _failed_stream(agent, UserError, "offline", input=state, hooks=Offline())
+    expected = {
+        ToolExecutionRecord("first", "send", "rejected", "approval"),
+        ToolExecutionRecord("again", "send", "rejected", "approval"),
+        ToolExecutionRecord("sibling", "confirm", "cancelled"),
+    }
+    assert set(get_tool_executions(initial)) == expected
+
+    if stop == "formatter":
+        stream = await _cancel_while_formatting_rejection(agent, state)
+    else:
+        stream = await _failed_stream(agent, UserError, "policy offline", input=state)
+    assert set(get_tool_executions(stream)) == expected
+
+
+@pytest.mark.asyncio
+async def test_resume_failed_availability_preserves_denial_before_dispatch():
+    effects: list[str] = []
+    offline = False
+
+    class Decide(RunHooks):
+        async def on_llm_end(self, context: Any, agent: Any, response: Any) -> None:
+            nonlocal offline
+            context.reject_tool(agents.ToolApprovalItem(agent=agent, raw_item=response.output[0]))
+            offline = True
+
+    def enabled(ctx: Any, agent: Agent[Any]) -> bool:
+        if offline:
+            raise UserError("availability failed")
+        return True
+
+    @function_tool(needs_approval=True)
+    def send() -> str:
+        pytest.fail("The denied function must not run.")
+
+    @function_tool(is_enabled=enabled)
+    def confirm() -> str:
+        effects.append("confirm")
+        return "ok"
+
     model = ScriptedModel(
         steps=[
             [get_function_tool_call("send", "{}", "first")],
             [
                 get_function_tool_call("send", "{}", "again"),
                 get_function_tool_call("confirm", "{}", "sibling"),
+                get_function_tool_call("absent", "{}", "missing"),
             ],
+            [get_text_message("done")],
         ]
     )
     agent = Agent(name="a", tools=[send, confirm], model=model)
-    first = await Runner.run(agent, "go", auto_previous_response_id=True)
-    state = first.to_state()
-    state.reject(first.interruptions[0], always_reject=True)
+    config = RunConfig(tool_not_found_behavior="return_error_to_model")
+    paused = await Runner.run(agent, "go", auto_previous_response_id=True, run_config=config)
+    state = paused.to_state()
+    state.reject(paused.interruptions[0])
     state.add_input("again")
-    # Keep the second response for planning on resume.
-    with pytest.raises(UserError, match="offline"):
-        await Runner.run(agent, state, hooks=Offline())
-
-    if stop == "formatter":
-        stream = await _cancel_while_formatting_rejection(agent, state)
-    else:
-        stream = await _failed_stream(agent, UserError, "policy offline", input=state)
-    assert set(get_tool_executions(stream)) == {
+    failed = await _failed_stream(
+        agent, UserError, "availability failed", input=state, hooks=Decide(), run_config=config
+    )
+    assert effects == []
+    denied = ToolExecutionRecord("again", "send", "rejected", "approval")
+    missing = ToolExecutionRecord("missing", "absent", "rejected", "unknown_tool")
+    expected = {
+        missing,
         ToolExecutionRecord("first", "send", "rejected", "approval"),
-        ToolExecutionRecord("again", "send", "rejected", "approval"),
+        denied,
         ToolExecutionRecord("sibling", "confirm", "cancelled"),
     }
+    assert set(get_tool_executions(failed)) == expected
+    retry_error = await _failed_stream(
+        agent, UserError, "availability failed", input=state, run_config=config
+    )
+    assert set(get_tool_executions(retry_error)) == expected
+    offline = False
+    retry = await Runner.run(agent, state, run_config=config)
+    assert retry.final_output == "done"
+    assert {denied, missing} <= set(get_tool_executions(retry))
+    assert effects == ["confirm"]
+
+
+@pytest.mark.asyncio
+async def test_refused_retry_preserves_failed_tool_outcome():
+    effects: list[str] = []
+
+    @function_tool(needs_approval=True, failure_error_function=None)
+    def send() -> str:
+        effects.append("send")
+        raise UserError("offline")
+
+    agent = Agent(name="a", tools=[send], model=_model(get_function_tool_call("send", "{}", "s")))
+    paused = await Runner.run(agent, "go")
+    state = paused.to_state()
+    state.approve(paused.interruptions[0])
+    failed = await _failed_stream(agent, UserError, "offline", input=state)
+    expected = (ToolExecutionRecord("s", "send", "failed"),)
+    assert get_tool_executions(failed) == expected
+    refused = await _failed_stream(agent, ModelBehaviorError, "already executed", input=state)
+    assert get_tool_executions(refused) == expected
+    assert effects == ["send"]
 
 
 @pytest.mark.asyncio

@@ -13,13 +13,17 @@ from .._run_state_agent_identity import (
     _build_agent_map,
 )
 from .._tool_identity import (
+    get_function_tool_approval_keys,
+    get_function_tool_lookup_key_for_call,
     get_function_tool_trace_name,
+    get_mapping_or_attr,
     get_tool_approval_item_call_id,
     get_tool_call_trace_name,
 )
 from ..agent import Agent
 from ..items import (
     HandoffCallItem,
+    ToolApprovalItem,
     ToolCallItem,
     ToolCallItemTypes,
     ToolCallOutputItem,
@@ -32,7 +36,6 @@ from .run_steps import ProcessedResponse, ToolRunFunction
 if TYPE_CHECKING:
     from openai.types.responses import ResponseFunctionToolCall
 
-    from ..items import ToolApprovalItem
     from ..models.interface import Model
     from ..run_context import RunContextWrapper
     from ..run_state import RunState, _NestedApprovalOwner
@@ -74,11 +77,33 @@ def _observed_approval_decision(
         if exact:
             return context._get_per_call_approval_status_for_record(record, request_id)
         return context._get_approval_status_for_record(record, request_id)
-    key = context._resolve_approval_key(item)
-    for entry in context._approval_records_for_key(key, item, call_id=call_id):
-        decision = context._get_approval_status_for_record(entry, call_id)
-        if decision is not None:
-            return decision
+    keys = [context._resolve_approval_key(item)]
+    is_function = get_mapping_or_attr(item.raw_item, "type") == "function_call"
+    if is_function:
+        # Match dispatch order. A hook can answer a deferred call using its
+        # qualified name before the runner issues a canonical approval item.
+        for key in get_function_tool_approval_keys(
+            tool_name=context._resolve_tool_name(item),
+            tool_namespace=context._resolve_tool_namespace(item),
+            tool_lookup_key=item.tool_lookup_key,
+            include_legacy_deferred_key=True,
+        ):
+            if key not in keys:
+                keys.append(key)
+    for key in keys:
+        for entry in context._approval_records_for_key(key, item, call_id=call_id):
+            # An exact answer takes precedence over a default on the same key.
+            if (
+                is_function
+                and entry.default_decision is not None
+                and context._get_per_call_approval_status_for_record(entry, call_id) is None
+            ):
+                invocation = context._tool_invocations.get(call_id)
+                if invocation is None or entry.sticky_scope != invocation.approval_scope:
+                    continue
+            decision = context._get_approval_status_for_record(entry, call_id)
+            if decision is not None:
+                return decision
     return None
 
 
@@ -135,6 +160,18 @@ class _ToolExecutions:
         self.record_outcome(
             getattr(call, "call_id", None), get_tool_call_trace_name(call), status, reason
         )
+
+    def record_unstarted(
+        self, context: RunContextWrapper[Any], agent: Agent[Any], call: ResponseFunctionToolCall
+    ) -> None:
+        # A hook or standing decision can deny a call before its task starts.
+        item = ToolApprovalItem(
+            agent=agent, raw_item=call, tool_lookup_key=get_function_tool_lookup_key_for_call(call)
+        )
+        if _observed_approval_decision(context, item) is False:
+            self.record(call, "rejected", "approval")
+        else:
+            self.record(call, "cancelled")
 
     def record_outcome(
         self,

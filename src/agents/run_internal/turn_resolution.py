@@ -2120,13 +2120,92 @@ async def resolve_interrupted_turn(
             approval.tool_namespace,
         )
 
-    deferred_binding_validation_raw_item_ids = {
-        id(run.tool_call)
-        for run in processed_response.functions
-        if has_pending_agent_tool_run(
-            peek_agent_tool_run_result(run.tool_call, scope_id=tool_state_scope_id)
-        )
+    # Use the original function items, not the raw response, which also contains
+    # handoffs and replays. A disabled tool can lose its queued run on JSON restore.
+    planned_functions = {
+        item.raw_item.call_id: item.raw_item
+        for item in processed_response.new_items
+        if isinstance(item, ToolCallItem) and isinstance(item.raw_item, ResponseFunctionToolCall)
     }
+    planned_children: dict[str, Any] = {}
+    deferred_binding_validation_raw_item_ids: set[int] = set()
+    for run in processed_response.functions:
+        planned_functions[run.tool_call.call_id] = run.tool_call
+        nested = peek_agent_tool_run_result(run.tool_call, scope_id=tool_state_scope_id)
+        if nested is not None:
+            planned_children[run.tool_call.call_id] = nested
+        if has_pending_agent_tool_run(nested):
+            deferred_binding_validation_raw_item_ids.add(id(run.tool_call))
+
+    # Invocation validation can fail before discovery supplies the current tools.
+    function_approval_items_by_call_id = approval_items_by_call_id
+    current_missing: dict[str, ToolRunFunctionNotFound] | None = None
+    duplicate_queued_call_ids: set[str] = set()
+
+    def _unsettled_function(call_id: str) -> bool:
+        # A handoff filter can remove a completed output from the visible history.
+        receipt = context_wrapper._tool_invocations.get(call_id)
+        if receipt is not None:
+            if receipt.completed:
+                return False
+            # A blocked retry cannot replace the outcome of a call that already ran.
+            if receipt.executed and not has_pending_agent_tool_run(planned_children.get(call_id)):
+                return False
+        return (
+            call_id in planned_functions
+            and call_id not in duplicate_queued_call_ids
+            and not _has_output_item(call_id, "function_call_output")
+        )
+
+    def _record_abandoned_functions(error_type: type[BaseException] | None, *_: object) -> None:
+        # Planning can fail or be cancelled before dispatch. Inspect each decision
+        # on its owning run without changing the checkpoint.
+        if error_type is None:
+            return
+        owners: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]] = {}
+        # A failed attempt can refresh the inventory without updating the checkpoint.
+        # Keep that observation until discovery and classification finish again.
+        if current_missing is None:
+            missing_ids = {
+                run.tool_call.call_id
+                for run in processed_response.function_tools_not_found
+                if run.tool_call.call_id not in executions.records
+            }
+            missing_ids.update(
+                call_id
+                for call_id in planned_functions
+                if (prior := executions.records.get(call_id)) is not None
+                and prior.rejection_reason == "unknown_tool"
+            )
+        else:
+            missing_ids = set(current_missing)
+        for call_id, call in planned_functions.items():
+            if call_id in rejected_function_call_ids or not _unsettled_function(call_id):
+                continue
+            approval = function_approval_items_by_call_id.get(call_id)
+            if approval is None and retained_plan is not None:
+                # A sibling policy may have stopped planning after a new request was issued.
+                approval = retained_plan.local_requests.get(call_id)
+            if approval is not None:
+                decision = _observed_approval_decision(context_wrapper, approval)
+                if decision is None:
+                    executions.record(call, "awaiting_approval")
+                    continue
+                if decision is False:
+                    executions.record(call, "rejected", "approval")
+                    continue
+            if call_id in missing_ids:
+                executions.record(call, "rejected", "unknown_tool")
+            elif _child_still_waiting(run_state, planned_children.get(call_id), owners):
+                executions.record(call, "awaiting_approval")
+            elif approval is None:
+                executions.record_unstarted(context_wrapper, public_agent, call)
+            else:
+                executions.record(call, "cancelled")
+
+    if interrupted_plan is not None:
+        interrupted_plan.push(_record_abandoned_functions)
+
     for function_run in processed_response.functions:
         if id(function_run.tool_call) not in deferred_binding_validation_raw_item_ids:
             continue
@@ -2420,6 +2499,11 @@ async def resolve_interrupted_turn(
         for approval in function_approval_items
     }
 
+    for call_id, function_approval in function_approval_items_by_call_id.items():
+        planned_functions.setdefault(
+            call_id, cast(ResponseFunctionToolCall, function_approval.raw_item)
+        )
+
     classifier_context_items = [
         deepcopy(output)
         for output in new_response.output
@@ -2677,48 +2761,6 @@ async def resolve_interrupted_turn(
     current_handoffs = {run.tool_call.call_id: run for run in classified.handoffs}
     current_missing = {run.tool_call.call_id: run for run in classified.function_tools_not_found}
 
-    def _record_abandoned_functions(error_type: type[BaseException] | None, *_: object) -> None:
-        # Planning can fail or be cancelled before dispatch. Inspect each decision
-        # on its owning run without changing the checkpoint.
-        if error_type is None:
-            return
-        owners: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]] = {}
-        # Reconciliation already excludes committed outputs. A previous attempt
-        # may have seen different tools or decisions for these unresolved calls.
-        for call in calls_to_reconcile:
-            call_id = call.call_id
-            if call_id not in current_functions and call_id not in current_missing:
-                continue
-            # A standing denial can precede formatting without a pending approval item.
-            if call_id in rejected_function_call_ids:
-                continue
-            approval = function_approval_items_by_call_id.get(call_id)
-            if approval is None and retained_plan is not None:
-                # A sibling policy may have stopped planning after a new request was issued.
-                approval = retained_plan.local_requests.get(call_id)
-            if approval is not None:
-                decision = _observed_approval_decision(context_wrapper, approval)
-                if decision is None:
-                    executions.record(call, "awaiting_approval")
-                    continue
-                if decision is False:
-                    executions.record(call, "rejected", "approval")
-                    continue
-            if call_id in current_missing:
-                executions.record(call, "rejected", "unknown_tool")
-            elif (stale := stale_functions.get(call_id)) is not None and _child_still_waiting(
-                run_state, planned_children.get(id(stale.tool_call)), owners
-            ):
-                executions.record(call, "awaiting_approval")
-            else:
-                executions.record(call, "cancelled")
-
-    if interrupted_plan is not None:
-        # Rebinding moves child results before the last planning check. Keep the
-        # original references so cleanup can still check each child's live decision.
-        planned_children = stable_function_nested_results.copy()
-        interrupted_plan.push(_record_abandoned_functions)
-
     call_positions = dict(response_call_positions)
     next_call_position = len(new_response.output)
     for call in calls_to_reconcile:
@@ -2953,7 +2995,8 @@ async def resolve_interrupted_turn(
 
         missing = current_missing.get(call_id)
         if missing is not None and approval_status is True:
-            executions.record(missing.tool_call, "rejected", "unknown_tool")
+            if _unsettled_function(call_id):
+                executions.record(missing.tool_call, "rejected", "unknown_tool")
             if run_config.tool_not_found_behavior != "return_error_to_model":
                 qualified_name = (
                     get_tool_call_qualified_name(missing.tool_call) or missing.tool_name
@@ -4550,10 +4593,7 @@ async def get_single_step_result_from_response(
     # A stream can publish a tool call before the model-end hooks finish.
     # Capture the validated identities before callbacks can mutate the response.
     executions = tool_use_tracker.executions
-    calls = [
-        (run.tool_call.call_id, get_tool_call_trace_name(run.tool_call))
-        for run in processed_response.functions
-    ]
+    calls = [copy(run.tool_call) for run in processed_response.functions]
     missing_calls = [
         (run.tool_call.call_id, get_tool_call_trace_name(run.tool_call))
         for run in processed_response.function_tools_not_found
@@ -4587,9 +4627,9 @@ async def get_single_step_result_from_response(
         )
     except (Exception, asyncio.CancelledError):
         # A validated call can be abandoned before the batch even starts.
-        for call_id, name in calls:
-            if call_id not in executions.records:
-                executions.record_outcome(call_id, name, "cancelled")
+        for call in calls:
+            if call.call_id not in executions.records:
+                executions.record_unstarted(context_wrapper, item_agent, call)
         for call_id, name in missing_calls:
             if call_id not in executions.records:
                 executions.record_outcome(call_id, name, "rejected", "unknown_tool")
