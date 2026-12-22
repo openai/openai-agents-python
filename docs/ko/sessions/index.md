@@ -4,11 +4,11 @@ search:
 ---
 # 세션
 
-Agents SDK는 여러 에이전트 실행에 걸쳐 대화 기록을 자동으로 유지하는 내장 세션 메모리를 제공하므로, 턴 사이에 `.to_input_list()`을 수동으로 처리할 필요가 없습니다.
+Agents SDK는 여러 에이전트 실행에 걸쳐 대화 기록을 자동으로 유지하는 내장 세션 메모리를 제공합니다. 따라서 턴 사이에 `.to_input_list()`을 수동으로 관리할 필요가 없습니다.
 
-세션은 특정 세션의 대화 기록을 저장하므로, 명시적인 수동 메모리 관리 없이도 에이전트가 컨텍스트를 유지할 수 있습니다. 이는 에이전트가 이전 상호작용을 기억해야 하는 채팅 애플리케이션이나 멀티턴 대화를 구축할 때 특히 유용합니다.
+세션은 특정 세션의 대화 기록을 저장하므로, 에이전트가 별도의 수동 메모리 관리 없이도 대화 맥락을 유지할 수 있습니다. 이는 에이전트가 이전 상호작용을 기억해야 하는 채팅 애플리케이션이나 멀티턴 대화를 구현할 때 특히 유용합니다.
 
-SDK가 클라이언트 측 메모리를 관리하도록 하려면 세션을 사용하세요. 동일한 실행에서 세션은 실행 수준 연속 실행 옵션인 `conversation_id`, `previous_response_id`, `auto_previous_response_id`과 함께 사용할 수 없습니다. 대신 OpenAI 서버에서 관리하는 연속 실행을 사용하려면 세션 위에 이를 중첩하지 말고 해당 메커니즘 중 하나를 선택하세요.
+SDK가 클라이언트 측 메모리를 관리하도록 하려면 세션을 사용하세요. 같은 실행에서 세션을 실행 수준의 이어가기 옵션인 `conversation_id`, `previous_response_id` 또는 `auto_previous_response_id`과 함께 사용할 수 없습니다. 대신 OpenAI 서버에서 대화 이어가기를 관리하려면 세션을 함께 사용하지 말고 해당 방식 중 하나를 선택하세요.
 
 ## 빠른 시작 {#quick-start}
 
@@ -37,9 +37,9 @@ result = Runner.run_sync(agent, "What's the population?", session=session)
 print(result.final_output)  # "Approximately 39 million"
 ```
 
-## 동일한 세션을 사용한 인터럽션(중단 처리) 실행 재개 {#resuming-interrupted-runs-with-the-same-session}
+## 동일한 세션에서 중단된 실행 재개 {#resuming-interrupted-runs-with-the-same-session}
 
-승인을 기다리며 실행이 일시 중지되면, 동일한 세션 인스턴스 또는 동일한 세션 ID와 동일한 기반 스토리지 백엔드로 구성된 다른 인스턴스를 사용하여 재개하세요. 그러면 재개된 턴이 저장된 동일한 대화 기록을 이어갑니다.
+승인을 기다리느라 실행이 일시 중지된 경우, 재개할 때 동일한 세션 인스턴스(또는 동일한 세션 ID와 동일한 기반 스토리지 백엔드로 구성된 다른 인스턴스)를 사용하세요. 그러면 재개된 턴에서 기존에 저장된 대화 기록을 이어서 사용할 수 있습니다.
 
 ```python
 result = await Runner.run(
@@ -53,39 +53,45 @@ if result.interruptions:
     result = await Runner.run(agent, state, session=session)
 ```
 
-## 핵심 세션 동작 {#core-session-behavior}
+!!! warning "승인 대기 중 새 메시지"
 
-세션 메모리가 활성화되면 다음과 같이 동작합니다.
+    동일한 세션에서 다른 실행을 시작하기 전에 중단된 실행이 끝날 때까지 기다리세요. 그렇지 않으면 두 번째 실행이 도구 호출과 그 결과 사이에 메시지를 저장할 수 있습니다. 이후 턴에서 Chat Completions가 해당 기록을 거부할 수 있습니다.
 
-1. **각 실행 전**: 실행기가 세션의 대화 기록을 자동으로 가져와 입력 항목 앞에 추가합니다.
-2. **새 항목 저장**: 실행기가 사용자 입력, 어시스턴트 응답, 도구 호출 및 도구 출력을 세션에 자동으로 저장합니다.
-3. **컨텍스트 보존**: 기본적으로 동일한 세션의 다음 실행에는 저장된 기록이 포함됩니다.
+    일시 중지된 실행이 모델을 다시 호출할 예정이라면, 재개하기 전에 [`RunState.add_input()`](../results.md#add-input-before-resuming)를 사용해 해당 호출에 전달할 새 메시지를 대기열에 추가하세요. 별개의 질문에 즉시 답하려면 다른 세션 ID를 사용하세요.
 
-따라서 `.to_input_list()`을 수동으로 호출하고 실행 사이의 대화 상태를 관리할 필요가 없습니다.
+## 세션의 기본 동작 {#core-session-behavior}
+
+세션 메모리를 사용하면 다음과 같이 동작합니다.
+
+1. **각 실행 전**: 러너가 세션의 대화 기록을 자동으로 가져와 입력 항목 앞에 추가합니다.
+2. **새 항목 저장**: 러너가 사용자 입력, 어시스턴트 응답, 도구 호출, 도구 출력을 세션에 자동으로 저장합니다.
+3. **맥락 유지**: 기본적으로 같은 세션의 다음 실행에 저장된 기록이 포함됩니다.
+
+따라서 `.to_input_list()`를 수동으로 호출하거나 실행 간에 대화 상태를 관리할 필요가 없습니다.
 
 !!! warning "취소 후 누락된 도구 결과"
 
-    도구가 실행되는 동안 취소 또는 시간 초과로 실행이 중지되면, 동일한 세션의 다음 실행에서 도구 호출과 그 출력이 누락될 수 있습니다. 다른 도구가 계속 실행되는 동안 해당 도구가 완료되었더라도 이런 상황이 발생할 수 있습니다.
+    도구가 실행되는 중에 취소 또는 시간 초과로 실행이 중단되면, 동일한 세션의 다음 실행에서 도구 호출과 그 출력이 누락될 수 있습니다. 다른 도구가 아직 실행 중인 동안 해당 도구가 완료된 경우에도 이런 일이 발생할 수 있습니다.
 
-    예를 들어 환불을 다시 시도하기 전에 결제 서비스를 확인하세요. 서비스가 멱등성 키를 지원한다면 해당 환불에 원래 키를 재사용하세요. 새로운 도구 호출 ID로는 원래 환불을 식별할 수 없습니다. 서비스에서 중복을 방지할 수 없고 완료되었거나 대기 중인 환불이 없다고 확신할 수 없다면 중단하고 [수동 조정](../human_in_the_loop.md#recovering-after-a-crash)을 수행하세요.
+    예를 들어 환불을 재시도하기 전에 결제 서비스에서 기존 환불 상태를 확인하세요. 서비스에서 멱등성 키를 지원한다면 해당 환불에 사용한 원래 키를 재사용하세요. 새 도구 호출 ID로는 기존 환불을 식별할 수 없습니다. 서비스에서 중복 처리를 막을 수 없고 환불이 이미 완료되었거나 처리 중일 가능성을 배제할 수 없다면, 재시도하지 말고 [수동 대사](../human_in_the_loop.md#recovering-after-a-crash)를 진행하세요.
 
-## 기록과 새 입력의 병합 방식 제어 {#control-how-history-and-new-input-merge}
+## 기록과 새 입력의 병합 제어 {#control-how-history-and-new-input-merge}
 
-세션을 전달하면 실행기는 일반적으로 모델 입력을 다음과 같이 준비합니다.
+세션을 전달하면 러너는 일반적으로 모델 입력을 다음 순서로 구성합니다.
 
 1. 세션 기록(`session.get_items(...)`에서 가져옴)
-2. 새 턴 입력
+2. 새 턴의 입력
 
-모델 호출 전에 이 병합 단계를 맞춤 설정하려면 [`RunConfig.session_input_callback`][agents.run.RunConfig.session_input_callback]을 사용하세요. 콜백은 다음 두 목록을 받습니다.
+모델을 호출하기 전에 이 병합 방식을 맞춤 설정하려면 [`RunConfig.session_input_callback`][agents.run.RunConfig.session_input_callback]을 사용하세요. 콜백은 두 개의 목록을 받습니다.
 
 -   `history`: 가져온 세션 기록(이미 입력 항목 형식으로 정규화됨)
 -   `new_input`: 현재 턴의 새 입력 항목
 
-모델로 전송할 최종 입력 항목 목록을 반환하세요.
+모델에 전송할 최종 입력 항목 목록을 반환하세요.
 
-콜백은 두 목록의 복사본을 받으므로 안전하게 변경할 수 있습니다. SDK는 반환된 목록을 사용해 모델 입력을 준비하고, 세션에 추가할 항목은 별도로 식별합니다. 기록의 순서를 바꾸거나 필터링해도 이전 항목이 다시 저장되지는 않습니다.
+콜백은 두 목록의 복사본을 받으므로 목록을 안전하게 수정할 수 있습니다. SDK는 반환된 목록으로 모델 입력을 구성하고, 세션에 추가할 항목은 별도로 식별합니다. 기록의 순서를 바꾸거나 일부를 필터링해도 기존 항목이 다시 저장되지는 않습니다.
 
-다음 두 콜백은 저장된 각 턴에 사용자 메시지와 그 뒤의 어시스턴트 응답이라는 정확히 두 개의 항목이 포함되어 있다고 가정합니다. 추론이나 도구 호출이 포함된 턴은 [가져오는 기록 제한](#limiting-retrieved-history)을 참고하세요.
+다음 두 콜백은 저장된 각 턴이 사용자 메시지와 그에 이은 어시스턴트 답변, 총 두 항목으로 이루어져 있다고 가정합니다. 추론이나 도구 호출이 포함된 턴은 [가져올 기록 제한](#limiting-retrieved-history)을 참조하세요.
 
 ```python
 from agents import Agent, RunConfig, Runner, SQLiteSession
@@ -107,9 +113,9 @@ result = await Runner.run(
 )
 ```
 
-현재 턴의 항목을 다시 작성하려면 `new_input`에서 직접 수정하거나 새 객체로 교체한 다음, 동일한 객체를 반환하세요. 위의 `keep_recent_history`처럼 새 목록을 만들 수도 있습니다. 복사본을 `new_input`에 넣지 않고 반환하면, SDK는 필드와 값이 동일한 기록 항목에 해당 복사본을 매칭할 수 있으며, 이는 반환된 목록에서 제외한 항목에도 적용됩니다. 이 경우 모델에는 다시 작성된 내용이 표시되지만 SDK는 이를 세션에 추가하지 않습니다.
+현재 턴의 항목을 수정하려면 `new_input`에서 항목을 직접 편집하거나 새 객체로 교체한 다음, 그 객체를 그대로 반환하세요. 위의 `keep_recent_history`처럼 새 목록을 만들 수도 있습니다. 복사본을 `new_input`에 넣지 않고 반환하면, SDK는 필드와 값이 동일한 기록 항목과 그 복사본을 일치하는 항목으로 판단할 수 있습니다. 반환된 목록에서 해당 기록 항목을 제외했더라도 마찬가지입니다. 이 경우 수정된 항목은 모델에 전달되지만 SDK가 세션에 추가하지는 않습니다.
 
-다음 콜백은 이전 대화를 유지하고 새 메시지의 공백을 제거합니다. 이 콜백은 `new_input`의 각 항목이 문자열 `content`을 포함하는 사용자 메시지 딕셔너리라고 가정합니다.
+다음 콜백은 직전 대화를 유지하고 새 메시지의 앞뒤 공백을 제거합니다. 이 콜백은 `new_input`의 각 항목이 문자열 `content`를 포함한 사용자 메시지 딕셔너리라고 가정합니다.
 
 ```python
 def trim_user_messages(history, new_input):
@@ -117,20 +123,20 @@ def trim_user_messages(history, new_input):
     return history[-2:] + new_input
 ```
 
-SDK는 공백을 제거한 메시지가 이전 메시지와 일치하더라도 새 턴의 일부로 저장합니다.
+공백을 제거한 메시지가 이전 메시지와 같더라도 SDK는 새 턴의 일부로 저장합니다.
 
-모델 호출 직전에 추가적인 최종 처리 단계가 필요하면 [에이전트 실행 가이드](../running_agents.md)의 [`call_model_input_filter`][agents.run.RunConfig.call_model_input_filter]를 사용하세요.
+모델을 호출하기 직전에 입력을 마지막으로 한 번 더 처리해야 한다면 [에이전트 실행 가이드](../running_agents.md)의 [`call_model_input_filter`][agents.run.RunConfig.call_model_input_filter]를 사용하세요.
 
-## 가져오는 기록 제한 {#limiting-retrieved-history}
+## 가져올 기록 제한 {#limiting-retrieved-history}
 
-실행기가 가져올 기록의 양을 제어하려면 [`SessionSettings`][agents.memory.SessionSettings]를 사용하세요. 한 번의 실행에 대해 세션 제한을 재정의하려면 [`RunConfig.session_settings`][agents.run.RunConfig.session_settings]을 사용하세요.
+러너가 가져올 기록의 양을 제어하려면 [`SessionSettings`][agents.memory.SessionSettings]을 사용하세요. 한 번의 실행에 한해 세션의 제한을 재정의하려면 [`RunConfig.session_settings`][agents.run.RunConfig.session_settings]을 사용하세요.
 
--   실행에서 `SessionSettings(limit=None)`을 사용하면 세션의 기본값이 적용됩니다. 사용 가능한 모든 기록을 가져오려면 양쪽 모두에서 제한을 설정하지 마세요.
--   `N`이 양의 정수이면 `SessionSettings(limit=N)`은 가장 최근 항목을 최대 `N`개까지 가져옵니다.
+-   실행에 `SessionSettings(limit=None)`을 지정하면 세션의 기본값을 사용합니다. 사용 가능한 기록을 모두 가져오려면 두 곳 모두에서 제한을 설정하지 마세요.
+-   `N`이 양의 정수이면 `SessionSettings(limit=N)`는 최신 항목을 최대 `N`개 가져옵니다.
 
-항목 제한으로 인해 하나의 턴이 분할될 수 있습니다. Responses API는 함수 호출과 함께 제공된 [추론 항목](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context)이 없는 요청을 거부할 수 있습니다.
+항목 수를 제한하면 한 턴의 일부만 가져올 수 있습니다. 함수 호출에 [그 호출과 함께 생성된 추론 항목](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context)이 빠져 있으면 Responses API가 요청을 거부할 수 있습니다.
 
-제한을 유지하려면 가져온 기록의 시작 부분에 있는 불완전한 턴을 건너뛸 수 있습니다. 이 예제에서는 저장된 각 턴이 완전하며 유일한 사용자 메시지로 시작한다고 가정합니다. 실행기가 일부 항목을 가져왔지만 사용자 메시지가 없는 경우, 콜백은 모델 요청 전에 `ValueError`을 발생시킵니다. 가장 최근 턴이 포함되도록 제한을 늘리세요.
+제한을 유지하면서 이 문제를 피하려면 가져온 기록의 맨 앞에 있는 불완전한 턴을 건너뛸 수 있습니다. 이 예제는 저장된 각 턴이 완전하며, 턴마다 사용자 메시지가 하나만 있고 그 메시지로 시작한다고 가정합니다. 러너가 항목을 가져왔지만 사용자 메시지가 하나도 없다면, 콜백은 모델에 요청을 보내기 전에 `ValueError`를 발생시킵니다. 가장 최근 턴 전체가 포함되도록 제한을 높이세요.
 
 ```python
 from agents import Agent, RunConfig, Runner, SessionSettings, SQLiteSession
@@ -163,7 +169,7 @@ result = await Runner.run(
 
 ### 기본 작업 {#basic-operations}
 
-세션은 대화 기록 관리를 위한 여러 작업을 지원합니다.
+세션은 대화 기록을 관리하는 여러 작업을 지원합니다.
 
 ```python
 from agents import SQLiteSession
@@ -185,9 +191,9 @@ print(last_item)  # {"role": "assistant", "content": "Hi there!"}
 await session.clear_session()
 ```
 
-### 수정을 위한 pop_item 사용 {#using-pop_item-for-corrections}
+### pop_item을 사용한 수정 {#using-pop_item-for-corrections}
 
-`pop_item` 메서드는 대화의 마지막 항목을 실행 취소하거나 수정할 때 특히 유용합니다.
+`pop_item` 메서드는 대화의 마지막 항목을 제거하거나 수정할 때 특히 유용합니다.
 
 ```python
 from agents import Agent, Runner, SQLiteSession
@@ -208,34 +214,34 @@ result = await Runner.run(agent, "What's 2 + 3?", session=session)
 print(f"Agent: {result.final_output}")
 ```
 
-## 내장 세션 구현 {#built-in-session-implementations}
+## 기본 제공 세션 구현 {#built-in-session-implementations}
 
-SDK는 다양한 사용 사례를 위한 여러 세션 구현을 제공합니다.
+SDK는 다양한 용도에 맞는 여러 세션 구현을 제공합니다.
 
-### 내장 세션 구현 선택 {#choose-a-built-in-session-implementation}
+### 기본 제공 세션 구현 선택 {#choose-a-built-in-session-implementation}
 
-아래의 상세 예제를 읽기 전에 이 표를 참고하여 시작점을 선택하세요.
+아래 표를 참고해 적합한 구현을 선택한 뒤 이어지는 상세 예제를 확인하세요.
 
 | 세션 유형 | 적합한 용도 | 참고 사항 |
 | --- | --- | --- |
-| `SQLiteSession` | 로컬 개발 및 간단한 앱 | 내장형 경량 구현, 파일 기반 또는 인메모리 |
+| `SQLiteSession` | 로컬 개발 및 간단한 앱 | 기본 제공 경량 구현, 파일 기반 또는 인메모리 |
 | `AsyncSQLiteSession` | `aiosqlite`을 사용하는 비동기 SQLite | 비동기 드라이버를 지원하는 확장 백엔드 |
-| `RedisSession` | 여러 워커/서비스 간 공유 메모리 | 지연 시간이 짧은 분산 배포에 적합 |
-| `SQLAlchemySession` | 기존 데이터베이스가 있는 프로덕션 앱 | SQLAlchemy가 지원하는 데이터베이스와 호환 |
-| `MongoDBSession` | 이미 MongoDB를 사용하거나 다중 프로세스 스토리지가 필요한 앱 | 비동기 pymongo, 순서 지정을 위한 원자적 시퀀스 카운터 |
+| `RedisSession` | 여러 워커 또는 서비스 간 메모리 공유 | 지연 시간이 짧아야 하는 분산 배포에 적합 |
+| `SQLAlchemySession` | 기존 데이터베이스를 사용하는 프로덕션 앱 | SQLAlchemy가 지원하는 데이터베이스와 호환 |
+| `MongoDBSession` | 이미 MongoDB를 사용하거나 여러 프로세스에서 저장소를 사용해야 하는 앱 | 비동기 pymongo 사용, 원자적 시퀀스 카운터로 순서 유지 |
 | `DaprSession` | Dapr 사이드카를 사용하는 클라우드 네이티브 배포 | 여러 상태 저장소와 TTL 및 일관성 제어 지원 |
-| `OpenAIConversationsSession` | OpenAI의 서버 관리형 스토리지 | OpenAI Conversations API 기반 기록 |
+| `OpenAIConversationsSession` | OpenAI에서 서버 측으로 관리하는 저장소 | OpenAI Conversations API 기반 기록 저장 |
 | `OpenAIResponsesCompactionSession` | 자동 압축이 필요한 긴 대화 | 다른 세션 백엔드를 감싸는 래퍼 |
-| `AdvancedSQLiteSession` | SQLite와 분기/분석 기능 | 더 많은 기능을 제공하며 전용 페이지 참고 |
-| `EncryptedSession` | 다른 세션 위에 암호화 및 TTL 적용 | 래퍼이며 먼저 기반 백엔드를 선택해야 함 |
+| `AdvancedSQLiteSession` | 분기 및 분석 기능이 필요한 SQLite 사용 사례 | 더 많은 기능을 제공하며, 자세한 내용은 전용 페이지 참조 |
+| `EncryptedSession` | 다른 세션에 암호화와 TTL 추가 | 래퍼이므로 기반 백엔드를 먼저 선택 |
 
-일부 구현에는 추가 세부 정보를 제공하는 전용 페이지가 있으며, 각 하위 섹션에서 인라인 링크로 연결되어 있습니다.
+일부 구현은 자세한 내용을 설명하는 전용 페이지가 있으며, 해당 하위 섹션에 링크가 포함되어 있습니다.
 
-ChatKit용 Python 서버를 구현하는 경우 ChatKit의 스레드 및 항목 영속성에 `chatkit.store.Store` 구현을 사용하세요. `SQLAlchemySession`과 같은 Agents SDK 세션은 SDK 측 대화 기록을 관리하지만 ChatKit 저장소를 그대로 대체할 수는 없습니다. [`chatkit-python` ChatKit 데이터 저장소 구현 가이드](https://github.com/openai/chatkit-python/blob/main/docs/guides/respond-to-user-message.md#implement-your-chatkit-data-store)를 참고하세요.
+ChatKit용 Python 서버를 구현하는 경우, ChatKit의 스레드와 항목을 영구 저장하려면 `chatkit.store.Store` 구현을 사용하세요. `SQLAlchemySession`과 같은 Agents SDK 세션은 SDK 측 대화 기록을 관리하지만, ChatKit 저장소를 그대로 대체할 수는 없습니다. [ChatKit 데이터 저장소 구현에 관한 `chatkit-python` 가이드](https://github.com/openai/chatkit-python/blob/main/docs/guides/respond-to-user-message.md#implement-your-chatkit-data-store)를 참조하세요.
 
 ### OpenAI Conversations API 세션 {#openai-conversations-api-sessions}
 
-`OpenAIConversationsSession`을 통해 [OpenAI Conversations API](https://platform.openai.com/docs/api-reference/conversations)를 사용하세요.
+`OpenAIConversationsSession`을 통해 [OpenAI의 Conversations API](https://platform.openai.com/docs/api-reference/conversations)를 사용하세요.
 
 ```python
 from agents import Agent, Runner, OpenAIConversationsSession
@@ -263,7 +269,7 @@ print(result.final_output)  # "California"
 
 ### OpenAI Responses 압축 세션 {#openai-responses-compaction-sessions}
 
-Responses API(`responses.compact`)로 저장된 대화 기록을 압축하려면 `OpenAIResponsesCompactionSession`을 사용하세요. 이 구현은 기반 세션을 감싸며 `should_trigger_compaction`에 따라 각 턴 후 자동으로 압축할 수 있습니다. `OpenAIConversationsSession`을 이 구현으로 감싸지 마세요. 두 기능은 기록을 서로 다른 방식으로 관리합니다.
+`OpenAIResponsesCompactionSession`를 사용하면 Responses API(`responses.compact`)로 저장된 대화 기록을 압축할 수 있습니다. 이 구현은 기반 세션을 감싸며, `should_trigger_compaction`에 따라 각 턴이 끝난 후 자동으로 압축할 수 있습니다. 두 기능은 서로 다른 방식으로 기록을 관리하므로, 이 래퍼로 `OpenAIConversationsSession`를 감싸지 마세요.
 
 #### 일반적인 사용법(자동 압축) {#typical-usage-auto-compaction}
 
@@ -282,23 +288,23 @@ result = await Runner.run(agent, "Hello", session=session)
 print(result.final_output)
 ```
 
-기본적으로 SDK는 각 턴 후 압축 후보가 임곗값을 충족하는지 확인하고, 충족할 때만 압축합니다.
+기본적으로 SDK는 각 턴이 끝날 때 압축 대상이 임계값을 충족하는지 확인하고, 충족하는 경우에만 압축합니다.
 
-도구 호출을 승인하기 위해 `RunState.from_json()`로 실행을 복원하면 실행기는 도구 결과와 최종 답변을 저장할 수 있지만 자동 압축은 건너뛸 수 있습니다. 저장된 상태만으로는 일시 중지 중 다른 작성자가 세션을 변경했는지 실행기가 알 수 없습니다. 나중에 새 입력이 포함된 턴에서 기록을 다시 읽은 후 압축할 수 있습니다.
+도구 호출을 승인하기 위해 `RunState.from_json()`으로 실행을 복원하면, 러너는 도구 결과와 최종 답변을 저장하되 자동 압축을 건너뛸 수 있습니다. 저장된 상태만으로는 일시 중지된 동안 다른 쓰기 작업이 세션을 변경했는지 러너가 알 수 없기 때문입니다. 이후 새 입력이 들어오는 턴에서 기록을 다시 읽은 뒤 압축할 수 있습니다.
 
-자동 압축이 실행되면 SDK는 `Runner.run(...)`이 반환되거나 스트리밍 이벤트 반복기가 닫히기 전에 압축이 완료될 때까지 기다립니다. 압축 요청에서 보고된 사용량은 해당 실행의 [`Usage`](../usage.md) 합계에 포함됩니다. 기본적으로 나중에 이루어진 수동 `run_compaction()` 호출은 이를 감싸는 실행 컨텍스트가 없으므로 완료된 실행의 사용량 객체를 업데이트하지 않습니다.
+자동 압축이 실행되면 SDK는 압축이 완료될 때까지 `Runner.run(...)`의 반환 또는 스트리밍 이벤트 반복자의 종료를 기다립니다. 압축 요청에서 보고된 사용량은 해당 실행의 [`Usage`](../usage.md) 합계에 포함됩니다. 기본적으로 나중에 `run_compaction()`을 수동으로 호출하면 이를 감싸는 실행 컨텍스트가 없으므로, 완료된 실행의 사용량 객체는 업데이트되지 않습니다.
 
-`compaction_mode="previous_response_id"`은 압축 세션에서 보존한 Responses API 응답 ID를 사용하며 해당 응답 체인을 계속 사용할 수 있을 때 가장 효과적으로 작동합니다. 반면 `compaction_mode="input"`은 현재 세션 항목을 바탕으로 압축 요청을 다시 구성합니다. 응답 체인을 사용할 수 없거나 세션 콘텐츠를 기준 데이터로 사용하려는 경우 유용합니다. 기본 `"auto"`은 사용 가능한 옵션 중 가장 안전한 것을 선택합니다.
+`compaction_mode="previous_response_id"`은 압축 세션이 보관한 Responses API 응답 ID를 사용하며, 해당 응답 체인을 계속 사용할 수 있을 때 가장 잘 작동합니다. 반면 `compaction_mode="input"`은 현재 세션 항목을 바탕으로 압축 요청을 다시 구성합니다. 이 방식은 응답 체인을 사용할 수 없거나 세션 내용을 기준 데이터로 삼으려는 경우에 유용합니다. 기본값인 `"auto"`는 사용 가능한 옵션 중 가장 안전한 것을 선택합니다.
 
-에이전트가 `ModelSettings(store=False)`로 실행되는 경우 Responses API는 나중에 조회할 수 있도록 마지막 응답을 보존하지 않습니다. 이러한 무상태 구성에서는 기본 `"auto"` 모드가 `previous_response_id`에 의존하지 않고 입력 기반 압축으로 대체됩니다. 전체 예제는 [`examples/memory/compaction_session_stateless_example.py`](https://github.com/openai/openai-agents-python/tree/main/examples/memory/compaction_session_stateless_example.py)를 참고하세요.
+에이전트를 `ModelSettings(store=False)`으로 실행하면 Responses API가 나중에 조회할 수 있도록 마지막 응답을 보관하지 않습니다. 이처럼 상태를 저장하지 않는 구성에서는 기본 `"auto"` 모드가 `previous_response_id`에 의존하지 않고 입력 기반 압축으로 전환합니다. 전체 예제는 [`examples/memory/compaction_session_stateless_example.py`](https://github.com/openai/openai-agents-python/tree/main/examples/memory/compaction_session_stateless_example.py)을 참조하세요.
 
-#### 스트리밍을 차단할 수 있는 자동 압축 {#auto-compaction-can-block-streaming}
+#### 자동 압축에 따른 스트리밍 종료 지연 {#auto-compaction-can-block-streaming}
 
-압축은 세션 기록을 지우고 다시 작성하므로 SDK는 실행이 완료된 것으로 간주하기 전에 압축이 끝날 때까지 기다립니다. 스트리밍 모드에서는 압축 작업이 많을 경우 마지막 출력 토큰 이후에도 `run.stream_events()`이 몇 초 동안 열린 상태로 유지될 수 있습니다.
+압축은 세션 기록을 지우고 다시 쓰므로, SDK는 압축이 완료된 뒤에야 실행이 끝난 것으로 간주합니다. 따라서 스트리밍 모드에서 압축 작업이 오래 걸리면 마지막 출력 토큰이 전송된 후에도 `run.stream_events()`가 몇 초간 열린 상태로 남을 수 있습니다.
 
-`OpenAIResponsesCompactionSession.run_compaction()`은 지우기 및 다시 쓰기 작업을 래퍼 경계에서 복구 가능한 교체로 처리합니다. 기반 기록이 변경된 후 교체가 실패하거나 취소되면 래퍼는 이전 기록의 복원을 시도하고, 해당 복구 시도가 끝날 때까지 기다린 후 원래 예외 또는 취소를 호출자에게 전달합니다. 복구 중 기반 백엔드에서도 오류가 발생하면 이전 기록이 복원되지 않은 상태로 남을 수 있으며 SDK는 복구 실패를 로그에 기록합니다. 래퍼는 원격 요청과 교체 또는 복구 단계를 포함한 전체 압축 작업과 `add_items()`, `pop_item()`, `clear_session()`을 직렬화합니다. 동시에 실행된 래퍼 변경 작업은 압축을 기다린 후 덮어써지는 대신 압축 결과 기록에 적용됩니다. 또한 자동 압축은 실행에 속한 래퍼 세대를 기록합니다. 압축이 시작되기 전에 다른 실행이 기록을 변경하면 SDK는 새 기록을 교체하는 대신 오래된 압축을 건너뜁니다. 직접 변경하면 이러한 래퍼 보장을 우회하므로 압축이 실행되는 동안 기반 세션을 직접 변경하지 마세요.
+`OpenAIResponsesCompactionSession.run_compaction()`는 기록을 지우고 다시 쓰는 작업을 래퍼 수준에서 복구 가능한 교체 작업으로 처리합니다. 기반 기록이 변경된 후 교체 작업이 실패하거나 취소되면, 래퍼는 이전 기록의 복구를 시도합니다. 복구 시도가 끝날 때까지 기다린 뒤 원래의 예외나 취소를 호출자에게 전달합니다. 복구 중에 기반 백엔드에서도 오류가 발생하면 이전 기록이 복원되지 않을 수 있으며, SDK는 복구 실패를 로그에 남깁니다. 래퍼는 `add_items()`, `pop_item()`, `clear_session()` 작업이 원격 요청과 교체 또는 복구 단계를 포함한 전체 압축 작업과 동시에 실행되지 않도록 직렬화합니다. 래퍼를 통해 동시에 들어온 변경 작업은 압축이 끝날 때까지 기다린 뒤 압축 결과에 적용되므로 덮어써지지 않습니다. 또한 자동 압축은 실행에 해당하는 래퍼의 세대 번호를 기록합니다. 압축이 시작되기 전에 다른 실행이 기록을 변경했다면, SDK는 최신 기록을 덮어쓰지 않고 오래된 압축 작업을 건너뜁니다. 기반 세션을 직접 변경하면 래퍼가 제공하는 이러한 보장이 적용되지 않으므로, 압축 중에는 기반 세션을 직접 변경하지 마세요.
 
-지연 시간이 짧은 스트리밍이나 빠른 턴 전환이 필요하면 자동 압축을 비활성화하고 턴 사이 또는 유휴 시간에 `run_compaction()`을 직접 호출하세요. 자체 기준에 따라 압축을 강제로 수행할 시점을 결정할 수 있습니다.
+스트리밍 지연을 줄이거나 턴을 빠르게 전환하려면 자동 압축을 비활성화하고 턴 사이 또는 유휴 시간에 `run_compaction()`를 직접 호출하세요. 자체 기준에 따라 압축을 강제로 실행할 시점을 정할 수 있습니다.
 
 ```python
 from agents import Agent, Runner, SQLiteSession
@@ -338,7 +344,7 @@ result = await Runner.run(agent, "Hello", session=session)
 
 ### 비동기 SQLite 세션 {#async-sqlite-sessions}
 
-`aiosqlite` 기반의 SQLite 영속성이 필요한 경우 `AsyncSQLiteSession`을 사용하세요.
+`aiosqlite`을 기반으로 SQLite에 데이터를 영구 저장하려면 `AsyncSQLiteSession`을 사용하세요.
 
 ```bash
 pip install aiosqlite
@@ -355,7 +361,7 @@ result = await Runner.run(agent, "Hello", session=session)
 
 ### Redis 세션 {#redis-sessions}
 
-여러 워커나 서비스에서 세션 메모리를 공유하려면 `RedisSession`을 사용하세요.
+여러 워커 또는 서비스에서 세션 메모리를 공유하려면 `RedisSession`를 사용하세요.
 
 ```bash
 pip install openai-agents[redis]
@@ -374,11 +380,11 @@ result = await Runner.run(agent, "Hello", session=session)
 await session.close()
 ```
 
-`from_url(...)`은 Redis 클라이언트를 생성하고 소유합니다. `close()` 후에는 세션이 종료 상태가 되며 이후 세션 작업에서 `RuntimeError`가 발생합니다. `close()`을 반복하거나 동시에 호출해도 안전합니다. 애플리케이션에서 이미 Redis 클라이언트를 관리하는 경우 `redis_client=...`을 사용하여 `RedisSession(...)`을 직접 생성하세요. 이 경우 `close()`은 아무 작업도 하지 않으며 호출자가 클라이언트 소유권을 유지하고 세션도 계속 사용할 수 있습니다.
+`from_url(...)`은 Redis 클라이언트를 생성하고 소유합니다. `close()`를 호출하면 세션이 종료되어 이후 세션 작업에서 `RuntimeError`가 발생합니다. `close()`을 반복해서 또는 동시에 호출해도 안전합니다. 애플리케이션에서 이미 Redis 클라이언트를 관리하고 있다면, `redis_client=...`을 전달해 `RedisSession(...)`을 직접 생성하세요. 이 경우 `close()`는 아무 작업도 하지 않으며, 호출자가 클라이언트를 계속 소유하고 세션도 계속 사용할 수 있습니다.
 
 ### SQLAlchemy 세션 {#sqlalchemy-sessions}
 
-SQLAlchemy가 지원하는 모든 데이터베이스를 사용하여 프로덕션 환경에 적합한 Agents SDK 세션 영속성을 제공합니다.
+SQLAlchemy가 지원하는 모든 데이터베이스에 Agents SDK 세션을 영구 저장할 수 있는 프로덕션용 구현입니다.
 
 ```python
 from agents.extensions.memory import SQLAlchemySession
@@ -395,11 +401,11 @@ engine = create_async_engine("postgresql+asyncpg://user:pass@localhost/db")
 session = SQLAlchemySession("user_123", engine=engine, create_tables=True)
 ```
 
-자세한 문서는 [SQLAlchemy 세션](sqlalchemy_session.md)을 참고하세요.
+자세한 내용은 [SQLAlchemy 세션](sqlalchemy_session.md) 문서를 참조하세요.
 
 ### Dapr 세션 {#dapr-sessions}
 
-이미 Dapr 사이드카를 실행하고 있거나 에이전트 코드를 변경하지 않고 구성된 상태 저장소 백엔드를 전환하려면 `DaprSession`을 사용하세요.
+이미 Dapr 사이드카를 실행 중이거나 에이전트 코드를 변경하지 않고 구성된 상태 저장소 백엔드를 바꾸려면 `DaprSession`을 사용하세요.
 
 ```bash
 pip install openai-agents[dapr]
@@ -422,17 +428,17 @@ async with DaprSession.from_address(
 
 참고 사항:
 
--   `from_address(...)`은 Dapr 클라이언트를 생성하고 소유합니다. 앱에서 이미 클라이언트를 관리하는 경우 `dapr_client=...`를 사용하여 `DaprSession(...)`을 직접 생성하세요.
--   컨텍스트를 종료하거나 `close()`을 호출하면 클라이언트를 소유한 세션이 종료 상태가 됩니다. 이후 세션 작업에서는 `RuntimeError`가 발생하지만 `close()`을 반복하거나 동시에 호출해도 안전합니다. 주입된 클라이언트에서는 `close()`이 아무 작업도 하지 않으며 세션을 계속 사용할 수 있습니다.
--   기반 상태 저장소가 TTL을 지원한다면 `ttl=...`을 전달하여 세션 데이터에 TTL 만료가 자동으로 적용되도록 하세요.
--   상태 쓰기 및 삭제에 강력한 일관성을 요청하려면 `consistency=DAPR_CONSISTENCY_STRONG`을 전달하세요. 지원 여부는 저장소에 따라 다릅니다. 전송 계층의 읽기 일관성을 사용하려면 `get_state`에서 일관성을 설정할 수 있도록 상위 Dapr Python 클라이언트가 지원해야 합니다.
--   Dapr Python SDK는 HTTP 사이드카 엔드포인트도 확인합니다. 로컬 개발에서는 `dapr_address`에 사용되는 gRPC 포트와 함께 `--dapr-http-port 3500`도 지정하여 Dapr를 시작하세요.
--   로컬 컴포넌트와 문제 해결을 포함한 전체 설정 과정은 [`examples/memory/dapr_session_example.py`](https://github.com/openai/openai-agents-python/tree/main/examples/memory/dapr_session_example.py)를 참고하세요.
+-   `from_address(...)`은 Dapr 클라이언트를 생성하고 소유합니다. 앱에서 이미 클라이언트를 관리하고 있다면, `dapr_client=...`을 전달해 `DaprSession(...)`를 직접 생성하세요.
+-   컨텍스트를 벗어나거나 `close()`를 호출하면 자체 소유 클라이언트를 사용하는 세션이 종료됩니다. 이후 세션 작업에서는 `RuntimeError`가 발생하지만, `close()`을 반복해서 또는 동시에 호출해도 안전합니다. 클라이언트를 주입한 경우 `close()`은 아무 작업도 하지 않으며 세션을 계속 사용할 수 있습니다.
+-   기반 상태 저장소가 TTL을 지원하는 경우 `ttl=...`을 전달하면 세션 데이터가 TTL에 따라 자동으로 만료됩니다.
+-   상태 쓰기 및 삭제에 강한 일관성을 요청하려면 `consistency=DAPR_CONSISTENCY_STRONG`를 전달하세요(저장소에 따라 지원 여부가 다름). 통신 프로토콜 수준의 읽기 일관성을 적용하려면 업스트림 Dapr Python 클라이언트에서 `get_state`의 일관성 설정을 지원해야 합니다.
+-   Dapr Python SDK는 HTTP 사이드카 엔드포인트도 확인합니다. 로컬 개발 환경에서 Dapr를 시작할 때는 `dapr_address`에서 사용하는 gRPC 포트 외에 `--dapr-http-port 3500`도 지정하세요.
+-   로컬 구성 요소와 문제 해결을 포함한 전체 설정 절차는 [`examples/memory/dapr_session_example.py`](https://github.com/openai/openai-agents-python/tree/main/examples/memory/dapr_session_example.py)을 참조하세요.
 
 
 ### MongoDB 세션 {#mongodb-sessions}
 
-이미 MongoDB를 사용하거나 수평 확장이 가능한 다중 프로세스 세션 스토리지가 필요한 애플리케이션에는 `MongoDBSession`을 사용하세요.
+이미 MongoDB를 사용하는 애플리케이션이나 여러 프로세스에서 사용할 수 있고 수평 확장이 가능한 세션 저장소가 필요한 애플리케이션에는 `MongoDBSession`를 사용하세요.
 
 ```bash
 pip install openai-agents[mongodb]
@@ -457,14 +463,14 @@ await session.close()
 
 참고 사항:
 
--   `from_uri(...)`은 `AsyncMongoClient`을 생성하고 소유하며 `session.close()`에서 이를 닫습니다. 클라이언트를 소유한 세션은 `close()` 후에 종료 상태가 되며, 이후 세션 작업에서는 `RuntimeError`이 발생합니다. 애플리케이션에서 이미 클라이언트를 관리하는 경우 `client=...`을 사용하여 `MongoDBSession(...)`을 직접 생성하세요. 이 경우 `session.close()`은 아무 작업도 하지 않고, 호출자가 클라이언트 수명 주기를 계속 책임지며, 세션은 계속 사용할 수 있습니다.
--   다른 변경 없이 `mongodb+srv://user:password@cluster.example.mongodb.net` URI를 `from_uri(...)`에 전달하여 [MongoDB Atlas](https://www.mongodb.com/products/platform)에 연결할 수 있습니다.
--   두 개의 컬렉션이 사용되며, 두 이름 모두 `sessions_collection=`(기본값 `agent_sessions`)와 `messages_collection=`(기본값 `agent_messages`)을 통해 구성할 수 있습니다. 인덱스는 처음 사용할 때 자동으로 생성됩니다. 비어 있지 않은 각 `add_items()` 호출은 단조 증가하는 `seq`이 마지막 항목을 기준으로 배치 순서를 지정하는 하나의 논리적 배치 문서를 작성합니다. 기존의 항목별 메시지 문서도 계속 읽을 수 있습니다. 논리적 배치는 MongoDB의 단일 문서 크기 제한 내에 들어가야 합니다. 크기를 초과한 배치는 부분 배치를 저장하지 않고 원자적으로 실패합니다.
--   첫 실행 전에 연결을 확인하려면 `await session.ping()`을 사용하세요.
+-   `from_uri(...)`는 `AsyncMongoClient`을 생성하고 소유하며, `session.close()` 호출 시 이를 닫습니다. 자체 소유 클라이언트를 사용하는 세션은 `close()` 호출 후 종료되며, 이후 세션 작업에서는 `RuntimeError`가 발생합니다. 애플리케이션에서 이미 클라이언트를 관리하고 있다면, `client=...`을 전달해 `MongoDBSession(...)`을 직접 생성하세요. 이 경우 `session.close()`는 아무 작업도 하지 않고, 호출자가 클라이언트 수명 주기를 계속 관리하며, 세션도 계속 사용할 수 있습니다.
+-   [MongoDB Atlas](https://www.mongodb.com/products/platform)에 연결하려면 `mongodb+srv://user:password@cluster.example.mongodb.net` URI를 `from_uri(...)`에 전달하세요. 그 밖의 변경은 필요하지 않습니다.
+-   두 개의 컬렉션을 사용하며, 이름은 각각 `sessions_collection=`(기본값 `agent_sessions`)와 `messages_collection=`(기본값 `agent_messages`)로 설정할 수 있습니다. 인덱스는 처음 사용할 때 자동으로 생성됩니다. 빈 배치를 제외하고 `add_items()`를 호출할 때마다 논리적 배치 하나를 문서 하나에 기록합니다. 단조 증가하는 `seq`은 배치의 마지막 항목을 기준으로 배치의 순서를 정합니다. 이전 형식의 항목별 메시지 문서도 계속 읽을 수 있습니다. 논리적 배치 하나는 MongoDB의 단일 문서 크기 제한을 넘지 않아야 합니다. 제한을 초과하면 배치의 일부도 저장되지 않고 쓰기 작업 전체가 실패합니다.
+-   첫 실행 전에 `await session.ping()`로 연결을 확인하세요.
 
 ### 고급 SQLite 세션 {#advanced-sqlite-sessions}
 
-대화 분기, 사용량 분석 및 구조화된 쿼리를 지원하는 향상된 SQLite 세션입니다.
+대화 분기, 사용량 분석, 구조화된 쿼리를 지원하는 향상된 SQLite 세션입니다.
 
 ```python
 from agents.extensions.memory import AdvancedSQLiteSession
@@ -482,11 +488,11 @@ await session.store_run_usage(result)  # Track token usage
 await session.create_branch_from_turn(2)  # Branch from turn 2
 ```
 
-자세한 문서는 [고급 SQLite 세션](advanced_sqlite_session.md)을 참고하세요.
+자세한 내용은 [고급 SQLite 세션](advanced_sqlite_session.md) 문서를 참조하세요.
 
-### 암호화된 세션 {#encrypted-sessions}
+### 암호화 세션 {#encrypted-sessions}
 
-모든 세션 구현에 사용할 수 있는 투명한 암호화 래퍼입니다.
+모든 세션 구현에 투명하게 암호화를 적용할 수 있는 래퍼입니다.
 
 ```python
 from agents.extensions.memory import EncryptedSession, SQLAlchemySession
@@ -507,42 +513,42 @@ session = EncryptedSession(
 result = await Runner.run(agent, "Hello", session=session)
 ```
 
-자세한 문서는 [암호화된 세션](encrypted_session.md)을 참고하세요.
+자세한 내용은 [암호화 세션](encrypted_session.md) 문서를 참조하세요.
 
 ### 기타 세션 유형 {#other-session-types}
 
-몇 가지 내장 옵션이 더 있습니다. `examples/memory/`과 `extensions/memory/` 아래의 소스 코드를 참고하세요.
+이 외에도 몇 가지 기본 제공 옵션이 있습니다. `examples/memory/`와 `extensions/memory/`의 소스 코드를 참조하세요.
 
 ## 운영 패턴 {#operational-patterns}
 
 ### 세션 ID 명명 {#session-id-naming}
 
-대화를 정리하는 데 도움이 되는 의미 있는 세션 ID를 사용하세요.
+대화를 쉽게 정리할 수 있도록 의미 있는 세션 ID를 사용하세요.
 
 -   사용자 기반: `"user_12345"`
 -   스레드 기반: `"thread_abc123"`
 -   컨텍스트 기반: `"support_ticket_456"`
 
-### 메모리 영속성 {#memory-persistence}
+### 메모리 영구 저장 {#memory-persistence}
 
 -   임시 대화에는 인메모리 SQLite(`SQLiteSession("session_id")`) 사용
--   영구 대화에는 파일 기반 SQLite(`SQLiteSession("session_id", "path/to/db.sqlite")`) 사용
--   `aiosqlite` 기반 구현이 필요하면 비동기 SQLite(`AsyncSQLiteSession("session_id", db_path="...")`) 사용
--   공유되는 저지연 세션 메모리에는 Redis 기반 세션(`RedisSession.from_url("session_id", url="redis://...")`) 사용
--   SQLAlchemy가 지원하는 기존 데이터베이스를 사용하는 프로덕션 시스템에는 SQLAlchemy 기반 세션(`SQLAlchemySession("session_id", engine=engine, create_tables=True)`) 사용
--   이미 MongoDB를 사용하거나 다중 프로세스 및 수평 확장이 가능한 세션 스토리지가 필요한 애플리케이션에는 MongoDB 세션(`MongoDBSession.from_uri("session_id", uri="mongodb://localhost:27017")`) 사용
--   내장 텔레메트리, 트레이싱, 데이터 격리 및 30개 이상의 데이터베이스 백엔드 지원이 필요한 프로덕션 클라우드 네이티브 배포에는 Dapr 상태 저장소 세션(`DaprSession.from_address("session_id", state_store_name="statestore", dapr_address="localhost:50001")`) 사용
--   OpenAI Conversations API에 기록을 저장하려면 OpenAI 호스팅 스토리지(`OpenAIConversationsSession()`) 사용
--   모든 세션에 투명한 암호화와 TTL 기반 만료를 적용하려면 암호화된 세션(`EncryptedSession(session_id, underlying_session, encryption_key)`) 사용
--   더 고급 사용 사례를 위해 다른 프로덕션 시스템(예: Django)용 맞춤형 세션 백엔드 구현 고려
+-   대화를 영구 저장하려면 파일 기반 SQLite(`SQLiteSession("session_id", "path/to/db.sqlite")`) 사용
+-   `aiosqlite` 기반 구현이 필요한 경우 비동기 SQLite(`AsyncSQLiteSession("session_id", db_path="...")`) 사용
+-   여러 곳에서 공유할 수 있고 지연 시간이 짧은 세션 메모리가 필요하면 Redis 기반 세션(`RedisSession.from_url("session_id", url="redis://...")`) 사용
+-   SQLAlchemy에서 지원하는 기존 데이터베이스를 사용하는 프로덕션 시스템에는 SQLAlchemy 기반 세션(`SQLAlchemySession("session_id", engine=engine, create_tables=True)`) 사용
+-   이미 MongoDB를 사용하거나 여러 프로세스에서 세션을 저장해야 하는 애플리케이션에는 MongoDB 세션(`MongoDBSession.from_uri("session_id", uri="mongodb://localhost:27017")`) 사용
+-   기본 제공 원격 측정, 트레이싱, 데이터 격리가 필요하거나 30개 이상의 데이터베이스 백엔드를 지원해야 하는 클라우드 네이티브 프로덕션 배포에는 Dapr 상태 저장소 세션(`DaprSession.from_address("session_id", state_store_name="statestore", dapr_address="localhost:50001")`) 사용
+-   OpenAI Conversations API에 기록을 저장하려면 OpenAI 호스티드 저장소(`OpenAIConversationsSession()`) 사용
+-   임의의 세션에 투명한 암호화와 TTL 기반 만료를 적용하려면 암호화 세션(`EncryptedSession(session_id, underlying_session, encryption_key)`)으로 래핑
+-   더 복잡한 사용 사례의 경우 Django와 같은 다른 프로덕션 시스템에 맞춘 사용자 정의 세션 백엔드 구현 고려
 
-### SQLite 스토리지 신뢰 경계 {#sqlite-storage-trust-boundary}
+### SQLite 저장소의 신뢰 경계 {#sqlite-storage-trust-boundary}
 
-`SQLiteSession`은 애플리케이션이 SQLite 데이터베이스와 해당 스토리지를 신뢰한다고 가정합니다. 백엔드는 저장된 행을 인증하거나 외부에서 이루어진 수정, 삭제, 순서 변경 또는 재실행을 감지하지 않습니다. 세션 ID는 대화 기록을 선택할 뿐이며, 사용자를 인증하거나 해당 기록에 대한 접근 권한을 부여하지 않습니다.
+`SQLiteSession`은 애플리케이션이 SQLite 데이터베이스와 그 저장소를 신뢰한다고 가정합니다. 백엔드는 저장된 행의 진위를 검증하지 않으며, 외부 편집, 삭제, 순서 변경 또는 재생을 감지하지 않습니다. 세션 ID는 대화 기록을 선택하는 데 사용되며, 사용자를 인증하거나 해당 기록에 대한 접근을 인가하지 않습니다.
 
-`get_items()`이 기록을 읽을 때 이 메서드는 `session_id`을 기준으로 행을 선택하고 삽입 ID 순으로 정렬한 다음 각 행의 `message_data`을 JSON으로 디코딩합니다. 따라서 데이터베이스에 직접 적용한 변경 사항이 애플리케이션에 반환되고 다음 에이전트 실행에 사용되는 기록에 나타날 수 있습니다. `message_data`을 JSON으로 디코딩할 수 없는 행은 무결성 오류 없이 건너뜁니다. 행의 `created_at` 값을 변경해도 반환되는 항목이나 해당 순서는 변경되지 않습니다.
+`get_items()`이 기록을 읽을 때는 `session_id`를 기준으로 행을 선택하고, 삽입 ID 순으로 정렬한 뒤, 각 행의 `message_data`을 JSON으로 디코딩합니다. 따라서 데이터베이스에 직접 적용된 변경 사항이 애플리케이션에 반환되는 기록에 반영되어 다음 에이전트 실행에 사용될 수 있습니다. `message_data`을 JSON으로 디코딩할 수 없는 행은 무결성 오류 없이 건너뜁니다. 행의 `created_at` 값을 변경해도 반환되는 항목이나 그 순서는 바뀌지 않습니다.
 
-애플리케이션은 각 세션에 대한 접근을 승인하고 데이터베이스 파일, 해당 파일을 포함하는 스토리지 및 백업에 대한 접근을 제한해야 합니다. 공유되거나 신뢰할 수 없는 스토리지에서 변조 감지가 필요한 배포의 경우, 필요한 무결성 보장을 적용하는 스토리지 제어 또는 맞춤형 [`Session`][agents.memory.session.Session] 구현을 사용하세요. [`EncryptedSession`](encrypted_session.md) 래퍼는 암호화를 제공하지만 대화 기록의 완전성이나 순서를 검증하지 않으며 암호화되지 않은 항목도 허용합니다. 이 래퍼는 이러한 무결성 제어를 대체할 수 없습니다.
+애플리케이션은 각 세션에 대한 접근 권한을 확인하고 데이터베이스 파일, 파일이 있는 저장소, 백업에 대한 접근을 제한해야 합니다. 공유 저장소 또는 신뢰할 수 없는 저장소에서 변조를 감지해야 하는 배포 환경에서는 저장소 제어 기능이나 필요한 무결성 보장을 적용하는 사용자 정의 [`Session`][agents.memory.session.Session] 구현을 사용하세요. [`EncryptedSession`](encrypted_session.md) 래퍼는 암호화를 제공하지만, 대화 기록의 완전성이나 순서를 확인하지 않고 암호화되지 않은 항목도 허용합니다. 따라서 이 래퍼로 무결성 제어를 대체할 수는 없습니다.
 
 ### 여러 세션 {#multiple-sessions}
 
@@ -574,7 +580,7 @@ result2 = await Runner.run(billing_agent, "What are my charges?", session=sessio
 
 ## 전체 예제 {#complete-example}
 
-다음은 세션 메모리의 작동 방식을 보여 주는 전체 예제입니다.
+다음 전체 예제는 세션 메모리가 어떻게 동작하는지 보여 줍니다.
 
 ```python
 import asyncio
@@ -624,9 +630,9 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-## 맞춤형 세션 구현 {#custom-session-implementations}
+## 사용자 정의 세션 구현 {#custom-session-implementations}
 
-[`Session`][agents.memory.session.Session] 프로토콜을 구조적으로 따르는 클래스를 만들어 자체 세션 메모리를 구현할 수 있습니다. `SessionABC`에서 상속할 필요는 없습니다. `session_id`과 `session_settings`을 정의하고 네 가지 기록 메서드를 직접 구현하세요.
+[`Session`][agents.memory.session.Session] 프로토콜의 구조를 따르는 클래스를 만들어 자체 세션 메모리를 구현할 수 있습니다. `SessionABC`을 상속할 필요는 없습니다. `session_id`과 `session_settings`을 정의하고, 기록을 관리하는 네 개의 메서드를 직접 구현하세요.
 
 ```python
 from agents import Agent, Runner, SessionSettings
@@ -664,9 +670,9 @@ agent = Agent(name="Assistant")
 result = await Runner.run(agent, "Hello", session=MyCustomSession("my_session"))
 ```
 
-### 맞춤형 세션에서 실행 컨텍스트 접근 {#accessing-run-context-from-a-custom-session}
+### 사용자 정의 세션에서의 실행 컨텍스트 접근 {#accessing-run-context-from-a-custom-session}
 
-Agents SDK는 테넌트 라우팅, 권한 부여 또는 기타 앱별 스토리지 결정을 위해 활성 [`RunContextWrapper`][agents.run_context.RunContextWrapper]을 맞춤형 세션에 전달할 수 있습니다. Agents SDK가 래퍼를 전달하도록 하려면 네 가지 기록 메서드 모두에 명시적으로 이름이 지정되고 키워드와 호환되는 `wrapper` 매개변수를 추가하세요.
+Agents SDK는 테넌트 라우팅, 접근 인가 또는 기타 애플리케이션별 저장소 결정을 위해 활성 [`RunContextWrapper`][agents.run_context.RunContextWrapper]를 사용자 정의 세션에 전달할 수 있습니다. Agents SDK가 이 래퍼를 전달하도록 하려면, 기록을 관리하는 네 개의 메서드 모두에 이름이 명시되어 있고 키워드 인수로 전달할 수 있는 `wrapper` 매개변수를 추가하세요.
 
 ```python
 from typing import Any
@@ -703,21 +709,21 @@ class ContextAwareSession:
     ) -> None: ...
 ```
 
-Agents SDK는 `get_items`, `add_items`, `pop_item`, `clear_session` 모두가 `wrapper`을 선언할 때만 이 통합을 활성화합니다. 일반적인 `**kwargs` 매개변수는 이 시그니처 검사를 충족하지 않습니다. `wrapper`을 생략하는 기존 세션 구현은 공개된 호출 형식을 유지하며 변경 없이 계속 작동합니다.
+Agents SDK는 `get_items`, `add_items`, `pop_item`, `clear_session`가 모두 `wrapper`를 선언한 경우에만 이 연동을 활성화합니다. 범용 `**kwargs` 매개변수는 이 시그니처 검사 조건을 충족하지 않습니다. `wrapper`을 선언하지 않는 기존 세션 구현은 기존 호출 형식을 유지하며 변경 없이 계속 작동합니다.
 
 ## 커뮤니티 세션 구현 {#community-session-implementations}
 
-커뮤니티에서 추가 세션 구현을 개발했습니다.
+커뮤니티에서도 세션 구현을 추가로 개발했습니다.
 
 | 패키지 | 설명 |
 |---------|-------------|
-| [openai-django-sessions](https://pypi.org/project/openai-django-sessions/) | Django가 지원하는 모든 데이터베이스(PostgreSQL, MySQL, SQLite 등)를 위한 Django ORM 기반 세션 |
+| [openai-django-sessions](https://pypi.org/project/openai-django-sessions/) | Django가 지원하는 모든 데이터베이스(PostgreSQL, MySQL, SQLite 등)에서 사용할 수 있는 Django ORM 기반 세션 |
 
-세션 구현을 개발했다면 여기에 추가할 수 있도록 언제든 문서 PR을 제출해 주세요!
+직접 세션 구현을 개발했다면 이 문서에 추가할 수 있도록 PR을 제출해 주세요!
 
 ## API 레퍼런스 {#api-reference}
 
-자세한 API 문서는 다음을 참고하세요.
+자세한 API 문서는 다음을 참조하세요.
 
 -   [`Session`][agents.memory.session.Session] - 프로토콜 인터페이스
 -   [`OpenAIConversationsSession`][agents.memory.OpenAIConversationsSession] - OpenAI Conversations API 구현
@@ -728,5 +734,5 @@ Agents SDK는 `get_items`, `add_items`, `pop_item`, `clear_session` 모두가 `w
 -   [`SQLAlchemySession`][agents.extensions.memory.sqlalchemy_session.SQLAlchemySession] - SQLAlchemy 기반 구현
 -   [`MongoDBSession`][agents.extensions.memory.mongodb_session.MongoDBSession] - MongoDB 기반 세션 구현
 -   [`DaprSession`][agents.extensions.memory.dapr_session.DaprSession] - Dapr 상태 저장소 구현
--   [`AdvancedSQLiteSession`][agents.extensions.memory.advanced_sqlite_session.AdvancedSQLiteSession] - 분기 및 분석 기능을 갖춘 향상된 SQLite
--   [`EncryptedSession`][agents.extensions.memory.encrypt_session.EncryptedSession] - 모든 세션을 위한 암호화 래퍼
+-   [`AdvancedSQLiteSession`][agents.extensions.memory.advanced_sqlite_session.AdvancedSQLiteSession] - 분기와 분석을 지원하는 고급 SQLite 구현
+-   [`EncryptedSession`][agents.extensions.memory.encrypt_session.EncryptedSession] - 모든 세션에 적용할 수 있는 암호화 래퍼
