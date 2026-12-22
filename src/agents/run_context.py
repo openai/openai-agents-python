@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import InitVar, dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Generic
@@ -31,9 +31,11 @@ from ._tool_identity import (
     tool_qualified_name,
 )
 from ._tool_invocation import (
+    InvocationIdentity,
     is_mcp_approval_invocation,
     is_tool_invocation_digest,
     is_tool_invocation_type,
+    tool_approval_identity,
     tool_invocation_approval_scope,
     tool_invocation_call_id,
     tool_invocation_identity,
@@ -160,6 +162,7 @@ class _ToolInvocationRecord:
     executed: bool = False
     completed: bool = False
     mcp_protected: bool = False
+    reserved_from_history: bool = False
 
     def __post_init__(self) -> None:
         # Context converters carry the reservation, never the live request identity.
@@ -170,6 +173,9 @@ class _ToolInvocationRecord:
             self.mcp_protected = True
             self.mcp_request_id = uuid4().hex
         return self.mcp_request_id
+
+    def identity(self, call_id: str) -> InvocationIdentity:
+        return self.invocation_type, call_id, self.approval_scope, self.fingerprint
 
 
 def _normalize_approval_record(value: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -204,6 +210,25 @@ class _ApprovalRecord:
     def __post_init__(self) -> None:
         # Only dataclass fields are transported by Pydantic and Temporal.
         self.live_mcp_grants: set[str] = set()
+
+    def decide(
+        self, call_id: str, approve: bool, reason: str | None, *, live_grant: bool = False
+    ) -> None:
+        """Record this exact decision independently of the standing default."""
+        opposite = self.rejected if approve else self.approved
+        if call_id in opposite:
+            opposite.remove(call_id)
+        if live_grant:
+            self.live_mcp_grants.add(call_id)
+        else:
+            self.live_mcp_grants.discard(call_id)
+            votes = self.approved if approve else self.rejected
+            if call_id not in votes:
+                votes.append(call_id)
+        if reason is not None:
+            self.rejection_messages[call_id] = reason
+        else:
+            self.rejection_messages.pop(call_id, None)
 
     @model_validator(mode="before")
     @classmethod
@@ -594,6 +619,8 @@ class RunContextWrapper(Generic[TContext]):
         if identity is None:
             return None
         _, call_id, approval_scope, _ = identity
+        if call_id in self._restored_unbound_approval_call_ids:
+            return None
         sticky_approval_keys = self._matching_sticky_approval_keys(
             raw_item,
             tool_lookup_key=tool_lookup_key,
@@ -608,6 +635,20 @@ class RunContextWrapper(Generic[TContext]):
         if not has_per_call_decision and not sticky_approval_keys:
             return None
         return status
+
+    def _recorded_invocation(
+        self, identity: InvocationIdentity | None
+    ) -> _ToolInvocationRecord | None:
+        """Look up exact local work. Its decision can still be unbound."""
+        if identity is None:
+            return None
+        call_id = identity[1]
+        record = self._tool_invocations.get(call_id)
+        if record is None or record.identity(call_id) != identity:
+            return None
+        if call_id in self._restored_unbound_approval_call_ids and not record.reserved_from_history:
+            return None
+        return record
 
     def _tool_invocation_status(
         self,
@@ -651,11 +692,7 @@ class RunContextWrapper(Generic[TContext]):
                 mcp_protected=fresh_function_mcp_policy is True,
             )
             self._tool_invocations[call_id] = record
-        elif (
-            record.invocation_type != invocation_type
-            or record.approval_scope != approval_scope
-            or record.fingerprint != fingerprint
-        ):
+        elif record.identity(call_id) != identity:
             raise ModelBehaviorError(
                 "Model reused a tool call ID for a different invocation. "
                 "Use a unique call ID for each tool invocation."
@@ -666,7 +703,7 @@ class RunContextWrapper(Generic[TContext]):
             and (fresh_function_mcp_policy or record.mcp_request_id is not None)
         ):
             raise UserError("Local MCP approvals require a fresh tool call ID.")
-        if is_restored_unbound:
+        if is_restored_unbound and not record.reserved_from_history:
             return None
         return ((invocation_type, call_id), record.completed, record.executed)
 
@@ -1118,6 +1155,33 @@ class RunContextWrapper(Generic[TContext]):
                     approval_record.sticky_scope = scope_identity[1]
         return status, self._get_rejection_message_for_key(approval_record, request_id)
 
+    def _approval_query_keys(
+        self,
+        tool_name: str,
+        tool_namespace: str | None,
+        tool_lookup_key: FunctionToolLookupKey | None,
+        pending: ToolApprovalItem | None,
+    ) -> tuple[str, ...]:
+        """Try the pending key, explicit routing keys, then permitted legacy aliases."""
+        keys = [self._resolve_approval_key(pending)] if pending is not None else []
+        namespace = tool_namespace if isinstance(tool_namespace, str) and tool_namespace else None
+        if namespace is not None or tool_lookup_key is not None:
+            keys.extend(
+                get_function_tool_approval_keys(
+                    tool_name=tool_name,
+                    tool_namespace=namespace,
+                    tool_lookup_key=tool_lookup_key,
+                    include_legacy_deferred_key=True,
+                )
+            )
+        elif pending is None:
+            return (tool_name,)
+        if pending is not None:
+            keys.extend(self._resolve_approval_keys(pending))
+            if self._resolve_tool_namespace(pending) is None:
+                keys.append(self._resolve_tool_name(pending))
+        return tuple(dict.fromkeys(keys))
+
     def get_rejection_message(
         self,
         tool_name: str,
@@ -1143,63 +1207,9 @@ class RunContextWrapper(Generic[TContext]):
             assert hosted_query_record is not None
             return self._get_rejection_message_for_key(hosted_query_record, call_id)
 
-        candidates: list[str] = []
-        explicit_namespace = (
-            tool_namespace if isinstance(tool_namespace, str) and tool_namespace else None
+        candidates = self._approval_query_keys(
+            tool_name, tool_namespace, tool_lookup_key, existing_pending
         )
-        pending_namespace = (
-            self._resolve_tool_namespace(existing_pending) if existing_pending is not None else None
-        )
-        pending_key = (
-            self._resolve_approval_key(existing_pending) if existing_pending is not None else None
-        )
-        pending_tool_name = (
-            self._resolve_tool_name(existing_pending) if existing_pending is not None else None
-        )
-        pending_keys = (
-            list(self._resolve_approval_keys(existing_pending))
-            if existing_pending is not None
-            else []
-        )
-
-        if existing_pending is not None and pending_key is not None:
-            candidates.append(pending_key)
-        explicit_keys = (
-            list(
-                get_function_tool_approval_keys(
-                    tool_name=tool_name,
-                    tool_namespace=explicit_namespace,
-                    tool_lookup_key=tool_lookup_key,
-                    include_legacy_deferred_key=True,
-                )
-            )
-            if explicit_namespace is not None or tool_lookup_key is not None
-            else []
-        )
-        for explicit_key in explicit_keys:
-            if explicit_key not in candidates:
-                candidates.append(explicit_key)
-        if not explicit_keys and pending_namespace and pending_key is not None:
-            if pending_key not in candidates:
-                candidates.append(pending_key)
-        if (
-            explicit_namespace is None
-            and tool_lookup_key is None
-            and existing_pending is None
-            and tool_name not in candidates
-        ):
-            candidates.append(tool_name)
-        if existing_pending is not None:
-            for pending_candidate in pending_keys:
-                if pending_candidate not in candidates:
-                    candidates.append(pending_candidate)
-            if (
-                pending_namespace is None
-                and pending_tool_name is not None
-                and pending_tool_name not in candidates
-            ):
-                candidates.append(pending_tool_name)
-
         for candidate in candidates:
             for record in self._approval_records_for_key(
                 candidate, existing_pending, call_id=call_id
@@ -1355,21 +1365,9 @@ class RunContextWrapper(Generic[TContext]):
             if call_id is None:
                 continue
 
-            # A persistent decision also decides this call, even if the default changes later.
-            opposite = approval_entry.rejected if approve else approval_entry.approved
-            if call_id in opposite:
-                opposite.remove(call_id)
-            if request_id is not None and approve:
-                approval_entry.live_mcp_grants.add(call_id)
-            else:
-                approval_entry.live_mcp_grants.discard(call_id)
-                target = approval_entry.approved if approve else approval_entry.rejected
-                if call_id not in target:
-                    target.append(call_id)
-            if rejection_message is not None:
-                approval_entry.rejection_messages[call_id] = rejection_message
-            else:
-                approval_entry.rejection_messages.pop(call_id, None)
+            approval_entry.decide(
+                call_id, approve, rejection_message, live_grant=request_id is not None and approve
+            )
 
         if invocation is not None:
             assert call_id is not None
@@ -1402,6 +1400,80 @@ class RunContextWrapper(Generic[TContext]):
             approve=False,
             rejection_message=rejection_message,
         )
+
+    def _issued_decision_keys(self, item: ToolApprovalItem) -> tuple[str, ...]:
+        return self._approval_query_keys(item.tool_name or "", item.tool_namespace, None, item)
+
+    def _execution_records(
+        self,
+        keys: tuple[str, ...],
+        call_id: str,
+        item: ToolApprovalItem | None,
+        scope: str | None,
+    ) -> Iterator[_ApprovalRecord]:
+        for key in keys:
+            if item is not None:
+                yield from self._approval_records_for_key(
+                    key, item, call_id=call_id, approval_scope=scope
+                )
+            elif (record := self._get_approval_record_for_key(key, call_id)) is not None:
+                # A name-only execution query cannot borrow an Agent-owned function decision.
+                yield record
+
+    def _legacy_decision(
+        self,
+        parent: RunContextWrapper[Any],
+        item: ToolApprovalItem,
+        *,
+        apply: bool,
+    ) -> bool | None:
+        """Read a legacy caller vote without registering the child's call in the caller."""
+        if not parent._allow_legacy_approval_binding_reconstruction or not parent._approvals:
+            return None
+        identity = tool_approval_identity(item)
+        if identity is None:
+            return None
+        _, call_id, scope, _ = identity
+        exact_only = False
+        bound = parent._tool_invocations.get(call_id)
+        key = self._resolve_approval_key(item)
+        if (scoped := self._function_approval_key(key, item)) is not None:
+            # Saved caller votes have already been routed. A live ToolContext
+            # can still receive a late decision for the child.
+            if (
+                bound is None
+                or bound.identity(call_id) != identity
+                or bound.executed
+                or bound.completed
+            ):
+                return None
+            record = parent._approvals.get(scoped)
+            if self._get_per_call_approval_status_for_record(record, call_id) is None:
+                return None
+        elif get_hosted_mcp_approval_request_identity(item) is not None:
+            record, _, exact_only = parent._resolve_hosted_mcp_approval_record(
+                item, allow_legacy_exact=True
+            )
+        else:
+            record = parent._get_approval_record_for_key(key, call_id, approval_scope=scope)
+        if record is None:
+            return None
+        status = self._get_per_call_approval_status_for_record(record, call_id)
+        if status is None and not exact_only:
+            status = self._get_approval_status_for_record(record, call_id)
+        if status and self._is_pending_mcp_request(call_id):
+            return None
+        if status is not None and bound is not None and bound.approval_scope == scope:
+            if bound.identity(call_id) != identity or bound.executed or bound.completed:
+                raise UserError("An earlier action could have consumed this caller decision.")
+        if apply and status is not None:
+            self._apply_approval_decision(
+                item,
+                approve=status,
+                always=not exact_only and record.default_decision is status,
+                rejection_message=self._get_rejection_message_for_key(record, call_id),
+            )
+        return status
 
     def get_approval_status(
         self,
@@ -1451,63 +1523,9 @@ class RunContextWrapper(Generic[TContext]):
                 )
                 return hosted_status if binding_status is not None else None
 
-        candidates: list[str] = []
-        explicit_namespace = (
-            tool_namespace if isinstance(tool_namespace, str) and tool_namespace else None
+        candidates = self._approval_query_keys(
+            tool_name, tool_namespace, tool_lookup_key, existing_pending
         )
-        pending_namespace = (
-            self._resolve_tool_namespace(existing_pending) if existing_pending is not None else None
-        )
-        pending_key = (
-            self._resolve_approval_key(existing_pending) if existing_pending is not None else None
-        )
-        pending_tool_name = (
-            self._resolve_tool_name(existing_pending) if existing_pending is not None else None
-        )
-        pending_keys = (
-            list(self._resolve_approval_keys(existing_pending))
-            if existing_pending is not None
-            else []
-        )
-
-        if existing_pending is not None and pending_key is not None:
-            candidates.append(pending_key)
-        explicit_keys = (
-            list(
-                get_function_tool_approval_keys(
-                    tool_name=tool_name,
-                    tool_namespace=explicit_namespace,
-                    tool_lookup_key=tool_lookup_key,
-                    include_legacy_deferred_key=True,
-                )
-            )
-            if explicit_namespace is not None or tool_lookup_key is not None
-            else []
-        )
-        for explicit_key in explicit_keys:
-            if explicit_key not in candidates:
-                candidates.append(explicit_key)
-        if not explicit_keys and pending_namespace and pending_key is not None:
-            if pending_key not in candidates:
-                candidates.append(pending_key)
-        if (
-            explicit_namespace is None
-            and tool_lookup_key is None
-            and existing_pending is None
-            and tool_name not in candidates
-        ):
-            candidates.append(tool_name)
-        if existing_pending is not None:
-            for pending_candidate in pending_keys:
-                if pending_candidate not in candidates:
-                    candidates.append(pending_candidate)
-            if (
-                pending_namespace is None
-                and pending_tool_name is not None
-                and pending_tool_name not in candidates
-            ):
-                candidates.append(pending_tool_name)
-
         selected_invocation = (
             current_invocation if current_invocation is not None else existing_pending
         )
@@ -1527,29 +1545,18 @@ class RunContextWrapper(Generic[TContext]):
             if selected_invocation is not None
             else None
         )
-        status: bool | None = None
-        matched_record: _ApprovalRecord | None = None
-        for candidate in candidates:
-            # Runtime name-only queries (such as native operation callbacks) must not
-            # borrow an agent-owned function decision from the inspection API.
-            records = (
-                self._approval_records_for_key(
-                    candidate,
-                    selected_invocation,
-                    call_id=call_id,
-                    approval_scope=scope_identity[1] if scope_identity is not None else None,
-                )
-                if selected_invocation is not None
-                else (self._get_approval_record_for_key(candidate, call_id),)
-            )
-            for record in records:
-                status = self._get_approval_status_for_record(record, call_id)
-                if status is not None:
-                    matched_record = record
-                    break
+        for matched_record in self._execution_records(
+            candidates,
+            call_id,
+            selected_invocation,
+            scope_identity[1] if scope_identity is not None else None,
+        ):
+            status = self._get_approval_status_for_record(matched_record, call_id)
             if status is not None:
                 break
-        if status is None or matched_record is None or selected_invocation is None:
+        else:
+            return None
+        if selected_invocation is None:
             return status
         if matched_record.default_decision is not None:
             if (

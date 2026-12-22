@@ -3,8 +3,18 @@
 from __future__ import annotations
 
 import pytest
+from openai.types.responses.response_output_item import McpApprovalRequest
 
-from agents import Agent, RunConfig, Runner, RunState, UserError, function_tool, handoff
+from agents import (
+    Agent,
+    HostedMCPTool,
+    RunConfig,
+    Runner,
+    RunState,
+    UserError,
+    function_tool,
+    handoff,
+)
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 
@@ -99,3 +109,59 @@ async def test_missing_local_tool_can_return_an_error_to_the_model() -> None:
     result = await Runner.run(desk, state, run_config=settings)
     assert result.final_output == "Refunds are closed."
     assert not paid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_id", ["req-5", "delegate-5"])
+async def test_reopen_manual_hosted_mcp_decision(request_id: str) -> None:
+    till_model = ScriptedModel(
+        [
+            [
+                McpApprovalRequest(
+                    type="mcp_approval_request",
+                    name="return",
+                    server_label="warehouse",
+                    arguments="{}",
+                    id=request_id,
+                )
+            ],
+            [assistant_message("Received your decision.")],
+        ]
+    )
+    till = Agent(
+        name="Till",
+        model=till_model,
+        tools=[
+            HostedMCPTool(
+                tool_config={
+                    "type": "mcp",
+                    "server_label": "warehouse",
+                    "server_url": "https://example.com",
+                    "require_approval": "always",
+                }
+            )
+        ],
+    )
+    delegate = till.as_tool("ask", "Ask the till.")
+    delegate.needs_approval = True
+    desk = Agent(
+        name="Help",
+        tools=[delegate],
+        tool_use_behavior="stop_on_first_tool",
+        model=ScriptedModel(
+            [[function_call("ask", {"input": "Can this go back?"}, call_id="delegate-5")]]
+        ),
+    )
+    result = await Runner.run(desk, "No receipt")
+    for action in ("approve", "decline"):
+        state = await RunState.from_string(desk, result.to_state().to_string())
+        (request,) = state.get_interruptions()
+        if action == "approve":
+            assert request.tool_name == "ask"
+            state.approve(request)
+        else:
+            assert request.tool_name == "return"
+            state.reject(request)
+        result = await Runner.run(desk, state)
+    assert result.final_output == "Received your decision." and not result.interruptions
+    await RunState.from_string(desk, result.to_state().to_string())

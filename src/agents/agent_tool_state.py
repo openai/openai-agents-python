@@ -5,6 +5,7 @@ import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeGuard
 
+from ._tool_identity import get_tool_approval_item_call_id
 from ._tool_invocation import tool_invocation_identity_and_scope
 
 if TYPE_CHECKING:
@@ -12,6 +13,7 @@ if TYPE_CHECKING:
 
     from .items import ToolApprovalItem
     from .result import RunResult, RunResultStreaming
+    from .run_context import RunContextWrapper
     from .run_state import RunState
 
 ToolCallSignature = tuple[str, str, str, str, str | None, str | None]
@@ -109,6 +111,40 @@ def _nested_decision_state(result: Any) -> RunState:
     """Use the cached child's actual decision when resuming or reading it."""
     state = _approval_owner_state(result)
     return result.to_state() if state is None else state
+
+
+def child_ready_to_resume(parent: RunContextWrapper[Any], result: Any, *, planning: bool) -> bool:
+    """Read decisions from the run that issued each question.
+
+    The planner waits for all answers. Once dispatched, the child can process partial
+    answers and return new interruptions. Either path can resume to deliver a rejection.
+    """
+    from .run_state import RunState
+
+    state = _nested_decision_state(result)
+    pending = approved = False
+    for question in _questions_to_offer(result):
+        nested = (
+            state._find_nested_approval_state(question) if isinstance(state, RunState) else None
+        )
+        owner, item = nested or (state, question)
+        context = owner._context if isinstance(owner, RunState) else None
+        call_id = get_tool_approval_item_call_id(item)
+        if not call_id or context is None:
+            pending = True
+            continue
+        status = context.get_approval_status(
+            item.tool_name or "", call_id, existing_pending=item, tool_namespace=item.tool_namespace
+        )
+        if status is None:
+            status = context._legacy_decision(parent, item, apply=not planning)
+        if status is False:
+            return True
+        if status is True:
+            approved = True
+        else:
+            pending = True
+    return not pending or (approved and not planning)
 
 
 def _checkpoint_for_parent(result: Any, *, detach: bool) -> RunState | None:
