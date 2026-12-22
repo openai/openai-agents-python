@@ -62,9 +62,9 @@ from ..agent_output import AgentOutputSchemaBase
 from ..agent_tool_state import (
     _interruptions_for_checkpoint,
     _nested_decision_state,
-    _questions_to_offer,
     agent_tool_resume_checkpoint_owns_approval,
     agent_tool_resume_has_mcp_approval,
+    child_ready_to_resume,
     drop_agent_tool_run_result,
     get_agent_tool_resume_state,
     get_agent_tool_state_scope,
@@ -2079,45 +2079,6 @@ async def resolve_interrupted_turn(
     def _computer_output_exists(call_id: str) -> bool:
         return _has_output_item(call_id, "computer_call_output")
 
-    def _can_continue_child(nested_run_result: Any) -> bool:
-        interruptions = _questions_to_offer(nested_run_result)
-        nested_state = _nested_decision_state(nested_run_result)
-        has_pending = False
-        for interruption in interruptions:
-            nested_owner = (
-                nested_state._find_nested_approval_state(interruption)
-                if isinstance(nested_state, RunState)
-                else None
-            )
-            decision_state, decision_item = nested_owner or (nested_state, interruption)
-            nested_decision_context = getattr(decision_state, "_context", None)
-            call_id = get_tool_approval_item_call_id(decision_item)
-            if not call_id:
-                has_pending = True
-                continue
-            status = (
-                nested_decision_context.get_approval_status(
-                    decision_item.tool_name or "",
-                    call_id,
-                    tool_namespace=decision_item.tool_namespace,
-                    existing_pending=decision_item,
-                )
-                if isinstance(nested_decision_context, RunContextWrapper)
-                else None
-            )
-            if status is None and context_wrapper._allow_legacy_approval_binding_reconstruction:
-                status = context_wrapper.get_approval_status(
-                    decision_item.tool_name or "",
-                    call_id,
-                    tool_namespace=decision_item.tool_namespace,
-                    existing_pending=decision_item,
-                )
-            if status is False:
-                return True
-            if status is None:
-                has_pending = True
-        return not has_pending
-
     def _function_output_exists(run: ToolRunFunction) -> bool:
         call_id = extract_tool_call_id(run.tool_call)
         if not call_id:
@@ -2133,7 +2094,7 @@ async def resolve_interrupted_turn(
             scope_id=tool_state_scope_id,
         )
         if pending_run_result and getattr(pending_run_result, "interruptions", None):
-            if _can_continue_child(pending_run_result):
+            if child_ready_to_resume(context_wrapper, pending_run_result, planning=True):
                 rerun_function_call_ids.add(call_id)
                 return False
             return True

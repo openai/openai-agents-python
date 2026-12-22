@@ -66,6 +66,8 @@ from ._tool_identity import (
     serialize_function_tool_lookup_key,
 )
 from ._tool_invocation import (
+    InvocationIdentity,
+    tool_approval_identity,
     tool_invocation_call_id,
     tool_invocation_identity,
     tool_invocation_identity_and_scope,
@@ -126,12 +128,20 @@ from .run_context import (
     _ApprovalRecord,
     _FunctionToolApprovalKey,
     _IssuedRunContext,
+    _ToolInvocationRecord,
+)
+from .run_internal.approval_restore import (
+    AMBIGUOUS_SAVED_DECISION,
+    AmbiguousSavedDecision,
+    receipts_preserve_votes,
+    restore_issued_decisions,
 )
 from .run_internal.items import (
     NestedHistoryOwnedItemRef,
     ReasoningItemIdPolicy,
     digest_input_item,
     ensure_nested_history_run_item_occurrence_key,
+    invocation_history,
     nested_history_run_item_occurrence_key,
     run_item_to_input_item,
 )
@@ -149,6 +159,7 @@ from .tool import (
     LocalShellTool,
     ProgrammaticToolCallingTool,
     ShellTool,
+    Tool,
     ToolCaller,
     ToolOrigin,
     ToolOriginType,
@@ -170,7 +181,6 @@ from .util._json import _to_dump_compatible
 if TYPE_CHECKING:
     from .guardrail import InputGuardrailResult, OutputGuardrailResult
     from .items import ModelResponse, RunItem
-    from .run_context import _ToolInvocationRecord
     from .run_internal.run_steps import (
         NextStepInterruption,
         NextStepRunAgain,
@@ -1253,24 +1263,16 @@ class RunState(Generic[TContext, TAgent]):
     def _inspect_approval(
         self, item: ToolApprovalItem, *, strict: bool = False
     ) -> tuple[str, _ToolInvocationRecord] | None:
-        identity = tool_invocation_identity_and_scope(
-            item.raw_item,
-            tool_lookup_key=item.tool_lookup_key,
-            tool_name=item.tool_name,
-        )
+        identity = tool_approval_identity(item)
         if identity is None or self._context is None:
             if not strict:
                 return None
             raise UserError("Cannot inspect tool: the pending approval has no invocation identity")
-        invocation_type, call_id, approval_scope, fingerprint = identity
+        call_id = identity[1]
         record = self._context._tool_invocations.get(call_id)
         if record is None:
             return None
-        if (record.invocation_type, record.approval_scope, record.fingerprint) != (
-            invocation_type,
-            approval_scope,
-            fingerprint,
-        ):
+        if record.identity(call_id) != identity:
             if not strict:
                 return None
             raise UserError("Cannot inspect tool: the pending approval invocation is ambiguous")
@@ -1455,9 +1457,34 @@ class RunState(Generic[TContext, TAgent]):
             )
         )
 
+    def _processed_responses(self) -> Sequence[ModelResponse]:
+        if self._last_processed_response is None and getattr(
+            self._current_step, "response_accepted", False
+        ):
+            # The last response is checkpointed for diagnostics before local processing.
+            return self._model_responses[:-1]
+        return self._model_responses
+
+    def _local_history(self) -> Iterator[RunItem]:
+        def model_history() -> Iterator[object]:
+            if isinstance(self._original_input, list):
+                yield from self._original_input
+            for response in self._processed_responses():
+                yield from response.output
+
+        step = self._last_processed_response
+        return invocation_history(
+            chain(
+                self._generated_items,
+                self._session_items,
+                step.new_items if step is not None else (),
+            ),
+            model_history=model_history(),
+        )
+
     def _child_checkpoints(self, *, active_only: bool) -> Iterator[RunState]:
-        for _, child in self._child_checkpoint_calls(active_only=active_only):
-            yield child
+        for _, state in self._child_checkpoint_calls(active_only=active_only):
+            yield state
 
     def _child_checkpoint_calls(
         self, *, active_only: bool
@@ -1549,6 +1576,8 @@ class RunState(Generic[TContext, TAgent]):
             # Retain the state with the candidates so its object ID cannot be reused.
             _nested_candidates_cache[id(self)] = (self, nested_candidates)
 
+        if not nested_candidates:
+            return None
         current_candidates = (
             self._current_step.interruptions
             if isinstance(self._current_step, NextStepInterruption)
@@ -1557,10 +1586,6 @@ class RunState(Generic[TContext, TAgent]):
         approval_is_authoritative = any(
             candidate is approval_item for candidate in current_candidates
         ) or any(owner.item is approval_item for owner in nested_candidates)
-        current_approval_item = self._find_current_approval_item(
-            approval_item,
-            approval_is_authoritative=approval_is_authoritative,
-        )
         canonical_matches: list[_NestedApprovalOwner] = []
         has_indeterminate_candidate = False
         for owner in nested_candidates:
@@ -1583,101 +1608,27 @@ class RunState(Generic[TContext, TAgent]):
                 "safely distinguished. Use JSON-compatible approval payloads and unique call IDs."
             )
 
-        identity_item = current_approval_item or approval_item
-        approval_identity = tool_invocation_identity_and_scope(
-            identity_item.raw_item,
-            tool_lookup_key=identity_item.tool_lookup_key,
-            tool_name=identity_item.tool_name,
-        )
-        current_state_owns_approval = False
-        if approval_identity is not None and self._context is not None:
-            invocation_type, call_id, approval_scope, fingerprint = approval_identity
-            current_record = self._context._tool_invocations.get(call_id)
-            current_state_owns_approval = current_record is not None and (
-                not current_record.completed
-                and current_record.invocation_type == invocation_type
-                and current_record.approval_scope == approval_scope
-                and current_record.fingerprint == fingerprint
-            )
-            current_response_identities = [
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_lookup_key=get_function_tool_lookup_key_for_tool(run.function_tool),
-                    )
-                    for run in self._last_processed_response.functions
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        invocation_role="handoff",
-                    )
-                    for run in self._last_processed_response.handoffs
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.computer_tool.name,
-                    )
-                    for run in self._last_processed_response.computer_actions
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.custom_tool.name,
-                    )
-                    for run in self._last_processed_response.custom_tool_calls
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.local_shell_tool.name,
-                    )
-                    for run in self._last_processed_response.local_shell_calls
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.shell_tool.name,
-                    )
-                    for run in self._last_processed_response.shell_calls
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.apply_patch_tool.name,
-                    )
-                    for run in self._last_processed_response.apply_patch_calls
-                ),
-                *(
-                    tool_invocation_identity_and_scope(
-                        run.tool_call,
-                        tool_name=run.tool_name,
-                    )
-                    for run in self._last_processed_response.function_tools_not_found
-                ),
-                *(
-                    tool_invocation_identity_and_scope(run.request_item)
-                    for run in self._last_processed_response.mcp_approval_requests
-                ),
-            ]
-            current_state_owns_approval = (
-                current_state_owns_approval and approval_identity in current_response_identities
-            )
+        if not canonical_matches:
+            return None
 
-        if current_state_owns_approval and canonical_matches:
-            raise UserError(
-                "Cannot apply approval because the same tool invocation identity belongs to both "
-                "the current run and a nested agent-tool run. Use distinct call IDs."
-            )
-        if len(canonical_matches) == 1:
-            return canonical_matches[0]
+        current = self._find_current_approval_item(
+            approval_item, approval_is_authoritative=approval_is_authoritative
+        )
+        if found := self._inspect_approval(current or approval_item):
+            call_id, record = found
+            identity = record.identity(call_id)
+            local = _planned_invocations(self._last_processed_response, {call_id})
+            if not record.completed and call_id in local and local[call_id] in (identity, None):
+                raise UserError(
+                    "Cannot apply approval because the same tool invocation identity belongs to "
+                    "both the current run and a nested agent-tool run. Use distinct call IDs."
+                )
         if len(canonical_matches) > 1:
             raise UserError(
                 "Cannot apply approval because multiple nested agent-tool runs contain the same "
                 "tool invocation identity. Use unique call IDs within nested runs."
             )
-        return None
+        return canonical_matches[0]
 
     def _forwarded_approvals(
         self, items: Sequence[ToolApprovalItem]
@@ -1806,11 +1757,18 @@ class RunState(Generic[TContext, TAgent]):
             )
         return serialized
 
-    def _serialize_tool_invocations(self) -> dict[str, dict[str, Any]]:
+    def _serialize_tool_invocations(
+        self, saved_step: Mapping[str, Any] | None
+    ) -> dict[str, dict[str, Any]]:
         """Serialize the run-owned canonical tool invocation ledger."""
         if self._context is None:
             return {}
-        return {
+        continuing = {
+            tool_invocation_identity(action.get("tool_call"))
+            for action in (saved_step or {}).get("functions", ())
+            if _saved_questions(action.get("agent_run_state"))
+        }
+        receipts = {
             call_id: {
                 "type": invocation.invocation_type,
                 "approval_scope": invocation.approval_scope,
@@ -1819,7 +1777,26 @@ class RunState(Generic[TContext, TAgent]):
                 "completed": invocation.completed,
             }
             for call_id, invocation in self._context._tool_invocations.items()
+            # A saved child already records entry. Once retired, preserve that
+            # receipt here even if its caller's legacy consent is unbound.
+            if not invocation.reserved_from_history
+            or call_id not in self._context._restored_unbound_approval_call_ids
+            or invocation.mcp_protected
+            or invocation.completed
+            or (
+                invocation.executed
+                and (invocation.invocation_type, call_id, invocation.fingerprint) not in continuing
+            )
         }
+        unbound = receipts.keys() & self._context._restored_unbound_approval_call_ids
+        if unbound and not receipts_preserve_votes(
+            self, self._context, {self._context._tool_invocations[i].identity(i) for i in unbound}
+        ):
+            raise AmbiguousSavedDecision(
+                "Saving this checkpoint would give an unverified decision to another worker. "
+                "Keep the order on hold and check your latest decision and payment records."
+            )
+        return receipts
 
     def _serialize_hosted_mcp_approvals(self) -> list[dict[str, Any]]:
         """Serialize hosted MCP approvals with explicit typed identities."""
@@ -2323,7 +2300,6 @@ class RunState(Generic[TContext, TAgent]):
             )
 
         approvals_dict = self._serialize_approvals()
-        tool_invocations = self._serialize_tool_invocations()
         hosted_mcp_approvals = self._serialize_hosted_mcp_approvals()
         model_responses = self._serialize_model_responses()
         original_input_serialized = self._serialize_original_input()
@@ -2335,7 +2311,6 @@ class RunState(Generic[TContext, TAgent]):
         context_entry: dict[str, Any] = {
             "usage": serialize_usage(self._context.usage),
             "approvals": approvals_dict,
-            "tool_invocations": tool_invocations,
             "context": context_payload,
             # Preserve metadata so deserialization can warn when context types were erased.
             "context_meta": context_meta,
@@ -2420,7 +2395,7 @@ class RunState(Generic[TContext, TAgent]):
         ]
         result["current_step"] = self._serialize_current_step()
         result["last_model_response"] = _serialize_last_model_response(model_responses)
-        result["last_processed_response"] = (
+        saved_response = (
             self._serialize_processed_response(
                 self._last_processed_response,
                 agent_identity_keys_by_id=agent_identity_keys_by_id,
@@ -2431,6 +2406,8 @@ class RunState(Generic[TContext, TAgent]):
             if self._last_processed_response is not None
             else None
         )
+        result["last_processed_response"] = saved_response
+        context_entry["tool_invocations"] = self._serialize_tool_invocations(saved_response)
         policy_agents = [key for key, agent in agents.items() if _uses_local_mcp_approval(agent)]
         if (
             self._last_processed_response
@@ -2927,6 +2904,8 @@ class RunState(Generic[TContext, TAgent]):
                 validation_error_factory=validation_error_factory,
             )
         except BaseException as error:
+            if isinstance(error, AmbiguousSavedDecision):
+                error = validation_error_factory(AMBIGUOUS_SAVED_DECISION, UserError)
             trusted_error_message = _trusted_run_state_validation_message(
                 error,
                 trusted_validation_errors,
@@ -3304,6 +3283,46 @@ def _tool_action_specs(
     ]
 
 
+def _resolved_tool_calls(response: ProcessedResponse) -> Iterator[tuple[Any, Tool]]:
+    for _, actions, attr, *_ in _tool_action_specs(response):
+        for action in actions:
+            yield action.tool_call, getattr(action, attr)
+
+
+def _planned_calls(
+    response: ProcessedResponse,
+) -> Iterator[tuple[Any, FunctionToolLookupKey | None, str | None, str | None]]:
+    """Use the resolved dispatch key for each local operation."""
+    for call, tool in _resolved_tool_calls(response):
+        if isinstance(tool, FunctionTool):
+            yield call, get_function_tool_lookup_key_for_tool(tool), None, None
+        else:
+            yield call, None, tool.name, None
+    for transfer in response.handoffs:
+        yield transfer.tool_call, None, None, "handoff"
+    for request in response.mcp_approval_requests:
+        yield request.request_item, None, None, None
+    for missing in response.function_tools_not_found:
+        yield missing.tool_call, None, missing.tool_name, None
+
+
+def _planned_invocations(
+    response: ProcessedResponse, call_ids: set[str]
+) -> dict[str, InvocationIdentity | None]:
+    """Return the sole planned identity for each requested call ID, if known."""
+    planned: dict[str, InvocationIdentity | None] = {}
+    for raw, key, name, role in _planned_calls(response):
+        id_hint = tool_invocation_call_id(raw)
+        if id_hint is None or id_hint[1] is None or id_hint[1] not in call_ids:
+            continue
+        identity = tool_invocation_identity_and_scope(
+            raw, tool_lookup_key=key, tool_name=name, invocation_role=role
+        )
+        if planned.setdefault(id_hint[1], identity) != identity:
+            planned[id_hint[1]] = None
+    return planned
+
+
 def _checkpoint_invocations(response: ProcessedResponse, agent: Agent[Any]) -> Iterator[Any]:
     """Yield the calls whose actions the checkpoint can restore for preflight."""
     from .sandbox.sandbox_agent import SandboxAgent
@@ -3325,16 +3344,14 @@ def _checkpoint_invocations(response: ProcessedResponse, agent: Agent[Any]) -> I
         for tool in tools
         if isinstance(tool, FunctionTool) and tool.is_enabled is True
     }
-    for _, actions, tool_attr, *_ in _tool_action_specs(response):
-        for action in actions:
-            tool = getattr(action, tool_attr)
-            if isinstance(tool, FunctionTool):
-                # Prefetched MCP tools can have a distinct approval wrapper.
-                if get_function_tool_lookup_key_for_tool(tool) not in fixed_functions:
-                    continue
-            elif not any(tool is configured for configured in tools):
+    for call, tool in _resolved_tool_calls(response):
+        if isinstance(tool, FunctionTool):
+            # Prefetched MCP tools can have a distinct approval wrapper.
+            if get_function_tool_lookup_key_for_tool(tool) not in fixed_functions:
                 continue
-            yield action.tool_call
+        elif not any(tool is configured for configured in tools):
+            continue
+        yield call
     for request in response.mcp_approval_requests:
         if any(request.mcp_tool is configured for configured in tools):
             yield request.request_item
@@ -3465,6 +3482,8 @@ def _serialize_pending_nested_agent_tool_runs(
                 strict_context=strict_context,
                 include_tracing_api_key=include_tracing_api_key,
             )
+        except AmbiguousSavedDecision:
+            raise
         except Exception:
             if (
                 strict_context
@@ -3731,6 +3750,8 @@ async def _restore_pending_nested_agent_tool_runs(
                 strict_context=strict_context,
                 validation_error_factory=validation_error_factory,
             )
+        except AmbiguousSavedDecision:
+            raise
         except Exception:
             if strict_context or any(_protected_run_states(nested_state_data)):
                 raise
@@ -5038,8 +5059,6 @@ async def _build_run_state_from_json(
             continue
         key = _FunctionToolApprovalKey(owner, entry["tool_key"])
         context._approvals[key] = context._restore_approval_record(entry["decision"])
-    if (schema_major, schema_minor) >= (1, 15):
-        context._mark_restored_unbound_approval_call_ids()
     serialized_tool_input = context_data.get("tool_input")
     if (
         context_override is None
@@ -5298,6 +5317,7 @@ async def _build_run_state_from_json(
                 "Invalid tool output guardrail result boundary", UserError
             )
 
+    local_pending: list[ToolApprovalItem] = []
     current_step_data = state_json.get("current_step")
     if current_step_data and current_step_data.get("type") == "next_step_run_again":
         from .run_internal.run_steps import NextStepRunAgain
@@ -5351,19 +5371,40 @@ async def _build_run_state_from_json(
         if state._current_step.response_accepted:
             state._clear_generated_items_last_processed_marker()
         questions = state._current_step.interruptions
-        if "mcp_approval_agents" in state_json:
-            owners = state._forwarded_approvals(questions)
-        else:
-            owners = {}
+        protected = "mcp_approval_agents" in state_json
+        candidates: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]] = {}
+        forwarded = []
         for index, approval_item in enumerate(questions):
-            if issuer := owners.get(approval_item):
-                questions[index] = dataclasses.replace(issuer.item, raw_item=approval_item.raw_item)
+            try:
+                issuer = state._find_nested_approval_owner(
+                    approval_item, read_only=True, _nested_candidates_cache=candidates
+                )
+            except UserError:
+                if protected:
+                    raise AmbiguousSavedDecision from None
+                # An ambiguous native interruption remains inspectable. Binding and voting
+                # require a unique issuer, which will be checked again before resuming.
                 continue
-            context._mark_restored_unbound_pending_approval(approval_item)
-            if "mcp_approval_agents" in state_json and approval_item.agent is current_agent:
+            if issuer is not None:
+                forwarded.append((issuer.state, issuer.item))
+                # Keep the parent's raw item detached and the child's decision metadata current.
+                if protected:
+                    questions[index] = dataclasses.replace(
+                        issuer.item, raw_item=approval_item.raw_item
+                    )
+                continue
+            local_pending.append(approval_item)
+            if protected and approval_item.agent is current_agent:
                 call_id = get_tool_approval_item_call_id(approval_item) or ""
                 if context._is_pending_mcp_request(call_id):
                     context._bind_mcp_request(approval_item)
+        if forwarded and context._approvals:
+            restore_issued_decisions(state, context, forwarded)
+
+    if not context._allow_legacy_approval_binding_reconstruction:
+        context._mark_restored_unbound_approval_call_ids()
+        for pending_local in local_pending:
+            context._mark_restored_unbound_pending_approval(pending_local)
 
     state._current_turn_persisted_item_count = state_json.get(
         "current_turn_persisted_item_count", 0
@@ -5532,6 +5573,7 @@ async def _build_run_state_from_json(
 
     _validate_completed_tool_invocations(
         state,
+        local_pending=local_pending,
         reconstruct_legacy=(schema_major, schema_minor) < (1, 15),
         validation_error_factory=validation_error_factory,
     )
@@ -5580,6 +5622,7 @@ def _reconcile_mcp_arguments(
 def _validate_completed_tool_invocations(
     state: RunState[Any, Agent[Any]],
     *,
+    local_pending: Sequence[ToolApprovalItem],
     reconstruct_legacy: bool = False,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
 ) -> None:
@@ -5628,29 +5671,12 @@ def _validate_completed_tool_invocations(
             if call_id is not None:
                 resolved_tool_names_by_call_id.setdefault(call_id, tool_name)
 
-    for run_item in state._generated_items:
-        collect_resolved_tool_name(run_item.raw_item, getattr(run_item, "tool_name", None))
-    for run_item in state._session_items:
+    for run_item in state._local_history():
         collect_resolved_tool_name(run_item.raw_item, getattr(run_item, "tool_name", None))
     if state._last_processed_response is not None:
-        for run_item in state._last_processed_response.new_items:
-            collect_resolved_tool_name(run_item.raw_item, getattr(run_item, "tool_name", None))
-        for computer_run in state._last_processed_response.computer_actions:
-            collect_resolved_tool_name(computer_run.tool_call, computer_run.computer_tool.name)
-        for custom_run in state._last_processed_response.custom_tool_calls:
-            collect_resolved_tool_name(custom_run.tool_call, custom_run.custom_tool.name)
-        for local_shell_run in state._last_processed_response.local_shell_calls:
-            collect_resolved_tool_name(
-                local_shell_run.tool_call,
-                local_shell_run.local_shell_tool.name,
-            )
-        for shell_run in state._last_processed_response.shell_calls:
-            collect_resolved_tool_name(shell_run.tool_call, shell_run.shell_tool.name)
-        for apply_patch_run in state._last_processed_response.apply_patch_calls:
-            collect_resolved_tool_name(
-                apply_patch_run.tool_call,
-                apply_patch_run.apply_patch_tool.name,
-            )
+        for call, tool in _resolved_tool_calls(state._last_processed_response):
+            if not isinstance(tool, FunctionTool):
+                collect_resolved_tool_name(call, tool.name)
         for missing_run in state._last_processed_response.function_tools_not_found:
             collect_resolved_tool_name(missing_run.tool_call, missing_run.tool_name)
 
@@ -5744,24 +5770,9 @@ def _validate_completed_tool_invocations(
             invocation_role="handoff" if isinstance(run_item, HandoffCallItem) else None,
         )
 
-    for run_item in state._generated_items:
+    for run_item in state._local_history():
         record_run_item(run_item)
-    for run_item in state._session_items:
-        record_run_item(run_item)
-    if state._last_processed_response is not None:
-        for run_item in state._last_processed_response.new_items:
-            record_run_item(run_item)
-    responses_for_invocation_validation = state._model_responses
-    if (
-        state._last_processed_response is None
-        and getattr(state._current_step, "response_accepted", False)
-        and responses_for_invocation_validation
-    ):
-        # A server-accepted response is checkpointed before fallible local processing. Its raw
-        # invocations remain durable for diagnostics, but they are not registered runtime work
-        # unless response processing succeeds.
-        responses_for_invocation_validation = responses_for_invocation_validation[:-1]
-    for response in responses_for_invocation_validation:
+    for response in state._processed_responses():
         for index, raw_item in enumerate(response.output):
             paths = response._omitted_mcp_arguments.get(index)
             if (
@@ -5793,16 +5804,35 @@ def _validate_completed_tool_invocations(
         if len(call_ids) == 1:
             occurrences_by_call_id.setdefault(next(iter(call_ids)), []).append(occurrence)
 
-    if reconstruct_legacy:
+    unfinished: list[InvocationIdentity] = []
+    pending_functions = {}
+    step = state._last_processed_response
+    if step is not None:
+        missing = {
+            f.tool_call.call_id for f in step.functions
+        } - state._context._tool_invocations.keys()
+        if missing:
+            pending_functions = _planned_invocations(step, missing)
+    if reconstruct_legacy or pending_functions:
         output_call_ids = {call_id for _, call_id in restored_outputs}
         for call_id, occurrences in occurrences_by_call_id.items():
             if call_id in state._context._tool_invocations or call_id in uncanonical_call_ids:
                 continue
-            if call_id not in output_call_ids:
+            has_output = call_id in output_call_ids
+            if has_output:
+                if not reconstruct_legacy:
+                    continue
+            elif call_id not in pending_functions:
                 continue
             common_identities = set(occurrences[0])
             for occurrence in occurrences[1:]:
                 common_identities.intersection_update(occurrence)
+            if not has_output:
+                # History can identify the pending call even when it cannot authorize it.
+                planned = pending_functions[call_id]
+                if planned is not None and common_identities == {(planned[0], call_id, planned[3])}:
+                    unfinished.append(planned)
+                continue
             completed_identities = [
                 identity
                 for identity in common_identities
@@ -5845,26 +5875,55 @@ def _validate_completed_tool_invocations(
                         invocation_role=invocation_role,
                     )
 
-        interruptions = getattr(state._current_step, "interruptions", ())
-        for approval_item in interruptions:
-            if isinstance(approval_item, ToolApprovalItem):
-                try:
-                    state._context._restore_pending_approval_binding(approval_item)
-                except ModelBehaviorError:
-                    pending_call_id = state._context._resolve_call_id(approval_item)
-                    if pending_call_id is not None:
-                        state._context._restored_unbound_approval_call_ids.add(pending_call_id)
+    if reconstruct_legacy:
+        for approval_item in local_pending:
+            try:
+                state._context._restore_pending_approval_binding(approval_item)
+            except ModelBehaviorError:
+                pending_call_id = state._context._resolve_call_id(approval_item)
+                if pending_call_id is not None:
+                    state._context._restored_unbound_approval_call_ids.add(pending_call_id)
 
         state._context._mark_restored_unbound_approval_call_ids()
 
+    state._context._restored_unbound_approval_call_ids.update(uncanonical_call_ids)
     state._context._restored_unbound_approval_call_ids.update(
-        {
-            call_id
-            for call_id in occurrences_by_call_id
-            if call_id not in state._context._tool_invocations
-        }
-        | uncanonical_call_ids
+        occurrences_by_call_id.keys() - state._context._tool_invocations.keys()
     )
+    if unfinished:
+        entered = {
+            tool_invocation_identity(call.tool_call)
+            for call, _ in state._child_checkpoint_calls(active_only=True)
+        }
+        for kind, call_id, scope, fingerprint in unfinished:
+            state._context._tool_invocations.setdefault(
+                call_id,
+                _ToolInvocationRecord(
+                    kind,
+                    scope,
+                    fingerprint,
+                    executed=(kind, call_id, fingerprint) in entered,
+                    reserved_from_history=True,
+                ),
+            )
+        if state._context._approvals and step is not None:
+            saved = chain(step.new_items, state._generated_items, state._session_items)
+            selected = set(unfinished)
+            prior = {
+                (id(item.agent), issued): (state, item)
+                for item in saved
+                if isinstance(item, ToolApprovalItem)
+                and (issued := tool_approval_identity(item)) in selected
+            }
+            restore_issued_decisions(state, state._context, list(prior.values()))
+            entered_unbound = {
+                key
+                for key in selected
+                if key[1] in state._context._restored_unbound_approval_call_ids
+                and state._context._tool_invocations[key[1]].executed
+            }
+            if not receipts_preserve_votes(state, state._context, entered_unbound):
+                raise AmbiguousSavedDecision
 
     for call_id, record in completed_records.items():
         expected_call = (record.invocation_type, call_id, record.fingerprint)
@@ -6381,6 +6440,7 @@ def _clone_original_input(original_input: str | list[Any]) -> str | list[Any]:
 _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         _MISSING_APPROVAL_ISSUER,
+        AMBIGUOUS_SAVED_DECISION,
         _AMBIGUOUS_MCP_REJECTION,
         "Invalid local MCP approval schema version.",
         "Invalid response metadata schema version.",

@@ -46,6 +46,7 @@ from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResul
 from ..util._asyncio_tasks import gather_with_cancel
 from . import tool_execution
 from .agent_bindings import AgentBindings
+from .items import invocation_history
 from .run_cancellation import _issued_approval, _raise_if_stopped, _stop_task
 from .run_steps import (
     ProcessedResponse,
@@ -288,7 +289,7 @@ def _register_tool_call_items(
 ) -> None:
     """Validate approval-bound calls and record their committed outputs."""
     call_item_types = (ToolCallItem, HandoffCallItem, MCPApprovalRequestItem, ToolApprovalItem)
-    for item in items:
+    for item in invocation_history(items):
         if isinstance(item, ToolApprovalItem):
             context_wrapper._restore_pending_approval_binding(item)
     for item in items:
@@ -372,7 +373,7 @@ def _dedupe_processed_response_invocations(
     # Fingerprinting every completed call in the history on every turn is quadratic in run
     # length, so only call IDs that are reused in history or by this response are fingerprinted.
     historical_entries: dict[str, list[tuple[str, str, str] | RunItem]] = {}
-    for item in existing_items:
+    for item in invocation_history(existing_items):
         call_identity = tool_invocation_call_id(getattr(item, "raw_item", None))
         if (
             call_identity is None

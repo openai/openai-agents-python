@@ -16,7 +16,6 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import NotRequired, TypedDict
 
 from . import _debug
-from ._tool_identity import get_tool_approval_item_call_id
 from .agent_output import AgentOutputSchemaBase
 from .agent_tool_input import (
     AgentAsToolInput,
@@ -26,6 +25,7 @@ from .agent_tool_input import (
 )
 from .agent_tool_state import (
     _nested_decision_state,
+    child_ready_to_resume,
     get_agent_tool_resume_state,
     peek_agent_tool_run_result,
     record_agent_tool_resume_state,
@@ -903,108 +903,6 @@ class Agent(_AgentFields[TContext]):
             resume_state: RunState | None = None
             should_record_run_result = True
 
-            def _nested_approvals_status(
-                pending_run_result: RunResult | RunResultStreaming,
-            ) -> Literal["approved", "pending", "rejected"]:
-                interruptions = pending_run_result.interruptions
-                nested_state = _nested_decision_state(pending_run_result)
-                has_pending = False
-                has_decision = False
-                for interruption in interruptions:
-                    find_nested_owner = getattr(
-                        nested_state,
-                        "_find_nested_approval_state",
-                        None,
-                    )
-                    nested_owner = (
-                        find_nested_owner(interruption) if callable(find_nested_owner) else None
-                    )
-                    decision_state, decision_item = nested_owner or (nested_state, interruption)
-                    nested_decision_context = getattr(decision_state, "_context", None)
-                    call_id = get_tool_approval_item_call_id(decision_item)
-                    if not call_id:
-                        has_pending = True
-                        continue
-                    tool_namespace = RunContextWrapper._resolve_tool_namespace(decision_item)
-                    status = (
-                        nested_decision_context.get_approval_status(
-                            decision_item.tool_name or "",
-                            call_id,
-                            tool_namespace=tool_namespace,
-                            existing_pending=decision_item,
-                        )
-                        if nested_decision_context is not None
-                        else None
-                    )
-                    if (
-                        status is None
-                        and nested_decision_context is not None
-                        and parent._allow_legacy_approval_binding_reconstruction
-                    ):
-                        status = parent.get_approval_status(
-                            decision_item.tool_name or "",
-                            call_id,
-                            tool_namespace=tool_namespace,
-                            existing_pending=decision_item,
-                        )
-                        if status is not None:
-                            legacy_namespace = RunContextWrapper._resolve_tool_namespace(
-                                decision_item
-                            )
-                            legacy_tool_name = RunContextWrapper._resolve_tool_name(decision_item)
-                            legacy_qualified_key = (
-                                f"{legacy_namespace}.{legacy_tool_name}"
-                                if legacy_namespace is not None
-                                else legacy_tool_name
-                            )
-                            approval_keys = (
-                                RunContextWrapper._resolve_approval_key(decision_item),
-                                *RunContextWrapper._resolve_approval_keys(decision_item),
-                                legacy_qualified_key,
-                            )
-                            approval_record = next(
-                                (
-                                    parent._approvals[key]
-                                    for key in approval_keys
-                                    if key in parent._approvals
-                                ),
-                                None,
-                            )
-                            if status:
-                                RunContextWrapper.approve_tool(
-                                    nested_decision_context,
-                                    decision_item,
-                                    always_approve=bool(
-                                        approval_record and approval_record.default_decision is True
-                                    ),
-                                )
-                            else:
-                                RunContextWrapper.reject_tool(
-                                    nested_decision_context,
-                                    decision_item,
-                                    always_reject=bool(
-                                        approval_record
-                                        and approval_record.default_decision is False
-                                    ),
-                                    rejection_message=parent.get_rejection_message(
-                                        decision_item.tool_name or "",
-                                        call_id,
-                                        tool_namespace=tool_namespace,
-                                        existing_pending=decision_item,
-                                    ),
-                                )
-                    if status is False:
-                        return "rejected"
-                    if status is True:
-                        has_decision = True
-                    if status is None:
-                        has_pending = True
-                if has_decision:
-                    return "approved"
-                if has_pending:
-                    return "pending"
-                return "approved"
-
             if invocation.call is not None:
                 pending_run_result = peek_agent_tool_run_result(
                     invocation.call, scope_id=invocation.scope_id
@@ -1017,11 +915,7 @@ class Agent(_AgentFields[TContext]):
                         "RunResult | RunResultStreaming",
                         pending_run_result,
                     )
-                    status = _nested_approvals_status(resolved_pending_result)
-                    if status == "pending":
-                        run_result = resolved_pending_result
-                        should_record_run_result = False
-                    elif status in ("approved", "rejected"):
+                    if child_ready_to_resume(parent, resolved_pending_result, planning=False):
                         resume_state = _nested_decision_state(resolved_pending_result)
                         record_agent_tool_resume_state(
                             invocation.call,
@@ -1029,6 +923,9 @@ class Agent(_AgentFields[TContext]):
                             scope_id=invocation.scope_id,
                             approval_items=resolved_pending_result.interruptions,
                         )
+                    else:
+                        run_result = resolved_pending_result
+                        should_record_run_result = False
 
                 # A cached nested Agent.as_tool() resume reuses resume_state without
                 # going through the branch above, so rebind usage on both paths: nested

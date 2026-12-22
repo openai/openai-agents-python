@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Collection, Mapping, Sequence
-from typing import Any, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from pydantic import BaseModel
 
@@ -12,6 +12,11 @@ from ._tool_identity import (
     get_function_tool_lookup_key_for_call,
     get_hosted_mcp_approval_request_identity,
 )
+
+if TYPE_CHECKING:
+    from .items import ToolApprovalItem
+
+InvocationIdentity = tuple[str, str, str, str]
 
 _TOOL_INVOCATION_TYPES = frozenset(
     {
@@ -302,6 +307,12 @@ def _fingerprint(payload: Mapping[str, Any]) -> str:
         separators=(",", ":"),
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def tool_approval_identity(item: ToolApprovalItem) -> InvocationIdentity | None:
+    return tool_invocation_identity_and_scope(
+        item.raw_item, tool_lookup_key=item.tool_lookup_key, tool_name=item.tool_name
+    )
 
 
 def is_mcp_approval_invocation(raw_item: Any) -> bool:

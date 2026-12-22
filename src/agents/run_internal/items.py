@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
@@ -16,12 +16,19 @@ from uuid import uuid4
 from openai.types.responses import ResponseFunctionToolCall
 from pydantic import BaseModel
 
-from .._tool_identity import get_hosted_mcp_approval_request_identity
+from .._tool_identity import (
+    get_hosted_mcp_approval_request_identity,
+    get_mapping_or_attr,
+    get_tool_approval_item_call_id,
+)
 from .._tool_invocation import tool_output_identity
 from ..agent_tool_state import drop_agent_tool_run_result
 from ..items import (
     ItemHelpers,
+    MCPApprovalRequestItem,
+    MCPApprovalResponseItem,
     RunItem,
+    ToolApprovalItem,
     ToolCallOutputItem,
     ToolSearchCallItem,
     ToolSearchOutputItem,
@@ -101,6 +108,44 @@ __all__ = [
     "extract_mcp_request_id",
     "extract_mcp_request_id_from_run",
 ]
+
+
+def invocation_history(
+    items: Iterable[RunItem], *, model_history: Iterable[object] = ()
+) -> Iterator[RunItem]:
+    """Identify calls made in this conversation."""
+    answered: set[str] = set()
+    issued: set[str] = set()
+    views: list[tuple[str, ToolApprovalItem]] = []
+
+    def record_mcp(raw: object) -> None:
+        kind = get_mapping_or_attr(raw, "type")
+        if kind == "mcp_approval_request":
+            if (key := get_tool_approval_item_call_id(raw)) is not None:
+                issued.add(key)
+        elif kind == "mcp_approval_response" and (sent := tool_output_identity(raw)) is not None:
+            answered.add(sent[1])
+
+    for item in items:
+        if isinstance(item, ToolApprovalItem):
+            # A forwarded question can reuse a call ID from this conversation.
+            hosted = get_hosted_mcp_approval_request_identity(item)
+            if hosted is not None and hosted.request_id is not None:
+                views.append((hosted.request_id, item))
+            continue
+
+        if isinstance(item, MCPApprovalRequestItem | MCPApprovalResponseItem):
+            record_mcp(item.raw_item)
+        yield item
+
+    # A standalone manual MCP decision can carry the only copy of the request.
+    if not any(key not in issued for key, _ in views):
+        return
+    for raw in model_history:
+        record_mcp(raw)
+    for request_id, question in views:
+        if request_id in answered and request_id not in issued:
+            yield question
 
 
 def order_current_turn_tool_outputs(
