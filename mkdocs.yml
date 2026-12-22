@@ -85,6 +85,10 @@ plugins:
                 - Context management: context.md
                 - Usage: usage.md
                 - Model context protocol (MCP): mcp.md
+                - Agent2Agent (A2A):
+                    - Overview: a2a/index.md
+                    - Client: a2a/client.md
+                    - Executor: a2a/executor.md
                 - Tracing: tracing.md
                 - Testing: testing.md
                 - Agent visualization: visualization.md
@@ -184,6 +188,9 @@ plugins:
                     - OpenAI TTS: ref/voice/models/openai_tts.md
                     - Testing: ref/voice/testing.md
                 - Extensions:
+                    - Agent2Agent (A2A):
+                        - Client: ref/extensions/a2a/client.md
+                        - Executor: ref/extensions/a2a/executor.md
                     - Handoff filters: ref/extensions/handoff_filters.md
                     - Handoff prompt: ref/extensions/handoff_prompt.md
                     - Third-party adapters:
@@ -238,6 +245,10 @@ plugins:
                 - context.md
                 - usage.md
                 - mcp.md
+                - Agent2Agent (A2A):
+                    - a2a/index.md
+                    - a2a/client.md
+                    - a2a/executor.md
                 - tracing.md
                 - テスト: testing.md
                 - visualization.md
@@ -282,6 +293,10 @@ plugins:
                 - context.md
                 - usage.md
                 - mcp.md
+                - Agent2Agent (A2A):
+                    - a2a/index.md
+                    - a2a/client.md
+                    - a2a/executor.md
                 - tracing.md
                 - 테스트: testing.md
                 - visualization.md
@@ -326,6 +341,10 @@ plugins:
                 - context.md
                 - usage.md
                 - mcp.md
+                - Agent2Agent (A2A):
+                    - a2a/index.md
+                    - a2a/client.md
+                    - a2a/executor.md
                 - tracing.md
                 - 测试: testing.md
                 - visualization.md
