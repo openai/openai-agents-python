@@ -11,6 +11,7 @@ from .._tool_identity import get_hosted_mcp_approval_request_identity
 from ..items import TResponseInputItem
 from ..logger import log_model_and_tool_action_warning
 from ..models._openai_shared import get_default_openai_client
+from ..models._response_output import reject_reasoning_update
 from ..run_internal.items import (
     ReasoningItemIdPolicy,
     apply_reasoning_item_id_policy,
@@ -1067,6 +1068,7 @@ def _normalize_compaction_output_items(items: list[Any]) -> list[TResponseInputI
             # user-style input_text content inside ResponseOutputMessage.
             output_item = item.model_dump(exclude_unset=True, warnings=False)
 
+        reject_reasoning_update(output_item)
         if (
             isinstance(output_item, dict)
             and output_item.get("type") == "message"

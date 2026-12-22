@@ -8,11 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from ..agent import Agent
-from ..exceptions import (
-    InputGuardrailTripwireTriggered,
-    ModelBehaviorError,
-    OutputGuardrailTripwireTriggered,
-)
+from ..exceptions import InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered
 from ..guardrail import (
     InputGuardrail,
     InputGuardrailResult,
@@ -21,7 +17,8 @@ from ..guardrail import (
 )
 from ..items import ModelResponse, TResponseInputItem
 from ..model_settings import ModelSettings
-from ..models import _persistent_reasoning
+from ..models._persistent_reasoning import is_replay_output
+from ..models._response_output import reject_reasoning_update
 from ..result import RunResultStreaming
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import Span, SpanError, guardrail_span
@@ -115,13 +112,12 @@ def validate_provider_item(item: TResponseInputItem) -> None:
         delegated[1](None, [item], None)
     else:
         validate_run_settings(items=[item])
-    if _persistent_reasoning.is_persistent_update(item):
-        raise ModelBehaviorError("Only the application can renew a reasoning deadline.")
+    reject_reasoning_update(item)
 
 
 def validate_provider_output(response: ModelResponse) -> None:
     for output in response._ordered_output():
-        if _persistent_reasoning.is_replay_output(output):
+        if is_replay_output(output):
             validate_provider_item(
                 cast(TResponseInputItem, output.model_dump(exclude_unset=True, by_alias=True))
             )

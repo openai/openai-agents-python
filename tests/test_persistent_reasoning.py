@@ -1816,13 +1816,13 @@ async def test_saved_input_cannot_enable_a_reasoning_deadline(stream: bool) -> N
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("case", ["unconfigured", "configured", "unknown_tool"])
-async def test_model_output_cannot_renew_a_deadline(stream: bool, case: str) -> None:
+@pytest.mark.parametrize("case", ["unconfigured", "configured", "unknown_tool", "effort"])
+async def test_model_output_cannot_change_reasoning(stream: bool, case: str) -> None:
     requests = 0
 
     class Hooks(RunHooks):
         async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
-            pytest.fail("An invalid renewal must not reach a response hook.")
+            pytest.fail("A model-issued reasoning update must not reach a response hook.")
 
     @function_tool
     def write() -> str:
@@ -1833,14 +1833,15 @@ async def test_model_output_cannot_renew_a_deadline(stream: bool, case: str) -> 
         requests += 1
         tool = "unknown" if case == "unknown_tool" else "write"
         reply = get_response_obj([get_function_tool_call(tool, "{}", "call")]).model_dump()
-        reply["output"].append(dict(_update(), id="cu"))
+        reasoning = {"effort": "high"} if case == "effort" else _NATIVE
+        reply["output"].append({"type": "configuration_update", "id": "cu", "reasoning": reasoning})
         return _reply(request, dict(reply, status="completed"), split_update=stream)
 
     async with _mock_client(handler) as client:
         agent = Agent(name="Worker", model=OpenAIResponsesModel("offline", client), tools=[write])
         if case == "configured":
             agent.model_settings.reasoning = Reasoning.model_validate(_NATIVE)
-        with pytest.raises(ModelBehaviorError, match="renew") as failed:
+        with pytest.raises(ModelBehaviorError, match="reasoning") as failed:
             await _run(agent, "Check", stream, hooks=Hooks())
         assert requests == 1
         assert failed.value.run_data is not None
@@ -2930,6 +2931,30 @@ async def test_session_does_not_compact_history_after_deadline_renewal(
         assert _update() in await storage.get_items()
     finally:
         storage.close()
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_compaction_cannot_change_reasoning_when_replacing_history() -> None:
+    echo = {"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}}
+    summary = {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
+    updates = iter([dict(echo, reasoning={"effort": "high"}), echo])
+
+    def compact(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path.endswith("/compact")
+        return httpx2.Response(200, json={"output": [summary, next(updates)]})
+
+    async with _mock_client(compact) as client:
+        storage = SimpleListSession(history=[{"role": "user", "content": "Task"}])
+        session = OpenAIResponsesCompactionSession(
+            "s", storage, client=client, compaction_mode="input"
+        )
+        original = await storage.get_items()
+        with pytest.raises(ModelBehaviorError, match="reasoning"):
+            await session.run_compaction({"force": True})
+        assert await storage.get_items() == original
+        await session.run_compaction({"force": True})
+        assert await storage.get_items() == [summary, echo]
 
 
 @pytest.mark.allow_call_model_methods
