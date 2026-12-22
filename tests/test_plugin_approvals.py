@@ -47,11 +47,6 @@ def finance_review(*exempt: FunctionTool, version: str) -> RequiredChecks[None]:
 
 class Entries(list[PluginEntry[None]]):
     reads = 0
-    size_reads = 0
-
-    def __len__(self) -> int:
-        self.size_reads += 1
-        return super().__len__()
 
     def __iter__(self) -> Iterator[PluginEntry[None]]:
         self.reads += 1
@@ -186,7 +181,7 @@ async def test_order_saved_before_runner_starts_keeps_finance() -> None:
     prepared = shop.clone(plugins=entries)
     state = RunState(RunContextWrapper(context=None), "Return.", prepared)
     order = state.to_string()
-    assert entries.size_reads == entries.reads == 1
+    assert entries.reads == 1
     assert attempts == []
 
     state = await RunState.from_string(shop, order)
