@@ -20,11 +20,10 @@ from ..exceptions import (
 from ._asyncio_progress import wait_for_owned_tasks
 
 if TYPE_CHECKING:
+    from ..agent_tool_state import _AgentToolInvocation
     from ..items import ToolApprovalItem
-    from ..result import RunResult, RunResultStreaming
     from ..run_context import RunContextWrapper
     from ..run_state import RunState
-    from ..tool_context import ToolContext
     from .resume_progress import _ResumePlan, _ResumeProgress
 
 _T = TypeVar("_T")
@@ -106,14 +105,6 @@ def _forwarded_stop(owner: _Owner) -> object:
     return origin
 
 
-@dataclass
-class _Delegation:
-    """Keep an issued child question until the outer invocation reports its outcome."""
-
-    context: ToolContext
-    parked: RunResult | RunResultStreaming | None = None
-
-
 class _Owner:
     """Keep a run's resources alive until its scheduled tasks and nested runs settle."""
 
@@ -127,7 +118,7 @@ class _Owner:
         self._received_stop: object | None = None
         self.children: dict[asyncio.Future[Any], _Owner] = {}
         self.invocation: _ToolProducer | None = None
-        self.delegation: _Delegation | None = None
+        self.delegation: _AgentToolInvocation | None = None
         self.resume: _ResumeProgress | None = None
 
     @property
@@ -644,7 +635,7 @@ async def _run_cleanup(
 
 
 @contextmanager
-def _agent_tool_run(context: object) -> Iterator[None]:
+def _agent_tool_run(context: object, invocation: _AgentToolInvocation) -> Iterator[None]:
     """Identify just the SDK dispatch, excluding the builder, handler and extractor."""
     _raise_if_stopped()
     source = _current_owner()
@@ -654,7 +645,7 @@ def _agent_tool_run(context: object) -> Iterator[None]:
     from ..tool_context import ToolContext
 
     if isinstance(context, ToolContext):
-        source.delegation = _Delegation(context)
+        source.delegation = invocation
     source.role = "primary"
     try:
         yield

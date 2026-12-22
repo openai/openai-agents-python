@@ -13,11 +13,19 @@ if TYPE_CHECKING:
     from .items import ToolApprovalItem
     from .result import RunResult, RunResultStreaming
     from .run_state import RunState
-    from .tool_context import ToolContext
 
 ToolCallSignature = tuple[str, str, str, str, str | None, str | None]
 ScopedToolCallSignature = tuple[str | None, ToolCallSignature]
 ScopedToolCallObject = tuple[str | None, int]
+
+
+@dataclass
+class _AgentToolInvocation:
+    """Keep a child's pending work on the call that issued it."""
+
+    call: ResponseFunctionToolCall | None
+    scope_id: str | None
+    parked: RunResult | RunResultStreaming | None = None
 
 
 @dataclass
@@ -360,13 +368,12 @@ def peek_agent_tool_run_result(
 
 
 def _retire_agent_tool_resume(
-    context: ToolContext | None, state: RunState, *, lost_child: bool, finished: bool
+    invocation: _AgentToolInvocation | None, state: RunState, *, lost_child: bool, finished: bool
 ) -> None:
     """Keep the child's approval decisions without granting another invocation."""
-    if not (lost_child or finished) or context is None or (call := context.tool_call) is None:
+    if not (lost_child or finished) or invocation is None or (call := invocation.call) is None:
         return
-    scope_id = get_agent_tool_state_scope(context)
-    pending = peek_agent_tool_run_result(call, scope_id=scope_id)
+    pending = peek_agent_tool_run_result(call, scope_id=invocation.scope_id)
     if isinstance(pending, _AgentToolResumeCheckpoint) and pending.state is state:
         if lost_child:
             pending.continuation = "lost_result"

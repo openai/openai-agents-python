@@ -120,7 +120,12 @@ from .logger import (
 )
 from .mcp.util import _get_tool_approval_policy
 from .models.fake_id import FAKE_RESPONSES_ID, normalize_response_id
-from .run_context import RunContextWrapper, _ApprovalRecord, _FunctionToolApprovalKey
+from .run_context import (
+    RunContextWrapper,
+    _ApprovalRecord,
+    _FunctionToolApprovalKey,
+    _IssuedRunContext,
+)
 from .run_internal.items import (
     NestedHistoryOwnedItemRef,
     ReasoningItemIdPolicy,
@@ -4844,12 +4849,6 @@ async def _build_run_state_from_json(
         logger.warning(warning_message)
 
     if isinstance(context_override, RunContextWrapper):
-        if type(context_override) is not RunContextWrapper:
-            raise validation_error_factory(
-                "RunState restoration does not support RunContextWrapper subclasses; "
-                "provide the custom context value directly or wrap it in RunContextWrapper.",
-                UserError,
-            )
         context = context_override
     elif context_override is not None:
         context = RunContextWrapper(context=context_override)
@@ -4869,12 +4868,6 @@ async def _build_run_state_from_json(
                 UserError,
             ) from exc
         if isinstance(rebuilt_context, RunContextWrapper):
-            if type(rebuilt_context) is not RunContextWrapper:
-                raise validation_error_factory(
-                    "RunState restoration does not support RunContextWrapper subclasses; "
-                    "provide the custom context value directly or wrap it in RunContextWrapper.",
-                    UserError,
-                )
             context = rebuilt_context
         else:
             context = RunContextWrapper(context=rebuilt_context)
@@ -4883,6 +4876,13 @@ async def _build_run_state_from_json(
     else:
         raise validation_error_factory(
             "Serialized run state context must be a mapping. Please provide one.",
+            UserError,
+        )
+    # Only these exact SDK wrappers have the fields and reconstruction behavior we restore.
+    if type(context) is not RunContextWrapper and type(context) is not _IssuedRunContext:
+        raise validation_error_factory(
+            "RunState restoration does not support RunContextWrapper subclasses; "
+            "provide the custom context value directly or wrap it in RunContextWrapper.",
             UserError,
         )
     if any(

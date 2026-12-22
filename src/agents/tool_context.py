@@ -15,7 +15,8 @@ from .agent_tool_state import (
     set_agent_tool_state_scope,
 )
 from .exceptions import UserError
-from .run_context import RunContextWrapper, TContext
+from .run_context import RunContextWrapper, TContext, _IssuedRunContext
+from .run_internal.issued_calls import agent_tool_invocation, dispatch_origin
 from .usage import Usage
 
 if TYPE_CHECKING:
@@ -154,20 +155,18 @@ class ToolContext(RunContextWrapper[TContext]):
     ) -> None:
         from .result import RunResultBase
 
-        scope_id = get_agent_tool_state_scope(self)
-        pending = (
-            peek_agent_tool_run_result(self.tool_call, scope_id=scope_id)
-            if self.tool_call is not None
-            else None
-        )
+        owner, invocation = agent_tool_invocation(self)
+        call = invocation.call
+        scope_id = invocation.scope_id
+        pending = peek_agent_tool_run_result(call, scope_id=scope_id) if call is not None else None
         state = _nested_decision_state(pending) if pending is not None else None
         target = state._find_current_approval_item(approval_item) if state is not None else None
         if target is None or state is None:
-            self._apply_approval_decision(
+            owner._apply_approval_decision(
                 approval_item, approve=approve, always=always, rejection_message=rejection_message
             )
             return
-        if self._owns_pending_approval(approval_item):
+        if owner._owns_pending_approval(approval_item):
             raise UserError(
                 "Cannot apply approval because the same tool invocation identity belongs to both "
                 "the current run and a nested agent-tool run."
@@ -177,9 +176,9 @@ class ToolContext(RunContextWrapper[TContext]):
         else:
             state.reject(target, always_reject=always, rejection_message=rejection_message)
         # Retain the decided checkpoint because a live result's next to_state() copies again.
-        if isinstance(pending, RunResultBase) and self.tool_call is not None:
+        if isinstance(pending, RunResultBase) and call is not None:
             record_agent_tool_resume_state(
-                self.tool_call, state, scope_id=scope_id, approval_items=pending.interruptions
+                call, state, scope_id=scope_id, approval_items=pending.interruptions
             )
 
     def approve_tool(self, approval_item: ToolApprovalItem, always_approve: bool = False) -> None:
@@ -210,8 +209,12 @@ class ToolContext(RunContextWrapper[TContext]):
         tool_namespace: str | None = None,
         run_config: RunConfig | dict[str, Any] | None = None,
     ) -> ToolContext:
-        """
-        Create a ToolContext from a RunContextWrapper.
+        """Create a tool's view of the app context.
+
+        If you forward a Runner-issued context to an Agent tool in the same
+        process, Runner can still find its pending approval when you leave
+        out `tool_call`. The specialist receives the app data you forwarded.
+        To move an approval to a new worker, save the RunState.
         """
         # Grab the names of the RunContextWrapper's init=True fields
         base_values: dict[str, Any] = {
@@ -238,7 +241,9 @@ class ToolContext(RunContextWrapper[TContext]):
         if tool_run_config is None and isinstance(context, ToolContext):
             tool_run_config = context.run_config
 
-        tool_context = cls(
+        origin = dispatch_origin(context)
+        factory = _IssuedToolContext if origin is not None and cls is ToolContext else cls
+        tool_context = factory(
             tool_name=resolved_tool_name,
             tool_call_id=tool_call_id,
             tool_arguments=resolved_tool_args,
@@ -259,4 +264,11 @@ class ToolContext(RunContextWrapper[TContext]):
         )
         context._share_tool_state_with(tool_context)
         set_agent_tool_state_scope(tool_context, get_agent_tool_state_scope(context))
+        if origin is not None:
+            origin.attach(tool_context)
         return tool_context
+
+
+@dataclass(eq=False, init=False)
+class _IssuedToolContext(_IssuedRunContext[TContext], ToolContext[TContext]):
+    """A tool call that keeps its issuer across local context copies."""

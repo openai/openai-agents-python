@@ -101,7 +101,7 @@ from ..tool import (
     resolve_computer,
     resolve_function_tool_failure_error_function,
 )
-from ..tool_context import ToolContext
+from ..tool_context import ToolContext, _IssuedToolContext
 from ..tool_guardrails import (
     ToolInputGuardrailData,
     ToolInputGuardrailResult,
@@ -124,6 +124,7 @@ from .guardrails import (
     input_guardrail_rejection,
     raise_if_input_guardrail_rejected,
 )
+from .issued_calls import DispatchOrigin
 from .items import (
     REJECTION_MESSAGE,
     extract_mcp_request_id,
@@ -1985,7 +1986,7 @@ class _FunctionToolBatchExecutor:
             tool_context_namespace = get_tool_call_namespace(raw_tool_call)
             if tool_context_namespace is None:
                 tool_context_namespace = get_tool_call_namespace(tool_call)
-            tool_context = ToolContext.from_agent_context(
+            tool_context = _IssuedToolContext.from_agent_context(
                 self.context_wrapper,
                 tool_call.call_id,
                 tool_call=raw_tool_call,
@@ -1993,6 +1994,8 @@ class _FunctionToolBatchExecutor:
                 agent=self.public_agent,
                 run_config=self.config,
             )
+            issuer = DispatchOrigin(tool_context, raw_tool_call, self.tool_state_scope_id)
+            issuer.attach(tool_context)
             agent_hooks = self.public_agent.hooks
             if self.config.trace_include_sensitive_data:
                 span_fn.span_data.input = tool_call.arguments

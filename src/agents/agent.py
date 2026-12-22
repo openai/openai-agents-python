@@ -27,7 +27,6 @@ from .agent_tool_input import (
 from .agent_tool_state import (
     _nested_decision_state,
     get_agent_tool_resume_state,
-    get_agent_tool_state_scope,
     peek_agent_tool_run_result,
     record_agent_tool_resume_state,
     record_agent_tool_run_result,
@@ -45,6 +44,7 @@ from .models.default_models import (
 from .models.interface import Model
 from .prompts import DynamicPromptFunction, Prompt, PromptUtil
 from .run_context import RunContextWrapper, TContext
+from .run_internal.issued_calls import agent_tool_invocation
 from .run_internal.run_cancellation import _agent_tool_run, _raise_if_stopped, _require_tool_output
 from .strict_schema import ensure_strict_json_schema
 from .tool import (
@@ -833,7 +833,7 @@ class Agent(AgentBase, Generic[TContext]):
             resolved_run_config = resolve_run_config(
                 context.run_config if isinstance(context, ToolContext) else None
             )
-            tool_state_scope_id = get_agent_tool_state_scope(context)
+            parent, invocation = agent_tool_invocation(context)
             if isinstance(context, ToolContext):
                 # Use a fresh ToolContext to avoid sharing approval state with parent runs.
                 nested_context = ToolContext(
@@ -847,20 +847,20 @@ class Agent(AgentBase, Generic[TContext]):
                     agent=context.agent,
                     run_config=resolved_run_config,
                 )
-                set_agent_tool_state_scope(nested_context, tool_state_scope_id)
+                set_agent_tool_state_scope(nested_context, invocation.scope_id)
                 if should_capture_tool_input:
                     nested_context.tool_input = params_data
             elif isinstance(context, RunContextWrapper):
                 if should_capture_tool_input:
                     nested_context = RunContextWrapper(context=context.context)
-                    set_agent_tool_state_scope(nested_context, tool_state_scope_id)
+                    set_agent_tool_state_scope(nested_context, invocation.scope_id)
                     nested_context.tool_input = params_data
                 else:
                     nested_context = context.context
             else:
                 if should_capture_tool_input:
                     nested_context = RunContextWrapper(context=context)
-                    set_agent_tool_state_scope(nested_context, tool_state_scope_id)
+                    set_agent_tool_state_scope(nested_context, invocation.scope_id)
                     nested_context.tool_input = params_data
                 else:
                     nested_context = context
@@ -904,9 +904,9 @@ class Agent(AgentBase, Generic[TContext]):
                     if (
                         status is None
                         and nested_decision_context is not None
-                        and context._allow_legacy_approval_binding_reconstruction
+                        and parent._allow_legacy_approval_binding_reconstruction
                     ):
-                        status = context.get_approval_status(
+                        status = parent.get_approval_status(
                             decision_item.tool_name or "",
                             call_id,
                             tool_namespace=tool_namespace,
@@ -929,9 +929,9 @@ class Agent(AgentBase, Generic[TContext]):
                             )
                             approval_record = next(
                                 (
-                                    context._approvals[key]
+                                    parent._approvals[key]
                                     for key in approval_keys
-                                    if key in context._approvals
+                                    if key in parent._approvals
                                 ),
                                 None,
                             )
@@ -951,7 +951,7 @@ class Agent(AgentBase, Generic[TContext]):
                                         approval_record
                                         and approval_record.default_decision is False
                                     ),
-                                    rejection_message=context.get_rejection_message(
+                                    rejection_message=parent.get_rejection_message(
                                         decision_item.tool_name or "",
                                         call_id,
                                         tool_namespace=tool_namespace,
@@ -970,10 +970,9 @@ class Agent(AgentBase, Generic[TContext]):
                     return "pending"
                 return "approved"
 
-            if isinstance(context, ToolContext) and context.tool_call is not None:
+            if invocation.call is not None:
                 pending_run_result = peek_agent_tool_run_result(
-                    context.tool_call,
-                    scope_id=tool_state_scope_id,
+                    invocation.call, scope_id=invocation.scope_id
                 )
                 pending_resume_state = get_agent_tool_resume_state(pending_run_result)
                 if pending_resume_state is not None:
@@ -990,9 +989,9 @@ class Agent(AgentBase, Generic[TContext]):
                     elif status in ("approved", "rejected"):
                         resume_state = _nested_decision_state(resolved_pending_result)
                         record_agent_tool_resume_state(
-                            context.tool_call,
+                            invocation.call,
                             resume_state,
-                            scope_id=tool_state_scope_id,
+                            scope_id=invocation.scope_id,
                             approval_items=resolved_pending_result.interruptions,
                         )
 
@@ -1020,7 +1019,7 @@ class Agent(AgentBase, Generic[TContext]):
                 }
                 if on_stream is not None:
                     stream_handler = on_stream
-                    with _agent_tool_run(context):
+                    with _agent_tool_run(context, invocation):
                         run_result_streaming = Runner.run_streamed(
                             starting_agent=child, input=child_input, **options
                         )
@@ -1122,7 +1121,7 @@ class Agent(AgentBase, Generic[TContext]):
                         raise
                     run_result = run_result_streaming
                 else:
-                    with _agent_tool_run(context):
+                    with _agent_tool_run(context, invocation):
                         run_result = await Runner.run(
                             starting_agent=child, input=child_input, **options
                         )
@@ -1131,12 +1130,10 @@ class Agent(AgentBase, Generic[TContext]):
 
             # Store the run result by tool call identity so nested interruptions can be read later.
             interruptions = getattr(run_result, "interruptions", None)
-            if isinstance(context, ToolContext) and context.tool_call is not None and interruptions:
+            if invocation.call is not None and interruptions:
                 if should_record_run_result:
                     record_agent_tool_run_result(
-                        context.tool_call,
-                        run_result,
-                        scope_id=tool_state_scope_id,
+                        invocation.call, run_result, scope_id=invocation.scope_id
                     )
                 return run_result.final_output
 

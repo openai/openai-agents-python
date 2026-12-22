@@ -81,8 +81,10 @@ class _CaptureDelegationContext(RunHooks[Any]):
 
 @pytest.mark.parametrize("approve", [True, False], ids=["approve", "reject"])
 @pytest.mark.parametrize("via_middle", [False, True], ids=["direct", "through_middle"])
+@pytest.mark.parametrize("redact", [False, True], ids=["full-call", "redacted-call"])
 @pytest.mark.asyncio
 async def test_agent_as_tool_tool_context_decision_survives_parent_checkpoint(
+    redact: bool,
     approve: bool,
     via_middle: bool,
 ) -> None:
@@ -121,6 +123,14 @@ async def test_agent_as_tool_tool_context_decision_survives_parent_checkpoint(
             tool_use_behavior={"stop_at_tool_names": ["finish"]},
         )
         delegate = middle.as_tool("reservations", "Delegate reservations")
+    if redact:
+        invoke = delegate.on_invoke_tool
+
+        async def forward(ctx: ToolContext[Any], arguments: str) -> object:
+            ctx.tool_call = None
+            return await invoke(ctx, arguments)
+
+        delegate.on_invoke_tool = forward
     coordinator = Agent(
         name="Coordinator",
         model=ScriptedModel(
@@ -4353,8 +4363,15 @@ async def test_agent_as_tool_stream_full_backlog_finishes_without_sentinel_deadl
 
 
 @pytest.mark.parametrize("streamed", [False, True], ids=["non_streamed", "streamed"])
+@pytest.mark.parametrize(
+    "redact",
+    [None, "copy", "after lookup"],
+    ids=["direct", "redacted-copy", "redacted-after-lookup"],
+)
 @pytest.mark.asyncio
-async def test_fresh_runs_isolate_nested_agent_tool_approvals(streamed: bool) -> None:
+async def test_fresh_runs_isolate_nested_agent_tool_approvals(
+    streamed: bool, redact: str | None
+) -> None:
     """Matching provider calls in fresh runs must not reuse another run's nested pause."""
     executed: list[tuple[dict[str, str], str, Usage]] = []
 
@@ -4381,6 +4398,21 @@ async def test_fresh_runs_isolate_nested_agent_tool_approvals(streamed: bool) ->
         tool_description="Delegate",
         on_stream=on_stream if streamed else None,
     )
+    orders = {"first": {"order": "cedar"}, "second": {"order": "elm"}}
+    if redact is not None:
+        send = delegate.on_invoke_tool
+
+        async def forward(context: ToolContext[Any], arguments: str) -> object:
+            if redact == "copy":
+                context = dataclasses.replace(context, context=orders[context.context["user"]])
+            else:
+                lookup = Agent(name="Directory", model=ScriptedModel([[get_text_message("Open")]]))
+                await Runner.run(lookup, "Is the desk open?", context=context)
+            context.tool_call = None
+            return await send(context, arguments)
+
+        delegate.on_invoke_tool = forward
+
     outer_model = ScriptedModel(
         steps=[
             [get_function_tool_call("delegate", '{"input":"go"}', call_id="outer")],
@@ -4401,6 +4433,8 @@ async def test_fresh_runs_isolate_nested_agent_tool_approvals(streamed: bool) ->
 
     first_context = {"user": "first"}
     second_context = {"user": "second"}
+    first_desk = orders["first"] if redact == "copy" else first_context
+    second_desk = orders["second"] if redact == "copy" else second_context
     first = await run("go", first_context)
     # Keep the first result alive and paused while a second fresh run uses the same call fields.
     second = await run("go", second_context)
@@ -4418,8 +4452,8 @@ async def test_fresh_runs_isolate_nested_agent_tool_approvals(streamed: bool) ->
     second_done = await run(second_state, second_context)
     assert second_done.final_output == "second done"
     assert second_done.interruptions == []
-    assert [(context, value) for context, value, _usage in executed] == [(second_context, "second")]
-    assert executed[0][0] is second_context
+    assert [(context, value) for context, value, _usage in executed] == [(second_desk, "second")]
+    assert executed[0][0] is second_desk
     assert executed[0][2] is second_done.context_wrapper.usage
 
     # Completing the newer run must not consume the older run's pending approval or arguments.
@@ -4432,10 +4466,10 @@ async def test_fresh_runs_isolate_nested_agent_tool_approvals(streamed: bool) ->
     assert first_done.final_output == "first done"
     assert first_done.interruptions == []
     assert [(context, value) for context, value, _usage in executed] == [
-        (second_context, "second"),
-        (first_context, "first"),
+        (second_desk, "second"),
+        (first_desk, "first"),
     ]
-    assert executed[1][0] is first_context
+    assert executed[1][0] is first_desk
     assert executed[1][2] is first_done.context_wrapper.usage
     inner_model.assert_complete()
     outer_model.assert_complete()
