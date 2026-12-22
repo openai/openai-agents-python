@@ -1,5 +1,7 @@
 # Quickstart
 
+If your app already runs an agent, [try a plugin with just the SDK](plugins/index.md#try-it-with-just-the-sdk) and see exactly what instruction reached the model. Then [add two publishers' packages to a checkout agent](plugins/refund_review.md) and decline a refund. Both examples run without an API key.
+
 ## Create a project and virtual environment
 
 You'll only need to do this once.

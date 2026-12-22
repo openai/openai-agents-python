@@ -132,6 +132,8 @@ The `run_config` parameter lets you configure some global settings for the agent
 
 Use `RunConfig` to override behavior for a single run without changing each agent definition.
 
+To add a package to an approved agent, use `RunConfig.plugins`. The [refund example](plugins/refund_review.md) uses the same handler on both workers.
+
 ##### Model, provider, and session defaults
 
 -   [`model`][agents.run.RunConfig.model]: Allows setting a global LLM model to use, irrespective of what `model` each Agent has.
@@ -459,6 +461,8 @@ If a run pauses for approval and you resume from a [`RunState`][agents.run_state
 
 Use `call_model_input_filter` to edit the model input right before the model call. The hook receives the current agent, context, and the combined input items (including session history when present) and returns a new `ModelInputData`.
 
+If you install [model-input plugins](plugins/authoring.md#change-one-model-request), they see the prepared conversation before this filter runs. If a plugin must never see a value, redact it before passing it to the Runner.
+
 The return value must be a [`ModelInputData`][agents.run.ModelInputData] object. Its `input` field is required and must be a list of input items. Returning any other shape raises a `UserError`.
 
 ```python
@@ -665,6 +669,8 @@ print(result.final_output)
 ## Durable execution integrations and human-in-the-loop
 
 For tool approval pause/resume patterns, start with the dedicated [Human-in-the-loop guide](human_in_the_loop.md). The integrations below are for durable orchestration when runs may span long waits, retries, or process restarts.
+
+The [plugin preview](plugins/compatibility.md#can-i-use-plugins-in-a-temporal-workflow) doesn't cover these workflow integrations.
 
 ### Apache Airflow
 

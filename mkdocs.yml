@@ -72,6 +72,13 @@ plugins:
                 - Tools: tools.md
                 - Guardrails: guardrails.md
                 - Running agents: running_agents.md
+                - Plugins:
+                    - Try a plugin: plugins/index.md
+                    - Review a tool: plugins/review_a_tool.md
+                    - Resume a refund on another worker: plugins/refund_review.md
+                    - Write a plugin: plugins/authoring.md
+                    - Find and install: plugins/packages.md
+                    - Compatibility and recovery: plugins/compatibility.md
                 - Streaming: streaming.md
                 - Agent orchestration: multi_agent.md
                 - Handoffs: handoffs.md
@@ -101,6 +108,7 @@ plugins:
                     - Agent: ref/agent.md
                     - Runner: ref/run.md
                     - Run config: ref/run_config.md
+                    - Plugins: ref/plugins.md
                     - Run state: ref/run_state.md
                     - Testing: ref/testing.md
                     - Sandbox:
@@ -232,6 +240,13 @@ plugins:
                 - tools.md
                 - guardrails.md
                 - running_agents.md
+                - プラグイン:
+                    - plugins/index.md
+                    - plugins/review_a_tool.md
+                    - plugins/refund_review.md
+                    - plugins/authoring.md
+                    - plugins/packages.md
+                    - plugins/compatibility.md
                 - streaming.md
                 - multi_agent.md
                 - handoffs.md
@@ -280,6 +295,13 @@ plugins:
                 - tools.md
                 - guardrails.md
                 - running_agents.md
+                - 플러그인:
+                    - plugins/index.md
+                    - plugins/review_a_tool.md
+                    - plugins/refund_review.md
+                    - plugins/authoring.md
+                    - plugins/packages.md
+                    - plugins/compatibility.md
                 - streaming.md
                 - multi_agent.md
                 - handoffs.md
@@ -328,6 +350,13 @@ plugins:
                 - tools.md
                 - guardrails.md
                 - running_agents.md
+                - 插件:
+                    - plugins/index.md
+                    - plugins/review_a_tool.md
+                    - plugins/refund_review.md
+                    - plugins/authoring.md
+                    - plugins/packages.md
+                    - plugins/compatibility.md
                 - streaming.md
                 - multi_agent.md
                 - handoffs.md

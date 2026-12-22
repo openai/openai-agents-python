@@ -79,6 +79,8 @@ if result.interruptions:
         pass
 ```
 
+With plugins or custom settings, [`to_state()` can refuse an early snapshot](plugins/packages.md#when-can-i-save-a-streamed-run). Keep reading the original stream. It can still dispatch tools.
+
 For a full pause/resume walkthrough, see the [human-in-the-loop guide](human_in_the_loop.md).
 
 ## Cancel streaming after the current turn
