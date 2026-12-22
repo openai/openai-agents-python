@@ -8,6 +8,8 @@ With `Agent.as_tool()`, approvals can happen at two different layers: the agent 
 
 This page focuses on the manual approval flow via `interruptions`. If your app can decide in code, some tool types also support programmatic approval callbacks so the run can continue without pausing.
 
+If you need review for a supplier's automatic refund tool, [install a plugin that asks for review](plugins/refund_review.md) on the run. The supplier's own approval rules still apply.
+
 ## Marking tools that need approval
 
 Set `needs_approval` to `True` to always require approval or provide an async function that decides per call. The callable receives the run context, parsed tool parameters, and the tool call ID.
@@ -248,3 +250,5 @@ Serialized run state includes your app context plus SDK-managed runtime metadata
 If approvals may sit for a while, store a version marker for your agent definitions or SDK alongside the serialized state. You can then route deserialization to the matching code path to avoid incompatibilities when models, prompts, or tool definitions change.
 
 During a rolling upgrade, update the workers that read checkpoints before enabling new writers, or route checkpoints to compatible workers. For example, SDK `0.26.2` can read schema `1.22` from `0.26.1`, but every save with `0.26.2` writes schema `1.26`, even when you load and save an older checkpoint without changing any approvals. If you roll back to `0.26.1`, those workers cannot resume the newly saved checkpoints.
+
+If you're adding a required plugin check, [choose a compatible worker for existing orders](plugins/compatibility.md#choose-a-resume-worker-when-adding-plugins) before you change queue routing.
