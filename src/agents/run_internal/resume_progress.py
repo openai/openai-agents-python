@@ -212,20 +212,20 @@ async def _join_owned_work(
         # Cleanup, a stream subscriber or the parent's extractor can still lose the result.
         state._retire_agent_tool_resume()
 
-    if (owner := _current_owner()) is not None:
+    owner = _current_owner()
+    if owner is not None:
         await owner.drain_children()
-        delegation = owner.delegation
-        if (
-            delegation is not None
-            and state is not None
-            and result is not None
-            and result.interruptions
-        ):
+    if state is not None and result is not None and result.interruptions:
+        from .plugin_scope import claimed_delegation
+
+        delegation = owner.delegation if owner is not None else None
+        if delegation is not None or claimed_delegation() is not None:
             result._issued_approval = _IssuedApproval(state)
+        if delegation is not None:
             delegation.parked = result
-        if (progress := owner.resume) is not None:
-            owner.resume = None
-            progress.finish(result)
+    if owner is not None and (progress := owner.resume) is not None:
+        owner.resume = None
+        progress.finish(result)
 
 
 async def _begin_ordinary_turn(state: RunState | None) -> bool:
