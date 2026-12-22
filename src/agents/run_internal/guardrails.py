@@ -135,6 +135,14 @@ def raise_if_input_guardrail_rejected(*, enclosing_only: bool = False) -> None:
         raise InputGuardrailTripwireTriggered(rejection)
 
 
+def raise_if_stream_input_guardrails_failed(stream: RunResultStreaming) -> None:
+    if (result := stream._triggered_input_guardrail_result) is not None:
+        raise stream._input_guardrail_tripwire(result)
+    task = stream._input_guardrails_task
+    if task is not None and task.done():
+        task.result()
+
+
 @contextmanager
 def cancel_tools_on_input_guardrail_rejection(cancel: Callable[[], None]) -> Iterator[None]:
     gate = _input_guardrail_tool_gate.get()

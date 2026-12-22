@@ -427,6 +427,46 @@ class UserError(AgentsException):
         super().__init__(message)
 
 
+class PluginError(UserError):
+    """A plugin could not be installed or invoked. The message omits hook payloads.
+
+    Tool and handoff error formatters cannot consume this error.
+    If an exception group reaches a formatter, Runner propagates its first PluginError.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        _mark_error_data_redacted(self)
+
+
+class PluginConflictError(PluginError):
+    """Two installation entries conflict. The message identifies both entries."""
+
+
+def _unhandled_plugin_error(error: BaseException) -> BaseException | None:
+    """Find the first plugin failure, including in a task group's cleanup errors."""
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        # Task groups may share subgroups. Avoid re-walking their children.
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if issubclass(type(current), PluginError):
+            return current
+        # Group members are unhandled. A cause may be an error the app already handled.
+        if children := _base_exception_group_exceptions(current):
+            pending.extend(reversed(children))
+    return None
+
+
+def _reraise_plugin_error(error: BaseException) -> None:
+    """Keep an unhandled plugin failure from becoming feedback to the model."""
+    if (failure := _unhandled_plugin_error(error)) is not None:
+        _raise_data_redacted_error(failure)
+
+
 class _HandoffGuardrailConfigError(UserError):
     """The caller must correct the config before retrying the same checkpoint."""
 

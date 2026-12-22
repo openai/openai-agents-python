@@ -10,7 +10,7 @@ import json
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from openai.types.responses import ResponseFunctionToolCall
@@ -35,7 +35,10 @@ from ..items import (
     TResponseInputItem,
 )
 from ..models.fake_id import FAKE_RESPONSES_ID
-from ..tool import DEFAULT_APPROVAL_REJECTION_MESSAGE
+from ..tool import DEFAULT_APPROVAL_REJECTION_MESSAGE, ToolOrigin
+
+if TYPE_CHECKING:
+    from ..agent import Agent
 
 REJECTION_MESSAGE = DEFAULT_APPROVAL_REJECTION_MESSAGE
 TOOL_CALL_SESSION_DESCRIPTION_KEY = "_agents_tool_description"
@@ -98,6 +101,7 @@ __all__ = [
     "deduplicate_input_items_preferring_latest",
     "strip_internal_input_item_metadata",
     "function_tool_error_output",
+    "function_error_item",
     "function_rejection_item",
     "shell_rejection_item",
     "apply_patch_rejection_item",
@@ -946,13 +950,24 @@ def function_rejection_item(
     """Build a ToolCallOutputItem representing a rejected function tool call."""
     if isinstance(tool_call, ResponseFunctionToolCall):
         drop_agent_tool_run_result(tool_call, scope_id=scope_id)
+    return function_error_item(agent, tool_call, rejection_message, output_json_schema, tool_origin)
+
+
+def function_error_item(
+    agent: Agent[Any],
+    tool_call: ResponseFunctionToolCall,
+    message: str,
+    output_json_schema: dict[str, Any] | None,
+    tool_origin: ToolOrigin | None,
+) -> ToolCallOutputItem:
+    """Return a model-visible error without settling an approval."""
     provider_output = function_tool_error_output(
         tool_call,
-        rejection_message,
+        message,
         output_json_schema=output_json_schema,
     )
     return ToolCallOutputItem(
-        output=rejection_message,
+        output=message,
         raw_item=ItemHelpers.tool_call_output_item(
             tool_call,
             provider_output,

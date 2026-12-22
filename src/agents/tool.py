@@ -79,6 +79,7 @@ from ._tool_identity import (
 from .computer import AsyncComputer, Computer
 from .editor import ApplyPatchEditor, ApplyPatchOperation
 from .exceptions import (
+    BaseExceptionGroup,
     MCPToolCancellationError,
     ModelBehaviorError,
     ToolTimeoutError,
@@ -86,6 +87,8 @@ from .exceptions import (
     _detach_data_redacted_error_traceback,
     _HandoffGuardrailConfigError,
     _mark_error_data_redacted,
+    _reraise_plugin_error,
+    _unhandled_plugin_error,
 )
 from .function_schema import (
     DocstringStyle,
@@ -95,12 +98,15 @@ from .function_schema import (
 )
 from .logger import log_tool_action_warning, logger
 from .run_context import RunContextWrapper
+from .run_internal.issued_calls import dispatch_origin
+from .run_internal.plugin_scope import record_returned_plugin_error
 from .run_internal.run_cancellation import (
     _await_timed_tool,
     _create_callback_task,
     _current_owner,
     _in_run_scope,
     _invoke_agent_tool,
+    _invoke_tool_callback,
     _raise_if_stopped,
     _recovery_stopped,
     _release_all,
@@ -123,7 +129,7 @@ if TYPE_CHECKING:
     from .agent import Agent, AgentBase
     from .items import RunItem, ToolApprovalItem
     from .result import RunResultStreaming
-    from .run_config import RunConfig
+    from .run_config import RunConfig, ToolErrorFormatter, ToolErrorFormatterArgs
 
 
 ToolParams = ParamSpec("ToolParams")
@@ -735,12 +741,26 @@ class _FailureHandlingFunctionToolInvoker:
 
     async def __call__(self, ctx: ToolContext[Any], input: str) -> Any:
         _raise_if_stopped()
+        origin = dispatch_origin(ctx)
+        if origin is not None:
+            origin.check_failure()
         try:
             return await self._invoke_tool_impl(ctx, input)
         except _HandoffGuardrailConfigError:
             # Only the application can correct a nested resume's configuration.
             raise
-        except Exception as e:
+        except (Exception, BaseExceptionGroup) as e:
+            if (
+                origin is not None
+                and self._function_tool is not None
+                and self._function_tool._is_agent_tool
+                and _unhandled_plugin_error(e) is not None
+            ):
+                # A replacement can return a refused install from another worker.
+                # This invoker still has the SDK context that issued the order.
+                record_returned_plugin_error(origin)
+            if not issubclass(type(e), Exception):
+                raise
             assert self._function_tool is not None
             result = await maybe_invoke_function_tool_failure_error_function(
                 function_tool=self._function_tool,
@@ -750,7 +770,7 @@ class _FailureHandlingFunctionToolInvoker:
             if result is None:
                 raise
 
-            self._on_handled_error(self._function_tool, e, input, ctx)
+            self._on_handled_error(self._function_tool, cast(Exception, e), input, ctx)
             return result
 
 
@@ -2279,6 +2299,21 @@ def _coerce_tool_error_for_failure_error_function(error: BaseException) -> Excep
     return Exception(str(error) or error.__class__.__name__)
 
 
+async def _invoke_tool_error_formatter(
+    formatter: ToolErrorFormatter,
+    args: ToolErrorFormatterArgs[Any],
+    *,
+    log_failure: Callable[[Exception], None],
+) -> str | None:
+    try:
+        message = formatter(args)
+        return await message if inspect.isawaitable(message) else message
+    except Exception as error:
+        _reraise_plugin_error(error)
+        log_failure(error)
+        return None
+
+
 async def maybe_invoke_function_tool_failure_error_function(
     *,
     function_tool: FunctionTool,
@@ -2286,6 +2321,9 @@ async def maybe_invoke_function_tool_failure_error_function(
     error: BaseException,
 ) -> str | None:
     """Invoke the configured failure formatter, if one exists."""
+    _reraise_plugin_error(error)
+    if (origin := dispatch_origin(context)) is not None:
+        origin.check_failure()
     failure_error_function = resolve_function_tool_failure_error_function(function_tool, context)
     if failure_error_function is None:
         return None
@@ -2314,26 +2352,25 @@ async def maybe_invoke_function_tool_failure_error_function(
             # opt the original exception into handled-error traces.
             from .run_config import ToolErrorFormatterArgs
 
-            try:
-                message = context.run_config.tool_error_formatter(
-                    ToolErrorFormatterArgs(
-                        kind="tool_exception",
-                        tool_type="function",
-                        tool_name=context.qualified_tool_name,
-                        call_id=context.tool_call_id,
-                        default_message=result,
-                        run_context=context,
-                        error=error,
-                    )
-                )
-                message = await message if inspect.isawaitable(message) else message
-            except Exception as exc:
-                log_tool_action_warning(logger, "Tool error formatter failed", exc)
-            else:
-                if isinstance(message, str):
-                    return message
-                if message is not None:
-                    logger.warning("Tool error formatter returned a non-string value")
+            message = await _invoke_tool_error_formatter(
+                context.run_config.tool_error_formatter,
+                ToolErrorFormatterArgs(
+                    kind="tool_exception",
+                    tool_type="function",
+                    tool_name=context.qualified_tool_name,
+                    call_id=context.tool_call_id,
+                    default_message=result,
+                    run_context=context,
+                    error=error,
+                ),
+                log_failure=lambda exc: log_tool_action_warning(
+                    logger, "Tool error formatter failed", exc
+                ),
+            )
+            if isinstance(message, str):
+                return message
+            if message is not None:
+                logger.warning("Tool error formatter returned a non-string value")
     return result
 
 
@@ -2478,6 +2515,7 @@ async def _invoke_function_tool_with_metadata(
     arguments: str,
     producer: AbstractContextManager[None] | None = None,
     on_timed_return: Callable[[], None] | None = None,
+    on_entry: Callable[[], None] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
@@ -2485,7 +2523,9 @@ async def _invoke_function_tool_with_metadata(
     timeout_seconds = function_tool.timeout_seconds
 
     def invoke() -> Awaitable[Any]:
-        return function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
+        return _invoke_tool_callback(
+            on_entry, function_tool.on_invoke_tool, cast(Any, invoke_context), arguments
+        )
 
     async def invoke_scoped() -> Any:
         with producer if producer is not None else nullcontext():
@@ -2539,6 +2579,8 @@ async def _invoke_function_tool_with_metadata(
         if function_tool.timeout_behavior == "raise_exception":
             raise timeout_error from exc
 
+        if (origin := dispatch_origin(context)) is not None:
+            origin.check_failure()
         timeout_error_function = function_tool.timeout_error_function
         if timeout_error_function is None:
             return _FunctionToolInvocationResult(

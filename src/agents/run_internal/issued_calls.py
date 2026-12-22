@@ -1,40 +1,137 @@
-"""Keep a delegated approval attached to the tool call that Runner issued."""
+"""Facts carried by copies of an SDK-issued tool context.
+
+A live invoker can dispatch a delegate. After dispatch closes, the context
+can still identify the caller's pending approval. It cannot run the delegate
+again under that caller's plugin permissions.
+"""
 
 from __future__ import annotations
 
+from threading import Lock
 from typing import TYPE_CHECKING, Any
 from weakref import ref
 
 from ..agent_tool_state import _AgentToolInvocation, get_agent_tool_state_scope
+from ..exceptions import PluginError, _raise_data_redacted_error
 
 if TYPE_CHECKING:
-    from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
-
     from ..tool_context import ToolContext
+    from .plugin_scope import ToolDispatch
+
+
+def _expired() -> PluginError:
+    return PluginError(
+        "Runner needs an active invocation of the selected tool. "
+        "Wait for Runner to enter on_invoke_tool after approval and input checks. "
+        "Await delegated work there. Before deciding whether to start a new run, "
+        "check the affected system's records. A new run can repeat the action."
+    )
 
 
 class DispatchOrigin:
-    """Let a copied context find the pending approval without keeping the run alive."""
+    """A run or issued tool call. Only tool calls can admit a delegation."""
 
     def __init__(
-        self, context: ToolContext[Any], call: ResponseFunctionToolCall, scope_id: str | None
+        self,
+        configured: bool,
+        *,
+        context: ToolContext[Any] | None = None,
+        parent: DispatchOrigin | None = None,
     ) -> None:
-        self._context = ref(context)
-        self._call = ref(call)
-        self.scope_id = scope_id
+        self._context = ref(context) if context is not None else None
+        self._call = (
+            ref(context.tool_call)
+            if context is not None and context.tool_call is not None
+            else None
+        )
+        self.scope_id = get_agent_tool_state_scope(context) if context is not None else None
+        self.configured = configured
+        self._closed = False
+        self._failure: type[PluginError] | None = None
+        self._active: ref[ToolDispatch] | None = None
+        self._parent = parent
+        self._lock: Lock = parent._lock if parent is not None else Lock()
+        if configured and parent is not None:
+            parent.record_plugin_use()
 
     def attach(self, context: object) -> None:
         setattr(context, _ORIGIN, self)
 
+    def record_plugin_use(self, failure: PluginError | None = None) -> None:
+        """Remember which callers owe the app a plugin decision."""
+        kind = type(failure) if failure is not None else None
+        detail = str(failure) if failure is not None else None
+        origin: DispatchOrigin | None = self
+        with self._lock:
+            while origin is not None:
+                # Late work can expire its old ticket. Its caller has already settled.
+                if origin._closed:
+                    kind = None
+                if origin.failed or (origin.configured and kind is None):
+                    break
+                origin.configured = True
+                if kind is not None:
+                    if (call := origin._invocation()) is not None:
+                        call.failure_detail = detail
+                    origin._failure = kind
+                origin = origin._parent
+
+    @property
+    def failed(self) -> bool:
+        return self._failure is not None
+
+    def close(self) -> None:
+        # The supplier and its worker may settle on different threads.
+        with self._lock:
+            self._closed = True
+
+    def fail(self, message: str, kind: type[PluginError] = PluginError) -> PluginError:
+        """Keep only the SDK error type once this invocation releases its caller."""
+        error = kind(message)
+        self.record_plugin_use(error)
+        return error
+
+    def check_failure(self) -> None:
+        if self._failure is not None:
+            # Keep names and policy IDs on the live invocation only.
+            call = self._invocation()
+            detail = call.failure_detail if call is not None else None
+            _raise_data_redacted_error(
+                self._failure(
+                    detail
+                    or "This invocation ended after a plugin stopped the order. "
+                    "Before you start a new run, check which actions the service completed."
+                )
+            )
+
+    def _invocation(self) -> ToolDispatch | None:
+        active = self._active
+        return active() if active is not None else None
+
+    def live_invocation(self) -> ToolDispatch:
+        if (call := self._invocation()) is None or call.caller.run is None:
+            raise _expired()
+        return call
+
+    def check_dispatch(self, *, settling_tool: bool = False) -> ToolDispatch:
+        call = self.live_invocation()
+        if (check := call.check_stop) is None:
+            raise _expired()
+        check(settling_tool)
+        if not settling_tool:
+            self.check_failure()
+        return call
+
     def __deepcopy__(self, memo: dict[int, Any]) -> DispatchOrigin:
         return self
 
-    def __reduce__(self) -> tuple[type[None], tuple[()]]:
-        # The issuer belongs to this process. A worker restores approvals from RunState.
-        return type(None), ()
+    def __reduce__(self) -> tuple[type[DispatchOrigin], tuple[bool]]:
+        # A transported context cannot reissue a live invocation.
+        return DispatchOrigin, (self.configured,)
 
 
 _ORIGIN = "_sdk_dispatch_origin"
+_UNVERIFIED = DispatchOrigin(configured=False)
 
 
 def dispatch_origin(context: object) -> DispatchOrigin | None:
@@ -42,15 +139,21 @@ def dispatch_origin(context: object) -> DispatchOrigin | None:
     return origin if isinstance(origin, DispatchOrigin) else None
 
 
+def copy_dispatch_origin(source: object, target: object) -> None:
+    if origin := dispatch_origin(source):
+        origin.attach(target)
+
+
 def agent_tool_invocation(
     view: ToolContext[Any],
 ) -> tuple[ToolContext[Any], _AgentToolInvocation]:
     """Use the issuing call's approval state while leaving app data on the supplier's view."""
     origin = dispatch_origin(view)
-    if origin is not None:
+    if origin is not None and origin._context is not None:
         parent = origin._context()
         owner = parent if parent is not None else view
-        return owner, _AgentToolInvocation(origin._call(), origin.scope_id)
+        call = origin._call() if origin._call is not None else None
+        return owner, _AgentToolInvocation(call, origin.scope_id)
 
     from ..tool_context import ToolContext
 

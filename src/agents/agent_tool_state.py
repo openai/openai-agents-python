@@ -77,7 +77,7 @@ def _questions_to_offer(result: Any) -> list[ToolApprovalItem]:
             item
             for item in issued
             if not child._approval_has_receipt(
-                item, owner=child._find_nested_approval_owner(item, read_only=True)
+                item, owner=child._find_nested_approval_owner(item, mode="inspect")
             )
         ]
     return issued
@@ -107,9 +107,9 @@ def _approval_owner_state(result: Any, *, read_only: bool = False) -> RunState |
     return None
 
 
-def _nested_decision_state(result: Any) -> RunState:
+def _nested_decision_state(result: Any, *, detach: bool = True) -> RunState:
     """Use the cached child's actual decision when resuming or reading it."""
-    state = _approval_owner_state(result)
+    state = _approval_owner_state(result, read_only=not detach)
     return result.to_state() if state is None else state
 
 
@@ -121,13 +121,15 @@ def child_ready_to_resume(parent: RunContextWrapper[Any], result: Any, *, planni
     """
     from .run_state import RunState
 
-    state = _nested_decision_state(result)
+    state = _nested_decision_state(result, detach=not planning)
     pending = approved = False
     for question in _questions_to_offer(result):
         nested = (
-            state._find_nested_approval_state(question) if isinstance(state, RunState) else None
+            state._find_nested_approval_owner(question, mode="plan" if planning else "decide")
+            if isinstance(state, RunState)
+            else None
         )
-        owner, item = nested or (state, question)
+        owner, item = (state, question) if nested is None else (nested.state, nested.item)
         context = owner._context if isinstance(owner, RunState) else None
         call_id = get_tool_approval_item_call_id(item)
         if not call_id or context is None:

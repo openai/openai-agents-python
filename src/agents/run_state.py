@@ -1250,7 +1250,7 @@ class RunState(Generic[TContext, TAgent]):
         current_item = self._find_current_approval_item(approval_item)
         if current_item is None:
             raise UserError("Cannot inspect tool: the item is not a current pending approval")
-        owner = self._find_nested_approval_owner(current_item, read_only=True)
+        owner = self._find_nested_approval_owner(current_item, mode="inspect")
         state, item = (owner.state, owner.item) if owner is not None else (self, current_item)
         found = state._inspect_approval(item, strict=True)
         if found is None:
@@ -1504,19 +1504,11 @@ class RunState(Generic[TContext, TAgent]):
             if isinstance(child, RunState):
                 yield call, child
 
-    def _find_nested_approval_state(
-        self,
-        approval_item: ToolApprovalItem,
-    ) -> tuple[RunState[Any, Agent[Any]], ToolApprovalItem] | None:
-        """Find the nested agent-tool state that owns an approval interruption."""
-        owner = self._find_nested_approval_owner(approval_item)
-        return (owner.state, owner.item) if owner is not None else None
-
     def _find_nested_approval_owner(
         self,
         approval_item: ToolApprovalItem,
         *,
-        read_only: bool = False,
+        mode: Literal["inspect", "plan", "decide"] = "plan",
         _nested_candidates_cache: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]]
         | None = None,
     ) -> _NestedApprovalOwner | None:
@@ -1543,7 +1535,7 @@ class RunState(Generic[TContext, TAgent]):
                 to_state = getattr(pending_result, "to_state", None)
                 if not isinstance(interruptions, list) or not callable(to_state):
                     continue
-                if read_only:
+                if mode == "inspect":
                     if not interruptions:
                         continue
                     nested_state = _existing_child_state(pending_result)
@@ -1552,7 +1544,7 @@ class RunState(Generic[TContext, TAgent]):
                             "Cannot inspect tool: the nested pending state is unavailable"
                         )
                 else:
-                    nested_state = _nested_decision_state(pending_result)
+                    nested_state = _nested_decision_state(pending_result, detach=mode == "decide")
                 if not isinstance(nested_state, RunState) or nested_state is self:
                     continue
                 for candidate in interruptions:
@@ -1560,7 +1552,7 @@ class RunState(Generic[TContext, TAgent]):
                         continue
                     recursive_owner = nested_state._find_nested_approval_owner(
                         candidate,
-                        read_only=read_only,
+                        mode=mode,
                         _nested_candidates_cache=_nested_candidates_cache,
                     )
                     leaf_state = (
@@ -1649,10 +1641,9 @@ class RunState(Generic[TContext, TAgent]):
         """
         if self._context is None:
             raise UserError("Cannot approve tool: RunState has no context")
-        nested_approval = self._find_nested_approval_state(approval_item)
+        nested_approval = self._find_nested_approval_owner(approval_item, mode="decide")
         if nested_approval is not None:
-            nested_state, _ = nested_approval
-            nested_state.approve(approval_item, always_approve=always_approve)
+            nested_approval.state.approve(approval_item, always_approve=always_approve)
             return
         self._context.approve_tool(
             self._find_current_approval_item(approval_item) or approval_item,
@@ -1675,10 +1666,9 @@ class RunState(Generic[TContext, TAgent]):
         """
         if self._context is None:
             raise UserError("Cannot reject tool: RunState has no context")
-        nested_approval = self._find_nested_approval_state(approval_item)
+        nested_approval = self._find_nested_approval_owner(approval_item, mode="decide")
         if nested_approval is not None:
-            nested_state, _ = nested_approval
-            nested_state.reject(
+            nested_approval.state.reject(
                 approval_item,
                 always_reject=always_reject,
                 rejection_message=rejection_message,
@@ -1922,7 +1912,7 @@ class RunState(Generic[TContext, TAgent]):
     def _has_nested_approval_owner(self, item: ToolApprovalItem) -> bool:
         """A child-owned interruption does not need an occurrence in the parent history."""
         try:
-            return self._find_nested_approval_state(item) is not None
+            return self._find_nested_approval_owner(item) is not None
         except UserError:
             # Ambiguous approvals cannot establish ownership for a guarded resume.
             return False
@@ -5377,7 +5367,7 @@ async def _build_run_state_from_json(
         for index, approval_item in enumerate(questions):
             try:
                 issuer = state._find_nested_approval_owner(
-                    approval_item, read_only=True, _nested_candidates_cache=candidates
+                    approval_item, mode="inspect", _nested_candidates_cache=candidates
                 )
             except UserError:
                 if protected:

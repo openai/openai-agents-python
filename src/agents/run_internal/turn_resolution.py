@@ -5,6 +5,7 @@ import inspect
 from collections.abc import Awaitable, Callable, Container, Iterator, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import replace
+from functools import partial
 from typing import Any, TypeVar, cast
 
 from openai.types.responses import (
@@ -76,11 +77,13 @@ from ..exceptions import (
     InputGuardrailTripwireTriggered,
     ModelBehaviorError,
     ModelRefusalError,
+    PluginError,
     UserError,
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
     _is_tool_local_cancellation,
     _mark_error_data_redacted,
+    _reraise_plugin_error,
 )
 from ..handoffs import Handoff, HandoffInputData, HandoffInputFilter, nest_handoff_history
 from ..handoffs.history import (
@@ -130,6 +133,7 @@ from ..tool import (
     ToolOutputFileContent,
     ToolOutputImage,
     ToolOutputText,
+    _invoke_tool_error_formatter,
     get_function_tool_origin,
 )
 from ..tool_guardrails import (
@@ -143,7 +147,12 @@ from ..util._approvals import evaluate_needs_approval_setting
 from ..util._asyncio_tasks import gather_with_cancel
 from .agent_bindings import AgentBindings
 from .agent_tool_configuration import register_agent_tool_configuration, snapshot_agent_tools
-from .blocked_output import _current_response_boundary, _should_defer_interrupted_session_items
+from .blocked_output import (
+    WITHHELD_ON_PLUGIN_ERROR,
+    _current_response_boundary,
+    _should_defer_interrupted_session_items,
+    _unvalidated_tool_receipts,
+)
 from .error_handlers import (
     build_run_error_data,
     create_message_output_item,
@@ -159,14 +168,17 @@ from .items import (
     apply_patch_rejection_item,
     drop_orphan_function_calls,
     extract_mcp_request_id_from_run,
+    function_error_item,
     function_rejection_item,
     order_current_turn_tool_outputs,
     run_item_to_input_item,
     shell_rejection_item,
 )
+from .plugin_scope import current_origin
 from .run_cancellation import (
     _close_tool_results,
     _in_run_scope,
+    _invoke_tool_callback,
     _raise_if_stopped,
     _recovery_stopped,
     _resume_for,
@@ -315,21 +327,20 @@ async def _resolve_tool_not_found_message(
 
     _raise_if_stopped()
     with context_wrapper._mark_tool_invocation_executed(tool_call):
-        try:
-            maybe_message = formatter(
-                ToolErrorFormatterArgs(
-                    kind="tool_not_found",
-                    tool_type="function",
-                    tool_name=tool_name,
-                    call_id=call_id,
-                    default_message=default_message,
-                    run_context=context_wrapper,
-                )
-            )
-            message = await maybe_message if inspect.isawaitable(maybe_message) else maybe_message
-        except Exception as exc:
-            log_tool_action_error(logger, "Tool error formatter failed for missing tool", exc)
-            return default_message
+        message = await _invoke_tool_error_formatter(
+            formatter,
+            ToolErrorFormatterArgs(
+                kind="tool_not_found",
+                tool_type="function",
+                tool_name=tool_name,
+                call_id=call_id,
+                default_message=default_message,
+                run_context=context_wrapper,
+            ),
+            log_failure=lambda exc: log_tool_action_error(
+                logger, "Tool error formatter failed for missing tool", exc
+            ),
+        )
 
     if message is None:
         return default_message
@@ -589,6 +600,7 @@ async def execute_handoffs(
     tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None = None,
     handoff_output_committer: Callable[[HandoffOutputItem, Agent[Any]], None] | None = None,
     is_resumed: bool = False,
+    on_entry: Callable[[], None] | None = None,
     run_state: RunState[Any] | None = None,
 ) -> SingleStepResult:
     """Execute a handoff and prepare the next turn for the new agent."""
@@ -637,10 +649,14 @@ async def execute_handoffs(
             invocation_role="handoff",
         ):
             try:
-                new_agent: Agent[Any] = await handoff.on_invoke_handoff(
-                    context_wrapper, actual_handoff.tool_call.arguments
+                new_agent: Agent[Any] = await _invoke_tool_callback(
+                    on_entry,
+                    handoff.on_invoke_handoff,
+                    context_wrapper,
+                    actual_handoff.tool_call.arguments,
                 )
             except Exception as error:
+                _reraise_plugin_error(error)
                 if handoff.failure_error_function is None or _recovery_stopped():
                     raise
                 # A failed invocation is not a transfer. Do not run transfer hooks or filters.
@@ -1010,6 +1026,7 @@ class _ToolOutputCommitter:
     ) -> None:
         self._commit: Callable[[_ToolOutputCommitter, RunItem], None] | None = commit
         self._ledger = ledger
+        self.entered: dict[str, ToolRunFunction | ToolRunHandoff] = {}
         if state is not None and (plan := _resume_plan_for(state)) is not None:
             if ledger is None:
                 self._ledger = state._context
@@ -1024,6 +1041,26 @@ class _ToolOutputCommitter:
             self._commit(self, item)
             if self._ledger is not None:
                 _register_tool_call_items(self._ledger, [item])
+
+    def track(self, run: ToolRunFunction | ToolRunHandoff) -> Callable[[], None]:
+        def on_entry() -> None:
+            if self._commit is not None:
+                self.entered[run.tool_call.call_id] = run
+
+        return on_entry
+
+    def withheld(self, agent: Agent[Any], answered: list[RunItem]) -> Iterator[RunItem]:
+        have_output = {extract_tool_call_id(item.raw_item) for item in answered}
+        for call_id, run in self.entered.items():
+            if call_id not in have_output:
+                tool = run.function_tool if isinstance(run, ToolRunFunction) else None
+                yield function_error_item(
+                    agent,
+                    run.tool_call,
+                    WITHHELD_ON_PLUGIN_ERROR,
+                    tool.output_json_schema if tool is not None else None,
+                    get_function_tool_origin(tool) if tool is not None else None,
+                )
 
     def formatted(self, item: RunItem) -> None:
         """A resumed rejection is reversible until a formatter runs for that invocation."""
@@ -1075,7 +1112,10 @@ class _ToolOutputCommitter:
 
 
 def _completed_tool_step_items(
-    pre_step_items: list[RunItem], model_items: list[RunItem], outputs: list[RunItem]
+    pre_step_items: list[RunItem],
+    model_items: list[RunItem],
+    outputs: list[RunItem],
+    entered: Container[str] = (),
 ) -> list[RunItem]:
     """Keep accepted call/output pairs in model order and their preceding reasoning."""
     outputs_by_call_id = {extract_tool_call_id(item.raw_item): item for item in outputs}
@@ -1098,7 +1138,9 @@ def _completed_tool_step_items(
         elif isinstance(item, ToolCallOutputItem) and id(item) in accepted_output_ids:
             retained.extend(reasoning)
             retained.append(item)
-        elif isinstance(item, ToolCallItem):
+        elif isinstance(item, ToolCallItem) or (
+            isinstance(item, HandoffCallItem) and item.raw_item.call_id in entered
+        ):
             output = outputs_by_call_id.get(extract_tool_call_id(item.raw_item))
             provider_completed = (
                 isinstance(
@@ -1226,35 +1268,64 @@ async def execute_tools_and_side_effects(
                 accepted_state._generated_items.append(item)
             batch.checkpoint_checks(accepted_state, processed_response)
 
-    def _publish_completed_tools() -> None:
+    issuer = current_origin()
+
+    def _publish_completed_tools(plugin_error: bool) -> None:
         # Server-managed continuation retains its separate recovery path.
-        if (
-            on_tool_execution_error is not None
-            and not server_manages_conversation
-            and not _should_defer_interrupted_session_items(public_agent, run_config)
-        ):
-            retained_items = _snapshot_tool_outputs(
+        if on_tool_execution_error is None or server_manages_conversation:
+            return
+        # Parked work already has a checkpoint. The run loop waits for input
+        # admission before publishing any partial results from a fresh batch.
+        # A carrier outage can reach the app before the veto that stopped this order.
+        plugin_error |= issuer is not None and issuer.failed
+        fresh_failure = plugin_error and _accepted_response_checkpoint() is None
+        defer = _should_defer_interrupted_session_items(public_agent, run_config)
+        if defer and not fresh_failure:
+            return
+
+        outputs = provider_outputs + committed_outputs
+        if fresh_failure:
+            outputs.extend(committer.withheld(public_agent, outputs))
+        response = new_response
+        if defer:
+            if not outputs:
+                return
+            receipt = _unvalidated_tool_receipts(
+                outputs, response, processed_response, committer.entered
+            )
+            if receipt is None or receipt.model_response is None:
+                return
+            response, items = receipt.model_response, list(receipt.items)
+        else:
+            items = _snapshot_tool_outputs(
                 _completed_tool_step_items(
-                    pre_step_items, new_step_items, provider_outputs + committed_outputs
+                    pre_step_items,
+                    new_step_items,
+                    outputs,
+                    committer.entered if fresh_failure else (),
                 ),
                 committed_outputs,
             )
-            if retained_items:
-                on_tool_execution_error(
-                    SingleStepResult(
-                        original_input=original_input,
-                        model_response=new_response,
-                        pre_step_items=pre_step_items,
-                        new_step_items=retained_items,
-                        next_step=NextStepRunAgain(),
-                        tool_input_guardrail_results=_snapshot_tool_guardrail_results(
-                            committer.input_checks, []
-                        ),
-                        tool_output_guardrail_results=_snapshot_tool_guardrail_results(
-                            committer.output_checks, [], output_checks=True
-                        ),
-                    )
-                )
+            if not items:
+                return
+
+        step = SingleStepResult(
+            original_input=original_input,
+            model_response=response,
+            pre_step_items=pre_step_items,
+            new_step_items=items,
+            next_step=NextStepRunAgain(),
+            tool_input_guardrail_results=[],
+            tool_output_guardrail_results=[],
+        )
+        if not defer:
+            step.tool_input_guardrail_results = _snapshot_tool_guardrail_results(
+                committer.input_checks, []
+            )
+            step.tool_output_guardrail_results = _snapshot_tool_guardrail_results(
+                committer.output_checks, [], output_checks=True
+            )
+        on_tool_execution_error(step)
 
     committer = _ToolOutputCommitter(_commit_accepted_response_tool_output, run_state)
     try:
@@ -1289,7 +1360,11 @@ async def execute_tools_and_side_effects(
                 _accepted_response_checkpoint(),
                 committed_outputs,
                 for_client_replay=False,
-                publish_partial=_publish_completed_tools if save_partial_history else None,
+                publish_partial=partial(
+                    _publish_completed_tools, issubclass(type(error), PluginError)
+                )
+                if save_partial_history
+                else None,
             )
         raise
 
@@ -1372,6 +1447,7 @@ async def execute_tools_and_side_effects(
                 new_response=new_response,
                 run_handoffs=run_handoffs,
                 run_state=run_state,
+                on_entry=committer.track(run_handoffs[0]),
                 handoff_output_committer=_commit_accepted_handoff
                 if retained_plan is not None
                 else None,
@@ -1536,8 +1612,8 @@ async def execute_tools_and_side_effects(
                         tool_output_guardrail_results=tool_output_guardrail_results,
                     )
 
-    except Exception:
-        _publish_completed_tools()
+    except Exception as error:
+        _publish_completed_tools(issubclass(type(error), PluginError))
         raise
 
     return SingleStepResult(

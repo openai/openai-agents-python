@@ -19,6 +19,7 @@ from typing_extensions import Self
 
 from agents import Agent, FunctionTool, ImageGenerationTool, UserError, function_tool
 from agents.decorators import tool
+from agents.exceptions import BaseExceptionGroup
 from agents.run_context import RunContextWrapper
 from agents.tool_context import ToolContext
 
@@ -128,6 +129,27 @@ async def test_sync_no_context_override_invocation():
     assert tool.description == "custom desc"
     output = await tool.on_invoke_tool(ctx_wrapper(), "")
     assert output == "override_result"
+
+
+@pytest.mark.asyncio
+async def test_supplier_can_render_a_group_without_inspecting_its_leaf_attributes() -> None:
+    inspected = False
+
+    class PriceError(Exception):
+        @property
+        def __class__(self) -> type[object]:
+            nonlocal inspected
+            inspected = True
+            return type(self)
+
+    unavailable = BaseExceptionGroup("no price", [PriceError()])
+
+    @tool(failure_error_function=lambda ctx, error: "Ask for a quote.")
+    def lookup() -> None:
+        raise unavailable
+
+    assert await lookup.on_invoke_tool(ctx_wrapper(), "{}") == "Ask for a quote."
+    assert not inspected
 
 
 @function_tool(failure_error_function=None)

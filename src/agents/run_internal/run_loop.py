@@ -141,6 +141,7 @@ from .error_handlers import (
 from .guardrails import (
     cancel_tools_on_input_guardrail_rejection,
     input_guardrail_tripwire_triggered_for_stream,
+    raise_if_stream_input_guardrails_failed,
     run_input_guardrails,
     run_input_guardrails_with_queue,
     run_output_guardrails,
@@ -168,6 +169,7 @@ from .model_retry import (
     stream_response_with_retry,
 )
 from .oai_conversation import OpenAIServerConversationTracker
+from .plugins import start_plugin_turn
 from .prompt_cache_key import PromptCacheKeyResolver, model_settings_with_prompt_cache_key
 from .resume_progress import _begin_ordinary_turn, _join_owned_work, _ResumeProgress
 from .run_cancellation import (
@@ -1998,6 +2000,7 @@ async def start_streaming(
                     run_state._current_step = None
                 break
 
+            start_plugin_turn(current_turn)
             if current_turn == 1:
                 if sequential_guardrails:
                     await run_input_guardrails_with_queue(
@@ -2545,10 +2548,6 @@ async def start_streaming(
                 if streamed_result.trace is not None:
                     streamed_result.trace.finish(reset_current=True)
 
-                if not streamed_result.is_complete:
-                    streamed_result.is_complete = True
-                    streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
-
 
 @asynccontextmanager
 async def _record_stream_usage_on_error(
@@ -2752,21 +2751,7 @@ async def run_single_turn_streamed(
     execution_agent = bindings.execution_agent
 
     async def raise_if_input_guardrail_tripwire_known() -> None:
-        tripwire_result = streamed_result._triggered_input_guardrail_result
-        if tripwire_result is not None:
-            raise streamed_result._input_guardrail_tripwire(tripwire_result)
-
-        task = streamed_result._input_guardrails_task
-        if task is None or not task.done():
-            return
-
-        guardrail_exception = task.exception()
-        if guardrail_exception is not None:
-            raise guardrail_exception
-
-        tripwire_result = streamed_result._triggered_input_guardrail_result
-        if tripwire_result is not None:
-            raise streamed_result._input_guardrail_tripwire(tripwire_result)
+        raise_if_stream_input_guardrails_failed(streamed_result)
 
     all_tools = await _prepare_turn_tools(
         bindings,
@@ -2845,6 +2830,7 @@ async def run_single_turn_streamed(
         context_wrapper=context_wrapper,
         input_items=input,
         system_instructions=system_prompt,
+        server_managed=server_conversation_tracker is not None,
     )
     _raise_if_stopped()
     check_input = handoff_input_check(
@@ -3313,6 +3299,7 @@ async def get_new_response(
         context_wrapper=context_wrapper,
         input_items=input,
         system_instructions=system_prompt,
+        server_managed=server_conversation_tracker is not None,
     )
     model = get_model(execution_agent, run_config)
     tool_use_tracker.record_model(model)

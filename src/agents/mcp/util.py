@@ -18,7 +18,13 @@ from typing_extensions import NotRequired, Self, TypedDict
 from .. import _debug
 from .._mcp_tool_metadata import resolve_mcp_tool_description_for_model, resolve_mcp_tool_title
 from .._tool_identity import MCPOmissions
-from ..exceptions import AgentsException, MCPToolCancellationError, ModelBehaviorError, UserError
+from ..exceptions import (
+    AgentsException,
+    MCPToolCancellationError,
+    ModelBehaviorError,
+    UserError,
+    _reraise_plugin_error,
+)
 from ..logger import log_tool_action_error, logger
 from ..run_context import RunContextWrapper
 from ..run_internal.run_cancellation import (
@@ -1099,6 +1105,7 @@ class MCPUtil:
             # will format them into model-visible tool errors when appropriate.
             raise
         except Exception as e:
+            _reraise_plugin_error(e)
             if isinstance(e, MCPError):
                 # An MCP-level error (e.g. upstream HTTP 4xx/5xx, tool not found, etc.)
                 # is not a programming error – re-raise so the FunctionTool failure

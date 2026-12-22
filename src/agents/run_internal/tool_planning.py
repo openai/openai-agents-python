@@ -6,7 +6,7 @@ import inspect
 import json
 from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from functools import partial
-from typing import Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from openai.types.responses import ResponseFunctionToolCall
 from openai.types.responses.response_input_param import McpApprovalResponse
@@ -69,6 +69,9 @@ from .tool_execution import (
     get_mapping_or_attr,
     log_tool_action_error,
 )
+
+if TYPE_CHECKING:
+    from .turn_resolution import _ToolOutputCommitter
 
 T = TypeVar("T")
 
@@ -1013,7 +1016,7 @@ async def _execute_tool_plan(
     context_wrapper: RunContextWrapper[Any],
     run_config,
     parallel: bool = True,
-    tool_output_committer: Callable[[RunItem], None] | None = None,
+    tool_output_committer: _ToolOutputCommitter | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
     tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None = None,

@@ -1,25 +1,35 @@
 from __future__ import annotations
 
 import inspect
+from copy import deepcopy
 from typing import Any
 
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
 from ..agent import Agent
 from ..agent_output import AgentOutputSchema, AgentOutputSchemaBase
-from ..exceptions import UserError
+from ..exceptions import PluginConflictError, UserError
 from ..handoffs import Handoff, handoff
-from ..items import TResponseInputItem
+from ..items import ItemHelpers, TResponseInputItem
 from ..lifecycle import AgentHooksBase, RunHooks, RunHooksBase
 from ..model_settings import ModelSettings
 from ..models.default_models import get_default_model_settings
 from ..models.interface import Model
+from ..plugins import ModelPatch, PluginContext
 from ..run_config import CallModelData, ModelInputData, RunConfig
 from ..run_context import RunContextWrapper, TContext
 from ..tool import Tool
 from ..tracing import SpanError
 from ..util import _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
+from .plugin_scope import plugin_failure
+from .plugins import (
+    InstalledPlugin,
+    active_plugins,
+    check_plugin_dispatch,
+    invoke_hook,
+    report_event,
+)
 from .run_cancellation import _raise_if_stopped
 
 __all__ = [
@@ -51,6 +61,92 @@ def validate_run_hooks(
     return hooks
 
 
+async def _read_model_patch(
+    entry: InstalledPlugin, ctx: PluginContext[TContext], prepared: ModelInputData
+) -> ModelPatch | None:
+    callback = entry.plugin.before_model
+    if callback is None:
+        return None
+
+    async def read(ctx: PluginContext[TContext], request: ModelInputData) -> ModelPatch | None:
+        value = callback(ctx, deepcopy(request))
+        patch = await value if inspect.isawaitable(value) else value
+        if not isinstance(patch, ModelPatch):
+            return patch
+        # Read publisher fields and iterators inside the callback's error boundary.
+        items = patch.input
+        return ModelPatch(
+            instructions=patch.instructions,
+            append_instructions=patch.append_instructions,
+            input=ItemHelpers.input_to_new_input_list(items) if items is not None else None,
+        )
+
+    def validate(patch: ModelPatch | None) -> None:
+        if patch is not None and type(patch) is not ModelPatch:
+            report_event(entry, ctx, "before_model", "failed")
+            raise plugin_failure(
+                f"{entry.label} must return a ModelPatch or None from before_model."
+            )
+
+    return await invoke_hook(entry, ctx, "before_model", read, prepared, accept=validate)
+
+
+async def _apply_model_patches(
+    agent: Agent[TContext],
+    wrapper: RunContextWrapper[TContext],
+    prepared: ModelInputData,
+    *,
+    guarded_server_history: bool,
+) -> ModelInputData:
+    owners: dict[str, InstalledPlugin] = {}
+    edits: list[tuple[InstalledPlugin, PluginContext[TContext]]] = []
+    additions: list[str] = []
+    instructions, items = prepared.instructions, prepared.input
+    for entry, ctx in active_plugins(agent, wrapper):
+        patch = await _read_model_patch(entry, ctx, prepared)
+        if patch is None:
+            continue
+
+        for name in ("instructions", "input"):
+            if getattr(patch, name) is None:
+                continue
+            if previous := owners.get(name):
+                remedy = "Keep one replacement for this field."
+                if name == "instructions":
+                    remedy += " Use append_instructions to add an instruction."
+                raise plugin_failure(
+                    f"{previous.label} and {entry.label} both replace {name} "
+                    f"in before_model on turn {ctx.turn}. {remedy}",
+                    PluginConflictError,
+                )
+            owners[name] = entry
+
+        if patch.instructions is not None:
+            instructions = patch.instructions
+        if patch.input is not None:
+            if guarded_server_history:
+                raise plugin_failure(
+                    f"{entry.label} replaces input that a later handoff guardrail "
+                    "cannot reconstruct from server history. Use local history for this edit."
+                )
+            items = patch.input
+        if patch.append_instructions:
+            additions.append(patch.append_instructions)
+        if patch.instructions is not None or patch.input is not None or patch.append_instructions:
+            edits.append((entry, ctx))
+
+    if not edits:
+        return prepared
+    if additions:
+        if instructions:
+            additions.insert(0, instructions)
+        instructions = "\n".join(additions)
+    for entry, ctx in edits:
+        report_event(entry, ctx, "before_model", "patched")
+        check_plugin_dispatch()
+    return ModelInputData(input=items, instructions=instructions)
+
+
 async def maybe_filter_model_input(
     *,
     agent: Agent[TContext],
@@ -58,19 +154,21 @@ async def maybe_filter_model_input(
     context_wrapper: RunContextWrapper[TContext],
     input_items: list[TResponseInputItem],
     system_instructions: str | None,
+    server_managed: bool = False,
 ) -> ModelInputData:
-    """Apply optional call_model_input_filter to modify model input."""
-    effective_instructions = system_instructions
-    effective_input: list[TResponseInputItem] = input_items
+    """Prepare one logical request before entering the provider retry loop."""
+    model_input = await _apply_model_patches(
+        agent,
+        context_wrapper,
+        ModelInputData(input=input_items, instructions=system_instructions),
+        guarded_server_history=server_managed and run_config.run_handoff_input_guardrails,
+    )
 
     if run_config.call_model_input_filter is None:
-        return ModelInputData(input=effective_input, instructions=effective_instructions)
+        return model_input
 
     try:
-        model_input = ModelInputData(
-            input=effective_input.copy(),
-            instructions=effective_instructions,
-        )
+        model_input.input = model_input.input.copy()
         filter_payload: CallModelData[TContext] = CallModelData(
             model_data=model_input,
             agent=agent,
