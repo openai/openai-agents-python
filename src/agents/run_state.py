@@ -877,6 +877,25 @@ def _copy_tool_approval_raw_item(raw_item: Any) -> Any:
     raise TypeError("Unsupported tool approval raw item")
 
 
+def _tool_results_may_end_run(
+    agent: Agent[Any],
+    functions: Sequence[ToolRunFunction],
+    interruptions: Sequence[ToolApprovalItem] = (),
+) -> bool:
+    behavior = agent.tool_use_behavior
+    if not isinstance(behavior, dict):
+        return behavior == "stop_on_first_tool" or callable(behavior)
+
+    # Completed siblings also participate in the resumed turn's final-output decision.
+    stop_names = set(behavior.get("stop_at_tool_names", []))
+    return any(
+        item.tool_name in stop_names for item in interruptions if item.tool_name is not None
+    ) or any(
+        run.function_tool.name in stop_names or run.function_tool.qualified_name in stop_names
+        for run in functions
+    )
+
+
 @dataclass(frozen=True)
 class _NestedApprovalOwner:
     """Identify a leaf approval and its immediate child publisher."""
@@ -1149,27 +1168,15 @@ class RunState(Generic[TContext, TAgent]):
                 )
             if self._current_agent is None:
                 raise UserError("Cannot add input to a RunState without a current agent")
-            tool_use_behavior = self._current_agent.tool_use_behavior
-            response_tool_names = {
-                item.tool_name
-                for item in self._current_step.interruptions
-                if item.tool_name is not None
-            }
-            # Completed siblings also participate in the resumed turn's final-output decision.
+            response = self._last_processed_response
             if (
-                self._last_processed_response is not None
-                and not self._last_processed_response.handoffs
+                _tool_results_may_end_run(
+                    self._current_agent,
+                    response.functions if response is not None else (),
+                    self._current_step.interruptions,
+                )
+                and not self._has_pending_handoff()
             ):
-                for function_run in self._last_processed_response.functions:
-                    response_tool_names.add(function_run.function_tool.name)
-                    response_tool_names.add(function_run.function_tool.qualified_name)
-            stops_before_next_model = tool_use_behavior == "stop_on_first_tool" or (
-                isinstance(tool_use_behavior, dict)
-                and bool(response_tool_names & set(tool_use_behavior.get("stop_at_tool_names", [])))
-            )
-            if (
-                stops_before_next_model or callable(tool_use_behavior)
-            ) and not self._has_pending_handoff():
                 raise UserError(
                     "Cannot add input to an interrupted RunState whose tool result may end the run"
                 )
