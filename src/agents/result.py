@@ -38,6 +38,7 @@ from .run_context import RunContextWrapper
 from .run_internal.items import (
     NestedHistoryOwnedItemRef,
     digest_input_item,
+    drop_orphan_function_calls,
     filter_nested_history_owned_item_refs_for_input,
     rebase_nested_history_owned_item_refs,
     resolve_nested_history_owned_item_indexes,
@@ -363,9 +364,11 @@ def _input_items_for_result(
                     or tool_output_identity(item.raw_item) in legacy_public_outputs
                 ]
 
-    # When the runner marks a divergence, generated_items already reflect the continuation input
-    # chosen for the next local run after applying handoff/input filtering.
-    return run_items_to_input_items(model_input_items, reasoning_item_id_policy)
+    # Handoff filters can keep calls without their outputs. Apply the same pruning as the
+    # next model turn before these generated items become caller input on replay.
+    return drop_orphan_function_calls(
+        run_items_to_input_items(model_input_items, reasoning_item_id_policy)
+    )
 
 
 def _starting_agent_for_state(result: RunResultBase) -> Agent[Any]:
