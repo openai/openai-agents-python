@@ -586,6 +586,58 @@ async def test_tool_guardrail_spans_distinguish_identical_outputs(
         )
     assert [s["span_data"] for s in checks] == expected
     assert all(s["parent_id"] == function["id"] for s in checks)
+    assert all(s["error"] is None for s in checks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_sensitive", [True, False])
+@pytest.mark.parametrize("stage", ["input", "output"])
+async def test_tool_guardrail_callback_error_is_sanitized_on_child_span(
+    stage: str, include_sensitive: bool
+) -> None:
+    failure = ValueError("private-detail")
+    executed = False
+
+    @tool_input_guardrail(name="policy")
+    def check_input(data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:
+        if stage == "input":
+            raise failure
+        return ToolGuardrailFunctionOutput.allow()
+
+    @tool_output_guardrail(name="policy")
+    async def check_output(data: ToolOutputGuardrailData) -> ToolGuardrailFunctionOutput:
+        raise failure
+
+    @tool(tool_input_guardrails=[check_input], tool_output_guardrails=[check_output])
+    async def lookup() -> str:
+        nonlocal executed
+        executed = True
+        return "private-result"
+
+    model = ScriptedModel([[function_call("lookup", {}, call_id="read")]])
+    agent = Agent(name="reader", model=model, tools=[lookup])
+    with pytest.raises(UserError) as caught:
+        await Runner.run(
+            agent, "read", run_config=RunConfig(trace_include_sensitive_data=include_sensitive)
+        )
+    assert caught.value.__cause__ is failure
+    assert executed == (stage == "output")
+
+    spans = [record for span in fetch_ordered_spans() if (record := span.export())]
+    [function] = [s for s in spans if s["span_data"]["type"] == "function"]
+    assert function["error"]["message"] == "Error running tool"
+    assert ("private-detail" in function["error"]["data"]["error"]) == include_sensitive
+    checks = [s for s in spans if s["span_data"]["type"] == "guardrail"]
+    if stage == "output":
+        assert checks.pop(0)["error"] is None
+    [failed] = checks
+    assert failed["parent_id"] == function["id"]
+    assert failed["span_data"] == {
+        "type": "guardrail",
+        "name": f"Tool {stage} (policy)",
+        "triggered": False,
+    }
+    assert failed["error"] == {"message": "Guardrail execution failed", "data": None}
 
 
 @pytest.mark.asyncio
@@ -609,6 +661,7 @@ async def test_streamed_tool_tripwire_marks_guardrail_and_leaves_error_on_functi
     [guardrail] = [s for s in spans if s.span_data.type == "guardrail"]
     assert guardrail.parent_id == function.span_id
     assert guardrail.span_data.triggered is True
+    assert guardrail.error is None
     assert function.error is not None
 
 

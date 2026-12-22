@@ -2991,6 +2991,15 @@ async def execute_approved_tools(
 # --------------------------
 
 
+def _mark_tool_guardrail_error(span: Span[Any]) -> None:
+    # Callback exceptions can contain the input or output being checked.
+    try:
+        span.set_error(SpanError(message="Guardrail execution failed", data=None))
+    except Exception:
+        # A tracing failure must not replace the callback exception.
+        pass
+
+
 async def _execute_tool_input_guardrails(
     *,
     func_tool: FunctionTool,
@@ -3005,12 +3014,12 @@ async def _execute_tool_input_guardrails(
     for guardrail in func_tool.tool_input_guardrails:
         _raise_if_stopped()
         with guardrail_span(f"Tool input ({guardrail.get_name()})") as span:
-            gr_out = await guardrail.run(
-                ToolInputGuardrailData(
-                    context=tool_context,
-                    agent=agent,
-                )
-            )
+            data = ToolInputGuardrailData(context=tool_context, agent=agent)
+            try:
+                gr_out = await guardrail.run(data)
+            except Exception:
+                _mark_tool_guardrail_error(span)
+                raise
             span.span_data.triggered = gr_out.behavior["type"] != "allow"
 
         tool_input_guardrail_results.append(
@@ -3046,13 +3055,12 @@ async def _execute_tool_output_guardrails(
             _ToolResultCallback("validating"),
             guardrail_span(f"Tool output ({output_guardrail.get_name()})") as span,
         ):
-            gr_out = await output_guardrail.run(
-                ToolOutputGuardrailData(
-                    context=tool_context,
-                    agent=agent,
-                    output=real_result,
-                )
-            )
+            data = ToolOutputGuardrailData(context=tool_context, agent=agent, output=real_result)
+            try:
+                gr_out = await output_guardrail.run(data)
+            except Exception:
+                _mark_tool_guardrail_error(span)
+                raise
             span.span_data.triggered = gr_out.behavior["type"] != "allow"
 
         tool_output_guardrail_results.append(
