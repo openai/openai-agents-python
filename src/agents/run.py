@@ -113,6 +113,7 @@ from .run_internal.items import (
     copy_input_items,
     ensure_nested_history_run_item_occurrence_key,
     normalize_resumed_input,
+    prepare_initial_guardrail_input,
     reconcile_nested_history_owned_input_after_rewrite,
 )
 from .run_internal.model_provider_lifecycle import (
@@ -1121,7 +1122,9 @@ class AgentRunner:
                             await run_input_guardrails(
                                 starting_agent,
                                 sequential_guardrails,
-                                copy_input_items(original_input),
+                                prepare_initial_guardrail_input(
+                                    original_input, run_config, streamed=False
+                                ),
                                 context_wrapper,
                                 input_guardrail_results,
                             )
@@ -1826,7 +1829,9 @@ class AgentRunner:
                                     await run_input_guardrails(
                                         starting_agent,
                                         sequential_guardrails,
-                                        copy_input_items(original_input),
+                                        prepare_initial_guardrail_input(
+                                            original_input, run_config, streamed=False
+                                        ),
                                         context_wrapper,
                                         input_guardrail_results,
                                     )
@@ -1881,7 +1886,9 @@ class AgentRunner:
                                     run_input_guardrails(
                                         starting_agent,
                                         parallel_guardrails,
-                                        copy_input_items(original_input),
+                                        prepare_initial_guardrail_input(
+                                            original_input, run_config, streamed=False
+                                        ),
                                         context_wrapper,
                                         input_guardrail_results,
                                     )

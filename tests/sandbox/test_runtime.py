@@ -912,7 +912,7 @@ def _tripwire_input_guardrail(
     _agent: Agent[Any],
     _input: str | list[TResponseInputItem],
 ) -> GuardrailFunctionOutput:
-    return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+    return GuardrailFunctionOutput(output_info=_input, tripwire_triggered=True)
 
 
 def _get_reasoning_item() -> ResponseReasoningItem:
@@ -2012,11 +2012,14 @@ async def test_runner_streamed_guardrail_trip_blocks_runner_owned_sandbox_creati
         ],
     )
 
-    with pytest.raises(InputGuardrailTripwireTriggered):
-        result = Runner.run_streamed(agent, "hello", run_config=_sandbox_run_config(client))
+    config = _sandbox_run_config(client)
+    config.input_guardrail_input_format = "preserve"
+    with pytest.raises(InputGuardrailTripwireTriggered) as exc:
+        result = Runner.run_streamed(agent, "hello", run_config=config)
         async for _ in result.stream_events():
             pass
 
+    assert exc.value.guardrail_result.output.output_info == "hello"
     assert client.create_kwargs is None
     assert session.start_calls == 0
     assert session.stop_calls == 0
@@ -2099,9 +2102,12 @@ async def test_runner_guardrail_trip_blocks_runner_owned_sandbox_creation() -> N
         ],
     )
 
-    with pytest.raises(InputGuardrailTripwireTriggered):
-        await Runner.run(agent, "hello", run_config=_sandbox_run_config(client))
+    config = _sandbox_run_config(client)
+    config.input_guardrail_input_format = "input_items"
+    with pytest.raises(InputGuardrailTripwireTriggered) as exc:
+        await Runner.run(agent, "hello", run_config=config)
 
+    assert exc.value.guardrail_result.output.output_info == [{"role": "user", "content": "hello"}]
     assert client.create_kwargs is None
     assert session.start_calls == 0
     assert session.stop_calls == 0

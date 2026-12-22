@@ -156,6 +156,7 @@ from .items import (
     ensure_input_item_format,
     ensure_nested_history_run_item_occurrence_key,
     normalize_resumed_input,
+    prepare_initial_guardrail_input,
     prepare_model_input_items,
     reconcile_nested_history_owned_input_after_rewrite,
     run_items_to_input_items,
@@ -1476,7 +1477,7 @@ async def start_streaming(
                 await run_input_guardrails_with_queue(
                     starting_agent,
                     sequential_guardrails,
-                    ItemHelpers.input_to_new_input_list(prepared_turn_input),
+                    prepare_initial_guardrail_input(prepared_turn_input, run_config, streamed=True),
                     context_wrapper,
                     streamed_result,
                     None,
@@ -2003,7 +2004,9 @@ async def start_streaming(
                     await run_input_guardrails_with_queue(
                         starting_agent,
                         sequential_guardrails,
-                        ItemHelpers.input_to_new_input_list(prepared_turn_input),
+                        prepare_initial_guardrail_input(
+                            prepared_turn_input, run_config, streamed=True
+                        ),
                         context_wrapper,
                         streamed_result,
                         current_span,
@@ -2032,7 +2035,9 @@ async def start_streaming(
                         run_input_guardrails_with_queue(
                             starting_agent,
                             parallel_guardrails,
-                            ItemHelpers.input_to_new_input_list(prepared_turn_input),
+                            prepare_initial_guardrail_input(
+                                prepared_turn_input, run_config, streamed=True
+                            ),
                             context_wrapper,
                             streamed_result,
                             current_span,
