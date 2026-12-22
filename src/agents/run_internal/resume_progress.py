@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from .._tool_identity import get_tool_approval_item_call_id
 from .._tool_invocation import tool_output_identity
 from ..agent_tool_state import (
+    _AgentToolInvocation,
     _AgentToolResumeCheckpoint,
     _IssuedApproval,
     _retire_agent_tool_resume,
-    get_agent_tool_state_scope,
     peek_agent_tool_run_result,
     record_agent_tool_run_result,
 )
@@ -22,11 +22,9 @@ from ..exceptions import _detach_data_redacted_error_traceback
 from ..items import HandoffOutputItem, RunItem, ToolApprovalItem, ToolCallOutputItem
 from ..result import RunResult, RunResultStreaming
 from ..run_state import RunState
-from ..tool_context import ToolContext
 from ._asyncio_progress import follow_tool_progress, wait_for_owned_tasks
 from .run_cancellation import (
     _current_owner,
-    _Delegation,
     _finish_after_cancellation,
     _in_run_scope,
     _Owner,
@@ -224,7 +222,7 @@ async def _join_owned_work(
             delegation.parked = result
         if (progress := owner.resume) is not None:
             owner.resume = None
-            progress.finish(delegation.context if delegation is not None else None, result)
+            progress.finish(delegation, result)
 
 
 async def _begin_ordinary_turn(state: RunState | None) -> bool:
@@ -251,7 +249,7 @@ class _ResumePlan:
         self.checkpoint_checks: Callable[[RunState, ProcessedResponse], bool] | None = None
         self.local_requests: dict[str, ToolApprovalItem] = {}
         self._from_child: dict[str, set[ToolApprovalItem]] = {}
-        self.delegations: list[_Delegation] = []
+        self.delegations: list[_AgentToolInvocation] = []
 
     def retain_server_items(self, skipped: set[int]) -> None:
         # Keep the same validated prefix that the tool batch will return.
@@ -305,8 +303,8 @@ class _ResumePlan:
         context = self._state._context
         missing = unusable = False
         for child in self.delegations:
-            call = child.context.tool_call
-            if call is None or scope != get_agent_tool_state_scope(child.context):
+            call = child.call
+            if call is None or scope != child.scope_id:
                 continue
             invocation = (
                 context._tool_invocations.get(call.call_id) if context is not None else None
@@ -426,7 +424,7 @@ class _ResumeProgress:
         }
 
     def finish(
-        self, delegation: ToolContext | None, result: RunResult | RunResultStreaming | None
+        self, delegation: _AgentToolInvocation | None, result: RunResult | RunResultStreaming | None
     ) -> None:
         # The owner has now joined every producer, including those stopped at cutoff.
         # A delivered stream already shares its state with the new approval checkpoint.

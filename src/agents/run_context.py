@@ -5,7 +5,7 @@ import json
 import weakref
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from typing import TYPE_CHECKING, Annotated, Any, Generic
 from uuid import uuid4
 
@@ -16,6 +16,7 @@ from pydantic import (
     TypeAdapter,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import PydanticSerializationUnexpectedValue, core_schema
 from typing_extensions import Self, TypeVar
 
@@ -40,6 +41,7 @@ from ._tool_invocation import (
     tool_output_identity,
 )
 from .exceptions import ModelBehaviorError, UserError
+from .run_internal.issued_calls import DispatchOrigin, dispatch_origin
 from .run_internal.run_cancellation import _tool_dispatch
 from .usage import Usage
 
@@ -1729,21 +1731,35 @@ class RunContextWrapper(Generic[TContext]):
             self._approvals[key] = self._restore_approval_record(decision)
 
     def _fork_with_tool_input(self, tool_input: Any) -> RunContextWrapper[TContext]:
-        """Create a child context that shares approvals and usage with tool input set."""
-        fork = RunContextWrapper(context=self.context)
-        fork.usage = self.usage
-        self._share_tool_state_with(fork)
-        fork.turn_input = self.turn_input
+        fork = self._fork_without_tool_input()
         fork.tool_input = tool_input
         return fork
 
     def _fork_without_tool_input(self) -> RunContextWrapper[TContext]:
         """Create a child context that shares approvals and usage without tool input."""
-        fork = RunContextWrapper(context=self.context)
+        if origin := dispatch_origin(self):
+            fork: RunContextWrapper[TContext] = _IssuedRunContext(
+                context=self.context, _sdk_dispatch_origin=origin
+            )
+        else:
+            fork = RunContextWrapper(context=self.context)
         fork.usage = self.usage
         self._share_tool_state_with(fork)
         fork.turn_input = self.turn_input
         return fork
+
+
+@dataclass(eq=False, init=False)
+class _IssuedRunContext(RunContextWrapper[TContext]):
+    """Keep the issuer across dataclasses.replace without adding a serialized field."""
+
+    _sdk_dispatch_origin: InitVar[SkipJsonSchema[object]] = field(default=None, kw_only=True)
+
+    def __init__(self, *args: Any, _sdk_dispatch_origin: object = None, **kwargs: Any) -> None:
+        # On the full SDK tool view this calls ToolContext's native constructor.
+        super().__init__(*args, **kwargs)
+        if isinstance(_sdk_dispatch_origin, DispatchOrigin):
+            _sdk_dispatch_origin.attach(self)
 
 
 @dataclass(eq=False)

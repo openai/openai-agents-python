@@ -708,6 +708,42 @@ class TestRunState:
         assert isinstance(new_state._context.context, SampleContext)
         assert new_state._context.context.value == "hello"
 
+    @pytest.mark.parametrize("deserializer", [False, True])
+    async def test_clerk_can_use_issued_context_to_retrieve_invoice(
+        self, deserializer: bool
+    ) -> None:
+        @function_tool(needs_approval=True)
+        def deliver(ctx: RunContextWrapper[str]) -> str:
+            return f"Invoice #215 for {ctx.context}"
+
+        archive = Agent(
+            name="Archive",
+            model=ScriptedModel([[get_function_tool_call("deliver")]]),
+            tools=[deliver],
+            tool_use_behavior="stop_on_first_tool",
+        )
+        saved = (await Runner.run(archive, "File", context="Archive")).to_state().to_string()
+
+        async def retrieve(view: RunContextWrapper[Any], _args: str) -> str:
+            copy = replace(view)
+            if deserializer:
+                state = await RunState.from_string(
+                    archive, saved, context_deserializer=lambda _: copy
+                )
+            else:
+                state = await RunState.from_string(archive, saved, context_override=copy)
+            state.approve(state.get_interruptions()[0])
+            return (await Runner.run(archive, state)).final_output_as(str)
+
+        clerk = Agent(
+            name="Clerk",
+            model=ScriptedModel([[get_function_tool_call("retrieve")]]),
+            tools=[FunctionTool("retrieve", "Get invoice", {"type": "object"}, retrieve)],
+            tool_use_behavior="stop_on_first_tool",
+        )
+        result = await Runner.run(clerk, "Retrieve", context="North shop")
+        assert result.final_output == "Invoice #215 for North shop"
+
     def test_to_json_with_context_serializer_records_metadata(self):
         """Ensure context_serializer output is stored with metadata."""
 

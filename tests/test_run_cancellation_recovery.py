@@ -36,6 +36,7 @@ from agents.result import RunResultBase
 from agents.run_config import ToolExecutionConfig
 from agents.run_internal.run_cancellation import _run_with_cancellation
 from agents.testing import ScriptedModel, assistant_message, function_call
+from agents.tool_context import ToolContext
 from agents.tool_guardrails import ToolGuardrailFunctionOutput
 
 from .test_computer_tool_lifecycle import FakeComputer
@@ -1233,7 +1234,11 @@ async def test_a_timeout_after_payment_reports_what_the_customer_should_do(
 
 
 @pytest.mark.asyncio
-async def test_first_child_approval_survives_a_cancelled_stream_reporter() -> None:
+@pytest.mark.parametrize("redact", [False, True], ids=["full-call", "redacted-during-delivery"])
+async def test_first_child_approval_survives_a_cancelled_stream_reporter(
+    redact: bool,
+) -> None:
+    issued: ToolContext[Any] | None = None
     released = asyncio.Event()
     actions: list[str] = []
 
@@ -1244,6 +1249,9 @@ async def test_first_child_approval_survives_a_cancelled_stream_reporter() -> No
 
     async def report(event: Any) -> None:
         if not actions:
+            if redact:
+                assert issued is not None
+                issued.tool_call = None
             await released.wait()
             actions.append("offline")
             raise asyncio.CancelledError
@@ -1254,6 +1262,15 @@ async def test_first_child_approval_survives_a_cancelled_stream_reporter() -> No
     ask = desk.as_tool(
         "ask", "Ask.", needs_approval=True, on_stream=report, failure_error_function=None
     )
+    if redact:
+        invoke = ask.on_invoke_tool
+
+        async def forward(ctx: ToolContext[Any], arguments: str) -> Any:
+            nonlocal issued
+            issued = ctx
+            return await invoke(ctx, arguments)
+
+        ask.on_invoke_tool = forward
     parent = Agent(
         name="parent",
         tools=[ask],
