@@ -140,10 +140,11 @@ class WorkspaceJsonlSink(EventSink):
 
     This sink reads and replaces the outbox through the session's file APIs.
     With a finite `max_bytes`, SDK backends limit acquisition from the source.
-    Legacy custom backends use their existing `read()` API; data acquired inside that method
-    is outside this sink's size limit. Backends own read deadlines and cleanup;
-    this sink does not impose an additional timeout. Workspace logs are
-    workload-modifiable and are not authoritative audit records. Use
+    Legacy custom backends use their existing `read()` API. Data acquired inside that method
+    is outside this sink's size limit. Backends own read deadlines and cleanup.
+    When E2B pauses on exit with auto-resume enabled, cleanup can cancel pending background
+    delivery after `cleanup_s` seconds, clearing the buffer and permanently disabling the sink.
+    Workspace logs are workload-modifiable and are not authoritative audit records. Use
     `JsonlOutboxSink` or `HttpProxySink` for storage outside the workspace.
     """
 
@@ -252,15 +253,20 @@ class WorkspaceJsonlSink(EventSink):
 
         relpath = self._resolved_workspace_relpath or self.workspace_relpath
         existing = await self._read_existing_outbox(relpath)
+        if self._disabled:
+            return
         pending = bytes(self._buf)
         if self.max_bytes is not None and len(existing) + len(pending) > self.max_bytes:
             self._stop_at_limit()
         await self._session.write(relpath, io.BytesIO(existing + pending))
         self._buf.clear()
 
-    def _stop_at_limit(self) -> NoReturn:
+    def _disable(self) -> None:
         self._disabled = True
         self._buf.clear()
+
+    def _stop_at_limit(self) -> NoReturn:
+        self._disable()
         raise RuntimeError(
             f"WorkspaceJsonlSink exceeded max_bytes={self.max_bytes}; delivery stopped. "
             "Use a new outbox and sink, or JsonlOutboxSink/HttpProxySink."
@@ -289,7 +295,7 @@ class WorkspaceJsonlSink(EventSink):
     async def handle(self, event: SandboxSessionEvent) -> None:
         # If unbound (e.g., audit event emission used without a SandboxSession wrapper),
         # no-op.
-        if self._session is None:
+        if self._session is None or self._disabled:
             return
 
         async with self._lock:
@@ -298,7 +304,7 @@ class WorkspaceJsonlSink(EventSink):
             if not self._buffer_event(event):
                 return
 
-            if not await self._can_flush_to_workspace():
+            if not await self._can_flush_to_workspace() or self._disabled:
                 return
 
             await self._flush_buffer()

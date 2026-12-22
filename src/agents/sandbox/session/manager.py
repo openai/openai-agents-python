@@ -37,17 +37,28 @@ class Instrumentation:
         self.payload_policy_by_op = dict(payload_policy_by_op or {})
         self._tasks: set[asyncio.Task[None]] = set()
         self._delivery_id = object()
-        self._workspace_tasks: dict[asyncio.Task[None], uuid.UUID] = {}
+        self._workspace_tasks: dict[asyncio.Task[None], tuple[uuid.UUID, WorkspaceJsonlSink]] = {}
 
     def _in_sink_delivery(self) -> bool:
         return _sink_delivery.get() is self._delivery_id
 
-    def _pending_workspace_writes(self, session_id: uuid.UUID) -> list[asyncio.Future[None]]:
+    def _pending_workspace_writes(self, session_id: uuid.UUID) -> list[asyncio.Task[None]]:
         return [
             task
-            for task, owner in self._workspace_tasks.items()
-            if owner == session_id and not task.done() and task is not asyncio.current_task()
+            for task, (owner, _) in self._workspace_tasks.items()
+            if owner == session_id
+            and task in self._tasks
+            and not task.done()
+            and task is not asyncio.current_task()
         ]
+
+    def _cancel_workspace_writes(self, tasks: Sequence[asyncio.Task[None]]) -> None:
+        for task in tasks:
+            _, sink = self._workspace_tasks[task]
+            # A delayed read must not start a new write after the sandbox is paused.
+            sink._disable()
+            self._tasks.discard(task)
+            task.cancel()
 
     def _track_delivery(
         self, task: asyncio.Task[None], sink: EventSink, event: SandboxSessionEvent
@@ -57,7 +68,7 @@ class Instrumentation:
         # Application callbacks can wait for later events. Only the SDK workspace sink
         # has a delivery lifecycle independent of shutdown notifications.
         if isinstance(sink, WorkspaceJsonlSink):
-            self._workspace_tasks[task] = event.session_id
+            self._workspace_tasks[task] = (event.session_id, sink)
             task.add_done_callback(self._workspace_tasks.pop)
 
     @property

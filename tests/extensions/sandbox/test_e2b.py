@@ -2523,6 +2523,7 @@ async def _create_e2b_session(
     snapshot: LocalSnapshotSpec | None = None,
     manifest: Manifest | None = None,
     instrumentation: Instrumentation | None = None,
+    cleanup_s: float | None = None,
 ) -> tuple[E2BSandboxClient, SandboxSession]:
     # The fake provider exposes remote lifecycle calls and live PTYs behind the public client.
     class Factory:
@@ -2537,6 +2538,7 @@ async def _create_e2b_session(
             sandbox_type="e2b",
             pause_on_exit=pause_on_exit,
             workspace_persistence=workspace_persistence,
+            timeouts={"cleanup_s": cleanup_s} if cleanup_s is not None else None,
         ),
         snapshot=snapshot,
         manifest=manifest,
@@ -3058,6 +3060,47 @@ async def test_e2b_delete_after_shutdown_does_not_pause_again(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["wrapper", "bound-session", "runner"])
+async def test_e2b_pre_stop_hook_rejects_direct_shutdown_before_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entry: str
+) -> None:
+    sandbox = _FakeE2BSandbox()
+    bound: list[BaseSandboxSession] = []
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "finish":
+            bound.append(inner)
+
+    _, session = await _create_e2b_session(
+        monkeypatch,
+        sandbox,
+        snapshot=LocalSnapshotSpec(base_path=tmp_path),
+        instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
+    )
+    await session.start()
+    target = bound[0] if entry == "bound-session" else session
+
+    async def flush() -> None:
+        with pytest.raises(RuntimeError, match="pre-stop"):
+            await target.shutdown()
+        assert sandbox.kill_calls == 0
+        sandbox.commands.next_result = _FakeE2BResult(
+            stdout=base64.b64encode(_tar_bytes()).decode()
+        )
+
+    target.register_pre_stop_hook(flush)
+    if entry == "runner":
+        # Runner-owned sessions execute hooks separately from stop and shutdown.
+        await asyncio.wait_for(target.run_pre_stop_hooks(), timeout=5)
+        await target.stop()
+        await target.shutdown()
+    else:
+        await asyncio.wait_for(target.aclose(), timeout=5)
+    assert await session.state.snapshot.restorable()
+    assert sandbox.kill_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_e2b_pre_stop_hook_rejects_child_cleanup_while_independent_delete_waits(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -3356,6 +3399,101 @@ async def test_e2b_queued_delete_releases_workspace_reactivated_during_close(
     assert sandbox.paused
     await client.delete(session)
     assert (sandbox.pause_calls, sandbox.kill_calls) == (2, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phase", ["close", "delete", "shutdown-finish", "failed-hook", "failed-snapshot"]
+)
+async def test_e2b_cleanup_bounds_stalled_workspace_delivery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    stop_finished = asyncio.Event()
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.op == "stop" and event.phase == "finish":
+            stop_finished.set()
+
+    instrumentation = Instrumentation(sinks=[WorkspaceJsonlSink(), CallbackSink(observe)])
+    client, session = await _create_e2b_session(
+        monkeypatch,
+        sandbox,
+        pause_on_exit=True,
+        instrumentation=instrumentation,
+        cleanup_s=1,
+        snapshot=LocalSnapshotSpec(base_path=tmp_path) if phase == "failed-snapshot" else None,
+    )
+    await session.start()
+    await instrumentation.flush()
+    after_pause = phase in ("shutdown-finish", "failed-hook")
+    if phase == "failed-hook":
+        session.register_pre_stop_hook(session.shutdown)
+    reading = asyncio.Event()
+    cancelled = asyncio.Event()
+    resume = asyncio.Event()
+    finished = asyncio.Event()
+    writes: list[str] = []
+
+    async def read(path: str, format: str = "bytes") -> bytes:
+        if after_pause and not sandbox.pause_calls:
+            return b""
+        # Model a provider that takes longer than the cleanup budget to unwind cancellation.
+        reading.set()
+        try:
+            await resume.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await resume.wait()
+        finally:
+            finished.set()
+        return b""
+
+    async def write(path: str, data: bytes, request_timeout: float | None = None) -> None:
+        if reading.is_set():
+            writes.append(path)
+
+    monkeypatch.setattr(sandbox.files, "read", read)
+    monkeypatch.setattr(sandbox.files, "write", write)
+    if not after_pause:
+        await session.running()
+        await asyncio.wait_for(reading.wait(), timeout=5)
+    if phase == "failed-snapshot":
+        sandbox.commands.next_result = _FakeE2BResult(exit_code=1, stderr="snapshot failed")
+    cleanup = (
+        asyncio.create_task(client.delete(session))
+        if phase == "delete"
+        else asyncio.create_task(session.aclose())
+    )
+    try:
+        if phase == "failed-snapshot":
+            await asyncio.wait_for(stop_finished.wait(), timeout=5)
+            # Wait for close to release the lock, then enqueue more logs during its final wait.
+            await asyncio.wait_for(session.run_pre_stop_hooks(), timeout=5)
+            await session.running()
+        # A timeout must let the test unblock the outbox before waiting for cleanup to settle.
+        _, pending = await asyncio.wait({cleanup}, timeout=4)
+        assert not pending
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
+        assert sandbox.paused is (phase != "failed-snapshot")
+        assert not finished.is_set()
+    finally:
+        resume.set()
+        if phase == "failed-hook":
+            with pytest.raises(RuntimeError, match="pre-stop"):
+                await asyncio.wait_for(cleanup, timeout=5)
+        elif phase == "failed-snapshot":
+            with pytest.raises(WorkspaceArchiveReadError):
+                await asyncio.wait_for(cleanup, timeout=5)
+        else:
+            await asyncio.wait_for(cleanup, timeout=5)
+        await asyncio.wait_for(finished.wait(), timeout=5)
+        await asyncio.wait_for(instrumentation.flush(), timeout=5)
+    await client.delete(session)
+    assert not writes
+    assert sandbox.paused
+    assert sandbox.pause_calls == (2 if after_pause else 1)
+    assert sandbox.kill_calls == 0
 
 
 @pytest.mark.asyncio

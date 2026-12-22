@@ -785,7 +785,9 @@ class _E2BCloseLock(asyncio.Lock):
     def check_shutdown(self) -> None:
         # Waiting here can deadlock the callback, and releasing now would skip persistence.
         if self.in_cleanup("stop"):
-            raise RuntimeError("Cannot shut down the E2B session from a stop start callback.")
+            raise RuntimeError(
+                "Cannot shut down during E2B cleanup from a pre-stop hook or stop start callback."
+            )
 
     def owns_close(self, *, shutdown: bool = False) -> bool:
         return self.owner is asyncio.current_task() or (shutdown and self.in_cleanup())
@@ -856,7 +858,9 @@ class E2BSandboxSession(BaseSandboxSession):
         self.state = state
         self._sandbox = _as_sandbox_api(sandbox)
         self._instrumentation: Instrumentation | None = None
-        self._pending_io: dict[asyncio.Future[None], _E2BSandboxAPI] = {}
+        self._pending_io: dict[
+            asyncio.Future[None], tuple[_E2BSandboxAPI, asyncio.Task[object] | None]
+        ] = {}
         self._lifecycle_lock = asyncio.Lock()
         self._close_lock = _E2BCloseLock(self._lifecycle_lock)
         self._aclose_lock = self._close_lock
@@ -939,15 +943,19 @@ class E2BSandboxSession(BaseSandboxSession):
         done: asyncio.Future[None] | None = None
         if self.state.pause_on_exit and self._can_auto_resume():
             done = asyncio.get_running_loop().create_future()
-            self._pending_io[done] = sandbox
+            self._pending_io[done] = (sandbox, asyncio.current_task())
         try:
-            return await operation(sandbox, *args, **kwargs)
+            result = await operation(sandbox, *args, **kwargs)
+            if done is not None and done.done():
+                # A timed-out delivery must not continue even if the provider ignored cancellation.
+                raise asyncio.CancelledError
+            return result
         finally:
-            if done is not None:
+            if done is not None and not done.done():
                 self._pending_io.pop(done)
                 done.set_result(None)
-            if self._sandbox is sandbox and self._release_action == "pause":
-                self._invalidate_pause()
+                if self._sandbox is sandbox and self._release_action == "pause":
+                    self._invalidate_pause()
 
     async def _resolved_envs(self) -> dict[str, str]:
         manifest_envs = await self.state.manifest.environment.resolve()
@@ -1074,6 +1082,10 @@ class E2BSandboxSession(BaseSandboxSession):
         self._close_lock.check_recursive_close("aclose")
         await super().aclose()
 
+    async def run_pre_stop_hooks(self) -> None:
+        async with self._close_lock.cleanup_scope("stop"):
+            await super().run_pre_stop_hooks()
+
     async def stop(self) -> None:
         # Repeating snapshot commands after a successful pause can wake the sandbox again.
         target = self._close_lock.target()
@@ -1091,11 +1103,31 @@ class E2BSandboxSession(BaseSandboxSession):
         self._close_lock.check_shutdown()
         await self._shutdown(deleting=False)
 
+    def _pending_workspace_writes(self) -> list[asyncio.Task[None]]:
+        if (
+            self._instrumentation is None
+            or not self.state.pause_on_exit
+            or not self._can_auto_resume()
+        ):
+            return []
+        return self._instrumentation._pending_workspace_writes(self.state.session_id)
+
+    def _cancel_workspace_writes(self, writes: list[asyncio.Task[None]]) -> None:
+        if self._instrumentation is None:
+            return
+        self._instrumentation._cancel_workspace_writes(writes)
+        # Do not join the same stalled requests again through the deletion I/O barrier.
+        expired = set(writes)
+        for done, (_, task) in list(self._pending_io.items()):
+            if task in expired:
+                self._pending_io.pop(done)
+                done.set_result(None)
+
     @redact_mount_error_data
     async def _shutdown(self, *, deleting: bool) -> None:
         close_lock = self._close_lock
         target = close_lock.target(shutdown=not deleting)
-        instrumentation = self._instrumentation
+        deadline: float | None = None
         while True:
             owns_close = close_lock.owns_close(shutdown=not deleting)
             active_close = close_lock if close_lock.locked() and not owns_close else None
@@ -1113,15 +1145,23 @@ class E2BSandboxSession(BaseSandboxSession):
                     if not self._owns_target(target):
                         return
                 pending: list[asyncio.Future[None]] = []
-                if self.state.pause_on_exit and self._can_auto_resume():
-                    if instrumentation is not None:
-                        pending = instrumentation._pending_workspace_writes(self.state.session_id)
-                    if deleting:
-                        pending.extend(
-                            done
-                            for done, handle in self._pending_io.items()
-                            if handle is self._sandbox
-                        )
+                timeout: float | None = None
+                writes = self._pending_workspace_writes()
+                if writes:
+                    now = asyncio.get_running_loop().time()
+                    if deadline is None:
+                        deadline = now + self.state.timeouts.cleanup_s
+                    if now < deadline:
+                        pending.extend(writes)
+                        timeout = deadline - now
+                    else:
+                        self._cancel_workspace_writes(writes)
+                if deleting and not pending:
+                    pending.extend(
+                        done
+                        for done, (handle, _) in self._pending_io.items()
+                        if handle is self._sandbox
+                    )
                 if not pending:
                     if self._release_action is not None:
                         if deleting and self._release_action == "pause":
@@ -1134,7 +1174,7 @@ class E2BSandboxSession(BaseSandboxSession):
                         continue
                     return
             # Wait outside the locks without propagating cancellation to the sink.
-            await asyncio.wait(pending)
+            await asyncio.wait(pending, timeout=timeout)
 
     async def _release_sandbox(self, sandbox: _E2BSandboxAPI, *, deleting: bool) -> bool:
         sandbox_id = self.state.sandbox_id
@@ -2133,14 +2173,30 @@ class _E2BSandboxSessionWrapper(SandboxSession):
     async def aclose(self) -> None:
         # Keep the provider and dependency cleanup together, but let delete retry an
         # interrupted pause even if a background observer is still waiting for finish.
-        lock = cast(E2BSandboxSession, self._inner)._close_lock
+        inner = cast(E2BSandboxSession, self._inner)
+        lock = inner._close_lock
         lock.check_recursive_close("aclose")
         await lock.acquire()
         try:
             await BaseSandboxSession._aclose_impl(self)
         finally:
             lock.release()
+            # Recheck logs queued during the wait before flush takes its own snapshot.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + inner.state.timeouts.cleanup_s
+            while writes := inner._pending_workspace_writes():
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    inner._cancel_workspace_writes(writes)
+                    break
+                await asyncio.wait(writes, timeout=remaining)
             await self._instrumentation.flush()
+
+    async def run_pre_stop_hooks(self) -> None:
+        # The runner can invoke hooks separately from aclose().
+        lock = cast(E2BSandboxSession, self._inner)._close_lock
+        async with lock.cleanup_scope("stop"):
+            await super().run_pre_stop_hooks()
 
     async def stop(self) -> None:
         lock = cast(E2BSandboxSession, self._inner)._close_lock
@@ -2168,6 +2224,9 @@ class _E2BSandboxSessionWrapper(SandboxSession):
             return
         async with lock.cleanup_scope("shutdown"):
             await super().shutdown()
+            # Settle shutdown-finish logging before aclose can propagate an earlier hook failure.
+            if inner._pending_workspace_writes():
+                await inner.shutdown()
 
 
 class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
