@@ -4,7 +4,7 @@ import asyncio
 import logging
 import sys
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextvars import ContextVar
 
 from ...logger import log_model_and_tool_action_error, log_tool_action_error
@@ -42,11 +42,14 @@ class Instrumentation:
     def _in_sink_delivery(self) -> bool:
         return _sink_delivery.get() is self._delivery_id
 
-    def _pending_workspace_writes(self, session_id: uuid.UUID) -> list[asyncio.Task[None]]:
+    def _pending_workspace_writes(
+        self, session_id: uuid.UUID, *, active_requests: Collection[asyncio.Task[object] | None]
+    ) -> list[asyncio.Task[None]]:
+        # A shared sink can contact a different workspace from the one that emitted the event.
         return [
             task
             for task, (owner, _) in self._workspace_tasks.items()
-            if owner == session_id
+            if (owner == session_id or task in active_requests)
             and task in self._tasks
             and not task.done()
             and task is not asyncio.current_task()

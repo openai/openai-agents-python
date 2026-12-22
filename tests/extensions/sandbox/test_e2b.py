@@ -10,6 +10,7 @@ import shlex
 import sys
 import tarfile
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -41,6 +42,7 @@ from agents.sandbox.entries import (
     Dir,
     File,
     InContainerMountStrategy,
+    LocalDir,
     Mount,
     MountpointMountPattern,
     RcloneMountPattern,
@@ -1490,6 +1492,55 @@ async def test_e2b_resume_reuses_live_kill_timeout_sandbox(
 
 
 @pytest.mark.asyncio
+async def test_e2b_overlapping_resumes_release_their_own_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = _FakeE2BSandbox()
+    replacement = _FakeE2BSandbox()
+    replacement.sandbox_id = "sb-replacement"
+    client, original = await _create_e2b_session(monkeypatch, sandbox, pause_on_exit=True)
+    await original.start()
+    saved = client.deserialize_session_state(client.serialize_session_state(original.state))
+    creating = asyncio.Event()
+    connecting = asyncio.Event()
+    release = asyncio.Event()
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            if not creating.is_set():
+                raise RuntimeError("transient connect failure")
+            assert sandbox_id == sandbox.sandbox_id
+            connecting.set()
+            await release.wait()
+            return sandbox
+
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            # Publish the fallback while a second connection to the original is in flight.
+            creating.set()
+            await connecting.wait()
+            return replacement
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    fallback = asyncio.create_task(client.resume(saved))
+    await asyncio.wait_for(creating.wait(), timeout=5)
+    reconnect = asyncio.create_task(client.resume(saved))
+    try:
+        created = await asyncio.wait_for(fallback, timeout=5)
+    finally:
+        release.set()
+    connected = await asyncio.wait_for(reconnect, timeout=5)
+    for session in (created, connected, original, created, connected):
+        await asyncio.wait_for(client.delete(session), timeout=5)
+    assert (replacement.pause_calls, sandbox.pause_calls) == (1, 1)
+    assert isinstance(created.state, E2BSandboxSessionState)
+    assert isinstance(connected.state, E2BSandboxSessionState)
+    assert created.state.sandbox_id == replacement.sandbox_id
+    assert connected.state.sandbox_id == sandbox.sandbox_id
+
+
+@pytest.mark.asyncio
 async def test_e2b_resume_recreates_dead_kill_timeout_sandbox_and_preserves_mcp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2922,6 +2973,32 @@ async def test_e2b_background_start_callback_can_wait_for_shutdown(
 
 
 @pytest.mark.asyncio
+async def test_e2b_failed_start_event_preserves_seed_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fail_start(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "start":
+            raise RuntimeError("Start sink failed")
+
+    sandbox = _FakeE2BSandbox()
+    client, session = await _create_e2b_session(
+        monkeypatch,
+        sandbox,
+        snapshot=LocalSnapshotSpec(base_path=tmp_path),
+        instrumentation=Instrumentation(sinks=[CallbackSink(fail_start)]),
+    )
+    seed = _tar_bytes()
+    await session.state.snapshot.persist(io.BytesIO(seed))
+    with pytest.raises(RuntimeError, match="sandbox event sink failed"):
+        await session.start()
+    await session.aclose()
+    await client.delete(session)
+    with await session.state.snapshot.restore() as archive:
+        assert archive.read() == seed
+    assert sandbox.kill_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_e2b_failed_start_callback_can_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
     killing = asyncio.Event()
     deleting = asyncio.Event()
@@ -3251,6 +3328,49 @@ class _AutoResumingSandbox(_FakeE2BSandbox):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX execute bits.")
+async def test_e2b_delete_waits_for_executable_upload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    client, session = await _create_e2b_session(monkeypatch, sandbox, pause_on_exit=True)
+    await session.start()
+    source = tmp_path / "bin"
+    source.mkdir()
+    executable = source / "run"
+    executable.write_bytes(b"x" * 65537)
+    executable.chmod(0o700)
+    sending = asyncio.Event()
+    deleting = asyncio.Event()
+
+    class Upload(_FakeE2BAsyncCommandHandle):
+        # Each stdin request can wake the provider, including the one after deletion starts.
+        async def send_stdin(self, data: bytes) -> None:
+            sandbox.paused = False
+            sending.set()
+            await deleting.wait()
+
+    async def delete() -> None:
+        await sending.wait()
+        deleting.set()
+        await client.delete(session)
+
+    upload = Upload()
+    sandbox.commands.next_async_command_handle = upload
+    await asyncio.wait_for(
+        asyncio.gather(
+            LocalDir(src=source).apply(session, Path("bin"), tmp_path, user="sandbox-user"),
+            delete(),
+        ),
+        timeout=5,
+    )
+    assert upload.exit_code == 0
+    assert sandbox.paused
+    await client.delete(session)
+    assert (sandbox.pause_calls, sandbox.kill_calls) == (1, 0)
+
+
+@pytest.mark.asyncio
 async def test_e2b_stop_finish_child_cannot_pause_a_restarted_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3439,14 +3559,17 @@ async def test_e2b_cleanup_bounds_stalled_workspace_delivery(
         if after_pause and not sandbox.pause_calls:
             return b""
         # Model a provider that takes longer than the cleanup budget to unwind cancellation.
+        task = asyncio.current_task()
+        assert task is not None
+        task.add_done_callback(lambda _: finished.set())
         reading.set()
         try:
             await resume.wait()
         except asyncio.CancelledError:
             cancelled.set()
             await resume.wait()
-        finally:
-            finished.set()
+        # Even a read that returns after cancellation can wake the workspace.
+        sandbox.paused = False
         return b""
 
     async def write(path: str, data: bytes, request_timeout: float | None = None) -> None:
@@ -3476,6 +3599,8 @@ async def test_e2b_cleanup_bounds_stalled_workspace_delivery(
         assert not pending
         await asyncio.wait_for(cancelled.wait(), timeout=2)
         assert sandbox.paused is (phase != "failed-snapshot")
+        pauses_before_return = 2 if after_pause else int(phase != "failed-snapshot")
+        assert sandbox.pause_calls == pauses_before_return
         assert not finished.is_set()
     finally:
         resume.set()
@@ -3492,7 +3617,316 @@ async def test_e2b_cleanup_bounds_stalled_workspace_delivery(
     await client.delete(session)
     assert not writes
     assert sandbox.paused
-    assert sandbox.pause_calls == (2 if after_pause else 1)
+    assert sandbox.pause_calls == pauses_before_return + 1
+    assert sandbox.kill_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "order", ["current-close", "original-close", "restart", "replacement", "other-emitter"]
+)
+async def test_e2b_reconnect_before_workspace_probe_expires(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    replacement = _AutoResumingSandbox()
+    replacement.sandbox_id = "sb-replacement"
+    instrumentation = Instrumentation(sinks=[WorkspaceJsonlSink()])
+    client, emitter = await _create_e2b_session(
+        monkeypatch,
+        replacement if order == "other-emitter" else sandbox,
+        pause_on_exit=True,
+        instrumentation=instrumentation,
+        cleanup_s=1,
+    )
+    await emitter.start()
+    await instrumentation.flush()
+    probing = asyncio.Event()
+    cancelled = asyncio.Event()
+    finish = asyncio.Event()
+    settled = asyncio.Event()
+    is_running = sandbox.is_running
+
+    async def probe(request_timeout: float | None = None) -> bool:
+        # Keep the original handle's request alive past the new owner's cleanup deadline.
+        task = asyncio.current_task()
+        assert task is not None
+        task.add_done_callback(lambda _: settled.set())
+        probing.set()
+        try:
+            await finish.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await finish.wait()
+        return await is_running(request_timeout)
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            if order == "replacement":
+                raise RuntimeError("connect failed")
+            handle = _FakeE2BSandbox()
+            handle.sandbox_id = sandbox_id
+            monkeypatch.setattr(handle, "pause", sandbox.pause)
+            monkeypatch.setattr(handle, "is_running", is_running)
+            return handle
+
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            return sandbox if order == "other-emitter" else replacement
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    session = emitter
+    if order == "other-emitter":
+        # A shared sink uses its most recent binding even for another session's events.
+        session = await client.create(
+            options=E2BSandboxClientOptions(
+                sandbox_type="e2b", pause_on_exit=True, timeouts={"cleanup_s": 1}
+            )
+        )
+        await session.start()
+        await instrumentation.flush()
+    saved = client.serialize_session_state(session.state)
+    monkeypatch.setattr(sandbox, "is_running", probe)
+    await emitter.exec("true", shell=False)
+    try:
+        await asyncio.wait_for(probing.wait(), timeout=5)
+        resumed = await client.resume(client.deserialize_session_state(saved))
+        if order != "other-emitter":
+            await resumed.start()
+        if order in ("original-close", "restart"):
+            # The old wrapper can expire the shared delivery while flushing its final events.
+            await asyncio.wait_for(session.aclose(), timeout=5)
+            await asyncio.wait_for(cancelled.wait(), timeout=2)
+            assert not sandbox.paused
+        if order == "other-emitter":
+            # Delete before startup emits any events with the destination's session ID.
+            await asyncio.wait_for(client.delete(resumed), timeout=5)
+        else:
+            await asyncio.wait_for(resumed.aclose(), timeout=5)
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
+        if order == "replacement":
+            assert replacement.paused
+            await asyncio.wait_for(client.delete(session), timeout=5)
+        assert sandbox.paused
+        if order == "restart":
+            await resumed.start()
+            assert await resumed.running()
+            assert not sandbox.paused
+    finally:
+        finish.set()
+        await asyncio.wait_for(settled.wait(), timeout=5)
+    assert sandbox.paused is (order != "restart")
+    assert sandbox.pause_calls == (1 if order == "restart" else 2)
+    await client.delete(resumed)
+    assert sandbox.paused
+    assert (sandbox.pause_calls, sandbox.kill_calls) == (2, 0)
+    if order == "replacement":
+        assert replacement.paused
+        assert replacement.pause_calls == 1
+    if order == "other-emitter":
+        assert not replacement.paused
+        assert await emitter.running()
+        await client.delete(emitter)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "probe_on_start, restart",
+    [
+        (True, "none"),
+        (False, "none"),
+        (False, "start"),
+        (False, "restart-delete"),
+        (False, "resume"),
+        (False, "resumed-delete"),
+        (False, "resumed-shutdown"),
+        (False, "cancel-flush"),
+        (False, "during-pause"),
+        (False, "failed-pause"),
+        (False, "retry"),
+        (False, "fallback"),
+    ],
+)
+async def test_e2b_late_workspace_probe_after_delete(
+    monkeypatch: pytest.MonkeyPatch, probe_on_start: bool, restart: str
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    instrumentation = Instrumentation(sinks=[WorkspaceJsonlSink()])
+    client, session = await _create_e2b_session(
+        monkeypatch, sandbox, pause_on_exit=True, instrumentation=instrumentation, cleanup_s=1
+    )
+    await session.start()
+    await instrumentation.flush()
+    saved = client.serialize_session_state(session.state)
+    probing = asyncio.Event()
+    cancelled = asyncio.Event()
+    resume = asyncio.Event()
+    settled = asyncio.Event()
+    is_running = sandbox.is_running
+    pausing = asyncio.Event()
+    finish_pause = asyncio.Event()
+    connecting = asyncio.Event()
+    fail_connect = asyncio.Event()
+    awake = asyncio.Event()
+    pause = sandbox.pause
+    overlap = restart in ("during-pause", "failed-pause")
+    fail_release = restart in ("failed-pause", "retry")
+
+    async def delayed_pause() -> None:
+        if overlap and sandbox.pause_calls == 1:
+            pausing.set()
+            await finish_pause.wait()
+        await pause()
+
+    # Separate handles address the same remote sandbox when connect succeeds.
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            if restart == "cancel-flush":
+                connecting.set()
+                await fail_connect.wait()
+            if restart in ("fallback", "cancel-flush"):
+                raise RuntimeError("connect failed")
+            if probe_on_start:
+                await is_running()
+                return sandbox
+            handle = _FakeE2BSandbox()
+            handle.sandbox_id = sandbox_id
+            monkeypatch.setattr(handle, "pause", pause)
+            await is_running()
+            return handle
+
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            replacement = _FakeE2BSandbox()
+            replacement.sandbox_id = "sb-replacement"
+            return replacement
+
+    async def probe(request_timeout: float | None = None) -> bool:
+        # Hold the first health request past deletion, even after the sink is cancelled.
+        if not probing.is_set():
+            task = asyncio.current_task()
+            assert task is not None
+            task.add_done_callback(lambda _: settled.set())
+            probing.set()
+            try:
+                await resume.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                await resume.wait()
+        result = await is_running(request_timeout)
+        awake.set()
+        return result
+
+    monkeypatch.setattr(sandbox, "is_running", probe)
+    monkeypatch.setattr(sandbox, "pause", delayed_pause)
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    if probe_on_start:
+        # The restored workspace is ready before its first start notification completes.
+        async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+            if event.op == "start" and event.phase == "start":
+                await asyncio.wait_for(probing.wait(), timeout=5)
+
+        await client.delete(session)
+        instrumentation.add_sink(CallbackSink(observe))
+        session = await client.resume(client.deserialize_session_state(saved))
+        await asyncio.wait_for(session.start(), timeout=5)
+    elif restart == "resumed-shutdown":
+        # This request retains the original cleanup context even after the successor pauses.
+        await session.stop()
+    else:
+        await session.exec("true", shell=False)
+    await asyncio.wait_for(probing.wait(), timeout=5)
+    prior_pauses = sandbox.pause_calls
+    original = session
+    flush = asyncio.create_task(instrumentation.flush()) if restart == "cancel-flush" else None
+    deletion = asyncio.create_task(client.delete(session))
+    try:
+        _, pending = await asyncio.wait({deletion}, timeout=4)
+        assert not pending
+        await deletion
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
+        assert sandbox.paused
+        assert sandbox.pause_calls == prior_pauses + 1
+        if fail_release:
+            sandbox.pause_error = RuntimeError("pause failed")
+            sandbox.kill_error = RuntimeError("kill failed")
+        if restart in ("start", "restart-delete"):
+            await session.start()
+            assert not sandbox.paused
+        elif restart not in ("none", "retry"):
+            state = client.deserialize_session_state(saved)
+            if flush is not None:
+                reconnect = asyncio.create_task(client.resume(state))
+                await asyncio.wait_for(connecting.wait(), timeout=5)
+                resume.set()
+                await asyncio.wait_for(awake.wait(), timeout=5)
+                flush.cancel()
+                fail_connect.set()
+                session = await asyncio.wait_for(reconnect, timeout=5)
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(flush, timeout=5)
+            elif overlap:
+                resume.set()
+                await asyncio.wait_for(pausing.wait(), timeout=5)
+                # Let resume finish its asynchronous setup before unblocking the old pause.
+                ready = asyncio.Event()
+
+                async def resolve(environment: object) -> dict[str, str]:
+                    ready.set()
+                    return {}
+
+                monkeypatch.setattr(type(state.manifest.environment), "resolve", resolve)
+                reconnect = asyncio.create_task(client.resume(state))
+                await asyncio.wait_for(ready.wait(), timeout=5)
+                finish_pause.set()
+                session = await asyncio.wait_for(reconnect, timeout=5)
+            else:
+                session = await asyncio.wait_for(client.resume(state), timeout=5)
+            await session.start()
+        if restart in ("resumed-delete", "restart-delete"):
+            await client.delete(session)
+            assert sandbox.paused
+        elif restart == "resumed-shutdown":
+            await session.shutdown()
+            assert sandbox.paused
+    finally:
+        fail_connect.set()
+        finish_pause.set()
+        resume.set()
+        await asyncio.wait_for(settled.wait(), timeout=5)
+        await asyncio.wait_for(deletion, timeout=5)
+
+    if fail_release:
+        assert sandbox.kill_calls == 1
+        sandbox.pause_error = sandbox.kill_error = None
+        if restart == "retry":
+            # A failed bind must leave the caller's only session able to retry deletion.
+            class FailingSink(WorkspaceJsonlSink):
+                def bind(self, session: BaseSandboxSession) -> None:
+                    raise RuntimeError("binding failed")
+
+            instrumentation.add_sink(FailingSink())
+            with pytest.raises(RuntimeError, match="binding failed"):
+                await client.resume(client.deserialize_session_state(saved))
+        await client.delete(original)
+        assert sandbox.paused is (restart == "retry")
+        assert sandbox.pause_calls == (3 if restart == "retry" else 2)
+        await client.delete(session)
+        assert sandbox.paused
+        assert sandbox.pause_calls == 3
+        return
+    if restart in ("resumed-delete", "restart-delete", "resumed-shutdown"):
+        assert sandbox.paused
+        await client.delete(session)
+        assert sandbox.pause_calls == 3
+        return
+    assert sandbox.paused is (restart in ("none", "fallback", "cancel-flush"))
+    assert sandbox.pause_calls == prior_pauses + (1 if restart in ("start", "resume") else 2)
+    await client.delete(session)
+    assert sandbox.paused
+    assert sandbox.pause_calls == prior_pauses + (3 if restart == "during-pause" else 2)
     assert sandbox.kill_calls == 0
 
 
@@ -3695,6 +4129,152 @@ async def test_e2b_delete_waits_for_request_without_joining_observer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("background, connected", [(False, False), (True, False), (False, True)])
+async def test_e2b_delete_waits_for_activity_during_reconnect(
+    monkeypatch: pytest.MonkeyPatch, background: bool, connected: bool
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    instrumentation = Instrumentation(sinks=[WorkspaceJsonlSink()] if background else [])
+    client, session = await _create_e2b_session(
+        monkeypatch, sandbox, pause_on_exit=True, instrumentation=instrumentation
+    )
+    await session.start()
+    await instrumentation.flush()
+    state = client.deserialize_session_state(client.serialize_session_state(session.state))
+    connecting = asyncio.Event()
+    deleting = asyncio.Event()
+    probing = asyncio.Event()
+    finish = asyncio.Event()
+    is_running = sandbox.is_running
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            # Hold the reconnect until deletion is queued and the health request has started.
+            connecting.set()
+            await probing.wait()
+            if connected:
+                handle = _FakeE2BSandbox()
+                handle.sandbox_id = sandbox_id
+                monkeypatch.setattr(handle, "pause", sandbox.pause)
+                return handle
+            raise RuntimeError("connection failed")
+
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            replacement = _FakeE2BSandbox()
+            replacement.sandbox_id = "sb-replacement"
+            return replacement
+
+    async def probe(request_timeout: float | None = None) -> bool:
+        probing.set()
+        await finish.wait()
+        return await is_running(request_timeout)
+
+    async def delete() -> None:
+        deleting.set()
+        await client.delete(session)
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    monkeypatch.setattr(sandbox, "is_running", probe)
+    reconnect = asyncio.create_task(client.resume(state))
+    await asyncio.wait_for(connecting.wait(), timeout=5)
+    deletion = asyncio.create_task(delete())
+    await asyncio.wait_for(deleting.wait(), timeout=5)
+    health = None if background else asyncio.create_task(session.running())
+    try:
+        if background:
+            await session.exec("true", shell=False)
+        replacement = await asyncio.wait_for(reconnect, timeout=5)
+        if connected:
+            await asyncio.wait_for(deletion, timeout=5)
+            deletion = asyncio.create_task(client.delete(replacement))
+            await asyncio.sleep(0)
+        assert not deletion.done()
+        assert not sandbox.paused
+    finally:
+        finish.set()
+        if health is not None:
+            await asyncio.wait_for(health, timeout=5)
+        await asyncio.wait_for(deletion, timeout=5)
+        await asyncio.wait_for(instrumentation.flush(), timeout=5)
+    assert sandbox.paused
+    await client.delete(session)
+    await client.delete(replacement)
+    assert (sandbox.pause_calls, sandbox.kill_calls) == (1, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observer", [False, True], ids=["application", "observer"])
+async def test_e2b_delayed_health_request_across_reconnect(
+    monkeypatch: pytest.MonkeyPatch, observer: bool
+) -> None:
+    started = asyncio.Event()
+    allow_request = asyncio.Event()
+    paused = asyncio.Event()
+    respond = asyncio.Event()
+    observed: list[bool] = []
+    sandbox = _AutoResumingSandbox()
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.op == "running" and event.phase == "start":
+            started.set()
+            await allow_request.wait()
+            if observer:
+                observed.append(await inner.running())
+
+    async def pause() -> None:
+        # Both handles see the same remote pause before the provider acknowledges it.
+        await sandbox.pause()
+        paused.set()
+        await respond.wait()
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            handle = _FakeE2BSandbox()
+            handle.sandbox_id = sandbox_id
+            monkeypatch.setattr(handle, "pause", pause)
+            return handle
+
+    sink = CallbackSink(observe, mode="best_effort" if observer else "sync")
+    instrumentation = Instrumentation(sinks=[sink])
+    client, session = await _create_e2b_session(
+        monkeypatch, sandbox, pause_on_exit=True, instrumentation=instrumentation
+    )
+    await session.start()
+    await instrumentation.flush()
+    state = client.deserialize_session_state(client.serialize_session_state(session.state))
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    health = asyncio.create_task(session.running())
+    deletion = None
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        resumed = await client.resume(state)
+        await client.delete(session)
+        deletion = asyncio.create_task(client.delete(resumed))
+        await asyncio.wait_for(paused.wait(), timeout=5)
+        if observer:
+            respond.set()
+            await asyncio.wait_for(deletion, timeout=5)
+        allow_request.set()
+        assert await asyncio.wait_for(health, timeout=5)
+        if not observer:
+            assert not sandbox.paused
+    finally:
+        allow_request.set()
+        respond.set()
+        await asyncio.wait_for(health, timeout=5)
+        if deletion is not None:
+            await asyncio.wait_for(deletion, timeout=5)
+        await asyncio.wait_for(instrumentation.flush(), timeout=5)
+    assert observed == ([False] if observer else [])
+    assert sandbox.paused
+    await client.delete(resumed)
+    assert (sandbox.pause_calls, sandbox.kill_calls) == (1 if observer else 2, 0)
+
+
+@pytest.mark.asyncio
 async def test_e2b_delete_rechecks_activity_during_pause(monkeypatch: pytest.MonkeyPatch) -> None:
     paused = asyncio.Event()
     respond = asyncio.Event()
@@ -3789,6 +4369,452 @@ class _BlockingKillHandle(_FakeE2BPtyHandle):
         self.killing.set()
         await self.release.wait()
         return await super().kill()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup", ["stop", "hook"])
+async def test_e2b_old_stop_probe_completes_during_successor_cleanup(
+    monkeypatch: pytest.MonkeyPatch, cleanup: str
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    probing = asyncio.Event()
+    finish = asyncio.Event()
+    deleting = asyncio.Event()
+    observed: list[bool] = []
+    is_running = sandbox.is_running
+
+    async def probe(request_timeout: float | None = None) -> bool:
+        probing.set()
+        await finish.wait()
+        return await is_running(request_timeout)
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if cleanup == "stop" and event.op == "stop" and event.phase == "start":
+            observed.append(await inner.running())
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            return sandbox
+
+    client, original = await _create_e2b_session(
+        monkeypatch,
+        sandbox,
+        pause_on_exit=True,
+        instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
+    )
+    await original.start()
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    resumed = await client.resume(
+        client.deserialize_session_state(client.serialize_session_state(original.state))
+    )
+    await resumed.start()
+    monkeypatch.setattr(sandbox, "is_running", probe)
+
+    async def delete() -> None:
+        deleting.set()
+        await client.delete(resumed)
+
+    async def hook() -> None:
+        observed.append(await original.running())
+
+    original.register_pre_stop_hook(hook)
+    deletion = None
+    stopping = asyncio.create_task(original.stop() if cleanup == "stop" else original.aclose())
+    try:
+        await asyncio.wait_for(probing.wait(), timeout=5)
+        if cleanup == "stop":
+            await asyncio.wait_for(resumed.shutdown(), timeout=5)
+            deletion = asyncio.create_task(delete())
+            await asyncio.wait_for(deleting.wait(), timeout=5)
+            assert not deletion.done()
+        else:
+            await asyncio.wait_for(resumed.aclose(), timeout=5)
+        assert sandbox.paused
+    finally:
+        finish.set()
+        await asyncio.wait_for(stopping, timeout=5)
+    if deletion is not None:
+        await asyncio.wait_for(deletion, timeout=5)
+    assert sandbox.paused
+    assert observed == [True]
+    await client.delete(resumed)
+    assert (sandbox.pause_calls, sandbox.kill_calls) == (2, 0)
+
+
+@pytest.mark.asyncio
+async def test_e2b_cancelled_stop_closes_bounded_read_before_repausing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    pytest.importorskip("e2b")
+    from e2b.sandbox.filesystem.filesystem import AsyncFileStreamReader
+
+    # E2B hands off an open response as soon as the headers arrive.
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"data"
+
+    sandbox = _AutoResumingSandbox()
+    response = httpx.Response(200, stream=Body())
+    reading = asyncio.Event()
+    headers = asyncio.Event()
+    repausing = asyncio.Event()
+    release = asyncio.Event()
+    pause = sandbox.pause
+
+    async def read(path: str, *, format: str) -> AsyncFileStreamReader:
+        assert format == "stream"
+        reading.set()
+        await headers.wait()
+        sandbox.paused = False
+        return AsyncFileStreamReader(response)
+
+    async def delayed_pause() -> None:
+        if sandbox.pause_calls:
+            repausing.set()
+            await release.wait()
+        await pause()
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.op == "stop" and event.phase == "start":
+            await inner.read_bounded(Path("out"), max_bytes=2)
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            return sandbox
+
+    client, original = await _create_e2b_session(
+        monkeypatch,
+        sandbox,
+        pause_on_exit=True,
+        instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
+    )
+    await original.start()
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    resumed = await client.resume(
+        client.deserialize_session_state(client.serialize_session_state(original.state))
+    )
+    await resumed.start()
+    monkeypatch.setattr(sandbox.files, "read", read)
+    monkeypatch.setattr(sandbox, "pause", delayed_pause)
+    stopping = asyncio.create_task(original.stop())
+    try:
+        await asyncio.wait_for(reading.wait(), timeout=5)
+        await asyncio.wait_for(resumed.shutdown(), timeout=5)
+        assert sandbox.paused
+        headers.set()
+        await asyncio.wait_for(repausing.wait(), timeout=5)
+        closed_before_pause = response.is_closed
+    finally:
+        stopping.cancel()
+        headers.set()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stopping, timeout=5)
+    await asyncio.wait_for(client.delete(resumed), timeout=5)
+    assert sandbox.paused and sandbox.pause_calls == 2
+    assert closed_before_pause and response.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("successor", ["active", "closed", "deleted"])
+async def test_e2b_old_close_preserves_resumed_workspace(
+    monkeypatch: pytest.MonkeyPatch, successor: str
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    finishes: list[str] = []
+    probes: list[bool] = []
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.phase == "finish":
+            finishes.append(event.op)
+
+    instrumentation = Instrumentation(
+        sinks=[WorkspaceJsonlSink(flush_every=100), CallbackSink(observe)]
+    )
+    client, original = await _create_e2b_session(
+        monkeypatch, sandbox, pause_on_exit=True, instrumentation=instrumentation
+    )
+    await original.start()
+    await instrumentation.flush()
+
+    async def probe() -> None:
+        probes.append(await original.running())
+
+    class Resource:
+        async def aclose(self) -> None:
+            # Dependency cleanup follows shutdown and can delegate work to a child task.
+            await asyncio.gather(probe())
+
+    original.register_pre_stop_hook(probe)
+    original.dependencies.bind_factory("resource", lambda _: Resource(), owns_result=True)
+    await original.dependencies.get("resource")
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            handle = _FakeE2BSandbox()
+            handle.sandbox_id = sandbox_id
+            monkeypatch.setattr(handle, "pause", sandbox.pause)
+            monkeypatch.setattr(handle, "is_running", sandbox.is_running)
+            return handle
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    resumed = await client.resume(
+        client.deserialize_session_state(client.serialize_session_state(original.state))
+    )
+    await resumed.start()
+    closed = successor != "active"
+    if closed:
+        await asyncio.wait_for(resumed.aclose(), timeout=5)
+    if successor == "deleted":
+        await client.delete(resumed)
+    assert sandbox.paused is closed
+    finishes.clear()
+    await asyncio.wait_for(original.aclose(), timeout=5)
+    await asyncio.wait_for(instrumentation.flush(), timeout=5)
+    assert "stop" in finishes and "shutdown" in finishes
+    assert probes == [not closed, not closed]
+    assert sandbox.paused is closed
+    await client.delete(resumed)
+    assert sandbox.paused
+    assert (sandbox.pause_calls, sandbox.kill_calls) == (1, 0)
+
+
+@pytest.mark.asyncio
+async def test_e2b_close_callback_can_use_an_independent_sandbox(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    other = _AutoResumingSandbox()
+    sandbox = _AutoResumingSandbox()
+    sandbox.sandbox_id = "sb-independent"
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.op == "stop" and event.phase == "start":
+            await independent.exec("true", shell=False)
+
+    client, independent = await _create_e2b_session(
+        monkeypatch,
+        other,
+        pause_on_exit=True,
+        instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
+    )
+    await independent.start()
+    await independent.shutdown()
+    assert other.paused
+
+    class Factory:
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            return sandbox
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    session = await client.create(
+        options=E2BSandboxClientOptions(sandbox_type="e2b", pause_on_exit=True),
+        snapshot=LocalSnapshotSpec(base_path=tmp_path),
+    )
+    await session.start()
+    sandbox.commands.next_result = _FakeE2BResult(stdout=base64.b64encode(_tar_bytes()).decode())
+    await asyncio.wait_for(session.aclose(), timeout=5)
+    assert await session.state.snapshot.restorable()
+    assert sandbox.paused and not other.paused
+    await client.delete(independent)
+    assert other.paused
+    assert (sandbox.pause_calls, other.pause_calls) == (1, 2)
+
+
+@pytest.mark.asyncio
+async def test_e2b_repeated_close_after_reconnect_keeps_saved_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    client, session = await _create_e2b_session(
+        monkeypatch, sandbox, pause_on_exit=True, snapshot=LocalSnapshotSpec(base_path=tmp_path)
+    )
+    await session.start()
+    sandbox.commands.next_result = _FakeE2BResult(stdout=base64.b64encode(_tar_bytes()).decode())
+    await session.aclose()
+    assert sandbox.paused
+    assert await session.state.snapshot.restorable()
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            await sandbox.is_running()
+            return sandbox
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    resumed = await client.resume(
+        client.deserialize_session_state(client.serialize_session_state(session.state))
+    )
+    await client.delete(resumed)
+    assert sandbox.paused
+    calls = len(sandbox.commands.calls)
+    await session.aclose()
+    assert len(sandbox.commands.calls) == calls
+    assert sandbox.paused
+    assert (sandbox.pause_calls, sandbox.kill_calls) == (2, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True], ids=["failed-bind", "partial-bind"])
+async def test_e2b_delete_after_reconnect_binding_failure(
+    monkeypatch: pytest.MonkeyPatch, partial: bool
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    instrumentation = Instrumentation(sinks=[WorkspaceJsonlSink()] if partial else [])
+    client, session = await _create_e2b_session(
+        monkeypatch, sandbox, pause_on_exit=True, instrumentation=instrumentation, cleanup_s=1
+    )
+    await session.start()
+    await instrumentation.flush()
+    saved = client.serialize_session_state(session.state)
+    if not partial:
+        await client.delete(session)
+        assert sandbox.paused
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            # E2B resumes the remote environment before local sink binding can fail.
+            await sandbox.is_running()
+            return sandbox
+
+    class FailingSink(WorkspaceJsonlSink):
+        def bind(self, session: BaseSandboxSession) -> None:
+            raise RuntimeError("binding failed")
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    instrumentation.add_sink(FailingSink())
+    with pytest.raises(RuntimeError, match="binding failed"):
+        await client.resume(client.deserialize_session_state(saved))
+    if partial:
+        # The first sink can retain the new handle even though the next sink failed to bind.
+        probing = asyncio.Event()
+        finish = asyncio.Event()
+        settled = asyncio.Event()
+        is_running = sandbox.is_running
+
+        async def probe(request_timeout: float | None = None) -> bool:
+            if not probing.is_set():
+                task = asyncio.current_task()
+                assert task is not None
+                task.add_done_callback(lambda _: settled.set())
+                probing.set()
+                try:
+                    await finish.wait()
+                except asyncio.CancelledError:
+                    await finish.wait()
+            return await is_running(request_timeout)
+
+        monkeypatch.setattr(sandbox, "is_running", probe)
+        await session.exec("true", shell=False)
+        try:
+            await asyncio.wait_for(probing.wait(), timeout=5)
+            await asyncio.wait_for(session.aclose(), timeout=5)
+            await asyncio.wait_for(client.delete(session), timeout=5)
+            assert sandbox.paused
+        finally:
+            finish.set()
+            await asyncio.wait_for(settled.wait(), timeout=5)
+        assert sandbox.paused
+    await client.delete(session)
+    await client.delete(session)
+    assert sandbox.paused
+    assert (sandbox.pause_calls, sandbox.kill_calls) == (2, 0)
+
+
+@pytest.mark.asyncio
+async def test_e2b_stop_after_reconnect_terminates_only_its_own_pty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    client, original = await _create_e2b_session(
+        monkeypatch, sandbox, pause_on_exit=True, snapshot=LocalSnapshotSpec(base_path=tmp_path)
+    )
+    await original.start()
+    await original.pty_exec_start("python3", shell=False, tty=True, yield_time_s=0)
+    first = sandbox.pty.handle
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            return sandbox
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    resumed = await client.resume(
+        client.deserialize_session_state(client.serialize_session_state(original.state))
+    )
+    await resumed.start()
+    second = sandbox.pty.handle = _FakeE2BPtyHandle()
+    await resumed.pty_exec_start("python3", shell=False, tty=True, yield_time_s=0)
+    calls = len(sandbox.commands.calls)
+    await asyncio.wait_for(original.stop(), timeout=5)
+    assert (first.kill_calls, second.kill_calls) == (1, 0)
+    assert len(sandbox.commands.calls) == calls
+    assert (sandbox.pause_calls, sandbox.kill_calls) == (0, 0)
+    await client.delete(resumed)
+    assert (first.kill_calls, second.kill_calls) == (1, 1)
+    assert sandbox.paused
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["draining", "active", "resumed-first"])
+async def test_e2b_delete_across_reconnect_with_live_pty(
+    monkeypatch: pytest.MonkeyPatch, order: str
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    client, session = await _create_e2b_session(monkeypatch, sandbox, pause_on_exit=True)
+    await session.start()
+    saved = client.serialize_session_state(session.state)
+
+    class Handle(_BlockingKillHandle):
+        async def kill(self) -> bool:
+            # Sending the remote signal can wake the same sandbox through the old handle.
+            result = await super().kill()
+            sandbox.paused = False
+            return result
+
+    class Factory:
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            handle = _FakeE2BSandbox()
+            handle.sandbox_id = sandbox_id
+            monkeypatch.setattr(handle, "pause", sandbox.pause)
+            return handle
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    handle = Handle()
+    sandbox.pty.handle = handle
+    await session.pty_exec_start("python3", shell=False, tty=True, yield_time_s=0)
+    original = successor = None
+    try:
+        if order != "resumed-first":
+            original = asyncio.create_task(client.delete(session))
+            await asyncio.wait_for(handle.killing.wait(), timeout=5)
+        resumed = await asyncio.wait_for(client.resume(client.deserialize_session_state(saved)), 5)
+        if order == "resumed-first":
+            handle.release.set()
+            await asyncio.wait_for(client.delete(resumed), timeout=5)
+            await asyncio.wait_for(client.delete(session), timeout=5)
+        elif order == "draining":
+            successor = asyncio.create_task(client.delete(resumed))
+            await asyncio.sleep(0)
+            assert not successor.done()
+    finally:
+        handle.release.set()
+        if original is not None:
+            await asyncio.wait_for(original, timeout=5)
+        if successor is not None:
+            await asyncio.wait_for(successor, timeout=5)
+    assert handle.kill_calls == 1
+    assert sandbox.paused is (order != "active")
+    await client.delete(resumed)
+    assert sandbox.paused
+    assert (sandbox.pause_calls, sandbox.kill_calls) == (1, 0)
 
 
 @pytest.mark.asyncio
@@ -4003,6 +5029,111 @@ async def test_e2b_delete_does_not_release_replacement_during_pty_cleanup(
     assert replacement.kill_calls == 0
     await client.delete(session)
     assert replacement.kill_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_e2b_native_restore_rolls_back_unregistered_pty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = _FakeE2BSandbox()
+    client, session = await _create_e2b_session(monkeypatch, sandbox)
+    await session.start()
+    replacement = _FakeE2BSandbox()
+    replacement.sandbox_id = "sb-restored"
+    creating = asyncio.Event()
+    release = asyncio.Event()
+
+    class Factory:
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            return replacement
+
+    async def create(**kwargs: object) -> _FakeE2BPtyHandle:
+        creating.set()
+        await release.wait()
+        return sandbox.pty.handle
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    monkeypatch.setattr(sandbox.pty, "create", create)
+    launch = asyncio.create_task(
+        session.pty_exec_start("python3", shell=False, tty=True, yield_time_s=0)
+    )
+    try:
+        await asyncio.wait_for(creating.wait(), timeout=5)
+        await session.hydrate_workspace(
+            io.BytesIO(e2b_module._encode_e2b_snapshot_ref(snapshot_id="snap-123"))
+        )
+    finally:
+        release.set()
+    with pytest.raises(ExecTransportError, match="replaced"):
+        await asyncio.wait_for(launch, timeout=5)
+    assert sandbox.pty.handle.kill_calls == 1
+    assert not replacement.pty.handle.stdin_payloads
+    await client.delete(session)
+    assert replacement.kill_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_e2b_queued_pty_launch_uses_restored_sandbox_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = _AutoResumingSandbox()
+    client, session = await _create_e2b_session(monkeypatch, sandbox, pause_on_exit=True)
+    await session.start()
+    handle = _BlockingKillHandle()
+    sandbox.pty.handle = handle
+    await session.pty_exec_start("python3", shell=False, tty=True, yield_time_s=0)
+    replacement = _AutoResumingSandbox()
+    replacement.sandbox_id = "sb-restored"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    deleting = asyncio.Event()
+
+    class Factory:
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            return replacement
+
+    async def send(*args: object, **kwargs: object) -> None:
+        # Completing the first input can wake the replacement before registration.
+        entered.set()
+        await release.wait()
+        replacement.paused = False
+
+    async def delete() -> None:
+        deleting.set()
+        await client.delete(session)
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    monkeypatch.setattr(replacement.pty, "send_stdin", send)
+    drain = asyncio.create_task(session.pty_terminate_all())
+    await asyncio.wait_for(handle.killing.wait(), timeout=5)
+    launch = asyncio.create_task(
+        session.pty_exec_start("python3", shell=False, tty=True, yield_time_s=0)
+    )
+    try:
+        await asyncio.sleep(0)
+        await asyncio.wait_for(
+            session.hydrate_workspace(
+                io.BytesIO(e2b_module._encode_e2b_snapshot_ref(snapshot_id="snap-123"))
+            ),
+            timeout=5,
+        )
+        handle.release.set()
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        deletion = asyncio.create_task(delete())
+        await deleting.wait()
+        early_pauses = replacement.pause_calls
+    finally:
+        handle.release.set()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(drain, launch), timeout=5)
+    await asyncio.wait_for(deletion, timeout=5)
+    await client.delete(session)
+    assert early_pauses == 0
+    assert replacement.pty.handle.kill_calls == 1
+    assert replacement.paused
+    assert replacement.pause_calls == 1
 
 
 @pytest.mark.asyncio
