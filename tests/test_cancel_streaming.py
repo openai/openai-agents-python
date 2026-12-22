@@ -418,7 +418,50 @@ async def test_cancel_with_pending_parallel_input_guardrail_finishes_cleanup(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("wait_target", ["guardrail", "run_loop"])
+async def test_immediate_cancel_during_computer_disposal_finishes_all_disposers() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+    computers = [FakeComputer(), FakeComputer()]
+    disposed: list[FakeComputer] = []
+
+    async def dispose(*, run_context, computer: FakeComputer) -> None:
+        started.set()
+        await release.wait()
+        disposed.append(computer)
+
+    def computer_tool(device: FakeComputer) -> ComputerTool:
+        return ComputerTool(computer=ComputerProvider(create=lambda **_: device, dispose=dispose))
+
+    result = Runner.run_streamed(
+        Agent(
+            name="A",
+            model=ScriptedModel([[get_text_message("done")]]),
+            tools=[computer_tool(device) for device in computers],
+        ),
+        input="hi",
+    )
+
+    async def consume() -> None:
+        async for _ in result.stream_events():
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        result.cancel()
+        release.set()
+        await asyncio.wait_for(consumer, timeout=2)
+        assert len(disposed) == 2
+        assert all(device in disposed for device in computers)
+    finally:
+        release.set()
+        result.cancel()
+        assert result.run_loop_task is not None
+        await asyncio.gather(consumer, result.run_loop_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait_target", ["guardrail", "run_loop", "run_loop_after_stop"])
 async def test_consumer_cancellation_at_terminal_wait_propagates(
     monkeypatch: pytest.MonkeyPatch, wait_target: str
 ) -> None:
@@ -454,7 +497,7 @@ async def test_consumer_cancellation_at_terminal_wait_propagates(
             name="A",
             model=ScriptedModel([[get_text_message("done")]]),
             input_guardrails=[slow_guardrail] if wait_target == "guardrail" else [],
-            tools=[computer_tool] if wait_target == "run_loop" else [],
+            tools=[] if wait_target == "guardrail" else [computer_tool],
         ),
         input="hi",
     )
@@ -480,6 +523,8 @@ async def test_consumer_cancellation_at_terminal_wait_propagates(
         await asyncio.wait_for(child_started.wait(), timeout=2)
         await asyncio.wait_for(wait_started.wait(), timeout=2)
         assert result.final_output == "done"
+        if wait_target == "run_loop_after_stop":
+            result.cancel()
         consumer.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(consumer, timeout=2)
