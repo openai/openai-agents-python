@@ -1013,6 +1013,11 @@ class RunState(Generic[TContext, TAgent]):
     _agent_tool_state_scope_id: str | None = field(default=None, repr=False)
     """Private scope id used to isolate agent-tool pending state per RunState instance."""
 
+    _agent_tool_continuation: Literal["active", "spent", "lost_result"] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    """Whether the parent may resume this child. None outside a live agent-tool checkpoint."""
+
     _sandbox: dict[str, Any] | None = field(default=None, repr=False)
     """Serialized sandbox resume payload for sandbox-aware runs."""
 
@@ -1364,6 +1369,12 @@ class RunState(Generic[TContext, TAgent]):
                 "This RunState requires RunConfig(run_handoff_input_guardrails=True). "
                 "Pass the original configuration and retry."
             )
+
+    def _retire_agent_tool_resume(self, *, lost_child: bool = False) -> None:
+        if lost_child and self._agent_tool_continuation is not None:
+            self._agent_tool_continuation = "lost_result"
+        elif self._agent_tool_continuation == "active":
+            self._agent_tool_continuation = "spent"
 
     def _retry_step_open(self) -> bool:
         from .run_internal.run_steps import NextStepInterruption

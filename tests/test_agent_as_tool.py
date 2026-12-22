@@ -1110,6 +1110,94 @@ async def test_agent_tool_extractor_keeps_invocation_after_json_resume(
     assert invocations == [AgentToolInvocation("reservations", "outer", arguments)]
 
 
+@pytest.mark.parametrize("reopen", [False, True], ids=["in_memory", "reopened"])
+@pytest.mark.parametrize(
+    ("delivery", "error"), [("extractor", UserError), ("subscriber", asyncio.CancelledError)]
+)
+@pytest.mark.asyncio
+async def test_printer_failure_cannot_repeat_a_completed_refund(
+    reopen: bool, delivery: str, error: type[BaseException]
+) -> None:
+    payments: list[int] = []
+    printed: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def verify_address() -> str:
+        return "Verified"
+
+    @function_tool
+    def refund(amount: int) -> str:
+        payments.append(amount)
+        return f"Refund #{len(payments)} for ${amount}"
+
+    async def print_receipt(result: RunResult | RunResultStreaming) -> str:
+        printed.append(result.final_output)
+        raise ConnectionError("Lost printer connection")
+
+    # Hold the subscriber until the cashier has finished the sale and is releasing its model.
+    finished = asyncio.Event()
+
+    class CashRegister(ScriptedModel):
+        async def _cleanup_on_run_end(self, owner: object) -> None:
+            finished.set()
+
+    async def print_event(payload: AgentToolStreamEvent) -> None:
+        event = payload["event"]
+        if event.type == "run_item_stream_event" and isinstance(event.item, ToolCallOutputItem):
+            receipt = event.item.output
+            if isinstance(receipt, str) and receipt.startswith("Refund #"):
+                await finished.wait()
+                printed.append(receipt)
+                raise asyncio.CancelledError
+
+    model = CashRegister(
+        [
+            [get_function_tool_call("verify_address", "{}", "address")],
+            [get_function_tool_call("refund", '{"amount":40}', "payment")],
+            [get_function_tool_call("refund", '{"amount":40}', "second-payment")],
+        ]
+    )
+    cashier = Agent(
+        name="Cashier",
+        model=model,
+        tools=[verify_address, refund],
+        tool_use_behavior={"stop_at_tool_names": ["refund"]},
+    )
+    till = cashier.as_tool(
+        "till",
+        "Refund an order.",
+        custom_output_extractor=print_receipt if delivery == "extractor" else None,
+        on_stream=print_event if delivery == "subscriber" else None,
+        failure_error_function=None,
+    )
+    call = get_function_tool_call("till", '{"input":"Refund Cedar"}', "order")
+    desk = Agent(
+        name="Desk",
+        model=ScriptedModel([[call]]),
+        tools=[till],
+        tool_use_behavior="stop_on_first_tool",
+    )
+
+    pending = await Runner.run(desk, "Refund Cedar")
+    order = pending.to_state()
+    order.approve(pending.interruptions[0])
+    finished.clear()
+    with pytest.raises(error):
+        await asyncio.wait_for(Runner.run(desk, order), 5)
+    assert payments == [40]
+    assert printed == ["Refund #1 for $40"]
+
+    if reopen:
+        order = await RunState.from_string(desk, order.to_string())
+    with pytest.raises(ModelBehaviorError, match="already executed") as retry:
+        await Runner.run(desk, order)
+    advice = str(retry.value)
+    assert "new run can repeat the action" in advice
+    assert "Check the affected system's records" in advice
+    assert payments == [40]
+    assert printed == ["Refund #1 for $40"]
+
+
 @pytest.mark.asyncio
 async def test_agent_as_tool_inherits_parent_run_config_when_not_set(
     monkeypatch: pytest.MonkeyPatch,
@@ -1844,6 +1932,7 @@ async def test_agent_as_tool_cached_resume_rebinds_usage_to_outer_context(
     class DummyState:
         def __init__(self, nested_context: ToolContext) -> None:
             self._context = nested_context
+            self._agent_tool_continuation: str | None = None
 
     detached_context = ToolContext(
         context=None,
