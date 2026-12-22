@@ -3615,6 +3615,7 @@ def test_history_call_id_reuse_is_checked_without_current_response_call(
     def dedupe() -> None:
         _dedupe_processed_response_invocations(
             processed_response,
+            agent=agent,
             context_wrapper=RunContextWrapper(context=None),
             existing_items=existing_items,
         )

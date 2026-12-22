@@ -13,7 +13,9 @@ from weakref import ref
 from ..exceptions import PluginError, _reraise_plugin_error
 from .issued_calls import (
     _UNVERIFIED,
+    DecorationId,
     DispatchOrigin,
+    _expired,
     dispatch_origin,
 )
 
@@ -100,13 +102,22 @@ class ToolDispatch(AbstractContextManager["ToolDispatch"]):
     """Runner owns this record from tool selection through supplier invocation."""
 
     def __init__(
-        self, context: ToolContext[Any], record_entry: Callable[[], None] | None = None
+        self,
+        context: ToolContext[Any],
+        record_entry: Callable[[], None] | None = None,
+        *,
+        handler: DecorationId | None = None,
+        checked: bool = False,
     ) -> None:
         self.context = context
         caller = _current.get()
         scope = caller.scope
+        if scope is None and checked:
+            raise _expired()
+        protected = checked or (scope is not None and scope.configured)
         self.origin = DispatchOrigin(
-            scope.configured if scope is not None else False,
+            protected,
+            handler,
             context=context,
             parent=caller.origin,
         )

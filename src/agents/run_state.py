@@ -4982,7 +4982,11 @@ async def _build_run_state_from_json(
         )
     if any(
         not record.completed
-        and (record.mcp_request_id is not None or "mcp_approval_agents" in state_json)
+        and (
+            record.mcp_request_id is not None
+            or record.tool_check_reserved
+            or "mcp_approval_agents" in state_json
+        )
         for record in context._tool_invocations.values()
     ):
         # Restoring must not overwrite a live request on a shared wrapper.

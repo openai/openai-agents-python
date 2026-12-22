@@ -443,6 +443,10 @@ class PluginConflictError(PluginError):
     """Two installation entries conflict. The message identifies both entries."""
 
 
+class PluginDeniedError(PluginError):
+    """A publisher returned DENY before the action could run."""
+
+
 def _unhandled_plugin_error(error: BaseException) -> BaseException | None:
     """Find the first plugin failure, including in a task group's cleanup errors."""
     pending = [error]

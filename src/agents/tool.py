@@ -98,7 +98,7 @@ from .function_schema import (
 )
 from .logger import log_tool_action_warning, logger
 from .run_context import RunContextWrapper
-from .run_internal.issued_calls import dispatch_origin
+from .run_internal.issued_calls import DecorationId, dispatch_origin
 from .run_internal.plugin_scope import record_returned_plugin_error
 from .run_internal.run_cancellation import (
     _await_timed_tool,
@@ -516,6 +516,10 @@ class FunctionTool:
     or something we can call `str()` on.
     In case of errors, you can either raise an Exception (which will cause the run to fail) or
     return a string error message (which will be sent back to the LLM).
+
+    To forward to a decorated tool's original invoker, await it inside this callback.
+    With plugins installed, using this context to call the invoker before
+    dispatch or after the invocation ends raises PluginError.
     """
 
     strict_json_schema: bool = True
@@ -642,6 +646,9 @@ class FunctionTool:
 
     _mcp_annotations: ToolAnnotations | None = field(default=None, kw_only=True, repr=False)
 
+    # Identify the inner invoker without retaining a callback the supplier may replace.
+    _handler_id: DecorationId | None = field(default=None, kw_only=True, repr=False, compare=False)
+
     @property
     def mcp_annotations(self) -> ToolAnnotations | None:
         """Return a copy of the MCP annotations captured when this tool was converted.
@@ -677,6 +684,8 @@ class FunctionTool:
         bind_to_function_tool = getattr(self.on_invoke_tool, "__agents_bind_function_tool__", None)
         if callable(bind_to_function_tool):
             self.on_invoke_tool = bind_to_function_tool(self)
+        if isinstance(self.on_invoke_tool, _FailureHandlingFunctionToolInvoker):
+            self._handler_id = self.on_invoke_tool.handler_id
         if self.strict_json_schema:
             self.params_json_schema = ensure_strict_json_schema(
                 _copy_json_schema(self.params_json_schema)
@@ -708,10 +717,17 @@ class _FailureHandlingFunctionToolInvoker:
         on_handled_error: Callable[[FunctionTool, Exception, str, ToolContext[Any]], None],
         *,
         function_tool: FunctionTool | None = None,
+        handler_id: DecorationId | None = None,
     ) -> None:
         self._invoke_tool_impl = invoke_tool_impl
         self._on_handled_error = on_handled_error
         self._function_tool = function_tool
+        if (
+            handler_id is None
+            and self._get_wrapped_callable() is not _MISSING_FUNCTION_TOOL_WRAPPED_CALLABLE
+        ):
+            handler_id = DecorationId(object())
+        self.handler_id = handler_id
 
     def _get_wrapped_callable(self) -> object:
         """Return wrapped-callable metadata from the invocation implementation, if present."""
@@ -730,6 +746,7 @@ class _FailureHandlingFunctionToolInvoker:
             self._invoke_tool_impl,
             self._on_handled_error,
             function_tool=function_tool,
+            handler_id=self.handler_id.rebind() if self.handler_id is not None else None,
         )
         if getattr(self, _SYNC_FUNCTION_TOOL_MARKER, False):
             setattr(bound_invoker, _SYNC_FUNCTION_TOOL_MARKER, True)
@@ -745,6 +762,8 @@ class _FailureHandlingFunctionToolInvoker:
         if origin is not None:
             origin.check_failure()
         try:
+            if self.handler_id is not None and origin is not None:
+                origin.check_handler(self.handler_id)
             return await self._invoke_tool_impl(ctx, input)
         except _HandoffGuardrailConfigError:
             # Only the application can correct a nested resume's configuration.
@@ -2516,6 +2535,7 @@ async def _invoke_function_tool_with_metadata(
     producer: AbstractContextManager[None] | None = None,
     on_timed_return: Callable[[], None] | None = None,
     on_entry: Callable[[], None] | None = None,
+    before_invoke: Callable[[str], None] | None = None,
 ) -> _FunctionToolInvocationResult:
     """Invoke a function tool and identify default SDK-generated timeout outputs."""
     _consume_function_tool_default_failure(context)
@@ -2523,9 +2543,10 @@ async def _invoke_function_tool_with_metadata(
     timeout_seconds = function_tool.timeout_seconds
 
     def invoke() -> Awaitable[Any]:
-        return _invoke_tool_callback(
-            on_entry, function_tool.on_invoke_tool, cast(Any, invoke_context), arguments
-        )
+        invoker = function_tool.on_invoke_tool
+        if before_invoke is not None:
+            before_invoke(arguments)
+        return _invoke_tool_callback(on_entry, invoker, cast(Any, invoke_context), arguments)
 
     async def invoke_scoped() -> Any:
         with producer if producer is not None else nullcontext():

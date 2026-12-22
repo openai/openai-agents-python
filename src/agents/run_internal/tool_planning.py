@@ -47,6 +47,7 @@ from ..util._asyncio_tasks import gather_with_cancel
 from . import tool_execution
 from .agent_bindings import AgentBindings
 from .items import invocation_history
+from .plugin_tool_review import has_tool_check, review_pending_function
 from .run_cancellation import _issued_approval, _raise_if_stopped, _stop_task
 from .run_steps import (
     ProcessedResponse,
@@ -358,6 +359,7 @@ def _validate_unresolved_function_calls(
 def _dedupe_processed_response_invocations(
     processed_response: ProcessedResponse,
     *,
+    agent: Agent[Any],
     context_wrapper: RunContextWrapper[Any],
     existing_items: Sequence[RunItem],
     deferred_binding_validation_raw_item_ids: set[int] | None = None,
@@ -454,6 +456,7 @@ def _dedupe_processed_response_invocations(
         tool_name: str | None = None,
         invocation_role: str | None = None,
         mcp_policy: bool = False,
+        check_tool: bool = False,
     ) -> bool:
         call_identity = tool_invocation_call_id(raw_item)
         if call_identity is not None and call_identity[1] is None:
@@ -522,9 +525,9 @@ def _dedupe_processed_response_invocations(
                     invocation_role=invocation_role,
                     # Even a missing tool can produce an output that completes a call ID.
                     # Check every fresh function call before checkpointing the response.
-                    fresh_function_mcp_policy=(
-                        mcp_policy if filter_completed and identity[0] == "function_call" else None
-                    ),
+                    fresh_function_call=filter_completed and identity[0] == "function_call",
+                    mcp_policy=mcp_policy,
+                    check_tool=check_tool,
                 )
             except ModelBehaviorError:
                 # A completed exact sibling with the same provider ID can predate approval
@@ -544,6 +547,7 @@ def _dedupe_processed_response_invocations(
                 )
         return True
 
+    check_tool = bool(processed_response.functions) and has_tool_check(agent, context_wrapper)
     processed_response.functions = [
         run
         for run in processed_response.functions
@@ -551,6 +555,7 @@ def _dedupe_processed_response_invocations(
             run.tool_call,
             get_function_tool_lookup_key_for_tool(run.function_tool),
             mcp_policy=has_mcp_approval_policy(run.function_tool._mcp_tool_binding),
+            check_tool=check_tool,
         )
     ]
     processed_response.handoffs = [
@@ -1002,7 +1007,9 @@ async def _select_function_tool_runs_for_resume(
             continue
 
         run._approval_evaluation = None
-        pending_item = existing_pending if existing_pending is not None else current_item
+        pending_item = await review_pending_function(
+            context_wrapper, run, current_item, existing_pending
+        )
         pending_interruption_adder(_issued_approval(context_wrapper, pending_item))
 
     return selected

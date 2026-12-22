@@ -135,6 +135,7 @@ from .items import (
     function_tool_error_output,
 )
 from .plugin_scope import ToolDispatch
+from .plugin_tool_review import CheckedDispatch, check_local_tool, has_tool_check
 from .run_cancellation import (
     _await_task_result,
     _create_callback_task,
@@ -248,6 +249,7 @@ class _FunctionToolTaskState:
     order: int
     invoke_task: asyncio.Task[Any] | None = None
     in_post_invoke_phase: bool = False
+    before_invoke: Callable[[str], None] | None = None
 
 
 def _background_cleanup_task_exception_message(exc: BaseException) -> str | None:
@@ -1692,6 +1694,7 @@ class _FunctionToolBatchExecutor:
         self.tool_runs = tool_runs
         self.hooks = hooks
         self.context_wrapper = context_wrapper
+        self.has_tool_check = has_tool_check(self.public_agent, context_wrapper)
         self.config = config
         self.isolate_parallel_failures = (
             len(tool_runs) > 1 if isolate_parallel_failures is None else isolate_parallel_failures
@@ -1807,13 +1810,19 @@ class _FunctionToolBatchExecutor:
 
     def _create_tool_task(self, tool_run: ToolRunFunction, order: int) -> None:
         task_state = _FunctionToolTaskState(tool_run=tool_run, order=order)
-        task = _create_callback_task(
-            self._run_single_tool(
-                task_state=task_state,
-                func_tool=tool_run.function_tool,
-                tool_call=tool_run.tool_call,
+        tool, call = tool_run.function_tool, tool_run.tool_call
+        record = self.context_wrapper._tool_invocations.get(call.call_id)
+        if self.has_tool_check or (record is not None and record.tool_check_reserved):
+            if record is not None:
+                record.tool_check_reserved = True
+            dispatch = CheckedDispatch(
+                self.public_agent, self.context_wrapper, tool_run, self.teardown_cancelled_tasks
             )
-        )
+            task_state.before_invoke = dispatch.begin
+            worker = dispatch.observe(self._run_single_tool, task_state, tool, call)
+        else:
+            worker = self._run_single_tool(task_state, tool, call)
+        task = _create_callback_task(worker)
         self.task_states[task] = task_state
         self.pending_tasks.add(task)
 
@@ -1963,18 +1972,16 @@ class _FunctionToolBatchExecutor:
 
     async def _run_single_tool(
         self,
-        *,
         task_state: _FunctionToolTaskState,
         func_tool: FunctionTool,
-        tool_call: ResponseFunctionToolCall,
+        raw_tool_call: ResponseFunctionToolCall,
     ) -> Any:
-        raw_tool_call = tool_call
         outer_task = asyncio.current_task()
         task_state.in_post_invoke_phase = False
 
         tool_call = cast(
             ResponseFunctionToolCall,
-            normalize_tool_call_for_function_tool(tool_call, func_tool),
+            normalize_tool_call_for_function_tool(raw_tool_call, func_tool),
         )
         trace_tool_name = (
             get_tool_call_trace_name(tool_call)
@@ -2002,6 +2009,8 @@ class _FunctionToolBatchExecutor:
                 self.tool_output_committer.track(task_state.tool_run)
                 if self.tool_output_committer is not None
                 else None,
+                handler=func_tool._handler_id,
+                checked=task_state.before_invoke is not None,
             )
             agent_hooks = self.public_agent.hooks
             if self.config.trace_include_sensitive_data:
@@ -2095,12 +2104,16 @@ class _FunctionToolBatchExecutor:
         )
         if has_mcp_approval_policy(func_tool._mcp_tool_binding):
             self.context_wrapper._bind_mcp_request(current_approval_item)
-        approval_status = self.context_wrapper.get_approval_status(
-            func_tool.name,
+        task = asyncio.current_task()
+        await check_local_tool(
+            self.context_wrapper,
+            current_approval_item,
+            func_tool,
             tool_call.call_id,
-            tool_namespace=tool_namespace,
-            tool_lookup_key=tool_lookup_key,
-            current_invocation=current_approval_item,
+            stopped=lambda: task in self.teardown_cancelled_tasks,
+        )
+        approval_status = self.context_wrapper._function_approval_status(
+            func_tool, tool_call.call_id, current_approval_item
         )
         if approval_evaluation is not None:
             approval_evaluation.check_invocation(func_tool, tool_call.arguments)
@@ -2112,12 +2125,8 @@ class _FunctionToolBatchExecutor:
             )
             evaluation.check_invocation(func_tool, tool_call.arguments)
             tool_context._function_tool_arguments = evaluation.prepared
-            approval_status = self.context_wrapper.get_approval_status(
-                func_tool.name,
-                tool_call.call_id,
-                tool_namespace=tool_namespace,
-                tool_lookup_key=tool_lookup_key,
-                current_invocation=current_approval_item,
+            approval_status = self.context_wrapper._function_approval_status(
+                func_tool, tool_call.call_id, current_approval_item
             )
             if approval_status is None and evaluation.outcome == "invoke":
                 return None
@@ -2139,12 +2148,8 @@ class _FunctionToolBatchExecutor:
                     agent=self.public_agent,
                     tool_input_guardrail_results=self.tool_input_guardrail_results,
                 )
-                approval_status = self.context_wrapper.get_approval_status(
-                    func_tool.name,
-                    tool_call.call_id,
-                    tool_namespace=tool_namespace,
-                    tool_lookup_key=tool_lookup_key,
-                    current_invocation=current_approval_item,
+                approval_status = self.context_wrapper._function_approval_status(
+                    func_tool, tool_call.call_id, current_approval_item
                 )
                 if approval_status is None and rejected_message is not None:
                     return FunctionToolResult(
@@ -2354,6 +2359,7 @@ class _FunctionToolBatchExecutor:
                     producer=_tool_producer(),
                     on_timed_return=begin_settlement,
                     on_entry=admission.on_entry,
+                    before_invoke=task_state.before_invoke,
                 )
             real_result = invocation_result.output
             bypass_output_schema = invocation_result.is_sdk_generated_error
