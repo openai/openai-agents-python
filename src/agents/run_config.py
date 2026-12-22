@@ -27,7 +27,7 @@ from .memory.session_settings import (
 from .model_settings import ModelSettings, _coerce_model_settings, _declared_model_settings_type
 from .models.interface import Model, ModelProvider
 from .models.multi_provider import MultiProvider
-from .plugins import Plugin, PluginEvent
+from .plugins import PluginEntry, PluginEvent
 from .run_context import TContext
 from .run_error_handlers import RunErrorHandlers
 from .run_internal.plugins import resolve_plugins
@@ -553,7 +553,7 @@ class RunConfig:
     be resumed.
     """
 
-    plugins: Sequence[Plugin[Any]] = field(default=(), kw_only=True)
+    plugins: Sequence[PluginEntry[Any]] = field(default=(), kw_only=True)
     """Install trusted plugins on this run, including handoffs and Agent.as_tool() calls.
 
     Plugins require the SDK's original `Runner.run` and `Runner.run_streamed`.
@@ -617,7 +617,7 @@ class RunConfig:
             ) = None,
             run_handoff_input_guardrails: bool = False,
             *,
-            plugins: Sequence[Plugin[Any]] = (),
+            plugins: Sequence[PluginEntry[Any]] = (),
             on_plugin_event: Callable[[PluginEvent], None] | None = None,
         ) -> None: ...
 

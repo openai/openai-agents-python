@@ -57,6 +57,7 @@ from pydantic import BaseModel
 from typing_extensions import assert_never
 
 from . import _debug
+from ._plugin_state import ReviewForm, ToolReview, reviewed_arguments
 from ._tool_identity import (
     FunctionToolLookupKey,
     MCPOmissions,
@@ -597,6 +598,39 @@ class ToolApprovalItem(RunItemBase[Any]):
 
     _mcp_request_id: str | None = field(default=None, kw_only=True, repr=False)
     """Live request identity for per-call local MCP decisions, renewed on restore."""
+
+    _plugin_review: ReviewForm | None = field(default=None, kw_only=True, repr=False)
+
+    @property
+    def reviewers(self) -> tuple[str, ...]:
+        """Plugin names that requested this review. The app chooses who decides."""
+        if self._plugin_review is None:
+            return ()
+        return self._plugin_review.reviewers
+
+    @property
+    def _review_id(self) -> str | None:
+        return self._plugin_review.request_id if self._plugin_review is not None else None
+
+    def _matches_review(self, review: ToolReview | None) -> bool:
+        return self._review_id == (review.request_id if review is not None else None)
+
+    def _validate_review(self, expected: ReviewForm | None) -> None:
+        if self._plugin_review != expected:
+            raise UserError(
+                "Decide the current tool review from state.get_interruptions(). "
+                "If this order hasn't offered the new question yet, resume it with Runner first."
+            )
+
+    def _validate_form_copy(self, issued: ToolApprovalItem) -> None:
+        self._validate_review(issued._plugin_review)
+        if issued._plugin_review is not None:
+            from .exceptions import PluginError
+
+            if reviewed_arguments(self.raw_item, PluginError) != reviewed_arguments(
+                issued.raw_item, PluginError
+            ):
+                raise PluginError("The reviewed tool arguments changed. Request a new tool call.")
 
     def __post_init__(self) -> None:
         """Populate tool_name from the raw item if not provided."""

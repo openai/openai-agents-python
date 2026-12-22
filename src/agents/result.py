@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 from pydantic import GetCoreSchemaHandler
 from pydantic_core import core_schema
 
+from ._plugin_state import RequiredCheck
 from ._tool_invocation import tool_output_identity
 from .agent import Agent
 from .agent_output import AgentOutputSchemaBase
@@ -18,6 +19,7 @@ from .exceptions import (
     AgentsException,
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
+    PluginError,
     RunErrorDetails,
     _await_data_redacted_error_boundary,
     _detach_data_redacted_error_traceback,
@@ -42,6 +44,12 @@ from .run_internal.items import (
     rebase_nested_history_owned_item_refs,
     resolve_nested_history_owned_item_indexes,
     run_items_to_input_items,
+)
+from .run_internal.plugin_checks import (
+    INITIAL_CHECKPOINT,
+    checked_snapshot,
+    needs_plugin_checkpoint,
+    refuse_unchecked_snapshot,
 )
 from .run_internal.run_steps import (
     NextStepInterruption,
@@ -156,6 +164,11 @@ def _populate_state_from_result(
     state._previous_response_id = previous_response_id
     state._auto_previous_response_id = auto_previous_response_id
     source_state = getattr(result, "_state", None)
+    state._bound_plugin_checks = (
+        (source_state._bound_plugin_checks or ())
+        if isinstance(source_state, RunState)
+        else result._required_plugin_checks
+    )
     if isinstance(source_state, RunState):
         state._requires_handoff_input_guardrails = source_state._requires_handoff_input_guardrails
         state._generated_prompt_cache_key = source_state._generated_prompt_cache_key
@@ -202,7 +215,9 @@ def _populate_state_from_result(
     return state
 
 
-def _copy_pending_nested_agent_tool_states(state: RunState[Any], result: RunResultBase) -> None:
+def _copy_pending_nested_agent_tool_states(
+    state: RunState[Any], result: RunResultBase, *, take_ownership: bool = True
+) -> None:
     """Bind detached nested approval checkpoints to the new outer checkpoint scope."""
     if state._last_processed_response is None:
         return
@@ -238,10 +253,11 @@ def _copy_pending_nested_agent_tool_states(state: RunState[Any], result: RunResu
             template = _checkpoint_for_parent(pending_result, detach=True)
             if template is None:
                 continue
-            templates[id(function_run.tool_call)] = template
-            # A failed streamed retry still shares the live child with its input checkpoint.
-            if not isinstance(result, RunResultStreaming) or result._settling is None:
-                drop_agent_tool_run_result(function_run.tool_call, scope_id=source_scope)
+            if take_ownership:
+                templates[id(function_run.tool_call)] = template
+                # A failed streamed retry still shares the live child with its input checkpoint.
+                if not isinstance(result, RunResultStreaming) or result._settling is None:
+                    drop_agent_tool_run_result(function_run.tool_call, scope_id=source_scope)
             nested_state = template._copy_for_result_checkpoint()
             resolved_interruptions = pending_interruptions
         if not isinstance(nested_state, RunState) or nested_state is state:
@@ -445,6 +461,7 @@ class RunResultBase(abc.ABC):
         default=None, init=False, repr=False
     )
     """Held pending Session write preserved when a non-streaming result becomes a RunState."""
+    _required_plugin_checks: tuple[RequiredCheck, ...] = field(default=(), init=False, repr=False)
     _requires_handoff_input_guardrails: bool = field(default=False, init=False, repr=False)
     _issued_approval: _IssuedApproval | None = field(
         default=None, init=False, repr=False, compare=False
@@ -468,6 +485,11 @@ class RunResultBase(abc.ABC):
     @abc.abstractmethod
     def last_agent(self) -> Agent[Any]:
         """The last agent that was run."""
+
+    @property
+    def _review_checkpoint(self) -> object | None:
+        source = getattr(self, "_state", None)
+        return source._review_checkpoint if isinstance(source, RunState) else INITIAL_CHECKPOINT
 
     def release_agents(self, *, release_new_items: bool = True) -> None:
         """
@@ -628,6 +650,7 @@ class RunResult(RunResultBase):
         # Preserve dataclass field so repr/asdict continue to succeed.
         self.__dict__["_last_agent"] = None
 
+    @checked_snapshot
     def to_state(self) -> RunState[Any]:
         """Create a RunState from this result to resume execution.
 
@@ -806,6 +829,9 @@ class RunResultStreaming(RunResultBase):
         self._computer_run: _ComputerRun | None = None
         self._stream_work: _StreamResponse | None = None
         self._run_loop_failure: tuple[BaseException, _FailureStage] | None = None
+        # Selection clears the startup marker. Drain records whether the result
+        # can preserve the checks, including those incurred during the run.
+        self._plugin_admission: Literal["native", "unverified", "verified"] | None = None
         self._run_loop_failure_stage: _FailureStage | None = None
         self._stored_failure_stage: _FailureStage | None = None
         self._failure_stage: _FailureStage | None = None
@@ -1376,8 +1402,27 @@ class RunResultStreaming(RunResultBase):
     def __str__(self) -> str:
         return pretty_print_run_result_streaming(self)
 
+    def _snapshot_verification(
+        self, response: ProcessedResponse | None
+    ) -> Literal["unverified", "verified"]:
+        """Can a snapshot with this response carry the order's plugin checks?"""
+        if self._plugin_admission in ("unverified", "verified"):
+            return self._plugin_admission
+        source = self._state
+        if not isinstance(source, RunState) or source._last_processed_response is response:
+            return "verified"
+        # A worker stopped during session recovery may have the paid items,
+        # but still lack the response that carries a pending delegate's checks.
+        for child in source._child_checkpoints(active_only=False):
+            if any(needs_plugin_checkpoint(order) for order in child._checkpoint_tree()):
+                return "unverified"
+        return "verified"
+
     async def _finish_stream_cleanup(self, *, cancelled: bool) -> None:
         async def release() -> None:
+            # Native settlement can supply the receipt during drain. Advancing
+            # the input on another shift must leave this result's answer intact.
+            self._plugin_admission = self._snapshot_verification(self._last_processed_response)
             await self._await_stream_release(self._await_model_provider_cleanup())
             await self._run_sandbox_cleanup()
 
@@ -1422,12 +1467,19 @@ class RunResultStreaming(RunResultBase):
             except asyncio.QueueEmpty:
                 break
 
+    @checked_snapshot
     def to_state(self) -> RunState[Any]:
         """Create a RunState from this streaming result to resume execution.
 
         This is useful when the run was interrupted (e.g., for tool approval). You can
         approve or reject the tool calls on the returned state, then pass it back to
         `Runner.run_streamed()` to continue execution.
+
+        Finish reading this stream before saving the result. If Runner can't
+        verify or retain the plugin checks, including on a pending delegation,
+        this method raises PluginError. That can also happen before startup
+        with a custom settings getter, even when its list would be empty.
+        If Runner advances during the copy, finish reading and save the current result.
 
         Returns:
             A RunState that can be used to resume the run.
@@ -1451,6 +1503,9 @@ class RunResultStreaming(RunResultBase):
             ```
         """
         # Create a RunState from the current result
+        admission = self._plugin_admission
+        if admission == "unverified":
+            refuse_unchecked_snapshot()
         # Use _original_input (updated on handoffs/resume when input history changes).
         # This avoids serializing a mutated view of input history.
         state = RunState(
@@ -1489,5 +1544,13 @@ class RunResultStreaming(RunResultBase):
                 state._tool_output_guardrail_results = list(
                     self._state._tool_output_guardrail_results
                 )
-        _copy_pending_nested_agent_tool_states(state, self)
+        if self._snapshot_verification(state._last_processed_response) == "unverified":
+            refuse_unchecked_snapshot()
+        # A copy that straddles drain must leave the live order's questions in place.
+        _copy_pending_nested_agent_tool_states(state, self, take_ownership=admission == "verified")
+        if admission != self._plugin_admission:
+            raise PluginError(
+                "Runner advanced while you were saving this stream. "
+                "Finish reading the stream, then save its current result."
+            )
         return state

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "example-finance-review"
+dynamic = ["version"]
+description = "Ask the app to review local tools it has not exempted"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10,<3.15"
+dependencies = ["openai-agents>=0.30.0,<1"]
+keywords = ["openai-agents-plugin"]
+
+[project.urls]
+Issues = "https://github.com/openai/openai-agents-python/issues"
+
+[project.entry-points."openai_agents.plugins.v1"]
+"finance_review.refunds" = "finance_review:finance_review"
+
+[tool.hatch.version]
+path = "src/finance_review/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/finance_review"]

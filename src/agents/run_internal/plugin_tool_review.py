@@ -1,4 +1,4 @@
-"""Run publisher checks on the selected local function."""
+"""Collect requests for one app decision on the selected local function."""
 
 from __future__ import annotations
 
@@ -7,10 +7,12 @@ from collections.abc import Awaitable, Callable, Container
 from functools import partial
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
+from .._plugin_state import Reviewer
 from .._tool_identity import get_tool_call_namespace
-from ..plugins import PluginToolCall
+from ..plugins import PluginContext, PluginDecision, PluginToolCall
 from .plugin_scope import plugin_failure
 from .plugins import (
+    InstalledPlugin,
     active_plugins,
     check_plugin_dispatch,
     current_plugin_run,
@@ -31,7 +33,10 @@ _T = TypeVar("_T")
 
 
 def has_tool_check(agent: Agent[Any], wrapper: RunContextWrapper[Any]) -> bool:
-    return any(entry.plugin.check_tool is not None for entry, _ in active_plugins(agent, wrapper))
+    return any(
+        entry.plugin.check_tool is not None
+        for entry, _ in active_plugins(agent, wrapper, hook="check_tool")
+    )
 
 
 def _tool_reporters(
@@ -42,7 +47,7 @@ def _tool_reporters(
         return ()
     return tuple(
         partial(report_event, entry, ctx, "check_tool", observers=run.observers)
-        for entry, ctx in active_plugins(agent, wrapper)
+        for entry, ctx in active_plugins(agent, wrapper, hook="check_tool")
         if entry.plugin.check_tool is not None
     )
 
@@ -96,12 +101,16 @@ class CheckedDispatch(_ToolAttempt):
         self._call = run.tool_call
         self._identity = self._call.call_id, self._call.name, get_tool_call_namespace(self._call)
         self._arguments = self._call.arguments
+        self._review = wrapper._pending_tool_review(self._call.call_id)
         self._teardown = teardown
 
     def begin(self, arguments: str) -> None:
         if self._task in self._teardown:
             raise asyncio.CancelledError
         check_plugin_dispatch()
+        if self._review is not None:
+            self._review.validate_call(self._call, plugin_failure)
+            self._review.validate_definition(self._tool)
         if (
             self._tool.on_invoke_tool is not self._invoker
             or self._identity
@@ -120,9 +129,27 @@ async def check_local_tool(
     call_id: str,
     *,
     stopped: Callable[[], bool] | None = None,
-) -> None:
+) -> bool:
+    """Bind each review when requested. Return whether it supplements an approved call.
+
+    A buyer who already satisfied the supplier's policy still owes the new app
+    decision. They shouldn't have to repeat the supplier's verification.
+    """
     hook = "check_tool"
-    for entry, ctx in active_plugins(item.agent, wrapper):
+    approved: bool | None = None
+
+    def receive(entry: InstalledPlugin, ctx: PluginContext[Any], decision: object) -> None:
+        nonlocal approved
+        if stopped is not None and stopped():
+            raise asyncio.CancelledError
+        if decision is PluginDecision.REVIEW:
+            if approved is None:
+                approved = wrapper._function_approval_status(tool, call_id, item) is True
+            reviewer = Reviewer(publisher=entry.plugin.name, required=entry.policy_id)
+            wrapper._bind_tool_review(item, (reviewer,), tool)
+            report_event(entry, ctx, hook, "requested")
+
+    for entry, ctx in active_plugins(item.agent, wrapper, hook=hook):
         check = entry.plugin.check_tool
         if check is None:
             continue
@@ -134,9 +161,12 @@ async def check_local_tool(
             hook,
             check,
             PluginToolCall(tool.name, item.tool_namespace, call_id, selected=tool),
+            accept=partial(receive, entry, ctx),
         )
         if stopped is not None and stopped():
             raise asyncio.CancelledError
+
+    return approved is True
 
 
 async def review_pending_function(
@@ -151,4 +181,8 @@ async def review_pending_function(
         await _ToolAttempt(item.agent, wrapper).observe(
             check_local_tool, wrapper, item, run.function_tool, call_id
         )
+    if wrapper._pending_tool_review(call_id):
+        wrapper._bind_tool_review(item, (), run.function_tool)
+        if existing is not None and item._plugin_review != existing._plugin_review:
+            return item
     return existing if existing is not None else item

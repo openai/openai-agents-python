@@ -122,7 +122,7 @@ from .run_internal.model_provider_lifecycle import (
 )
 from .run_internal.oai_conversation import OpenAIServerConversationTracker
 from .run_internal.plugin_scope import claimed_delegation, runner_invocation
-from .run_internal.plugins import plugin_run, start_plugin_turn
+from .run_internal.plugins import current_plugin_run, plugin_run, start_plugin_turn
 from .run_internal.prompt_cache_key import PromptCacheKeyResolver
 from .run_internal.resume_progress import (
     _begin_ordinary_turn,
@@ -926,6 +926,8 @@ class AgentRunner:
                 )
                 run_state._reasoning_item_id_policy = resolved_reasoning_item_id_policy
                 run_state.set_trace(get_current_trace())
+                if plugins := current_plugin_run():
+                    plugins.required.attach(run_state)
 
             run_state._requires_handoff_input_guardrails = run_config.run_handoff_input_guardrails
             use_task_and_turn_spans = include_task_and_turn_spans(run_config.tracing)
@@ -991,6 +993,7 @@ class AgentRunner:
                         )
                         finalized_result._pending_input_for_state = run_state.pending_input
                         finalized_result._current_step_for_state = run_state._current_step
+                        finalized_result._required_plugin_checks = run_state._required_plugin_checks
                         finalized_result._requires_handoff_input_guardrails = (
                             run_state._requires_handoff_input_guardrails
                         )

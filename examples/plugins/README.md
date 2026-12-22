@@ -80,3 +80,13 @@ The shop needs no API key. Look for `Put the amount first.` and `Use dollars.` i
 The [receipt callback](receipt_style/src/receipt_style/__init__.py) adds the same instruction to each request. The [note factory](turn_note/src/example_turn_note/__init__.py) lets your customer choose an instruction and which request should get it.
 
 If your hook calls an external service, set a timeout on that request. A streamed run can wait for the hook even after a parallel input guardrail rejects the input.
+
+## If your supplier queues tool calls
+
+Forward a decorated tool's original invoker from inside the supplier's `on_invoke_tool` callback and await the answer there. At that point Runner has finished approval and input checks. Pass along the SDK context you received.
+
+To estimate fees before approval, call a separate read-only helper. Calling the decorated refund invoker from an input guardrail raises `PluginError`, even if the model uses a copy of the refund tool. A queued job also gets that error if it reuses the context after the invocation ends.
+
+Runner enforces this ordering whenever the run uses plugins, even a receipt formatter alone. Removing an optional finance plugin also leaves any review it already requested in force.
+
+Serializing a tool context doesn't transfer a pending approval. To resume a paused order on another worker, restore its `RunState` and let Runner issue a new context.

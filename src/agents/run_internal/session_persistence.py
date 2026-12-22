@@ -1207,6 +1207,7 @@ def update_run_state_after_resume(
         next_step = NextStepRunAgain()
     run_state._current_step = next_step  # type: ignore[assignment]
     run_state._retain_history(generated_items, session_items)
+    run_state._commit_review()
 
 
 async def _apply_post_write_compaction(

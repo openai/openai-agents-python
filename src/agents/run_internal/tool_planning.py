@@ -963,7 +963,9 @@ async def _select_function_tool_runs_for_resume(
             continue
 
         current_item = pending_item_builder(run)
-        protected = has_mcp_approval_policy(run.function_tool._mcp_tool_binding)
+        protected = has_mcp_approval_policy(
+            run.function_tool._mcp_tool_binding
+        ) or context_wrapper._is_pending_mcp_request(call_id)
         if protected:
             # An accepted response can be checkpointed before its first approval request.
             context_wrapper._bind_mcp_request(current_item)

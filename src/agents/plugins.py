@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import InitVar, dataclass, field
 from enum import Enum
-from typing import Any, Generic
+from typing import Any, Generic, TypeAlias
 from weakref import ReferenceType, ref
 
 from typing_extensions import TypeVar
@@ -46,9 +46,11 @@ __all__ = [
     "PluginContext",
     "PluginDecision",
     "PluginDeniedError",
+    "PluginEntry",
     "PluginError",
     "PluginEvent",
     "PluginToolCall",
+    "RequiredChecks",
 ]
 
 # The context exposes the app's value. A plugin accepts that value through its callbacks.
@@ -62,6 +64,9 @@ PLUGIN_API_VERSION = 1
 class PluginDecision(Enum):
     DENY = "deny"
     """Refuse this action, including when the app previously approved it."""
+
+    REVIEW = "review"
+    """Ask the app to decide this tool call through a ToolApprovalItem."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -147,8 +152,9 @@ class PluginEvent:
     For before_model, "patched" means the edit passed conflict checks. A no-op emits no such event.
     The app's input filter can still change the request. Lifecycle hooks observe the final input.
 
-    For check_tool, "denied" is an intentional veto. "failed" identifies a broken check.
-    For each installed check the app also sees how the attempt ended. "withheld" means Runner didn't
+    For check_tool, "requested" means a publisher asked for app review. "denied" is
+    an intentional veto. "failed" identifies a broken check. For each installed
+    check the app also sees how the attempt ended. "withheld" means Runner didn't
     invoke the tool on that attempt. "dispatched" means Runner called the selected
     tool's invoker, even if it later raised. A wrapper may skip the function body.
     Consult your service's records to establish whether a payment went through.
@@ -205,10 +211,9 @@ class Plugin(Generic[TContext]):
         Callable[[PluginContext[TContext], PluginToolCall], MaybeAwaitable[PluginDecision | None]]
         | None
     ) = field(default=None, repr=False)
-    """Refuse a local FunctionTool call before invocation.
+    """Request review or refuse a local FunctionTool call before invocation.
 
     Return None to leave other checks and the supplier's approvals in force.
-    On a new worker, install the plugin on the Agent or RunConfig used to resume the run.
     This hook receives no raw arguments. Provider-hosted tools execute outside this boundary.
     """
 
@@ -224,3 +229,35 @@ class Plugin(Generic[TContext]):
                 f"{self.name} {self.version} requires plugin API {self.api_version}. "
                 f"Install a version compatible with this SDK's plugin API {PLUGIN_API_VERSION}."
             )
+
+
+@dataclass(frozen=True)
+class RequiredChecks(Generic[TContext]):
+    """Install a plugin and require its checks across delegation and resume.
+
+    For a shop-wide policy, add this entry to the starting Agent's ``plugins``.
+    A specialist can add its own requirements for its work and further delegates.
+    A bare Plugin also runs its checks while installed.
+    """
+
+    plugin: Plugin[TContext]
+
+    policy_id: str = field(kw_only=True)
+    """The app's stable identifier for checks that must follow this work.
+
+    On resume, supply an entry with this identifier, publisher and check hooks.
+    Keep this identifier across compatible package updates. Give independent
+    policies distinct identifiers, even if both use the same package.
+    """
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.plugin, Plugin):
+            raise PluginError("Bind a Plugin instance. If the package exports a factory, call it.")
+        if not isinstance(self.policy_id, str) or not self.policy_id.strip():
+            raise PluginError("Give RequiredChecks a non-empty policy_id.")
+        if all(getattr(self.plugin, name) is None for name in _CHECK_HOOKS):
+            raise PluginError(f"{self.plugin.name} has no check hook to mark required.")
+
+
+PluginEntry: TypeAlias = Plugin[TContext] | RequiredChecks[TContext]
+"""Accepted entries in Agent.plugins and RunConfig.plugins."""

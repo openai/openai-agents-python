@@ -42,7 +42,7 @@ from .models.default_models import (
     get_default_model_settings,
 )
 from .models.interface import Model
-from .plugins import Plugin
+from .plugins import PluginEntry
 from .prompts import DynamicPromptFunction, Prompt, PromptUtil
 from .run_context import RunContextWrapper, TContext
 from .run_internal.issued_calls import agent_tool_invocation, dispatch_origin
@@ -57,6 +57,7 @@ from .tool import (
     ToolErrorFunction,
     ToolOrigin,
     ToolOriginType,
+    _AgentToolInvoker,
     _build_handled_function_tool_error_handler,
     _build_wrapped_function_tool,
     _log_function_tool_invocation,
@@ -460,8 +461,11 @@ class Agent(_AgentFields[TContext]):
     See `AgentBase` for base parameters that are shared with `RealtimeAgent`s.
     """
 
-    plugins: Sequence[Plugin[TContext]] = field(default=(), kw_only=True)
+    plugins: Sequence[PluginEntry[TContext]] = field(default=(), kw_only=True)
     """Trusted plugins for this agent, in installation order.
+
+    Use RequiredChecks(plugin, policy_id=...) when the plugin's checks must follow
+    handoffs, Agent.as_tool calls and saved work. You can install other plugins directly.
 
     The Runner snapshots this list on first use. Clone the agent to change it for a new run.
     To resume with a different Agent, restore your snapshot with
@@ -503,7 +507,7 @@ class Agent(_AgentFields[TContext]):
             ) = "run_llm_again",
             reset_tool_choice: bool = True,
             *,
-            plugins: Sequence[Plugin[TContext]] = (),
+            plugins: Sequence[PluginEntry[TContext]] = (),
         ) -> None: ...
 
     def __post_init__(self):
@@ -782,9 +786,6 @@ class Agent(_AgentFields[TContext]):
 
             run_config = _coerce_run_config(run_config)
 
-        def resolve_run_config(parent: RunConfig | None) -> RunConfig | None:
-            return run_config if run_config is not None else parent
-
         def _is_supported_parameters(value: Any) -> bool:
             if not isinstance(value, type):
                 return False
@@ -827,7 +828,9 @@ class Agent(_AgentFields[TContext]):
         from .run_internal.guardrails import agent_tool_input_guardrails
 
         @agent_tool_input_guardrails()
-        async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
+        async def _run_agent_impl(
+            route: _AgentToolInvoker, context: ToolContext, input_json: str
+        ) -> Any:
             from .result import RunResultBase
             from .run import DEFAULT_MAX_TURNS
             from .tool_context import ToolContext
@@ -863,7 +866,7 @@ class Agent(_AgentFields[TContext]):
                 raise ModelBehaviorError("Agent tool called with invalid input")
 
             resolved_max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
-            resolved_run_config = resolve_run_config(
+            resolved_run_config = route.settings(
                 context.run_config if isinstance(context, ToolContext) else None
             )
             if (issuer := dispatch_origin(context)) is not None and issuer.configured:
@@ -935,7 +938,7 @@ class Agent(_AgentFields[TContext]):
                     resume_state._context.usage = context.usage
 
             if run_result is None:
-                child = cast(Agent[Any], self)
+                child = route.agent
                 child_input = resume_state if resume_state is not None else resolved_input
                 # Resolve the application context on resume without losing nested approvals.
                 options: RunOptions[Any] = {
@@ -980,7 +983,7 @@ class Agent(_AgentFields[TContext]):
                         except Exception as exc:
 
                             def diagnostic_extra() -> dict[str, object]:
-                                return {"agent_name": self.name}
+                                return {"agent_name": child.name}
 
                             log_model_and_tool_action_error(
                                 logger,
@@ -1070,6 +1073,8 @@ class Agent(_AgentFields[TContext]):
 
             # Store the run result by tool call identity so nested interruptions can be read later.
             interruptions = getattr(run_result, "interruptions", None)
+            if issuer is not None and issuer.configured:
+                issuer.offer(run_result)
             if invocation.call is not None and interruptions:
                 if should_record_run_result:
                     record_agent_tool_run_result(
@@ -1109,11 +1114,12 @@ class Agent(_AgentFields[TContext]):
 
             return run_result.final_output
 
+        invoker = _AgentToolInvoker(self, run_config, _run_agent_impl)
         run_agent_tool = _build_wrapped_function_tool(
             name=tool_name_resolved,
             description=tool_description_resolved,
             params_json_schema=params_schema,
-            invoke_tool_impl=_run_agent_impl,
+            invoke_tool_impl=invoker,
             on_handled_error=_build_handled_function_tool_error_handler(
                 span_message="Error running tool (non-fatal)",
                 span_message_for_json_decode_error="Error running tool",
@@ -1133,7 +1139,7 @@ class Agent(_AgentFields[TContext]):
         if not tool_name:
             run_agent_tool._agent_tool_default_identity = (self.name, tool_name_resolved)
         run_agent_tool._agent_instance = self
-        run_agent_tool._resolve_agent_tool_run_config = resolve_run_config
+        run_agent_tool._resolve_agent_tool_run_config = invoker.settings
 
         return run_agent_tool
 
@@ -1179,3 +1185,20 @@ class Agent(_AgentFields[TContext]):
             run_context,
             get_public_agent(self),
         )
+
+
+_LOCAL_LISTING = {
+    "get_all_tools": AgentBase.get_all_tools,
+    "get_mcp_tools": AgentBase.get_mcp_tools,
+}
+
+
+def _declared_router_tools(agent: Agent[Any] | None) -> tuple[tuple[Tool, ...], bool]:
+    """Return live registrations and whether they include every possible SDK delegate."""
+    tools = inspect.getattr_static(agent, "tools", None)
+    if type(tools) not in (list, tuple):
+        return (), False
+    complete = type(agent) is Agent and all(
+        inspect.getattr_static(agent, k) is method for k, method in _LOCAL_LISTING.items()
+    )
+    return tuple(tools), complete

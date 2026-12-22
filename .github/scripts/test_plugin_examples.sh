@@ -28,3 +28,4 @@ check_installed_example() {
 
 check_installed_example receipt_style receipt_style
 check_installed_example turn_note example_turn_note
+check_installed_example finance_review finance_review

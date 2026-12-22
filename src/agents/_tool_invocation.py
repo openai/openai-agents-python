@@ -233,7 +233,7 @@ def tool_invocation_identity_and_scope(
         invocation_type,
         call_id,
         approval_scope,
-        _fingerprint(semantic_payload),
+        fingerprint_tool_payload(semantic_payload),
     )
 
 
@@ -296,10 +296,10 @@ def tool_invocation_approval_scope(
         resolved_tool_name = tool_name or mapping.get("name")
         if isinstance(resolved_tool_name, str) and resolved_tool_name:
             payload["name"] = resolved_tool_name
-    return invocation_type, _fingerprint(payload)
+    return invocation_type, fingerprint_tool_payload(payload)
 
 
-def _fingerprint(payload: Mapping[str, Any]) -> str:
+def fingerprint_tool_payload(payload: Mapping[str, Any]) -> str:
     encoded = json.dumps(
         payload,
         ensure_ascii=False,

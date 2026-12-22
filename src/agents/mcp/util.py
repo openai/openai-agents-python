@@ -301,6 +301,19 @@ def _tool_definition_digest(tool: MCPTool) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
+def _verified_source(tool: FunctionTool) -> _MCPToolSource:
+    source = tool._mcp_server_ref
+    if not isinstance(source, _MCPToolSource):
+        raise UserError("Cannot verify the prefetched MCP tool. Rediscover MCP tools.")
+    return source
+
+
+def _discovered_definition_digest(tool: FunctionTool) -> str:
+    """Identify the MCP definition captured by the selected function's invoker."""
+    _, definition = _verified_source(tool).resolve()
+    return _tool_definition_digest(definition)
+
+
 _MCP_FUNCTION_TOOL_NAME_MAX_LENGTH = 64
 _MCP_FUNCTION_TOOL_HASH_LENGTH = 8
 
@@ -769,15 +782,13 @@ class MCPUtil:
         """Bind a consuming policy without mutating a shared prefetched MCP tool."""
         if not isinstance(function_tool, FunctionTool):
             return function_tool
-        source = function_tool._mcp_server_ref
         binding = function_tool._mcp_tool_binding
         if binding is None:
             return function_tool
         policy = _get_tool_approval_policy(agent)
         if policy is False:
             return function_tool
-        if not isinstance(source, _MCPToolSource):
-            raise UserError("Cannot verify the prefetched MCP tool. Rediscover MCP tools.")
+        source = _verified_source(function_tool)
         server, tool = source.resolve()
         definition_digest = _tool_definition_digest(tool)
         bound_tool = copy.copy(function_tool)
@@ -823,12 +834,19 @@ class MCPUtil:
         source.definition = weakref.ref(tool)
         source.clean_arguments = None
 
-        async def invoke_func_impl(context: ToolContext[Any], input_json: str) -> ToolOutput:
+        async def invoke_func_impl(context: RunContextWrapper[Any], input_json: str) -> ToolOutput:
             # Direct FunctionTool calls also support strict MCP omission.
             input_json = source.normalize_arguments(input_json)
+            digest = definition_digest
+            if (
+                digest is None
+                and isinstance(context, ToolContext)
+                and (review := context._pending_tool_review(context.tool_call_id))
+            ):
+                digest = review.mcp_definition
             token = (
-                _mcp_invocation_tool.set(_MCPInvocationTool(server, tool, definition_digest))
-                if definition_digest is not None
+                _mcp_invocation_tool.set(_MCPInvocationTool(server, tool, digest))
+                if digest is not None
                 else None
             )
             try:

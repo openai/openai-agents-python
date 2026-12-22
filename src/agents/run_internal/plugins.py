@@ -27,8 +27,15 @@ from ..plugins import (
     PluginContext,
     PluginDecision,
     PluginEvent,
+    RequiredChecks,
 )
 from ._asyncio_progress import follow_tool_progress
+from .plugin_checks import (
+    UNFINISHED_REVIEW,
+    RunRequirements,
+    declared_plugin_entries,
+    is_native_submission,
+)
 from .plugin_scope import (
     DelegatedRun,
     PluginScope,
@@ -59,14 +66,15 @@ if TYPE_CHECKING:
 class InstalledPlugin:
     plugin: Plugin[Any]
     source: str
+    policy_id: str | None = None
 
     @property
     def label(self) -> str:
         return f"{self.plugin.name} {self.plugin.version} at {self.source}"
 
     def enforce_decision(self, ctx: PluginContext[Any], hook: str, decision: object) -> None:
-        """Raise on a veto or invalid return."""
-        if decision is None:
+        """Raise on a veto or invalid return. Only check_tool can request review."""
+        if decision is None or (decision is PluginDecision.REVIEW and hook == "check_tool"):
             return
         source = f"{self.label} ({hook}, turn {ctx.turn})"
         if decision is PluginDecision.DENY:
@@ -74,6 +82,8 @@ class InstalledPlugin:
             report_event(self, ctx, hook, "denied")
         else:
             choices = "None or PluginDecision.DENY"
+            if hook == "check_tool":
+                choices = "None, PluginDecision.DENY or PluginDecision.REVIEW"
             error = plugin_failure(f"{source} must return {choices}.")
             report_event(self, ctx, hook, "failed")
         raise error
@@ -89,17 +99,26 @@ def process_exit(error: BaseException) -> BaseException | None:
 
 
 def resolve_plugins(
-    owner: Agent[Any] | RunConfig,
+    owner: Agent[Any] | RunConfig | None,
     source: str,
     *,
     inherited: tuple[InstalledPlugin, ...] = (),
     freeze: bool = False,
+    declared_only: bool = False,
 ) -> tuple[InstalledPlugin, ...]:
     """Read each entry once. Constructors freeze the app's list during validation."""
+    if owner is None:
+        return inherited
     issuer = None if freeze else current_origin()
     error: BaseException
     try:
-        entries = owner.plugins
+        if declared_only:
+            # A supplier can change a lazy installation at dispatch.
+            entries = declared_plugin_entries(owner)
+            if entries is None:
+                return inherited
+        else:
+            entries = owner.plugins
         if freeze:
             owner.plugins = entries = tuple(entries)
         if not entries:
@@ -111,9 +130,12 @@ def resolve_plugins(
             location = f"{source}[{index}]"
             if isinstance(entry, Plugin):
                 item = InstalledPlugin(entry, location)
+            elif isinstance(entry, RequiredChecks):
+                item = InstalledPlugin(entry.plugin, location, entry.policy_id)
             else:
                 error = PluginError(
-                    f"{location} needs a Plugin. If the package exports a factory, call it."
+                    f"{location} needs a Plugin or RequiredChecks. "
+                    "If the package exports a factory, call it."
                 )
                 break
             if previous := resolved.get(item.plugin.name):
@@ -214,14 +236,26 @@ class _Subscription:
                 await asyncio.sleep(0)
 
 
+@dataclass(frozen=True)
+class InheritedPlugins:
+    """The enclosing run's selections when this run was created."""
+
+    config: RunConfig
+    app_config: RunConfig | None
+    configured: bool
+    depth: int
+    shared: tuple[InstalledPlugin, ...]
+    observers: tuple[_Subscription, ...]
+    required: tuple[InstalledPlugin, ...]
+
+
 class PluginRun:
     def __init__(
         self,
         config: RunConfig,
         root: Agent[Any],
         state: RunState[Any] | None,
-        parent: PluginRun | None,
-        stream: RunResultStreaming | None = None,
+        parent: InheritedPlugins | None,
         *,
         delegation: DelegatedRun | None = None,
     ) -> None:
@@ -235,8 +269,10 @@ class PluginRun:
             issuer.record_plugin_use()
         self.config = config
         self.turn = state._current_turn if state is not None else 0
-        self.stream = stream
+        self.stream: RunResultStreaming | None = None
         if state is not None:
+            if state._review_checkpoint is None:
+                raise plugin_failure(UNFINISHED_REVIEW)
             _check_resume_agent(root, state)
         self.depth: int = 0 if parent is None else parent.depth + 1
         self.shared: tuple[InstalledPlugin, ...] = parent.shared if parent is not None else ()
@@ -254,11 +290,26 @@ class PluginRun:
             ):
                 self.local_observer = observer
         self._agents: dict[int, tuple[Agent[Any], tuple[InstalledPlugin, ...]]] = {}
-        self.bind(root)
-        if state is not None and state._current_agent is not None:
-            self.bind(state._current_agent)
+        self.required: RunRequirements = RunRequirements(
+            self.bind, self.shared, root, state, parent.required if parent is not None else ()
+        )
         if delegation is not None:
             delegation.admit(configured=self.configured)
+
+    def snapshot(self) -> InheritedPlugins:
+        return InheritedPlugins(
+            config=self.config,
+            app_config=self.app_config,
+            configured=self.configured,
+            depth=self.depth,
+            shared=self.shared,
+            observers=self.observers,
+            required=self.required.snapshot(),
+        )
+
+    def enter_agent(self, agent: Agent[Any]) -> None:
+        """Carry a selected handoff destination's checks into subsequent work."""
+        self.required.visit(agent, self.bind(agent))
 
     def bind(self, agent: Agent[Any]) -> tuple[InstalledPlugin, ...]:
         """Snapshot this agent's installation the first time the run reaches it."""
@@ -293,11 +344,18 @@ def plugin_run(
     delegation: DelegatedRun | None,
     stream: RunResultStreaming | None = None,
 ) -> AbstractAsyncContextManager[PluginRun]:
-    parent = delegation.local_parent() if delegation is not None else None
-    # Capture the parent at stream creation. Check installs inside the task that owns cleanup.
+    parent = (
+        live.snapshot() if delegation is not None and (live := delegation.local_parent()) else None
+    )
     scope = PluginScope(
         delegation.origin if delegation is not None and parent is not None else None
     )
+    if stream is not None:
+        stream._plugin_admission = (
+            "native"
+            if is_native_submission(config, starting_agent, run_state, parent)
+            else "unverified"
+        )
     return _activate(scope, config, starting_agent, run_state, parent, stream, delegation)
 
 
@@ -307,7 +365,7 @@ async def _activate(
     config: RunConfig,
     starting_agent: Agent[Any],
     state: RunState[Any] | None,
-    parent: PluginRun | None,
+    parent: InheritedPlugins | None,
     stream: RunResultStreaming | None,
     delegation: DelegatedRun | None,
 ) -> AsyncIterator[PluginRun]:
@@ -315,9 +373,16 @@ async def _activate(
     failed = True
     try:
         with scope.activate():
+            if stream is not None:
+                stream._plugin_admission = "unverified"
             run = scope.run = PluginRun(
-                config, starting_agent, state, parent, stream, delegation=delegation
+                config, starting_agent, state, parent, delegation=delegation
             )
+            if state is not None:
+                run.required.attach(state)
+            if stream is not None:
+                run.stream = stream
+                stream._plugin_admission = None
             if run.local_observer is not None:
                 local = _Subscription(run.local_observer)
                 run.observers += (local,)
@@ -331,14 +396,15 @@ async def _activate(
 
 def start_plugin_turn(turn: int) -> None:
     if run := current_plugin_run():
+        run.required.begin_model_turn()
         run.turn = turn
 
 
 def active_plugins(
-    agent: Agent[TContext], wrapper: RunContextWrapper[TContext]
+    agent: Agent[TContext], wrapper: RunContextWrapper[TContext], *, hook: str | None = None
 ) -> Iterator[tuple[InstalledPlugin, PluginContext[TContext]]]:
     run = current_plugin_run()
-    if run is not None and (entries := run.bind(agent)):
+    if run is not None and (entries := run.required.for_hook(run.bind(agent), hook)):
         ctx = PluginContext(wrapper.context, agent.name, run.turn)
         for entry in entries:
             yield entry, ctx

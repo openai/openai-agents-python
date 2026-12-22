@@ -11,7 +11,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 from weakref import ref
 
-from ..agent_tool_state import _AgentToolInvocation, get_agent_tool_state_scope
+from ..agent_tool_state import _AgentToolInvocation, _questions_to_offer, get_agent_tool_state_scope
 from ..exceptions import PluginError, _raise_data_redacted_error
 
 if TYPE_CHECKING:
@@ -78,6 +78,10 @@ class DispatchOrigin:
         if configured and parent is not None:
             parent.record_plugin_use()
 
+    def checkpoint_key(self) -> _AgentToolInvocation:
+        call = self._call() if self._call is not None else None
+        return _AgentToolInvocation(call, self.scope_id)
+
     def attach(self, context: object) -> None:
         setattr(context, _ORIGIN, self)
 
@@ -114,6 +118,19 @@ class DispatchOrigin:
         error = kind(message)
         self.record_plugin_use(error)
         return error
+
+    def offer(self, result: object) -> None:
+        """Remember the questions returned to this supplier on this visit."""
+        offered = tuple(_questions_to_offer(result))
+        with self._lock:
+            call = self._invocation()
+            if call is not None and call.check_stop is not None:
+                call.offered = offered
+
+    def check_recovery(self) -> None:
+        if (call := self._invocation()) is not None:
+            call.check_delivery(returned=False)
+        self.check_failure()
 
     def check_failure(self) -> None:
         if self._failure is not None:
@@ -181,8 +198,7 @@ def agent_tool_invocation(
     if origin is not None and origin._context is not None:
         parent = origin._context()
         owner = parent if parent is not None else view
-        call = origin._call() if origin._call is not None else None
-        return owner, _AgentToolInvocation(call, origin.scope_id)
+        return owner, origin.checkpoint_key()
 
     from ..tool_context import ToolContext
 

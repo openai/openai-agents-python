@@ -799,6 +799,7 @@ class CustomToolAction:
                 call.tool_call,
                 tool_name=custom_tool.name,
             ):
+                dispatch.record = context_wrapper._tool_invocations.get(call_id)
                 await run_tool_start_hooks(hooks, agent_hooks, tool_context, agent, custom_tool)
 
                 try:

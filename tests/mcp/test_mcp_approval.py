@@ -16,6 +16,7 @@ from agents import (
     ToolInputGuardrailData,
 )
 from agents.exceptions import AgentsException, UserError
+from agents.plugins import Plugin, PluginDecision, RequiredChecks
 from agents.run_internal.run_cancellation import _run_with_cancellation
 from agents.run_state import RunState
 from agents.testing import ModelStep, ScriptedModel
@@ -24,6 +25,13 @@ from agents.tool_guardrails import tool_input_guardrail
 from ..test_responses import get_function_tool_call, get_text_message
 from ..utils.hitl import queue_function_call_and_text, resume_after_first_approval
 from .helpers import FakeMCPServer
+
+
+def _finance_review() -> RequiredChecks[None]:
+    plugin = Plugin[None](
+        name="finance", version="1", check_tool=lambda ctx, call: PluginDecision.REVIEW
+    )
+    return RequiredChecks(plugin, policy_id="shop.finance")
 
 
 @pytest.mark.asyncio
@@ -463,13 +471,15 @@ async def test_nested_local_mcp_approval_on_restored_parent(approve):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["definition", "server"])
-async def test_local_mcp_recipient_change_blocks_approval(change):
+@pytest.mark.parametrize("policy", ["native", "plugin"])
+async def test_local_mcp_recipient_change_blocks_approval(change, policy):
     server = FakeMCPServer()
     server.add_tool("hold", {})
     agent = Agent(
         name="booking",
         mcp_servers=[server],
-        mcp_config={"tool_needs_approval": True},
+        mcp_config={"tool_needs_approval": policy == "native"},
+        plugins=[_finance_review()] if policy == "plugin" else [],
         model=ScriptedModel([[get_function_tool_call("hold", "{}")]]),
     )
     first = await Runner.run(agent, "book")
@@ -485,6 +495,50 @@ async def test_local_mcp_recipient_change_blocks_approval(change):
         await Runner.run(agent, state)
     assert server.tool_calls == []
     assert replacement.tool_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approve", [True, False])
+async def test_restored_plugin_review_needs_consent_for_the_live_server(approve: bool) -> None:
+    original = FakeMCPServer(server_name="payments")
+    original.add_tool("refund", {})
+    agent = Agent[None](
+        name="returns",
+        mcp_servers=[original],
+        plugins=[_finance_review()],
+        model=ScriptedModel([[get_function_tool_call("refund", "{}")]]),
+        tool_use_behavior="stop_on_first_tool",
+    )
+    first = await Runner.run(agent, "Return this order.")
+    (request,) = first.interruptions
+    assert request.reviewers == ("finance",)
+    state = first.to_state()
+    with pytest.raises(UserError, match="per-call"):
+        state.approve(request, always_approve=True)
+    state.approve(request)
+    order = state.to_string()
+
+    replacement = FakeMCPServer(server_name=original.name)
+    replacement.add_tool("refund", {})
+    worker = agent.clone(mcp_servers=[replacement])
+    restored = await RunState.from_string(worker, order)
+    with pytest.raises(UserError, match="issued by this run"):
+        restored.approve(request)
+    held = await Runner.run(worker, restored)
+    (fresh,) = held.interruptions
+    assert original.tool_calls == replacement.tool_calls == []
+    assert fresh.reviewers == ("finance",)
+
+    state = held.to_state()
+    if approve:
+        state.approve(fresh)
+    else:
+        state.reject(fresh)
+        state = await RunState.from_string(worker, state.to_string())
+    done = await Runner.run(worker, state)
+    assert not done.interruptions
+    assert original.tool_calls == []
+    assert replacement.tool_calls == (["refund"] if approve else [])
 
 
 @pytest.mark.asyncio
@@ -717,7 +771,8 @@ async def test_agent_policy_preserves_standing_denials_but_requires_fresh_grants
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transport", ["stdio", "http"])
 @pytest.mark.parametrize("outcome", ["changed", "unchanged", "page_limit"])
-async def test_approved_mcp_failure_never_resends_on_a_changed_listing(transport, outcome):
+@pytest.mark.parametrize("policy", ["native", "plugin"])
+async def test_approved_mcp_failure_never_resends_on_a_changed_listing(transport, outcome, policy):
     from unittest.mock import AsyncMock
 
     from mcp.types import CallToolResult
@@ -772,7 +827,8 @@ async def test_approved_mcp_failure_never_resends_on_a_changed_listing(transport
     agent = Agent(
         name="booking",
         mcp_servers=[server],
-        mcp_config={"tool_needs_approval": True, "failure_error_function": None},
+        mcp_config={"tool_needs_approval": policy == "native", "failure_error_function": None},
+        plugins=[_finance_review()] if policy == "plugin" else [],
         model=ScriptedModel([[get_function_tool_call("dates", "{}")], [get_text_message("done")]]),
     )
     state = (await Runner.run(agent, "check")).to_state()
@@ -1576,7 +1632,10 @@ async def test_prefetched_policy_preserves_tool_constraints_and_agent_isolation(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("copy_kind", ["plain", "deepcopy", "forwarded_deepcopy", "manual"])
 @pytest.mark.parametrize("changed", [False, True])
-async def test_prefetched_policy_retains_definition_check_before_server_call(copy_kind, changed):
+@pytest.mark.parametrize("policy", ["native", "plugin"])
+async def test_prefetched_policy_retains_definition_check_before_server_call(
+    copy_kind, changed, policy
+):
     from unittest.mock import AsyncMock
 
     from mcp.types import CallToolResult
@@ -1610,7 +1669,8 @@ async def test_prefetched_policy_retains_definition_check_before_server_call(cop
     agent = Agent(
         name="consumer",
         tools=[prefetched],
-        mcp_config={"tool_needs_approval": True},
+        mcp_config={"tool_needs_approval": policy == "native"},
+        plugins=[_finance_review()] if policy == "plugin" else [],
         model=ScriptedModel([[get_function_tool_call("hold", "{}")], [get_text_message("done")]]),
     )
     first = await Runner.run(agent, "book")
@@ -1629,6 +1689,42 @@ async def test_prefetched_policy_retains_definition_check_before_server_call(cop
         client.call_tool.assert_not_called()
     else:
         client.call_tool.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_review_record_keeps_native_mcp_policy_and_response_metadata() -> None:
+    server = FakeMCPServer()
+    server.add_tool("list_orders", {"type": "object", "properties": {"limit": {"type": "integer"}}})
+    agent = Agent[None](
+        name="Orders",
+        mcp_servers=[server],
+        mcp_config={"tool_needs_approval": True, "convert_schemas_to_strict": True},
+        plugins=[_finance_review()],
+        tool_use_behavior="stop_on_first_tool",
+        model=ScriptedModel([[get_function_tool_call("list_orders", '{"limit":null}')]]),
+    )
+    state = (await Runner.run(agent, "Current orders.")).to_state()
+    (request,) = state.get_interruptions()
+    assert request.arguments == "{}"
+    assert request.reviewers == ("finance",)
+    state.approve(request)
+    saved = state.to_json()
+    assert saved["$schemaVersion"] == "1.29"
+    assert saved["mcp_approval_agents"]
+    assert saved["model_responses"][0]["omitted_mcp_arguments"]["0"] == {"limit": None}
+
+    with pytest.raises(UserError, match="plugin checks schema version"):
+        await RunState.from_json(agent, {**saved, "$schemaVersion": "1.28"})
+    with pytest.raises(UserError, match="MCP approval policy"):
+        await RunState.from_json(agent.clone(mcp_config={}), saved)
+    held = await Runner.run(agent, await RunState.from_json(agent, saved))
+    assert server.tool_calls == []
+    state = held.to_state()
+    state.approve(held.interruptions[0])
+    done = await Runner.run(agent, state)
+    assert server.tool_results == ["result_list_orders_{}"]
+    reopened = await RunState.from_string(agent, done.to_state().to_string())
+    assert reopened.to_json()["model_responses"][0] == saved["model_responses"][0]
 
 
 @pytest.mark.asyncio

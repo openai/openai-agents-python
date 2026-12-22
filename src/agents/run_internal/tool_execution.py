@@ -134,7 +134,7 @@ from .items import (
     function_rejection_item,
     function_tool_error_output,
 )
-from .plugin_scope import ToolDispatch
+from .plugin_scope import ToolDispatch, plugin_failure
 from .plugin_tool_review import CheckedDispatch, check_local_tool, has_tool_check
 from .run_cancellation import (
     _await_task_result,
@@ -1712,6 +1712,7 @@ class _FunctionToolBatchExecutor:
         self.task_states: dict[asyncio.Task[Any], _FunctionToolTaskState] = {}
         self.teardown_cancelled_tasks: set[asyncio.Task[Any]] = set()
         self.results_by_tool_run: dict[int, Any] = {}
+        self.released: dict[int, tuple[ToolApprovalItem, ...]] = {}
         self.schema_bypassed_tool_runs: set[int] = set()
         self.output_items_by_tool_run: dict[int, ToolCallOutputItem] = {}
         self.pending_tasks: set[asyncio.Task[Any]] = set()
@@ -2105,7 +2106,7 @@ class _FunctionToolBatchExecutor:
         if has_mcp_approval_policy(func_tool._mcp_tool_binding):
             self.context_wrapper._bind_mcp_request(current_approval_item)
         task = asyncio.current_task()
-        await check_local_tool(
+        supplemental_review = await check_local_tool(
             self.context_wrapper,
             current_approval_item,
             func_tool,
@@ -2119,7 +2120,8 @@ class _FunctionToolBatchExecutor:
             approval_evaluation.check_invocation(func_tool, tool_call.arguments)
             if approval_status is not False:
                 tool_context._function_tool_arguments = approval_evaluation.prepared
-        if approval_status is None:
+        automatic = False
+        if approval_status is None and not supplemental_review:
             evaluation = approval_evaluation or await function_needs_approval(
                 func_tool, self.context_wrapper, tool_call
             )
@@ -2128,8 +2130,17 @@ class _FunctionToolBatchExecutor:
             approval_status = self.context_wrapper._function_approval_status(
                 func_tool, tool_call.call_id, current_approval_item
             )
-            if approval_status is None and evaluation.outcome == "invoke":
-                return None
+            automatic = approval_status is None and evaluation.outcome == "invoke"
+
+        if self.context_wrapper._pending_tool_review(tool_call.call_id):
+            # The buyer should see one question on today's terms, including any
+            # changes the supplier made while evaluating its own approval policy.
+            self.context_wrapper._bind_tool_review(current_approval_item, (), func_tool)
+            approval_status = self.context_wrapper._function_approval_status(
+                func_tool, tool_call.call_id, current_approval_item
+            )
+        elif automatic:
+            return None
 
         if approval_status is None:
             if self._should_run_pre_approval_tool_input_guardrails():
@@ -2241,6 +2252,7 @@ class _FunctionToolBatchExecutor:
         else:
             dispatch = _tool_dispatch(self.context_wrapper, None)
         with dispatch:
+            admission.record = self.context_wrapper._tool_invocations.get(tool_call.call_id)
             if not is_nested_continuation:
                 rejected_message = await _execute_tool_input_guardrails(
                     func_tool=func_tool,
@@ -2361,6 +2373,8 @@ class _FunctionToolBatchExecutor:
                     on_entry=admission.on_entry,
                     before_invoke=task_state.before_invoke,
                 )
+            if admission.offered:
+                self.released[id(task_state.tool_run)] = admission.offered
             real_result = invocation_result.output
             bypass_output_schema = invocation_result.is_sdk_generated_error
         except asyncio.CancelledError as e:
@@ -2480,6 +2494,31 @@ class _FunctionToolBatchExecutor:
                 )
             raise
 
+    def _outgoing_questions(self, run: ToolRunFunction, child: Any) -> list[ToolApprovalItem]:
+        pending = _questions_to_offer(child)
+        forms = self.released.get(id(run), ())
+        if not pending and not forms:
+            return pending
+        record = self.context_wrapper._tool_invocations.get(run.tool_call.call_id)
+        if (record is None or not record.reviewed_delegation) and not any(
+            q._plugin_review for q in pending
+        ):
+            return pending
+
+        from ..run_state import RunState
+
+        # The checkpoint tells us what's owed. Only the supplier can release a form.
+        if len(forms) == len(pending) and all(
+            form._review_id == request._review_id
+            and RunState._approval_items_match(form, request) is True
+            for form, request in zip(forms, pending, strict=True)
+        ):
+            return list(forms)
+        raise plugin_failure(
+            "The supplier didn't issue the pending forms. Check the service ledger for "
+            "this order. Don't replay an older snapshot."
+        )
+
     def _consume_nested_tool_run_result(
         self,
         tool_run: ToolRunFunction,
@@ -2489,7 +2528,7 @@ class _FunctionToolBatchExecutor:
             tool_run.tool_call,
             scope_id=self.tool_state_scope_id,
         )
-        return nested_run_result, _questions_to_offer(nested_run_result)
+        return nested_run_result, self._outgoing_questions(tool_run, nested_run_result)
 
     def _resolve_nested_tool_run_result(
         self,
@@ -2500,7 +2539,7 @@ class _FunctionToolBatchExecutor:
             tool_run.tool_call,
             scope_id=self.tool_state_scope_id,
         )
-        nested_interruptions = _questions_to_offer(nested_run_result)
+        nested_interruptions = self._outgoing_questions(tool_run, nested_run_result)
         if nested_run_result is None or not nested_interruptions:
             nested_run_result, nested_interruptions = self._consume_nested_tool_run_result(tool_run)
         return nested_run_result, nested_interruptions
@@ -2510,6 +2549,11 @@ class _FunctionToolBatchExecutor:
         for tool_run in self.tool_runs:
             result = self.results_by_tool_run[id(tool_run)]
             if isinstance(result, FunctionToolResult):
+                function_tool_results.append(result)
+                if isinstance(result.run_item, ToolApprovalItem) and result.run_item._plugin_review:
+                    # Finance may ask about a delegation that already has a paused
+                    # child. The app's decision will need that same checkpoint.
+                    continue
                 nested_run_result, nested_interruptions = self._consume_nested_tool_run_result(
                     tool_run
                 )
@@ -2518,7 +2562,6 @@ class _FunctionToolBatchExecutor:
                     if nested_interruptions:
                         result.interruptions = nested_interruptions
 
-                function_tool_results.append(result)
                 continue
 
             nested_run_result, nested_interruptions = self._resolve_nested_tool_run_result(tool_run)

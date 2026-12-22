@@ -172,6 +172,7 @@ def restore_issued_decisions(
                     or binding.executed
                     or binding.completed
                     or binding.mcp_protected
+                    or binding.tool_check_reserved
                     or binding.reserved_from_history
                 ):
                     raise AmbiguousSavedDecision
