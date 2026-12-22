@@ -175,6 +175,7 @@ from .items import (
     run_item_to_input_item,
     shell_rejection_item,
 )
+from .plugin_actions import PluginAction
 from .plugin_delegation import reserve_paused_delegates, validate_paused_delegates
 from .plugin_scope import current_origin
 from .plugin_tool_review import report_tool_refusal
@@ -394,7 +395,8 @@ async def run_final_output_hooks(
     hooks: RunHooks[TContext],
     context_wrapper: RunContextWrapper[TContext],
     final_output: Any,
-) -> None:
+) -> Any:
+    """Run end hooks and return the value to use for guardrails and the result."""
     agent_hook_context = AgentHookContext(
         context=context_wrapper.context,
         usage=context_wrapper.usage,
@@ -403,12 +405,22 @@ async def run_final_output_hooks(
     )
     context_wrapper._share_tool_state_with(agent_hook_context)
 
-    await gather_with_cancel(
-        hooks.on_agent_end(agent_hook_context, agent, final_output),
-        agent.hooks.on_end(agent_hook_context, agent, final_output)
-        if agent.hooks is not None
-        else _coro.noop_coroutine(),
-    )
+    action = PluginAction("before_output", final_output)
+
+    async def end_hooks() -> None:
+        # Prepare both arguments before scheduling either hook.
+        run_output = await action.output_for_callback()
+        local_hooks = agent.hooks
+        local_output = await action.output_for_callback() if local_hooks is not None else None
+        await gather_with_cancel(
+            action.invoke(hooks.on_agent_end, agent_hook_context, agent, run_output),
+            action.invoke(local_hooks.on_end, agent_hook_context, agent, local_output)
+            if local_hooks is not None
+            else _coro.noop_coroutine(),
+        )
+
+    await action.run(agent, context_wrapper, end_hooks)
+    return action.candidate
 
 
 async def execute_final_output_step(
@@ -429,12 +441,12 @@ async def execute_final_output_step(
     | None = None,
 ) -> SingleStepResult:
     """Finalize a turn once final output is known and run end hooks."""
-    final_output_hooks = (
-        run_final_output_hooks_fn
-        if run_final_output_hooks_fn is not None
-        else run_final_output_hooks
-    )
-    await final_output_hooks(public_agent, hooks, context_wrapper, final_output)
+    if run_final_output_hooks_fn is None:
+        final_output = await run_final_output_hooks(
+            public_agent, hooks, context_wrapper, final_output
+        )
+    else:
+        await run_final_output_hooks_fn(public_agent, hooks, context_wrapper, final_output)
 
     return SingleStepResult(
         original_input=original_input,
@@ -642,8 +654,14 @@ async def execute_handoffs(
 
     _raise_if_stopped()
     actual_handoff = run_handoffs[0]
-    with handoff_span(from_agent=public_agent.name) as span_handoff:
-        handoff = actual_handoff.handoff
+    handoff = actual_handoff.handoff
+    action = PluginAction("before_handoff", handoff)
+
+    async def transfer(
+        original_input: str | list[TResponseInputItem],
+        pre_step_items: list[RunItem],
+        new_step_items: list[RunItem],
+    ) -> SingleStepResult:
         if handoff._agent_ref is not None:
             target_agent = handoff._agent_ref()
             if target_agent is not None:
@@ -653,7 +671,8 @@ async def execute_handoffs(
             invocation_role="handoff",
         ):
             try:
-                new_agent: Agent[Any] = await _invoke_tool_callback(
+                new_agent: Agent[Any] = await action.invoke(
+                    _invoke_tool_callback,
                     on_entry,
                     handoff.on_invoke_handoff,
                     context_wrapper,
@@ -861,18 +880,25 @@ async def execute_handoffs(
         ):
             _register_tool_call_items(context_wrapper, [handoff_output])
 
-    return SingleStepResult(
-        original_input=original_input,
-        model_response=new_response,
-        pre_step_items=pre_step_items,
-        new_step_items=new_step_items,
-        next_step=NextStepHandoff(new_agent),
-        tool_input_guardrail_results=list(tool_input_guardrail_results or []),
-        tool_output_guardrail_results=list(tool_output_guardrail_results or []),
-        session_step_items=session_step_items,
-        nested_history_owned_items=nested_history_owned_items,
-        handoff_input_filtered=input_filter is not None,
-    )
+        return SingleStepResult(
+            original_input=original_input,
+            model_response=new_response,
+            pre_step_items=pre_step_items,
+            new_step_items=new_step_items,
+            next_step=NextStepHandoff(new_agent),
+            tool_input_guardrail_results=list(tool_input_guardrail_results or []),
+            tool_output_guardrail_results=list(tool_output_guardrail_results or []),
+            session_step_items=session_step_items,
+            nested_history_owned_items=nested_history_owned_items,
+            handoff_input_filtered=input_filter is not None,
+        )
+
+    with handoff_span(from_agent=public_agent.name) as span_handoff:
+        return await action.run(
+            public_agent,
+            context_wrapper,
+            lambda: transfer(original_input, pre_step_items, new_step_items),
+        )
 
 
 async def check_for_final_output_from_tools(

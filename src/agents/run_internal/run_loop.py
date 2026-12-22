@@ -939,7 +939,7 @@ async def finalize_max_turns_handler_output(
     output_text = format_final_output_text(agent, validated_output)
     synthesized_item = create_message_output_item(agent, output_text)
 
-    await run_final_output_hooks(agent, hooks, context_wrapper, validated_output)
+    validated_output = await run_final_output_hooks(agent, hooks, context_wrapper, validated_output)
 
     redacted_persistence_error: BaseException | None = None
     try:
@@ -1930,7 +1930,7 @@ async def start_streaming(
                     run_config.model_settings
                 ).store
 
-                await run_final_output_hooks(
+                validated_output = await run_final_output_hooks(
                     current_agent, hooks, context_wrapper, validated_output
                 )
 

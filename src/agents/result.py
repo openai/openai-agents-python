@@ -462,6 +462,7 @@ class RunResultBase(abc.ABC):
     )
     """Held pending Session write preserved when a non-streaming result becomes a RunState."""
     _required_plugin_checks: tuple[RequiredCheck, ...] = field(default=(), init=False, repr=False)
+    _plugin_checked_final_output: bool = field(default=False, init=False, repr=False, compare=False)
     _requires_handoff_input_guardrails: bool = field(default=False, init=False, repr=False)
     _issued_approval: _IssuedApproval | None = field(
         default=None, init=False, repr=False, compare=False
