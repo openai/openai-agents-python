@@ -641,6 +641,38 @@ async def test_tool_guardrail_callback_error_is_sanitized_on_child_span(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["input", "output"])
+async def test_tool_guardrail_hybrid_cancellation_keeps_child_span_error_free(stage: str) -> None:
+    class HybridCancellation(asyncio.CancelledError, Exception):
+        pass
+
+    async def cancel(
+        data: ToolInputGuardrailData | ToolOutputGuardrailData,
+    ) -> ToolGuardrailFunctionOutput:
+        raise HybridCancellation()
+
+    @tool(
+        tool_input_guardrails=[tool_input_guardrail(cancel)] if stage == "input" else [],
+        tool_output_guardrails=[tool_output_guardrail(cancel)] if stage == "output" else [],
+    )
+    async def lookup() -> str:
+        return "result"
+
+    model = ScriptedModel([[function_call("lookup", {}, call_id="read")]])
+    agent = Agent(name="reader", model=model, tools=[lookup])
+    with pytest.raises(asyncio.CancelledError):
+        await Runner.run(agent, "read")
+
+    spans = fetch_ordered_spans()
+    [function] = [s for s in spans if s.span_data.type == "function"]
+    [guardrail] = [s for s in spans if s.span_data.type == "guardrail"]
+    assert function.error == {"message": "Function span cancelled", "data": None}
+    assert guardrail.parent_id == function.span_id
+    assert guardrail.span_data.triggered is False
+    assert guardrail.error is None
+
+
+@pytest.mark.asyncio
 async def test_streamed_tool_tripwire_marks_guardrail_and_leaves_error_on_function() -> None:
     @tool_input_guardrail
     def block(data: ToolInputGuardrailData) -> ToolGuardrailFunctionOutput:

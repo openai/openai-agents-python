@@ -3017,6 +3017,8 @@ async def _execute_tool_input_guardrails(
             data = ToolInputGuardrailData(context=tool_context, agent=agent)
             try:
                 gr_out = await guardrail.run(data)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 _mark_tool_guardrail_error(span)
                 raise
@@ -3058,6 +3060,8 @@ async def _execute_tool_output_guardrails(
             data = ToolOutputGuardrailData(context=tool_context, agent=agent, output=real_result)
             try:
                 gr_out = await output_guardrail.run(data)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 _mark_tool_guardrail_error(span)
                 raise
