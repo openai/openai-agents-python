@@ -724,6 +724,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 self._session_items = None
                 raise
 
+        # The session may clear the list returned by get_items in place.
+        previous_items = list(previous_items)
+
         # Treat clear → add as one replacement transaction. Exception and CancelledError
         # both restore previous history, and restore settlement is always drained so a
         # cancel during restore cannot leave an empty session.
