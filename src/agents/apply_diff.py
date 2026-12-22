@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from io import StringIO
 from typing import Literal
 
@@ -51,6 +52,90 @@ SECTION_TERMINATORS = [
 END_SECTION_MARKERS = [*SECTION_TERMINATORS, END_FILE]
 
 
+class _SourceLines:
+    """Index whole-line blocks and split only the block being searched."""
+
+    _BLOCK_SIZE = 16 * 1024
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self._rows = [0]
+        self._starts = [0]
+        start = 0
+        while start + self._BLOCK_SIZE < len(text):
+            limit = start + self._BLOCK_SIZE
+            end = text.rfind("\n", start, limit + 1)
+            if end == -1:
+                # Isolate an oversized line so nearby searches never split it.
+                end = text.find("\n", limit + 1)
+                if end == -1:
+                    break
+            self._rows.append(self._rows[-1] + text.count("\n", start, end + 1))
+            start = end + 1
+            self._starts.append(start)
+        # Keep the final empty line even if the last block ends at a newline.
+        self._rows.append(self._rows[-1] + text.count("\n", start) + 1)
+        self._first = self._stop = 0
+        self._lines: list[str] = []
+        self._row = self._position = 0
+        self._single_lines: dict[int, str] = {}
+
+        # A failed EOF match can span two blocks before falling back to a third.
+        @lru_cache(maxsize=3)
+        def split_block(left: int, right: int) -> list[str]:
+            return text[left:right].replace("\r\n", "\n").split("\n")
+
+        self._split_block = split_block
+
+    def __len__(self) -> int:
+        return self._rows[-1]
+
+    def __getitem__(self, row: int) -> str:
+        if not self._first <= row < self._stop:
+            block = bisect_right(self._rows, row) - 1
+            self._first = self._rows[block]
+            self._stop = self._rows[block + 1]
+            left, right = self._starts[block], self._end(self._stop)
+            if self._stop == self._first + 1:
+                # A single row can be arbitrarily large. Slice it only once per search.
+                if block not in self._single_lines:
+                    self._single_lines[block] = self.text[left:right]
+                self._lines = [self._single_lines[block]]
+            else:
+                self._lines = self._split_block(left, right)
+        return self._lines[row - self._first]
+
+    def clear_cache(self) -> None:
+        """Release search storage before allocating the result."""
+        self._single_lines.clear()
+        self._split_block.cache_clear()
+        self._first = self._stop = 0
+        self._lines = []
+
+    def _offset(self, row: int) -> int:
+        # Output advances in source order. Skip whole blocks and scan each gap only once.
+        block = bisect_right(self._rows, row) - 1
+        if not self._rows[block] <= self._row <= row:
+            self._row = self._rows[block]
+            self._position = self._starts[block]
+        while self._row < row:
+            self._position = self.text.index("\n", self._position) + 1
+            self._row += 1
+        return self._position
+
+    def separator(self, row: int) -> str:
+        return "\r\n" if self.text.endswith("\r\n", 0, self._offset(row + 1)) else "\n"
+
+    def _end(self, stop: int) -> int:
+        # Exclude the last separator. Output emits it only if another line follows.
+        if stop == len(self):
+            return len(self.text)
+        return self._offset(stop) - len(self.separator(stop - 1))
+
+    def span(self, start: int, stop: int) -> str:
+        return self.text[self._offset(start) : self._end(stop)]
+
+
 def apply_diff(input: str, diff: str, mode: ApplyDiffMode = "default") -> str:
     """Apply a V4A diff to the provided text.
 
@@ -64,13 +149,10 @@ def apply_diff(input: str, diff: str, mode: ApplyDiffMode = "default") -> str:
     if mode == "create":
         return _parse_create_diff(diff_lines, newline=newline)
 
-    input_lines = input.replace("\r\n", "\n").split("\n")
+    input_lines = _SourceLines(input)
     parsed = _parse_update_diff(diff_lines, input_lines)
-    # Only mixed inputs need per-line metadata. Store one byte per separator.
-    crlf = bytearray()
-    if "\r\n" in input and input.count("\r\n") != len(input_lines) - 1:
-        crlf = bytearray(match[0] == "\r\n" for match in re.finditer(r"\r?\n", input))
-    return _apply_chunks(input_lines, crlf, parsed.chunks, newline=newline)
+    input_lines.clear_cache()
+    return _apply_chunks(input_lines, parsed.chunks, newline=newline)
 
 
 def _normalize_diff_lines(diff: str) -> list[str]:
@@ -126,7 +208,7 @@ def _parse_create_diff(lines: list[str], newline: str) -> str:
     return newline.join(output)
 
 
-def _parse_update_diff(lines: list[str], input_lines: list[str]) -> ParsedUpdateDiff:
+def _parse_update_diff(lines: list[str], input_lines: _SourceLines) -> ParsedUpdateDiff:
     parser = ParserState(lines=[*lines, END_PATCH])
     indexes = {
         normalize: _LineIndex(input_lines, lines, normalize) for _, normalize in _CONTEXT_STRENGTHS
@@ -239,7 +321,9 @@ class _LineIndex:
     # Bound storage per distinct diff line so frequent lines cannot crowd out rare keys.
     _MAX_POSITIONS_PER_LINE = 16
 
-    def __init__(self, lines: list[str], diff: list[str], normalize: Callable[[str], str]) -> None:
+    def __init__(
+        self, lines: _SourceLines, diff: list[str], normalize: Callable[[str], str]
+    ) -> None:
         self.lines = lines
         self.diff = diff
         self.normalize = normalize
@@ -257,7 +341,8 @@ class _LineIndex:
                     self.positions[self.normalize(raw[3:])] = []
                 elif not raw or raw.startswith((" ", "-")):
                     self.positions[self.normalize(raw[1:])] = []
-        while self.scanned < len(self.lines):
+        end = len(self.lines)
+        while self.scanned < end:
             i = self.scanned
             self.scanned += 1
             key = self.normalize(self.lines[i])
@@ -485,15 +570,14 @@ class ContextMatch:
     normalize: Callable[[str], str] | None = None
 
 
-def _search_end(lines: list[str], eof: bool) -> int:
-    # split("\n") leaves an empty element after the final newline. Exclude
-    # that terminator from EOF matches without copying the file for each hunk.
-    if eof and lines and lines[-1] == "":
+def _search_end(lines: _SourceLines, eof: bool) -> int:
+    # Exclude the empty final line from EOF matches, including for an empty file.
+    if eof and (not lines.text or lines.text.endswith("\n")):
         return len(lines) - 1
     return len(lines)
 
 
-def _find_context(lines: list[str], context: list[str], start: int, eof: bool) -> ContextMatch:
+def _find_context(lines: _SourceLines, context: list[str], start: int, eof: bool) -> ContextMatch:
     if eof:
         end = _search_end(lines, eof)
         end_start = max(0, end - len(context))
@@ -507,22 +591,26 @@ def _find_context(lines: list[str], context: list[str], start: int, eof: bool) -
 
 
 def _find_context_core(
-    lines: list[str], context: list[str], start: int, end: int | None = None
+    lines: _SourceLines, context: list[str], start: int, end: int | None = None
 ) -> ContextMatch:
     if not context:
         return ContextMatch(new_index=start, fuzz=0)
 
     last_start = (len(lines) if end is None else end) - len(context)
+    tail = context[1:]
     for fuzz, normalize in _CONTEXT_STRENGTHS:
+        first = normalize(context[0])
         for i in range(start, last_start + 1):
-            if _equals_slice(lines, context, i, normalize):
+            if normalize(lines[i]) == first and (
+                not tail or _equals_slice(lines, tail, i + 1, normalize)
+            ):
                 return ContextMatch(i, fuzz, normalize)
 
     return ContextMatch(new_index=-1, fuzz=0)
 
 
 def _equals_slice(
-    source: list[str], target: list[str], start: int, map_fn: Callable[[str], str]
+    source: _SourceLines, target: list[str], start: int, map_fn: Callable[[str], str]
 ) -> bool:
     for offset, target_value in enumerate(target):
         if map_fn(source[start + offset]) != map_fn(target_value):
@@ -530,7 +618,7 @@ def _equals_slice(
     return True
 
 
-def _apply_chunks(orig_lines: list[str], crlf: bytearray, chunks: list[Chunk], newline: str) -> str:
+def _apply_chunks(orig_lines: _SourceLines, chunks: list[Chunk], newline: str) -> str:
     output = StringIO()
     cursor = 0
     separator = ""
@@ -541,8 +629,8 @@ def _apply_chunks(orig_lines: list[str], crlf: bytearray, chunks: list[Chunk], n
         output.write(separator)
         output.write(line)
         separator = newline
-        if source_index is not None and source_index < len(crlf):
-            separator = "\r\n" if crlf[source_index] else "\n"
+        if source_index is not None and source_index + 1 < len(orig_lines):
+            separator = orig_lines.separator(source_index)
 
     for chunk in chunks:
         if chunk.orig_index > len(orig_lines):
@@ -554,15 +642,15 @@ def _apply_chunks(orig_lines: list[str], crlf: bytearray, chunks: list[Chunk], n
                 f"applyDiff: overlapping chunk at {chunk.orig_index} (cursor {cursor})"
             )
 
-        for index in range(cursor, chunk.orig_index):
-            emit(orig_lines[index], index)
+        if cursor < chunk.orig_index:
+            emit(orig_lines.span(cursor, chunk.orig_index), chunk.orig_index - 1)
         for offset, line in enumerate(chunk.ins_lines):
             replaced = chunk.orig_index + offset if offset < len(chunk.del_lines) else None
             emit(line, replaced)
         cursor = chunk.orig_index + len(chunk.del_lines)
 
-    for index in range(cursor, len(orig_lines)):
-        emit(orig_lines[index], index)
+    if cursor < len(orig_lines):
+        emit(orig_lines.span(cursor, len(orig_lines)), None)
     return output.getvalue()
 
 
