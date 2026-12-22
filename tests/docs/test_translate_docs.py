@@ -130,6 +130,54 @@ def test_a_heading_with_its_own_attribute_list_is_not_rewritten(translate_docs: 
     assert translate_docs.preserve_heading_anchors(source, translated) == translated
 
 
+def test_translate_file_keeps_link_destinations_with_their_translated_labels(
+    translate_docs: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "index.md"
+    target = tmp_path / "zh.md"
+    source.write_text(
+        "See [History](#history) and [Resume `RunState`](../results.md#resume).\n\n"
+        "## History\n\n![Graph](./assets/graph.png)\n",
+        encoding="utf-8",
+    )
+
+    # Simulate a translator that also translates any visible fragment identifiers.
+    def translate_chunk(chunk: str, instructions: str) -> str:
+        return (
+            chunk.replace("History", "历史记录")
+            .replace("Resume", "恢复")
+            .replace("#history", "#历史记录")
+            .replace("#resume", "#恢复")
+            .replace("./assets/", "../assets/")
+        )
+
+    monkeypatch.setattr(translate_docs, "translate_chunk", translate_chunk)
+    translate_docs.translate_file(str(source), str(target), "zh")
+
+    result = target.read_text(encoding="utf-8")
+    assert "[历史记录](#history)" in result
+    assert "[恢复 `RunState`](../results.md#resume)" in result
+    assert "## 历史记录 {#history}" in result
+    assert "![Graph](../assets/graph.png)" in result
+
+
+def test_translate_file_rejects_changed_link_destinations_before_writing(
+    translate_docs: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "index.md"
+    target = tmp_path / "ja.md"
+    source.write_text("[History](#history)", encoding="utf-8")
+    target.write_text("Previous translation", encoding="utf-8")
+
+    # Keep the original placeholder but change the destination around it.
+    monkeypatch.setattr(
+        translate_docs, "translate_chunk", lambda chunk, instructions: chunk.replace(")", "-new)")
+    )
+    with pytest.raises(ValueError, match="Protected Markdown changed"):
+        translate_docs.translate_file(str(source), str(target), "ja")
+    assert target.read_text(encoding="utf-8") == "Previous translation"
+
+
 def test_ref_pages_are_skipped_with_windows_separators(
     translate_docs: ModuleType,
     monkeypatch: pytest.MonkeyPatch,

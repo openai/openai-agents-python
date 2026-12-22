@@ -224,7 +224,7 @@ You must return **only** the translated markdown. Do not include any commentary,
 - Do not change the markdown data structure, including the indentations.
 - Section titles starting with # or ## must be a noun form rather than a sentence.
 - Section titles must be translated except for the Do-Not-Translate list.
-- Keep all placeholders such as `CODE_BLOCK_*`, `INLINE_CODE_*`, and `CODE_LINE_PREFIX` unchanged.
+- Keep all placeholders such as `CODE_BLOCK_*`, `INLINE_CODE_*`, `LINK_DEST_*`, and `CODE_LINE_PREFIX` unchanged.
 - Convert asset paths: `./assets/…` → `../assets/…`.  
   *Example:* `![img](./assets/pic.png)` → `![img](../assets/pic.png)`
 - Treat the **Do‑Not‑Translate list** and **Term‑Specific list** as case‑insensitive; preserve the original casing you see.
@@ -545,7 +545,10 @@ def placeholder_namespace(markdown: str) -> str:
     namespace_index = 0
     while True:
         namespace = f"T{namespace_index}_"
-        if f"CODE_BLOCK_{namespace}" not in markdown and f"INLINE_CODE_{namespace}" not in markdown:
+        if not any(
+            f"{prefix}_{namespace}" in markdown
+            for prefix in ("CODE_BLOCK", "INLINE_CODE", "LINK_DEST")
+        ):
             return namespace
         namespace_index += 1
 
@@ -599,6 +602,12 @@ def restore_code_blocks(markdown: str, code_blocks: list[str], *, namespace: str
         for idx, code_block in enumerate(code_blocks)
     }
     return restore_placeholders(markdown, replacements)
+
+
+# Match inline links after masking code. Images keep their separate asset path conversion.
+INLINE_LINK = re.compile(
+    r"(?<!!)\[(?P<label>[^\[\]]*)\]\((?P<destination>(?:[^()\n]|\([^()\n]*\))*)\)"
+)
 
 
 def translate_chunk(chunk: str, instructions: str) -> str:
@@ -658,13 +667,20 @@ def translate_file(file_path: str, target_path: str, lang_code: str) -> None:
     if current_chunk:
         chunks.append("\n".join(current_chunk))
 
+    link_destinations: dict[str, str] = {}
+
+    def protect_link(match: re.Match[str]) -> str:
+        placeholder = f"LINK_DEST_{namespace}{len(link_destinations):04}"
+        link_destinations[placeholder] = match["destination"]
+        return f"[{match['label']}]({placeholder})"
+
     inline_codes: list[str] = []
     protected_chunks: list[str] = []
     for chunk in chunks:
         protected_chunk, chunk_inline_codes = protect_inline_code(
             chunk, namespace=namespace, start_index=len(inline_codes)
         )
-        protected_chunks.append(protected_chunk)
+        protected_chunks.append(INLINE_LINK.sub(protect_link, protected_chunk))
         inline_codes.extend(chunk_inline_codes)
     chunks = protected_chunks
 
@@ -672,6 +688,13 @@ def translate_file(file_path: str, target_path: str, lang_code: str) -> None:
     translated_text = ""
     for _attempt in range(3):
         translated_text = "\n".join(translate_chunk(chunk, instructions) for chunk in chunks)
+        # Each placeholder must still be a whole destination, even when links change order.
+        destinations = {m["destination"] for m in INLINE_LINK.finditer(translated_text)}
+        if destinations != link_destinations.keys() or not placeholders_preserved(
+            translated_text, list(link_destinations)
+        ):
+            continue
+        translated_text = restore_placeholders(translated_text, link_destinations)
         placeholders = [
             *(code_block_placeholder(namespace, idx) for idx in range(len(code_blocks))),
             *(inline_code_placeholder(namespace, idx) for idx in range(len(inline_codes))),
