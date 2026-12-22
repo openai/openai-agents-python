@@ -1616,6 +1616,10 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
 ) -> None:
     actions: list[str] = []
 
+    class ParentHooks(RunHooks[Any]):
+        async def on_tool_start(self, context: Any, agent: Any, tool: Any) -> None:
+            actions.append("dispatch")
+
     @function_tool
     async def record() -> str:
         actions.append("record")
@@ -1675,17 +1679,31 @@ async def test_agent_tool_rejects_persistent_reasoning_before_child_work(
     first = await _run(parent, "Check", stream)
     saved = first.to_state()
     saved.approve(first.interruptions[0])
-    snapshot = saved.to_string()
-    # Retrying the same accepted outer call must never reach the child's record tool.
-    for _ in range(2):
-        state = await RunState.from_string(parent, snapshot)
-        with pytest.raises(UserError, match="top-level agent"):
-            await _run(parent, state, stream, run_config=config if source == "inherited" else None)
-    if source in {"agent", "inherited", "tool", "args", "body", "update_body"}:
-        assert actions == []
-    else:
-        assert actions and set(actions) == {"start"}
+    state = await RunState.from_string(parent, saved.to_string())
+    with pytest.raises(UserError, match="top-level agent"):
+        await _run(
+            parent,
+            state,
+            stream,
+            hooks=ParentHooks(),
+            run_config=config if source == "inherited" else None,
+        )
     assert not child_model.calls and len(parent_model.calls) == 1
+    restored = await RunState.from_string(parent, state.to_string())
+    blocked = restored.get_blocked_tool_approval_call_id(restored.get_interruptions()[0])
+    if source in {"hook", "llm_hook", "update"}:
+        child.model_settings = ModelSettings()
+        assert blocked == "child"
+        with pytest.raises(ModelBehaviorError, match="already executed"):
+            await _run(parent, restored, not stream, hooks=ParentHooks())
+        assert actions == ["dispatch", "start"] and not child_model.calls
+    else:
+        assert actions == [] and blocked is None
+        if source == "agent":
+            child.model_settings = ModelSettings()
+            child.model = ScriptedModel([[get_text_message("Done")]])
+            parent_model.enqueue([get_text_message("Final")])
+            assert (await _run(parent, restored, not stream)).final_output == "Final"
 
 
 @pytest.mark.allow_call_model_methods
