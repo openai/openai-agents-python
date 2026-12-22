@@ -1,0 +1,26 @@
+[project]
+name = "example-private-reply"
+dynamic = ["version"]
+description = "Mask a pickup code before Runner sends or saves an assistant reply."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["openai-agents>=0.30.0,<1"]
+keywords = ["openai-agents-plugin"]
+
+[project.urls]
+Issues = "https://github.com/openai/openai-agents-python/issues"
+
+[project.entry-points."openai_agents.plugins.v1"]
+"private_reply.mask_code" = "private_reply:mask_code"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/private_reply/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/private_reply"]

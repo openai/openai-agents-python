@@ -12,6 +12,8 @@ A shop can stop a direct refund by raising an exception in `RunHooks.on_tool_sta
 | Ask finance about a payment | [`check_tool`](#ask-for-review-of-an-unfamiliar-tool) | The Runner must dispatch the tool locally. Only the app can approve. |
 | Stop a transfer | [`before_handoff`](#stop-a-transfer-or-an-email) | It can distinguish two handoffs to the same desk. For an `Agent.as_tool()` route, use `check_tool` on the registered tool. |
 | Stop an end hook from sending a report | [`before_output`](#stop-a-transfer-or-an-email) | Earlier stream events and tool traces may already contain the report. If a tool sends it, check that tool. |
+| Format an email confirmation | [`filter_response` on the assistant's reply](protected_replies.md#format-an-email-confirmation) | You need no access to the email tool. If the app displays the tool result itself, format it in the app. |
+| Keep a private value off the client's screen | [`filter_response` to edit, `check_response` to veto release](protected_replies.md) | This waits for the completed reply and requires a supported adapter. |
 
 ## Ask for review of an unfamiliar tool
 
@@ -230,14 +232,14 @@ Try both routes with `run_config=preview_settings`. The preview should open. Che
 
 The check gets a read-only view with the selected tool name and declared destination. It gets no call arguments. For a desk-wide closure, you could check `selected.agent_name == "Reports"`. Here that would close both routes.
 
-Use `VetoDecision` for `before_handoff` and `before_output`. Return `PluginDecision.DENY` to veto or `None` to continue with the next check. Only `check_tool` can return `PluginDecision.REVIEW`.
+Use `VetoDecision` for `before_handoff`, `before_output`, and `check_response`. Return `PluginDecision.DENY` to veto or `None` to continue with the next check. Only `check_tool` can return `PluginDecision.REVIEW`.
 
 | Check | When it runs |
 | --- | --- |
 | `before_handoff` | Checks the selected route before its callback runs. A custom callback can select a different agent. Enable [`run_handoff_input_guardrails`](../guardrails.md#input-guardrails-after-a-handoff) to run the selected agent's input guardrails. |
 | `before_output` | Checks an independent copy of the typed final output, even for a report written by a tool. Use types that support `copy.deepcopy()`. A veto or copy failure stops both end hooks. |
 
-A `before_output` veto can't recall earlier stream events. If a tool wrote the report, its result may already be in a trace. The SDK includes sensitive trace data by default. [Choose what to capture](../tracing.md#sensitive-data) before the run starts.
+A `before_output` veto can't recall earlier stream events. [Protect the reply](protected_replies.md) if you need to check it before the client sees the first word. If a tool wrote the report, its result may already be in a trace. The SDK includes sensitive trace data by default. [Choose what to capture](../tracing.md#sensitive-data) before the run starts.
 
 A veto raises `PluginDeniedError`. A broken callback raises `PluginError`. Both stop the checked action. If [other work fails at the same time](#decide-how-far-a-check-should-apply), the app may see that error.
 

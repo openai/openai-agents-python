@@ -77,6 +77,7 @@ plugins:
                     - Review a tool: plugins/review_a_tool.md
                     - Resume a refund on another worker: plugins/refund_review.md
                     - Write a plugin: plugins/authoring.md
+                    - Protect a reply: plugins/protected_replies.md
                     - Find and install: plugins/packages.md
                     - Compatibility and recovery: plugins/compatibility.md
                 - Streaming: streaming.md
@@ -245,6 +246,7 @@ plugins:
                     - plugins/review_a_tool.md
                     - plugins/refund_review.md
                     - plugins/authoring.md
+                    - plugins/protected_replies.md
                     - plugins/packages.md
                     - plugins/compatibility.md
                 - streaming.md
@@ -300,6 +302,7 @@ plugins:
                     - plugins/review_a_tool.md
                     - plugins/refund_review.md
                     - plugins/authoring.md
+                    - plugins/protected_replies.md
                     - plugins/packages.md
                     - plugins/compatibility.md
                 - streaming.md
@@ -355,6 +358,7 @@ plugins:
                     - plugins/review_a_tool.md
                     - plugins/refund_review.md
                     - plugins/authoring.md
+                    - plugins/protected_replies.md
                     - plugins/packages.md
                     - plugins/compatibility.md
                 - streaming.md

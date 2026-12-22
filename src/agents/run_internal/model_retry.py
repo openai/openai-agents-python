@@ -11,7 +11,7 @@ import httpx2
 from openai import APIConnectionError, APITimeoutError, BadRequestError
 
 from .._httpx_compat import is_legacy_httpx_instance
-from ..exceptions import ModelBehaviorError, ModelTimeoutError
+from ..exceptions import ModelBehaviorError, ModelTimeoutError, _mark_error_data_redacted
 from ..items import ModelResponse, TResponseStreamEvent
 from ..logger import log_model_action_debug, logger
 from ..models._retry_runtime import (
@@ -77,15 +77,47 @@ _LEGACY_NETWORK_ERROR_TYPE_NAMES = (
 )
 
 
-class _StreamAttemptSkipped(Exception):
-    """The runner declined to start the model stream before provider retry handling applies."""
+class _ModelAttemptSkipped(Exception):
+    """The runner declined to start the request before provider retry handling applies."""
 
     def __init__(self, reason: Exception) -> None:
         super().__init__(reason)
         self.reason = reason
 
 
+class _RedactedModelFailure(ModelBehaviorError):
+    """Carry retry classification across a capture boundary without the provider exception."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        _mark_error_data_redacted(self)
+        self.advice = ModelRetryAdvice(normalized=ModelRetryNormalizedError(is_abort=True))
+        self.conversation_locked = False
+
+    def classify(self, request: ModelRetryAdviceRequest, advice: ModelRetryAdvice | None) -> None:
+        facts = _normalize_retry_error(request.error, advice, has_hosted_mcp=request.has_hosted_mcp)
+        delay = facts.retry_after if type(facts.retry_after) in (int, float) else None
+        self.advice = ModelRetryAdvice(
+            suggested=advice.suggested if advice and type(advice.suggested) is bool else None,
+            replay_safety=advice.replay_safety
+            if advice and advice.replay_safety in ("safe", "unsafe")
+            else None,
+            response_started=bool(advice and advice.response_started is True),
+            retry_after=delay,
+            normalized=ModelRetryNormalizedError(
+                status_code=facts.status_code if type(facts.status_code) is int else None,
+                retry_after=delay,
+                is_abort=facts.is_abort is True,
+                is_network_error=facts.is_network_error is True,
+                is_timeout=facts.is_timeout is True,
+            ),
+        )
+        self.conversation_locked = _is_conversation_locked_error(request.error)
+
+
 def _is_conversation_locked_error(error: Exception) -> bool:
+    if isinstance(error, _RedactedModelFailure):
+        return error.conversation_locked
     return (
         isinstance(error, BadRequestError) and getattr(error, "code", "") == "conversation_locked"
     )
@@ -654,6 +686,8 @@ async def get_response_with_retry(
                 response.usage, request_attempt - 1, reported_usage
             )
             return response
+        except _ModelAttemptSkipped as skipped:
+            raise skipped.reason from None
         except Exception as error:
             if isinstance(error, ModelBehaviorError) and error._terminal_usage is not None:
                 reported_usage[request_attempt] = error._terminal_usage
@@ -682,14 +716,18 @@ async def get_response_with_retry(
                     request_attempt += 1
                     continue
 
-            provider_advice = get_retry_advice(
-                ModelRetryAdviceRequest(
-                    error=error,
-                    attempt=policy_attempt,
-                    stream=False,
-                    previous_response_id=previous_response_id,
-                    conversation_id=conversation_id,
-                    has_hosted_mcp=has_hosted_mcp,
+            provider_advice = (
+                error.advice
+                if isinstance(error, _RedactedModelFailure)
+                else get_retry_advice(
+                    ModelRetryAdviceRequest(
+                        error=error,
+                        attempt=policy_attempt,
+                        stream=False,
+                        previous_response_id=previous_response_id,
+                        conversation_id=conversation_id,
+                        has_hosted_mcp=has_hosted_mcp,
+                    )
                 )
             )
             decision = await _evaluate_retry(
@@ -862,7 +900,7 @@ async def stream_response_with_retry(
                 if stream_owner is not None and not stream_owner.done():
                     await _cancel_and_drain_model_attempt_task(stream_owner)
             return
-        except _StreamAttemptSkipped as skipped:
+        except _ModelAttemptSkipped as skipped:
             raise skipped.reason from None
         except BaseException as error:
             if (

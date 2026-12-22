@@ -28,6 +28,7 @@ Before you install a publisher, review its callback. Both of these plugins run w
 - Run [first.py](../../docs/assets/plugins/first.py) with just the SDK installed. It prints the instructions that reached the model.
 - [Require approval for a tool call](finance_review/README.md). Decline the refund and check that the payment service received no request.
 - Run `uv run python examples/plugins/hold_report.py` from the repository root. A report to the wrong recipient creates one draft and sends no email.
+- [Protect a reply](private_reply/README.md) and check what a new worker reads from history.
 
 ## Install from a released tag
 

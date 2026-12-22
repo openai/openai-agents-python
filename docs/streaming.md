@@ -33,7 +33,9 @@ To report progress *while* a function tool runs, pass a callback or queue in [lo
 
 ## Raw response events
 
-[`RawResponsesStreamEvent`][agents.stream_events.RawResponsesStreamEvent] objects wrap raw events from the model. Each object's `data` field contains an OpenAI Responses API event with a type such as `response.created` or `response.output_text.delta`. A text delta is a fragment of a message. It can arrive before the agent calls a tool or hands off to another agent.
+[`RawResponsesStreamEvent`][agents.stream_events.RawResponsesStreamEvent] objects usually wrap raw events from the model. Each object's `data` field contains an OpenAI Responses API event with a type such as `response.created` or `response.output_text.delta`. A text delta is a fragment of a message. It can arrive before the agent calls a tool or hands off to another agent.
+
+With [protected replies](plugins/protected_replies.md), the Runner requests a completed response. It emits stream events only after the reply passes the installed checks. Tool traffic can still contain sensitive data.
 
 Computer-tool raw events keep the same preview-vs-GA distinction as stored results. Preview flows stream `computer_call` items with one `action`, while `gpt-5.5` can stream `computer_call` items with batched `actions[]`. The higher-level [`RunItemStreamEvent`][agents.stream_events.RunItemStreamEvent] surface does not add a special computer-only event name for this: both shapes still surface as `tool_called`, and the screenshot result comes back as `tool_output` wrapping a `computer_call_output` item.
 

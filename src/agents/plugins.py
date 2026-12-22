@@ -31,6 +31,7 @@ from weakref import ReferenceType, ref
 from typing_extensions import TypeVar
 
 from . import items, run_config, tool as tool_api
+from ._response_parts import ResponsePart
 from .exceptions import (
     PluginConflictError as PluginConflictError,
     PluginDeniedError as PluginDeniedError,
@@ -53,6 +54,7 @@ __all__ = [
     "PluginHandoff",
     "PluginToolCall",
     "RequiredChecks",
+    "ResponsePart",
     "VetoDecision",
 ]
 
@@ -137,7 +139,7 @@ class PluginHandoff:
         return selected is not None and selected is handoff
 
 
-_CHECK_HOOKS: tuple[str, ...] = ("check_tool", "before_handoff", "before_output")
+_CHECK_HOOKS: tuple[str, ...] = ("check_tool", "before_handoff", "before_output", "check_response")
 
 
 @dataclass(frozen=True)
@@ -290,8 +292,39 @@ class Plugin(Generic[TContext]):
     The default Agent.as_tool extractor preserves empty output that passed this check.
     """
 
+    filter_response: (
+        Callable[
+            [PluginContext[TContext], tuple[ResponsePart, ...]],
+            MaybeAwaitable[tuple[str, ...] | None],
+        ]
+        | None
+    ) = field(default=None, repr=False)
+    """Return a tuple with one string per part, or None to leave the reply unchanged.
+
+    Use part.text for an unchanged part. Parts include refusals in their original positions.
+    Each editor sees previous edits. If an edit erases a refusal or invalidates a citation,
+    Runner withholds the reply. Even in run_streamed(), Runner requests a complete response.
+    After all checks pass, stream readers get Responses events built from the edited parts.
+    """
+
+    check_response: (
+        Callable[
+            [PluginContext[TContext], tuple[ResponsePart, ...]],
+            MaybeAwaitable[VetoDecision],
+        ]
+        | None
+    ) = field(default=None, repr=False)
+    """Inspect the finished edit, including citation metadata. Return DENY to withhold it.
+
+    Every checker sees the same unreleased parts. Treat them as sensitive.
+    Use either response hook with OpenAIResponsesModel over HTTP or ScriptedModel,
+    local history and preserve_raw_usage disabled. Runner withholds responses with
+    unknown item, content or citation types. Protect tool traffic, protocol IDs
+    and prior history separately. The provider can retain its original response.
+    """
+
     def __post_init__(self) -> None:
-        for hook in _CHECK_HOOKS:
+        for hook in (*_CHECK_HOOKS, "filter_response"):
             callback = getattr(self, hook)
             if callback is not None and not callable(callback):
                 raise PluginError(f"{self.name} needs a callable for {hook}.")

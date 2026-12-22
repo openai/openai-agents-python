@@ -927,24 +927,23 @@ class OpenAIResponsesModel(Model):
             stream=stream,
             prompt=prompt,
         )
-        client = self._get_client()
-
         if not stream:
-            response = await client.responses.create(**create_kwargs)
+            response = await self._request_response(create_kwargs)
             if getattr(response, "status", None) in {"failed", "incomplete", "cancelled"}:
                 raise response_terminal_failure_error(f"response.{response.status}", response)
             _mark_transport_request_without_usage(response)
-            return cast(Response, response)
+            return response
 
+        client = self._get_client()
         streaming_response = getattr(client.responses, "with_streaming_response", None)
         stream_create = getattr(streaming_response, "create", None)
         if not callable(stream_create):
             # Some tests and custom clients only implement `responses.create()`. Fall back to the
             # older path in that case and simply omit request IDs for streamed calls. Keep it in
             # the existing stream wrapper so terminal request accounting stays transport-owned.
-            response = await client.responses.create(**create_kwargs)
+            events = await client.responses.create(**create_kwargs)
             return _ResponseStreamWithRequestId(
-                cast(AsyncIterator[ResponseStreamEvent], response),
+                cast(AsyncIterator[ResponseStreamEvent], events),
                 request_id=None,
                 cleanup=_no_stream_cleanup,
             )
@@ -964,6 +963,10 @@ class OpenAIResponsesModel(Model):
             request_id=getattr(api_response, "request_id", None),
             cleanup=lambda: api_response_cm.__aexit__(None, None, None),
         )
+
+    async def _request_response(self, create_kwargs: dict[str, Any]) -> Response:
+        """Return the decoded HTTP body before diagnostic or trace capture."""
+        return cast(Response, await self._get_client().responses.create(**create_kwargs))
 
     def _build_response_create_kwargs(
         self,

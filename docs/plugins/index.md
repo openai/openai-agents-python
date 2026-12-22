@@ -113,7 +113,7 @@ For a one-request edit, use `ctx.turn`. Turns start at one. A second user questi
 
 ## Can I use this in my app?
 
-This preview covers the ordinary Python `Runner` on 3.10–3.14, including sync and streamed runs. Before sending a live order, [try a request with your middleware](compatibility.md#try-one-order-with-your-middleware).
+This preview covers the ordinary Python `Runner` on 3.10–3.14, including sync and streamed runs. [Protected replies require a supported adapter](protected_replies.md#check-your-adapter-before-enabling-protection). Before sending a live order, [try a request with your middleware](compatibility.md#try-one-order-with-your-middleware).
 
 Realtime, voice, hosted history, UI and [workflow integrations such as Temporal](compatibility.md#can-i-use-plugins-in-a-temporal-workflow) are outside this preview.
 
@@ -121,4 +121,6 @@ Realtime, voice, hosted history, UI and [workflow integrations such as Temporal]
 
 - [Hold a refund for finance](review_a_tool.md). Try both decisions and check the payment attempts.
 - [Stop a transfer or an email](authoring.md#stop-a-transfer-or-an-email). Count what reached the outbox.
+- [Mask a pickup code](protected_replies.md). Check what the screen and the reopened order show.
+- [Format an email confirmation](protected_replies.md#format-an-email-confirmation) without changing the email tool.
 - [Choose a plugin hook or a native SDK feature](authoring.md#choose-a-hook) for something you want to build.
