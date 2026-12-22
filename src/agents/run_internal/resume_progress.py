@@ -14,7 +14,6 @@ from ..agent_tool_state import (
     _AgentToolInvocation,
     _AgentToolResumeCheckpoint,
     _IssuedApproval,
-    _retire_agent_tool_resume,
     peek_agent_tool_run_result,
     record_agent_tool_run_result,
 )
@@ -209,6 +208,10 @@ def _stream_loop(
 async def _join_owned_work(
     result: RunResult | RunResultStreaming | None = None, *, state: RunState | None = None
 ) -> None:
+    if state is not None and result is not None and not result.interruptions:
+        # Cleanup, a stream subscriber or the parent's extractor can still lose the result.
+        state._retire_agent_tool_resume()
+
     if (owner := _current_owner()) is not None:
         await owner.drain_children()
         delegation = owner.delegation
@@ -222,7 +225,7 @@ async def _join_owned_work(
             delegation.parked = result
         if (progress := owner.resume) is not None:
             owner.resume = None
-            progress.finish(delegation, result)
+            progress.finish(result)
 
 
 async def _begin_ordinary_turn(state: RunState | None) -> bool:
@@ -314,10 +317,13 @@ class _ResumePlan:
             if pending is None and not answered and result is None and child.parked is not None:
                 pending = child.parked
                 record_agent_tool_run_result(call, pending, scope_id=scope)
-            if isinstance(pending, _AgentToolResumeCheckpoint) and pending.continuation != "spent":
+            if (
+                isinstance(pending, _AgentToolResumeCheckpoint)
+                and pending.state._agent_tool_continuation != "spent"
+            ):
                 step = pending.state._current_step
                 current = step.interruptions if isinstance(step, NextStepInterruption) else []
-                unusable |= not answered and pending.continuation == "lost_result"
+                unusable |= not answered and pending.state._agent_tool_continuation == "lost_result"
             elif isinstance(pending, (RunResult, RunResultStreaming)):
                 current = pending.interruptions
                 unusable |= not answered and pending._lost_child_result
@@ -423,9 +429,7 @@ class _ResumeProgress:
             and (key := tool_output_identity(item.raw_item)) is not None
         }
 
-    def finish(
-        self, delegation: _AgentToolInvocation | None, result: RunResult | RunResultStreaming | None
-    ) -> None:
+    def finish(self, result: RunResult | RunResultStreaming | None) -> None:
         # The owner has now joined every producer, including those stopped at cutoff.
         # A delivered stream already shares its state with the new approval checkpoint.
         if not isinstance(result, RunResultStreaming) and (
@@ -436,13 +440,7 @@ class _ResumeProgress:
             )
         ):
             self.state._terminal_unrecoverable = True
-        _retire_agent_tool_resume(
-            delegation,
-            self.state,
-            lost_child=self._plan is not None and self._plan.finish(result, self.computer_tools),
-            finished=(
-                self.state._terminal_unrecoverable
-                or self.state._handoff_guardrails_pending
-                or (result is not None and not result.interruptions)
-            ),
-        )
+        if self._plan is not None and self._plan.finish(result, self.computer_tools):
+            self.state._retire_agent_tool_resume(lost_child=True)
+        elif self.state._terminal_unrecoverable or self.state._handoff_guardrails_pending:
+            self.state._retire_agent_tool_resume()

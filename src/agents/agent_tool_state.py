@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypeGuard
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 from ._tool_invocation import tool_invocation_identity_and_scope
 
@@ -33,11 +33,14 @@ class _AgentToolResumeCheckpoint:
     state: RunState
     approval_identities: frozenset[tuple[str, str, str, str]]
     has_mcp_approval: bool = False
-    continuation: Literal["active", "spent", "lost_result"] = "active"
+
+    def __post_init__(self) -> None:
+        if self.state._agent_tool_continuation is None:
+            self.state._agent_tool_continuation = "active"
 
     @property
     def interruptions(self) -> list[Any]:
-        if self.continuation == "spent":
+        if self.state._agent_tool_continuation == "spent":
             return []
         interruptions = self.state.get_interruptions()
         return interruptions if isinstance(interruptions, list) else []
@@ -299,7 +302,7 @@ def get_agent_tool_resume_state(run_result: Any) -> Any | None:
 def has_pending_agent_tool_run(run_result: Any) -> bool:
     """Return whether a nested approval or in-flight resume still permits continuation."""
     if isinstance(run_result, _AgentToolResumeCheckpoint):
-        return run_result.continuation == "active"
+        return run_result.state._agent_tool_continuation == "active"
     return bool(getattr(run_result, "interruptions", None))
 
 
@@ -365,20 +368,6 @@ def peek_agent_tool_run_result(
 
     candidate_id = next(iter(candidate_ids))
     return _agent_tool_run_results_by_obj.get(candidate_id)
-
-
-def _retire_agent_tool_resume(
-    invocation: _AgentToolInvocation | None, state: RunState, *, lost_child: bool, finished: bool
-) -> None:
-    """Keep the child's approval decisions without granting another invocation."""
-    if not (lost_child or finished) or invocation is None or (call := invocation.call) is None:
-        return
-    pending = peek_agent_tool_run_result(call, scope_id=invocation.scope_id)
-    if isinstance(pending, _AgentToolResumeCheckpoint) and pending.state is state:
-        if lost_child:
-            pending.continuation = "lost_result"
-        elif finished:
-            pending.continuation = "spent"
 
 
 def drop_agent_tool_run_result(
