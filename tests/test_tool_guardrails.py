@@ -629,8 +629,10 @@ async def test_tool_guardrail_callback_error_is_sanitized_on_child_span(
     assert ("private-detail" in function["error"]["data"]["error"]) == include_sensitive
     checks = [s for s in spans if s["span_data"]["type"] == "guardrail"]
     if stage == "output":
-        assert checks.pop(0)["error"] is None
-    [failed] = checks
+        input_check, failed = checks
+        assert input_check["error"] is None
+    else:
+        [failed] = checks
     assert failed["parent_id"] == function["id"]
     assert failed["span_data"] == {
         "type": "guardrail",
