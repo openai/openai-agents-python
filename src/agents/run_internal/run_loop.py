@@ -70,8 +70,7 @@ from ..logger import (
 )
 from ..memory import Session
 from ..model_settings import ModelSettings
-from ..models import openai_responses
-from ..models._persistent_reasoning import has_persistent_reasoning
+from ..models._persistent_reasoning import _requests_deadline
 from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
@@ -1244,9 +1243,11 @@ async def start_streaming(
         checked_input: list[TResponseInputItem] = []
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
-        def _commit_model_turn() -> None:
+        def _commit_model_turn(dispatched: bool) -> None:
             streamed_result.current_turn = current_turn
-            if run_state is not None and _has_output_guardrails(current_agent, run_config):
+            if run_state is not None and (
+                dispatched or _has_output_guardrails(current_agent, run_config)
+            ):
                 run_state._current_turn = current_turn
 
         def _commit_server_response(
@@ -2701,25 +2702,22 @@ def _model_attempt_input(
     model: Model,
     items: list[TResponseInputItem],
     settings: ModelSettings,
-    on_model_dispatch: Callable[[], None] | None,
+    on_model_dispatch: Callable[[bool], None] | None,
+    *,
+    stream: bool,
 ) -> list[TResponseInputItem]:
     """Validate the actual request after hooks, including on retries."""
     items = items if isinstance(items, list) else list(items)
     validate_run_settings(settings, items)
     if on_model_dispatch is not None:
-        # Only the native adapters validate the fully converted persistent request
-        # before dispatch. A rejected renewal must leave the last turn available.
-        native = type(model) in (
-            openai_responses.OpenAIResponsesModel,
-            openai_responses.OpenAIResponsesWSModel,
-        )
-        if native and has_persistent_reasoning(settings):
-            defer_model_dispatch(model, on_model_dispatch)
+        # Once the adapter reports dispatch, even a failed request spends a turn.
+        if model._reports_dispatch(stream=stream) and _requests_deadline(settings, items):
+            defer_model_dispatch(model, partial(on_model_dispatch, True))
         else:
             # A worker can select an incompatible adapter when resuming a checkpoint.
             if reject := getattr(type(model), "_reject_persistent_reasoning", None):
                 reject(settings, items)
-            on_model_dispatch()
+            on_model_dispatch(False)
     return items
 
 
@@ -2836,7 +2834,7 @@ async def run_single_turn_streamed(
     on_response_hooks_started: Callable[[], None] | None = None,
     run_state: RunState[Any] | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
-    on_model_dispatch: Callable[[], None] | None = None,
+    on_model_dispatch: Callable[[bool], None] | None = None,
 ) -> SingleStepResult:
     """Run a single streamed turn and emit events as results arrive."""
     await wait_for_parent_input_guardrails()
@@ -3036,7 +3034,9 @@ async def run_single_turn_streamed(
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
         return model.stream_response(
             filtered.instructions,
-            _model_attempt_input(model, filtered.input, model_settings, on_model_dispatch),
+            _model_attempt_input(
+                model, filtered.input, model_settings, on_model_dispatch, stream=True
+            ),
             model_settings,
             all_tools,
             output_schema,
@@ -3300,7 +3300,7 @@ async def run_single_turn(
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
-    on_model_dispatch: Callable[[], None] | None = None,
+    on_model_dispatch: Callable[[bool], None] | None = None,
 ) -> SingleStepResult:
     """Run a single non-streaming turn of the agent loop."""
     await wait_for_parent_input_guardrails()
@@ -3434,7 +3434,7 @@ async def get_new_response(
     defer_llm_end_hooks: bool = False,
     reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
-    on_model_dispatch: Callable[[], None] | None = None,
+    on_model_dispatch: Callable[[bool], None] | None = None,
 ) -> ModelResponse:
     """Call the model and return the raw response, handling retries and hooks."""
     public_agent = bindings.public_agent
@@ -3526,7 +3526,7 @@ async def get_new_response(
             get_response=lambda: model.get_response(
                 system_instructions=filtered.instructions,
                 input=_model_attempt_input(
-                    model, filtered.input, model_settings, on_model_dispatch
+                    model, filtered.input, model_settings, on_model_dispatch, stream=False
                 ),
                 model_settings=model_settings,
                 tools=all_tools,

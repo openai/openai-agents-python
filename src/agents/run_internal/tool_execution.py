@@ -46,6 +46,7 @@ from .._tool_identity import (
 from ..agent import Agent
 from ..agent_tool_state import (
     _interruptions_for_checkpoint,
+    _nested_decision_state,
     _questions_to_offer,
     consume_agent_tool_run_result,
     get_agent_tool_state_scope,
@@ -67,6 +68,7 @@ from ..exceptions import (
     _raise_data_redacted_error,
 )
 from ..items import (
+    InputItem,
     ItemHelpers,
     MCPApprovalResponseItem,
     RunItem,
@@ -2242,6 +2244,13 @@ class _FunctionToolBatchExecutor:
                 tool_lookup_key=get_function_tool_lookup_key_for_tool(func_tool),
             )
         else:
+            # A restored child resumes saved input even if its builder has changed.
+            saved = _nested_decision_state(pending_nested_result)
+            validate_agent_tool(None, saved._original_input)
+            validate_agent_tool(None, saved._pending_input)
+            for item in saved._generated_items:
+                if isinstance(item, InputItem):
+                    validate_agent_tool(None, [item.raw_item])
             dispatch = _tool_dispatch(self.context_wrapper, None)
         with dispatch:
             if not is_nested_continuation:

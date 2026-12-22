@@ -1031,8 +1031,10 @@ class AgentRunner:
                 def _attempt_input_guardrail_results() -> list[InputGuardrailResult]:
                     return input_guardrail_results[input_guardrail_attempt_start:]
 
-                def _commit_model_turn() -> None:
-                    if run_state is not None and _has_output_guardrails(current_agent, run_config):
+                def _commit_model_turn(dispatched: bool) -> None:
+                    if run_state is not None and (
+                        dispatched or _has_output_guardrails(current_agent, run_config)
+                    ):
                         run_state._current_turn = current_turn
 
                 def _commit_server_response(

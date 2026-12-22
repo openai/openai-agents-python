@@ -572,6 +572,22 @@ class OpenAIResponsesModel(Model):
     def _prompt_owns_model(self, prompt: ResponsePromptParam | None) -> bool:
         return prompt is not None and not self._model_is_explicit
 
+    def _reports_dispatch(self, *, stream: bool) -> bool:
+        # Only an inherited request and transport are guaranteed to report dispatch.
+        cls = type(self)
+        if stream:
+            native = cls.stream_response is OpenAIResponsesModel.stream_response
+        else:
+            native = cls.get_response is OpenAIResponsesModel.get_response
+        if isinstance(self, OpenAIResponsesWSModel):
+            return (
+                native
+                and cls._fetch_response is OpenAIResponsesWSModel._fetch_response
+                and type(self)._iter_websocket_response_events
+                is OpenAIResponsesWSModel._iter_websocket_response_events
+            )
+        return native and cls._fetch_response is OpenAIResponsesModel._fetch_response
+
     def _get_request_settings(
         self,
         settings: ModelSettings,

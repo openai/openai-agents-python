@@ -7,7 +7,7 @@ from typing import TypeVar
 
 _MODEL_RUN_OWNER: ContextVar[object | None] = ContextVar("model_run_owner", default=None)
 
-_DEFERRED_DISPATCH: ContextVar[dict[object, Callable[[], None]] | None] = ContextVar(
+_DEFERRED_DISPATCH: ContextVar[list[tuple[object, Callable[[], None]]] | None] = ContextVar(
     "deferred_model_dispatch", default=None
 )
 
@@ -26,7 +26,7 @@ def model_run_context(owner: object) -> Iterator[None]:
 
 
 def defer_model_dispatch(model: object, on_dispatch: Callable[[], None]) -> None:
-    _DEFERRED_DISPATCH.set({model: on_dispatch})
+    _DEFERRED_DISPATCH.set([(model, on_dispatch)])
 
 
 def take_model_dispatch(model: object) -> Callable[[], None] | None:
@@ -34,7 +34,7 @@ def take_model_dispatch(model: object) -> Callable[[], None] | None:
     dispatch = _DEFERRED_DISPATCH.get()
     # Timed attempts can run in a copy of the caller's context. Consume the
     # shared entry so the caller's retry policy cannot claim it a second time.
-    return dispatch.pop(model, None) if dispatch else None
+    return dispatch.pop()[1] if dispatch and dispatch[0][0] is model else None
 
 
 def get_model_run_owner() -> object | None:
