@@ -1144,6 +1144,11 @@ class RunState(Generic[TContext, TAgent]):
     def add_input(self, input: str | list[TResponseInputItem]) -> None:
         """Stage input for admission immediately before the next resumed model call.
 
+        If a function tool awaits approval and the same response includes a pending
+        handoff, you can stage input even with `stop_on_first_tool`. After a successful
+        handoff, the runner prepares the message for the receiving agent.
+        Staging input does not approve the tool call or change its arguments.
+
         String input is normalized to a user message. Multiple calls preserve insertion order.
         The input remains pending until its guardrails and conversation ownership boundary accept
         it. Terminal states reject new input before mutating the state.
@@ -1168,7 +1173,6 @@ class RunState(Generic[TContext, TAgent]):
                 if item.tool_name is not None
             }
             # Completed siblings also participate in the resumed turn's final-output decision.
-            # A pending handoff takes precedence and continues with the receiving agent instead.
             if (
                 self._last_processed_response is not None
                 and not self._last_processed_response.handoffs
@@ -1180,13 +1184,70 @@ class RunState(Generic[TContext, TAgent]):
                 isinstance(tool_use_behavior, dict)
                 and bool(response_tool_names & set(tool_use_behavior.get("stop_at_tool_names", [])))
             )
-            if stops_before_next_model or callable(tool_use_behavior):
+            if (
+                stops_before_next_model or callable(tool_use_behavior)
+            ) and not self._has_pending_handoff():
                 raise UserError(
                     "Cannot add input to an interrupted RunState whose tool result may end the run"
                 )
 
         normalized = ItemHelpers.input_to_new_input_list(input)
         self._pending_input.extend(copy.deepcopy(normalized))
+
+    def _has_pending_handoff(self) -> bool:
+        """An open transfer takes precedence over finalizing a tool result on resume."""
+        response = self._last_processed_response
+        return bool(response and response.handoffs and self._can_resume_before_handoff())
+
+    def _can_resume_before_handoff(self) -> bool:
+        """Check the current turn without registering calls or changing child approvals."""
+        from .agent_tool_state import has_pending_agent_tool_run, peek_agent_tool_run_result
+        from .run_internal.run_steps import NextStepRunAgain
+        from .run_internal.tool_execution import extract_tool_call_id
+
+        if self._terminal_unrecoverable or self._handoff_guardrails_pending:
+            return False
+        # An active child can already be past approval and waiting for its next model call.
+        if isinstance(self._current_step, NextStepRunAgain):
+            return True
+        response = self._last_processed_response
+        if self._current_step is None or response is None or self._context is None:
+            return False
+
+        # A callback can fail after dispatch but before it publishes an output. Resume
+        # refuses to replay any such call, including a hosted approval or the handoff itself.
+        records = self._context._tool_invocations
+        blocked = {
+            call_id
+            for call in response._queued_calls()
+            if (call_id := extract_tool_call_id(call)) is not None
+            and (record := records.get(call_id)) is not None
+            and record.executed
+            and not record.completed
+        }
+        # An agent tool can continue from its own checkpoint instead of running again.
+        for run in response.functions:
+            if run.tool_call.call_id not in blocked:
+                continue
+            pending = peek_agent_tool_run_result(
+                run.tool_call, scope_id=self._agent_tool_state_scope_id
+            )
+            if not has_pending_agent_tool_run(pending):
+                return False
+            child = _existing_child_state(pending)
+            if child is None or not child._can_resume_before_handoff():
+                return False
+            blocked.remove(run.tool_call.call_id)
+        if blocked:
+            return False
+
+        # The runner chooses one handoff and ignores the rest. It can publish that choice
+        # before a hook or filter fails, leaving the original interruption in place.
+        call_ids = {run.tool_call.call_id for run in response.handoffs}
+        return not any(
+            isinstance(item, HandoffOutputItem) and extract_tool_call_id(item.raw_item) in call_ids
+            for item in self._generated_items
+        )
 
     def clear_pending_input(self) -> None:
         """Remove all input staged for the next resumed model call."""

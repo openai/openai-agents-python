@@ -331,7 +331,7 @@ class OpenAIChatCompletionsModel(Model):
                     requests=1,
                     input_tokens=response.usage.prompt_tokens or 0,
                     output_tokens=response.usage.completion_tokens or 0,
-                    total_tokens=response.usage.total_tokens or 0,
+                    total_tokens=ChatCmplHelpers.get_total_tokens(response.usage),
                     # BeforeValidator in Usage normalizes these from Chat Completions types
                     input_tokens_details=response.usage.prompt_tokens_details,  # type: ignore[arg-type]
                     output_tokens_details=response.usage.completion_tokens_details,  # type: ignore[arg-type]

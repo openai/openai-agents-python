@@ -1441,8 +1441,8 @@ class ImageGenerationTool:
         Accepts `ImageGenerationToolConfig`, the OpenAI SDK's typed config, or an inline
         dictionary with known image options. Use `ImageGenerationToolConfig` to annotate
         reusable configurations. Reads and indexed mutations use this widened type.
-        For example, set `model="gpt-image-2.5-sunburst"` or
-        `model="gpt-image-2.5-flare"` with `quality="xhigh"` or `quality="max"`.
+        Set `model="gpt-image-2.6-flare"` for fast drafts or `model="gpt-image-2.6-sunburst"`
+        for fine detail. Both support `quality="xhigh"` and `quality="max"`.
         Settings are forwarded unchanged; the API validates model-specific support.
         """
     else:

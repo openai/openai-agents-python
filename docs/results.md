@@ -205,9 +205,11 @@ This recovery does not apply after the run has accepted a final output, complete
 
 Use [`RunState.add_input()`][agents.run_state.RunState.add_input] when new user input arrives after a run pauses or stops after a completed turn, but before the unfinished run reaches its next model call. A string becomes a user message, and multiple calls preserve insertion order. The staged input is part of serialized `RunState`, so it survives `to_json()` / `from_json()` and `to_string()` / `from_string()` round trips.
 
+If a tool call needs approval, review its arguments before you approve it. Staging a message does not change those arguments. For example, you can ask for a shorter summary without changing how the tool generates the report.
+
 ```python
 state = result.to_state()
-state.add_input("Also keep the generated report in the project folder.")
+state.add_input("Summarize the report in two sentences.")
 
 for interruption in state.get_interruptions():
     state.approve(interruption)
@@ -215,7 +217,13 @@ for interruption in state.get_interruptions():
 result = await Runner.run(agent, state)
 ```
 
-On resume, the runner applies both the current agent's input guardrails and the input guardrails from [`RunConfig`][agents.run.RunConfig] only to the staged input. When a client-managed [`Session`][agents.memory.session.Session] is configured, the runner converts the accepted staged input into a durable [`InputItem`][agents.items.InputItem] and awaits the session write before issuing the model request. Without a client-managed session or server-managed conversation, the runner converts the accepted staged input into an `InputItem` before issuing the model request. For a server-managed conversation, the input remains pending until the server request accepts it. Across serialization, resume, and replay-safe retries, the SDK preserves one durable `InputItem` occurrence. This SDK occurrence guarantee is not a provider-delivery guarantee: if a retry policy returns `RetryDecision(approve_unsafe_replay=True)` after a request may have reached the provider, the runner can resend the staged input and provider-side work can repeat. Successfully admitted input appears in `new_items` as an `InputItem`. Read [`RunState.pending_input`][agents.run_state.RunState.pending_input] for a detached copy, or call [`RunState.clear_pending_input()`][agents.run_state.RunState.clear_pending_input] to discard all staged input before resuming.
+The runner prepares the message for the agent active after the tool call and any [handoff](handoffs.md). If the handoff succeeds, the receiving agent takes over. If the handoff's `failure_error_function` handles an invocation error, the agent that requested the handoff stays active. Only stage input that you can share with either agent.
+
+Before adding the message to the active agent's input, the runner checks the staged input against that agent's input guardrails and those from [`RunConfig`][agents.run.RunConfig]. A [model input filter](running_agents.md#call-model-input-filter) can still change or remove the message. Optional [input guardrails after a handoff](guardrails.md#input-guardrails-after-a-handoff) can also block the model call.
+
+If the same model response requests both a function tool and a handoff, the runner attempts the handoff before applying [`stop_on_first_tool`](agents.md#tool-use-behavior). In v0.29.0, `add_input()` can still raise `UserError` while the tool awaits approval, even when the handoff later succeeds.
+
+When a client-managed [`Session`][agents.memory.session.Session] is configured, the runner converts the accepted staged input into a durable [`InputItem`][agents.items.InputItem] and awaits the session write before issuing the model request. Without a client-managed session or server-managed conversation, the runner converts the accepted staged input into an `InputItem` before issuing the model request. For a server-managed conversation, the input remains pending until the server request accepts it. Across serialization, resume, and replay-safe retries, the SDK preserves one durable `InputItem` occurrence. This SDK occurrence guarantee is not a provider-delivery guarantee: if a retry policy returns `RetryDecision(approve_unsafe_replay=True)` after a request may have reached the provider, the runner can resend the staged input and provider-side work can repeat. Successfully admitted input appears in `new_items` as an `InputItem`. Read [`RunState.pending_input`][agents.run_state.RunState.pending_input] for a detached copy, or call [`RunState.clear_pending_input()`][agents.run_state.RunState.clear_pending_input] to discard all staged input before resuming.
 
 `RunState.add_input()` rejects a terminal state, a state with no remaining model turns, a state in which an accepted model response is awaiting local processing, and an interrupted state whose pending tool result may end the run before another model call. In those cases, finish the current run and start a new user turn instead.
 

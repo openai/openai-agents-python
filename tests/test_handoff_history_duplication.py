@@ -699,6 +699,55 @@ async def test_to_input_list_normalized_uses_custom_filter_input_items() -> None
     assert "function_call_output" not in normalized_types
 
 
+@pytest.mark.asyncio
+async def test_normalized_replay_omits_calls_pruned_from_handoff_input() -> None:
+    @function_tool
+    def lookup() -> str:
+        return "found"
+
+    def omit_outputs(data: HandoffInputData) -> HandoffInputData:
+        return data.clone(
+            input_items=tuple(
+                item
+                for item in data.new_items
+                if isinstance(item, (ReasoningItem, ToolCallItem, HandoffCallItem))
+            )
+        )
+
+    delegate_model = ScriptedModel([[get_text_message("done")], [get_text_message("next")]])
+    delegate = Agent(name="delegate", model=delegate_model)
+    source_model = ScriptedModel()
+    source = Agent(
+        name="source",
+        model=source_model,
+        tools=[lookup],
+        handoffs=[handoff(delegate, input_filter=omit_outputs)],
+    )
+    source_model.extend(
+        [
+            [
+                _create_reasoning_item(source).raw_item,
+                get_function_tool_call("lookup", "{}", call_id="lookup"),
+                get_handoff_tool_call(delegate, call_id="transfer"),
+            ]
+        ]
+    )
+
+    result = await Runner.run(source, "start")
+    received = delegate_model.calls[0].input
+    assert isinstance(received, list)
+    assert [_input_item_text(item) for item in received] == ["start"]
+    full_history = result.to_input_list()
+    for call_id in ("lookup", "transfer"):
+        types = [item.get("type") for item in full_history if item.get("call_id") == call_id]
+        assert types == ["function_call", "function_call_output"]
+
+    normalized = result.to_input_list(mode="normalized")
+    await Runner.run(delegate, normalized)
+    assert [_input_item_text(item) for item in normalized] == ["start", "done"]
+    assert delegate_model.calls[1].input == normalized
+
+
 @pytest.mark.parametrize("streamed", [False, True], ids=["non_streamed", "streamed"])
 @pytest.mark.asyncio
 async def test_non_nested_filtered_handoff_does_not_add_occurrence_lineage(

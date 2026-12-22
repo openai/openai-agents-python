@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..agent import Agent
 from ..exceptions import InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered
@@ -31,6 +31,9 @@ from .run_cancellation import (
 )
 from .run_steps import QueueCompleteSentinel
 
+if TYPE_CHECKING:
+    from ..run_state import RunState
+
 __all__ = [
     "run_single_input_guardrail",
     "run_single_output_guardrail",
@@ -53,6 +56,7 @@ class _InputGuardrailToolGate:
     awaited_parent: _InputGuardrailToolGate | None = None
     enclosing: _InputGuardrailToolGate | None = None
     cancel_tools: set[Callable[[], None]] = field(default_factory=set)
+    run_state: RunState[Any] | None = field(default=None, repr=False)
 
 
 _input_guardrail_tool_gate: ContextVar[_InputGuardrailToolGate | None] = ContextVar(
@@ -81,7 +85,7 @@ def agent_tool_run_scope(check: RunSettingsCheck) -> Iterator[None]:
 
 def validate_run_settings(
     settings: ModelSettings | None = None,
-    items: Sequence[TResponseInputItem] = (),
+    items: Sequence[TResponseInputItem] | None = None,
     *,
     prepared_overrides: ModelSettings | None = None,
     overrides: ModelSettings | None = None,
@@ -91,6 +95,9 @@ def validate_run_settings(
     gate = _input_guardrail_tool_gate.get()
     if gate is None or not gate.settings_checks:
         return
+    if items is None:
+        # Before an action, check what is staged now. Requests supply their filtered input.
+        items = gate.run_state._pending_input if gate.run_state is not None else ()
     if settings is not None and (prepared_overrides is not None or overrides is not None):
         settings = settings.resolve(prepared_overrides).resolve(overrides)
     for check in gate.settings_checks:
@@ -113,6 +120,7 @@ def input_guardrail_tool_gate_scope(
     *,
     checking: bool = False,
     settings_check: RunSettingsCheck | None = None,
+    run_state: RunState[Any] | None = None,
 ) -> Iterator[None]:
     """Own the current verdict and tool cancellations without losing an enclosing veto."""
     gate = _InputGuardrailToolGate(should_cancel=should_cancel)
@@ -122,6 +130,7 @@ def input_guardrail_tool_gate_scope(
         gate.settings_checks = (child_check,)
     if settings_check is not None:
         gate.settings_checks += (settings_check,)
+        gate.run_state = run_state
     current = _input_guardrail_tool_gate.get()
     if checking:
         # A validator skips its own verdict but remains subject to enclosing runs.

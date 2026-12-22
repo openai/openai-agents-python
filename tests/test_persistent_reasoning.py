@@ -2892,6 +2892,63 @@ async def test_session_does_not_automatically_compact_an_opaque_exchange(source:
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream, late", [(False, False), (True, False), (True, True)])
+async def test_stored_renewal_before_first_expiry_preserves_approval(
+    stream: bool, late: bool
+) -> None:
+    actions: list[str] = []
+    requests: list[dict[str, Any]] = []
+
+    @function_tool(needs_approval=True)
+    def write() -> str:
+        actions.append("write")
+        return "saved"
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        reply = (
+            get_response_obj([get_function_tool_call("write", "{}", "call_1")], "resp_tool")
+            if len(requests) == 1
+            else get_response_obj([get_text_message("Done")], "resp_done")
+        )
+        return _reply(request, dict(reply.model_dump(), status="completed"))
+
+    async with _mock_client(handler) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+            tools=[write],
+        )
+        paused = await Runner.run(agent, "Start", auto_previous_response_id=True, max_turns=2)
+        worker = agent.clone(model_settings=ModelSettings())
+        state = await RunState.from_string(worker, paused.to_state().to_string())
+        state.approve(state.get_interruptions()[0])
+
+        def stage_renewal(*_: Any) -> bool:
+            state.add_input([_update()])
+            return True
+
+        if late:
+            write.is_enabled = stage_renewal
+        else:
+            state.add_input([_update()])
+        with pytest.raises(UserError, match="previous_response_id"):
+            await _run(worker, state, stream)
+        assert not actions and len(requests) == 1
+        assert state.has_remaining_turns and state.pending_input == [_update()]
+
+        write.is_enabled = True
+        restored = await RunState.from_string(agent, state.to_string())
+        done = await _run(agent, restored, not stream)
+        assert done.final_output == "Done" and not done.to_state().has_remaining_turns
+        assert actions == ["write"] and len(requests) == 2
+        assert requests[-1]["previous_response_id"] == "resp_tool"
+        assert requests[-1]["input"].count(_update()) == 1
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("stored", [False, True], ids=["replay", "stored"])
 async def test_native_settings_pause_for_manual_renewal(stream: bool, stored: bool) -> None:

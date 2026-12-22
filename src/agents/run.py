@@ -123,6 +123,7 @@ from .run_internal.items import (
     copy_input_items,
     ensure_nested_history_run_item_occurrence_key,
     normalize_resumed_input,
+    prepare_initial_guardrail_input,
     reconcile_nested_history_owned_input_after_rewrite,
 )
 from .run_internal.model_provider_lifecycle import (
@@ -726,6 +727,7 @@ class AgentRunner:
                         input_guardrail_tool_gate_scope(
                             should_cancel_parallel_model_task_on_input_guardrail_trip,
                             settings_check=settings_check,
+                            run_state=input if isinstance(input, RunState) else None,
                         ),
                     ):
                         return await _run_with_response_owner(
@@ -1294,7 +1296,9 @@ class AgentRunner:
                             await run_input_guardrails(
                                 starting_agent,
                                 sequential_guardrails,
-                                copy_input_items(original_input),
+                                prepare_initial_guardrail_input(
+                                    original_input, run_config, streamed=False
+                                ),
                                 context_wrapper,
                                 input_guardrail_results,
                             )
@@ -2002,7 +2006,9 @@ class AgentRunner:
                                     await run_input_guardrails(
                                         starting_agent,
                                         sequential_guardrails,
-                                        copy_input_items(original_input),
+                                        prepare_initial_guardrail_input(
+                                            original_input, run_config, streamed=False
+                                        ),
                                         context_wrapper,
                                         input_guardrail_results,
                                     )
@@ -2061,7 +2067,9 @@ class AgentRunner:
                                     run_input_guardrails(
                                         starting_agent,
                                         parallel_guardrails,
-                                        copy_input_items(original_input),
+                                        prepare_initial_guardrail_input(
+                                            original_input, run_config, streamed=False
+                                        ),
                                         context_wrapper,
                                         input_guardrail_results,
                                     )
@@ -3312,7 +3320,7 @@ class AgentRunner:
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
                 agent_tool_configuration_run(configuration_agent),
-                input_guardrail_tool_gate_scope(settings_check=settings_check),
+                input_guardrail_tool_gate_scope(settings_check=settings_check, run_state=run_state),
                 track_span_usage(),
             ):
                 await start_streaming(

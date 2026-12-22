@@ -683,6 +683,18 @@ class RunConfig:
     be resumed.
     """
 
+    input_guardrail_input_format: Literal["preserve", "input_items"] | None = None
+    """Choose the input format for initial agent and run-level input guardrails.
+
+    - ``None`` (default) preserves strings in non-streaming runs and wraps them in a list
+      containing a user message in streaming runs.
+    - ``"preserve"`` passes prepared strings through in both modes.
+    - ``"input_items"`` wraps prepared strings in a list containing a user message in both modes.
+
+    Prepared lists, including input combined with session history, remain lists. This option
+    does not change model input, result input, or checks after a handoff or on resume.
+    """
+
     input_queue: RunInputQueue | None = None
     """Optional queue for live user messages. Pass one queue per active run."""
 
@@ -718,10 +730,15 @@ class RunConfig:
                 str | OutputGuardrailBlockedMessageFormatter | None
             ) = None,
             run_handoff_input_guardrails: bool = False,
+            input_guardrail_input_format: Literal["preserve", "input_items"] | None = None,
             input_queue: RunInputQueue | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
+        if self.input_guardrail_input_format not in (None, "preserve", "input_items"):
+            raise ValueError(
+                "input_guardrail_input_format must be 'preserve', 'input_items', or None"
+            )
         if self.input_queue is not None and not isinstance(self.input_queue, RunInputQueue):
             raise TypeError("input_queue must be a RunInputQueue or None")
         if not isinstance(self.run_handoff_input_guardrails, bool):

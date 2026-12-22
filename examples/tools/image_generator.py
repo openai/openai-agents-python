@@ -31,10 +31,10 @@ def open_file(path: str) -> None:
 async def main():
     image_config: ImageGenerationToolConfig = {
         "type": "image_generation",
-        "model": "gpt-image-2.5-flare",
+        "model": "gpt-image-2.6-flare",
         "action": "generate",
         "size": "1536x864",
-        # Use xhigh or max for higher quality with GPT Image 2.5 models.
+        # For more detail, try gpt-image-2.6-sunburst with xhigh or max quality.
         "quality": "low",
     }
     agent = Agent(
