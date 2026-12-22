@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 
 from agents import apply_diff
-from agents.apply_diff import _LineIndex
+from agents.apply_diff import _LineIndex, _SourceLines
 
 
 def _apply_counting_tail_reads(source: str, diff: str, tail: str) -> tuple[str, int]:
@@ -13,27 +15,21 @@ def _apply_counting_tail_reads(source: str, diff: str, tail: str) -> tuple[str, 
     position = source.split("\n").index(tail)
     reads = 0
 
-    class Lines(list[str]):
-        def __getitem__(self, key):
+    class CountingLines(_SourceLines):
+        def __getitem__(self, row: int) -> str:
             nonlocal reads
-            if key == position or (
-                isinstance(key, slice) and position in range(*key.indices(len(self)))
-            ):
+            if row == position:
                 reads += 1
-            return super().__getitem__(key)
+            return super().__getitem__(row)
 
-        def __iter__(self):
-            for i in range(len(self)):
-                yield self[i]
+        def span(self, start: int, stop: int) -> str:
+            nonlocal reads
+            if start <= position < stop:
+                reads += 1
+            return super().span(start, stop)
 
-    class Text(str):
-        def replace(self, old: str, new: str, count: int = -1, /) -> str:
-            return Text(super().replace(old, new, count))
-
-        def split(self, sep: str | None = None, maxsplit: int = -1) -> list[str]:
-            return Lines(super().split(sep, maxsplit))
-
-    result = apply_diff(Text(source), diff)
+    with patch("agents.apply_diff._SourceLines", CountingLines):
+        result = apply_diff(source, diff)
     return result, reads
 
 
@@ -49,7 +45,7 @@ def test_reused_anchor_bounds_cached_positions_in_a_blank_suffix() -> None:
     assert apply_diff(source, diff) == "root\nA\n\nx\n" + "\n" * 8191
 
     # The returned text cannot expose how many offsets the unsuccessful header search retained.
-    index = _LineIndex(source.split("\n"), diff.split("\n"), str.strip)
+    index = _LineIndex(_SourceLines(source), diff.split("\n"), str.strip)
     assert index.find("root", 2) == -1
     assert len(index.positions[""]) <= 16
 
@@ -539,3 +535,51 @@ def test_apply_diff_eof_hunk_preserves_crlf() -> None:
     original = "a\r\nb\r\n"
     diff = "@@\n+c\n*** End of File"
     assert apply_diff(original, diff) == "a\r\nb\r\nc\r\n"
+
+
+def test_apply_diff_preserves_unicode_and_mixed_endings_across_blocks() -> None:
+    # Match across a block boundary and copy multiple blocks between edits.
+    prefix = "\n" * (_SourceLines._BLOCK_SIZE - len("keep\r"))
+    gap = "猫🐈\r\n\n" * 8192
+    source = prefix + "keep\r\n  old  \n" + gap + "last\r\n"
+    diff = "@@\n keep\n-old\n+new\n+extra\n@@\n-last\n+end\n*** End of File"
+    assert apply_diff(source, diff) == prefix + "keep\r\nnew\nextra\r\n" + gap + "end\r\n"
+
+
+def test_apply_diff_preserves_literal_carriage_returns_at_block_edges() -> None:
+    prefix = "x" * _SourceLines._BLOCK_SIZE
+    source = prefix + "\r\r\nold\rvalue\nlast\r"
+    assert apply_diff(source, "@@\n-old\rvalue\n+new") == prefix + "\r\r\nnew\nlast\r"
+
+
+def test_reused_anchor_does_not_repeatedly_split_competing_blocks() -> None:
+    keys = [f"k{i}" for i in range(64)]
+    head = "group\nsetup\n" + "".join(f"{key}\nend\n" for key in keys)
+    gap = "p\n" * (_SourceLines._BLOCK_SIZE // 2)
+    tail = "group\n" + "".join(f"{key}\nother\n" for key in keys)
+    source = head + gap + tail + "x" * (2 * _SourceLines._BLOCK_SIZE) + "\n"
+    diff = "@@ setup\n+start\n" + "".join(f"@@ group\n {key}\n-end\n+END\n" for key in keys)
+    expected = source.replace("setup\n", "setup\nstart\n").replace("end\n", "END\n")
+    _assert_bounded_copies(source, diff, expected, source.index("other"))
+
+
+def test_alternating_eof_fallbacks_reuse_a_long_line() -> None:
+    tail = "x" * (2 * _SourceLines._BLOCK_SIZE) + "\ny\n"
+    source = "old\n" * 96 + tail
+    diff = ("@@\n-old\n+new\n*** End of File\n@@\n-old\n-old\n+new\n+new\n*** End of File\n") * 32
+    _assert_bounded_copies(source, diff, "new\n" * 96 + tail, source.index("x"))
+
+
+def _assert_bounded_copies(source: str, diff: str, expected: str, marker: int) -> None:
+    # Count slices containing the marker, including the final output copy.
+    copies = 0
+
+    class Text(str):
+        def __getitem__(self, key):
+            nonlocal copies
+            if isinstance(key, slice) and marker in range(*key.indices(len(self))):
+                copies += 1
+            return super().__getitem__(key)
+
+    assert apply_diff(Text(source), diff) == expected
+    assert 0 < copies <= 3
