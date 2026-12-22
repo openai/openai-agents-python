@@ -32,6 +32,19 @@ uv run python examples/sandbox/tutorials/vision_website_clone/main.py --docker
 
 Open `output/index.html` locally after the run to inspect the generated clone. Open the copied draft screenshots to inspect the agent's visual-debug loop.
 
+## Compare models
+
+The tutorial uses `gpt-6.2-sol` by default. To compare how closely [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) matches the same mockup, run the tutorial again. Astra costs more per token, and each round of screenshot review adds to the cost.
+
+Use a fresh output directory for the second run to preserve the first run's files.
+
+```bash
+comparison_dir=$(mktemp -d) &&
+  uv run python examples/sandbox/tutorials/vision_website_clone/main.py --model gpt-6.3-astra --output-dir "$comparison_dir"
+```
+
+Compare `$comparison_dir/index.html` and its screenshots with the files in the original `output/` directory.
+
 ## Demo shape
 
 - Inputs: one checked-in PNG reference screenshot mounted under `reference/`.
