@@ -6443,12 +6443,14 @@
 <p><code>reasoning.mode</code> and <code>reasoning.context</code> are Responses-only settings. Chat Completions uses only <code>reasoning.effort</code>, and the supported effort levels depend on the model and API surface. Use the Responses API for GPT-5.6 <code>"max"</code> effort. The Chat Completions adapter ignores mode and context with a warning; set <code>strict_feature_validation=True</code> on the OpenAI provider to turn that warning into an error.</p>
 <p>When using <code>context="all_turns"</code>, preserve the conversation through <code>previous_response_id</code>, a server-side Responses API conversation, or by including prior reasoning items in the next request. For stateless <code>store=False</code> calls, request <code>reasoning.encrypted_content</code> in the response, then include those reasoning items as input in the next request.</p>
 <h4 id="computertool-model-selection">ComputerTool model selection</h4>
-<p>If an agent includes <a class="autorefs autorefs-internal" title="ComputerTool
+<p>For browser tasks, try <a href="https://developers.openai.com/api/docs/models/gpt-6.1-terra">GPT-6.1 Terra</a> to interpret screenshots and choose actions. Set <code>model="gpt-6.1-terra"</code> on the agent and register <a class="autorefs autorefs-internal" title="ComputerTool
 
 
   
       dataclass
-  " href="../ref/tool/#agents.tool.ComputerTool"><code>ComputerTool</code></a>, the effective model on the actual Responses request determines which computer-tool payload the SDK sends. When the agent does not set <code>model</code>, normal SDK model-selection precedence applies. The built-in SDK default, currently <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a>, supports the GA built-in <code>computer</code> tool. If <code>OPENAI_DEFAULT_MODEL</code> or <code>RunConfig.model</code> overrides that default, select a model that supports computer use. Set <code>model</code> on the agent when you want to choose a different capability and cost profile for the computer-use workload; for example, <code>model="gpt-6.2-sol"</code> selects GPT-6.2 Sol. Explicit <code>computer-use-preview</code> requests keep the older <code>computer_use_preview</code> payload.</p>
+  " href="../ref/tool/#agents.tool.ComputerTool"><code>ComputerTool</code></a>.</p>
+<p><code>RunConfig.model</code> overrides the agent's model. If neither the run nor the agent specifies a model, the SDK uses <code>OPENAI_DEFAULT_MODEL</code>. If you leave that variable unset, the built-in default <a href="https://developers.openai.com/api/docs/models/gpt-5.6-luna"><code>gpt-5.6-luna</code></a> also supports computer use.</p>
+<p>The model on the Responses request determines which payload the SDK sends. GPT-6.1 Terra and GPT-5.6 Luna use the built-in <code>computer</code> tool. Explicit <code>computer-use-preview</code> requests keep the older <code>computer_use_preview</code> payload.</p>
 <p>With a registered <a class="autorefs autorefs-internal" title="ComputerTool
 
 
