@@ -114,7 +114,7 @@ from ..models import _persistent_reasoning
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
-from ..run_state import RunState, _NestedApprovalOwner
+from ..run_state import RunState, _NestedApprovalOwner, _tool_results_may_end_run
 from ..tool import (
     ApplyPatchTool,
     CodeInterpreterTool,
@@ -3162,6 +3162,7 @@ async def resolve_interrupted_turn(
             invocation_role="handoff",
         )
     _validate_unresolved_function_calls(context_wrapper, missing_function_tools)
+
     pending_handoffs = [
         handoff
         for handoff in reconciled_handoffs
@@ -3169,6 +3170,22 @@ async def resolve_interrupted_turn(
         or handoff.tool_call.call_id not in executed_handoff_call_ids
     ]
     _check_selected_handoff(pending_handoffs, run_config)
+
+    # Older checkpoints can lose a handoff during live tool resolution without an
+    # invocation binding error. Protect staged input before executing a terminal tool.
+    if (
+        run_state is not None
+        and run_state._pending_input
+        and not pending_handoffs
+        and selectable_function_runs
+        and any(isinstance(item, HandoffCallItem) for item in processed_response.new_items)
+        and _tool_results_may_end_run(public_agent, selectable_function_runs)
+    ):
+        raise UserError(
+            "Cannot resume with pending input because the handoff is no longer available "
+            "and a tool result may end the run. Restore the handoff or clear the pending input."
+        )
+
     function_tool_runs = await _select_function_tool_runs_for_resume(
         selectable_function_runs,
         approval_items_by_call_id=function_approval_items_by_call_id,
