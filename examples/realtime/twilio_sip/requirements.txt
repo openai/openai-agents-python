@@ -6,5 +6,5 @@ openai>=3.66.0,<4
 httpx2>=2.13.1; python_version < "3.11"
 httpx2>=2.18.1; python_version >= "3.11"
 uvicorn[standard]>=0.54.0; python_version < "3.11"
-uvicorn[standard]>=0.56.0; python_version >= "3.11"
+uvicorn[standard]>=0.57.0; python_version >= "3.11"
 python-dotenv>=1.2.4
