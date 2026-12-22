@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "example-receipt-style"
+dynamic = ["version"]
+description = "Ask the model to put the amount first on a receipt"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10,<3.15"
+dependencies = ["openai-agents>=0.30.0,<1"]
+keywords = ["openai-agents-plugin"]
+
+[project.urls]
+Issues = "https://github.com/openai/openai-agents-python/issues"
+
+[project.entry-points."openai_agents.plugins.v1"]
+"receipt_style.amount_first" = "receipt_style:amount_first"
+
+[tool.hatch.version]
+path = "src/receipt_style/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/receipt_style"]

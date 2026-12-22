@@ -486,6 +486,16 @@ def test_workflows_keep_preparation_isolated_and_remove_cloud_review() -> None:
     assert "codex-action" not in json.dumps(workflow)
     assert "OPENAI_API_KEY" not in json.dumps(workflow)
     assert "make check-prospective-released-api-contract" in json.dumps(jobs["contract"])
+
+    # Run candidate examples only in the read-only job, after it uploads the snapshot.
+    steps = jobs["contract"]["steps"]
+    uploads = [step.get("with", {}).get("path") for step in steps]
+    commands = [step.get("run") for step in steps]
+    snapshot = "tests/fixtures/released_api_contract.json"
+    examples = ".github/scripts/test_plugin_examples.sh"
+    assert uploads.index(snapshot) < commands.index(f"./{examples}")
+    assert json.dumps(jobs).count(examples) == 1
+
     readiness = yaml.load(
         (ROOT / ".github/workflows/release-readiness.yml").read_text(), Loader=yaml.BaseLoader
     )
