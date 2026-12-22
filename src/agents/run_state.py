@@ -2446,7 +2446,11 @@ class RunState(Generic[TContext, TAgent]):
             )
         ):
             raise UserError("Restore the original local MCP approval policy before saving.")
-        has_provider_items = _has_provider_items(result)
+        # Older writers could save timing input before checkpoint support. Label
+        # new snapshots for safe replay even when that input is the only provider data.
+        has_provider_items = _has_provider_items(result) or any(
+            is_timing_input(item) for item in _run_state_raw_items(result)
+        )
         if (
             has_provider_items
             or policy_agents
@@ -4709,6 +4713,7 @@ def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
 
 
 def _has_provider_items(saved: Mapping[str, Any]) -> bool:
+    """Identify output and resume metadata that require a 1.29 reader."""
     # A reader must reject the parent before attempting best-effort child restoration.
     if any(
         child.get("$schemaVersion") == PROVIDER_ITEMS_SCHEMA_VERSION
@@ -4725,16 +4730,14 @@ def _has_provider_items(saved: Mapping[str, Any]) -> bool:
                 continue
             if "end_turn" in response or "checkpoint_reason" in response:
                 return True
-            # A handoff filter can leave a format echo only in the raw response.
+            # A handoff filter can leave provider records only in the raw response.
             output = response.get("output")
             if isinstance(output, list) and any(
-                isinstance(item, Mapping) and item.get("type") == "configuration_update"
+                isinstance(item, Mapping)
+                and (item.get("type") == "configuration_update" or is_timing_input(item))
                 for item in output
             ):
                 return True
-    # Original or pending input may contain the snapshot's only provider data.
-    if any(is_timing_input(item) for item in _run_state_raw_items(saved)):
-        return True
     processed = saved.get("last_processed_response")
     collections = [saved.get("generated_items"), saved.get("session_items")]
     if isinstance(processed, Mapping):

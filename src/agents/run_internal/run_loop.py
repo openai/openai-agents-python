@@ -72,7 +72,7 @@ from ..logger import (
 from ..memory import Session
 from ..model_settings import ModelSettings
 from ..models import openai_chatcompletions, openai_responses
-from ..models._persistent_reasoning import has_persistent_reasoning
+from ..models._persistent_reasoning import _requests_deadline
 from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
@@ -1510,13 +1510,15 @@ async def start_streaming(
         checked_input: list[TResponseInputItem] = []
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
-        def _commit_model_turn() -> None:
+        def _commit_model_turn(dispatched: bool) -> None:
             if server_conversation_tracker is not None:
                 streamed_result._withheld_original = server_conversation_tracker.withheld_original(
                     in_flight=True
                 )
             streamed_result.current_turn = current_turn
-            if run_state is not None and _has_output_guardrails(current_agent, run_config):
+            if run_state is not None and (
+                dispatched or _has_output_guardrails(current_agent, run_config)
+            ):
                 run_state._current_turn = current_turn
 
         def _commit_server_response(
@@ -3086,10 +3088,12 @@ def _prepare_model_attempt(
     model: Model,
     items: list[TResponseInputItem],
     settings: ModelSettings,
-    on_model_dispatch: Callable[[], None] | None,
+    on_model_dispatch: Callable[[bool], None] | None,
     turn_steering: _TurnSteering | None,
     tracker: OpenAIServerConversationTracker | None,
     protected_input: bool,
+    *,
+    stream: bool,
 ) -> tuple[list[TResponseInputItem], ModelSettings]:
     """Validate the actual request after hooks, including on retries."""
     items = items if isinstance(items, list) else list(items)
@@ -3107,21 +3111,22 @@ def _prepare_model_attempt(
     if tracker is not None:
         tracker.validate_approval_sources(items)
     if turn_steering is not None:
-        on_model_dispatch = turn_steering.dispatch
+        # A partial would expose request headers in the callback's repr on failure.
+        def report_dispatch(sent: bool) -> None:
+            turn_steering.dispatch(settings, sent)
+
+        on_model_dispatch = report_dispatch
     if on_model_dispatch is not None:
-        # Native adapters can reject a renewal or wait for a socket before sending.
-        # Charge the turn and any steered attempt only once dispatch starts.
-        native = type(model) in (
-            openai_responses.OpenAIResponsesModel,
-            openai_responses.OpenAIResponsesWSModel,
-        )
-        if native and (turn_steering is not None or has_persistent_reasoning(settings)):
-            defer_model_dispatch(model, on_model_dispatch)
+        # Charge a renewal or a steered attempt only when dispatch starts.
+        if model._reports_dispatch(stream=stream) and (
+            turn_steering is not None or _requests_deadline(settings, items)
+        ):
+            defer_model_dispatch(model, partial(on_model_dispatch, True))
         else:
             # A worker can select an incompatible adapter when resuming a checkpoint.
             if reject := getattr(type(model), "_reject_persistent_reasoning", None):
                 reject(settings, items)
-            on_model_dispatch()
+            on_model_dispatch(False)
     return items, settings
 
 
@@ -3238,7 +3243,7 @@ async def run_single_turn_streamed(
     on_response_hooks_started: Callable[[], None] | None = None,
     run_state: RunState[Any] | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
-    on_model_dispatch: Callable[[], None] | None = None,
+    on_model_dispatch: Callable[[bool], None] | None = None,
     steer: asyncio.Future[None] | None = None,
     prepared_turn: _PreparedTurn | None = None,
 ) -> SingleStepResult:
@@ -3323,8 +3328,9 @@ async def run_single_turn_streamed(
             reasoning_item_id_policy,
         )
 
+    live = steer is not None
     local_decisions = _local_decisions(
-        input, streamed_result._model_input_items, server_conversation_tracker, steer is not None
+        input, streamed_result._model_input_items, server_conversation_tracker, live
     )
     filtered = await maybe_filter_model_input(
         agent=public_agent,
@@ -3352,7 +3358,7 @@ async def run_single_turn_streamed(
         guarded_handoff=check_input is not None,
     )
 
-    def get_steer() -> asyncio.Future[None] | None:
+    def get_steer(settings: ModelSettings | None = None) -> asyncio.Future[None] | None:
         # Hooks and retries can change the request. Only narrow permission to interrupt.
         nonlocal steer
         steer = _steering_signal(
@@ -3361,7 +3367,7 @@ async def run_single_turn_streamed(
             all_tools,
             filtered.input,
             server_conversation_tracker,
-            model_settings,
+            settings if settings is not None else model_settings,
             prompt_config,
         )
         return steer
@@ -3441,7 +3447,7 @@ async def run_single_turn_streamed(
     reported_usage: dict[int, Usage] = {}
     turn_steering = (
         _TurnSteering(get_steer if steer is not None else None, on_model_dispatch)
-        if steer is not None or protected_input
+        if live and (steer is not None or protected_input)
         else None
     )
 
@@ -3461,6 +3467,7 @@ async def run_single_turn_streamed(
             turn_steering,
             server_conversation_tracker,
             protected_input,
+            stream=True,
         )
         return model.stream_response(
             filtered.instructions,
@@ -3747,7 +3754,7 @@ async def run_single_turn(
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
-    on_model_dispatch: Callable[[], None] | None = None,
+    on_model_dispatch: Callable[[bool], None] | None = None,
     pending_server_items: list[RunItem] | None = None,
     steer: asyncio.Future[None] | None = None,
     prepared_turn: _PreparedTurn | None = None,
@@ -3878,7 +3885,7 @@ async def get_new_response(
     defer_llm_end_hooks: bool = False,
     reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
-    on_model_dispatch: Callable[[], None] | None = None,
+    on_model_dispatch: Callable[[bool], None] | None = None,
     steer: asyncio.Future[None] | None = None,
     model: Model | None = None,
     input_history: list[RunItem] | None = None,
@@ -3886,9 +3893,8 @@ async def get_new_response(
     """Call the model and return the raw response, handling retries and hooks."""
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
-    local_decisions = _local_decisions(
-        input, input_history, server_conversation_tracker, steer is not None
-    )
+    live = steer is not None
+    local_decisions = _local_decisions(input, input_history, server_conversation_tracker, live)
     filtered = await maybe_filter_model_input(
         agent=public_agent,
         run_config=run_config,
@@ -3918,7 +3924,7 @@ async def get_new_response(
         guarded_handoff=check_input is not None,
     )
 
-    def get_steer() -> asyncio.Future[None] | None:
+    def get_steer(settings: ModelSettings | None = None) -> asyncio.Future[None] | None:
         # Hooks and retries can change the request. Only narrow permission to interrupt.
         nonlocal steer
         steer = _steering_signal(
@@ -3927,7 +3933,7 @@ async def get_new_response(
             all_tools,
             filtered.input,
             server_conversation_tracker,
-            model_settings,
+            settings if settings is not None else model_settings,
             prompt_config,
         )
         return steer
@@ -3992,7 +3998,7 @@ async def get_new_response(
     reported_usage: dict[int, Usage] = {}
     turn_steering = (
         _TurnSteering(get_steer if steer is not None else None, on_model_dispatch)
-        if steer is not None or protected_input
+        if live and (steer is not None or protected_input)
         else None
     )
 
@@ -4005,6 +4011,7 @@ async def get_new_response(
             turn_steering,
             server_conversation_tracker,
             protected_input,
+            stream=False,
         )
         return model.get_response(
             system_instructions=filtered.instructions,

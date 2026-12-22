@@ -46,6 +46,7 @@ from .._tool_identity import (
 from ..agent import Agent
 from ..agent_tool_state import (
     _interruptions_for_checkpoint,
+    _nested_decision_state,
     _questions_to_offer,
     consume_agent_tool_run_result,
     get_agent_tool_state_scope,
@@ -67,6 +68,7 @@ from ..exceptions import (
     _raise_data_redacted_error,
 )
 from ..items import (
+    InputItem,
     ItemHelpers,
     MCPApprovalResponseItem,
     RunItem,
@@ -76,6 +78,7 @@ from ..items import (
 )
 from ..logger import log_tool_action_error as _log_tool_action_error, logger
 from ..model_settings import ModelSettings
+from ..models._persistent_reasoning import validate_agent_tool
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import RunContextWrapper
 from ..tool import (
@@ -2231,11 +2234,23 @@ class _FunctionToolBatchExecutor:
         is_nested_continuation = _interruptions_for_checkpoint(pending_nested_result) is not None
         if not is_nested_continuation:
             _raise_if_stopped()
+            if func_tool._is_agent_tool and (resolve := func_tool._resolve_agent_tool_run_config):
+                # Reject known deadlines before hooks run or the approved call is spent.
+                config = resolve(self.config)
+                settings = func_tool._agent_instance.model_settings
+                validate_agent_tool(settings.resolve(config.model_settings if config else None))
             dispatch = self.context_wrapper._mark_tool_invocation_executed(
                 tool_call,
                 tool_lookup_key=get_function_tool_lookup_key_for_tool(func_tool),
             )
         else:
+            # A restored child resumes saved input even if its builder has changed.
+            saved = _nested_decision_state(pending_nested_result)
+            validate_agent_tool(None, saved._original_input)
+            validate_agent_tool(None, saved._pending_input)
+            for item in saved._generated_items:
+                if isinstance(item, InputItem):
+                    validate_agent_tool(None, [item.raw_item])
             dispatch = _tool_dispatch(self.context_wrapper, None)
         with dispatch:
             if not is_nested_continuation:

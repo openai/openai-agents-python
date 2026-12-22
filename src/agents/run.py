@@ -1076,10 +1076,12 @@ class AgentRunner:
 
                 dispatched_turn = current_turn
 
-                def _commit_model_turn() -> None:
+                def _commit_model_turn(dispatched: bool) -> None:
                     nonlocal dispatched_turn
                     dispatched_turn = current_turn
-                    if run_state is not None and _has_output_guardrails(current_agent, run_config):
+                    if run_state is not None and (
+                        dispatched or _has_output_guardrails(current_agent, run_config)
+                    ):
                         run_state._current_turn = current_turn
 
                 def _commit_server_response(

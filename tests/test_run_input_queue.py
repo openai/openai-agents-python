@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import traceback
 from collections.abc import AsyncIterator, Coroutine
 from typing import Any, Literal, cast
 from unittest.mock import Mock
@@ -396,7 +397,11 @@ async def test_steer_supersedes_a_scheduled_retry(stream: bool, delay: int) -> N
 @pytest.mark.parametrize("persistent", [False, True])
 @pytest.mark.parametrize("at_connect", [False, True])
 async def test_steered_retry_on_a_busy_websocket_uses_one_turn(
-    stream: bool, persistent: bool, at_connect: bool, monkeypatch: pytest.MonkeyPatch
+    stream: bool,
+    persistent: bool,
+    at_connect: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     from tests.test_persistent_reasoning import _NATIVE, _done_frames
 
@@ -404,7 +409,15 @@ async def test_steered_retry_on_a_busy_websocket_uses_one_turn(
     final = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
     ws = DummyWSConnection(_done_frames([], dict(final, status="completed")))
 
-    waiting = DummyWSConnection([])
+    class ConnectingSocket(DummyWSConnection):
+        transport = Mock()
+
+        async def close(self) -> None:
+            # Steering can cancel the read while a peer hasn't acknowledged close.
+            await asyncio.sleep(0.01)
+            await super().close()
+
+    waiting = ConnectingSocket([])
     connections = iter([waiting, ws] if at_connect else [ws])
 
     async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
@@ -445,6 +458,11 @@ async def test_steered_retry_on_a_busy_websocket_uses_one_turn(
             await model.close()
 
     assert not waiting.sent_messages
+    if at_connect:
+        assert waiting.close_code is not None or waiting.transport.abort.called
+    # Only the lock timeout is an error. Steering must not log the dispatch traceback.
+    errors = [r for r in caplog.records if r.name == "openai.agents" and r.levelname == "ERROR"]
+    assert len(errors) == 1
     assert result.final_output == "Done" and not updates.pending_input
     assert len(ws.sent_messages) == result.context_wrapper.usage.requests == 1
     assert ws.sent_messages[0]["input"] == [
@@ -2226,7 +2244,7 @@ async def test_cancelled_model_callback_does_not_wait_for_steering_start(
 
     monkeypatch.setattr(model_retry, "_create_callback_task", cancel_before_start)
     signal = asyncio.get_running_loop().create_future()
-    steering = model_retry._TurnSteering(lambda: signal, None)
+    steering = model_retry._TurnSteering(lambda _: signal, None)
 
     async def attempt() -> None:
         if stream:
@@ -3352,6 +3370,52 @@ async def test_busy_socket_keeps_the_checked_input(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("turns", [1, 2])
+async def test_socket_can_decline_interruption_at_send(
+    stream: bool, turns: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_persistent_reasoning import _done_frames
+
+    updates = RunInputQueue()
+
+    def reply(text: str) -> list[str]:
+        answer = get_response_obj([get_text_message(text)], text).model_dump()
+        return _done_frames([], dict(answer, status="completed"))
+
+    ws = DummyWSConnection(reply("Accepted") + reply("Updated"))
+    recv = ws.recv
+
+    async def connect(*args: Any, **kwargs: Any) -> DummyWSConnection:
+        await asyncio.sleep(0)
+        monkeypatch.setattr(model, "get_live_input_mode", lambda: "queue")
+        return ws
+
+    async def correct() -> Any:
+        monkeypatch.setattr(ws, "recv", recv)
+        updates.steer("More")
+        if turns == 1:
+            await asyncio.sleep(0)
+        return await recv()
+
+    async with AsyncOpenAI(api_key="offline") as client:
+        model = OpenAIResponsesWSModel("offline", client)
+        monkeypatch.setattr(model, "_open_websocket_connection", connect)
+        monkeypatch.setattr(ws, "recv", correct)
+        try:
+            result = await _run(Agent(name="Worker", model=model), updates, stream, max_turns=turns)
+        finally:
+            await model.close()
+    assert result.final_output == ("Accepted" if turns == 1 else "Updated")
+    assert len(result.raw_responses) == len(ws.sent_messages) == turns
+    assert updates.take_pending_input() == (["More"] if turns == 1 else [])
+    if turns == 2:
+        assert ws.sent_messages[1]["input"][-2]["content"][0]["text"] == "Accepted"
+        assert ws.sent_messages[1]["input"][-1] == {"role": "user", "content": "More"}
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["restore", "retry", "stream_retry"])
 async def test_busy_socket_keeps_a_noninterruptible_replacement(
     monkeypatch: pytest.MonkeyPatch, mode: str
@@ -3388,13 +3452,22 @@ async def test_busy_socket_keeps_a_noninterruptible_replacement(
 
         def retry(context: RetryPolicyContext) -> RetryDecision:
             assert not ws.sent_messages and context.replay_safety == "safe"
+            frames = [
+                frame.f_locals
+                for frame, _ in traceback.walk_tb(context.error.__traceback__)
+                if frame.f_globals["__name__"] == OpenAIResponsesWSModel.__module__
+            ]
+            assert frames and "header-marker" not in repr(frames)
             lock.release()
             return RetryDecision(retry=True, delay=0)
 
         agent = Agent(
             name="Worker",
             model=model,
-            model_settings=ModelSettings(extra_args={"timeout": httpx2.Timeout(None, pool=0)}),
+            model_settings=ModelSettings(
+                extra_args={"timeout": httpx2.Timeout(None, pool=0)},
+                extra_headers={"Authorization": "header-marker"},
+            ),
         )
         config = RunConfig(input_queue=updates, call_model_input_filter=forward)
         await lock.acquire()

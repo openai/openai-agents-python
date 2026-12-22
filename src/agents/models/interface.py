@@ -59,6 +59,10 @@ class Model(abc.ABC):
         name = getattr(self, "model", None)
         return get_default_model_settings(name) if isinstance(name, str) else None
 
+    def _reports_dispatch(self, *, stream: bool) -> bool:
+        """Whether this request path can charge the turn when it sends."""
+        return False
+
     def _get_request_settings(
         self,
         settings: ModelSettings,
