@@ -1174,11 +1174,51 @@ class RunState(Generic[TContext, TAgent]):
 
     def _has_pending_handoff(self) -> bool:
         """An open transfer takes precedence over finalizing a tool result on resume."""
+        response = self._last_processed_response
+        return bool(response and response.handoffs and self._can_resume_before_handoff())
+
+    def _can_resume_before_handoff(self) -> bool:
+        """Check the current turn without registering calls or changing child approvals."""
+        from .agent_tool_state import has_pending_agent_tool_run, peek_agent_tool_run_result
+        from .run_internal.run_steps import NextStepRunAgain
         from .run_internal.tool_execution import extract_tool_call_id
 
-        response = self._last_processed_response
-        if response is None or not response.handoffs or not self._retry_step_open():
+        if self._terminal_unrecoverable or self._handoff_guardrails_pending:
             return False
+        # An active child can already be past approval and waiting for its next model call.
+        if isinstance(self._current_step, NextStepRunAgain):
+            return True
+        response = self._last_processed_response
+        if self._current_step is None or response is None or self._context is None:
+            return False
+
+        # A callback can fail after dispatch but before it publishes an output. Resume
+        # refuses to replay any such call, including a hosted approval or the handoff itself.
+        records = self._context._tool_invocations
+        blocked = {
+            call_id
+            for call in response._queued_calls()
+            if (call_id := extract_tool_call_id(call)) is not None
+            and (record := records.get(call_id)) is not None
+            and record.executed
+            and not record.completed
+        }
+        # An agent tool can continue from its own checkpoint instead of running again.
+        for run in response.functions:
+            if run.tool_call.call_id not in blocked:
+                continue
+            pending = peek_agent_tool_run_result(
+                run.tool_call, scope_id=self._agent_tool_state_scope_id
+            )
+            if not has_pending_agent_tool_run(pending):
+                return False
+            child = _existing_child_state(pending)
+            if child is None or not child._can_resume_before_handoff():
+                return False
+            blocked.remove(run.tool_call.call_id)
+        if blocked:
+            return False
+
         # The runner chooses one handoff and ignores the rest. It can publish that choice
         # before a hook or filter fails, leaving the original interruption in place.
         call_ids = {run.tool_call.call_id for run in response.handoffs}

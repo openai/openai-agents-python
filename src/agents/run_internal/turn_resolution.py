@@ -2158,18 +2158,7 @@ async def resolve_interrupted_turn(
         )
 
     queued_call_id_counts: dict[str, int] = {}
-    queued_call_items = [
-        *(run.tool_call for run in processed_response.functions),
-        *(run.tool_call for run in processed_response.handoffs),
-        *(run.tool_call for run in processed_response.computer_actions),
-        *(run.tool_call for run in processed_response.custom_tool_calls),
-        *(run.tool_call for run in processed_response.local_shell_calls),
-        *(run.tool_call for run in processed_response.shell_calls),
-        *(run.tool_call for run in processed_response.apply_patch_calls),
-        *(run.request_item for run in processed_response.mcp_approval_requests),
-        *(run.tool_call for run in processed_response.function_tools_not_found),
-    ]
-    for queued_call_item in queued_call_items:
+    for queued_call_item in processed_response._queued_calls():
         queued_call_id = extract_tool_call_id(queued_call_item)
         if queued_call_id is not None:
             queued_call_id_counts[queued_call_id] = queued_call_id_counts.get(queued_call_id, 0) + 1

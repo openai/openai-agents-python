@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, cast
 
@@ -20,6 +21,7 @@ from agents import (
     RunConfig,
     Runner,
     function_tool,
+    handoff,
     tool_namespace,
 )
 from agents.exceptions import InputGuardrailTripwireTriggered, ModelBehaviorError, UserError
@@ -32,7 +34,7 @@ from agents.run_context import RunContextWrapper
 from agents.run_internal.oai_conversation import OpenAIServerConversationTracker
 from agents.run_internal.run_steps import NextStepInterruption, NextStepRunAgain
 from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
-from agents.testing import ScriptedModel
+from agents.testing import ModelCall, ModelStep, ScriptedModel
 from agents.tool import Tool
 from agents.usage import Usage
 
@@ -414,11 +416,13 @@ async def test_interruption_without_guaranteed_next_model_rejects_input(
 
 
 def _source_with_approval_and_handoff(
-    delegate: Agent[Any], calls: list[str], *, extra_handoff: bool = False
+    delegate: Agent[Any], calls: list[str], *, extra_handoff: bool = False, fail_tool: bool = False
 ) -> Agent[Any]:
-    @function_tool(needs_approval=True)
+    @function_tool(needs_approval=True, failure_error_function=None)
     def guarded() -> str:
         calls.append("guarded")
+        if fail_tool:
+            raise RuntimeError("Tool failed")
         return "Tool result"
 
     delegates = [delegate]
@@ -467,6 +471,104 @@ async def test_pending_handoff_takes_precedence_over_stop_on_first_tool(streamed
     assert len(delegate_model.calls) == 1
     model_input = cast(list[TResponseInputItem], delegate_model.calls[0].input)
     assert [_message_text(item) for item in model_input].count("Use the updated quote") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["tool", "handoff"])
+async def test_failed_dispatch_before_handoff_rejects_late_input(failure: str) -> None:
+    calls: list[str] = []
+
+    def fail_handoff(ctx: RunContextWrapper[Any]) -> None:
+        calls.append("handoff")
+        raise RuntimeError("Handoff failed")
+
+    delegate = Agent(name="delegate", model=ScriptedModel())
+    source = _source_with_approval_and_handoff(delegate, calls, fail_tool=failure == "tool")
+    source.handoffs = [handoff(delegate, on_handoff=fail_handoff)]
+    state = (await Runner.run(source, "Initial request")).to_state()
+    state.add_input("Before approval")
+    state.approve(state.get_interruptions()[0])
+    error = UserError if failure == "tool" else RuntimeError
+    with pytest.raises(error, match=f"{failure.title()} failed"):
+        await Runner.run(source, state)
+
+    assert calls == (["guarded"] if failure == "tool" else ["guarded", "handoff"])
+    before = state.to_json()
+    with pytest.raises(UserError, match="tool result may end the run"):
+        state.add_input("Too late")
+    assert state.to_json() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
+async def test_pending_handoff_checks_the_child_agent_continuation(outcome: str) -> None:
+    calls: list[str] = []
+
+    def transfer(ctx: RunContextWrapper[Any]) -> None:
+        calls.append("transfer")
+        if outcome == "failed":
+            raise RuntimeError("Child handoff failed")
+
+    started = asyncio.Event()
+
+    async def wait_for_cancellation(call: ModelCall) -> ModelStep:
+        started.set()
+        await asyncio.Event().wait()
+        return ModelStep()
+
+    worker_model = ScriptedModel(
+        [
+            *([ModelStep.respond(wait_for_cancellation)] if outcome == "cancelled" else []),
+            [get_text_message("Child done")],
+        ]
+    )
+    worker = Agent(name="worker", model=worker_model)
+    child = _source_with_approval_and_handoff(worker, calls)
+    child.handoffs = [handoff(worker, on_handoff=transfer)]
+    delegate_model = ScriptedModel([[get_text_message("Delegate done")]])
+    delegate = Agent(name="delegate", model=delegate_model)
+    source = Agent(
+        name="parent",
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call("child", '{"input":"go"}', "outer"),
+                    get_handoff_tool_call(delegate),
+                ]
+            ]
+        ),
+        tools=[child.as_tool("child", "Run the child")],
+        handoffs=[delegate],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    state = (await Runner.run(source, "Initial request")).to_state()
+    state.add_input("Before approval")
+    state.approve(state.get_interruptions()[0])
+    if outcome == "cancelled":
+        task = asyncio.create_task(Runner.run(source, state))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        state.add_input("After cancellation")
+    result = await Runner.run(source, state)
+
+    assert calls == ["guarded", "transfer"]
+    if outcome == "failed":
+        assert result.interruptions
+        state = await RunState.from_string(source, result.to_state().to_string())
+        before = state.to_json()
+        with pytest.raises(UserError, match="tool result may end the run"):
+            state.add_input("Too late")
+        assert state.to_json() == before
+    else:
+        assert result.final_output == "Delegate done"
+        assert state.pending_input == []
+        assert len(delegate_model.calls) == 1
+        model_input = cast(list[TResponseInputItem], delegate_model.calls[0].input)
+        messages = [_message_text(item) for item in model_input]
+        assert messages.count("Before approval") == 1
+        assert messages.count("After cancellation") == (1 if outcome == "cancelled" else 0)
 
 
 @pytest.mark.asyncio
