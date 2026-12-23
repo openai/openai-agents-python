@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
-from ...tracing import custom_span
+from ...tracing import TurnSpanData, get_current_span
 
 if TYPE_CHECKING:
     from ...run_config import ModelInputData
@@ -72,13 +72,16 @@ def trace_skill_delivery(request: ModelInputData, *, include_sensitive_data: boo
     if not state or not (state.reads or state.selected):
         return
 
-    deliveries: list[dict[str, str]] = []
+    span = get_current_span()
+    if span is None or not isinstance(span.span_data, TurnSpanData):
+        state.selected.clear()
+        return
+    turn = span.span_data
 
     def add(name: str, via: str) -> None:
-        detail = {"via": via}
-        if include_sensitive_data:
-            detail["skill"] = name
-        deliveries.append(detail)
+        if turn.skills is None:
+            turn.skills = {}
+        turn.skills.setdefault(via, []).append(name if include_sensitive_data else None)
 
     for name, section in state.selected.items():
         if section in (request.instructions or ""):
@@ -96,7 +99,3 @@ def trace_skill_delivery(request: ModelInputData, *, include_sensitive_data: boo
             if read and _matches_document(item.get("output"), read[1]):
                 add(read[0], "read_skill")
                 del state.reads[call_id]
-
-    if deliveries:
-        with custom_span("skill_delivery", data={"skills": deliveries}):
-            pass

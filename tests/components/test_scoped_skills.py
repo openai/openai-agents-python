@@ -16,6 +16,7 @@ from agents.components import GitSource, Plugin, Skill, Skills, SkillStore
 from agents.decorators import tool
 from agents.sandbox import SandboxAgent
 from agents.testing import ScriptedModel, assistant_message, function_call, scripted_sandbox_session
+from agents.tracing import TurnSpanData
 from tests.components.test_distribution import BODY, FILES, SHA, bundle
 from tests.testing_processor import fetch_ordered_spans
 
@@ -128,7 +129,7 @@ async def test_trusted_selection_is_local_to_the_clone(sandbox: bool) -> None:
     assert str(model.calls[1].system_instructions).count("Refund marker") == 1
     assert not model.calls[1].tools
     assert "Refund marker" not in str(model.calls[2])
-    assert deliveries() == [[{"skill": "returns:status", "via": "instructions"}]]
+    assert deliveries() == [{"instructions": ["returns:status"]}]
     for candidate in (base.clone(plugins=[]), base.clone(skills=[skill])):
         with pytest.raises(UserError):
             candidate.clone(experimental={"components": [loader]})
@@ -314,7 +315,7 @@ async def test_read_diagnostics_do_not_contain_the_document() -> None:
             "result",
         ]
         assert data[-1]["characters"] == len(BODY)
-        assert deliveries() == [[{"via": "read_skill"}], [{"via": "read_skill"}]]
+        assert deliveries() == [{"read_skill": [None]}, {"read_skill": [None]}]
         assert "Refund marker" not in str(data) and "private" not in str(data)
         assert "Refund marker" in str(model.calls[2].input)
 
@@ -394,12 +395,18 @@ async def test_disabled_resume_tracing_masks_denied_read(streamed: bool) -> None
     assert not any(getattr(s.span_data, "name", "") == "skill_read" for s in fetch_ordered_spans())
 
 
-def deliveries() -> list[list[dict[str, str]]]:
+def turns() -> list[dict[str, Any]]:
+    spans = fetch_ordered_spans()
+    assert not any(getattr(span.span_data, "name", "") == "skill_delivery" for span in spans)
     return [
-        span.span_data.data["skills"]
-        for span in fetch_ordered_spans()
-        if getattr(span.span_data, "name", "") == "skill_delivery"
+        span.span_data.export()["data"]
+        for span in spans
+        if isinstance(span.span_data, TurnSpanData)
     ]
+
+
+def deliveries() -> list[dict[str, list[str | None]]]:
+    return [turn["skills"] for turn in turns() if "skills" in turn]
 
 
 @pytest.mark.parametrize("streamed", [False, True])
@@ -439,21 +446,16 @@ async def test_trace_only_skills_present_at_dispatch(streamed: bool, filtered: b
     )
     assert ("Refund marker" in str(model.calls[0].system_instructions)) is not filtered
     assert ("Refund marker" in str(model.calls[1].input)) is not filtered
-    selected = {"skill": "standalone:status", "via": "instructions"}
-    read = {"skill": "support:status", "via": "read_skill"}
-    assert deliveries() == ([] if filtered else [[selected], [selected, read]])
+    selected = {"instructions": ["standalone:status"]}
+    assert [turn.get("skills") for turn in turns()] == (
+        [None, None] if filtered else [selected, {**selected, "read_skill": ["support:status"]}]
+    )
+    if filtered:
+        assert not deliveries()
 
 
 @pytest.mark.parametrize("replaced", [False, True])
 async def test_first_delivery_after_structuring_a_tool_result(replaced: bool) -> None:
-    from agents import RunHooks
-
-    counts: list[int] = []
-
-    class Observe(RunHooks[Any]):
-        async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
-            counts.append(len(deliveries()))
-
     model = ScriptedModel(
         [
             [function_call("read_skill", {"skill_name": "status"}, call_id="read")],
@@ -472,12 +474,10 @@ async def test_first_delivery_after_structuring_a_tool_result(replaced: bool) ->
         return data.model_data
 
     agent = Agent(name="Desk", model=model, skills=[Skill.from_markdown(BODY)])
-    await Runner.run(
-        agent, "check", hooks=Observe(), run_config=RunConfig(call_model_input_filter=prepare)
-    )
+    await Runner.run(agent, "check", run_config=RunConfig(call_model_input_filter=prepare))
     assert ("Refund marker" in str(model.calls[1].input)) is not replaced
     assert "Refund marker" in str(model.calls[2].input)
-    assert counts == ([0, 0, 1] if replaced else [0, 1, 1])
+    assert [turn["turn"] for turn in turns() if "skills" in turn] == [3 if replaced else 2]
 
 
 async def test_stopped_reader_does_not_report_delivery() -> None:
@@ -517,6 +517,36 @@ async def test_nested_runs_do_not_consume_each_others_reads() -> None:
 
     await Runner.run(desk("outer"), "check", hooks=Nested(), run_config=config)
     assert deliveries() == [
-        [{"skill": "inner:status", "via": "read_skill"}],
-        [{"skill": "outer:status", "via": "read_skill"}],
+        {"read_skill": ["inner:status"]},
+        {"read_skill": ["outer:status"]},
     ]
+
+
+@pytest.mark.parametrize("include_turns", [True, False])
+async def test_turn_skill_names_are_redacted_without_hiding_the_routes(include_turns: bool) -> None:
+    model = ScriptedModel(
+        [
+            [function_call("read_skill", {"skill_name": "support:status"}, call_id="read")],
+            [assistant_message("ok")],
+        ]
+    )
+    policy = Skill.from_markdown(BODY)
+    agent = Agent(
+        name="Desk",
+        model=model,
+        skills=[policy],
+        plugins=[Plugin("support", skills=(policy,))],
+        experimental={"components": [Skills(selected_skills=["standalone:status"])]},
+    )
+    config = RunConfig(
+        tracing={"include_task_and_turn_spans": include_turns}, trace_include_sensitive_data=False
+    )
+    await Runner.run(agent, "help", run_config=config)
+    assert "Refund marker" in str(model.calls[1].input)
+    if include_turns:
+        assert deliveries() == [
+            {"instructions": [None]},
+            {"instructions": [None], "read_skill": [None]},
+        ]
+    else:
+        assert not turns()

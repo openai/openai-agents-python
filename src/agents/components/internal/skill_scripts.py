@@ -128,7 +128,10 @@ def bind_script_tool(
         if isinstance(ctx, ToolContext) and ctx.tool_call_id in calls:
             selected = env is not None and calls[ctx.tool_call_id] == env.script_id
         if env is None or path not in env.paths or not selected:
-            return "Unknown script. Read the current procedure first."
+            return (
+                "Unknown script or unselected skill. For a catalog skill, call read_skill "
+                "with its exact name in this run, even if you read it in an earlier run."
+            )
         check_access()
         if env.skill._binding:
             await read_skill_body(env.skill)

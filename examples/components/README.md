@@ -157,16 +157,26 @@ A start event indicates invocation. An end event can include a call whose error 
 
 ### Trace skill delivery
 
-In a Runner trace, look for `skill_delivery` under the turn that sent a procedure to the model. Its `skills` list identifies each procedure by `source:name` and shows how it reached the model input.
+Open a `turn` in the Runner trace to see which procedures the SDK included in that model request. For example, in the [return quote workflow](workflows/return_quote.py), the app selects the store policy and the model can request the postage procedure. If the model looks up postage before asking for the weight, the next turn of that first run shows both routes.
 
-| `via` | What reached the model input |
-| --- | --- |
-| `read_skill` | A successful tool result matched by call ID and content after input filtering. The Runner reports the first dispatch that preserves the complete result as a string or in one `input_text` block. |
-| `instructions` | The complete procedure selected by the application was present in the instructions for this turn. No reader call is necessary. |
+```json
+{
+  "turn": 2,
+  "skills": {
+    "instructions": ["returns:policy"],
+    "read_skill": ["standalone:postage"]
+  }
+}
+```
 
-For example, a `read_skill` span in the first turn followed by `skill_delivery` for `returns:status` in the second turn means the Runner passed that result to the model adapter. A stopped run or a filter that removes the document can leave only the tool span. The delivery span describes an SDK dispatch attempt. It cannot confirm provider receipt or whether the answer followed the procedure. The Runner tracks new reads within one invocation. Replayed history from a previous run or checkpoint does not establish a new read.
+When the customer supplies the weight, the example starts a new run. Conversation history retains the earlier text, but the previous read cannot enable a script in this run. The app selects both skills, so `instructions` now contains both names. Look for the `run_skill_script` tool result to verify the actual price.
 
-The delivery span omits documents and arguments. `RunConfig(trace_include_sensitive_data=False)` also omits skill identifiers and keeps the delivery routes. Other spans, tool results and saved history may contain sensitive data.
+- `instructions` lists application-selected procedures on each turn where their complete text remains in the instructions after filtering.
+- `read_skill` lists newly delivered tool results. The SDK matches the call ID and the complete result as a string or a single `input_text` block after filtering. It reports each read once, even when later requests repeat the history.
+
+A `read_skill` tool span can appear without a corresponding entry on the next turn if the run stops or a filter removes the result. A turn with neither route omits `skills`. The record describes what the SDK passed to the model adapter. It cannot confirm provider receipt or whether the answer followed the procedure. Replaying history from an earlier run or checkpoint does not count as a new read.
+
+The `skills` field contains no documents or tool arguments. `RunConfig(trace_include_sensitive_data=False)` replaces each name with `null` to preserve the route and count. Disabling turn spans also removes this field. Other spans, tool results and saved history may contain sensitive data.
 
 To diagnose configuration or loading issues, enable `Skills(diagnostics=True)`. This adds `component_resolution` on activation of an agent with this loader and a nonempty skill catalog. It also adds `skill_read` events for selection, requests, unknown or ambiguous names, access denial, fetching, sharing an in-flight load, cache hits and result length. Disabling tracing suppresses these spans.
 
@@ -349,7 +359,7 @@ The first two use the same [conference plugin](assets/plugins/conference/). Comp
 | [Route a venue question](workflows/venue_handoff.py) | The welcome desk can hand off the conversation. Only the venue agent has the plugin. Check the handoff and the returned directions separately. |
 | [Plan a conference visit](workflows/session_planner.py) | The app selects the sessions procedure. The model can request the [program](assets/plugins/conference/skills/sessions/references/program.json). The app checks the proposed IDs, topics and times against the same snapshot. |
 | [Draft incident updates](workflows/incident_updates.py) | Load a [collection](assets/skills/incident/) with `Skill.from_directories`. Each draft gets its own procedure and a fresh conversation. Compare the customer notice with the shift brief. |
-| [Quote return shipping](workflows/return_quote.py) | Keep the plugin's return policy in the instructions across two runs. Once the customer supplies the weight, the direct postage skill can run its local calculator. |
+| [Quote return shipping](workflows/return_quote.py) | Carry the conversation across two runs and explicitly select the postage skill alongside the plugin policy once the customer supplies the weight. |
 | [Approve a badge batch](workflows/badge_approval.py) | Read the batch limit, review a script request and generate an artifact in memory. |
 | [Audit a return](workflows/returns_audit.py) | Compare the same refund approval with and without a tool observer. |
 | [Follow a refund](workflows/refund.py) | Combine customer preferences, a summary of earlier messages, document search and a deferred order lookup. One `ToolAudit` observes both the skill reader and application functions. |

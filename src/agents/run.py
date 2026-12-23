@@ -962,7 +962,10 @@ class AgentRunner:
             ),
             track_span_usage(),
             skill_selection_scope(),
-            track_skill_deliveries(disabled=run_config.tracing_disabled),
+            track_skill_deliveries(
+                disabled=run_config.tracing_disabled
+                or not include_task_and_turn_spans(run_config.tracing)
+            ),
         ):
             if is_resumed_state and run_state is not None:
                 run_state.set_trace(get_current_trace())
@@ -3332,7 +3335,10 @@ class AgentRunner:
                 input_guardrail_tool_gate_scope(settings_check=settings_check, run_state=run_state),
                 track_span_usage(),
                 skill_selection_scope(),
-                track_skill_deliveries(disabled=run_config.tracing_disabled),
+                track_skill_deliveries(
+                    disabled=run_config.tracing_disabled
+                    or not include_task_and_turn_spans(run_config.tracing)
+                ),
             ):
                 await start_streaming(
                     starting_input=input_for_result,

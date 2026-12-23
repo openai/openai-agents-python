@@ -216,7 +216,10 @@ def bind_skills(
             binding.check_access()
             package = packages.get(skill_name)
             if package is None or not is_selected(skill_name):
-                return "Unknown package. Read the current procedure first."
+                return (
+                    "Unknown package or unselected skill. For a catalog skill, call read_skill "
+                    "with its exact name in this run, even if you read it in an earlier run."
+                )
             if package._binding:
                 await read_skill_body(package)
                 binding.check_access()

@@ -447,14 +447,16 @@ async def test_wrapper_reuse_does_not_select_a_script_in_a_new_run(streamed: boo
         model=model,
         experimental={"components": [Skills(script_runtime=runtime)]},
     )
-    await Runner.run(agent, "Read", context=wrapper)
+    first = await Runner.run(agent, "Read", context=wrapper)
+    history = first.to_input_list()
+    history.append({"role": "user", "content": "Run"})
     if streamed:
-        stream = Runner.run_streamed(agent, "Run", context=wrapper)
+        stream = Runner.run_streamed(agent, history, context=wrapper)
         async for _ in stream.stream_events():
             pass
         items = stream.new_items
     else:
-        items = (await Runner.run(agent, "Run", context=wrapper)).new_items
+        items = (await Runner.run(agent, history, context=wrapper)).new_items
     before, _, after = [item.output for item in items if isinstance(item, ToolCallOutputItem)]
-    assert "Unknown script" in before
+    assert "Unknown script" in before and "call read_skill" in before and "in this run" in before
     assert after == FILES_WITH_SCRIPT[PATH]
