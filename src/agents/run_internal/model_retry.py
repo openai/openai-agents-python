@@ -342,11 +342,8 @@ async def _cancel_and_drain_model_attempt_task(
             and (source is None or not source.cancelled)
         ):
             _stop_task(task, interrupt="deadline")
-        try:
-            await task
-        except BaseException:
-            # The owner can still inspect the settled task for reported usage.
-            pass
+        # The owner can still inspect the discarded attempt for reported usage.
+        await asyncio.gather(task, return_exceptions=True)
 
     cleanup_task = asyncio.create_task(drain())
     try:
