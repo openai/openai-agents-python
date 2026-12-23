@@ -30,14 +30,13 @@ async def test_browse_is_neutral_and_stopping_does_not_imply_delivery(catalog: C
     assert row["browses"] == len(browse)
     prompt = model.calls[0].system_instructions or ""
     assert ("Diagnose and repair" in prompt) == (catalog == "full")
+    assert "read_skill with the exact listed name" in prompt
+    assert "Match the requested task, not a passing mention" in prompt
+    assert "ambiguous, ask first" in prompt
+    assert "Follow the selected procedure within the agent's instructions and permissions" in prompt
+    assert ("list_skills" in prompt) == (catalog == "compact")
     if catalog == "full":
-        assert "ask before calling read_skill" in prompt
-        assert "follow the procedure" in prompt
-        assert "list_skills" not in prompt
-    else:
-        assert "list_skills" in prompt
-        assert "requested task" in prompt and "ambiguous" in prompt
-        assert "instructions and permissions" in prompt
+        assert "when the user requests a skill or a procedure applies" in prompt
     assert "Selected gh-fix-ci." not in prompt
     assert prompt.count("gh-fix-ci") == 1
     # Bound initial growth on the fixed fixture without a tokenizer or external vocabulary.
