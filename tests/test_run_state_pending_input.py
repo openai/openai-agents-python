@@ -20,6 +20,7 @@ from agents import (
     InputItem,
     RunConfig,
     Runner,
+    ToolsToFinalOutputResult,
     function_tool,
     handoff,
     tool_namespace,
@@ -29,6 +30,7 @@ from agents.guardrail import GuardrailFunctionOutput, InputGuardrail
 from agents.items import ModelResponse, TResponseInputItem
 from agents.lifecycle import AgentHooks, RunHooks
 from agents.models.openai_responses import OpenAIResponsesModel
+from agents.result import RunResultBase
 from agents.run import CallModelData, ModelInputData
 from agents.run_context import RunContextWrapper
 from agents.run_internal.oai_conversation import OpenAIServerConversationTracker
@@ -607,6 +609,119 @@ async def test_failed_handoff_filter_does_not_leave_a_pending_transfer(
     with pytest.raises(UserError, match="tool result may end the run"):
         state.add_input("Too late")
     assert state.to_json() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "behavior,streamed",
+    [
+        ("stop_on_first_tool", False),
+        ({"stop_at_tool_names": ["protected_tool"]}, True),
+        (
+            lambda _context, _results: ToolsToFinalOutputResult(
+                is_final_output=True, final_output="Stopped"
+            ),
+            False,
+        ),
+    ],
+)
+async def test_pending_handoff_takes_precedence_over_interrupted_stop_tool(
+    behavior: Any, streamed: bool
+) -> None:
+    @function_tool(needs_approval=True)
+    def protected_tool() -> str:
+        return "Approved"
+
+    delegate_model = ScriptedModel([[get_text_message("Delegate done")]])
+    delegate = Agent(name="delegate", model=delegate_model)
+    model = ScriptedModel(
+        [
+            [
+                get_function_tool_call("protected_tool", "{}", "protected-call"),
+                get_handoff_tool_call(delegate),
+            ]
+        ]
+    )
+    agent = Agent(
+        name="assistant",
+        model=model,
+        tools=[protected_tool],
+        handoffs=[delegate],
+        tool_use_behavior=behavior,
+    )
+    state = (await Runner.run(agent, "Initial request")).to_state()
+    state.add_input("Late input")
+    if streamed:
+        state = await RunState.from_string(agent, state.to_string())
+    state.approve(state.get_interruptions()[0])
+
+    resumed: RunResultBase
+    if streamed:
+        resumed = Runner.run_streamed(agent, state)
+        async for _event in resumed.stream_events():
+            pass
+    else:
+        resumed = await Runner.run(agent, state)
+
+    assert resumed.final_output == "Delegate done"
+    assert resumed.last_agent is delegate
+    assert len(model.calls) == len(delegate_model.calls) == 1
+    model_input = cast(list[TResponseInputItem], delegate_model.calls[0].input)
+    assert [_message_text(item) for item in model_input].count("Late input") == 1
+    assert state.pending_input == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_disabled_handoff_preserves_staged_input_before_stop_tool_runs(legacy: bool) -> None:
+    enabled = True
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def finish() -> str:
+        calls.append("finish")
+        return "Finished"
+
+    delegate_model = ScriptedModel([[get_text_message("Updated")]])
+    delegate = Agent(name="delegate", model=delegate_model)
+    agent = Agent(
+        name="assistant",
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call("finish", "{}", "finish-call"),
+                    get_handoff_tool_call(delegate),
+                ]
+            ]
+        ),
+        tools=[finish],
+        handoffs=[handoff(delegate, is_enabled=lambda _ctx, _agent: enabled)],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    config = RunConfig(tool_not_found_behavior="return_error_to_model")
+    state = (await Runner.run(agent, "Initial request", run_config=config)).to_state()
+    if legacy:
+        # Schema 1.14 saved queued handoffs without invocation bindings.
+        snapshot = state.to_json()
+        snapshot["$schemaVersion"] = "1.14"
+        snapshot["context"].pop("tool_invocations")
+        snapshot.pop("pending_input")
+        state = await RunState.from_json(agent, snapshot)
+    state.add_input("Late input")
+    state.approve(state.get_interruptions()[0])
+    enabled = False
+    with pytest.raises(UserError if legacy else ModelBehaviorError):
+        await Runner.run(agent, state, run_config=config)
+
+    assert calls == []
+    assert [_message_text(item) for item in state.pending_input] == ["Late input"]
+    enabled = True
+    resumed = await Runner.run(agent, state, run_config=config)
+    assert resumed.final_output == "Updated"
+    assert calls == ["finish"]
+    model_input = cast(list[TResponseInputItem], delegate_model.calls[0].input)
+    assert [_message_text(item) for item in model_input].count("Late input") == 1
+    assert state.pending_input == []
 
 
 @pytest.mark.asyncio

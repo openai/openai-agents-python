@@ -6,8 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from openai.types import responses
-from openai.types.shared import Reasoning
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from ..exceptions import UserError, _AgentToolCheckpointError
 from ..items import InputItem, ProviderItem, RunItem, TResponseInputItem
@@ -54,20 +53,24 @@ def is_timing_record(item: Mapping[str, Any]) -> bool:
 def is_timing_input(item: object) -> bool:
     if not isinstance(item, Mapping):
         return False
-    return is_timing_record(item) or _is_persistent_update(item)
+    return is_timing_record(item) or is_persistent_update(item)
 
 
-def _is_persistent_update(item: object) -> bool:
-    if not isinstance(item, Mapping) or item.get("type") != "configuration_update":
-        return False
-    return _is_persistent_reasoning(item.get("reasoning"))
+def _field(value: object, name: str) -> object:
+    # The client serializes both mappings and typed Responses items.
+    if isinstance(value, Mapping):
+        return value.get(name)
+    return getattr(value, name, None) if isinstance(value, BaseModel) else None
+
+
+def is_persistent_update(item: object) -> bool:
+    return _field(item, "type") == "configuration_update" and _is_persistent_reasoning(
+        _field(item, "reasoning")
+    )
 
 
 def _is_persistent_reasoning(reasoning: object) -> bool:
-    if isinstance(reasoning, Reasoning):
-        reasoning = reasoning.model_dump(exclude_none=True)
-    experimental = reasoning.get("experimental") if isinstance(reasoning, Mapping) else None
-    return isinstance(experimental, Mapping) and experimental.get("persistent") is not None
+    return _field(_field(reasoning, "experimental"), "persistent") is not None
 
 
 def restore_output(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -79,39 +82,28 @@ def restore_output(raw: Mapping[str, Any]) -> dict[str, Any]:
     return dict(raw)
 
 
-def has_persistent_reasoning(
-    settings: ModelSettings | None, items: str | Sequence[TResponseInputItem] = ()
-) -> bool:
-    return (settings is not None and _is_persistent_reasoning(settings.reasoning)) or (
-        not isinstance(items, str) and any(_is_persistent_update(item) for item in items)
-    )
+def has_persistent_reasoning(settings: ModelSettings) -> bool:
+    return _is_persistent_reasoning(settings.reasoning)
 
 
-def require_stored_deadline(settings: ModelSettings) -> None:
-    # Later requests in a response chain omit the accepted update.
-    if not has_persistent_reasoning(settings):
-        raise UserError(
-            "Keep the reasoning deadline in ModelSettings when using previous_response_id."
-        )
-    _validate_request(settings, None, ())
-
-
-def validate_stored_reasoning(
+def validate_worker_deadline(
     settings: ModelSettings | None,
     items: Sequence[TResponseInputItem],
     model: object,
     *,
     required: bool,
 ) -> None:
-    if settings is not None and (check := getattr(type(model), "_require_stored_deadline", None)):
-        if required or has_persistent_reasoning(None, items):
+    if settings is not None and (check := getattr(type(model), "_require_deadline", None)):
+        if required or any(is_persistent_update(item) for item in items):
             check(settings)
 
 
 def _requests_deadline(
     settings: ModelSettings | None, items: str | Sequence[TResponseInputItem] = ()
 ) -> bool:
-    if has_persistent_reasoning(settings, items):
+    if settings is not None and has_persistent_reasoning(settings):
+        return True
+    if not isinstance(items, str) and any(is_persistent_update(item) for item in items):
         return True
     if settings is None:
         return False
@@ -123,7 +115,7 @@ def _requests_deadline(
         if _is_persistent_reasoning(body.get("reasoning")):
             return True
         raw = body.get("input")
-        if isinstance(raw, (list, tuple)) and any(_is_persistent_update(item) for item in raw):
+        if isinstance(raw, (list, tuple)) and any(is_persistent_update(item) for item in raw):
             return True
     return False
 
@@ -225,17 +217,20 @@ def _validate_reasoning(reasoning: Mapping[str, Any]) -> None:
         raise UserError("Omit reasoning.effort when using persistent reasoning.")
 
 
-def _validate_request(
-    settings: ModelSettings, conversation_id: str | None, items: Sequence[TResponseInputItem]
+def require_deadline(
+    settings: ModelSettings,
+    conversation_id: str | None = None,
+    items: Sequence[TResponseInputItem] = (),
 ) -> None:
+    if settings.reasoning is None or not has_persistent_reasoning(settings):
+        raise UserError('Set the "24h" deadline in ModelSettings.reasoning on every worker.')
     if not all(_TIMING_CLASSES.values()):
         raise UserError(
             "Upgrade the OpenAI client to use persistent reasoning (tested with openai 3.67.0)."
         )
-    if settings.reasoning is not None:
-        _validate_reasoning(settings.reasoning.model_dump(exclude_none=True))
+    _validate_reasoning(settings.reasoning.model_dump(exclude_none=True))
     for item in items:
-        if _is_persistent_update(item) and isinstance(reasoning := item.get("reasoning"), Mapping):
+        if is_persistent_update(item) and isinstance(reasoning := item.get("reasoning"), Mapping):
             _validate_reasoning(reasoning)
     if conversation_id is not None or settings.truncation is not None:
         raise UserError("Persistent reasoning does not support Conversations or truncation.")
@@ -278,7 +273,9 @@ def configure_request(
     include: set[ResponseIncludable],
 ) -> None:
     """Add the hosted clock and replay data to the adapter's request-local containers."""
-    _validate_request(settings, conversation_id, items)
+    if not _requests_deadline(settings, items):
+        return
+    require_deadline(settings, conversation_id, items)
     if any(_reserves_clock(tool) for tool in tools):
         raise UserError("The hosted clock reserves the clock namespace.")
     if not any(tool.get("type") == "clock" for tool in tools):

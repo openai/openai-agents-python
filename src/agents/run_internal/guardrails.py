@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from ..agent import Agent
 from ..exceptions import InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered
@@ -15,8 +15,10 @@ from ..guardrail import (
     OutputGuardrail,
     OutputGuardrailResult,
 )
-from ..items import TResponseInputItem
+from ..items import ModelResponse, TResponseInputItem
 from ..model_settings import ModelSettings
+from ..models._persistent_reasoning import _field, is_replay_output
+from ..models._response_output import reject_reasoning_update
 from ..result import RunResultStreaming
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import Span, SpanError, guardrail_span
@@ -102,6 +104,41 @@ def validate_run_settings(
         settings = settings.resolve(prepared_overrides).resolve(overrides)
     for check in gate.settings_checks:
         check(settings, items, model)
+
+
+def validate_provider_item(
+    item: TResponseInputItem, previous: object, updated_effort: str | None
+) -> None:
+    if delegated := _agent_tool_parent.get():
+        # A restored child has not entered its own tool gate yet.
+        delegated[1](None, [item], None)
+    else:
+        validate_run_settings(items=[item])
+    # Automatic compaction repeats the last effort update alongside the new summary.
+    if (
+        updated_effort is not None
+        and _field(previous, "type") == "compaction"
+        and _field(previous, "id")
+        and _field(previous, "encrypted_content")
+        and item.get("reasoning")
+        in (
+            {"effort": updated_effort},
+            {"effort": updated_effort, "experimental": None},
+        )
+    ):
+        return
+    reject_reasoning_update(item)
+
+
+def validate_provider_output(response: ModelResponse) -> None:
+    outputs = response._ordered_output()
+    for index, output in enumerate(outputs):
+        if is_replay_output(output):
+            validate_provider_item(
+                cast(TResponseInputItem, output.model_dump(exclude_unset=True, by_alias=True)),
+                outputs[index - 1] if index else None,
+                response._updated_effort,
+            )
 
 
 async def wait_for_parent_input_guardrails() -> None:

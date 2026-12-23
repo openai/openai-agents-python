@@ -340,7 +340,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
     "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
-    "1.29": "Preserves provider timing items, active checkpoints and response turn decisions.",
+    "1.29": "Preserves provider items, effort updates, checkpoints and response turn decisions.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -880,6 +880,25 @@ def _copy_tool_approval_raw_item(raw_item: Any) -> Any:
     raise TypeError("Unsupported tool approval raw item")
 
 
+def _tool_results_may_end_run(
+    agent: Agent[Any],
+    functions: Sequence[ToolRunFunction],
+    interruptions: Sequence[ToolApprovalItem] = (),
+) -> bool:
+    behavior = agent.tool_use_behavior
+    if not isinstance(behavior, dict):
+        return behavior == "stop_on_first_tool" or callable(behavior)
+
+    # Completed siblings also participate in the resumed turn's final-output decision.
+    stop_names = set(behavior.get("stop_at_tool_names", []))
+    return any(
+        item.tool_name in stop_names for item in interruptions if item.tool_name is not None
+    ) or any(
+        run.function_tool.name in stop_names or run.function_tool.qualified_name in stop_names
+        for run in functions
+    )
+
+
 @dataclass(frozen=True)
 class _NestedApprovalOwner:
     """Identify a leaf approval and its immediate child publisher."""
@@ -901,8 +920,8 @@ class RunState(Generic[TContext, TAgent]):
     Saves use schema 1.26 by default. Local MCP approval policies require at least 1.27.
     Strict MCP argument omissions, tool delivery records and pending compaction row IDs
     require at least 1.28. Without delivery records, older snapshots can resend hosted
-    MCP approvals or status-only patch results. Provider timing items, checkpoints and
-    response turn decisions require 1.29. Use a worker that supports the highest
+    MCP approvals or status-only patch results. Provider items, saved effort updates,
+    checkpoints and turn decisions require 1.29. Use a worker that supports the highest
     version needed by this run or any nested run.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
@@ -1166,27 +1185,15 @@ class RunState(Generic[TContext, TAgent]):
                 )
             if self._current_agent is None:
                 raise UserError("Cannot add input to a RunState without a current agent")
-            tool_use_behavior = self._current_agent.tool_use_behavior
-            response_tool_names = {
-                item.tool_name
-                for item in self._current_step.interruptions
-                if item.tool_name is not None
-            }
-            # Completed siblings also participate in the resumed turn's final-output decision.
+            response = self._last_processed_response
             if (
-                self._last_processed_response is not None
-                and not self._last_processed_response.handoffs
+                _tool_results_may_end_run(
+                    self._current_agent,
+                    response.functions if response is not None else (),
+                    self._current_step.interruptions,
+                )
+                and not self._has_pending_handoff()
             ):
-                for function_run in self._last_processed_response.functions:
-                    response_tool_names.add(function_run.function_tool.name)
-                    response_tool_names.add(function_run.function_tool.qualified_name)
-            stops_before_next_model = tool_use_behavior == "stop_on_first_tool" or (
-                isinstance(tool_use_behavior, dict)
-                and bool(response_tool_names & set(tool_use_behavior.get("stop_at_tool_names", [])))
-            )
-            if (
-                stops_before_next_model or callable(tool_use_behavior)
-            ) and not self._has_pending_handoff():
                 raise UserError(
                     "Cannot add input to an interrupted RunState whose tool result may end the run"
                 )
@@ -1927,6 +1934,8 @@ class RunState(Generic[TContext, TAgent]):
                     else {}
                 ),
             }
+            if resp._updated_effort is not None:
+                response["updated_effort"] = resp._updated_effort
             if resp.end_turn is not None:
                 response["end_turn"] = resp.end_turn
             if resp.checkpoint_reason is not None:
@@ -2343,7 +2352,8 @@ class RunState(Generic[TContext, TAgent]):
 
         Saves use 1.26 unless a feature needs a newer reader. Local MCP approval policies
         need 1.27. Strict MCP omissions, tool delivery records and pending compaction
-        row IDs need 1.28. Provider items, checkpoints and turn decisions need 1.29.
+        row IDs need 1.28. Provider items, saved effort updates, checkpoints and turn
+        decisions need 1.29.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -4789,7 +4799,11 @@ def _has_provider_items(saved: Mapping[str, Any]) -> bool:
         for response in responses:
             if not isinstance(response, Mapping):
                 continue
-            if "end_turn" in response or "checkpoint_reason" in response:
+            if (
+                "updated_effort" in response
+                or "end_turn" in response
+                or "checkpoint_reason" in response
+            ):
                 return True
             # A handoff filter can leave provider records only in the raw response.
             output = response.get("output")
@@ -6001,6 +6015,11 @@ def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[M
             checkpoint_reason=resp_data.get("checkpoint_reason"),
             end_turn=resp_data.get("end_turn"),
         )
+        if "updated_effort" in resp_data:
+            effort = resp_data["updated_effort"]
+            if not isinstance(effort, str) or not effort:
+                raise UserError("Invalid saved reasoning effort.")
+            model_response._updated_effort = effort
         digests = resp_data.get("accepted_tool_result_digests", [])
         if not isinstance(digests, list) or not all(
             isinstance(value, str)

@@ -9,6 +9,13 @@ from openai.types import responses
 from openai.types.responses import ResponseOutputItem
 from pydantic import BaseModel
 
+from ..exceptions import ModelBehaviorError
+
+
+def reject_reasoning_update(item: Mapping[str, object]) -> None:
+    if item.get("type") == "configuration_update" and item.get("reasoning") is not None:
+        raise ModelBehaviorError("Only the application can change reasoning or renew a deadline.")
+
 
 def configuration_update(item: object) -> responses.ResponseConfigurationUpdateItem | None:
     """Decode a provider format echo that some clients omit from the output union."""

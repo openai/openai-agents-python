@@ -118,6 +118,7 @@ from .run_internal.guardrails import (
     RunSettingsCheck,
     input_guardrail_tool_gate_scope,
     track_input_guardrail_task,
+    validate_provider_output,
 )
 from .run_internal.items import (
     copy_input_items,
@@ -307,21 +308,21 @@ def _validate_initial_session(
     run_config: RunConfig,
     input: str | list[TResponseInputItem] | RunState[Any],
     has_hooks: bool,
-    uses_response_ids: bool,
 ) -> RunSettingsCheck | None:
+    expired = False
     if isinstance(input, RunState):
         if conversation_id is None:
             conversation_id = input._conversation_id
-        uses_response_ids |= bool(input._previous_response_id or input._auto_previous_response_id)
+        # A saved approval can follow an expiry or an update from an earlier response.
+        for response in input._model_responses:
+            if response._configuration_updates:
+                validate_provider_output(response)
+            if response.checkpoint_reason == "reasoning_deadline_exceeded":
+                expired = True
     if _persistent_reasoning.supports_session(session, conversation_id):
-        if not uses_response_ids:
+        if not isinstance(input, RunState):
             return None
-        # A resumed approval can follow an expiry even after the server accepted the update.
-        expired = isinstance(input, RunState) and any(
-            response.checkpoint_reason == "reasoning_deadline_exceeded"
-            for response in input._model_responses
-        )
-        return partial(_persistent_reasoning.validate_stored_reasoning, required=expired)
+        return partial(_persistent_reasoning.validate_worker_deadline, required=expired)
     if isinstance(input, RunState):
         # Approved work can run before the next model call, even after an opt-out.
         history = _persistent_reasoning.has_provider_history(
@@ -705,10 +706,6 @@ class AgentRunner:
                         run_config,
                         input,
                         kwargs.get("hooks") is not None,
-                        bool(
-                            kwargs.get("previous_response_id")
-                            or kwargs.get("auto_previous_response_id")
-                        ),
                     )
                     input_queue = run_config.input_queue
                     steer = trace_stack.enter_context(
@@ -3165,7 +3162,6 @@ class AgentRunner:
                 run_config,
                 input,
                 kwargs.get("hooks") is not None,
-                bool(previous_response_id or auto_previous_response_id),
             )
             validate_output_guardrails_with_server_managed_conversation(
                 schema_agent,

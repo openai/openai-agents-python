@@ -114,7 +114,7 @@ from ..models import _persistent_reasoning
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
-from ..run_state import RunState, _NestedApprovalOwner
+from ..run_state import RunState, _NestedApprovalOwner, _tool_results_may_end_run
 from ..tool import (
     ApplyPatchTool,
     CodeInterpreterTool,
@@ -153,7 +153,7 @@ from .error_handlers import (
     resolve_run_error_handler_result,
     validate_handler_final_output,
 )
-from .guardrails import input_guardrail_rejection, validate_run_settings
+from .guardrails import input_guardrail_rejection, validate_provider_item, validate_provider_output
 from .items import (
     REJECTION_MESSAGE,
     NestedHistoryOwnedItem,
@@ -1665,9 +1665,13 @@ async def resolve_interrupted_turn(
 ) -> SingleStepResult:
     """Continue an approval or finish processing a response accepted by the server."""
     # A saved approval can resume without reclassifying the original response.
-    for item in processed_response.new_items:
+    for index, item in enumerate(processed_response.new_items):
         if isinstance(item, ProviderItem):
-            validate_run_settings(items=[cast(TResponseInputItem, item.raw_item)])
+            validate_provider_item(
+                cast(TResponseInputItem, item.raw_item),
+                processed_response.new_items[index - 1].raw_item if index else None,
+                new_response._updated_effort,
+            )
 
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
@@ -3158,6 +3162,7 @@ async def resolve_interrupted_turn(
             invocation_role="handoff",
         )
     _validate_unresolved_function_calls(context_wrapper, missing_function_tools)
+
     pending_handoffs = [
         handoff
         for handoff in reconciled_handoffs
@@ -3165,6 +3170,22 @@ async def resolve_interrupted_turn(
         or handoff.tool_call.call_id not in executed_handoff_call_ids
     ]
     _check_selected_handoff(pending_handoffs, run_config)
+
+    # Older checkpoints can lose a handoff during live tool resolution without an
+    # invocation binding error. Protect staged input before executing a terminal tool.
+    if (
+        run_state is not None
+        and run_state._pending_input
+        and not pending_handoffs
+        and selectable_function_runs
+        and any(isinstance(item, HandoffCallItem) for item in processed_response.new_items)
+        and _tool_results_may_end_run(public_agent, selectable_function_runs)
+    ):
+        raise UserError(
+            "Cannot resume with pending input because the handoff is no longer available "
+            "and a tool result may end the run. Restore the handoff or clear the pending input."
+        )
+
     function_tool_runs = await _select_function_tool_runs_for_resume(
         selectable_function_runs,
         approval_items_by_call_id=function_approval_items_by_call_id,
@@ -4033,9 +4054,6 @@ def _classify_model_response(
             tools_used.append("web_search")
         elif _persistent_reasoning.is_replay_output(output):
             replay_item = output.model_dump(exclude_unset=True, by_alias=True)
-            # A replayed update can enable a deadline on the next request.
-            # Reject it in an agent tool before any call from this response runs.
-            validate_run_settings(items=[cast(TResponseInputItem, replay_item)])
             items.append(ProviderItem(agent=agent, raw_item=replay_item))
         elif isinstance(output, ResponseReasoningItem):
             items.append(ReasoningItem(raw_item=output, agent=agent))
@@ -4534,6 +4552,8 @@ async def get_single_step_result_from_response(
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     item_agent = bindings.public_agent
+    # Even a classification error can invoke a response hook.
+    validate_provider_output(new_response)
     try:
         processed_response = process_model_response(
             agent=item_agent,
