@@ -257,9 +257,9 @@ ZIP readers accept a root document or a single enclosing directory. Set `subpath
 
 ### Read a public skill from GitHub
 
-[github_skill.py](github_skill.py) loads [define-goal](https://github.com/openai/skills/blob/49f948faa9258a0c61caceaf225e179651397431/skills/.curated/define-goal/SKILL.md) from a fixed commit of `openai/skills`. Run `uv run python -m examples.components.github_skill` from the repository root. It uses the public GitHub API without a token, so unauthenticated rate limits apply. The examples runner skips it unless you include external services with `--include-external`. Review the Markdown before changing the commit.
+[github_skill.py](github_skill.py) uses [openai-docs](https://github.com/openai/skills/tree/49f948faa9258a0c61caceaf225e179651397431/skills/.system/openai-docs) to research a support agent upgrade. Run `uv run python -m examples.components.github_skill` with Deno 2 on your PATH and an OpenAI API key. This example uses the SDK default model, the public GitHub API without a token and official OpenAI documentation. GitHub rate limits apply. The examples runner skips it unless you specify `--include-external`.
 
-The agent drafts a measurable goal from the user's request. Importing the Markdown gives the agent a procedure. Any goal-management tools mentioned in that procedure remain unavailable unless the application supplies them separately.
+The app selects the procedure up front, so look for `via="instructions"` in the delivery trace. Loading the skill with `resources=True` makes the bundled files available for reading. It grants no execution permission. The app registers a single lookup tool without arguments. It downloads the latest model guide and checks the SHA-256 digest of `scripts/resolve-latest-model-info.js` before running that helper with Deno. The helper reads a temporary copy of the guide without network access or application credentials. The app fetches the linked migration and prompting guides from the official API docs. Compare the printed links with the recommendation. Review the script before updating the pinned commit or digest.
 
 ### Private repositories and CI
 
