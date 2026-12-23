@@ -3,7 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 
-from agents import Agent, Runner, Skill
+from agents import Agent, Runner, Skill, trace
 from agents.components import ToolAudit, ToolEvent
 from agents.decorators import tool
 from examples.components import ASSETS
@@ -83,9 +83,10 @@ async def simulate(*, observe: bool, approve: bool) -> None:
 
 async def main() -> None:
     print("Compare the same $40 refund with and without a tool observer. No money moves.")
-    for decision in (False, True):
-        await simulate(observe=False, approve=decision)
-        await simulate(observe=True, approve=decision)
+    with trace("Compare refund audits"):
+        for decision in (False, True):
+            await simulate(observe=False, approve=decision)
+            await simulate(observe=True, approve=decision)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 import asyncio
 
-from agents import Agent, Plugin, Runner, RunResult, Skill, ToolCallOutputItem
+from agents import Agent, Plugin, Runner, RunResult, Skill, ToolCallOutputItem, trace
 from agents.components import ToolAudit, ToolEvent
 from examples.components import ASSETS
 
@@ -41,11 +41,12 @@ async def main() -> None:
     question = "Can I return an unworn jacket delivered yesterday?"
     print(f'Customer asks "{question}"')
     print("Matching call IDs pair the start and end of each tool invocation.")
-    for agent, source in ((direct, "a direct skill"), (packaged, "the returns plugin")):
-        print(f"\nPolicy available from {source}")
-        result = await Runner.run(agent, question)
-        report_skill_read(result, policy)
-        print(f"  Model answer - {result.final_output}")
+    with trace("Audit direct and plugin skills"):
+        for agent, source in ((direct, "a direct skill"), (packaged, "the returns plugin")):
+            print(f"\nPolicy available from {source}")
+            result = await Runner.run(agent, question)
+            report_skill_read(result, policy)
+            print(f"  Model answer - {result.final_output}")
 
 
 if __name__ == "__main__":

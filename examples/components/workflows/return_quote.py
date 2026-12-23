@@ -2,7 +2,7 @@
 
 import asyncio
 
-from agents import Agent, Plugin, Runner, Skill, ToolCallOutputItem
+from agents import Agent, Plugin, Runner, Skill, ToolCallOutputItem, trace
 from agents.components import Skills
 from examples.components import ASSETS
 
@@ -31,20 +31,22 @@ async def main() -> None:
     )
     print("First request - The app selects the returns policy. The model can look up postage.")
     print(f"Customer - {question}")
-    first = await Runner.run(agent, question)
-    print(f"Support - {first.final_output}")
+    # One trace groups both runs without carrying skill selections across requests.
+    with trace("Return shipping quote"):
+        first = await Runner.run(agent, question)
+        print(f"Support - {first.final_output}")
 
-    follow_up = "The packed jacket weighs 1.2 kg."
-    history = first.to_input_list()
-    history.append({"role": "user", "content": follow_up})
-    print(f"Customer - {follow_up}")
-    # History preserves the conversation, but a previous read does not select a script for a new run.
-    # Now that the customer has supplied the weight, the app selects both procedures for this quote.
-    quote_agent = agent.clone(
-        experimental={"components": [Skills(selected_skills=["returns:policy", "postage"])]}
-    )
-    print("Follow-up - The app selects the returns policy and postage calculator for this run.")
-    second = await Runner.run(quote_agent, history)
+        follow_up = "The packed jacket weighs 1.2 kg."
+        history = first.to_input_list()
+        history.append({"role": "user", "content": follow_up})
+        print(f"Customer - {follow_up}")
+        # History preserves the conversation, but a previous read does not select a script for a new run.
+        # Now that the customer has supplied the weight, the app selects both procedures for this quote.
+        quote_agent = agent.clone(
+            experimental={"components": [Skills(selected_skills=["returns:policy", "postage"])]}
+        )
+        print("Follow-up - The app selects the returns policy and postage calculator for this run.")
+        second = await Runner.run(quote_agent, history)
     for item in second.new_items:
         if isinstance(item, ToolCallOutputItem) and isinstance(item.output, str):
             if item.output.startswith("Shipping quote -"):

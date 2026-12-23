@@ -2,7 +2,7 @@
 
 import asyncio
 
-from agents import Agent, Plugin, Runner, Skill, ToolCallOutputItem
+from agents import Agent, Plugin, Runner, Skill, ToolCallOutputItem, trace
 from examples.components import ASSETS
 
 
@@ -32,18 +32,25 @@ async def main() -> None:
         raise ValueError(returns.skipped)
     desk = Agent(name="Returns", plugins=[returns])
 
-    print("1. Plugin only. Available names -", ", ".join(skill.name for skill in returns.skills))
-    await ask(desk, "Under our store policy, can I return an unworn coat delivered 12 days ago?")
+    with trace("Compare a plugin with and without a direct skill"):
+        print(
+            "1. Plugin only. Available names -", ", ".join(skill.name for skill in returns.skills)
+        )
+        await ask(
+            desk, "Under our store policy, can I return an unworn coat delivered 12 days ago?"
+        )
 
-    # Both sources define status. The SDK qualifies those two names and keeps policy short.
-    shipping = Skill.from_directory(ASSETS / "skills/status", source="shipping")
-    combined = Agent(name="Support", plugins=[returns], skills=[shipping])
-    print("\n2. Plugin and direct skill. Available names - policy, returns:status, shipping:status")
-    await ask(
-        combined,
-        "How long does our store allow for a refund already issued to my card? "
-        "Separately, what do you need from me to track a replacement shipment?",
-    )
+        # Both sources define status. The SDK qualifies those two names and keeps policy short.
+        shipping = Skill.from_directory(ASSETS / "skills/status", source="shipping")
+        combined = Agent(name="Support", plugins=[returns], skills=[shipping])
+        print(
+            "\n2. Plugin and direct skill. Available names - policy, returns:status, shipping:status"
+        )
+        await ask(
+            combined,
+            "How long does our store allow for a refund already issued to my card? "
+            "Separately, what do you need from me to track a replacement shipment?",
+        )
 
 
 if __name__ == "__main__":

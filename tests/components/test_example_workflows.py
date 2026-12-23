@@ -8,6 +8,7 @@ import pytest
 from agents import Agent, RunConfig, Runner
 from agents.components import Plugin, Skill
 from agents.testing import ScriptedModel, assistant_message, function_call
+from agents.tracing import AgentSpanData
 from examples.components import ASSETS
 from examples.components.workflows import (
     incident_updates,
@@ -15,6 +16,7 @@ from examples.components.workflows import (
     session_planner,
     venue_handoff,
 )
+from tests.testing_processor import fetch_ordered_spans, fetch_traces
 
 
 @pytest.mark.asyncio
@@ -102,6 +104,12 @@ async def test_return_quote_after_a_postage_lookup(
     # Keep the two real runs, history and local calculator while replacing only the default model.
     monkeypatch.setattr(return_quote, "Agent", partial(Agent, model=model))
     await return_quote.main()
+    (trace,) = fetch_traces()
+    assert trace.name == "Return shipping quote"
+    spans = fetch_ordered_spans()
+    assert sum(isinstance(span.span_data, AgentSpanData) for span in spans) == 2
+    assert {span.trace_id for span in spans} == {trace.trace_id}
+
     follow_up = model.calls[2]
     assert "What is the parcel weight?" in str(follow_up.input)
     assert "1.2 kg" in str(follow_up.input)

@@ -3,7 +3,7 @@
 import asyncio
 import json
 
-from agents import Agent, Plugin, Runner, Skill, ToolCallOutputItem
+from agents import Agent, Plugin, Runner, Skill, ToolCallOutputItem, trace
 from agents.components import Skills, ToolAudit
 from examples.components import ASSETS
 from examples.components.tool_audit import log_event
@@ -31,32 +31,33 @@ async def main() -> None:
     print("Two skills share the name status. One tracks shipments and the other tracks refunds.")
     status = next(skill for skill in returns.skills if skill.name == "status")
     timing = status.resource_bytes("references/timing.md").decode()
-    for agent, heading in (
-        (full, "Full catalog - names and descriptions are visible immediately"),
-        (compact, "Compact catalog - the model can request descriptions with list_skills"),
-    ):
-        print(f"\n{heading}")
-        result = await Runner.run(agent, question)
-        documents = [
-            item.output
-            for item in result.new_items
-            if isinstance(item, ToolCallOutputItem) and isinstance(item.output, str)
-        ]
-        sources = [
-            f"{skill.source}:{skill.name}"
-            for skill in (shipping, *returns.skills)
-            if any(text.startswith(skill.markdown) for text in documents)
-        ]
-        if sources:
-            print("  Skill LOADED -", ", ".join(sources))
-        else:
-            print("  Skill NOT LOADED - no procedure was returned.")
-        # The approved table fits in a single JSON tool result. A listing alone is insufficient.
-        if any(json.dumps(timing, ensure_ascii=False) in text for text in documents):
-            print("  Reference LOADED - the reader returned the store's refund times.")
-        else:
-            print("  Reference MISSING - do not quote this estimate to the customer.")
-        print(f"  Model answer - {result.final_output}")
+    with trace("Compare full and compact skill catalogs"):
+        for agent, heading in (
+            (full, "Full catalog - names and descriptions are visible immediately"),
+            (compact, "Compact catalog - the model can request descriptions with list_skills"),
+        ):
+            print(f"\n{heading}")
+            result = await Runner.run(agent, question)
+            documents = [
+                item.output
+                for item in result.new_items
+                if isinstance(item, ToolCallOutputItem) and isinstance(item.output, str)
+            ]
+            sources = [
+                f"{skill.source}:{skill.name}"
+                for skill in (shipping, *returns.skills)
+                if any(text.startswith(skill.markdown) for text in documents)
+            ]
+            if sources:
+                print("  Skill LOADED -", ", ".join(sources))
+            else:
+                print("  Skill NOT LOADED - no procedure was returned.")
+            # The approved table fits in a single JSON tool result. A listing alone is insufficient.
+            if any(json.dumps(timing, ensure_ascii=False) in text for text in documents):
+                print("  Reference LOADED - the reader returned the store's refund times.")
+            else:
+                print("  Reference MISSING - do not quote this estimate to the customer.")
+            print(f"  Model answer - {result.final_output}")
 
     # The app can always display the approved wording directly from the trusted package.
     print("\nCustomer guidance from the store's reference")

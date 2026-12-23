@@ -3,7 +3,7 @@
 import asyncio
 from typing import Any
 
-from agents import Agent, RunConfig, Runner, Skill
+from agents import Agent, RunConfig, Runner, Skill, trace
 from agents.components import Skills, ToolAudit, ToolEvent
 from agents.run_config import CallModelData, ModelInputData
 from examples.components import ASSETS
@@ -42,29 +42,30 @@ async def main() -> None:
     question = "Can I return this jacket?"
     print(f'Customer asks "{question}"')
     print(f'Available skill - "{policy.name}"\nWhen to use it - {policy.description}')
-    for agent, heading in (
-        (automatic, "1. The model decides whether to read the policy"),
-        (selected, "2. The app selects the policy before the run"),
-    ):
-        print(f"\n{heading}")
-        events.clear()
-        requests.clear()
-        result = await Runner.run(
-            agent,
-            question,
-            run_config=RunConfig(call_model_input_filter=inspect_request),
-        )
-        reads = sum(e.phase == "start" and e.tool_name == "read_skill" for e in events)
-        print(f"  ToolAudit - read_skill calls observed: {reads}")
-        for number, detail in enumerate(requests, start=1):
-            print(f"  Request {number} - {detail or 'name and description only'}")
-        if requests[0]:
-            print("  Skill LOADED by the app - no reader call needed.")
-        elif any(requests):
-            print("  Skill LOADED on demand - the model received the policy from read_skill.")
-        else:
-            print("  Skill NOT LOADED - the model answered without the policy text.")
-        print(f"  Model answer - {result.final_output}")
+    with trace("Compare automatic and app-selected skills"):
+        for agent, heading in (
+            (automatic, "1. The model decides whether to read the policy"),
+            (selected, "2. The app selects the policy before the run"),
+        ):
+            print(f"\n{heading}")
+            events.clear()
+            requests.clear()
+            result = await Runner.run(
+                agent,
+                question,
+                run_config=RunConfig(call_model_input_filter=inspect_request),
+            )
+            reads = sum(e.phase == "start" and e.tool_name == "read_skill" for e in events)
+            print(f"  ToolAudit - read_skill calls observed: {reads}")
+            for number, detail in enumerate(requests, start=1):
+                print(f"  Request {number} - {detail or 'name and description only'}")
+            if requests[0]:
+                print("  Skill LOADED by the app - no reader call needed.")
+            elif any(requests):
+                print("  Skill LOADED on demand - the model received the policy from read_skill.")
+            else:
+                print("  Skill NOT LOADED - the model answered without the policy text.")
+            print(f"  Model answer - {result.final_output}")
 
     print("\nCheck whether each answer follows the policy in SKILL.md")
     print(policy.markdown.strip())

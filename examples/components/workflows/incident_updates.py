@@ -2,7 +2,7 @@
 
 import asyncio
 
-from agents import Agent, Runner, Skill
+from agents import Agent, Runner, Skill, trace
 from agents.components import Skills
 from examples.components import ASSETS
 
@@ -25,11 +25,12 @@ def draft_agent(procedure: Skill) -> Agent:
 async def main() -> None:
     procedures = Skill.from_directories(ASSETS / "skills/incident")
     print(f"Incident report - {REPORT}")
-    # Start each audience with the same facts and a fresh history.
-    for procedure in procedures:
-        print(f"\nApp-selected skill - {procedure.name}")
-        result = await Runner.run(draft_agent(procedure), REPORT)
-        print(result.final_output)
+    with trace("Draft incident updates"):
+        # Start each audience with the same facts and a fresh history.
+        for procedure in procedures:
+            print(f"\nApp-selected skill - {procedure.name}")
+            result = await Runner.run(draft_agent(procedure), REPORT)
+            print(result.final_output)
 
 
 if __name__ == "__main__":
