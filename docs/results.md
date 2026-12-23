@@ -20,6 +20,7 @@ Most applications only need a few result properties or helpers:
 | Rich run items with agent, tool, handoff, and approval metadata | `new_items` |
 | The agent that should usually handle the next user turn | `last_agent` |
 | OpenAI Responses API chaining with `previous_response_id` | `last_response_id` |
+| Why the model paused and how to resume the run | [`checkpoint_reason`][agents.result.RunResultBase.checkpoint_reason] and `to_state()` |
 | Pending approvals and a resumable snapshot | `interruptions` and `to_state()` |
 | Metadata about the current nested `Agent.as_tool()` invocation | `agent_tool_invocation` |
 | Raw model calls or guardrail diagnostics | `raw_responses` and the guardrail result arrays |
@@ -30,7 +31,7 @@ The [`final_output`][agents.result.RunResultBase.final_output] property contains
 
 -   a `str`, if the last agent did not have an `output_type` defined
 -   an object of type `last_agent.output_type`, if the model produced the final answer and the last agent had an output type defined
--   `None`, if the run stopped before a final output was produced, for example because it paused on an approval interruption
+-   `None`, if the run stopped before producing a final output, for example at a checkpoint or a tool approval
 
 If [tool use behavior](agents.md#tool-use-behavior) ends the run with a tool result, for example with `stop_on_first_tool`, the SDK skips the model step that parses the answer using `output_type`. For a custom `output_type`, validate the tool result yourself before treating `final_output` as that type.
 
@@ -40,7 +41,15 @@ Output guardrails run before the run finishes. If an output guardrail expects a 
 
     `final_output` is typed as `Any`. Handoffs can change which agent finishes the run, so the SDK cannot statically know the full set of possible output types.
 
-For a streamed run, finish consuming `stream_events()` and check for pending approvals before you read `final_output`. See [Choose what to show users](streaming.md#choose-what-to-show-users).
+For a streamed run, finish consuming [`stream_events()`](streaming.md#choose-what-to-show-users) first. Check why the run stopped before you display an answer.
+
+| What you see | What to do |
+| --- | --- |
+| `result.checkpoint_reason == "reasoning_deadline_exceeded"` | Save `result.to_state()`. The model paused, and `interruptions` is empty. [Renew the deadline](running_agents.md#resume-in-another-process) if you want the agent to continue and it has turns left. |
+| `result.interruptions` contains tool calls | [Review the calls](#interruptions-and-run-state) and approve or reject each one on the saved state. |
+| The agent finished with an answer | Use `result.final_output`. Earlier messages can describe work in progress. |
+
+Custom models can supply other checkpoint reasons. Follow the model's instructions for resuming. After cancellation, [check where the run stopped](streaming.md#cancel-streaming-after-the-current-turn) before starting another turn.
 
 ## Choose which messages to show in chat
 
@@ -129,6 +138,7 @@ Resubmitting computer-tool items as conversation input uses the raw Responses pa
 
 -   [`InputItem`][agents.items.InputItem] for input admitted from `RunState.pending_input` immediately before a resumed model call
 -   [`MessageOutputItem`][agents.items.MessageOutputItem] for assistant messages
+-   [`ProviderItem`][agents.items.ProviderItem] for provider output the SDK keeps for replay, such as the reasoning deadline and hosted clock calls
 -   [`ReasoningItem`][agents.items.ReasoningItem] for reasoning items
 -   [`ToolSearchCallItem`][agents.items.ToolSearchCallItem] and [`ToolSearchOutputItem`][agents.items.ToolSearchOutputItem] for Responses tool search requests and loaded tool-search results
 -   [`ToolCallItem`][agents.items.ToolCallItem] and [`ToolCallOutputItem`][agents.items.ToolCallOutputItem] for tool calls and their results
@@ -227,7 +237,7 @@ When a client-managed [`Session`][agents.memory.session.Session] is configured, 
 
 `RunState.add_input()` rejects a terminal state, a state with no remaining model turns, a state in which an accepted model response is awaiting local processing, and an interrupted state whose pending tool result may end the run before another model call. In those cases, finish the current run and start a new user turn instead.
 
-For streaming runs, finish consuming [`stream_events()`][agents.result.RunResultStreaming.stream_events] first, then inspect `result.interruptions` and resume from `result.to_state()`. For the full approval flow, see [Human-in-the-loop](human_in_the_loop.md).
+For streaming runs, finish consuming [`stream_events()`][agents.result.RunResultStreaming.stream_events] first. Check [why the run stopped](#final-output) before resuming from `result.to_state()`. For the full approval flow, see [Human-in-the-loop](human_in_the_loop.md).
 
 ### Server-managed continuation
 
@@ -255,14 +265,14 @@ If you also need the parsed structured input for that nested run, read `context_
 
 -   [`stream_events()`][agents.result.RunResultStreaming.stream_events] to consume semantic stream events
 -   [`current_agent`][agents.result.RunResultStreaming.current_agent] to track the active agent mid-run
--   [`is_complete`][agents.result.RunResultStreaming.is_complete] to see whether the streamed run has fully finished
+-   [`is_complete`][agents.result.RunResultStreaming.is_complete] to see whether the stream has ended, including at a checkpoint or approval
 -   [`cancel(...)`][agents.result.RunResultStreaming.cancel] to stop the run immediately or after the current turn
 
 Keep consuming `stream_events()` until the async iterator finishes. A streaming run is not complete until that iterator ends, and summary properties such as `final_output`, `interruptions`, `raw_responses`, and session-persistence side effects may still be settling after the last visible token arrives.
 
 If you call `cancel()`, continue consuming `stream_events()` so cancellation and cleanup can finish correctly.
 
-Python does not expose a separate streamed `completed` promise or `error` property. Streaming failures that terminate the run are raised by `stream_events()`, and `is_complete` reflects whether the run has reached its terminal state.
+Python does not expose a separate streamed `completed` promise or `error` property. `stream_events()` raises errors that terminate the run.
 
 ### Raw responses
 
