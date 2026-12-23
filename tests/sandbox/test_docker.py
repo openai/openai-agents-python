@@ -76,6 +76,7 @@ from agents.sandbox.sandboxes.docker import (
 from agents.sandbox.session import SandboxSession
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_COMMAND
+from agents.sandbox.session.workspace_payloads import _LENGTH_FRAMED_STDIN_SCRIPT
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
 from agents.sandbox.types import ExecResult, Permissions
 from agents.testing import ScriptedModel
@@ -1126,7 +1127,7 @@ async def test_stream_into_exec_length_frames_stdin_payload() -> None:
     assert framed == [
         "sh",
         "-c",
-        docker_sandbox._LENGTH_FRAMED_STDIN_SCRIPT,
+        _LENGTH_FRAMED_STDIN_SCRIPT,
         "sh",
         str(len(payload)),
         "tar",
@@ -1359,7 +1360,7 @@ async def test_stream_into_exec_frames_non_seekable_stream() -> None:
     )
 
     framed = cast("list[str]", api.exec_create_calls[0]["cmd"])
-    assert framed[:4] == ["sh", "-c", docker_sandbox._LENGTH_FRAMED_STDIN_SCRIPT, "sh"]
+    assert framed[:4] == ["sh", "-c", _LENGTH_FRAMED_STDIN_SCRIPT, "sh"]
     assert framed[4] == str(len(payload))
     assert bytes(api.sock.sent) == payload
 

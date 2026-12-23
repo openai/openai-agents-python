@@ -1532,9 +1532,7 @@ class TestSkillsLazyLoading:
 
     @pytest.mark.skipif(os.name == "nt", reason="Requires POSIX source modes.")
     @pytest.mark.asyncio
-    async def test_lazy_skill_preserves_execute_bits_as_the_bound_user(
-        self, tmp_path: Path
-    ) -> None:
+    async def test_lazy_skill_requires_user_bound_executable_upload(self, tmp_path: Path) -> None:
         root = tmp_path / "workspace"
         source = tmp_path / "skills"
         skill = source / "report"
@@ -1553,7 +1551,7 @@ class TestSkillsLazyLoading:
         existing.write_bytes(b"old")
         existing.chmod(0o600)
 
-        # Capture the selected user at the provider boundary and force one failed install.
+        # Model a path-only upload backend that can install as its default account.
         class Provider(_SkillsSession):
             fail_once = True
             fail_cleanup = False
@@ -1561,13 +1559,15 @@ class TestSkillsLazyLoading:
             async def _exec_internal(
                 self, *command: str | Path, timeout: float | None = None
             ) -> ExecResult:
-                assert command[:4] == ("sudo", "-u", "sandbox-user", "--")
-                if command[4] == "rm":
+                assert command[0] != "sudo"
+                if command[0] == "rm":
                     Path(command[-1]).unlink(missing_ok=True)
                     if self.fail_cleanup:
                         return ExecResult(stdout=b"cleanup-out", stderr=b"cleanup-err", exit_code=2)
                     return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-                if len(command) == 9:
+                if command[0] != "sh":
+                    return await super()._exec_internal(*command, timeout=timeout)
+                if len(command) == 5:
                     candidate = Path(command[-1])
                     # Only the skill root permits creating new files as this user.
                     if candidate.parent == existing.parent:
@@ -1595,6 +1595,14 @@ class TestSkillsLazyLoading:
         capability.bind(SandboxSession(session, instrumentation=instrumentation))
         capability.bind_run_as(User(name="sandbox-user"))
 
+        with pytest.raises(WorkspaceArchiveWriteError) as unsupported:
+            await capability.load_skill("report")
+        assert unsupported.value.context["reason"] == "unsupported_executable_write_as_user"
+        assert not session.write_users
+        assert list(copied.iterdir()) == [existing.parent]
+        assert existing.read_bytes() == b"old"
+
+        capability.bind_run_as(None)
         with pytest.raises(WorkspaceArchiveWriteError) as failed:
             await capability.load_skill("report")
         assert failed.value.context["exit_code"] == 1

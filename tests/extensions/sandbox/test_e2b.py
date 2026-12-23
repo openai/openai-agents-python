@@ -333,6 +333,7 @@ class _FakeE2BCommands:
                     "cwd": cwd,
                     "envs": envs,
                     "stdin": stdin,
+                    "user": user,
                     "background": background,
                 }
             )
@@ -2152,9 +2153,75 @@ async def test_e2b_pty_start_non_tty_uses_commands_run_in_background() -> None:
             "cwd": "/workspace",
             "envs": {},
             "stdin": False,
+            "user": None,
             "background": True,
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "repeats"),
+    [(None, 6000), (None, 0), ("stdin", 6000), ("exit", 6000)],
+    ids=["binary", "empty", "stdin-error", "nonzero-exit"],
+)
+async def test_e2b_executable_upload_uses_command_user_and_binary_stdin(
+    monkeypatch: pytest.MonkeyPatch, failure: str | None, repeats: int
+) -> None:
+    session, sandbox = _session()
+    chunks: list[bytes] = []
+    payload = b"private bytes\x00\xff" * repeats
+
+    # E2B raises on a nonzero exit and includes command output in the exception.
+    monkeypatch.setattr(
+        e2b_module, "_import_command_exit_exception", lambda: _FakeE2BCommandExitException
+    )
+    exit_error = _FakeE2BCommandExitException(exit_code=7)
+    exit_error.args = ("private stderr",)
+
+    class Upload(_FakeE2BAsyncCommandHandle):
+        async def send_stdin(self, data: bytes) -> None:
+            chunks.append(data)
+            if failure == "stdin":
+                raise RuntimeError("private bytes")
+
+        async def close_stdin(self) -> None:
+            pytest.fail("E2B templates with envd before 0.5.2 cannot close stdin.")
+
+    handle = Upload(wait_error=exit_error if failure == "exit" else None)
+    sandbox.commands.next_async_command_handle = handle
+    operation = session._write_with_execute_bits(
+        Path("run report"),
+        io.BytesIO(payload),
+        execute_bits=0o110,
+        checksum="unused",
+        user=User(name="sandbox-user"),
+    )
+    if failure:
+        with pytest.raises(WorkspaceArchiveWriteError) as error:
+            await operation
+        assert error.value.__context__ is None
+        assert "private bytes" not in repr(error.value)
+        assert "private stderr" not in repr(error.value.context)
+        if failure == "exit":
+            assert error.value.context["exit_code"] == 7
+            assert handle.kill_calls == 0
+        else:
+            assert error.value.context["exit_code"] is None
+            assert handle.kill_calls == 1
+    else:
+        await operation
+        assert b"".join(chunks) == payload
+        assert handle.wait_calls == 1
+
+    (call,) = sandbox.commands.background_calls
+    assert call["user"] == "sandbox-user"
+    assert call["stdin"] is True
+    command = shlex.split(str(call["command"]))
+    assert 'head -c "$n"' in command[2]
+    assert command[4] == str(len(payload))
+    assert command[-2:] == ["/workspace/run report", "ug+x"]
+    assert "private bytes" not in repr(call)
 
 
 @pytest.mark.asyncio

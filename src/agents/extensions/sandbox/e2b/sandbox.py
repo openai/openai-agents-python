@@ -26,6 +26,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -50,7 +51,11 @@ from ....sandbox.errors import (
 )
 from ....sandbox.manifest import Manifest
 from ....sandbox.session import SandboxSession, SandboxSessionState, snapshot_lifecycle
-from ....sandbox.session.base_sandbox_session import BaseSandboxSession
+from ....sandbox.session.base_sandbox_session import (
+    BaseSandboxSession,
+    _executable_command,
+    _wait_for_executable_write,
+)
 from ....sandbox.session.bounded_read import collect_bounded
 from ....sandbox.session.dependencies import Dependencies
 from ....sandbox.session.manager import Instrumentation
@@ -72,6 +77,7 @@ from ....sandbox.session.tar_workspace import (
     validate_workspace_tar_for_extraction,
     workspace_tar_exclude_args,
 )
+from ....sandbox.session.workspace_payloads import frame_stdin_command
 from ....sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ....sandbox.types import ExecResult, ExposedPortEndpoint, User
 from ....sandbox.util.retry import (
@@ -1168,6 +1174,54 @@ class E2BSandboxSession(BaseSandboxSession):
             if not_found_error_types and isinstance(e, not_found_error_types):
                 raise WorkspaceReadNotFoundError(path=path, cause=e) from e
             raise WorkspaceArchiveReadError(path=path, cause=e) from e
+
+    async def _write_with_execute_bits(
+        self,
+        path: Path,
+        data: io.IOBase,
+        *,
+        execute_bits: int,
+        checksum: str,
+        user: str | User | None = None,
+    ) -> None:
+        path = await self._validate_path_access(path, for_write=True)
+        # Older E2B templates can receive stdin but cannot explicitly close it.
+        payload = data.read()
+        command = shlex.join(
+            frame_stdin_command(_executable_command(path, execute_bits), len(payload))
+        )
+        timeout = self.state.timeouts.file_upload_s
+
+        async def install() -> int:
+            handle = cast(
+                Any,
+                await self._sandbox.commands.run(
+                    command,
+                    user=user.name if isinstance(user, User) else user,
+                    background=True,
+                    stdin=True,
+                    timeout=timeout,
+                ),
+            )
+            try:
+                chunk_size = 64 * 1024
+                for start in range(0, len(payload), chunk_size):
+                    await handle.send_stdin(payload[start : start + chunk_size])
+                try:
+                    result = await handle.wait()
+                except Exception as exc:
+                    command_exit = _import_command_exit_exception()
+                    if command_exit is not None and isinstance(exc, command_exit):
+                        return int(getattr(exc, "exit_code", 1) or 1)
+                    raise
+                return int(result.exit_code)
+            except BaseException:
+                if handle.exit_code is None:
+                    with suppress(Exception):
+                        await handle.kill()
+                raise
+
+        await _wait_for_executable_write(path, asyncio.wait_for(install(), timeout=timeout))
 
     async def write(
         self,

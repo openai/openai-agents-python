@@ -173,8 +173,7 @@ _WRITE_ACCESS_CHECK_SCRIPT = (
     "done\n"
     '[ -d "$parent" ] && [ -w "$parent" ] && [ -x "$parent" ]\n'
 )
-# Providers may perform binary uploads under a different account. Reserve a private
-# transfer file as the selected user and install the helper under that same identity.
+# Only default-user transfers may use a separate provider upload.
 _RESERVE_UPLOAD_SCRIPT = """
 set -eC
 umask 077
@@ -249,6 +248,29 @@ def _executable_mode(execute_bits: int) -> str:
         name for name, bit in (("u", 0o100), ("g", 0o010), ("o", 0o001)) if execute_bits & bit
     )
     return f"{classes}+x"
+
+
+def _executable_command(path: Path, execute_bits: int) -> list[str]:
+    return [
+        "sh",
+        "-c",
+        _WRITE_EXECUTABLE_SCRIPT,
+        "sh",
+        sandbox_path_str(path),
+        _executable_mode(execute_bits),
+    ]
+
+
+async def _wait_for_executable_write(path: Path, operation: Awaitable[int]) -> None:
+    # Provider exceptions can include command output or the input payload.
+    try:
+        exit_code = await wait_for_workspace_io(operation)
+    except Exception:
+        exit_code = None
+    if exit_code != 0:
+        raise WorkspaceArchiveWriteError(
+            path=path, context={"operation": "install", "exit_code": exit_code}
+        )
 
 
 class BaseSandboxSession(abc.ABC):
@@ -1091,6 +1113,14 @@ class BaseSandboxSession(abc.ABC):
     ) -> None:
         """Install a LocalDir executable without changing permissions by destination name."""
         path = await self._validate_path_access(path, for_write=True)
+        # A separate provider upload can reopen the reserved name under a different account.
+        # Backends supporting run_as must keep the user bound throughout the write.
+        if user is not None:
+            raise WorkspaceArchiveWriteError(
+                path=path,
+                message="This sandbox cannot install LocalDir executables as another user.",
+                context={"reason": "unsupported_executable_write_as_user"},
+            )
         upload: Path | None = None
 
         def install_error(exit_code: int, operation: str = "install") -> WorkspaceArchiveWriteError:
