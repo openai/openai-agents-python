@@ -100,6 +100,7 @@ from .items import (
     MCPListToolsItem,
     MessageOutputItem,
     ModelResponse,
+    ProviderItem,
     ReasoningItem,
     RunItem,
     ToolApprovalItem,
@@ -109,7 +110,6 @@ from .items import (
     ToolSearchCallItem,
     ToolSearchOutputItem,
     TResponseInputItem,
-    TResponseOutputItem,
     coerce_tool_search_call_raw_item,
     coerce_tool_search_output_raw_item,
 )
@@ -119,6 +119,7 @@ from .logger import (
     logger,
 )
 from .mcp.util import _get_tool_approval_policy
+from .models._persistent_reasoning import is_replay_output, is_timing_input, restore_output
 from .models.fake_id import FAKE_RESPONSES_ID, normalize_response_id
 from .run_context import RunContextWrapper, _ApprovalRecord, _FunctionToolApprovalKey
 from .run_internal.items import (
@@ -232,6 +233,8 @@ class _PendingSessionWrite(TypedDict):
     held: NotRequired[bool]
     # Once acknowledged, only compaction remains; its replacement can change the history.
     append_acknowledged: NotRequired[bool]
+    # Pin the predecessor until acknowledgement, then the appended row across all branches.
+    compaction_tail_id: NotRequired[int]
     compaction_model_exchange: NotRequired[_SessionCompactionModelExchange]
     # Compaction inputs for the batch this checkpoint is settling, so a later, separate
     # resume_pending_session_write() call (not the original save_result_to_session() call)
@@ -263,13 +266,14 @@ def _uses_local_mcp_approval(agent: Agent[Any]) -> bool:
 # 1. Keep schema versions shipped in releases readable.
 # 2. Unreleased schema versions may be renumbered or squashed before release when their
 #    intermediate snapshots are intentionally unsupported.
-# 3. Keep the default writer compatible unless the agent graph requires local MCP approvals.
+# 3. Use the oldest supported writer that preserves this run and its nested runs.
 # 4. Forward compatibility is intentionally fail-fast (older SDKs reject newer or unsupported
 #    versions).
 # The released 1.0 alpha line already reads 1.23 and 1.24 with different meanings.
 CURRENT_SCHEMA_VERSION = "1.26"
 MCP_APPROVAL_SCHEMA_VERSION = "1.27"
-MCP_OMISSION_SCHEMA_VERSION = "1.28"
+RESPONSE_METADATA_SCHEMA_VERSION = "1.28"
+PROVIDER_ITEMS_SCHEMA_VERSION = "1.29"
 _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
@@ -335,8 +339,9 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.22": "Records current-response ownership for approvals propagated from nested agent tools.",
     "1.25": "Requires the handoff input guardrail opt-in again when resuming a protected run.",
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
-    "1.28": "Records omitted strict MCP argument paths for completed call validation.",
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
+    "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
+    "1.29": "Preserves provider items, effort updates, checkpoints and response turn decisions.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -876,6 +881,25 @@ def _copy_tool_approval_raw_item(raw_item: Any) -> Any:
     raise TypeError("Unsupported tool approval raw item")
 
 
+def _tool_results_may_end_run(
+    agent: Agent[Any],
+    functions: Sequence[ToolRunFunction],
+    interruptions: Sequence[ToolApprovalItem] = (),
+) -> bool:
+    behavior = agent.tool_use_behavior
+    if not isinstance(behavior, dict):
+        return behavior == "stop_on_first_tool" or callable(behavior)
+
+    # Completed siblings also participate in the resumed turn's final-output decision.
+    stop_names = set(behavior.get("stop_at_tool_names", []))
+    return any(
+        item.tool_name in stop_names for item in interruptions if item.tool_name is not None
+    ) or any(
+        run.function_tool.name in stop_names or run.function_tool.qualified_name in stop_names
+        for run in functions
+    )
+
+
 @dataclass(frozen=True)
 class _NestedApprovalOwner:
     """Identify a leaf approval and its immediate child publisher."""
@@ -894,11 +918,14 @@ class RunState(Generic[TContext, TAgent]):
     enough information to continue an interrupted run, including model responses, generated
     items, approval state, and optional server-managed conversation identifiers.
 
-    Saves use schema 1.26 by default. Strict MCP argument omissions in this run or a nested
-    run require schema 1.28. Route these snapshots to workers that support 1.28.
-    Local MCP approval policies require at least schema 1.27 and a fresh decision for each
-    pending local MCP approval after restoration. Use unique agent names so that
-    the SDK can preserve rejections across restoration.
+    Saves use schema 1.26 by default. Local MCP approval policies require at least 1.27.
+    Strict MCP argument omissions, tool delivery records and pending compaction row IDs
+    require at least 1.28. Without delivery records, older snapshots can resend hosted
+    MCP approvals or status-only patch results. Provider items, saved effort updates,
+    checkpoints and turn decisions require 1.29. Use a worker that supports the highest
+    version needed by this run or any nested run.
+    Restoring a pending local MCP approval requires a fresh decision. Use unique agent
+    names so that the SDK can preserve rejections across restoration.
     This SDK also reads schemas 1.0 through 1.22 and 1.25. It does not read the preview
     schemas 1.23 and 1.24.
 
@@ -1118,12 +1145,31 @@ class RunState(Generic[TContext, TAgent]):
         return copied
 
     @property
+    def checkpoint_reason(self) -> str | None:
+        """Return the provider's reason for pausing before the next model call, if any."""
+        from .run_internal.run_steps import NextStepRunAgain
+
+        if isinstance(self._current_step, NextStepRunAgain):
+            return self._current_step.checkpoint_reason
+        return None
+
+    @property
+    def has_remaining_turns(self) -> bool:
+        """Return whether the turn limit allows another model call."""
+        return self._max_turns is None or self._current_turn < self._max_turns
+
+    @property
     def pending_input(self) -> list[TResponseInputItem]:
         """Return a copy of input currently staged for the next resumed model call."""
         return copy.deepcopy(self._pending_input)
 
     def add_input(self, input: str | list[TResponseInputItem]) -> None:
         """Stage input for admission immediately before the next resumed model call.
+
+        If a function tool awaits approval and the same response includes a pending
+        handoff, you can stage input even with `stop_on_first_tool`. After a successful
+        handoff, the runner prepares the message for the receiving agent.
+        Staging input does not approve the tool call or change its arguments.
 
         String input is normalized to a user message. Multiple calls preserve insertion order.
         The input remains pending until its guardrails and conversation ownership boundary accept
@@ -1133,7 +1179,7 @@ class RunState(Generic[TContext, TAgent]):
 
         if not isinstance(self._current_step, NextStepInterruption | NextStepRunAgain):
             raise UserError("Cannot add input to a terminal RunState")
-        if self._max_turns is not None and self._current_turn >= self._max_turns:
+        if not self.has_remaining_turns:
             raise UserError("Cannot add input to a RunState with no remaining model turns")
         if isinstance(self._current_step, NextStepInterruption):
             if self._current_step.response_accepted:
@@ -1142,32 +1188,76 @@ class RunState(Generic[TContext, TAgent]):
                 )
             if self._current_agent is None:
                 raise UserError("Cannot add input to a RunState without a current agent")
-            tool_use_behavior = self._current_agent.tool_use_behavior
-            response_tool_names = {
-                item.tool_name
-                for item in self._current_step.interruptions
-                if item.tool_name is not None
-            }
-            # Completed siblings also participate in the resumed turn's final-output decision.
-            # A pending handoff takes precedence and continues with the receiving agent instead.
+            response = self._last_processed_response
             if (
-                self._last_processed_response is not None
-                and not self._last_processed_response.handoffs
+                _tool_results_may_end_run(
+                    self._current_agent,
+                    response.functions if response is not None else (),
+                    self._current_step.interruptions,
+                )
+                and not self._has_pending_handoff()
             ):
-                for function_run in self._last_processed_response.functions:
-                    response_tool_names.add(function_run.function_tool.name)
-                    response_tool_names.add(function_run.function_tool.qualified_name)
-            stops_before_next_model = tool_use_behavior == "stop_on_first_tool" or (
-                isinstance(tool_use_behavior, dict)
-                and bool(response_tool_names & set(tool_use_behavior.get("stop_at_tool_names", [])))
-            )
-            if stops_before_next_model or callable(tool_use_behavior):
                 raise UserError(
                     "Cannot add input to an interrupted RunState whose tool result may end the run"
                 )
 
         normalized = ItemHelpers.input_to_new_input_list(input)
         self._pending_input.extend(copy.deepcopy(normalized))
+
+    def _has_pending_handoff(self) -> bool:
+        """An open transfer takes precedence over finalizing a tool result on resume."""
+        response = self._last_processed_response
+        return bool(response and response.handoffs and self._can_resume_before_handoff())
+
+    def _can_resume_before_handoff(self) -> bool:
+        """Check the current turn without registering calls or changing child approvals."""
+        from .agent_tool_state import has_pending_agent_tool_run, peek_agent_tool_run_result
+        from .run_internal.run_steps import NextStepRunAgain
+        from .run_internal.tool_execution import extract_tool_call_id
+
+        if self._terminal_unrecoverable or self._handoff_guardrails_pending:
+            return False
+        # An active child can already be past approval and waiting for its next model call.
+        if isinstance(self._current_step, NextStepRunAgain):
+            return True
+        response = self._last_processed_response
+        if self._current_step is None or response is None or self._context is None:
+            return False
+
+        # A callback can fail after dispatch but before it publishes an output. Resume
+        # refuses to replay any such call, including a hosted approval or the handoff itself.
+        records = self._context._tool_invocations
+        blocked = {
+            call_id
+            for call in response._queued_calls()
+            if (call_id := extract_tool_call_id(call)) is not None
+            and (record := records.get(call_id)) is not None
+            and record.executed
+            and not record.completed
+        }
+        # An agent tool can continue from its own checkpoint instead of running again.
+        for run in response.functions:
+            if run.tool_call.call_id not in blocked:
+                continue
+            pending = peek_agent_tool_run_result(
+                run.tool_call, scope_id=self._agent_tool_state_scope_id
+            )
+            if not has_pending_agent_tool_run(pending):
+                return False
+            child = _existing_child_state(pending)
+            if child is None or not child._can_resume_before_handoff():
+                return False
+            blocked.remove(run.tool_call.call_id)
+        if blocked:
+            return False
+
+        # The runner chooses one handoff and ignores the rest. It can publish that choice
+        # before a hook or filter fails, leaving the original interruption in place.
+        call_ids = {run.tool_call.call_id for run in response.handoffs}
+        return not any(
+            isinstance(item, HandoffOutputItem) and extract_tool_call_id(item.raw_item) in call_ids
+            for item in self._generated_items
+        )
 
     def clear_pending_input(self) -> None:
         """Remove all input staged for the next resumed model call."""
@@ -1818,12 +1908,24 @@ class RunState(Generic[TContext, TAgent]):
 
     def _serialize_model_responses(self) -> list[dict[str, Any]]:
         """Serialize model responses."""
-        return [
-            {
+        responses: list[dict[str, Any]] = []
+        for resp in self._model_responses:
+            response: dict[str, Any] = {
                 "usage": serialize_usage(resp.usage),
-                "output": [_serialize_raw_item_value(item) for item in resp.output],
+                # Provider records use wire keys such as text.format.schema, not schema_.
+                "output": [
+                    item.model_dump(exclude_unset=True, by_alias=True)
+                    if is_replay_output(item)
+                    else _serialize_raw_item_value(item)
+                    for item in resp._ordered_output()
+                ],
                 "response_id": resp.response_id,
                 "request_id": resp.request_id,
+                **(
+                    {"accepted_tool_result_digests": list(resp._accepted_tool_result_digests)}
+                    if resp._accepted_tool_result_digests
+                    else {}
+                ),
                 **(
                     {
                         "omitted_mcp_arguments": {
@@ -1835,8 +1937,14 @@ class RunState(Generic[TContext, TAgent]):
                     else {}
                 ),
             }
-            for resp in self._model_responses
-        ]
+            if resp._updated_effort is not None:
+                response["updated_effort"] = resp._updated_effort
+            if resp.end_turn is not None:
+                response["end_turn"] = resp.end_turn
+            if resp.checkpoint_reason is not None:
+                response["checkpoint_reason"] = resp.checkpoint_reason
+            responses.append(response)
+        return responses
 
     def _serialize_input(self, input: str | list[Any]) -> str | list[Any]:
         """Normalize input into the shape expected by Responses API."""
@@ -2161,6 +2269,11 @@ class RunState(Generic[TContext, TAgent]):
         if self._last_processed_response is None or not self._last_processed_response.new_items:
             return generated_items
 
+        if getattr(self._current_step, "response_accepted", False):
+            # Until local processing succeeds, the accepted response owns its items.
+            # Recovery publishes them once, ahead of any newly executed tool results.
+            return generated_items
+
         if self._last_processed_response._pending_publication is not None:
             from .run_internal.blocked_output import _identity_sequence_start
 
@@ -2240,8 +2353,10 @@ class RunState(Generic[TContext, TAgent]):
     ) -> dict[str, Any]:
         """Serializes the run state to a JSON-compatible dictionary.
 
-        Strict MCP omissions require schema 1.28. Local MCP approval policies require at least
-        1.27. Other runs use 1.26.
+        Saves use 1.26 unless a feature needs a newer reader. Local MCP approval policies
+        need 1.27. Strict MCP omissions, tool delivery records and pending compaction
+        row IDs need 1.28. Provider items, saved effort updates, checkpoints and turn
+        decisions need 1.29.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -2324,7 +2439,7 @@ class RunState(Generic[TContext, TAgent]):
             "current_turn": self._current_turn,
             "current_agent": current_agent_entry,
             "original_input": original_input_serialized,
-            "pending_input": self._serialize_input(self._pending_input),
+            "pending_input": self._serialize_input(self.pending_input),
             "model_responses": model_responses,
             "context": context_entry,
             "tool_use_tracker": copy.deepcopy(self._tool_use_tracker_snapshot),
@@ -2405,16 +2520,25 @@ class RunState(Generic[TContext, TAgent]):
             )
         ):
             raise UserError("Restore the original local MCP approval policy before saving.")
-        if policy_agents or any(
-            "mcp_approval_agents" in child for child in _nested_run_states(result)
+        # Older writers could save timing input before checkpoint support. Label
+        # new snapshots for safe replay even when that input is the only provider data.
+        has_provider_items = _has_provider_items(result) or any(
+            is_timing_input(item) for item in _run_state_raw_items(result)
+        )
+        if (
+            has_provider_items
+            or policy_agents
+            or any("mcp_approval_agents" in child for child in _nested_run_states(result))
         ):
-            result["$schemaVersion"] = MCP_APPROVAL_SCHEMA_VERSION
+            result["$schemaVersion"] = (
+                PROVIDER_ITEMS_SCHEMA_VERSION if has_provider_items else MCP_APPROVAL_SCHEMA_VERSION
+            )
             result["mcp_approval_agents"] = policy_agents
-        if _has_mcp_omissions(result):
-            result["$schemaVersion"] = MCP_OMISSION_SCHEMA_VERSION
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
+        if not has_provider_items and _has_response_metadata(result):
+            result["$schemaVersion"] = RESPONSE_METADATA_SCHEMA_VERSION
         if self._requires_handoff_input_guardrails:
             result["requires_handoff_input_guardrails"] = True
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
@@ -2507,7 +2631,10 @@ class RunState(Generic[TContext, TAgent]):
         )
 
         if isinstance(self._current_step, NextStepRunAgain):
-            return {"type": "next_step_run_again"}
+            step = {"type": "next_step_run_again"}
+            if self._current_step.checkpoint_reason is not None:
+                step["checkpoint_reason"] = self._current_step.checkpoint_reason
+            return step
 
         if self._current_step is None or not isinstance(self._current_step, NextStepInterruption):
             return None
@@ -2551,6 +2678,7 @@ class RunState(Generic[TContext, TAgent]):
 
         if isinstance(item, InputItem):
             result["input_id"] = item.input_id
+            result["raw_item"] = copy.deepcopy(raw_item_dict)
 
         # Add additional fields based on item type
         if hasattr(item, "output"):
@@ -3121,6 +3249,8 @@ def _serialize_tool_actions(
     include_params_schema: bool = False,
 ) -> list[dict[str, Any]]:
     """Serialize tool action runs that share the same structure."""
+    from .run_internal.run_steps import ToolRunApplyPatchCall, ToolRunShellCall
+
     serialized_actions = []
     for action in actions:
         tool = getattr(action, tool_attr)
@@ -3129,6 +3259,9 @@ def _serialize_tool_actions(
             include_description=include_description,
             include_params_schema=include_params_schema,
         )
+        if isinstance(action, (ToolRunShellCall, ToolRunApplyPatchCall)):
+            # Restore by the name captured for approval even if the application renamed the tool.
+            tool_dict["name"] = action._binding.name
         serialized_actions.append(
             {
                 "tool_call": _serialize_tool_call_data(action.tool_call),
@@ -4588,16 +4721,20 @@ def _deserialize_tool_output_guardrail_results(
     return deserialized
 
 
-def _has_mcp_omissions(saved: Mapping[str, Any]) -> bool:
+def _has_response_metadata(saved: Mapping[str, Any]) -> bool:
+    pending = saved.get("pending_session_write")
+    if isinstance(pending, Mapping) and "compaction_tail_id" in pending:
+        return True
     responses = saved.get("model_responses")
     return (
         isinstance(responses, list)
         and any(
-            isinstance(response, Mapping) and "omitted_mcp_arguments" in response
+            isinstance(response, Mapping)
+            and ("omitted_mcp_arguments" in response or "accepted_tool_result_digests" in response)
             for response in responses
         )
     ) or any(
-        child.get("$schemaVersion") == MCP_OMISSION_SCHEMA_VERSION
+        child.get("$schemaVersion") == RESPONSE_METADATA_SCHEMA_VERSION
         for child in _nested_run_states(saved)
     )
 
@@ -4607,7 +4744,7 @@ def _protected_run_states(data: object) -> Iterator[Mapping[str, Any]]:
         if (
             "requires_handoff_input_guardrails" in saved
             or "mcp_approval_agents" in saved
-            or saved.get("$schemaVersion") == MCP_OMISSION_SCHEMA_VERSION
+            or saved.get("$schemaVersion") == RESPONSE_METADATA_SCHEMA_VERSION
         ):
             yield saved
 
@@ -4649,6 +4786,48 @@ def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
                 yield decision["default_decision"]
 
 
+def _has_provider_items(saved: Mapping[str, Any]) -> bool:
+    """Identify output and resume metadata that require a 1.29 reader."""
+    # A reader must reject the parent before attempting best-effort child restoration.
+    if any(
+        child.get("$schemaVersion") == PROVIDER_ITEMS_SCHEMA_VERSION
+        for child in _nested_run_states(saved)
+    ):
+        return True
+    step = saved.get("current_step")
+    if isinstance(step, Mapping) and "checkpoint_reason" in step:
+        return True
+    responses = saved.get("model_responses")
+    if isinstance(responses, list):
+        for response in responses:
+            if not isinstance(response, Mapping):
+                continue
+            if (
+                "updated_effort" in response
+                or "end_turn" in response
+                or "checkpoint_reason" in response
+            ):
+                return True
+            # A handoff filter can leave provider records only in the raw response.
+            output = response.get("output")
+            if isinstance(output, list) and any(
+                isinstance(item, Mapping)
+                and (item.get("type") == "configuration_update" or is_timing_input(item))
+                for item in output
+            ):
+                return True
+    processed = saved.get("last_processed_response")
+    collections = [saved.get("generated_items"), saved.get("session_items")]
+    if isinstance(processed, Mapping):
+        collections.append(processed.get("new_items"))
+    return any(
+        isinstance(item, Mapping) and item.get("type") == "provider_item"
+        for items in collections
+        if isinstance(items, list)
+        for item in items
+    )
+
+
 def _validate_saved_run_state_versions(
     state_json: Mapping[str, Any], validation_error_factory: RunStateValidationErrorFactory
 ) -> None:
@@ -4656,17 +4835,24 @@ def _validate_saved_run_state_versions(
     for saved in _saved_run_states(state_json):
         has_guardrail_marker = "requires_handoff_input_guardrails" in saved
         defaults = list(_approval_defaults(saved))
+        has_provider_items = _has_provider_items(saved)
         has_mcp_policy = "mcp_approval_agents" in saved
         processed = saved.get("last_processed_response")
         bindings = processed.get("mcp_tool_bindings") if isinstance(processed, Mapping) else None
-        has_omissions = _has_mcp_omissions(saved)
-        if (saved.get("$schemaVersion") == MCP_OMISSION_SCHEMA_VERSION) != has_omissions:
-            raise validation_error_factory(
-                "Invalid MCP argument omission schema version.", UserError
-            )
+        version = saved.get("$schemaVersion")
+        has_response_metadata = _has_response_metadata(saved)
+        # Provider snapshots can also carry response metadata and always list approval agents.
         if (
-            not has_omissions
-            and (saved.get("$schemaVersion") == MCP_APPROVAL_SCHEMA_VERSION) != has_mcp_policy
+            version != PROVIDER_ITEMS_SCHEMA_VERSION
+            and (version == RESPONSE_METADATA_SCHEMA_VERSION) != has_response_metadata
+        ):
+            raise validation_error_factory("Invalid response metadata schema version.", UserError)
+        requires_policy_list = version in (
+            MCP_APPROVAL_SCHEMA_VERSION,
+            PROVIDER_ITEMS_SCHEMA_VERSION,
+        )
+        if (
+            version != RESPONSE_METADATA_SCHEMA_VERSION and requires_policy_list != has_mcp_policy
         ) or (
             not has_mcp_policy
             and (
@@ -4683,10 +4869,11 @@ def _validate_saved_run_state_versions(
             raise validation_error_factory("Invalid local MCP approval schema version.", UserError)
         if (
             saved is not state_json
-            and not has_omissions
+            and not has_response_metadata
             and not has_guardrail_marker
             and not defaults
             and not has_mcp_policy
+            and not has_provider_items
         ):
             continue
         version = _validate_run_state_schema_version(
@@ -4698,6 +4885,10 @@ def _validate_saved_run_state_versions(
         ):
             raise validation_error_factory(
                 "Run state handoff input guardrail marker is invalid", UserError
+            )
+        if has_provider_items and schema < (1, 29):
+            raise validation_error_factory(
+                "Run state provider items require schema 1.29 or later.", UserError
             )
         if defaults and schema < (1, 26):
             raise validation_error_factory(
@@ -4724,7 +4915,7 @@ def _validate_run_state_schema_version(
         raise validation_error_factory(
             "Run state schema version is not supported. "
             f"Supported versions are: {supported_versions}. "
-            f"The latest supported version is {MCP_OMISSION_SCHEMA_VERSION}.",
+            f"The latest supported version is {PROVIDER_ITEMS_SCHEMA_VERSION}.",
             UserError,
         )
     return schema_version
@@ -4985,7 +5176,10 @@ async def _build_run_state_from_json(
         raise validation_error_factory("Run state pending_input must be a list", UserError)
     state._pending_input = cast(
         list[TResponseInputItem],
-        [dict(item) if isinstance(item, Mapping) else item for item in pending_input_raw],
+        [
+            copy.deepcopy(dict(item) if isinstance(item, Mapping) else item)
+            for item in pending_input_raw
+        ],
     )
     state._model_responses = _deserialize_model_responses(state_json.get("model_responses", []))
     if state._previous_response_id == FAKE_RESPONSES_ID:
@@ -5200,7 +5394,10 @@ async def _build_run_state_from_json(
     if current_step_data and current_step_data.get("type") == "next_step_run_again":
         from .run_internal.run_steps import NextStepRunAgain
 
-        state._current_step = NextStepRunAgain()
+        # The last response can still describe a checkpoint the caller already resumed.
+        state._current_step = NextStepRunAgain(
+            checkpoint_reason=current_step_data.get("checkpoint_reason")
+        )
     elif current_step_data and current_step_data.get("type") == "next_step_interruption":
         interruptions: list[ToolApprovalItem] = []
         interruptions_data = current_step_data.get("data", {}).get(
@@ -5285,6 +5482,7 @@ async def _build_run_state_from_json(
                 "store",
                 "has_local_tool_outputs",
                 "append_acknowledged",
+                "compaction_tail_id",
                 "compaction_model_exchange",
             }
             if _at_least(_PENDING_WRITE_COMPACTION_MIN_SCHEMA_VERSION)
@@ -5365,6 +5563,17 @@ async def _build_run_state_from_json(
             )
             or (
                 pending_write.get("append_acknowledged") is True and pending_write["before"] is None
+            )
+            or (
+                "compaction_tail_id" in pending_write
+                and (
+                    type(pending_write["compaction_tail_id"]) is not int
+                    or pending_write["compaction_tail_id"] < 0
+                    or (
+                        pending_write.get("append_acknowledged")
+                        and not pending_write["compaction_tail_id"]
+                    )
+                )
             )
             or (
                 "compaction_model_exchange" in pending_write
@@ -5645,7 +5854,7 @@ def _validate_completed_tool_invocations(
         # unless response processing succeeds.
         responses_for_invocation_validation = responses_for_invocation_validation[:-1]
     for response in responses_for_invocation_validation:
-        for index, raw_item in enumerate(response.output):
+        for index, raw_item in enumerate(response._ordered_output()):
             paths = response._omitted_mcp_arguments.get(index)
             if (
                 paths
@@ -5677,21 +5886,19 @@ def _validate_completed_tool_invocations(
             occurrences_by_call_id.setdefault(next(iter(call_ids)), []).append(occurrence)
 
     if reconstruct_legacy:
+        output_call_ids = {call_id for _, call_id in restored_outputs}
         for call_id, occurrences in occurrences_by_call_id.items():
             if call_id in state._context._tool_invocations or call_id in uncanonical_call_ids:
                 continue
-            output_types = {
-                invocation_type
-                for invocation_type, output_call_id in restored_outputs
-                if output_call_id == call_id
-            }
-            if not output_types:
+            if call_id not in output_call_ids:
                 continue
             common_identities = set(occurrences[0])
             for occurrence in occurrences[1:]:
                 common_identities.intersection_update(occurrence)
             completed_identities = [
-                identity for identity in common_identities if identity[0] in output_types
+                identity
+                for identity in common_identities
+                if (identity[0], call_id) in restored_outputs
             ]
             if completed_identities:
                 identity = next(
@@ -5798,24 +6005,33 @@ def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[M
         response_id = normalize_response_id(resp_data.get("response_id"))
         request_id = resp_data.get("request_id")
 
-        if any(
+        has_program_output = any(
             isinstance(item, Mapping) and item.get("type") in {"program", "program_output"}
             for item in output
+        )
+        model_response = ModelResponse._from_provider_output(
+            usage=usage,
+            output=output,
+            restored_program_output=has_program_output,
+            response_id=response_id,
+            request_id=request_id,
+            checkpoint_reason=resp_data.get("checkpoint_reason"),
+            end_turn=resp_data.get("end_turn"),
+        )
+        if "updated_effort" in resp_data:
+            effort = resp_data["updated_effort"]
+            if not isinstance(effort, str) or not effort:
+                raise UserError("Invalid saved reasoning effort.")
+            model_response._updated_effort = effort
+        digests = resp_data.get("accepted_tool_result_digests", [])
+        if not isinstance(digests, list) or not all(
+            isinstance(value, str)
+            and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value)
+            for value in digests
         ):
-            model_response = ModelResponse(
-                usage=usage,
-                output=[],
-                response_id=response_id,
-                request_id=request_id,
-            )
-            model_response.output = cast(list[TResponseOutputItem], output)
-        else:
-            model_response = ModelResponse(
-                usage=usage,
-                output=output,
-                response_id=response_id,
-                request_id=request_id,
-            )
+            raise UserError("Invalid accepted tool result digests.")
+        model_response._accepted_tool_result_digests = tuple(digests)
         omissions = resp_data.get("omitted_mcp_arguments", {})
         if not isinstance(omissions, dict):
             raise UserError("Invalid MCP argument omission paths.")
@@ -5918,6 +6134,7 @@ def _deserialize_items(
 
         try:
             if item_type == "input_item":
+                normalized_raw_item = copy.deepcopy(normalized_raw_item)
                 input_id = item_data.get("input_id")
                 if isinstance(input_id, str):
                     input_item = InputItem(
@@ -5993,6 +6210,10 @@ def _deserialize_items(
                     )
                 )
 
+            elif item_type == "provider_item":
+                result.append(
+                    ProviderItem(agent=agent, raw_item=restore_output(normalized_raw_item))
+                )
             elif item_type == "reasoning_item":
                 raw_item_reason = ResponseReasoningItem(**normalized_raw_item)
                 result.append(ReasoningItem(agent=agent, raw_item=raw_item_reason))
@@ -6258,12 +6479,13 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         _AMBIGUOUS_MCP_REJECTION,
         "Invalid local MCP approval schema version.",
-        "Invalid MCP argument omission schema version.",
+        "Invalid response metadata schema version.",
         "Restore the original local MCP approval policy.",
         "Run state JSON must be an object",
         "Run state is missing schema version",
         "Run state handoff input guardrail marker is invalid",
         "Run state approval default requires schema 1.26 or later.",
+        "Run state provider items require schema 1.29 or later.",
         "Run state approval default must be a boolean.",
         "Cannot restore a protected nested agent tool. Provide the matching "
         "tool on the parent when loading the state, or retry the original in-memory state.",
@@ -6271,7 +6493,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         (
             "Run state schema version is not supported. "
             f"Supported versions are: {', '.join(sorted(SUPPORTED_SCHEMA_VERSIONS))}. "
-            f"The latest supported version is {MCP_OMISSION_SCHEMA_VERSION}."
+            f"The latest supported version is {PROVIDER_ITEMS_SCHEMA_VERSION}."
         ),
         "Run state agent not found in agent map",
         (

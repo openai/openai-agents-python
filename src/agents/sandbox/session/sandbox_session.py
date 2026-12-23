@@ -4,7 +4,7 @@ import io
 import ipaddress
 import time
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import nullcontext
 from functools import wraps
 from pathlib import Path
@@ -16,6 +16,7 @@ from .._mount_security import (
     redact_mount_error_data,
     validate_manifest_mount_credential_boundaries,
 )
+from ..entries import Mount
 from ..errors import OpName, SandboxError
 from ..files import FileEntry
 from ..manifest import Manifest
@@ -282,6 +283,15 @@ class SandboxSession(BaseSandboxSession):
     def _set_archive_limits(self, limits: SandboxArchiveLimits | None) -> None:
         super()._set_archive_limits(limits)
         self._inner._set_archive_limits(limits)
+
+    async def _delete_file(
+        self,
+        path: Path,
+        *,
+        user: str | User | None,
+        check_read: Callable[[Path], Awaitable[None]],
+    ) -> None:
+        await self._inner._delete_file(path, user=user, check_read=check_read)
 
     def normalize_path(self, path: Path | str, *, for_write: bool = False) -> Path:
         return self._inner.normalize_path(path, for_write=for_write)
@@ -550,6 +560,13 @@ class SandboxSession(BaseSandboxSession):
             manifest=manifest,
             session_running=session_running,
         )
+
+    # Keep entry I/O instrumented while the backend owns mount selection and acquisition.
+    async def _manifest_for_application(self) -> Manifest:
+        return await self._inner._manifest_for_application()
+
+    async def _after_mount_applied(self, mount: Mount, dest: Path) -> None:
+        await self._inner._after_mount_applied(mount, dest)
 
     async def apply_manifest(self, *, only_ephemeral: bool = False) -> MaterializationResult:
         return await super().apply_manifest(only_ephemeral=only_ephemeral)

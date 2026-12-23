@@ -428,7 +428,13 @@ async def test_local_mcp_approval_is_fresh_per_call_after_restore(stream):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("approve", [True, False])
-async def test_nested_local_mcp_approval_on_restored_parent(approve):
+@pytest.mark.parametrize("timed", [False, True])
+async def test_nested_local_mcp_approval_on_restored_parent(approve, timed):
+    def timed_input(_):
+        return [
+            {"type": "current_time_reminder", "id": "ctr", "current_time": "2026-12-15T00:00:00Z"}
+        ]
+
     server = FakeMCPServer()
     server.add_tool("hold", {})
     child = Agent(
@@ -439,14 +445,20 @@ async def test_nested_local_mcp_approval_on_restored_parent(approve):
     )
     parent = Agent(
         name="parent",
-        tools=[child.as_tool("book", "Book")],
+        tools=[child.as_tool("book", "Book", input_builder=timed_input if timed else None)],
         model=ScriptedModel(
             [[get_function_tool_call("book", '{"input":"go"}')], [get_text_message("done")]]
         ),
     )
     first = await Runner.run(parent, "book")
     payload = first.to_state().to_json()
-    assert payload["$schemaVersion"] == "1.27"
+    child_state = payload["last_processed_response"]["functions"][0]["agent_run_state"]
+    assert (
+        payload["$schemaVersion"] == child_state["$schemaVersion"] == ("1.29" if timed else "1.27")
+    )
+    if timed:
+        with pytest.raises(UserError, match="provider items require"):
+            await RunState.from_json(parent, {**payload, "$schemaVersion": "1.27"})
     state = await RunState.from_json(parent, payload)
     item = state.get_interruptions()[0]
     if approve:
@@ -2012,7 +2024,7 @@ async def test_strict_mcp_approval_and_resume_use_server_arguments():
     saved = round_trip.to_json()
     assert saved["$schemaVersion"] == "1.28"
     assert saved["model_responses"][0]["omitted_mcp_arguments"]["0"] == {"limit": None}
-    with pytest.raises(UserError, match="omission schema version"):
+    with pytest.raises(UserError, match="response metadata schema version"):
         await RunState.from_json(agent, {**saved, "$schemaVersion": "1.27"})
     call = saved["model_responses"][0]["output"][0]
     assert json.loads(call["arguments"]) == {"limit": None}

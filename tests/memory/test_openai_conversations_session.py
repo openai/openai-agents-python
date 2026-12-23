@@ -320,7 +320,9 @@ class TestOpenAIConversationsSessionBasicOperations:
         assert [cast(dict[str, int], item)["item_id"] for item in items] == list(range(1, 102))
         assert yielded_item_ids == list(range(101, 0, -1))
         mock_openai_client.conversations.items.list.assert_called_once_with(
-            conversation_id="test_id", order="desc"
+            conversation_id="test_id",
+            order="desc",
+            include=["computer_call_output.output.image_url"],
         )
 
     @pytest.mark.asyncio
@@ -655,7 +657,7 @@ class TestOpenAIConversationsSessionBatches:
             conversation_id="conv_test", openai_client=mock_openai_client
         )
 
-        async def list_items(*, conversation_id, order):
+        async def list_items(*, conversation_id, order, include):
             snapshot = stored[:] if order == "asc" else list(reversed(stored))
             for item in snapshot:
                 yield MagicMock(model_dump=MagicMock(return_value=item))
@@ -1587,3 +1589,63 @@ class TestOpenAIConversationsSessionSettings:
 
         assert isinstance(session.session_settings, SessionSettings)
         assert session.session_settings.limit == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [None, 2])
+async def test_replay_computer_screenshot(limit: int | None) -> None:
+    checks = [{"id": "check_1", "code": "confirm", "message": "Confirm"}]
+    screenshot = {"type": "screenshot"}
+    actions = (
+        {"action": screenshot} if limit is None else {"actions": [{"type": "wait"}, screenshot]}
+    )
+    call = {
+        "type": "computer_call",
+        "id": "cu_1",
+        "call_id": "call_1",
+        "status": "completed",
+        "pending_safety_checks": checks,
+        **actions,
+    }
+    output = {
+        "type": "computer_call_output",
+        "call_id": "call_1",
+        "acknowledged_safety_checks": checks,
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64,AA=="},
+    }
+    stored: list[dict[str, Any]] = []
+
+    # Model the Conversations wire response, which omits screenshot URLs unless requested.
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            stored.extend(json.loads(request.content)["items"])
+            data = []
+        elif request.method == "DELETE":
+            assert request.url.path.endswith("/items/item_1")
+            stored.pop()
+            return httpx.Response(200, json={"id": "conv_1", "object": "conversation"})
+        else:
+            data = [stored[0], dict(stored[1], id="item_1", status="completed")]
+            if "computer_call_output.output.image_url" not in request.url.params.get_list(
+                "include[]"
+            ):
+                data[1]["output"] = {"type": "computer_screenshot"}
+            if request.url.params["order"] == "desc":
+                data.reverse()
+        return httpx.Response(200, json={"object": "list", "data": data, "has_more": False})
+
+    async with AsyncOpenAI(
+        api_key="test", http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    ) as client:
+        session = OpenAIConversationsSession(
+            conversation_id="conv_1", openai_client=client, session_settings={"limit": limit}
+        )
+        await session.add_items(cast(list[TResponseInputItem], [call, output]))
+        model = ScriptedModel()
+        model.enqueue([get_text_message("Done")])
+        await Runner.run(Agent(name="test", model=model), "Continue", session=session)
+        expected = dict(output, id="item_1", status="completed")
+        assert model.calls[-1].input[:2] == [call, expected]
+        assert [item.get("role") for item in stored[2:]] == ["user", "assistant"]
+        del stored[2:]
+        assert await session.pop_item() == expected

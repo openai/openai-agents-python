@@ -11,7 +11,8 @@ from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
 from contextlib import closing
 from pathlib import Path
-from typing import Any, ClassVar, TypeVar, cast
+from typing import Any, ClassVar, NamedTuple, TypeVar, cast
+from weakref import ReferenceType, ref
 
 from agents.result import RunResult
 from agents.usage import Usage
@@ -25,10 +26,16 @@ from ...logger import (
     log_model_and_tool_action_error,
 )
 from ...memory import SQLiteSession
+from ...memory.session import _compaction_tail, _CompactionSnapshot, _CompactionTail
 from ...memory.session_settings import SessionSettings, resolve_session_limit
 from ...memory.sqlite_session import _await_mutation
 
 _T = TypeVar("_T")
+
+
+class _UsageTarget(NamedTuple):
+    owner: ReferenceType[AdvancedSQLiteSession]
+    turn: tuple[int, str, int | None]
 
 
 def _allow_all_sqlite_actions(
@@ -421,6 +428,14 @@ class AdvancedSQLiteSession(SQLiteSession):
 
         return _run()
 
+    def _branch_tail_id(self, conn: sqlite3.Connection, branch: str) -> int:
+        row = conn.execute(
+            "SELECT id FROM message_structure WHERE session_id = ? AND branch_id = ? "
+            "ORDER BY sequence_number DESC LIMIT 1",
+            (self.session_id, branch),
+        ).fetchone()
+        return int(row[0]) if row else 0
+
     async def add_items(self, items: list[TResponseInputItem]) -> None:
         """Add items to the session.
 
@@ -448,7 +463,17 @@ class AdvancedSQLiteSession(SQLiteSession):
                     self._require_active_branch(conn, target_branch)
                 # Keep both writes in one transaction so metadata failures do not leave orphans.
                 self._insert_items(conn, items)
+                # The message insert holds the write lock. Check the predecessor before
+                # adding structure rows so an intervening writer cannot join this run.
+                tail = _compaction_tail.get()
+                if tail is not None and tail.row_id != self._branch_tail_id(conn, target_branch):
+                    tail.row_id = None
                 self._insert_structure_metadata(conn, items, target_branch)
+                if tail is not None and tail.row_id is not None and items:
+                    tail.row_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                    # Pin the turn before a later writer can advance the branch.
+                    turn = self._capture_current_turn(target_branch, generation)
+                    tail.usage_target = _UsageTarget(ref(self), turn)
                 conn.commit()
 
         try:
@@ -478,7 +503,10 @@ class AdvancedSQLiteSession(SQLiteSession):
 
         def _decode_rows(rows: list[Any]) -> list[TResponseInputItem]:
             items: list[TResponseInputItem] = []
-            for (message_data,) in rows:
+            tail = _compaction_tail.get()
+            if tail is not None:
+                tail.row_id = rows[-1][1] if rows else 0
+            for message_data, _ in rows:
                 try:
                     item = json.loads(message_data)
                     if item is not None:
@@ -491,12 +519,18 @@ class AdvancedSQLiteSession(SQLiteSession):
             """Synchronous helper to get items for a specific branch."""
             with self._locked_connection() as conn:
                 resolved_branch_id = self._resolve_read_branch(conn, branch_id)
+                if session_limit == 0:
+                    # No replay still needs a predecessor for the next append.
+                    tail = _compaction_tail.get()
+                    if tail is not None:
+                        tail.row_id = self._branch_tail_id(conn, resolved_branch_id)
+                    return []
                 with closing(conn.cursor()) as cursor:
                     # Get message IDs in correct order for this branch
                     if session_limit is None:
                         cursor.execute(
                             f"""
-                            SELECT m.message_data
+                            SELECT m.message_data, s.id
                             FROM {self.messages_table} m
                             JOIN message_structure s ON m.id = s.message_id
                                 AND m.session_id = s.session_id
@@ -515,7 +549,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                         while True:
                             cursor.execute(
                                 f"""
-                                SELECT m.message_data
+                                SELECT m.message_data, s.id
                                 FROM {self.messages_table} m
                                 JOIN message_structure s ON m.id = s.message_id
                                     AND m.session_id = s.session_id
@@ -537,7 +571,7 @@ class AdvancedSQLiteSession(SQLiteSession):
                     # unlimited behavior for negative values).
                     cursor.execute(
                         f"""
-                        SELECT m.message_data
+                        SELECT m.message_data, s.id
                         FROM {self.messages_table} m
                         JOIN message_structure s ON m.id = s.message_id
                             AND m.session_id = s.session_id
@@ -552,6 +586,198 @@ class AdvancedSQLiteSession(SQLiteSession):
         return await asyncio.to_thread(_get_items_sync)
 
     _windowed_get_items = get_items
+
+    @property
+    def _compaction_scope(self) -> tuple[str, int]:
+        # Every switch publishes a new tuple, even when returning to the same branch.
+        # Replacement must use a snapshot because clearing would destroy every branch.
+        return self._branch_state
+
+    async def _get_compaction_snapshot(
+        self, limit: int, *, prune_prefix: Callable[[TResponseInputItem], bool] | None = None
+    ) -> _CompactionSnapshot | None:
+        if type(self) is not AdvancedSQLiteSession:
+            return None
+        self._check_not_closed()
+
+        def rows(
+            conn: sqlite3.Connection, branch: str, *, oldest: bool = False
+        ) -> list[tuple[int, int, str, int]]:
+            order = "ASC" if oldest else "DESC"
+            return conn.execute(
+                f"""
+                SELECT s.id, s.message_id, m.message_data, s.user_turn_number
+                FROM message_structure s JOIN {self.messages_table} m
+                ON m.id = s.message_id AND m.session_id = s.session_id
+                WHERE s.session_id = ? AND s.branch_id = ?
+                ORDER BY s.sequence_number {order} LIMIT ?
+                """,
+                (self.session_id, branch, limit),
+            ).fetchall()
+
+        def read() -> tuple[str, int, list[tuple[int, int, str, int]], bool]:
+            with self._locked_connection() as conn:
+                branch = self._resolve_read_branch(conn, None)
+                window = rows(conn, branch)
+                complete = (
+                    len(window) < limit
+                    or not conn.execute(
+                        "SELECT 1 FROM message_structure WHERE session_id = ? AND branch_id = ? "
+                        "LIMIT 1 OFFSET ?",
+                        (self.session_id, branch, limit),
+                    ).fetchone()
+                )
+                return branch, self._generation, window, complete
+
+        branch, generation, observed, complete = await asyncio.to_thread(read)
+        window = observed[::-1]
+        try:
+            items = [json.loads(data) for _, _, data, _ in window]
+        except (json.JSONDecodeError, TypeError):
+            return None
+        # A skipped row would shift the correspondence between logical and stored items.
+        if any(item is None for item in items):
+            return None
+
+        replacement_tail = _CompactionTail()
+
+        async def replace_suffix(start: int, output: list[TResponseInputItem]) -> bool:
+            def replace() -> bool:
+                with self._write_connection() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._refresh_branch_after_external_clear(conn)
+                    if generation != self._generation or rows(conn, branch) != observed:
+                        conn.rollback()
+                        return False
+                    if branch != "main":
+                        self._require_active_branch(conn, branch)
+
+                    # Only the selected structure links belong to this replacement.
+                    # Shared message rows remain owned by their other branches.
+                    def unlink(links: list[tuple[int, int, str, int]]) -> None:
+                        conn.executemany(
+                            "DELETE FROM message_structure WHERE session_id = ? "
+                            "AND branch_id = ? AND id = ?",
+                            ((self.session_id, branch, row_id) for row_id, _, _, _ in links),
+                        )
+                        for _, message_id, _, _ in links:
+                            self._cleanup_orphaned_messages_sync(conn, message_id=message_id)
+
+                    unlink(window[start:])
+                    # Only the authenticated, contiguous expired prefix may be reclaimed.
+                    if prune_prefix is not None:
+                        while prefix := rows(conn, branch, oldest=True):
+                            expired = 0
+                            for _, _, data, _ in prefix:
+                                try:
+                                    item = json.loads(data)
+                                except (json.JSONDecodeError, TypeError):
+                                    break
+                                if not prune_prefix(item):
+                                    break
+                                expired += 1
+                            unlink(prefix[:expired])
+                            if expired < limit:
+                                break
+                    removed_usage = conn.execute(
+                        """
+                        SELECT user_turn_number FROM turn_usage
+                        WHERE session_id = ? AND branch_id = ?
+                        AND NOT EXISTS (
+                            SELECT 1 FROM message_structure s
+                            WHERE s.session_id = turn_usage.session_id
+                            AND s.branch_id = turn_usage.branch_id
+                            AND s.user_turn_number = turn_usage.user_turn_number
+                        )
+                        ORDER BY user_turn_number
+                        """,
+                        (self.session_id, branch),
+                    ).fetchall()
+                    retained: dict[int, int] = {}
+                    if output:
+                        self._insert_items(conn, output)
+                        self._insert_structure_metadata(conn, output, branch)
+                        source = [
+                            (row[3], self._user_content(item))
+                            for row, item in zip(window[start:], items[start:], strict=True)
+                            if self._is_user_message(item)
+                        ]
+                        users = [
+                            self._user_content(item)
+                            for item in output
+                            if self._is_user_message(item)
+                        ]
+                        if source and users:
+                            # Capture the new row before releasing the transaction. Both usage
+                            # migration and post-run attribution use the same occurrence mapping.
+                            turn = self._capture_current_turn(branch, generation)
+                            retained = self._retained_turns(source, users, turn[0])
+                            if retained.get(source[-1][0]) == turn[0]:
+                                replacement_tail.row_id = self._branch_tail_id(conn, branch)
+                                replacement_tail.usage_target = _UsageTarget(ref(self), turn)
+                    else:
+                        conn.execute(
+                            """UPDATE branch_reservations SET is_empty = 1
+                               WHERE session_id = ? AND branch_id = ? AND clear_generation = ?
+                               AND NOT EXISTS (SELECT 1 FROM message_structure
+                                               WHERE session_id = ? AND branch_id = ?)""",
+                            (self.session_id, branch, generation, self.session_id, branch),
+                        )
+                    # A retained subsequence only shifts turns down. Processing in order
+                    # frees each destination before moving its surviving usage row.
+                    for (old_turn,) in removed_usage:
+                        new_turn = retained.get(old_turn)
+                        if new_turn is None:
+                            conn.execute(
+                                "DELETE FROM turn_usage WHERE session_id = ? AND branch_id = ? "
+                                "AND user_turn_number = ?",
+                                (self.session_id, branch, old_turn),
+                            )
+                        elif new_turn != old_turn:
+                            conn.execute(
+                                "UPDATE turn_usage SET user_turn_number = ? WHERE session_id = ? "
+                                "AND branch_id = ? AND user_turn_number = ?",
+                                (new_turn, self.session_id, branch, old_turn),
+                            )
+                    conn.commit()
+                    return True
+
+            return await _await_mutation(self._run_ordered_turn_operation(replace))
+
+        return _CompactionSnapshot(
+            items,
+            complete,
+            replace_suffix,
+            replacement_tail,
+            tail_id=observed[0][0] if observed else None,
+        )
+
+    @staticmethod
+    def _user_content(item: TResponseInputItem) -> Any:
+        content = item.get("content")
+        # Responses can expand a string prompt into an input_text part.
+        return [{"type": "input_text", "text": content}] if isinstance(content, str) else content
+
+    @staticmethod
+    def _retained_turns(
+        source: list[tuple[int, Any]], users: list[Any], last_turn: int
+    ) -> dict[int, int]:
+        # Match the returned users as an ordered subsequence in both directions.
+        # Only identical earliest and latest matches identify a repeated prompt safely.
+        forward = iter(source)
+        backward = reversed(source)
+        try:
+            first = [next(turn for turn, value in forward if value == user) for user in users]
+            last = [
+                next(turn for turn, value in backward if value == user) for user in reversed(users)
+            ]
+        except StopIteration:
+            return {}
+        return {
+            old: last_turn - offset
+            for offset, (old, latest) in enumerate(zip(reversed(first), last, strict=True))
+            if old == latest
+        }
 
     async def pop_item(self) -> TResponseInputItem | None:
         """Remove and return the most recent item from the current branch.
@@ -744,14 +970,28 @@ class AdvancedSQLiteSession(SQLiteSession):
                 # write is skipped. The anchor is scoped to this branch/turn, so
                 # unrelated removals (e.g. delete_branch on another branch) do
                 # not drop this write.
-                branch_id, generation = self._branch_state
                 usage = result.context_wrapper.usage
-                capture = self._run_ordered_turn_operation(
-                    self._capture_current_turn, branch_id, generation
-                )
+                target = None
+                if (
+                    "_session_compaction_usage_target" in vars(result.context_wrapper)
+                    or getattr(result.context_wrapper, "_session_compaction_completed", False)
+                    is True
+                ):
+                    target = getattr(
+                        result.context_wrapper, "_session_compaction_usage_target", None
+                    )
+                    if not isinstance(target, _UsageTarget) or target.owner() is not self:
+                        return
+                else:
+                    branch_id, generation = self._branch_state
+                    capture = self._run_ordered_turn_operation(
+                        self._capture_current_turn, branch_id, generation
+                    )
 
                 async def _store_usage() -> None:
-                    current_turn, captured_branch, turn_anchor = await capture
+                    current_turn, captured_branch, turn_anchor = (
+                        target.turn if target is not None else await capture
+                    )
                     # Only update turn-level usage; session usage is aggregated on demand.
                     await self._update_turn_usage_internal(
                         current_turn,
@@ -2174,27 +2414,16 @@ class AdvancedSQLiteSession(SQLiteSession):
         def _update_sync():
             """Synchronous helper to update turn usage data."""
             with self._write_connection() as conn:
-                if turn_anchor is not None:
-                    with closing(conn.cursor()) as guard_cursor:
-                        guard_cursor.execute(
-                            """
-                            SELECT 1 FROM message_structure
-                            WHERE session_id = ? AND branch_id = ?
-                            AND user_turn_number = ? AND id = ?
-                            """,
-                            (self.session_id, target_branch, user_turn_number, turn_anchor),
-                        )
-                        if guard_cursor.fetchone() is None:
-                            # The exact turn incarnation is gone (removed, or its
-                            # numeric id reused by a new turn); skip the stale write.
-                            return
                 # Serialize token details as JSON
                 input_details_json = None
                 output_details_json = None
 
                 if hasattr(usage_data, "input_tokens_details") and usage_data.input_tokens_details:
                     try:
-                        input_details_json = json.dumps(usage_data.input_tokens_details.__dict__)
+                        details = usage_data.input_tokens_details
+                        input_details_json = json.dumps(
+                            details.model_dump(include=set(type(details).model_fields))
+                        )
                     except (TypeError, ValueError) as e:
                         log_model_action_warning(
                             self._logger, "Failed to serialize input token details", e
@@ -2219,7 +2448,12 @@ class AdvancedSQLiteSession(SQLiteSession):
                         INSERT OR REPLACE INTO turn_usage
                         (session_id, branch_id, user_turn_number, requests, input_tokens, output_tokens,
                          total_tokens, input_tokens_details, output_tokens_details)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+                        WHERE EXISTS (
+                            SELECT 1 FROM message_structure
+                            WHERE session_id = ? AND branch_id = ?
+                            AND user_turn_number = ? AND id = ?
+                        )
                     """,  # noqa: E501
                         (
                             self.session_id,
@@ -2231,6 +2465,10 @@ class AdvancedSQLiteSession(SQLiteSession):
                             usage_data.total_tokens or 0,
                             input_details_json,
                             output_details_json,
+                            self.session_id,
+                            target_branch,
+                            user_turn_number,
+                            turn_anchor,
                         ),
                     )
                     conn.commit()

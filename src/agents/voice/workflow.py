@@ -4,6 +4,7 @@ import abc
 from collections.abc import AsyncIterator
 
 from ..agent import Agent
+from ..exceptions import UserError
 from ..items import TResponseInputItem
 from ..result import RunResultStreaming
 from ..run import Runner
@@ -60,10 +61,9 @@ class SingleAgentWorkflowCallbacks:
 
 
 class SingleAgentVoiceWorkflow(VoiceWorkflowBase):
-    """A simple voice workflow that runs a single agent. Each transcription and result is added to
-    the input history.
-    For more complex workflows (e.g. multiple Runner calls, custom message history, custom logic,
-    custom configs), subclass `VoiceWorkflowBase` and implement your own logic.
+    """Run a single agent and save each completed turn in the input history.
+
+    A model checkpoint raises `UserError`. Subclass `VoiceWorkflowBase` to handle checkpoints.
     """
 
     def __init__(
@@ -89,25 +89,20 @@ class SingleAgentVoiceWorkflow(VoiceWorkflowBase):
         if self._callbacks is not None:
             self._callbacks.on_run(self, transcription)
 
-        # Add the transcription to the input history
-        self._input_history.append(
-            {
-                "role": "user",
-                "content": transcription,
-            }
-        )
-
-        # Run the agent
         result = Runner.run_streamed(
             self._current_agent,
-            self._input_history,
+            [*self._input_history, {"role": "user", "content": transcription}],
             context=self._context,
         )
 
-        # Stream the text from the result
         async for chunk in VoiceWorkflowHelper.stream_text_from(result):
             yield chunk
 
-        # Update the input history and current agent
+        if result.checkpoint_reason is not None:
+            raise UserError(
+                "SingleAgentVoiceWorkflow cannot resume a model checkpoint. "
+                "Use a custom voice workflow to save result.to_state() and resume the run."
+            )
+
         self._input_history = result.to_input_list()
         self._current_agent = result.last_agent

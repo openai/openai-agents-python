@@ -1,6 +1,6 @@
 {
-  "baseline": "v0.28.0",
-  "baseline_commit": "b32ac2a61d88beb2e69cf116814d36067881c077",
+  "baseline": "v0.29.0",
+  "baseline_commit": "b9c9ed11ca0ba20bc47af71205c7764b557597fd",
   "callables": {
     "Agent": {
       "dataclass_fields": [
@@ -23217,6 +23217,11 @@
             }
           ]
         },
+        "blocking_delivery": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
         "build_initial_session_payload": {
           "binding": "static",
           "execution_kind": "coroutine",
@@ -23281,6 +23286,19 @@
               },
               "kind": "POSITIONAL_OR_KEYWORD",
               "name": "options"
+            }
+          ]
+        },
+        "mark_session_update_unsent": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "event"
             }
           ]
         },
@@ -23536,6 +23554,11 @@
           "execution_kind": "sync",
           "parameters": []
         },
+        "blocking_delivery": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
         "close": {
           "binding": "instance",
           "execution_kind": "coroutine",
@@ -23564,6 +23587,19 @@
               },
               "kind": "VAR_POSITIONAL",
               "name": "events"
+            }
+          ]
+        },
+        "mark_session_update_unsent": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "event"
             }
           ]
         },

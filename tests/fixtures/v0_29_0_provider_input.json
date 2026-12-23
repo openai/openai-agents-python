@@ -1,0 +1,244 @@
+{
+  "$schemaVersion": "1.26",
+  "current_turn": 2,
+  "current_agent": {"name": "Worker"},
+  "original_input": [{"type": "current_time_reminder", "id": "ctr", "current_time": "2026-12-15T00:00:00.123456789Z"}],
+  "pending_input": [{"type": "configuration_update", "reasoning": {"experimental": {"persistent": {"deadline": "24h"}}}}],
+  "model_responses": [
+    {
+      "usage": {
+        "requests": 1,
+        "input_tokens": 0,
+        "input_tokens_details": [{"cache_write_tokens": 0, "cached_tokens": 0, "cache_write_tokens_details": null}],
+        "output_tokens": 0,
+        "output_tokens_details": [{"reasoning_tokens": 0}],
+        "total_tokens": 0,
+        "request_usage_entries": []
+      },
+      "output": [{"arguments": "{}", "call_id": "call_1", "name": "check", "type": "function_call", "id": "call_1"}],
+      "response_id": "resp_1",
+      "request_id": null
+    },
+    {
+      "usage": {
+        "requests": 1,
+        "input_tokens": 0,
+        "input_tokens_details": [{"cache_write_tokens": 0, "cached_tokens": 0, "cache_write_tokens_details": null}],
+        "output_tokens": 0,
+        "output_tokens_details": [{"reasoning_tokens": 0}],
+        "total_tokens": 0,
+        "request_usage_entries": []
+      },
+      "output": [{"arguments": "{}", "call_id": "call_2", "name": "check", "type": "function_call", "id": "call_2"}],
+      "response_id": "resp_2",
+      "request_id": null
+    }
+  ],
+  "context": {
+    "usage": {
+      "requests": 2,
+      "input_tokens": 0,
+      "input_tokens_details": [{"cache_write_tokens": 0, "cached_tokens": 0, "cache_write_tokens_details": null}],
+      "output_tokens": 0,
+      "output_tokens_details": [{"reasoning_tokens": 0}],
+      "total_tokens": 0,
+      "request_usage_entries": []
+    },
+    "approvals": {},
+    "tool_invocations": {
+      "call_1": {
+        "type": "function_call",
+        "approval_scope": "411c41cc8748156bed906c7d5d2469fd613437760309aaf6bd8d8a68059e2be2",
+        "fingerprint": "d4ccf2fb8332c8c837160bf62c7aded4be94f1340c7aaf9555dd5abaf0dc2af5",
+        "executed": true,
+        "completed": true
+      },
+      "call_2": {
+        "type": "function_call",
+        "approval_scope": "411c41cc8748156bed906c7d5d2469fd613437760309aaf6bd8d8a68059e2be2",
+        "fingerprint": "d4ccf2fb8332c8c837160bf62c7aded4be94f1340c7aaf9555dd5abaf0dc2af5",
+        "executed": false,
+        "completed": false
+      }
+    },
+    "context": null,
+    "context_meta": {"original_type": "none", "serialized_via": "none", "requires_deserializer": false, "omitted": false},
+    "function_tool_approvals": [{"agent": {"name": "Worker"}, "tool_key": "check", "decision": {"approved": ["call_1"], "rejected": []}}]
+  },
+  "tool_use_tracker": {"Worker": ["check", "check", "check"]},
+  "max_turns": 3,
+  "no_active_agent_run": true,
+  "input_guardrail_results": [],
+  "output_guardrail_results": [],
+  "tool_input_guardrail_results": [],
+  "tool_output_guardrail_results": [],
+  "conversation_id": null,
+  "previous_response_id": null,
+  "auto_previous_response_id": false,
+  "generated_prompt_cache_key": null,
+  "reasoning_item_id_policy": null,
+  "nested_history_owned_session_item_refs": [],
+  "generated_session_item_indexes": [0, 2, 3, 4, 5],
+  "current_response_generated_item_ownership": {"start": 3, "end": 5, "interruptions": [4]},
+  "generated_items": [
+    {
+      "type": "tool_call_item",
+      "raw_item": {"arguments": "{}", "call_id": "call_1", "name": "check", "type": "function_call", "id": "call_1"},
+      "agent": {"name": "Worker"},
+      "tool_name": "check",
+      "description": "",
+      "tool_origin": {"type": "function"}
+    },
+    {
+      "type": "tool_call_output_item",
+      "raw_item": {"call_id": "call_1", "output": "ok", "type": "function_call_output"},
+      "agent": {"name": "Worker"},
+      "output": "ok",
+      "tool_origin": {"type": "function"}
+    },
+    {
+      "type": "input_item",
+      "raw_item": {"type": "reasoning_deadline", "id": "rd", "deadline": "2026-12-15T00:00:00.123456789Z", "reason": "activated"},
+      "agent": {"name": "Worker"},
+      "input_id": "98b63477267c4a85a39e94cd50129765"
+    },
+    {
+      "type": "tool_call_item",
+      "raw_item": {"arguments": "{}", "call_id": "call_2", "name": "check", "type": "function_call", "id": "call_2"},
+      "agent": {"name": "Worker"},
+      "tool_name": "check",
+      "description": "",
+      "tool_origin": {"type": "function"}
+    },
+    {
+      "type": "tool_approval_item",
+      "raw_item": {"arguments": "{}", "call_id": "call_2", "name": "check", "type": "function_call", "id": "call_2"},
+      "agent": {"name": "Worker"},
+      "tool_name": "check",
+      "tool_lookup_key": {"kind": "bare", "name": "check"},
+      "tool_origin": {"type": "function"}
+    }
+  ],
+  "session_items": [
+    {
+      "type": "tool_call_item",
+      "raw_item": {"arguments": "{}", "call_id": "call_1", "name": "check", "type": "function_call", "id": "call_1"},
+      "agent": {"name": "Worker"},
+      "tool_name": "check",
+      "description": "",
+      "tool_origin": {"type": "function"}
+    },
+    {
+      "type": "tool_approval_item",
+      "raw_item": {"arguments": "{}", "call_id": "call_1", "name": "check", "type": "function_call", "id": "call_1"},
+      "agent": {"name": "Worker"},
+      "tool_name": "check",
+      "tool_lookup_key": {"kind": "bare", "name": "check"},
+      "tool_origin": {"type": "function"}
+    },
+    {
+      "type": "tool_call_output_item",
+      "raw_item": {"call_id": "call_1", "output": "ok", "type": "function_call_output"},
+      "agent": {"name": "Worker"},
+      "output": "ok",
+      "tool_origin": {"type": "function"}
+    },
+    {
+      "type": "input_item",
+      "raw_item": {"type": "reasoning_deadline", "id": "rd", "deadline": "2026-12-15T00:00:00.123456789Z", "reason": "activated"},
+      "agent": {"name": "Worker"},
+      "input_id": "98b63477267c4a85a39e94cd50129765"
+    },
+    {
+      "type": "tool_call_item",
+      "raw_item": {"arguments": "{}", "call_id": "call_2", "name": "check", "type": "function_call", "id": "call_2"},
+      "agent": {"name": "Worker"},
+      "tool_name": "check",
+      "description": "",
+      "tool_origin": {"type": "function"}
+    },
+    {
+      "type": "tool_approval_item",
+      "raw_item": {"arguments": "{}", "call_id": "call_2", "name": "check", "type": "function_call", "id": "call_2"},
+      "agent": {"name": "Worker"},
+      "tool_name": "check",
+      "tool_lookup_key": {"kind": "bare", "name": "check"},
+      "tool_origin": {"type": "function"}
+    }
+  ],
+  "current_step": {
+    "type": "next_step_interruption",
+    "data": {
+      "interruptions": [
+        {
+          "type": "tool_approval_item",
+          "raw_item": {"arguments": "{}", "call_id": "call_2", "name": "check", "type": "function_call", "id": "call_2"},
+          "agent": {"name": "Worker"},
+          "tool_name": "check",
+          "tool_origin": {"type": "function"},
+          "tool_lookup_key": {"kind": "bare", "name": "check"}
+        }
+      ],
+      "response_accepted": false,
+      "llm_end_hooks_started": true
+    }
+  },
+  "last_model_response": {
+    "usage": {
+      "requests": 1,
+      "input_tokens": 0,
+      "input_tokens_details": [{"cache_write_tokens": 0, "cached_tokens": 0, "cache_write_tokens_details": null}],
+      "output_tokens": 0,
+      "output_tokens_details": [{"reasoning_tokens": 0}],
+      "total_tokens": 0,
+      "request_usage_entries": []
+    },
+    "output": [{"arguments": "{}", "call_id": "call_2", "name": "check", "type": "function_call", "id": "call_2"}],
+    "response_id": "resp_2",
+    "request_id": null
+  },
+  "last_processed_response": {
+    "new_items": [
+      {
+        "type": "tool_call_item",
+        "raw_item": {"arguments": "{}", "call_id": "call_2", "name": "check", "type": "function_call", "id": "call_2"},
+        "agent": {"name": "Worker"},
+        "tool_name": "check",
+        "description": "",
+        "tool_origin": {"type": "function"}
+      }
+    ],
+    "tools_used": ["check"],
+    "functions": [
+      {
+        "tool_call": {"arguments": "{}", "call_id": "call_2", "name": "check", "type": "function_call", "id": "call_2"},
+        "tool": {
+          "name": "check",
+          "lookupKey": {"kind": "bare", "name": "check"},
+          "description": "",
+          "paramsJsonSchema": {"properties": {}, "title": "check_args", "type": "object", "additionalProperties": false, "required": []}
+        }
+      }
+    ],
+    "computer_actions": [],
+    "custom_tool_actions": [],
+    "local_shell_actions": [],
+    "shell_actions": [],
+    "apply_patch_actions": [],
+    "handoffs": [],
+    "mcp_approval_requests": [],
+    "interruptions": [
+      {
+        "type": "tool_approval_item",
+        "raw_item": {"arguments": "{}", "call_id": "call_2", "name": "check", "type": "function_call", "id": "call_2"},
+        "agent": {"name": "Worker"},
+        "tool_name": "check",
+        "tool_origin": {"type": "function"},
+        "tool_lookup_key": {"kind": "bare", "name": "check"}
+      }
+    ],
+    "mcp_tool_bindings": {}
+  },
+  "current_turn_persisted_item_count": 0,
+  "trace": null
+}

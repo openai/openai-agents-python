@@ -126,6 +126,26 @@ async def test_apply_patch_update_rejects_partially_matched_stacked_anchors() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["@@ group", "@@ group\n@@"], ids=["single", "trailing-bare"])
+async def test_apply_patch_ambiguous_anchor_leaves_all_hunks_unapplied(header: str) -> None:
+    session = ApplyPatchSession()
+    path = Path("/workspace/groups.txt")
+    original = b"group\na\nsetup\nb\nother\na\ngroup\na\n"
+    session.files[path] = original
+
+    with pytest.raises(ApplyPatchDiffError, match="Ambiguous anchor"):
+        await session.apply_patch(
+            ApplyPatchOperation(
+                type="update_file",
+                path="groups.txt",
+                diff=f"@@ setup\n-b\n+B\n{header}\n-a\n+A\n",
+            )
+        )
+
+    assert session.files[path] == original
+
+
+@pytest.mark.asyncio
 async def test_apply_patch_update_matches_end_of_file_context() -> None:
     session = ApplyPatchSession()
     session.files[Path("/workspace/tail.txt")] = b"one\ntwo\nthree\n"

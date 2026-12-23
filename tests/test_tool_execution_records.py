@@ -40,7 +40,7 @@ from agents import (
     tool_output_guardrail,
 )
 from agents.extensions.handoff_filters import remove_all_tools
-from agents.testing import ScriptedModel
+from agents.testing import ModelStep, ScriptedModel
 from agents.tool_context import ToolContext
 
 from .test_apply_patch_tool import RecordingEditor
@@ -976,6 +976,20 @@ async def test_hook_failure_before_dispatch_keeps_validated_calls():
         ToolExecutionRecord("a", "lookup", "cancelled"),
         ToolExecutionRecord("b", "missing", "rejected", "unknown_tool"),
     )
+
+
+@pytest.mark.asyncio
+async def test_stream_records_call_abandoned_by_invalid_checkpoint():
+    @function_tool
+    async def lookup() -> str:
+        pytest.fail("A checkpoint cannot dispatch a pending call.")
+
+    call = get_function_tool_call("lookup", "{}", "a")
+    model = ScriptedModel([ModelStep(output=[call], checkpoint_reason="yield")])
+    stream = await _failed_stream(
+        Agent(name="a", model=model, tools=[lookup]), ModelBehaviorError, "pending actions"
+    )
+    assert get_tool_executions(stream) == (ToolExecutionRecord("a", "lookup", "cancelled"),)
 
 
 @pytest.mark.asyncio

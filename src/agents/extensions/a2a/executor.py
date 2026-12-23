@@ -115,17 +115,27 @@ class _WithPublisher(Generic[_T_co]):
 
 
 def with_publisher(factory: Callable[[A2APublisher], _T]) -> _WithPublisher[_T]:
-    """Bind a synchronous context or hooks factory to the current run's publisher.
+    """Bind a context or hooks factory to the publisher for the current run.
 
-    Await dependencies in prepare() and return a ready value from the factory.
-    Only publish from the running agent, hooks or tools. Await each update to
-    enqueue progress text or a complete Artifact.
+    Args:
+        factory: Synchronous callable that receives an `A2APublisher` and returns a ready context
+            or hooks object. Await asynchronous dependencies in `prepare` first.
+
+    Returns:
+        A binding for the `context` or `hooks` field in `A2ARunOptions`. The executor resolves it
+        before claiming a decision. Only publish during the run, from an agent, hook, or tool.
     """
     return _WithPublisher(factory)
 
 
 class A2ARunOptions(TypedDict, Generic[_T], total=False):
-    """Application-owned values prepared for each attempt, including approval checks."""
+    """Optional Runner arguments for a single execution attempt.
+
+    Attributes:
+        context: Application context or a `with_publisher` factory that creates it.
+        session: A Session object providing conversation history for this caller.
+        hooks: Run-level hooks or a `with_publisher` factory that creates them.
+    """
 
     context: _T | _WithPublisher[_T] | None
     session: Session | None
@@ -170,18 +180,35 @@ def _output(result: RunResult, request: RequestContext) -> list[Artifact]:
 
 
 class A2AExecutor(AgentExecutor):
-    """Run a fixed agent for each A2A task using Runner.run().
+    """Run a fixed agent behind an A2A request handler using `Runner.run()`.
 
-    Runner event streaming is intentionally unsupported. Use with_publisher for
-    explicit A2A updates. Use one executor per task ID namespace. Route cancellation
-    to the active worker. Clients can observe cancellation while Runner is still
-    releasing resources. A terminal status cannot undo prior tool effects.
-    The application owns authorization, prepared resources and durable checkpoints.
-    Serialize follow-ups for the same task and check liveness when claiming.
+    Use one executor per task ID namespace. Route active cancellations to the same worker and event
+    loop. Clients can see cancellation before cleanup finishes. A terminal status cannot undo prior
+    tool effects. The application owns authorization, prepared resources, and durable checkpoints.
+    Process one follow-up at a time per task. Check task liveness when claiming a decision.
+    This executor can resume approval interruptions. A model checkpoint fails the task.
 
-    Input mapping runs only for new tasks. Preparation runs before claiming a
-    decision on every valid attempt. Output mapping runs only on final success.
-    These three callbacks may be synchronous or asynchronous.
+    The input mapper, preparation callback, and output mapper can be synchronous or asynchronous.
+    Use `with_publisher` for explicit A2A updates. Runner event streaming is unsupported.
+
+    Args:
+        agent: Agent used for new tasks and approval resumptions.
+        run_config: Fixed Runner configuration or configuration dictionary for this executor.
+        max_turns: Runner turn limit. Defaults to the SDK limit of 10. Pass `None` for no limit.
+        prepare: Called as `prepare(request)` with a `RequestContext`. Return `A2ARunOptions`
+            before a run or approval check. The executor never enters or closes the supplied
+            resources.
+        input_mapper: Called as `input_mapper(message)` with a new user `Message` before
+            preparation. Return nonblank text or a nonempty `list[TResponseInputItem]`. The default
+            joins text and JSON data with newlines.
+            Raise `ValueError` for unsupported input. Skipped on resume.
+        output_mapper: Called as `output_mapper(result, request)` with a successful `RunResult`
+            and the `RequestContext`. Return a `list[Artifact]` of complete artifacts with
+            distinct IDs and at least one part each. An empty list requires a
+            previously published artifact. The default supports `text/plain` and
+            `application/json`. Custom mappers own output mode validation.
+        approvals: Application handler for saving and claiming private checkpoints. An interruption
+            without a handler fails the task.
     """
 
     def __init__(
@@ -214,7 +241,15 @@ class A2AExecutor(AgentExecutor):
         self._canceled_before_dispatch: WeakValueDictionary[str, EventQueue] = WeakValueDictionary()
 
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
-        """Start a task or resume a privately authorized checkpoint."""
+        """Start a new task or check a paused task for an authorized decision.
+
+        The A2A handler invokes this method. It publishes task updates through the queue. An
+        interruption saves a private checkpoint before requesting input.
+
+        Args:
+            context: Request with the user message and any current task.
+            event_queue: Handler-owned queue for task status and artifact events.
+        """
         if context.task_id in self._canceled_before_dispatch:
             # A before_execution plugin may have caught the producer's cancellation.
             raise asyncio.CancelledError
@@ -355,7 +390,11 @@ class A2AExecutor(AgentExecutor):
         # unhandled failure in execute() after the scope exits.
         result = await _run_with_cancellation(invoke)
         await publication.close()
-        if result.interruptions:
+        if result.checkpoint_reason is not None:
+            await publication.invalid_request(
+                "This executor cannot resume a model checkpoint.", paused=False
+            )
+        elif result.interruptions:
             if self._approvals is None:
                 raise ValueError("An interrupted run requires an approval handler")
             await self._approvals.save(context, result.to_state())
@@ -379,7 +418,13 @@ class A2AExecutor(AgentExecutor):
         raise InvalidParamsError(message="Unsupported or empty input")
 
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
-        """Notify subscribers while the active producer's event queue is open."""
+        """Handle the request handler's cancellation callback.
+
+        Args:
+            context: Cancellation request identifying the task.
+            event_queue: Queue associated with the active producer. The handler coordinates task
+                storage and cancellation of the producer.
+        """
         if context.task_id is None:
             return
         active = self._active.get(context.task_id)

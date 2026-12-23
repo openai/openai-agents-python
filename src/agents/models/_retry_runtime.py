@@ -24,6 +24,11 @@ def iter_error_chain(error: Exception, *, include_context: bool = True) -> Itera
         current = next_error if isinstance(next_error, Exception) else None
 
 
+def retry_error_chain(error: Exception, *, has_hosted_mcp: bool) -> tuple[Exception, ...]:
+    """Exclude unrelated handler exceptions from hosted MCP retry decisions and metadata."""
+    return tuple(iter_error_chain(error, include_context=not has_hosted_mcp))
+
+
 def header_lookup(headers: Any, key: str) -> str | None:
     normalized_key = key.lower()
     if isinstance(headers, httpx2.Headers):
@@ -50,8 +55,8 @@ def _get_candidate_header(candidate: Exception, key: str) -> str | None:
     return None
 
 
-def get_error_header(error: Exception, key: str, *, include_context: bool = True) -> str | None:
-    for candidate in iter_error_chain(error, include_context=include_context):
+def get_error_header(errors: tuple[Exception, ...], key: str) -> str | None:
+    for candidate in errors:
         header_value = _get_candidate_header(candidate, key)
         if header_value is not None:
             return header_value
@@ -86,8 +91,8 @@ def parse_retry_after_value(value: str | None) -> float | None:
     return max(retry_datetime.timestamp() - time.time(), 0.0)
 
 
-def get_retry_after(error: Exception) -> float | None:
-    for candidate in iter_error_chain(error):
+def get_retry_after(errors: tuple[Exception, ...]) -> float | None:
+    for candidate in errors:
         retry_after = parse_retry_after_ms(_get_candidate_header(candidate, "retry-after-ms"))
         if retry_after is not None:
             return retry_after
@@ -98,8 +103,8 @@ def get_retry_after(error: Exception) -> float | None:
     return None
 
 
-def get_status_code(error: Exception) -> int | None:
-    for candidate in iter_error_chain(error):
+def get_status_code(errors: tuple[Exception, ...]) -> int | None:
+    for candidate in errors:
         if isinstance(candidate, APIStatusError):
             return candidate.status_code
         for attr_name in ("status_code", "status"):
@@ -109,16 +114,16 @@ def get_status_code(error: Exception) -> int | None:
     return None
 
 
-def get_request_id(error: Exception) -> str | None:
-    for candidate in iter_error_chain(error):
+def get_request_id(errors: tuple[Exception, ...]) -> str | None:
+    for candidate in errors:
         request_id = getattr(candidate, "request_id", None)
         if isinstance(request_id, str):
             return request_id
     return None
 
 
-def get_error_code(error: Exception) -> str | None:
-    for candidate in iter_error_chain(error):
+def get_error_code(errors: tuple[Exception, ...]) -> str | None:
+    for candidate in errors:
         error_code = getattr(candidate, "code", None)
         if isinstance(error_code, str):
             return error_code

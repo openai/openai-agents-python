@@ -99,7 +99,8 @@ from agents.run_internal.run_loop import (
 from agents.run_state import (
     CURRENT_SCHEMA_VERSION,
     MCP_APPROVAL_SCHEMA_VERSION,
-    MCP_OMISSION_SCHEMA_VERSION,
+    PROVIDER_ITEMS_SCHEMA_VERSION,
+    RESPONSE_METADATA_SCHEMA_VERSION,
     SCHEMA_VERSION_SUMMARIES,
     SUPPORTED_SCHEMA_VERSIONS,
     RunState,
@@ -160,7 +161,7 @@ from .utils.hitl import (
     run_and_resume_with_mutation,
 )
 
-_CURRENT_SCHEMA_MAJOR, _CURRENT_SCHEMA_MINOR = MCP_OMISSION_SCHEMA_VERSION.split(".")
+_CURRENT_SCHEMA_MAJOR, _CURRENT_SCHEMA_MINOR = PROVIDER_ITEMS_SCHEMA_VERSION.split(".")
 _NEXT_UNSUPPORTED_SCHEMA_VERSION = f"{_CURRENT_SCHEMA_MAJOR}.{int(_CURRENT_SCHEMA_MINOR) + 1}"
 
 TContext = TypeVar("TContext")
@@ -543,7 +544,7 @@ class TestRunState:
             match=(
                 "Run state schema version is not supported. "
                 f"Supported versions are: {supported_versions}. "
-                f"The latest supported version is {MCP_OMISSION_SCHEMA_VERSION}."
+                f"The latest supported version is {PROVIDER_ITEMS_SCHEMA_VERSION}."
             ),
         ):
             await RunState.from_string(agent, json.dumps(json_data))
@@ -9090,7 +9091,8 @@ class TestRunStateSerializationEdgeCases:
                 "1.25",
                 CURRENT_SCHEMA_VERSION,
                 MCP_APPROVAL_SCHEMA_VERSION,
-                MCP_OMISSION_SCHEMA_VERSION,
+                RESPONSE_METADATA_SCHEMA_VERSION,
+                PROVIDER_ITEMS_SCHEMA_VERSION,
             }
         )
 

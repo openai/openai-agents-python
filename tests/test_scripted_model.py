@@ -123,6 +123,7 @@ async def test_scripted_model_generates_stream_events() -> None:
 
 @pytest.mark.asyncio
 async def test_scripted_model_stream_preserves_request_usage_details() -> None:
+    split = {"ttl_30m_tokens": 1, "ttl_12h_tokens": 2}
     request_entries = [
         RequestUsage(
             input_tokens=3,
@@ -138,7 +139,7 @@ async def test_scripted_model_stream_preserves_request_usage_details() -> None:
             output_tokens=4,
             total_tokens=11,
             input_tokens_details=InputTokensDetails.model_validate(
-                {"cached_tokens": 2, "cache_write_tokens": 3}
+                {"cached_tokens": 2, "cache_write_tokens": 3, "cache_write_tokens_details": split}
             ),
             output_tokens_details=OutputTokensDetails(reasoning_tokens=2),
         ),
@@ -149,7 +150,7 @@ async def test_scripted_model_stream_preserves_request_usage_details() -> None:
         output_tokens=6,
         total_tokens=16,
         input_tokens_details=InputTokensDetails.model_validate(
-            {"cached_tokens": 3, "cache_write_tokens": 3}
+            {"cached_tokens": 3, "cache_write_tokens": 3, "cache_write_tokens_details": split}
         ),
         output_tokens_details=OutputTokensDetails(reasoning_tokens=3),
         request_usage_entries=request_entries,
@@ -160,14 +161,19 @@ async def test_scripted_model_stream_preserves_request_usage_details() -> None:
     )
 
     streamed_result = Runner.run_streamed(Agent(name="streamed", model=streamed_model), "hi")
-    async for _event in streamed_result.stream_events():
-        pass
+    terminal_usage = None
+    async for event in streamed_result.stream_events():
+        if event.type == "raw_response_event" and isinstance(event.data, ResponseCompletedEvent):
+            terminal_usage = event.data.response.usage
+    assert terminal_usage is not None
+    assert terminal_usage.input_tokens_details == usage.input_tokens_details
     non_streamed_result = await Runner.run(
         Agent(name="non-streamed", model=non_streamed_model), "hi"
     )
 
     propagated = streamed_result.context_wrapper.usage
     assert propagated.requests == 5
+    assert propagated.input_tokens_details == usage.input_tokens_details
     assert propagated.input_tokens == 10
     assert propagated.output_tokens == 6
     assert propagated.total_tokens == 16

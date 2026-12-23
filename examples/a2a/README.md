@@ -21,6 +21,7 @@ The result is `Seven blue mugs available.` To try another example, replace `basi
 | [publish_from_tool](publish_from_tool.py) | Report progress inside a tool | The tool publishes two completed reports. Its internal return value stays private. |
 | [tool_resources](tool_resources.py) | Share an application-owned connection factory | The tool closes its own database connection before returning. |
 | [conversation](conversation.py) | Reuse an application-owned session | A new task sees the previous turn. |
+| [recovery](recovery.py) | Recover a lost first reply or interrupted reservation | Look up a task without its ID and check the warehouse receipt before retrying. |
 | [approval](approval.py) | Resume a protected tool | A replacement executor waits for a local decision. Try `--reject` too. |
 | [approval_progress](approval_progress.py) | Publish from an approved tool | The resumed tool uses the new execution's publisher. |
 | [retryable_resume](retryable_resume.py) | Handle a temporary approval-store outage | The decision remains available for another request. |
@@ -67,6 +68,37 @@ uv run --extra a2a python -m examples.a2a.conversation
 ```
 
 [conversation.py](conversation.py) sends a JSON message, then asks "Which item?" with just the previous `context_id`. The tasks have different IDs. The server resolves the same SQLite session, so the second model call can read the first input and print `You asked about {"product": "blue mugs"}`. The ID selects the conversation. The session supplies the history.
+
+## Recover a lost first reply
+
+The [client reconciliation example](client/reconcile.py) starts with a task ID. If the first reply never arrives, the client may have no task ID to pass to `GetTask`. [recovery.py](recovery.py) shows how a service can provide its own lookup.
+
+```sh
+uv run --extra a2a python -m examples.a2a.recovery
+```
+
+```text
+Recovered without resending: Reserved 2 blue mugs.
+Reservations after replay: 1
+Recovered from receipt: Reserved 2 blue mugs.
+Needs review: order-9
+```
+
+The example discards the first reply and reopens a temporary SQLite database. The service gets the owner from its authentication layer, simulated here by a fixed user. Before the agent runs, the service binds the owner, context ID and message ID to a task ID, quantity and input revision in one transaction. The client can then look up the task with the same context and message IDs. A matching replay returns the existing task. Changing the quantity or revision under the same key raises an error.
+
+The official handler uses an in-memory task store. The service keeps its own request records and reservation receipts in SQLite. Reusing a message ID alone gives no protection against duplicate writes on another service.
+
+The example also simulates a worker stopping before it saves two replies. A `WORKING` status cannot tell you whether the worker is alive or the reservation succeeded. Even if the agent reports a failure, the warehouse may have saved a reservation. The service saves only completed replies. It shows unresolved requests as `WORKING` until it can confirm the outcome.
+
+Only call `recover()` after a supervisor confirms which worker stopped. Recovery uses the following evidence for each of that worker's unfinished requests.
+
+| Evidence | Action |
+| --- | --- |
+| The worker never dispatched the reservation. | Allow a new worker to claim the same task on replay. |
+| The warehouse recorded a receipt. | Rebuild the result without reserving again. |
+| The worker recorded dispatch but has no receipt. | Leave the request for manual review. |
+
+For an external warehouse, check its records before retrying. A local SQLite transaction cannot tell you whether a remote write succeeded. The [restart tests](../../tests/extensions/a2a/test_recovery_example.py) exercise each case.
 
 ## Cancel a running task
 

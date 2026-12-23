@@ -24,7 +24,7 @@ Explore the [examples](https://github.com/openai/openai-agents-python/tree/main/
 
 ## Get started
 
-To get started, set up your Python environment (Python 3.10 or newer required), and then install OpenAI Agents SDK package.
+To get started, set up your Python environment (Python 3.10 or newer required), and then install the OpenAI Agents SDK package.
 
 ### venv
 
@@ -159,8 +159,6 @@ async def main() -> None:
 if __name__ == "__main__":
     asyncio.run(main())
 ```
-
-Explore the [examples](https://github.com/openai/openai-agents-python/tree/main/examples) directory to see the SDK in action, and read our [documentation](https://openai.github.io/openai-agents-python/) for more details.
 
 ## Contributing
 

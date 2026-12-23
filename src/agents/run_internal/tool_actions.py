@@ -64,6 +64,7 @@ from .tool_execution import (
     run_tool_start_hooks,
     serialize_shell_output,
     truncate_shell_outputs,
+    validate_tool_settings,
     with_tool_function_span,
 )
 
@@ -131,18 +132,19 @@ class ComputerAction:
                 )
 
             _raise_if_stopped()
-            computer = await resolve_computer(
-                tool=action.computer_tool, run_context=context_wrapper
-            )
+            tool = action.computer_tool
+            computer = await resolve_computer(tool=tool, run_context=context_wrapper)
+            # Retried actions can carry the configured provider instead of the model's snapshot.
+            if tool.computer is not computer:
+                tool = dataclasses.replace(tool, computer=computer)
             agent_hooks = agent.hooks
             _raise_if_stopped()
             context_wrapper._mark_tool_invocation_executed(
                 action.tool_call,
-                tool_name=action.computer_tool.name,
+                tool_name=tool.name,
             )
-            await run_tool_start_hooks(
-                hooks, agent_hooks, context_wrapper, agent, action.computer_tool
-            )
+            await run_tool_start_hooks(hooks, agent_hooks, context_wrapper, agent, tool)
+            validate_tool_settings(agent, config)
 
             try:
                 output = await cls._execute_action_and_capture(computer, action.tool_call)
@@ -187,10 +189,10 @@ class ComputerAction:
 
             async def finalize_output() -> None:
                 custom_data = await maybe_extract_custom_data(
-                    action.computer_tool.custom_data_extractor,
+                    tool.custom_data_extractor,
                     ComputerToolCustomDataContext(
                         run_context=context_wrapper,
-                        tool=action.computer_tool,
+                        tool=tool,
                         tool_call=action.tool_call,
                         output=image_url,
                         raw_item=copy.deepcopy(raw_item),
@@ -199,11 +201,9 @@ class ComputerAction:
                 output_item.custom_data = custom_data
 
                 await gather_with_cancel(
-                    hooks.on_tool_end(context_wrapper, agent, action.computer_tool, output),
+                    hooks.on_tool_end(context_wrapper, agent, tool, output),
                     (
-                        agent_hooks.on_tool_end(
-                            context_wrapper, agent, action.computer_tool, output
-                        )
+                        agent_hooks.on_tool_end(context_wrapper, agent, tool, output)
                         if agent_hooks is not None
                         else _coro.noop_coroutine()
                     ),
@@ -428,6 +428,7 @@ class LocalShellAction:
             await run_tool_start_hooks(
                 hooks, agent_hooks, context_wrapper, agent, call.local_shell_tool
             )
+            validate_tool_settings(agent, config)
 
             _raise_if_stopped()
             request = LocalShellCommandRequest(
@@ -525,6 +526,7 @@ class ShellAction:
                     raw_item=call.tool_call,
                     agent=agent,
                     context_wrapper=context_wrapper,
+                    run_config=config,
                     on_approval=shell_tool.on_approval,
                 )
 
@@ -557,6 +559,7 @@ class ShellAction:
                 tool_name=shell_tool.name,
             ):
                 await run_tool_start_hooks(hooks, agent_hooks, context_wrapper, agent, shell_tool)
+                validate_tool_settings(agent, config)
                 if call._validate_binding is not None:
                     call._validate_binding()
                 _raise_if_stopped()
@@ -766,6 +769,7 @@ class CustomToolAction:
                     raw_item=call.tool_call,
                     agent=agent,
                     context_wrapper=context_wrapper,
+                    run_config=config,
                     on_approval=custom_tool.runtime_on_approval(),
                 )
 
@@ -800,6 +804,7 @@ class CustomToolAction:
                 tool_name=custom_tool.name,
             ):
                 await run_tool_start_hooks(hooks, agent_hooks, tool_context, agent, custom_tool)
+                validate_tool_settings(agent, config)
 
                 try:
                     _raise_if_stopped()
@@ -984,6 +989,7 @@ class ApplyPatchAction:
                     raw_item=call.tool_call,
                     agent=agent,
                     context_wrapper=context_wrapper,
+                    run_config=config,
                     on_approval=apply_patch_tool.on_approval,
                 )
 
@@ -1019,6 +1025,7 @@ class ApplyPatchAction:
                 await run_tool_start_hooks(
                     hooks, agent_hooks, context_wrapper, agent, apply_patch_tool
                 )
+                validate_tool_settings(agent, config)
 
                 if call._validate_binding is not None:
                     call._validate_binding()

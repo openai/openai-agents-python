@@ -5,6 +5,7 @@ import io
 import os
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ from agents.sandbox.apply_patch import WorkspaceEditor
 from agents.sandbox.capabilities import Capability
 from agents.sandbox.errors import (
     ApplyPatchDiffError,
+    ApplyPatchFileNotFoundError,
     ExecNonZeroError,
     InvalidManifestPathError,
     WorkspaceArchiveReadError,
@@ -24,6 +26,7 @@ from agents.sandbox.errors import (
 from agents.sandbox.manifest import Manifest, SandboxPathGrant
 from agents.sandbox.runtime_session_manager import SandboxRuntimeSessionManager
 from agents.sandbox.sandbox_agent import SandboxAgent
+from agents.sandbox.session.sandbox_session import SandboxSession
 from agents.sandbox.snapshot import NoopSnapshot
 
 if TYPE_CHECKING or sys.platform != "win32":
@@ -136,7 +139,11 @@ async def test_parent_swap_after_validation_cannot_access_outside(
         else:
             (root / "target").write_bytes(b"original content")
     session = _session(workspace)
-    boundary = "_normalize_entry_path" if operation in {"mv", "same_file"} else "normalize_path"
+    boundary = (
+        "_normalize_entry_path"
+        if operation in {"rm", "rmtree", "mv", "same_file"}
+        else "normalize_path"
+    )
     normalize = getattr(session, boundary)
     swapped = False
 
@@ -200,7 +207,11 @@ async def test_leaf_swap_does_not_follow_new_symlink(
         else:
             path.write_bytes(b"original content")
     session = _session(workspace)
-    boundary = "_normalize_entry_path" if operation in {"mv", "same_file"} else "normalize_path"
+    boundary = (
+        "_normalize_entry_path"
+        if operation in {"rm", "rmtree", "mv", "same_file"}
+        else "normalize_path"
+    )
     normalize = getattr(session, boundary)
     swapped = False
 
@@ -260,8 +271,211 @@ async def test_safe_symlinks_grants_and_listing_paths_remain_supported(tmp_path:
     listed = await session.ls(Path("internal/nested"))
     assert [entry.path for entry in listed] == [str(workspace / "real/nested/file")]
     await session.rm(Path("internal"), recursive=True)
-    assert not (workspace / "real").exists()
+    assert not (workspace / "internal").is_symlink()
+    assert (workspace / "real/nested/file").read_bytes() == b"bytes\x00\xff"
     assert (allowed / "file").read_bytes() == b"allowed"
+
+
+@pytest.mark.parametrize("target_kind", ["file", "dangling"])
+async def test_rm_unlinks_only_the_named_entry(tmp_path: Path, target_kind: str) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    target = workspace / "target"
+    if target_kind != "dangling":
+        target.write_bytes(b"keep")
+    link = workspace / "link"
+    link.symlink_to(target)
+
+    await _session(workspace).rm("link")
+
+    assert not link.is_symlink()
+    if target_kind != "dangling":
+        assert target.read_bytes() == b"keep"
+
+
+async def test_rm_preserves_literal_backslashes_in_unix_names(tmp_path: Path) -> None:
+    (tmp_path / "dir").mkdir()
+    target = tmp_path / "dir" / "file"
+    target.write_bytes(b"keep")
+    link = tmp_path / r"dir\file"
+    link.symlink_to(target)
+
+    await _session(tmp_path).rm(link.name)
+
+    assert not link.is_symlink()
+    assert target.read_bytes() == b"keep"
+
+
+async def test_rm_rejects_unauthorized_targets_and_entries(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    readonly = tmp_path / "readonly"
+    readonly.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"keep")
+    inside = workspace / "inside"
+    inside.write_bytes(b"keep")
+    protected = readonly / "protected"
+    protected.write_bytes(b"keep")
+    (workspace / "ungranted").symlink_to(outside)
+    (workspace / "read-only-target").symlink_to(protected)
+    (readonly / "read-only-entry").symlink_to(inside)
+    session = _session(workspace, grants=(SandboxPathGrant(path=str(readonly), read_only=True),))
+
+    with pytest.raises(InvalidManifestPathError):
+        await session.rm("ungranted")
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.rm("read-only-target")
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.rm(readonly / "read-only-entry")
+
+    for link in (
+        workspace / "ungranted",
+        workspace / "read-only-target",
+        readonly / "read-only-entry",
+    ):
+        assert link.is_symlink()
+        assert link.read_bytes() == b"keep"
+
+
+async def test_rm_does_not_extend_link_removal_to_external_entries(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    target = workspace / "target"
+    target.write_bytes(b"keep")
+    link = shared / "link"
+    link.symlink_to(target)
+    session = _session(workspace, grants=(SandboxPathGrant(path=str(shared)),))
+
+    with pytest.raises(InvalidManifestPathError):
+        await session.rm(link)
+    assert link.is_symlink()
+    assert target.read_bytes() == b"keep"
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 13), reason="Older pathlib rejects cycles during resolution."
+)
+async def test_rm_recognizes_links_that_resolve_to_their_own_name(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    external = shared / "loop"
+    external.symlink_to("loop")
+    internal = workspace / "loop"
+    internal.symlink_to("loop")
+    session = _session(workspace, grants=(SandboxPathGrant(path=str(shared)),))
+
+    with pytest.raises(InvalidManifestPathError):
+        await session.rm(external)
+    assert external.is_symlink()
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await session.rm(internal, user="example-user")
+    assert internal.is_symlink()
+
+
+@pytest.mark.parametrize("alias", ["parent", "leaf", "read_only"])
+async def test_rejected_patch_delete_reports_only_the_requested_path(
+    tmp_path: Path, alias: str
+) -> None:
+    from agents.sandbox import SandboxWorkspaceScope
+    from agents.sandbox.capabilities.tools import SandboxApplyPatchTool
+    from tests.sandbox.capabilities.test_apply_patch_tool import _execute_custom_tool_call
+    from tests.utils.hitl import make_context_wrapper
+
+    workspace = tmp_path / "workspace"
+    tasks = workspace / "tasks"
+    tasks.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    item = workspace / "readable" if alias == "read_only" else outside / "item"
+    item.write_bytes(b"keep")
+    grants: tuple[SandboxPathGrant, ...] = ()
+    if alias == "read_only":
+        grants = (SandboxPathGrant(path=str(outside), read_only=True),)
+        (outside / "link").symlink_to(item)
+        (tasks / "alias").symlink_to(outside, target_is_directory=True)
+        requested = "alias/link"
+    elif alias == "parent":
+        (tasks / "alias").symlink_to(outside, target_is_directory=True)
+        requested = "alias/item"
+    else:
+        (tasks / "alias").symlink_to(item)
+        requested = "alias"
+    tool = SandboxApplyPatchTool(
+        session=SandboxSession(_session(workspace, grants=grants)),
+        workspace_scope=SandboxWorkspaceScope.from_cwd("tasks"),
+    )
+    result = await _execute_custom_tool_call(
+        tool,
+        context_wrapper=make_context_wrapper(),
+        raw_input=f"*** Begin Patch\n*** Delete File: {requested}\n*** End Patch\n",
+    )
+    if alias == "read_only":
+        assert result.output == f"failed to write archive for path: {requested}"
+        assert (outside / "link").is_symlink()
+    else:
+        assert result.output == f"manifest path must not escape root: {requested}"
+    assert item.read_bytes() == b"keep"
+    assert (tasks / "alias").is_symlink()
+
+
+async def test_delete_file_missing_parent_uses_requested_path(tmp_path: Path) -> None:
+    with pytest.raises(ApplyPatchFileNotFoundError) as caught:
+        await _session(tmp_path).apply_patch(
+            ApplyPatchOperation(type="delete_file", path="missing/file")
+        )
+    assert caught.value.context == {"path": "missing/file"}
+
+
+async def test_delete_file_non_directory_parent_is_a_read_error(tmp_path: Path) -> None:
+    parent = tmp_path / "notes.txt"
+    parent.write_bytes(b"keep")
+    with pytest.raises(WorkspaceArchiveReadError) as caught:
+        await _session(tmp_path).apply_patch(
+            ApplyPatchOperation(type="delete_file", path="notes.txt/child")
+        )
+    assert caught.value.context == {"path": "notes.txt/child"}
+    assert caught.value.__context__ is None
+    assert parent.read_bytes() == b"keep"
+
+
+async def test_delete_file_through_parent_alias_only_requires_the_file_grant(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (workspace / "alias").symlink_to(shared, target_is_directory=True)
+    item = shared / "item"
+    item.write_bytes(b"delete")
+    sibling = shared / "sibling"
+    sibling.write_bytes(b"keep")
+    session = SandboxSession(_session(workspace, grants=(SandboxPathGrant(path=str(item)),)))
+
+    await session.apply_patch(ApplyPatchOperation(type="delete_file", path="alias/item"))
+
+    assert not item.exists()
+    assert sibling.read_bytes() == b"keep"
+
+
+async def test_apply_patch_delete_file_unlinks_only_the_named_entry(tmp_path: Path) -> None:
+    target = tmp_path / "target.txt"
+    target.write_bytes(b"keep")
+    link = tmp_path / "link.txt"
+    link.symlink_to(target)
+
+    result = await SandboxSession(_session(tmp_path)).apply_patch(
+        ApplyPatchOperation(type="delete_file", path="link.txt")
+    )
+
+    assert result == "Done!"
+    assert not link.is_symlink()
+    assert target.read_bytes() == b"keep"
 
 
 async def test_root_replacement_cannot_reauthorize_an_outside_directory(tmp_path: Path) -> None:
@@ -459,6 +673,34 @@ async def test_injected_session_uses_current_grants_without_rebinding_aliases(
     await configure()
     with pytest.raises(InvalidManifestPathError):
         await session.ls(added)
+
+
+async def test_recursive_removal_of_link_preserves_replacement_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agents.sandbox.sandboxes import unix_local
+
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "original").write_bytes(b"keep")
+    link = tmp_path / "link"
+    link.symlink_to(target, target_is_directory=True)
+    sentinel = link / "sentinel"
+    dispatch = unix_local.run_blocking_workspace_io
+
+    # Replace the confirmed link just before the worker runs the selected operation.
+    async def replace_at_dispatch(operation: Callable[[], None]) -> None:
+        link.unlink()
+        link.mkdir()
+        sentinel.write_bytes(b"replacement")
+        await dispatch(operation)
+
+    monkeypatch.setattr(unix_local, "run_blocking_workspace_io", replace_at_dispatch)
+    with pytest.raises(WorkspaceArchiveWriteError):
+        await _session(tmp_path).rm("link", recursive=True)
+
+    assert sentinel.read_bytes() == b"replacement"
+    assert (target / "original").read_bytes() == b"keep"
 
 
 async def test_recursive_removal_keeps_worker_owned_until_cancelled_io_finishes(

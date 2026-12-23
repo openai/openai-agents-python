@@ -462,23 +462,24 @@ class Manifest(BaseModel):
         _ = depth
         return {path for path, artifact in self.iter_entries() if artifact.ephemeral}
 
-    def mount_targets(self) -> list[tuple[Mount, Path]]:
+    def _mount_target(self, mount: Mount, rel_path: Path) -> Path:
         root = posix_path_as_path(coerce_posix_path(self.root))
-        mounts: list[tuple[Mount, Path]] = []
-        for rel_path, artifact in self.iter_entries():
-            if not isinstance(artifact, Mount):
-                continue
-            dest = resolve_workspace_path(root, rel_path)
-            mount_path = artifact._resolve_mount_path_for_root(root, dest)
-            normalized_mount_path = self._normalize_in_workspace_path(root, mount_path)
-            if normalized_mount_path is not None:
-                mount_path = normalized_mount_path
-            mounts.append((artifact, mount_path))
+        dest = resolve_workspace_path(root, rel_path)
+        path = mount._resolve_mount_path_for_root(root, dest)
+        return self._normalize_in_workspace_path(root, path) or path
+
+    def mount_targets(self) -> list[tuple[Mount, Path]]:
+        mounts = [
+            (entry, self._mount_target(entry, rel_path))
+            for rel_path, entry in self.iter_entries()
+            if isinstance(entry, Mount)
+        ]
         mounts.sort(key=lambda item: len(item[1].parts), reverse=True)
         return mounts
 
     def ephemeral_mount_targets(self) -> list[tuple[Mount, Path]]:
-        return [(artifact, path) for artifact, path in self.mount_targets() if artifact.ephemeral]
+        # External filesystems never belong to workspace snapshots or recursive cleanup.
+        return self.mount_targets()
 
     def ephemeral_persistence_paths(self, depth: int | None = 1) -> set[Path]:
         _ = depth

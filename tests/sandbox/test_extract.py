@@ -19,6 +19,7 @@ from agents.sandbox.errors import (
 from agents.sandbox.files import EntryKind, FileEntry
 from agents.sandbox.manifest import Manifest
 from agents.sandbox.sandboxes.unix_local import (
+    UnixLocalSandboxClient,
     UnixLocalSandboxSession,
     UnixLocalSandboxSessionState,
 )
@@ -396,6 +397,58 @@ async def test_extract_zip_writes_archive_and_unpacks_contents(tmp_path: Path) -
     workspace = Path(session.state.manifest.root)
     assert (workspace / "bundle.zip").is_file()
     assert (workspace / "nested" / "hello.txt").read_text(encoding="utf-8") == "hello from zip"
+
+
+def _deflated_zip(*, bad_crc: bool = False) -> io.BytesIO:
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("member.txt", b"zip payload")
+    if bad_crc:
+        # Flip one bit of the central directory CRC without changing the compressed payload.
+        damaged = bytearray(data.getvalue())
+        damaged[damaged.index(b"PK\x01\x02") + 16] ^= 1
+        return io.BytesIO(damaged)
+    data.seek(0)
+    return data
+
+
+@pytest.mark.asyncio
+async def test_extract_deflated_zip_reports_bad_crc(tmp_path: Path) -> None:
+    # Use the client wrapper so both event metadata and the backend see the real member stream.
+    session = await UnixLocalSandboxClient().create(manifest=Manifest(root=str(tmp_path)))
+    async with session:
+        await session.extract("valid.zip", _deflated_zip())
+        assert (tmp_path / "member.txt").read_bytes() == b"zip payload"
+
+        with pytest.raises(WorkspaceArchiveWriteError) as exc_info:
+            await session.extract("damaged.zip", _deflated_zip(bad_crc=True))
+        assert isinstance(exc_info.value.cause, zipfile.BadZipFile)
+
+
+@pytest.mark.asyncio
+async def test_write_deflated_zip_member_preserves_reads_and_crc_errors(tmp_path: Path) -> None:
+    def open_member(archive: zipfile.ZipFile) -> zipfile.ZipExtFile:
+        member = archive.open("member.txt")
+        assert isinstance(member, zipfile.ZipExtFile)
+        return member
+
+    session = await UnixLocalSandboxClient().create(manifest=Manifest(root=str(tmp_path)))
+    async with session:
+        with (
+            zipfile.ZipFile(_deflated_zip()) as archive,
+            io.BufferedReader(open_member(archive)) as buffered,
+        ):
+            assert buffered.read(4) == b"zip "
+            await session.write(Path("remaining.txt"), buffered)
+            assert (tmp_path / "remaining.txt").read_bytes() == b"payload"
+
+        with zipfile.ZipFile(_deflated_zip(bad_crc=True)) as archive:
+            with open_member(archive) as member:
+                with pytest.raises(zipfile.BadZipFile):
+                    await session.write(Path("direct.txt"), member)
+            with io.BufferedReader(open_member(archive)) as buffered:
+                with pytest.raises(zipfile.BadZipFile):
+                    await session.write(Path("buffered.txt"), buffered)
 
 
 @pytest.mark.asyncio

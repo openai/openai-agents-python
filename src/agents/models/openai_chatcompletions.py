@@ -39,6 +39,7 @@ from ..usage import (
 from ..util._error_tracing import model_span_errors
 from ..util._json import _to_dump_compatible
 from ._openai_retry import get_openai_retry_advice
+from ._persistent_reasoning import reject_persistent_reasoning
 from ._retry_runtime import should_disable_provider_managed_retries
 from ._trace import model_config_for_trace, populate_generation_span, record_generation_tools
 from .chatcmpl_converter import Converter
@@ -67,6 +68,7 @@ class OpenAIChatCompletionsModel(Model):
     non-streaming message keeps its empty output.
     """
 
+    _reject_persistent_reasoning = staticmethod(reject_persistent_reasoning)
     _OFFICIAL_OPENAI_SUPPORTED_INPUT_CONTENT_TYPES = frozenset(
         {"input_text", "input_image", "input_audio", "input_file"}
     )
@@ -121,9 +123,10 @@ class OpenAIChatCompletionsModel(Model):
             return
 
         message = (
-            "Reusable prompts are only supported by the Responses API. "
-            "OpenAIChatCompletionsModel does not support `prompt`; use a Responses model "
-            "instead."
+            "Reusable prompts are not supported by OpenAIChatCompletionsModel. "
+            "OpenAI's Responses API also rejects `prompt` (`saved_prompts_deprecated`). "
+            "Remove `prompt` and render the instructions and input in code. "
+            "Preserve the message roles, model, tools and settings."
         )
         if self._strict_feature_validation:
             raise UserError(message)
@@ -328,7 +331,7 @@ class OpenAIChatCompletionsModel(Model):
                     requests=1,
                     input_tokens=response.usage.prompt_tokens or 0,
                     output_tokens=response.usage.completion_tokens or 0,
-                    total_tokens=response.usage.total_tokens or 0,
+                    total_tokens=ChatCmplHelpers.get_total_tokens(response.usage),
                     # BeforeValidator in Usage normalizes these from Chat Completions types
                     input_tokens_details=response.usage.prompt_tokens_details,  # type: ignore[arg-type]
                     output_tokens_details=response.usage.completion_tokens_details,  # type: ignore[arg-type]
@@ -664,6 +667,7 @@ class OpenAIChatCompletionsModel(Model):
         stream: bool = False,
         prompt: ResponsePromptParam | None = None,
     ) -> ChatCompletion | tuple[Response, AsyncStream[ChatCompletionChunk]]:
+        self._reject_persistent_reasoning(model_settings, input)
         self._handle_unsupported_prompt(prompt)
         self._handle_unsupported_reasoning_settings(model_settings)
         self._validate_official_openai_input_content_types(input)

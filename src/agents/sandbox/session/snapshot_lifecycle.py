@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -48,10 +50,19 @@ async def persist_snapshot(session: BaseSandboxSession) -> None:
 
 
 async def restore_snapshot_into_workspace_on_resume(session: BaseSandboxSession) -> None:
-    await session._clear_workspace_root_on_resume()
+    async with workspace_archive_on_resume(session) as workspace_archive:
+        await session.hydrate_workspace(workspace_archive)
+
+
+@asynccontextmanager
+async def workspace_archive_on_resume(
+    session: BaseSandboxSession, *, clear_workspace: bool = True
+) -> AsyncIterator[io.IOBase]:
+    if clear_workspace:
+        await session._clear_workspace_root_on_resume()
     workspace_archive = await session.state.snapshot.restore(dependencies=session.dependencies)
     try:
-        await session.hydrate_workspace(workspace_archive)
+        yield workspace_archive
     finally:
         _close_best_effort(workspace_archive)
 
@@ -193,14 +204,7 @@ async def clear_workspace_root_on_resume(session: BaseSandboxSession) -> None:
 
 
 def workspace_resume_mount_skip_relpaths(session: BaseSandboxSession) -> set[Path]:
-    root = session._workspace_root_path()
-    skip_rel_paths: set[Path] = set()
-    for _mount, mount_path in session.state.manifest.ephemeral_mount_targets():
-        try:
-            skip_rel_paths.add(mount_path.relative_to(root))
-        except ValueError:
-            continue
-    return skip_rel_paths
+    return session._mount_relpaths_within_workspace()
 
 
 async def clear_workspace_dir_on_resume_pruned(
@@ -218,12 +222,13 @@ async def clear_workspace_dir_on_resume_pruned(
         return
 
     for entry in entries:
-        child = Path(entry.path)
-        try:
-            child_rel = child.relative_to(root)
-        except ValueError:
-            await session._remove_workspace_entry_on_resume(child)
+        # UnixLocal lists canonical host paths even when the configured root uses an alias.
+        # Keep traversal in the same namespace as the manifest's mount exclusions.
+        name = Path(entry.path).name
+        if name in {"", ".", ".."}:
             continue
+        child = current_dir / name
+        child_rel = child.relative_to(root)
 
         if child_rel in skip_rel_paths:
             continue

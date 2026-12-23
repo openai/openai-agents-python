@@ -594,8 +594,11 @@ class _HttpSession:
     transport_error: str | None = None
     list_status: int | None = None
 
+    def is_current(self, current: _HttpSession | None) -> bool:
+        return self is current and not self.expired
+
     def check(self, current: _HttpSession | None) -> None:
-        if self is not current or self.expired:
+        if not self.is_current(current):
             raise UserError("The MCP session changed before the request could be sent.")
 
 
@@ -1656,7 +1659,8 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             nonlocal cursor
             while True:
                 if call_is_current is not None and (
-                    not call_is_current() or refresh_generation != self._tools_cache_generation
+                    not call_is_current()
+                    or (isolated is None and refresh_generation != self._tools_cache_generation)
                 ):
                     return "detached"
                 if self.max_list_pages is not None and len(seen_cursors) >= self.max_list_pages:
@@ -2957,12 +2961,18 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
     @asynccontextmanager
     async def _isolated_client_session(self, state: _HttpSession | None = None):
         read_timeout = _client_session_read_timeout(self.client_session_timeout_seconds)
-        streams = self._create_streams(state, isolated=True) if state is not None else None
+        # Select the streams before the client task starts. A concurrent disconnect must
+        # not make the default factory register an isolated session ID as the shared ID.
+        streams = (
+            self._create_streams(state, isolated=True)
+            if state is not None
+            else self.create_streams()
+        )
         async with self._client_session_context(read_timeout, streams=streams) as session:
             yield session
 
     def _stop_tool_retry(self, state: _HttpSession | None, error: Exception) -> bool:
-        if state is not None and (state.expired or state is not self._http_session):
+        if state is not None and not state.is_current(self._http_session):
             return True
         if isinstance(error, _IsolatedSessionRetryFailed) and error.expired:
             return True
@@ -3007,7 +3017,8 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         *,
         allow_isolated_retry: bool,
         retry: bool,
-    ) -> tuple[CallToolResult, bool]:
+        wait_for_backoff: Callable[[], Awaitable[None]],
+    ) -> CallToolResult:
         state = self._http_session
         request_task = _create_callback_task(
             self._call_tool_with_shared_session(
@@ -3020,10 +3031,16 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
             ),
         )
         try:
-            return await self._wait_for_tool_request(request_task), False
-        except _SharedSessionRequestNeedsIsolation:
+            return await self._wait_for_tool_request(request_task)
+        except _SharedSessionRequestNeedsIsolation as error:
+            # A plain MCP v2 error can be either a peer reply or a lost response.
+            # Keep isolated recovery for the latter, but honor backoff for the former.
+            wait_before_isolation = MCP_V2 and type(error.__cause__) is MCPError
             # Release the failed request before a retry can raise.
             del request_task
+
+        if wait_before_isolation:
+            await wait_for_backoff()
 
         invocation = _mcp_invocation_tool.get()
         check_listing = (invocation is not None and invocation.server is self) or (
@@ -3034,11 +3051,8 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         attempt = self._call_tool_on_isolated_session(
             state, tool_name, arguments, meta, isolated=isolated, check_listing=check_listing
         )
-        if isolated is not None and not MCP_V2:
-            # A v1 transport failure can cancel its owning task. Keep the caller
-            # outside that task so simultaneous external cancellation always wins.
-            return await self._wait_for_tool_request(_create_callback_task(attempt)), True
-        return await attempt, True
+        # Keep caller cancellation separate from errors reported while closing the client.
+        return await self._wait_for_tool_request(_create_callback_task(attempt))
 
     @staticmethod
     async def _wait_for_tool_request(request_task: asyncio.Task[CallToolResult]) -> CallToolResult:
@@ -3061,83 +3075,97 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
         isolated: _HttpSession | None,
         check_listing: bool,
     ) -> CallToolResult:
-        if state is not None:
-            state.check(self._http_session)
+        # A default retry can use a connection opened during backoff. Once setup
+        # starts, closing or replacing that connection revokes this attempt.
+        owner = self.session
+
+        def owner_is_current() -> bool:
+            return (
+                owner is not None
+                and owner is self.session
+                and not self._cleanup_lock.locked()
+                and (state is None or state.is_current(self._http_session))
+            )
+
+        def check_owner() -> None:
+            if not owner_is_current():
+                raise UserError("The MCP session changed before the request could be sent.")
+
         _raise_if_stopped()
         listing_tools = False
         exit_stack = AsyncExitStack()
         try:
+            check_owner()
             context = (
                 self._isolated_client_session(isolated)
                 if isolated is not None
                 else self._isolated_client_session()
             )
             session = await exit_stack.enter_async_context(context)
-            if state is not None:
-                state.check(self._http_session)
+            check_owner()
             tools = None
             if check_listing:
                 # Renewal and per-agent approval must check the same isolated listing.
                 assert isolated is not None
                 listing_tools = True
-                tools = await self._list_session_tools(session, isolated=isolated)
+                tools = await self._list_session_tools(
+                    session, call_is_current=owner_is_current, isolated=isolated
+                )
                 listing_tools = False
+                check_owner()
                 if state is not None:
-                    state.check(self._http_session)
                     self._check_renewed_tool(tool_name, arguments, tools)
-            result = await self._call_tool_with_session(
+            outcome: CallToolResult | BaseException = await self._call_tool_with_session(
                 session, tool_name, arguments, meta, retry=True, isolated_tools=tools
             )
         except BaseException as exc:
-            # Decide about replay only after teardown. A secondary close error must
-            # not replace an expired request or a rejected tool definition.
-            failure = exc
-            try:
-                await exit_stack.aclose()
-            except Exception as close_error:
-                if isolated is None:
-                    raise
-                # A page waiter may see only a disconnect when a response hook rejects discovery.
-                # The owner's failure must also be transient to allow another attempt.
-                if isinstance(exc, _ToolCallListError) and exc.retryable:
-                    failure = self._tool_call_list_error(close_error)
-                elif not MCP_V2 and isinstance(exc, asyncio.CancelledError):
-                    # A v1 POST failure can cancel its owning task before reporting the error.
-                    if listing_tools:
-                        failure = self._tool_call_list_error(close_error)
-                    elif self._extract_http_errors_from_exception(close_error):
-                        raise _IsolatedSessionRetryFailed(expired=isolated.expired) from close_error
-                    else:
-                        # Keep application exceptions out of the transport diagnostic.
-                        diagnostic = " (HTTP error 404)" if isolated.expired else ""
-                        self._raise_mapped_transport_error(
-                            UserError(f"Isolated MCP request failed{diagnostic}."), None
-                        )
-            if isinstance(failure, asyncio.CancelledError | _MCPToolDefinitionError):
-                raise
-            # A timed-out page can still receive a response while the transport closes.
-            # Only now is its HTTP status final, even if an application hook raised.
-            if isolated is not None and isinstance(failure, _ToolCallListError):
-                status = isolated.list_status
-                if status is not None and status >= 400:
-                    failure = _ToolCallListError(
-                        f"Failed to list tools on MCP server '{self._error_name}': "
-                        f"HTTP error {status}",
-                        retryable=status >= 500,
-                    )
-            raise _IsolatedSessionRetryFailed(
-                expired=isolated is not None and isolated.expired
-            ) from failure
+            outcome = exc
+
+        # Teardown can supply the actual transport failure. Decide whether the attempt
+        # can be retried only after the client closes and charge it exactly once.
         try:
             await exit_stack.aclose()
-        except Exception:
-            if self._approval_digest_for_call(tool_name) is None:
-                raise
-            # The approved call already completed. A cleanup error must not trigger another send.
-            _log_cleanup_transport_warning(
-                "Failed to close the isolated MCP session after the tool returned a result."
-            )
-        return result
+        except Exception as close_error:
+            if (
+                not isinstance(outcome, BaseException)
+                and self._approval_digest_for_call(tool_name) is not None
+            ):
+                _log_cleanup_transport_warning(
+                    "Failed to close the isolated MCP session after the tool returned a result."
+                )
+            elif isinstance(outcome, _ToolCallListError) and outcome.retryable:
+                # A page waiter may see only a disconnect when a response hook rejects discovery.
+                outcome = self._tool_call_list_error(close_error)
+            elif not MCP_V2 and isinstance(outcome, asyncio.CancelledError):
+                # A v1 POST failure can cancel its owning task before reporting the error.
+                if listing_tools:
+                    outcome = self._tool_call_list_error(close_error)
+                elif self._extract_http_errors_from_exception(close_error):
+                    outcome = close_error
+                else:
+                    # Keep application exceptions out of the transport diagnostic.
+                    diagnostic = (
+                        " (HTTP error 404)" if isolated is not None and isolated.expired else ""
+                    )
+                    outcome = UserError(f"Isolated MCP request failed{diagnostic}.")
+            elif isolated is None or not isinstance(outcome, BaseException):
+                outcome = close_error
+
+        if not isinstance(outcome, BaseException):
+            return outcome
+        if not isinstance(outcome, Exception) or isinstance(outcome, _MCPToolDefinitionError):
+            raise outcome
+        # A timed-out page can still receive a response while the transport closes.
+        if isolated is not None and isinstance(outcome, _ToolCallListError):
+            status = isolated.list_status
+            if status is not None and status >= 400:
+                outcome = _ToolCallListError(
+                    f"Failed to list tools on MCP server '{self._error_name}': HTTP error {status}",
+                    retryable=status >= 500,
+                )
+        raise _IsolatedSessionRetryFailed(
+            expired=not owner_is_current() or (isolated is not None and isolated.expired)
+        ) from outcome
 
     async def call_tool(
         self,
@@ -3159,11 +3187,16 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
             if state is None or not state.renewed:
                 self._validate_required_parameters(tool_name=tool_name, arguments=arguments)
             retries_used = 0
-            # `retries_used` measures the retry budget, not elapsed backoffs: it is
-            # deliberately not advanced while `max_retry_attempts` is -1, and a single
-            # isolated-session retry charges it twice. Count backoffs separately so the
-            # delay follows the configured schedule in both cases.
+            # Immediate transport recovery consumes a retry without a delay.
+            # Track backoffs separately, including when the retry budget is unlimited.
             backoffs_taken = 0
+
+            async def wait_for_backoff() -> None:
+                nonlocal backoffs_taken
+                backoff = self._retry_backoff_seconds(backoffs_taken)
+                backoffs_taken += 1
+                await asyncio.sleep(backoff)
+
             first_attempt = True
             while True:
                 if state is not None:
@@ -3176,16 +3209,14 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                     self.max_retry_attempts == -1 or retries_used < self.max_retry_attempts
                 )
                 try:
-                    result, used_isolated_retry = await self._call_tool_with_isolated_retry(
+                    return await self._call_tool_with_isolated_retry(
                         tool_name,
                         arguments,
                         meta,
                         allow_isolated_retry=allow_isolated_retry,
                         retry=not first_attempt,
+                        wait_for_backoff=wait_for_backoff,
                     )
-                    if used_isolated_retry and self.max_retry_attempts != -1:
-                        retries_used += 1
-                    return result
                 except _MCPToolDefinitionError:
                     raise
                 except Exception as error:
@@ -3206,13 +3237,11 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                             isinstance(error, _IsolatedSessionRetryFailed)
                             and error.__cause__ is not None
                         ):
-                            if isinstance(error.__cause__, _ToolCallListError):
+                            if isinstance(error.__cause__, UserError):
                                 self._raise_mapped_transport_error(error.__cause__, None)
                             raise error.__cause__ from error
                         raise
-                    backoff = self._retry_backoff_seconds(backoffs_taken)
-                    backoffs_taken += 1
-                    await asyncio.sleep(backoff)
+                    await wait_for_backoff()
                 first_attempt = False
         except mcp_compat.HTTP_STATUS_ERROR_TYPES as e:
             status_code = http_status_code(e)

@@ -17,6 +17,7 @@ import pytest
 from pydantic import Field, PrivateAttr
 
 import agents.extensions.sandbox.daytona.mounts as _daytona_mounts
+from agents import RunConfig, Runner, RunState, function_tool
 from agents.extensions.sandbox.daytona.mounts import (
     DaytonaCloudBucketMountStrategy,
     _assert_daytona_session,
@@ -25,10 +26,14 @@ from agents.extensions.sandbox.daytona.mounts import (
     _has_command,
     _pkg_install,
 )
-from agents.sandbox import Manifest, SandboxPathGrant
+from agents.sandbox import Manifest, SandboxAgent, SandboxPathGrant, SandboxRunConfig
+from agents.sandbox.capabilities import Capability, Skills
 from agents.sandbox.entries import (
     Dir,
+    File,
     InContainerMountStrategy,
+    LocalDir,
+    LocalFile,
     Mount,
     MountpointMountPattern,
     RcloneMountPattern,
@@ -44,9 +49,11 @@ from agents.sandbox.session.base_sandbox_session import (
     BaseSandboxSession,
 )
 from agents.sandbox.session.dependencies import Dependencies
-from agents.sandbox.snapshot import NoopSnapshot, SnapshotBase
+from agents.sandbox.snapshot import NoopSnapshot, RemoteSnapshot, SnapshotBase
 from agents.sandbox.types import ExecResult, ExposedPortEndpoint, User
+from agents.testing import ScriptedModel
 from tests._fake_workspace_paths import resolve_fake_workspace_path
+from tests.test_responses import get_final_output_message, get_function_tool_call
 from tests.utils.factories import TestSessionState
 
 
@@ -254,6 +261,7 @@ class _FakeDaytonaSandbox:
 
     async def stop(self) -> None:
         self.stop_calls += 1
+        self.state = "stopped"
 
     async def delete(self) -> None:
         self.delete_calls += 1
@@ -749,6 +757,32 @@ class TestDaytonaSandbox:
         assert result.stderr == b"hello stderr"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("reconnect", [True, False])
+    async def test_resume_activates_retained_mount_only_on_fresh_backend(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        reconnect: bool,
+    ) -> None:
+        daytona_module = _load_daytona_module(monkeypatch)
+        events: list[tuple[str, str]] = []
+        mount = _RecordingMount(ephemeral=False).bind_events(events)
+        async with daytona_module.DaytonaSandboxClient() as client:
+            session = await client.create(
+                manifest=Manifest(
+                    root="/workspace", entries={"nested": Dir(children={"data": mount})}
+                ),
+                options=daytona_module.DaytonaSandboxClientOptions(),
+            )
+            await session.start()
+            assert events == [("mount", "/workspace/nested/data")]
+            events.clear()
+            if not reconnect:
+                _FakeAsyncDaytona.get_error = RuntimeError("sandbox_not_found")
+            resumed = await client.resume(session.state)
+            await resumed.start()
+            assert events == ([] if reconnect else [("mount", "/workspace/nested/data")])
+
+    @pytest.mark.asyncio
     async def test_resume_reconnects_paused_sandbox_and_preserves_state(
         self,
         monkeypatch: pytest.MonkeyPatch,
@@ -820,6 +854,475 @@ class TestDaytonaSandbox:
         assert resumed.state.sandbox_id == "sandbox-123"
         assert resumed._inner._workspace_state_preserved_on_start() is False  # noqa: SLF001
         assert resumed._inner._system_state_preserved_on_start() is False  # noqa: SLF001
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            LocalFile(src=Path("sample.txt")),
+            Dir(children={"tree": LocalDir(src=Path("samples"))}),
+        ],
+        ids=["file", "nested-directory"],
+    )
+    async def test_saved_local_sources_require_fresh_create(
+        self, monkeypatch: pytest.MonkeyPatch, entry: LocalFile | Dir
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        manifest = Manifest(
+            entries={"input": entry}, extra_path_grants=(SandboxPathGrant(path="/data"),)
+        )
+        async with daytona.DaytonaSandboxClient() as client:
+            session = await client.create(
+                manifest=manifest, options=daytona.DaytonaSandboxClientOptions()
+            )
+            state = daytona.DaytonaSandboxSessionState.model_validate_json(
+                session.state.model_dump_json()
+            )
+            _FakeAsyncDaytona.create_calls.clear()
+            _FakeAsyncDaytona.get_error = RuntimeError("unavailable")
+            with pytest.raises(ValueError, match="trusted manifest") as error:
+                await client.resume(state)
+            assert "sample" not in str(error.value)
+            assert _FakeAsyncDaytona.create_calls == []
+
+            # Only the original live state retains the application's permission.
+            with (
+                patch.object(LocalFile, "apply", return_value=[]) as file_copy,
+                patch.object(LocalDir, "apply", return_value=[]) as dir_copy,
+            ):
+                resumed = await client.resume(session.state)
+                await resumed.start()
+                assert file_copy.await_count + dir_copy.await_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("restore", [False, True], ids=["reconnected", "snapshot"])
+    async def test_resume_keeps_persistent_files_without_reading_host(
+        self, monkeypatch: pytest.MonkeyPatch, restore: bool
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        async with daytona.DaytonaSandboxClient() as client:
+            session = await client.create(
+                manifest=Manifest(
+                    entries={
+                        "original": LocalFile(src=Path("sample.txt")),
+                        "empty": LocalDir(ephemeral=True),
+                        "inline": File(content=b"inline", ephemeral=True),
+                    }
+                ),
+                options=daytona.DaytonaSandboxClientOptions(),
+                snapshot=_RestorableSnapshot(id="snapshot") if restore else None,
+            )
+            session.state.workspace_root_ready = True
+            state = client.deserialize_session_state(client.serialize_session_state(session.state))
+            if restore:
+                state.sandbox_id = "original"
+                _FakeAsyncDaytona.get_error = RuntimeError("unavailable")
+            resumed = await client.resume(state)
+            # The provider fake has no archive transport. Keep the real startup selection.
+            hydrate = AsyncMock()
+            monkeypatch.setattr(resumed._inner, "hydrate_workspace", hydrate)
+            with patch.object(LocalFile, "apply", return_value=[]) as copy:
+                await resumed.start()
+                assert hydrate.await_count == int(restore)
+                backend = _FakeAsyncDaytona.current_sandbox
+                assert backend is not None
+                saved = client.serialize_session_state(resumed.state)
+                assert saved["sandbox_id"] == backend.id
+                assert saved["workspace_root_ready"] is True
+                assert any(data == b"inline" for data, _, _ in backend.fs.upload_file_calls)
+                with pytest.raises(ValueError, match="trusted manifest"):
+                    await resumed.apply_manifest()
+                copy.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unavailable_snapshot_rejects_full_manifest_at_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        async with daytona.DaytonaSandboxClient() as client:
+            session = await client.create(
+                manifest=Manifest(entries={"tree": LocalDir(src=Path("samples"))}),
+                snapshot=_RestorableSnapshot(id="snapshot"),
+                options=daytona.DaytonaSandboxClientOptions(),
+            )
+            state = client.deserialize_session_state(client.serialize_session_state(session.state))
+            _FakeAsyncDaytona.get_error = RuntimeError("unavailable")
+            config = SandboxRunConfig(client=client, session_state=state)
+            agent = SandboxAgent(name="worker", model=ScriptedModel(), capabilities=[])
+            with (
+                patch.object(_RestorableSnapshot, "restorable", return_value=False),
+                patch.object(_RestorableSnapshot, "persist") as persist,
+                patch.object(LocalDir, "apply", return_value=[]) as copy,
+            ):
+                with pytest.raises(ValueError, match="trusted manifest"):
+                    await Runner.run(agent, "go", run_config=RunConfig(sandbox=config))
+                copy.assert_not_awaited()
+                persist.assert_not_awaited()
+            backend = _FakeAsyncDaytona.current_sandbox
+            assert backend is not None
+            assert backend.delete_calls == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("create", [False, True], ids=["resume-replacement", "fresh-create"])
+    async def test_failed_root_setup_releases_owned_storage_and_backend(
+        self, monkeypatch: pytest.MonkeyPatch, create: bool
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        storage = AsyncMock()
+        storage.exists.return_value = True
+        storage.aclose.side_effect = RuntimeError("close failed")
+        dependencies = Dependencies().bind_factory("storage", lambda _: storage, owns_result=True)
+        async with daytona.DaytonaSandboxClient(dependencies=dependencies) as client:
+            state = daytona.DaytonaSandboxSessionState(
+                sandbox_id="original",
+                manifest=Manifest(entries={"tree": LocalDir(src=Path("samples"))}),
+                snapshot=RemoteSnapshot(id="snapshot", client_dependency_key="storage"),
+            )
+            saved = client.deserialize_session_state(client.serialize_session_state(state))
+            if create:
+                session = await client.create(
+                    manifest=saved.manifest,
+                    snapshot=saved.snapshot,
+                    options=daytona.DaytonaSandboxClientOptions(),
+                )
+            else:
+                _FakeAsyncDaytona.get_error = RuntimeError("temporarily unavailable")
+                session = await client.resume(saved)
+            backend = _FakeAsyncDaytona.current_sandbox
+            assert backend is not None
+            backend.process.next_result = _FakeExecResult(exit_code=2, result="mkdir failed")
+            with pytest.raises(daytona.WorkspaceStartError, match="mkdir failed"):
+                async with session:
+                    pytest.fail("The workspace root could not be created.")
+            storage.exists.assert_awaited_once_with("snapshot")
+            storage.download.assert_not_awaited()
+            storage.aclose.assert_awaited_once()
+            assert backend.delete_calls == 1
+            await session.aclose()
+            await client.delete(session)
+            storage.aclose.assert_awaited_once()
+            storage.upload.assert_not_awaited()
+            assert backend.delete_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_denied_replacement_preserves_original_for_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        storage = AsyncMock()
+        storage.exists.return_value = False
+        async with daytona.DaytonaSandboxClient(
+            dependencies=Dependencies().bind_value("storage", storage)
+        ) as client:
+            original = _FakeDaytonaSandbox(sandbox_id="original")
+            state = daytona.DaytonaSandboxSessionState(
+                sandbox_id=original.id,
+                workspace_root_ready=True,
+                manifest=Manifest(entries={"input": LocalFile(src=Path("sample.txt"))}),
+                snapshot=RemoteSnapshot(id="snapshot", client_dependency_key="storage"),
+            )
+            saved = client.deserialize_session_state(client.serialize_session_state(state))
+            _FakeAsyncDaytona.get_error = RuntimeError("temporarily unavailable")
+            with patch.object(LocalFile, "apply", return_value=[]) as copy:
+                with pytest.raises(ValueError, match="trusted manifest"):
+                    async with await client.resume(saved):
+                        pytest.fail("The replacement cannot be restored.")
+                replacement = _FakeAsyncDaytona.current_sandbox
+                assert replacement is not None and replacement.id != original.id
+                assert replacement.delete_calls == 1
+                assert saved.sandbox_id == original.id
+                assert saved.workspace_root_ready
+                _FakeAsyncDaytona.current_sandbox = original
+                _FakeAsyncDaytona.get_error = None
+                original.process.require_workspace_root_for_cd = True
+                resumed = await client.resume(saved)
+                await resumed.start()
+                assert _FakeAsyncDaytona.get_calls == [original.id, original.id]
+                assert resumed.state.sandbox_id == original.id
+                assert len(_FakeAsyncDaytona.create_calls) == 1
+                copy.assert_not_awaited()
+                storage.aclose.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("paused", [True, False])
+    async def test_failed_resume_restores_prior_backend_status(
+        self, monkeypatch: pytest.MonkeyPatch, paused: bool
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        async with daytona.DaytonaSandboxClient() as client:
+            session = await client.create(
+                manifest=Manifest(entries={"input": LocalFile(src=Path("sample.txt"))}),
+                options=daytona.DaytonaSandboxClientOptions(pause_on_exit=True),
+            )
+            backend = _FakeAsyncDaytona.current_sandbox
+            assert backend is not None
+            backend.state = "stopped" if paused else "started"
+            backend.process.require_workspace_root_for_cd = True
+            saved = client.deserialize_session_state(client.serialize_session_state(session.state))
+            resumed = await client.resume(saved)
+            with patch.object(LocalFile, "apply", return_value=[]) as copy:
+                with pytest.raises(ValueError, match="trusted manifest"):
+                    async with resumed:
+                        pytest.fail("The workspace cannot be rebuilt.")
+                assert backend.stop_calls == int(paused)
+                assert backend.state == ("stopped" if paused else "started")
+                assert backend.delete_calls == 0
+                backend.process.require_workspace_root_for_cd = False
+                await resumed.start()
+                assert backend.state == "started"
+                assert len(backend.start_calls) == 2 * int(paused)
+                await resumed.shutdown()
+                assert backend.stop_calls == int(paused) + 1
+                copy.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reconnect", [False, True], ids=["replacement", "reconnected"])
+    async def test_denied_context_entry_closes_snapshot_client(
+        self, monkeypatch: pytest.MonkeyPatch, reconnect: bool
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        clients: list[AsyncMock] = []
+
+        def open_storage(_: Dependencies) -> AsyncMock:
+            storage = AsyncMock()
+            storage.exists.return_value = False
+            if not clients:
+                storage.aclose.side_effect = asyncio.CancelledError
+            clients.append(storage)
+            return storage
+
+        dependencies = Dependencies().bind_factory("storage", open_storage, owns_result=True)
+        async with daytona.DaytonaSandboxClient(dependencies=dependencies) as client:
+            session = await client.create(
+                manifest=Manifest(entries={"original": LocalFile(src=Path("sample.txt"))}),
+                options=daytona.DaytonaSandboxClientOptions(pause_on_exit=True),
+                snapshot=RemoteSnapshot(id="snapshot", client_dependency_key="storage"),
+            )
+            state = client.deserialize_session_state(client.serialize_session_state(session.state))
+            if reconnect:
+                original = _FakeAsyncDaytona.current_sandbox
+                assert original is not None
+                original.process.require_workspace_root_for_cd = True
+            else:
+                _FakeAsyncDaytona.get_error = RuntimeError("unavailable")
+            resumed = await client.resume(state)
+            with patch.object(LocalFile, "apply", return_value=[]) as copy:
+                with pytest.raises(ValueError, match="trusted manifest"):
+                    async with resumed:
+                        pytest.fail("The workspace cannot be restored.")
+                assert len(clients) == 1
+                clients[0].aclose.assert_awaited_once()
+                if reconnect:
+                    with pytest.raises(ValueError, match="trusted manifest"):
+                        await resumed.start()
+                    assert len(clients) == 2
+                    clients[1].aclose.assert_awaited_once()
+                copy.assert_not_awaited()
+            backend = _FakeAsyncDaytona.current_sandbox
+            assert backend is not None
+            assert backend.delete_calls == (0 if reconnect else 1)
+            for storage in clients:
+                storage.upload.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_repeated_cancellation_during_failed_resume_waits_for_cleanup(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        # Suspend both releases to verify cancellation cannot interrupt either operation.
+        deleting = asyncio.Event()
+        closing = asyncio.Event()
+        release = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def delete_backend() -> None:
+            deleting.set()
+            await release.wait()
+            await original_delete()
+
+        async def close_storage() -> None:
+            closing.set()
+            await release.wait()
+            closed.set()
+
+        storage = AsyncMock()
+        storage.exists.return_value = False
+        storage.aclose.side_effect = close_storage
+        dependencies = Dependencies().bind_factory("storage", lambda _: storage, owns_result=True)
+        async with daytona.DaytonaSandboxClient(dependencies=dependencies) as client:
+            state = daytona.DaytonaSandboxSessionState(
+                sandbox_id="original",
+                manifest=Manifest(entries={"tree": LocalDir(src=Path("samples"))}),
+                snapshot=RemoteSnapshot(id="snapshot", client_dependency_key="storage"),
+            )
+            saved = client.deserialize_session_state(client.serialize_session_state(state))
+            _FakeAsyncDaytona.get_error = RuntimeError("unavailable")
+            resumed = await client.resume(saved)
+            backend = _FakeAsyncDaytona.current_sandbox
+            assert backend is not None
+            original_delete = backend.delete
+            monkeypatch.setattr(backend, "delete", delete_backend)
+            with patch.object(LocalDir, "apply", return_value=[]) as copy:
+                task = asyncio.create_task(resumed.start())
+                try:
+                    await asyncio.wait_for(closing.wait(), timeout=5)
+                    await asyncio.wait_for(deleting.wait(), timeout=5)
+                    for _ in range(2):
+                        task.cancel()
+                        delivered = asyncio.Event()
+                        asyncio.get_running_loop().call_soon(delivered.set)
+                        await delivered.wait()
+                        assert not task.done()
+                finally:
+                    release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert backend.delete_calls == 1
+                assert closed.is_set()
+                storage.aclose.assert_awaited_once()
+                copy.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("supplied", [False, True], ids=["reconnected", "caller-supplied"])
+    async def test_denied_rebuild_preserves_existing_backend_without_creating_root(
+        self, monkeypatch: pytest.MonkeyPatch, supplied: bool
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        async with daytona.DaytonaSandboxClient() as client:
+            session = await client.create(
+                manifest=Manifest(entries={"original": LocalFile(src=Path("sample.txt"))}),
+                options=daytona.DaytonaSandboxClientOptions(pause_on_exit=True),
+            )
+            state = client.deserialize_session_state(client.serialize_session_state(session.state))
+            backend = _FakeAsyncDaytona.current_sandbox
+            assert backend is not None
+            backend.process.require_workspace_root_for_cd = True
+            resumed = (
+                daytona.DaytonaSandboxSession.from_state(state, sandbox=backend)
+                if supplied
+                else await client.resume(state)
+            )
+            with patch.object(LocalFile, "apply", return_value=[]) as copy:
+                for _ in range(2):
+                    with pytest.raises(ValueError, match="trusted manifest"):
+                        await resumed.start()
+                    assert not state.workspace_root_ready
+                    assert not backend.process.workspace_roots
+                    assert backend.delete_calls == 0
+                copy.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_injected_resume_validates_only_changed_entries(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+
+        class Update(Capability):
+            def process_manifest(self, manifest: Manifest) -> Manifest:
+                if self.type == "inline":
+                    manifest.entries["note"] = File(content=b"note")
+                elif self.type == "duplicate":
+                    manifest.entries["other"] = manifest.entries["original"].model_copy(deep=True)
+                else:
+                    manifest.entries["original"].description = "Updated"
+                return manifest
+
+        async with daytona.DaytonaSandboxClient() as client:
+            session = await client.create(
+                manifest=Manifest(entries={"original": LocalDir(src=Path("skills"))}),
+                options=daytona.DaytonaSandboxClientOptions(),
+            )
+            session.state.workspace_root_ready = True
+            state = client.deserialize_session_state(client.serialize_session_state(session.state))
+            resumed = await client.resume(state)
+            config = RunConfig(sandbox=SandboxRunConfig(session=resumed))
+            agent = SandboxAgent(
+                name="worker",
+                capabilities=[Update(type="inline"), Skills(from_=LocalDir(src=Path("skills")))],
+                model=ScriptedModel([[get_final_output_message("done")]]),
+            )
+            with patch.object(LocalDir, "apply", return_value=[]) as copy:
+                await resumed.start()
+                await Runner.run(agent, "go", run_config=config)
+                copy.assert_awaited_once()
+                assert "note" in resumed.state.manifest.entries
+                for change in ("metadata", "duplicate"):
+                    agent.capabilities = [Update(type=change)]
+                    with pytest.raises(ValueError, match="trusted manifest"):
+                        await Runner.run(agent, "go", run_config=config)
+                    assert resumed.state.manifest.entries["original"].description is None
+                    assert "other" not in resumed.state.manifest.entries
+                    copy.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_supplied_backend_rejects_saved_ephemeral_input_before_restore(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+        backend = _FakeDaytonaSandbox()
+        state = daytona.DaytonaSandboxSessionState(
+            sandbox_id=backend.id,
+            manifest=Manifest(
+                entries={
+                    "temp": Dir(
+                        ephemeral=True, children={"input": LocalFile(src=Path("sample.txt"))}
+                    )
+                }
+            ),
+            snapshot=RemoteSnapshot(id="snapshot", client_dependency_key="storage"),
+        )
+        restored = daytona.DaytonaSandboxSessionState.model_validate_json(state.model_dump_json())
+        session = daytona.DaytonaSandboxSession.from_state(restored, sandbox=backend)
+        storage = AsyncMock()
+        storage.exists.return_value = True
+        factory = MagicMock(return_value=storage)
+        session.set_dependencies(Dependencies().bind_factory("storage", factory, owns_result=True))
+        with patch.object(LocalFile, "apply", return_value=[]) as copy:
+            with pytest.raises(ValueError, match="trusted manifest"):
+                async with session:
+                    pytest.fail("The ephemeral input cannot be reapplied.")
+            copy.assert_not_awaited()
+        factory.assert_not_called()
+        assert backend.process.exec_calls == []
+        assert backend.process.execute_session_command_calls == []
+        assert backend.delete_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_runner_rechecks_ephemeral_sources_after_serialization(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        daytona = _load_daytona_module(monkeypatch)
+
+        @function_tool(needs_approval=True)
+        def confirm() -> str:
+            return "ok"
+
+        model = ScriptedModel([[get_function_tool_call("confirm", "{}")]])
+        agent = SandboxAgent(name="worker", model=model, capabilities=[], tools=[confirm])
+        manifest = Manifest(
+            entries={
+                "temp": Dir(ephemeral=True, children={"input": LocalFile(src=Path("sample.txt"))})
+            }
+        )
+        async with daytona.DaytonaSandboxClient() as client:
+            config = SandboxRunConfig(
+                client=client,
+                manifest=manifest,
+                options=daytona.DaytonaSandboxClientOptions(),
+                snapshot=NoopSnapshot(id="empty"),
+            )
+            with patch.object(LocalFile, "apply", return_value=[]) as copy:
+                result = await Runner.run(agent, "go", run_config=RunConfig(sandbox=config))
+                copy.assert_awaited_once()
+                state = await RunState.from_json(agent, result.to_state().to_json())
+                state.approve(state.get_interruptions()[0])
+                _FakeAsyncDaytona.get_calls.clear()
+                with pytest.raises(ValueError, match="trusted manifest"):
+                    await Runner.run(
+                        agent, state, run_config=RunConfig(sandbox=SandboxRunConfig(client=client))
+                    )
+                assert _FakeAsyncDaytona.get_calls == []
+                copy.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_preserved_start_rehydrates_when_snapshot_gate_requests_restore(
