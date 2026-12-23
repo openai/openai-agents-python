@@ -242,6 +242,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         retrieval default exposes fewer items to the compaction request. A finite
         max_rollback_items budget checks the complete rollback history before loading
         candidates, including forced calls. Overflow leaves history unchanged.
+        Encrypted history reads can raise RuntimeError if they exhaust max_scan_items.
+        After retrieval, the whole-history replacement check raises ValueError if it
+        cannot verify all encrypted records within the scan budget.
         For AdvancedSQLiteSession, supply a response_id on each call that needs
         previous_response_id mode. A stored ID may belong to another branch.
         """
@@ -344,11 +347,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             # Pin manual input and replacement to the same branch across the API await.
             if read_snapshot is None:
                 return
-            limit = (
-                _ALL_SESSION_ITEMS_LIMIT
-                if self.max_rollback_items is None
-                else self.max_rollback_items + 1
-            )
+            limit = self._rollback_read_limit()
             snapshot = await read_snapshot(limit)
             if snapshot is None:
                 raise ValueError("Cannot safely compact incomplete branch history")
@@ -409,6 +408,21 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 resolved_mode,
             )
             return
+
+        if not is_automatic and snapshot is None:
+            # The policy view can omit encrypted rows even with no retrieval limit.
+            # Check coverage separately without expanding the input sent to the API.
+            reader = read_items
+            if reader is None:
+                reader = getattr(self.underlying_session, "_read_compaction_items", None)
+            if reader is not None:
+                limit = self._rollback_read_limit()
+                _, complete = await reader(limit)
+                if not complete:
+                    raise ValueError(
+                        "Cannot safely replace encrypted history. Check the encryption key "
+                        "and max_scan_items. History was retained."
+                    )
 
         suffix_start = 0
         if is_automatic:
@@ -686,12 +700,15 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 self._tail_id = tail.row_id
             return items, self._mutation_generation
 
-    async def _get_all_underlying_session_items(self) -> list[TResponseInputItem]:
-        limit = (
+    def _rollback_read_limit(self) -> int:
+        return (
             _ALL_SESSION_ITEMS_LIMIT
             if self.max_rollback_items is None
             else self.max_rollback_items + 1
         )
+
+    async def _get_all_underlying_session_items(self) -> list[TResponseInputItem]:
+        limit = self._rollback_read_limit()
         items = await self.underlying_session.get_items(limit=limit)
         if self.max_rollback_items is not None and len(items) > self.max_rollback_items:
             raise ValueError("Compaction history exceeds max_rollback_items; history was retained")

@@ -1997,3 +1997,64 @@ async def test_runner_with_session_settings_override(encryption_key: str):
     assert len(history_items) == 2
 
     underlying.close()
+
+
+@pytest.mark.parametrize("outer", [False, True], ids=["inner-encryption", "outer-encryption"])
+async def test_manual_compaction_preserves_history_under_another_key(
+    encryption_key: str, outer: bool
+) -> None:
+    with closing(SQLiteSession("mixed", session_settings=SessionSettings(limit=1))) as store:
+        original = EncryptedSession("mixed", store, encryption_key)
+        history: list[TResponseInputItem] = [{"role": "user", "content": "previous turn"}]
+        await original.add_items(history)
+        client = MagicMock()
+        client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+        session: Any
+        if outer:
+            compact = OpenAIResponsesCompactionSession("mixed", store, client=client)
+            session = EncryptedSession("mixed", compact, "changed-key")
+        else:
+            encrypted = EncryptedSession("mixed", store, "changed-key")
+            session = OpenAIResponsesCompactionSession("mixed", encrypted, client=client)
+        await session.add_items([{"role": "user", "content": "new turn"}])
+        before = await store.get_items(limit=10)
+
+        with pytest.raises(ValueError, match="encrypted history"):
+            await session.run_compaction({"force": True, "compaction_mode": "input"})
+
+        client.responses.compact.assert_not_awaited()
+        assert await store.get_items(limit=10) == before
+        assert await original.get_items() == history
+
+
+async def test_manual_compaction_respects_encrypted_scan_budget() -> None:
+    with closing(SQLiteSession("budget")) as store:
+        client = MagicMock()
+        client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+        compact = OpenAIResponsesCompactionSession("budget", store, client=client)
+        session = EncryptedSession("budget", compact, "synthetic-key", max_scan_items=2)
+        turns: list[TResponseInputItem] = [
+            {"role": "user", "content": f"turn {i}"} for i in range(3)
+        ]
+        await session.add_items(turns)
+        before = await store.get_items(limit=10)
+
+        with pytest.raises(RuntimeError, match="max_scan_items"):
+            await session.run_compaction({"force": True})
+        client.responses.compact.assert_not_awaited()
+        assert await store.get_items(limit=10) == before
+
+        # A limited read can succeed even when a complete replacement is unsafe.
+        session.session_settings = SessionSettings(limit=1)
+        with pytest.raises(ValueError, match="encrypted history"):
+            await session.run_compaction({"force": True})
+
+        client.responses.compact.assert_not_awaited()
+        assert await store.get_items(limit=10) == before
+
+        # A complete scan authorizes replacement without expanding the request window.
+        session.max_scan_items = 4
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_awaited_once()
+        assert client.responses.compact.call_args.kwargs["input"] == turns[-1:]
+        assert await store.get_items(limit=10) == []

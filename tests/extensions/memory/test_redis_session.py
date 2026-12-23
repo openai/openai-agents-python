@@ -3730,3 +3730,45 @@ async def test_redis_compaction_preserves_encryption_wrapper(encryption_outermos
     finally:
         await backend.clear_session()
         await backend.close()
+
+
+@pytest.mark.parametrize("outer", [False, True], ids=["inner-encryption", "outer-encryption"])
+async def test_redis_automatic_compaction_retains_unverified_history(outer: bool) -> None:
+    pytest.importorskip("cryptography")
+    from types import SimpleNamespace
+
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+    from agents.memory import OpenAIResponsesCompactionSession
+
+    backend = await _create_test_session()
+    original = EncryptedSession(backend.session_id, backend, "original-key")
+    compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+    client = cast(Any, SimpleNamespace(responses=SimpleNamespace(compact=compact)))
+    session: Any
+    if outer:
+        wrapped = OpenAIResponsesCompactionSession(
+            backend.session_id, backend, client=client, should_trigger_compaction=lambda _: True
+        )
+        session = EncryptedSession(backend.session_id, wrapped, "changed-key")
+    else:
+        encrypted = EncryptedSession(backend.session_id, backend, "changed-key")
+        session = OpenAIResponsesCompactionSession(
+            backend.session_id, encrypted, client=client, should_trigger_compaction=lambda _: True
+        )
+    try:
+        history: list[TResponseInputItem] = [{"role": "user", "content": "previous turn"}]
+        await original.add_items(history)
+        before = await backend.get_items()
+        model = ScriptedModel([[get_text_message("done")]])
+        result = await Runner.run(Agent(name="worker", model=model), "continue", session=session)
+
+        compact.assert_not_awaited()
+        assert (await backend.get_items())[:1] == before
+        assert await original.get_items() == history
+        assert await session.get_items() == [
+            {"role": "user", "content": "continue"},
+            result.new_items[-1].to_input_item(),
+        ]
+    finally:
+        await backend.clear_session()
+        await backend.close()

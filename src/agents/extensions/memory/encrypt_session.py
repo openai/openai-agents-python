@@ -36,6 +36,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+from collections.abc import Callable
 from typing import Any, Literal, TypeGuard, cast
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -241,20 +242,7 @@ class EncryptedSession(SessionABC):
         reader = getattr(backend, "_get_compaction_snapshot", None)
         if reader is None:
             return None
-        # Authenticate timestamps before authorizing deletion; InvalidToken alone
-        # can also mean a wrong key, corruption or a future timestamp.
-        expired_before = int(time.time()) - self.ttl
-        cipher = self.cipher
-
-        def is_expired(item: TResponseInputItem) -> bool:
-            # Preserve the string timestamp check's ASCII-only pruning boundary.
-            if not _is_encrypted_envelope(item) or not item["payload"].isascii():
-                return False
-            try:
-                return cipher.extract_timestamp(item["payload"]) < expired_before
-            except (InvalidToken, TypeError):
-                return False
-
+        is_expired = self._compaction_expiry_check()
         if self.max_scan_items is not None and isinstance(
             getattr(backend, "_compaction_scope", None), tuple
         ):
@@ -287,6 +275,22 @@ class EncryptedSession(SessionABC):
             items, raw.complete and retained_boundary == 0, replace_suffix, tail_id=raw.tail_id
         )
 
+    def _compaction_expiry_check(self) -> Callable[[TResponseInputItem], bool]:
+        # A failed decryption alone cannot distinguish expiry from a different key.
+        expired_before = int(time.time()) - self.ttl
+        cipher = self.cipher
+
+        def is_expired(item: TResponseInputItem) -> bool:
+            # Preserve the string timestamp check's ASCII-only pruning boundary.
+            if not _is_encrypted_envelope(item) or not item["payload"].isascii():
+                return False
+            try:
+                return cipher.extract_timestamp(item["payload"]) < expired_before
+            except (InvalidToken, TypeError):
+                return False
+
+        return is_expired
+
     async def _read_compaction_items(
         self, limit: int | None, *, wrapper: RunContextWrapper[Any] | None = None
     ) -> tuple[list[TResponseInputItem], bool]:
@@ -303,6 +307,8 @@ class EncryptedSession(SessionABC):
         # Consume it before I/O; current raw completeness and plaintext visibility
         # still decide whether compaction can replace the stored history.
         raw_limit = limit + self._compaction_read_overhead
+        if self.max_scan_items is not None:
+            raw_limit = min(raw_limit, self.max_scan_items)
         self._compaction_read_overhead = 0
         items = cast(
             list[TResponseInputItem],
@@ -314,7 +320,16 @@ class EncryptedSession(SessionABC):
         )
         if len(items) >= raw_limit:
             return [], False
-        return self._unwrap_valid_items(items), True
+        # Whole-history replacement must account for every omitted envelope.
+        is_expired = self._compaction_expiry_check()
+        visible: list[TResponseInputItem] = []
+        for encrypted_item in items:
+            item = self._unwrap(encrypted_item)
+            if item is not None:
+                visible.append(item)
+            elif not is_expired(encrypted_item):
+                return [], False
+        return visible, True
 
     @property
     def session_settings(self) -> SessionSettings | None:
