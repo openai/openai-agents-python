@@ -56,7 +56,7 @@ from .._tool_invocation import (
     tool_invocation_identity_and_scope,
     tool_output_identity,
 )
-from ..agent import Agent, ToolsToFinalOutputResult
+from ..agent import Agent, AgentBase, ToolsToFinalOutputResult
 from ..agent_output import AgentOutputSchemaBase
 from ..agent_tool_state import (
     _interruptions_for_checkpoint,
@@ -114,7 +114,7 @@ from ..models import _persistent_reasoning
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
-from ..run_state import RunState, _NestedApprovalOwner
+from ..run_state import RunState, _NestedApprovalOwner, _tool_results_may_end_run
 from ..tool import (
     ApplyPatchTool,
     CodeInterpreterTool,
@@ -153,10 +153,11 @@ from .error_handlers import (
     resolve_run_error_handler_result,
     validate_handler_final_output,
 )
-from .guardrails import input_guardrail_rejection
+from .guardrails import input_guardrail_rejection, validate_provider_item, validate_provider_output
 from .items import (
     REJECTION_MESSAGE,
     NestedHistoryOwnedItem,
+    _bind_handoff_search_occurrences,
     apply_patch_rejection_item,
     drop_orphan_function_calls,
     extract_mcp_request_id_from_run,
@@ -574,6 +575,17 @@ def _mark_handoff_guardrails_pending(
         state._handoff_guardrails_pending = True
 
 
+def _check_selected_handoff(
+    handoffs: Sequence[ToolRunHandoff], run_config: RunConfig
+) -> AgentBase[Any] | None:
+    """Check a known destination before sibling actions and again before transfer."""
+    ref = handoffs[0].handoff._agent_ref if handoffs else None
+    target = ref() if ref is not None else None
+    if isinstance(target, Agent):
+        validate_tool_settings(target, run_config)
+    return target
+
+
 async def execute_handoffs(
     *,
     public_agent: Agent[TContext],
@@ -590,6 +602,7 @@ async def execute_handoffs(
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
     tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None = None,
     handoff_output_committer: Callable[[HandoffOutputItem, Agent[Any]], None] | None = None,
+    is_resumed: bool = False,
     run_state: RunState[Any] | None = None,
 ) -> SingleStepResult:
     """Execute a handoff and prepare the next turn for the new agent."""
@@ -629,12 +642,9 @@ async def execute_handoffs(
     actual_handoff = run_handoffs[0]
     with handoff_span(from_agent=public_agent.name) as span_handoff:
         handoff = actual_handoff.handoff
-        if handoff._agent_ref is not None:
-            target_agent = handoff._agent_ref()
-            if target_agent is not None:
-                if isinstance(target_agent, Agent):
-                    validate_tool_settings(target_agent, run_config)
-                register_agent_tool_configuration(target_agent)
+        target_agent = _check_selected_handoff(run_handoffs, run_config)
+        if target_agent is not None:
+            register_agent_tool_configuration(target_agent)
         with context_wrapper._mark_tool_invocation_executed(
             actual_handoff.tool_call,
             invocation_role="handoff",
@@ -750,6 +760,14 @@ async def execute_handoffs(
         nested_history_owned_items: list[NestedHistoryOwnedItem] | None = None
         if input_filter is not None or should_nest_history:
             _raise_if_stopped()
+            if is_resumed and input_filter is not None:
+                # Isolate checkpointed searches only when the transfer reaches the filter.
+                # A handled invocation failure needs the original items to order tool outputs.
+                for index, item in enumerate(pre_step_items):
+                    if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem)):
+                        filtered_item = copy(item)
+                        filtered_item.raw_item = deepcopy(item.raw_item)
+                        pre_step_items[index] = filtered_item
             handoff_input_data = HandoffInputData(
                 input_history=tuple(original_input)
                 if isinstance(original_input, list)
@@ -1184,6 +1202,10 @@ async def execute_tools_and_side_effects(
     )
     approval_items_by_call_id = index_approval_items_by_call_id(pre_step_items)
 
+    # Response hooks can change a child's settings before approval policies run.
+    if processed_response.has_tools_or_approvals_to_run():
+        validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
+    _check_selected_handoff(processed_response.handoffs, run_config)
     plan = _build_plan_for_fresh_turn(
         processed_response=processed_response,
         agent=public_agent,
@@ -1352,6 +1374,9 @@ async def execute_tools_and_side_effects(
             requests=plan.mcp_requests_with_callback,
             context_wrapper=context_wrapper,
             append_item=append_answer,
+            validate_settings=lambda: validate_tool_settings(
+                public_agent, run_config, bindings.model_settings_overrides
+            ),
         )
         _register_tool_call_items(context_wrapper, new_step_items)
 
@@ -1643,6 +1668,15 @@ async def resolve_interrupted_turn(
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     """Continue an approval or finish processing a response accepted by the server."""
+    # A saved approval can resume without reclassifying the original response.
+    for index, item in enumerate(processed_response.new_items):
+        if isinstance(item, ProviderItem):
+            validate_provider_item(
+                cast(TResponseInputItem, item.raw_item),
+                processed_response.new_items[index - 1].raw_item if index else None,
+                new_response._updated_effort,
+            )
+
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
     output_index = _build_tool_output_index(original_pre_step_items)
@@ -2234,18 +2268,7 @@ async def resolve_interrupted_turn(
         )
 
     queued_call_id_counts: dict[str, int] = {}
-    queued_call_items = [
-        *(run.tool_call for run in processed_response.functions),
-        *(run.tool_call for run in processed_response.handoffs),
-        *(run.tool_call for run in processed_response.computer_actions),
-        *(run.tool_call for run in processed_response.custom_tool_calls),
-        *(run.tool_call for run in processed_response.local_shell_calls),
-        *(run.tool_call for run in processed_response.shell_calls),
-        *(run.tool_call for run in processed_response.apply_patch_calls),
-        *(run.request_item for run in processed_response.mcp_approval_requests),
-        *(run.tool_call for run in processed_response.function_tools_not_found),
-    ]
-    for queued_call_item in queued_call_items:
+    for queued_call_item in processed_response._queued_calls():
         queued_call_id = extract_tool_call_id(queued_call_item)
         if queued_call_id is not None:
             queued_call_id_counts[queued_call_id] = queued_call_id_counts.get(queued_call_id, 0) + 1
@@ -3143,6 +3166,30 @@ async def resolve_interrupted_turn(
             invocation_role="handoff",
         )
     _validate_unresolved_function_calls(context_wrapper, missing_function_tools)
+
+    pending_handoffs = [
+        handoff
+        for handoff in reconciled_handoffs
+        if not handoff.tool_call.call_id
+        or handoff.tool_call.call_id not in executed_handoff_call_ids
+    ]
+    _check_selected_handoff(pending_handoffs, run_config)
+
+    # Older checkpoints can lose a handoff during live tool resolution without an
+    # invocation binding error. Protect staged input before executing a terminal tool.
+    if (
+        run_state is not None
+        and run_state._pending_input
+        and not pending_handoffs
+        and selectable_function_runs
+        and any(isinstance(item, HandoffCallItem) for item in processed_response.new_items)
+        and _tool_results_may_end_run(public_agent, selectable_function_runs)
+    ):
+        raise UserError(
+            "Cannot resume with pending input because the handoff is no longer available "
+            "and a tool result may end the run. Restore the handoff or clear the pending input."
+        )
+
     function_tool_runs = await _select_function_tool_runs_for_resume(
         selectable_function_runs,
         approval_items_by_call_id=function_approval_items_by_call_id,
@@ -3471,6 +3518,9 @@ async def resolve_interrupted_turn(
         requests=requests,
         context_wrapper=context_wrapper,
         append_item=append_if_new,
+        validate_settings=lambda: validate_tool_settings(
+            public_agent, run_config, bindings.model_settings_overrides
+        ),
     )
     _checkpoint_new_items()
     (
@@ -3519,14 +3569,10 @@ async def resolve_interrupted_turn(
             )
         ]
 
-    pending_handoffs = [
-        handoff
-        for handoff in processed_response.handoffs
-        if not handoff.tool_call.call_id
-        or handoff.tool_call.call_id not in executed_handoff_call_ids
-    ]
-
     if pending_handoffs:
+        _bind_handoff_search_occurrences(
+            response_boundary.items, original_pre_step_items, response_boundary.generated_start
+        )
 
         def _commit_handoff_output(
             _handoff_output: HandoffOutputItem,
@@ -3553,6 +3599,7 @@ async def resolve_interrupted_turn(
                 tool_input_guardrail_results=tool_input_guardrail_results,
                 tool_output_guardrail_results=tool_output_guardrail_results,
                 handoff_output_committer=_commit_handoff_output,
+                is_resumed=True,
                 run_state=run_state,
             )
         )
@@ -4509,6 +4556,8 @@ async def get_single_step_result_from_response(
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     item_agent = bindings.public_agent
+    # Even a classification error can invoke a response hook.
+    validate_provider_output(new_response)
     try:
         processed_response = process_model_response(
             agent=item_agent,

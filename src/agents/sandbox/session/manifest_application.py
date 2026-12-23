@@ -99,8 +99,11 @@ class ManifestApplier:
     ) -> None:
         manifest_rel = Manifest._coerce_rel_path(rel_dest)
         Manifest._validate_rel_path(manifest_rel)
-        if artifact.ephemeral:
-            out.append((manifest_rel, self._prune_to_ephemeral(artifact)))
+        if artifact.ephemeral or isinstance(artifact, Mount):
+            # Ephemeral directories are reapplied in full, including their durable children.
+            if isinstance(artifact, Dir):
+                artifact = artifact.model_copy(deep=True)
+            out.append((manifest_rel, artifact))
             return
         if isinstance(artifact, Dir):
             for child_name, child_artifact in artifact.children.items():
@@ -109,24 +112,6 @@ class ManifestApplier:
                     artifact=child_artifact,
                     out=out,
                 )
-
-    def _prune_to_ephemeral(self, artifact: BaseEntry) -> BaseEntry:
-        if not isinstance(artifact, Dir):
-            return artifact
-        if artifact.ephemeral:
-            return artifact.model_copy(deep=True)
-
-        pruned_children: dict[str | Path, BaseEntry] = {}
-        for child_name, child_artifact in artifact.children.items():
-            if child_artifact.ephemeral:
-                pruned_children[child_name] = self._prune_to_ephemeral(child_artifact)
-                continue
-            if isinstance(child_artifact, Dir):
-                nested = self._prune_to_ephemeral(child_artifact)
-                if isinstance(nested, Dir) and nested.children:
-                    pruned_children[child_name] = nested
-
-        return artifact.model_copy(update={"children": pruned_children}, deep=True)
 
     @staticmethod
     def _paths_overlap(left: Path, right: Path) -> bool:

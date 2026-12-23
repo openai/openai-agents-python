@@ -1,8 +1,12 @@
+from unittest.mock import AsyncMock
+
 import pytest
 
 from agents.sandbox.files import EntryKind
-from agents.sandbox.types import FileMode
+from agents.sandbox.manifest import Manifest
+from agents.sandbox.types import ExecResult, FileMode
 from agents.sandbox.util.parse_utils import parse_ls_la
+from tests.sandbox._runtime_fakes import _FakeSession
 
 
 def test_parse_ls_la_preserves_absolute_file_paths() -> None:
@@ -147,3 +151,30 @@ def test_parse_ls_la_rejects_special_permission_bits_in_wrong_position(
 
     with pytest.raises(ValueError, match="invalid exec flag"):
         parse_ls_la(output, base="/")
+
+
+@pytest.mark.asyncio
+async def test_base_ls_preserves_filename_whitespace(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Supply provider output directly so the host locale cannot change the listing.
+    output = (
+        b"-rw-r--r-- 1 root root 1 Jan  1 00:00 lead\n"
+        b"-rw-r--r-- 1 root root 2 Jan  1 00:00  lead\n"
+        b"-rw-r--r-- 1 root root 3 Jan  1  2025   \n"
+        b"lrwxrwxrwx 1 root root 4 Jan  1 00:00 \tlink -> lead\n"
+        b"lrwxrwxrwx 1 root root 4 Jan  1 00:00  -> link -> lead\n"
+        b"crw-rw-rw- 1 root root 1, 3 Jan  1 00:00  null\n"
+    )
+    session = _FakeSession(Manifest(root="/workspace"))
+    result = ExecResult(stdout=output, stderr=b"", exit_code=0)
+    monkeypatch.setattr(session, "exec", AsyncMock(return_value=result))
+
+    entries = await session.ls("/workspace")
+
+    assert [(entry.path, entry.size) for entry in entries] == [
+        ("/workspace/lead", 1),
+        ("/workspace/ lead", 2),
+        ("/workspace/  ", 3),
+        ("/workspace/\tlink", 4),
+        ("/workspace/ -> link", 4),
+        ("/workspace/ null", 0),
+    ]

@@ -44,31 +44,34 @@ _NESTED_RESOURCE_REF_ERROR = (
     "JSON schema contains a reference owned by or crossing a nested `$id` resource that cannot "
     "be resolved against the document root."
 )
+_ROOT_REF_ERROR = "A recursive reference to the root must descend into a property or array item."
 
 _SCHEMA_DEPTH_ERROR = (
     "JSON schema is too deeply nested to process safely. Simplify or flatten the schema."
 )
 
 
-def _validate_json_schema_depth(schema: object) -> None:
-    """Reject container nesting that is unsafe for recursive schema processing."""
+def _validate_json_schema_depth(schema: object, *, copy_budget: _NodeBudget | None = None) -> None:
+    """Check nesting and charge for every entry before copying an inlined schema."""
     stack: list[tuple[object, int]] = [(schema, 1)]
     while stack:
         value, depth = stack.pop()
         if depth > _MAX_SCHEMA_DEPTH:
             raise UserError(_SCHEMA_DEPTH_ERROR)
 
-        if isinstance(value, dict):
-            stack.extend(
-                (child, depth + 1) for child in value.values() if isinstance(child, dict | list)
-            )
-        elif isinstance(value, list):
-            stack.extend((child, depth + 1) for child in value if isinstance(child, dict | list))
+        if isinstance(value, dict | list):
+            if copy_budget is not None:
+                # Include scalar metadata such as examples that normalization never visits.
+                copy_budget.spend(len(value))
+            children = value.values() if isinstance(value, dict) else value
+            stack.extend((child, depth + 1) for child in children if isinstance(child, dict | list))
 
 
-def _copy_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
+def _copy_json_schema(
+    schema: dict[str, Any], *, copy_budget: _NodeBudget | None = None
+) -> dict[str, Any]:
     """Copy a JSON schema only after verifying recursive copying is safe."""
-    _validate_json_schema_depth(schema)
+    _validate_json_schema_depth(schema, copy_budget=copy_budget)
     return copy.deepcopy(schema)
 
 
@@ -105,8 +108,8 @@ class _NodeBudget:
         self.retained_refs: set[str] = set()
         self.has_recursive_ref = False
 
-    def spend(self) -> None:
-        self.remaining -= 1
+    def spend(self, count: int = 1) -> None:
+        self.remaining -= count
         if self.remaining < 0:
             raise UserError(
                 "JSON schema is too large to convert to a strict schema. This can happen when a "
@@ -178,21 +181,25 @@ def _ensure_strict_json_schema(
     return result
 
 
+def _is_stable_schema_path(path: tuple[str, ...]) -> bool:
+    """Return whether the normalizer visits this target without moving it."""
+    keys = iter(path)
+    for key in keys:
+        if key in ("$defs", "definitions", "properties"):
+            if next(keys, None) is None:
+                return False
+        elif key != "items":
+            return False
+    return True
+
+
 def _check_retained_ref(root: dict[str, object], ref: str) -> None:
-    """Allow only paths whose targets the normalizer visits without moving them."""
-    if ref == "#":
-        return
     try:
-        keys = iter(_parse_ref_path(ref))
-        for key in keys:
-            if key in ("$defs", "definitions", "properties"):
-                next(keys)
-            elif key != "items":
-                break
-        else:
+        if _is_stable_schema_path(_parse_ref_path(ref)):
             resolve_ref(root=root, ref=ref)
             return
-    except (AssertionError, KeyError, StopIteration, ValueError):
+    except (AssertionError, KeyError, ValueError):
+        # Report invalid and unstable pointers alike without chaining the lookup error.
         pass
     raise UserError(
         "Strict conversion cannot verify a retained reference in this recursive schema. "
@@ -387,11 +394,16 @@ def _normalize_schema(
                 if inside_nested_resource:
                     raise UserError(_NESTED_RESOURCE_REF_ERROR)
                 budget.spend()
-                strict_entry = _resolve_non_constraining_ref_chain(
+                strict_entry, target_path = _resolve_non_constraining_ref_chain(
                     root=root,
                     schema=entry,
                     budget=budget,
+                    ancestors=ancestors,
                 )
+                # Track only the inlined target. Copying the alias chain into every child would
+                # multiply the work by the number of descendants.
+                if target_path is not None:
+                    path = target_path
             else:
                 strict_entry = _normalize_schema(
                     entry,
@@ -447,7 +459,11 @@ def _normalize_schema(
     # so we unravel the ref
     # `{"type": "string", "description": "my description"}`
     ref = json_schema.get("$ref")
-    if ref and has_more_than_n_keys(json_schema, 1):
+    has_siblings = ref and has_more_than_n_keys(json_schema, 1)
+    # A bare reference in a definition can still be used from a child.
+    if ref == "#" and () not in ancestors and (json_schema is root or has_siblings):
+        raise UserError(_ROOT_REF_ERROR)
+    if has_siblings:
         assert isinstance(ref, str), f"Received non-string $ref - {ref}"
 
         resolved = resolve_ref(root=root, ref=ref)
@@ -489,6 +505,8 @@ def _normalize_schema(
 
 def _parse_ref_path(ref: str) -> tuple[str, ...]:
     """Split a `$ref` into the JSON Pointer keys it names, decoded and unescaped."""
+    if ref == "#":
+        return ()
     if not ref.startswith("#/"):
         raise ValueError(f"Unexpected $ref format {ref!r}; Does not start with #/")
 
@@ -523,9 +541,11 @@ def _resolve_non_constraining_ref_chain(
     root: dict[str, object],
     schema: dict[str, Any],
     budget: _NodeBudget,
-) -> dict[str, Any]:
+    ancestors: frozenset[tuple[str, ...]],
+) -> tuple[dict[str, Any], tuple[str, ...] | None]:
     resolved = schema
-    seen_refs: set[str] = set()
+    target_path = None
+    seen_paths: set[tuple[str, ...]] = set()
     carried_siblings: dict[str, Any] = {}
     while True:
         if "$ref" not in resolved:
@@ -535,9 +555,16 @@ def _resolve_non_constraining_ref_chain(
 
         ref = resolved["$ref"]
         assert isinstance(ref, str), f"Received non-string $ref - {ref}"
-        if ref in seen_refs:
+        if ref == "#" and () not in ancestors:
+            raise UserError(_ROOT_REF_ERROR)
+        ref_path = _parse_ref_path(ref)
+        if ref_path in ancestors:
+            # Flattening removes a possible reference target even without annotations.
+            budget.has_recursive_ref = True
+            break
+        if ref_path in seen_paths:
             raise UserError("JSON schema contains a circular `$ref` chain.")
-        seen_refs.add(ref)
+        seen_paths.add(ref_path)
 
         carried_siblings = {
             **{key: value for key, value in resolved.items() if key != "$ref"},
@@ -548,7 +575,13 @@ def _resolve_non_constraining_ref_chain(
         if not is_dict(target):
             raise ValueError(f"Expected `$ref: {ref}` to resolve to a dictionary but got {target}")
         resolved = target
-    return {**resolved, **carried_siblings}
+        target_path = ref_path
+    entry = {**resolved, **carried_siblings}
+    if target_path and _is_stable_schema_path(target_path):
+        # Keep independently normalized definitions separate. Other targets (e.g. OpenAPI
+        # components) rely on this walk to normalize their children for other references.
+        entry = _copy_json_schema(entry, copy_budget=budget)
+    return entry, target_path
 
 
 def _merge_single_all_of(

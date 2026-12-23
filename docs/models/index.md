@@ -153,7 +153,11 @@ When using `context="all_turns"`, preserve the conversation through `previous_re
 
 #### ComputerTool model selection
 
-If an agent includes [`ComputerTool`][agents.tool.ComputerTool], the effective model on the actual Responses request determines which computer-tool payload the SDK sends. When the agent does not set `model`, normal SDK model-selection precedence applies. The built-in SDK default, currently [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna), supports the GA built-in `computer` tool. If `OPENAI_DEFAULT_MODEL` or `RunConfig.model` overrides that default, select a model that supports computer use. Set `model` on the agent when you want to choose a different capability and cost profile for the computer-use workload; for example, `model="gpt-6.2-sol"` selects GPT-6.2 Sol. Explicit `computer-use-preview` requests keep the older `computer_use_preview` payload.
+For browser tasks, try [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) to interpret screenshots and choose actions. Set `model="gpt-6.1-terra"` on the agent and register [`ComputerTool`][agents.tool.ComputerTool].
+
+`RunConfig.model` overrides the agent's model. If neither the run nor the agent specifies a model, the SDK uses `OPENAI_DEFAULT_MODEL`. If you leave that variable unset, the built-in default [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) also supports computer use.
+
+The model on the Responses request determines which payload the SDK sends. GPT-6.1 Terra and GPT-5.6 Luna use the built-in `computer` tool. Explicit `computer-use-preview` requests keep the older `computer_use_preview` payload.
 
 With a registered [`ComputerTool`][agents.tool.ComputerTool], `tool_choice="computer"`, `"computer_use"`, and `"computer_use_preview"` are normalized to the built-in selector that matches the effective request model. If no `ComputerTool` is registered, those strings continue to behave like ordinary function names.
 

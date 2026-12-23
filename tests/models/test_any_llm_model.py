@@ -1037,7 +1037,7 @@ async def test_any_llm_responses_path_is_used_when_supported(monkeypatch) -> Non
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["incomplete", "failed"])
+@pytest.mark.parametrize("status", ["incomplete", "failed", "cancelled"])
 async def test_any_llm_responses_path_rejects_failed_terminal_status(
     monkeypatch, status: str
 ) -> None:

@@ -148,7 +148,9 @@ async def test_openai_conversations_session_hitl_scenario() -> None:
     async def create_items(*, conversation_id: str, items: list[Any]) -> None:
         stored_items.extend(items)
 
-    def list_items(*, conversation_id: str, order: str, limit: int | None = None):
+    def list_items(
+        *, conversation_id: str, order: str, include: list[str], limit: int | None = None
+    ):
         class StoredItem:
             def __init__(self, payload: dict[str, Any]) -> None:
                 self._payload = payload

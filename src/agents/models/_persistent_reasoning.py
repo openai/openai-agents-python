@@ -6,17 +6,18 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from openai.types import responses
-from openai.types.shared import Reasoning
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from ..exceptions import UserError, _AgentToolCheckpointError
 from ..items import InputItem, ProviderItem, RunItem, TResponseInputItem
+from ..tool import ShellTool
 
 if TYPE_CHECKING:
     from openai.types.responses import Response, ResponseIncludable, ResponseOutputItem, ToolParam
 
     from ..memory.session import Session
     from ..model_settings import ModelSettings
+    from ..tool import Tool
 
 # Older supported OpenAI clients do not decode these output types. Check capability
 # on opt-in without raising the minimum client version for ordinary runs.
@@ -52,20 +53,24 @@ def is_timing_record(item: Mapping[str, Any]) -> bool:
 def is_timing_input(item: object) -> bool:
     if not isinstance(item, Mapping):
         return False
-    return is_timing_record(item) or _is_persistent_update(item)
+    return is_timing_record(item) or is_persistent_update(item)
 
 
-def _is_persistent_update(item: object) -> bool:
-    if not isinstance(item, Mapping) or item.get("type") != "configuration_update":
-        return False
-    return _is_persistent_reasoning(item.get("reasoning"))
+def _field(value: object, name: str) -> object:
+    # The client serializes both mappings and typed Responses items.
+    if isinstance(value, Mapping):
+        return value.get(name)
+    return getattr(value, name, None) if isinstance(value, BaseModel) else None
+
+
+def is_persistent_update(item: object) -> bool:
+    return _field(item, "type") == "configuration_update" and _is_persistent_reasoning(
+        _field(item, "reasoning")
+    )
 
 
 def _is_persistent_reasoning(reasoning: object) -> bool:
-    if isinstance(reasoning, Reasoning):
-        reasoning = reasoning.model_dump(exclude_none=True)
-    experimental = reasoning.get("experimental") if isinstance(reasoning, Mapping) else None
-    return isinstance(experimental, Mapping) and experimental.get("persistent") is not None
+    return _field(_field(reasoning, "experimental"), "persistent") is not None
 
 
 def restore_output(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -81,11 +86,27 @@ def has_persistent_reasoning(settings: ModelSettings) -> bool:
     return _is_persistent_reasoning(settings.reasoning)
 
 
-def _requests_deadline(settings: ModelSettings | None) -> bool:
+def validate_worker_deadline(
+    settings: ModelSettings | None,
+    items: Sequence[TResponseInputItem],
+    model: object,
+    *,
+    required: bool,
+) -> None:
+    if settings is not None and (check := getattr(type(model), "_require_deadline", None)):
+        if required or any(is_persistent_update(item) for item in items):
+            check(settings)
+
+
+def _requests_deadline(
+    settings: ModelSettings | None, items: str | Sequence[TResponseInputItem] = ()
+) -> bool:
+    if settings is not None and has_persistent_reasoning(settings):
+        return True
+    if not isinstance(items, str) and any(is_persistent_update(item) for item in items):
+        return True
     if settings is None:
         return False
-    if has_persistent_reasoning(settings):
-        return True
     # Raw request overrides can set the same deadline without the typed setting.
     args = settings.extra_args or {}
     for body in (args, settings.extra_body, args.get("extra_body")):
@@ -93,28 +114,30 @@ def _requests_deadline(settings: ModelSettings | None) -> bool:
             continue
         if _is_persistent_reasoning(body.get("reasoning")):
             return True
-        items = body.get("input")
-        if isinstance(items, (list, tuple)) and any(_is_persistent_update(item) for item in items):
+        raw = body.get("input")
+        if isinstance(raw, (list, tuple)) and any(is_persistent_update(item) for item in raw):
             return True
     return False
 
 
 def validate_agent_tool(
-    settings: ModelSettings | None, items: str | Sequence[TResponseInputItem] = ()
+    settings: ModelSettings | None,
+    items: str | Sequence[TResponseInputItem] = (),
+    _model: object = None,
 ) -> None:
     """A parent cannot receive or renew a child agent's reasoning checkpoint."""
-    if _requests_deadline(settings) or (
-        not isinstance(items, str) and any(_is_persistent_update(item) for item in items)
-    ):
+    if _requests_deadline(settings, items):
         raise _AgentToolCheckpointError(
             "Persistent reasoning requires a top-level agent. Disable it on the agent tool "
             "or run the child separately with Runner."
         )
 
 
-def reject_persistent_reasoning(settings: ModelSettings) -> None:
+def reject_persistent_reasoning(
+    settings: ModelSettings, items: str | Sequence[TResponseInputItem]
+) -> None:
     """Prevent unsupported adapters from silently running without a deadline."""
-    if has_persistent_reasoning(settings):
+    if _requests_deadline(settings, items):
         raise UserError("Persistent reasoning requires the standard OpenAI Responses API adapter.")
 
 
@@ -145,6 +168,7 @@ def supports_session(session: Session | None, conversation_id: str | None) -> bo
 def validate_conversations(
     settings: ModelSettings | None,
     items: Sequence[TResponseInputItem] = (),
+    _model: object = None,
     *,
     has_history: bool = False,
 ) -> None:
@@ -153,10 +177,8 @@ def validate_conversations(
         raise UserError("Conversations cannot store persistent reasoning history.")
 
 
-def response_end_turn(response: Response, settings: ModelSettings) -> bool | None:
-    if getattr(response, "end_turn", None) is False and has_persistent_reasoning(settings):
-        return False
-    return None
+def response_end_turn(response: Response, persistent: bool) -> bool | None:
+    return False if persistent and getattr(response, "end_turn", None) is False else None
 
 
 def _unfinished_call(item: ResponseOutputItem) -> bool:
@@ -186,30 +208,51 @@ def is_completion(response: Response) -> bool:
     )
 
 
-def _validate_request(settings: ModelSettings, conversation_id: str | None) -> bool:
-    if not has_persistent_reasoning(settings) or settings.reasoning is None:
-        return False
+def _validate_reasoning(reasoning: Mapping[str, Any]) -> None:
+    if _is_persistent_reasoning(reasoning):
+        persistent = reasoning["experimental"]["persistent"]
+        if not isinstance(persistent, Mapping) or persistent.get("deadline") != "24h":
+            raise UserError('Persistent reasoning requires a deadline of "24h".')
+    if reasoning.get("effort") is not None:
+        raise UserError("Omit reasoning.effort when using persistent reasoning.")
+
+
+def require_deadline(
+    settings: ModelSettings,
+    conversation_id: str | None = None,
+    items: Sequence[TResponseInputItem] = (),
+) -> None:
+    if settings.reasoning is None or not has_persistent_reasoning(settings):
+        raise UserError('Set the "24h" deadline in ModelSettings.reasoning on every worker.')
     if not all(_TIMING_CLASSES.values()):
         raise UserError(
             "Upgrade the OpenAI client to use persistent reasoning (tested with openai 3.67.0)."
         )
-    persistent = settings.reasoning.model_dump(exclude_none=True)["experimental"]["persistent"]
-    if not isinstance(persistent, Mapping) or persistent.get("deadline") != "24h":
-        raise UserError('Persistent reasoning requires a deadline of "24h".')
-    if settings.reasoning.effort is not None:
-        raise UserError("Omit reasoning.effort when using persistent reasoning.")
+    _validate_reasoning(settings.reasoning.model_dump(exclude_none=True))
+    for item in items:
+        if is_persistent_update(item) and isinstance(reasoning := item.get("reasoning"), Mapping):
+            _validate_reasoning(reasoning)
     if conversation_id is not None or settings.truncation is not None:
         raise UserError("Persistent reasoning does not support Conversations or truncation.")
-    protected = {"input", "tools", "include", "reasoning", "truncation", "conversation"}
+    protected = {
+        "input",
+        "tools",
+        "include",
+        "reasoning",
+        "truncation",
+        "conversation",
+        "previous_response_id",
+    }
     if settings.extra_body is not None and not isinstance(settings.extra_body, Mapping):
         raise UserError("Persistent reasoning expects a mapping for extra_body.")
-    if protected.intersection(settings.extra_body or {}) or protected.intersection(
-        settings.extra_args or {}
+    args = settings.extra_args or {}
+    if any(
+        isinstance(body, Mapping) and protected.intersection(body)
+        for body in (settings.extra_body, args, args.get("extra_body"))
     ):
         raise UserError(
             "Use model settings and agent tools instead of conflicting request overrides."
         )
-    return True
 
 
 def _reserves_clock(tool: Mapping[str, Any]) -> bool:
@@ -225,12 +268,14 @@ def _reserves_clock(tool: Mapping[str, Any]) -> bool:
 def configure_request(
     settings: ModelSettings,
     conversation_id: str | None,
+    items: Sequence[TResponseInputItem],
     tools: list[ToolParam],
     include: set[ResponseIncludable],
 ) -> None:
     """Add the hosted clock and replay data to the adapter's request-local containers."""
-    if not _validate_request(settings, conversation_id):
+    if not _requests_deadline(settings, items):
         return
+    require_deadline(settings, conversation_id, items)
     if any(_reserves_clock(tool) for tool in tools):
         raise UserError("The hosted clock reserves the clock namespace.")
     if not any(tool.get("type") == "clock" for tool in tools):
@@ -238,10 +283,43 @@ def configure_request(
     include.add("reasoning.encrypted_content")
 
 
+# These requests need a local result or approval. A hosted tool alone does
+# not guarantee another turn, and shell calls can be either local or hosted.
+_LOCAL_REQUESTS = {
+    "function_call",
+    "custom_tool_call",
+    "apply_patch_call",
+    "computer_call",
+    "local_shell_call",
+    "mcp_approval_request",
+}
+
+
+def _completed_commentary(item: responses.ResponseOutputMessage) -> bool:
+    # The client can decode partial messages. Check the nested content before replay.
+    try:
+        message = responses.ResponseOutputMessage.model_validate(
+            item.model_dump(exclude_unset=True, by_alias=True, warnings=False)
+        )
+    except ValidationError:
+        return False
+    return (
+        message.status == "completed"
+        and message.phase == "commentary"
+        and all(part.type == "output_text" for part in message.content)
+    )
+
+
 class StreamedOutput:
     """Keep one completed item per output slot, independent of event arrival order."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, persistent: bool, tools: Sequence[Tool] = ()) -> None:
+        self._local_requests = _LOCAL_REQUESTS
+        shell = next((tool for tool in tools if isinstance(tool, ShellTool)), None)
+        if shell and shell.environment and shell.environment["type"] == "local":
+            self._local_requests = _LOCAL_REQUESTS | {"shell_call"}
+        self._persistent = persistent
+        self._reconcile_completion = persistent
         self._items: dict[int, ResponseOutputItem] = {}
         self._indices: dict[str | tuple[str, str], int] = {}
         self._conflict = False
@@ -259,6 +337,9 @@ class StreamedOutput:
         return None
 
     def add(self, event: responses.ResponseOutputItemDoneEvent) -> None:
+        # A provider can return replay data even when the request didn't set a deadline.
+        if event.item.type in _REPLAY_CLASSES:
+            self._reconcile_completion = True
         if self._conflict:
             return
         index = getattr(event, "output_index", None)
@@ -273,31 +354,46 @@ class StreamedOutput:
             self._conflict = True
 
     def accept_completion(self, response: Response) -> bool:
+        if not self._reconcile_completion and not any(
+            item.type in _REPLAY_CLASSES for item in response.output
+        ):
+            return True
         if not is_completion(response):
             return False
         # A tool call continues the run even without an explicit end_turn override.
-        output = self.reconcile(response.output)
+        output = self.reconcile(response.output, completed=True)
         if output is None:
             return False
         if response.output and len(output) > len(response.output):
             # Fill gaps in a continuation, but never add an action to a populated
             # response that didn't confirm it.
             confirmed = {self._identity(item) for item in response.output}
-            if any(
-                item.type not in _CHECKPOINT_CLASSES and self._identity(item) not in confirmed
-                for item in output
-            ):
-                return False
+            kinds = {item.type for item in response.output}
+            continues = (self._persistent and getattr(response, "end_turn", None) is False) or (
+                not self._local_requests.isdisjoint(kinds)
+            )
+            for item in output:
+                if self._identity(item) in confirmed:
+                    continue
+                if item.type not in _CHECKPOINT_CLASSES:
+                    return False
+                # A message omitted from the terminal can supply progress, never an answer.
+                if item.type == "message" and (
+                    not (continues or "message" in kinds) or not _completed_commentary(item)
+                ):
+                    return False
             # The runner uses the last message as the answer. A trailing done
             # event must not override the terminal message, even with commentary.
-            if any(item.type == "message" for item in response.output):
+            if "message" in kinds:
                 last = next(item for item in reversed(output) if item.type == "message")
                 if self._identity(last) not in confirmed:
                     return False
         response.output = output
         return True
 
-    def reconcile(self, terminal: list[ResponseOutputItem]) -> list[ResponseOutputItem] | None:
+    def reconcile(
+        self, terminal: list[ResponseOutputItem], *, completed: bool = False
+    ) -> list[ResponseOutputItem] | None:
         if self._conflict:
             return None
         if not self._items:
@@ -311,18 +407,32 @@ class StreamedOutput:
             key = self._identity(item)
             if key is None:
                 return None
-            index = self._indices.setdefault(key, previous + 1)
+            index = self._indices.get(key)
+            if index is None:
+                index = previous + 1
+                # Keep omitted items in their slots. Both callers verify that any
+                # omitted message is safe to replay after matching the whole terminal.
+                while (
+                    (prefix := output.get(index)) is not None
+                    and prefix.type in _CHECKPOINT_CLASSES
+                    and prefix.type != item.type
+                ):
+                    index += 1
+                self._indices[key] = index
             if index <= previous:
                 return None
             previous = index
             done = output.get(index)
-            # Either copy may omit encrypted reasoning or a completed function status.
-            if isinstance(item, responses.ResponseReasoningItem) and isinstance(
-                done, responses.ResponseReasoningItem
+            if (
+                isinstance(item, responses.ResponseReasoningItem)
+                and isinstance(done, responses.ResponseReasoningItem)
+                and item.encrypted_content != done.encrypted_content
             ):
+                # Either event can omit the ciphertext. A successful completion can
+                # also replace it. All other fields must still match.
                 if done.encrypted_content and not item.encrypted_content:
                     item = item.model_copy(update={"encrypted_content": done.encrypted_content})
-                elif item.encrypted_content and not done.encrypted_content:
+                elif item.encrypted_content and (completed or not done.encrypted_content):
                     done = done.model_copy(update={"encrypted_content": item.encrypted_content})
             elif isinstance(item, responses.ResponseFunctionToolCall) and isinstance(
                 done, responses.ResponseFunctionToolCall
@@ -361,25 +471,22 @@ def checkpoint_reason(
         if getattr(item, "status", None) in {"in_progress", "incomplete", "pending"}:
             return None
         # The client can decode partial records. Check the serialized fields that
-        # another worker will need, including nested content in a progress message.
+        # another worker will need.
         kind = getattr(item, "type", None)
         cls = _CHECKPOINT_CLASSES.get(kind) if isinstance(kind, str) else None
         if cls is None:
             return None
+        if item.type == "message":
+            if not _completed_commentary(item):
+                return None
+            continue
         try:
             validated = cls.model_validate(
                 item.model_dump(exclude_unset=True, by_alias=True, warnings=False)
             )
         except ValidationError:
             return None
-        if item.type == "message":
-            if (
-                item.status != "completed"
-                or item.phase != "commentary"
-                or any(part.type != "output_text" for part in item.content)
-            ):
-                return None
-        elif item.type == "clock_call":
+        if item.type == "clock_call":
             if not item.call_id or item.call_id in seen:
                 return None
             clocks.add(item.call_id)

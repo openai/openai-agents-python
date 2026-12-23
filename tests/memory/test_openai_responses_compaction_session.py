@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import warnings as warnings_module
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -1245,6 +1246,63 @@ class TestOpenAIResponsesCompactionSession:
         )
         mock_session.clear_session.assert_called_once()
         mock_session.add_items.assert_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["add", "cancel_add", "clear"])
+    async def test_run_compaction_restores_history_after_in_place_clear(self, failure: str) -> None:
+        expected: list[TResponseInputItem] = [
+            {"role": "user", "content": "original"},
+            cast(
+                TResponseInputItem,
+                {
+                    "type": "function_call",
+                    "call_id": "call_123",
+                    "name": "lookup",
+                    "arguments": "{}",
+                    TOOL_CALL_SESSION_DESCRIPTION_KEY: "Look up a record.",
+                },
+            ),
+        ]
+        error = asyncio.CancelledError() if failure == "cancel_add" else RuntimeError(failure)
+
+        # SimpleListSession normally copies even when the entire history fits the limit.
+        class InPlaceSession(SimpleListSession):
+            fail_add = failure != "clear"
+
+            async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
+                if limit is None or limit >= len(self.saved_items):
+                    return self.saved_items
+                return await super().get_items(limit)
+
+            async def clear_session(self) -> None:
+                await super().clear_session()
+                if failure == "clear":
+                    raise error
+
+            async def add_items(self, items: list[TResponseInputItem]) -> None:
+                if self.fail_add:
+                    self.fail_add = False
+                    raise error
+                await super().add_items(items)
+
+        backend = InPlaceSession(history=deepcopy(expected))
+        client = MagicMock()
+        client.responses.compact = AsyncMock(
+            return_value=SimpleNamespace(output=[{"role": "assistant", "content": "compacted"}])
+        )
+        session = OpenAIResponsesCompactionSession(
+            "test",
+            backend,
+            client=client,
+            compaction_mode="input",
+            max_rollback_items=len(expected),
+        )
+
+        with pytest.raises(type(error)) as caught:
+            await session.run_compaction({"force": True})
+
+        assert caught.value is error
+        assert await session.get_items() == expected
 
     @pytest.mark.asyncio
     async def test_run_compaction_restores_history_when_replacement_add_fails(self) -> None:

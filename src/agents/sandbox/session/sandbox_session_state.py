@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Iterable, Mapping
+from pathlib import PurePosixPath
 from typing import Any, ClassVar, Literal, cast, get_args, get_origin
 
 from pydantic import (
@@ -42,6 +43,8 @@ class SandboxSessionState(BaseModel):
     _path_grants_require_rebind: tuple[str, ...] = PrivateAttr(default=())
     _mount_authority_redacted: bool = PrivateAttr(default=False)
     _mount_authority_rebound: bool = PrivateAttr(default=False)
+    # Only the original manifest can describe attachments that survived a reconnect.
+    _resume_mount_paths: frozenset[PurePosixPath] | None = PrivateAttr(default=None)
 
     @property
     def path_grants_require_rebind(self) -> tuple[str, ...]:

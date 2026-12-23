@@ -193,6 +193,12 @@ async def openai_webhook(request: Request) -> Response:
             raise HTTPException(status_code=413, detail="Webhook body is too large")
         body.extend(chunk)
 
+    if not all(
+        request.headers.get(name)
+        for name in ("webhook-id", "webhook-timestamp", "webhook-signature")
+    ):
+        raise HTTPException(status_code=400, detail="Missing webhook signature headers")
+
     try:
         event = client.webhooks.unwrap(bytes(body), request.headers)
     except InvalidWebhookSignatureError as exc:

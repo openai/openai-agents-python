@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..errors import WorkspaceWriteTypeError
+from .utils import _best_effort_stream_len, _is_decoding_stream
 
 
 @dataclass(frozen=True)
@@ -44,6 +45,18 @@ class _BinaryReadAdapter(io.IOBase):
         return int(self._stream.tell())
 
 
+def is_seekable_decoding_payload(stream: io.IOBase) -> bool:
+    if isinstance(stream, _BinaryReadAdapter):
+        stream = stream._stream
+    if not _is_decoding_stream(stream):
+        return False
+    # Some decoders delegate seekability to a source that only implements read().
+    try:
+        return stream.seekable()
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def coerce_write_payload(*, path: Path, data: io.IOBase) -> WritePayload:
     stream = _BinaryReadAdapter(path=path, stream=data)
     return WritePayload(stream=stream, content_length=_best_effort_content_length(data))
@@ -69,11 +82,4 @@ def _best_effort_content_length(stream: io.IOBase) -> int | None:
             if parsed is not None and parsed >= 0:
                 return parsed
 
-    try:
-        pos = stream.tell()
-        stream.seek(0, io.SEEK_END)
-        end = stream.tell()
-        stream.seek(pos, io.SEEK_SET)
-        return int(end - pos)
-    except Exception:
-        return None
+    return _best_effort_stream_len(stream)

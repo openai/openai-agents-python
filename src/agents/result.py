@@ -38,6 +38,7 @@ from .run_context import RunContextWrapper
 from .run_internal.items import (
     NestedHistoryOwnedItemRef,
     digest_input_item,
+    drop_orphan_function_calls,
     filter_nested_history_owned_item_refs_for_input,
     rebase_nested_history_owned_item_refs,
     resolve_nested_history_owned_item_indexes,
@@ -64,6 +65,7 @@ if TYPE_CHECKING:
     from .agent_tool_state import _IssuedApproval
     from .run_internal.resume_progress import _StreamResponse
     from .sandbox.session.base_sandbox_session import BaseSandboxSession
+    from .tool import _ComputerRun
     from .tool_context import ToolContext
 
 T = TypeVar("T")
@@ -374,9 +376,11 @@ def _input_items_for_result(
                     or tool_output_identity(item.raw_item) in legacy_public_outputs
                 ]
 
-    # When the runner marks a divergence, generated_items already reflect the continuation input
-    # chosen for the next local run after applying handoff/input filtering.
-    return run_items_to_input_items(model_input_items, reasoning_item_id_policy)
+    # Handoff filters can keep calls without their outputs. Apply the same pruning as the
+    # next model turn before these generated items become caller input on replay.
+    return drop_orphan_function_calls(
+        run_items_to_input_items(model_input_items, reasoning_item_id_policy)
+    )
 
 
 def _starting_agent_for_state(result: RunResultBase) -> Agent[Any]:
@@ -650,31 +654,27 @@ class RunResult(RunResultBase):
         self.__dict__["_last_agent"] = None
 
     def to_state(self) -> RunState[Any]:
-        """Create a RunState from this result to resume execution.
+        """Return a RunState that keeps the original turn count and limit.
 
-        Check ``checkpoint_reason`` before treating an empty ``interruptions`` list
-        as success. At a checkpoint, save the state without approving anything.
-        If a tool needs approval instead, approve or reject the pending calls
-        on the state before resuming. After reviewing a call, use
-        ``state.approve(item)`` or ``state.reject(item)`` for that interruption.
+        If ``checkpoint_reason`` is set, the model paused. No approval is needed.
+        If ``interruptions`` lists tool calls, review each one and call
+        ``state.approve(item)`` or ``state.reject(item)`` before resuming.
 
-        The saved state keeps the original turn count and limit. Resume only
-        when turns remain and the provider is ready. Some providers require
-        an update, such as a new deadline, before the next request.
+        To renew an expired Responses deadline once, use the same agent on both workers.
 
-        Example:
-            ```python
-            from agents import Runner, RunState
+        ```python
+        from agents import OpenAIResponsesModel, Runner, RunState
 
-            result = await Runner.run(agent, "Check the report", max_turns=12)
+        result = await Runner.run(agent, "Check the report", max_turns=12)
+        if result.checkpoint_reason == "reasoning_deadline_exceeded":
+            saved = result.to_state().to_string()
 
-            if result.checkpoint_reason is not None:
-                saved = result.to_state().to_string()
-
-                # Later, once the provider is ready, use the same agent configuration.
-                state = await RunState.from_string(agent, saved)
-                resumed = await Runner.run(agent, state)
-            ```
+            # On the next worker, load saved from trusted storage.
+            state = await RunState.from_string(agent, saved)
+            if state.has_remaining_turns:
+                state.add_input([OpenAIResponsesModel.persistent_reasoning_update()])
+                result = await Runner.run(agent, state)
+        ```
         """
         # Create a RunState from the current result
         original_input_for_state = getattr(self, "_original_input", None)
@@ -829,7 +829,8 @@ class RunResultStreaming(RunResultBase):
     )
 
     def __post_init__(self, _run_impl_task: asyncio.Task[Any] | None) -> None:
-        # Keep transient diagnostics outside the public dataclass shape.
+        # Keep transient run state and diagnostics outside the public dataclass shape.
+        self._computer_run: _ComputerRun | None = None
         self._stream_work: _StreamResponse | None = None
         self._run_loop_failure: tuple[BaseException, _FailureStage] | None = None
         self._run_loop_failure_stage: _FailureStage | None = None
@@ -1376,16 +1377,18 @@ class RunResultStreaming(RunResultBase):
         elif task is not None:
             task.cancel()
         else:
-            self._cleanup_tasks()
+            # The run closes admission before awaiting provider disposal, including on setup
+            # failure. A cancelled reader can still interrupt its terminal wait above.
+            disposing = self._computer_run is not None and self._computer_run.closed
+            self._cleanup_tasks(cancel_run_loop=not disposing)
 
-    def _cleanup_tasks(self):
+    def _cleanup_tasks(self, *, cancel_run_loop: bool = True) -> None:
         if self._settling is not None:
             return
-        if self.run_loop_task and not self.run_loop_task.done():
-            self.run_loop_task.cancel()
-
-        if self._sandbox_wrapped_run_loop_task and not self._sandbox_wrapped_run_loop_task.done():
-            self._sandbox_wrapped_run_loop_task.cancel()
+        if cancel_run_loop:
+            for task in (self.run_loop_task, self._sandbox_wrapped_run_loop_task):
+                if task and not task.done():
+                    task.cancel()
 
         if self._input_guardrails_task and not self._input_guardrails_task.done():
             self._input_guardrails_task.cancel()
@@ -1443,36 +1446,15 @@ class RunResultStreaming(RunResultBase):
                 break
 
     def to_state(self) -> RunState[Any]:
-        """Create a RunState from this streaming result to resume execution.
+        """Return a RunState after you finish reading ``stream_events()``.
 
-        Finish reading ``stream_events()`` first. A completed stream can represent
-        a paused run even when no tools need approval.
+        A completed stream can be paused. Check ``checkpoint_reason`` and
+        ``interruptions`` before using ``final_output``. Save a model checkpoint
+        without approving tools. For tool interruptions, review each call and
+        use ``state.approve(item)`` or ``state.reject(item)``.
 
-        Check ``checkpoint_reason`` before treating an empty ``interruptions`` list
-        as success. At a checkpoint, save the state without approving anything.
-        If a tool needs approval instead, approve or reject the pending calls
-        on the state before resuming. After reviewing a call, use
-        ``state.approve(item)`` or ``state.reject(item)`` for that interruption.
-
-        The saved state keeps the original turn count and limit. Resume only
-        when turns remain and the provider is ready. Some providers require
-        an update, such as a new deadline, before the next request.
-
-        Example:
-            ```python
-            from agents import Runner, RunState
-
-            result = Runner.run_streamed(agent, "Check the report", max_turns=12)
-            async for event in result.stream_events():
-                pass
-
-            if result.checkpoint_reason is not None:
-                saved = result.to_state().to_string()
-
-                # Later, once the provider is ready, use the same agent configuration.
-                state = await RunState.from_string(agent, saved)
-                resumed = await Runner.run(agent, state)
-            ```
+        The state keeps the original turn budget. See ``RunResult.to_state()``
+        for an example that renews an expired Responses deadline.
         """
         # Create a RunState from the current result
         # Use _original_input (updated on handoffs/resume when input history changes).

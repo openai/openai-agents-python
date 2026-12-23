@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 class Prompt(TypedDict):
-    """Prompt configuration to use for interacting with an OpenAI model."""
+    """A saved prompt reference. OpenAI's Responses API no longer accepts these references."""
 
     id: str
     """The unique ID of the prompt."""

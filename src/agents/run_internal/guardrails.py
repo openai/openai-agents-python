@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from ..agent import Agent
 from ..exceptions import InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered
@@ -15,8 +15,10 @@ from ..guardrail import (
     OutputGuardrail,
     OutputGuardrailResult,
 )
-from ..items import TResponseInputItem
+from ..items import ModelResponse, TResponseInputItem
 from ..model_settings import ModelSettings
+from ..models._persistent_reasoning import _field, is_replay_output
+from ..models._response_output import reject_reasoning_update
 from ..result import RunResultStreaming
 from ..run_context import RunContextWrapper, TContext
 from ..tracing import Span, SpanError, guardrail_span
@@ -31,6 +33,9 @@ from .run_cancellation import (
 )
 from .run_steps import QueueCompleteSentinel
 
+if TYPE_CHECKING:
+    from ..run_state import RunState
+
 __all__ = [
     "run_single_input_guardrail",
     "run_single_output_guardrail",
@@ -41,7 +46,7 @@ __all__ = [
 ]
 
 
-RunSettingsCheck = Callable[[ModelSettings | None, Sequence[TResponseInputItem]], None]
+RunSettingsCheck = Callable[[ModelSettings | None, Sequence[TResponseInputItem], object], None]
 
 
 @dataclass
@@ -53,6 +58,7 @@ class _InputGuardrailToolGate:
     awaited_parent: _InputGuardrailToolGate | None = None
     enclosing: _InputGuardrailToolGate | None = None
     cancel_tools: set[Callable[[], None]] = field(default_factory=set)
+    run_state: RunState[Any] | None = field(default=None, repr=False)
 
 
 _input_guardrail_tool_gate: ContextVar[_InputGuardrailToolGate | None] = ContextVar(
@@ -81,19 +87,58 @@ def agent_tool_run_scope(check: RunSettingsCheck) -> Iterator[None]:
 
 def validate_run_settings(
     settings: ModelSettings | None = None,
-    items: Sequence[TResponseInputItem] = (),
+    items: Sequence[TResponseInputItem] | None = None,
     *,
     prepared_overrides: ModelSettings | None = None,
     overrides: ModelSettings | None = None,
+    model: object = None,
 ) -> None:
     """Check the effective request or action after callbacks can change it."""
     gate = _input_guardrail_tool_gate.get()
     if gate is None or not gate.settings_checks:
         return
+    if items is None:
+        # Before an action, check what is staged now. Requests supply their filtered input.
+        items = gate.run_state._pending_input if gate.run_state is not None else ()
     if settings is not None and (prepared_overrides is not None or overrides is not None):
         settings = settings.resolve(prepared_overrides).resolve(overrides)
     for check in gate.settings_checks:
-        check(settings, items)
+        check(settings, items, model)
+
+
+def validate_provider_item(
+    item: TResponseInputItem, previous: object, updated_effort: str | None
+) -> None:
+    if delegated := _agent_tool_parent.get():
+        # A restored child has not entered its own tool gate yet.
+        delegated[1](None, [item], None)
+    else:
+        validate_run_settings(items=[item])
+    # Automatic compaction repeats the last effort update alongside the new summary.
+    if (
+        updated_effort is not None
+        and _field(previous, "type") == "compaction"
+        and _field(previous, "id")
+        and _field(previous, "encrypted_content")
+        and item.get("reasoning")
+        in (
+            {"effort": updated_effort},
+            {"effort": updated_effort, "experimental": None},
+        )
+    ):
+        return
+    reject_reasoning_update(item)
+
+
+def validate_provider_output(response: ModelResponse) -> None:
+    outputs = response._ordered_output()
+    for index, output in enumerate(outputs):
+        if is_replay_output(output):
+            validate_provider_item(
+                cast(TResponseInputItem, output.model_dump(exclude_unset=True, by_alias=True)),
+                outputs[index - 1] if index else None,
+                response._updated_effort,
+            )
 
 
 async def wait_for_parent_input_guardrails() -> None:
@@ -112,6 +157,7 @@ def input_guardrail_tool_gate_scope(
     *,
     checking: bool = False,
     settings_check: RunSettingsCheck | None = None,
+    run_state: RunState[Any] | None = None,
 ) -> Iterator[None]:
     """Own the current verdict and tool cancellations without losing an enclosing veto."""
     gate = _InputGuardrailToolGate(should_cancel=should_cancel)
@@ -121,6 +167,7 @@ def input_guardrail_tool_gate_scope(
         gate.settings_checks = (child_check,)
     if settings_check is not None:
         gate.settings_checks += (settings_check,)
+        gate.run_state = run_state
     current = _input_guardrail_tool_gate.get()
     if checking:
         # A validator skips its own verdict but remains subject to enclosing runs.

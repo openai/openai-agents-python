@@ -4,25 +4,27 @@ search:
 ---
 # 使用量
 
-Agents SDKは、実行ごとのトークン使用量を自動的に追跡します。実行コンテキストからアクセスし、コストの監視、制限の適用、分析データの記録に使用できます。
+SDK は、1 回の実行に含まれる複数のモデル呼び出しにわたってトークン使用量を追跡します。使用量の監視やコストの見積もりには `result.context_wrapper.usage` を使用します。
 
 ## 追跡対象 {#what-is-tracked}
 
-- **requests**: 実行された LLM API 呼び出しの回数
-- **input_tokens**: 送信された入力トークンの合計
+- **requests**: LLM API の呼び出し回数
+- **input_tokens**: 送信した入力トークンの合計
 - **output_tokens**: 受信した出力トークンの合計
-- **total_tokens**: 入力と出力の合計
-- **request_usage_entries**: リクエストごとの使用量内訳のリスト
+- **total_tokens**: 入力トークンと出力トークンの合計
+- **request_usage_entries**: リクエストごとの使用量の内訳のリスト
 - **details**:
   - `input_tokens_details.cached_tokens`
   - `input_tokens_details.cache_write_tokens`
   - `output_tokens_details.reasoning_tokens`
 
-失敗したモデルターンも、これらの合計に含まれることがあります。たとえば、モデルが最終試行の使用量を報告した後、ストリーミングされたターンが `ModelBehaviorError` で終了した場合、`requests` にはランナーによる再試行が含まれます。トークン合計には、報告された使用量のみが含まれます。使用量を報告せずに試行が失敗した場合、SDK は消費されたトークン数を判定できません。
+失敗したモデルターンの使用量も、これらの合計に含まれることがあります。たとえば、モデルが最後の試行の使用量を報告した後にストリーミング中のターンが `ModelBehaviorError` で終了した場合、`requests` にはランナーによる再試行も含まれます。トークンの合計には、報告された使用量のみが含まれます。試行が使用量を報告せずに失敗した場合、SDK ではその試行で消費されたトークン数を把握できません。
 
-## 実行からの使用量へのアクセス {#accessing-usage-from-a-run}
+`result.stream_events()` で接続エラーが発生した場合は、実行の集計値を不完全なものとして扱ってください。SDK では、最後のリクエストとそのトークンが集計値や `request_usage_entries` から抜け落ちることがあります。アプリがそのリクエストの使用量を含む `response.completed` イベントを受信していても、この状況は起こり得ます。
 
-`Runner.run(...)` の後、`result.context_wrapper.usage` を介して使用量にアクセスします。
+## 実行の使用量へのアクセス {#accessing-usage-from-a-run}
+
+`Runner.run(...)` の後、`result.context_wrapper.usage` で使用量にアクセスできます。
 
 ```python
 result = await Runner.run(agent, "What's the weather in Tokyo?")
@@ -34,22 +36,22 @@ print("Output tokens:", usage.output_tokens)
 print("Total tokens:", usage.total_tokens)
 ```
 
-使用量は、ツール呼び出しやハンドオフを生成するモデル呼び出しを含め、実行中のすべてのモデル呼び出しにわたって集計されます。
+使用量は、ツール呼び出しやハンドオフを生成するモデル呼び出しも含め、実行中のすべてのモデル呼び出しにわたって集計されます。
 
-[`OpenAIResponsesCompactionSession`][agents.memory.openai_responses_compaction_session.OpenAIResponsesCompactionSession] が実行の終了前に履歴を自動圧縮する場合、その `responses.compact` リクエストによって報告された使用量も、同じ実行の合計に加算されます。実行外で行われる手動の `run_compaction()` 呼び出しには、それを包含する実行コンテキストがないため、以前の実行で返された使用量オブジェクトは更新されません。[OpenAI Responses 圧縮セッション](sessions/index.md#openai-responses-compaction-sessions)を参照してください。
+[`OpenAIResponsesCompactionSession`][agents.memory.openai_responses_compaction_session.OpenAIResponsesCompactionSession] が実行の終了前に履歴を自動的に圧縮する場合、その `responses.compact` リクエストで報告された使用量も同じ実行の合計に加算されます。実行の外部で手動で行う `run_compaction()` の呼び出しには、それを含む実行コンテキストがありません。そのため、以前の実行で返された使用量オブジェクトは更新されません。[OpenAI Responses の圧縮セッション](sessions/index.md#openai-responses-compaction-sessions)を参照してください。
 
-### サードパーティアダプターでの使用量の有効化 {#enabling-usage-with-third-party-adapters}
+### サードパーティーアダプターでの使用量レポートの有効化 {#enabling-usage-with-third-party-adapters}
 
-使用量の報告方法は、サードパーティアダプターやプロバイダーのバックエンドによって異なります。サードパーティアダプターを介してモデルにアクセスし、正確な `result.context_wrapper.usage` 値が必要な場合は、以下を確認してください。
+使用量の報告方法は、サードパーティーアダプターやプロバイダーのバックエンドによって異なります。サードパーティーアダプター経由でモデルにアクセスし、正確な `result.context_wrapper.usage` の値が必要な場合は、次の点に注意してください。
 
-- `AnyLLMModel` では、上流プロバイダーが使用量を返すと、自動的に伝播されます。Chat Completions バックエンドからレスポンスをストリーミングする場合、使用量チャンクを出力するために `ModelSettings(include_usage=True)` が必要になることがあります。
-- `LitellmModel` では、一部のプロバイダーのバックエンドがデフォルトで使用量を報告しないため、多くの場合 `ModelSettings(include_usage=True)` が必要です。
+- `AnyLLMModel` では、上流のプロバイダーが使用量を返すと、その情報が自動的に伝達されます。Chat Completions バックエンドからレスポンスをストリーミングする場合、使用量を含むチャンクを出力させるには `ModelSettings(include_usage=True)` が必要なことがあります。
+- `LitellmModel` では、一部のプロバイダーのバックエンドがデフォルトで使用量を報告しないため、`ModelSettings(include_usage=True)` が必要となる場合が多くあります。
 
-Models ガイドの[サードパーティアダプター](models/index.md#third-party-adapters)セクションにあるアダプター固有の注記を確認し、デプロイ予定のプロバイダーのバックエンドで使用量が正しく報告されることを検証してください。
+モデルガイドの[サードパーティーアダプター](models/index.md#third-party-adapters)のセクションでアダプターごとの注意事項を確認し、実際にデプロイするプロバイダーのバックエンドで使用量が報告されることを検証してください。
 
-## リクエストごとの使用量追跡 {#per-request-usage-tracking}
+## リクエストごとの使用量の追跡 {#per-request-usage-tracking}
 
-SDK は、各 API リクエストの使用量を `request_usage_entries` で自動的に追跡します。これは、詳細なコスト計算やコンテキストウィンドウの消費量の監視に役立ちます。
+SDK が各リクエストで何トークンをカウントしたかを確認するには、`request_usage_entries` を使用します。
 
 ```python
 result = await Runner.run(agent, "What's the weather in Tokyo?")
@@ -58,11 +60,13 @@ for i, request in enumerate(result.context_wrapper.usage.request_usage_entries):
     print(f"Request {i + 1}: {request.input_tokens} in, {request.output_tokens} out")
 ```
 
-SDK が 1 つの [`Usage`][agents.usage.Usage] オブジェクトを別のオブジェクトに集計するとき、リクエストごとのエントリと、ネストされた入出力トークンの詳細がコピーされます。その後に元の使用量オブジェクトを変更しても、集計先の `request_usage_entries` は変更されません。また、集計先を変更しても元のエントリは変更されません。
+モデルリクエストの再試行が成功した場合、`usage.requests` にはそれ以前に失敗した試行も含まれます。使用量が報告されなかった失敗試行ごとに、`usage.request_usage_entries` には 0 トークンと表示されます。その試行の実際のトークン数は不明です。
+
+SDK がある [`Usage`][agents.usage.Usage] オブジェクトを別のオブジェクトに集計するときは、リクエストごとのエントリーと、各エントリーに含まれる入出力トークンの詳細をコピーします。後から集計元の使用量オブジェクトを変更しても集計先の `request_usage_entries` は変わらず、集計先のオブジェクトを変更しても集計元のエントリーは変わりません。
 
 ## プロバイダーの使用量ペイロードの保持 {#preserving-provider-usage-payloads}
 
-Agents SDKは、プロバイダーの使用量を [`Usage`][agents.usage.Usage] のフィールドに正規化し、モデルプロバイダー間で一貫した合計を提供します。アプリケーションでプロバイダー固有の使用量フィールドを保持する必要がある場合や、省略されたフィールドとプロバイダーが報告したゼロを区別する必要がある場合は、[`ModelSettings.preserve_raw_usage`][agents.model_settings.ModelSettings.preserve_raw_usage] を `True` に設定します。
+Agents SDK は、プロバイダーの使用量を [`Usage`][agents.usage.Usage] のフィールドに正規化し、モデルプロバイダー間で一貫した集計値を提供します。プロバイダー固有の使用量フィールドを保持する必要がある場合や、省略されたフィールドとプロバイダーが報告したゼロ値を区別する必要がある場合は、[`ModelSettings.preserve_raw_usage`][agents.model_settings.ModelSettings.preserve_raw_usage] を `True` に設定します。
 
 ```python
 from agents import Agent, ModelSettings, Runner
@@ -77,15 +81,15 @@ for response in result.raw_responses:
     print(response.raw_usage)
 ```
 
-Agents SDKは、各 [`ModelResponse.raw_usage`][agents.items.ModelResponse.raw_usage] 値を、そのモデル呼び出しに対するプロバイダーのペイロードから分離された JSON 互換のスナップショットとして保存します。Agents SDKは、実行全体で `raw_usage` を集計しません。保持が無効になっている場合、プロバイダーが使用量ペイロードを返さない場合、または上流のアダプターが元のフィールド有無の情報をすでに破棄している場合、その値は `None` のままです。
+Agents SDK は、各 [`ModelResponse.raw_usage`][agents.items.ModelResponse.raw_usage] の値を、そのモデル呼び出しに対するプロバイダーのペイロードから切り離した JSON 互換のスナップショットとして保存します。Agents SDK は `raw_usage` を実行全体で集計しません。保持が無効な場合、プロバイダーが使用量ペイロードを返さない場合、または上流のアダプターが元のフィールドの有無を示す情報をすでに破棄している場合、この値は `None` のままです。
 
-`preserve_raw_usage` は、モデルアダプターに到達した使用量ペイロードのみを保持します。この設定は、プロバイダーに使用量を要求するものではありません。ストリーミング Chat Completions プロバイダーで明示的な使用量リクエストが必要な場合は、`ModelSettings(include_usage=True)` も設定してください。
+`preserve_raw_usage` が保持するのは、モデルアダプターまで届いた使用量ペイロードのみです。この設定でプロバイダーに使用量を要求することはありません。ストリーミング時に使用量を取得するために Chat Completions プロバイダーへの明示的な要求が必要な場合は、`ModelSettings(include_usage=True)` も設定してください。
 
-`LitellmModel` は現在、ストリーミング実行と非ストリーミング実行のどちらでも `ModelResponse.raw_usage` を設定しないため、`preserve_raw_usage=True` はそのアダプターでは効果がありません。`LitellmModel` を使用する場合は、引き続き正規化された [`Usage`][agents.usage.Usage] フィールドを使用してください。プロバイダー固有のフィールドの有無を保持する必要がある場合は、生の使用量の保持をサポートするアダプターを選択してください。
+`LitellmModel` は現時点では、ストリーミングの有無にかかわらず、実行時に `ModelResponse.raw_usage` に値を設定しません。そのため、このアダプターでは `preserve_raw_usage=True` は効果がありません。`LitellmModel` を使用する場合は、引き続き正規化された [`Usage`][agents.usage.Usage] のフィールドを使用してください。プロバイダー固有のフィールドの有無を確認する必要がある場合は、未加工の使用量の保持に対応したアダプターを選択してください。
 
 ## セッションでの使用量へのアクセス {#accessing-usage-with-sessions}
 
-`Session`（例: `SQLiteSession`）を使用する場合、`Runner.run(...)` の各呼び出しは、その特定の実行の使用量を返します。セッションはコンテキスト用の会話履歴を維持しますが、各実行の使用量は独立しています。
+`Session`（例: `SQLiteSession`）を使用する場合、`Runner.run(...)` を呼び出すたびに、その実行の使用量が返されます。セッションではコンテキストとして会話履歴が保持されますが、使用量は実行ごとに独立しています。
 
 ```python
 session = SQLiteSession("my_conversation")
@@ -97,11 +101,11 @@ second = await Runner.run(agent, "Can you elaborate?", session=session)
 print(second.context_wrapper.usage.total_tokens)  # Usage for second run
 ```
 
-セッションは実行間で会話コンテキストを保持しますが、各 `Runner.run()` 呼び出しによって返される使用量メトリクスは、その特定の実行のみを表す点に注意してください。セッションでは、以前のメッセージが実行ごとに入力として再度渡されることがあり、それによって後続のターンの入力トークン数が影響を受けます。
+セッションは実行間で会話のコンテキストを保持しますが、`Runner.run()` を呼び出すたびに返される使用量の指標は、その実行のみを対象とします。セッションでは、過去のメッセージが各実行の入力として再度渡されることがあり、以降のターンの入力トークン数に影響します。
 
-## RunState チェックポイントでの使用量 {#usage-in-runstate-checkpoints}
+## RunState チェックポイントの使用量 {#usage-in-runstate-checkpoints}
 
-[`RunResult.to_state()`][agents.result.RunResult.to_state] は、その時点までに蓄積された使用量の独立したスナップショットを取得します。そのチェックポイントから再開された実行は、取得済みの合計から開始し、自身のモデル呼び出しによる使用量を加算します。再開された実行は、それらの新しい合計を元の `RunResult` や、その実行結果から作成された別のチェックポイントには加算しません。
+[`RunResult.to_state()`][agents.result.RunResult.to_state] は、それまでに累積した使用量を独立したスナップショットとして取得します。そのチェックポイントから再開した実行は、保存された集計値を引き継ぎ、再開後のモデル呼び出しの使用量を加算します。再開した実行で加算された使用量は、元の `RunResult` や、同じ実行結果から作成された別のチェックポイントには反映されません。
 
 ```python
 first = await Runner.run(agent, "First request")
@@ -115,11 +119,11 @@ assert resumed_a.context_wrapper.usage is not first.context_wrapper.usage
 assert resumed_b.context_wrapper.usage is not resumed_a.context_wrapper.usage
 ```
 
-この分離は、[`Usage`][agents.usage.Usage] 内の `request_usage_entries` リストにも適用されます。再開されたネスト済みの [`Agent.as_tool()`][agents.agent.Agent.as_tool] 実行は、独立したトップレベルの集計に対する例外です。再開後のモデル使用量は、ネストされた実行の以前のモデル呼び出しと同様に、アクティブな外側の実行の使用量へ意図的に集計されます。
+この分離は、[`Usage`][agents.usage.Usage] 内の `request_usage_entries` リストにも適用されます。ただし、再開されたネストされた [`Agent.as_tool()`][agents.agent.Agent.as_tool] の実行は、トップレベルの実行ごとに独立して集計する原則の例外です。そのネストされた実行で再開前に行われたモデル呼び出しと同様、再開後のモデル使用量も、実行中の外側の実行の使用量に加算される設計です。
 
-## フックでの使用量 {#using-usage-in-hooks}
+## フックでの使用量の利用 {#using-usage-in-hooks}
 
-`RunHooks` を使用している場合、各フックに渡される `context` オブジェクトには `usage` が含まれます。これにより、ライフサイクルの重要な時点で使用量を記録できます。
+`RunHooks` を使用している場合、各フックに渡される `context` オブジェクトには `usage` が含まれています。これにより、ライフサイクルの主要なタイミングで使用量を記録できます。
 
 ```python
 class MyHooks(RunHooks):
@@ -130,9 +134,9 @@ class MyHooks(RunHooks):
 
 ## API リファレンス {#api-reference}
 
-詳細な API ドキュメントについては、以下を参照してください。
+API の詳細については、以下を参照してください。
 
--   [`Usage`][agents.usage.Usage] - 使用量追跡のデータ構造
+-   [`Usage`][agents.usage.Usage] - 使用量を追跡するためのデータ構造
 -   [`RequestUsage`][agents.usage.RequestUsage] - リクエストごとの使用量の詳細
 -   [`RunContextWrapper`][agents.run.RunContextWrapper] - 実行コンテキストからの使用量へのアクセス
--   [`RunHooks`][agents.run.RunHooks] - 使用量追跡ライフサイクルへのフック
+-   [`RunHooks`][agents.run.RunHooks] - 使用量追跡のライフサイクルにフックするための仕組み

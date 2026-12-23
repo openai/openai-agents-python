@@ -70,11 +70,12 @@ from ..logger import (
 )
 from ..memory import Session
 from ..model_settings import ModelSettings
+from ..models._persistent_reasoning import _field, _requests_deadline
 from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
 )
-from ..models._run_context import model_run_context, model_run_context_stream
+from ..models._run_context import defer_model_dispatch, model_run_context, model_run_context_stream
 from ..models.fake_id import normalize_response_id
 from ..models.interface import Model
 from ..result import RunResultStreaming
@@ -91,7 +92,7 @@ from ..tool import (
     HostedMCPTool,
     ProgrammaticToolCallingTool,
     Tool,
-    dispose_resolved_computers,
+    _dispose_run_computers,
 )
 from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from ..tracing import Span, SpanError, agent_span, get_current_trace, task_span, turn_span
@@ -160,6 +161,7 @@ from .items import (
     ensure_nested_history_run_item_occurrence_key,
     has_opaque_model_history,
     normalize_resumed_input,
+    prepare_initial_guardrail_input,
     prepare_model_input_items,
     reconcile_nested_history_owned_input_after_rewrite,
     run_items_to_input_items,
@@ -1008,13 +1010,20 @@ async def _persist_stream_input_if_needed(
     ]
     if input_items_to_save:
         _raise_if_stopped()
+        # Resume skips the initial input. Until the append returns, we cannot tell
+        # whether the Session committed it, even if the write raises or is cancelled.
+        state = streamed_result._state
+        if state is not None:
+            state._terminal_unrecoverable = True
         await save_result_to_session(
             session,
             input_items_to_save,
             [],
-            streamed_result._state,
+            state,
             wrapper=context_wrapper,
         )
+        if state is not None:
+            state._terminal_unrecoverable = False
     streamed_result._stream_input_persisted = True
 
 
@@ -1232,11 +1241,14 @@ async def start_streaming(
 
         pending_server_items: list[RunItem] | None = None
         pending_input_admission_items: list[InputItem] = []
+        checked_input: list[TResponseInputItem] = []
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
-        def _commit_model_turn() -> None:
+        def _commit_model_turn(dispatched: bool) -> None:
             streamed_result.current_turn = current_turn
-            if run_state is not None and _has_output_guardrails(current_agent, run_config):
+            if run_state is not None and (
+                dispatched or _has_output_guardrails(current_agent, run_config)
+            ):
                 run_state._current_turn = current_turn
 
         def _commit_server_response(
@@ -1249,6 +1261,7 @@ async def start_streaming(
                 run_state=run_state,
                 tracker=server_conversation_tracker,
                 admission_items=pending_input_admission_items,
+                checked_input=checked_input,
                 generated_items=streamed_result._model_input_items,
                 session_items=streamed_result.new_items,
                 model_response=model_response,
@@ -1481,7 +1494,7 @@ async def start_streaming(
                 await run_input_guardrails_with_queue(
                     starting_agent,
                     sequential_guardrails,
-                    ItemHelpers.input_to_new_input_list(prepared_turn_input),
+                    prepare_initial_guardrail_input(prepared_turn_input, run_config, streamed=True),
                     context_wrapper,
                     streamed_result,
                     None,
@@ -1824,7 +1837,8 @@ async def start_streaming(
             if streamed_result.is_complete:
                 break
 
-            if run_state is not None and run_state._pending_input:
+            checked_input = list(run_state._pending_input) if run_state is not None else []
+            if run_state is not None and checked_input:
                 if run_state._current_step is None:
                     run_state._current_step = NextStepRunAgain()
                 pending_input = run_state.pending_input
@@ -1863,29 +1877,26 @@ async def start_streaming(
                 and run_state.checkpoint_reason
                 and (max_turns is None or current_turn < max_turns)
             ):
-                await resume_pending_session_write(run_state, session, wrapper=context_wrapper)
-            if run_state is not None and run_state._pending_input:
+                await resume_pending_session_write(
+                    run_state, session, wrapper=context_wrapper, checked_input=checked_input
+                )
+            if run_state is not None and checked_input:
                 store_setting = current_agent.model_settings.resolve(
                     run_config.model_settings
                 ).store
-                admission_items = await admit_pending_input(
+                pending_input_admission_items = await admit_pending_input(
                     run_state=run_state,
+                    checked_input=checked_input,
                     agent=current_agent,
                     session=session,
                     server_conversation_tracker=server_conversation_tracker,
                     store=store_setting,
                     wrapper=context_wrapper,
+                    generated_items=streamed_result._model_input_items,
+                    session_items=streamed_result.new_items,
                 )
-                streamed_result._model_input_items.extend(admission_items)
-                streamed_result.new_items.extend(admission_items)
                 if pending_server_items is not None:
-                    pending_server_items.extend(admission_items)
-                pending_input_admission_items = [
-                    item for item in admission_items if isinstance(item, InputItem)
-                ]
-                if not run_state._pending_input:
-                    run_state._generated_items = list(streamed_result._model_input_items)
-                    run_state._session_items = list(streamed_result.new_items)
+                    pending_server_items.extend(pending_input_admission_items)
 
             current_turn += 1
             streamed_result._current_turn_persisted_item_count = 0
@@ -2019,7 +2030,9 @@ async def start_streaming(
                     await run_input_guardrails_with_queue(
                         starting_agent,
                         sequential_guardrails,
-                        ItemHelpers.input_to_new_input_list(prepared_turn_input),
+                        prepare_initial_guardrail_input(
+                            prepared_turn_input, run_config, streamed=True
+                        ),
                         context_wrapper,
                         streamed_result,
                         current_span,
@@ -2048,7 +2061,9 @@ async def start_streaming(
                         run_input_guardrails_with_queue(
                             starting_agent,
                             parallel_guardrails,
-                            ItemHelpers.input_to_new_input_list(prepared_turn_input),
+                            prepare_initial_guardrail_input(
+                                prepared_turn_input, run_config, streamed=True
+                            ),
                             context_wrapper,
                             streamed_result,
                             current_span,
@@ -2598,9 +2613,7 @@ async def start_streaming(
         finally:
             try:
                 await streamed_result._await_stream_release(
-                    _run_cleanup(
-                        "protected", dispose_resolved_computers, run_context=context_wrapper
-                    )
+                    _run_cleanup("protected", _dispose_run_computers, run_context=context_wrapper)
                 )
             except Exception as error:
                 log_tool_action_warning(
@@ -2690,16 +2703,49 @@ def _prepare_request_input(
     return prepared
 
 
-def _model_attempt_input(
+def _request_effort(
     items: list[TResponseInputItem],
     settings: ModelSettings,
-    on_model_dispatch: Callable[[], None] | None,
+    tracker: OpenAIServerConversationTracker | None,
+) -> str | None:
+    """Find the last explicit effort update visible to this request."""
+    if has_opaque_model_history(settings, ()):
+        return None
+    for item in reversed(items):
+        kind = _field(item, "type")
+        if kind in ("compaction", "compaction_trigger", "item_reference") or (
+            kind is None and _field(item, "id") and not _field(item, "role")
+        ):
+            return None
+        if kind == "configuration_update":
+            effort = _field(_field(item, "reasoning"), "effort")
+            if effort is not None:
+                return effort if isinstance(effort, str) and effort else None
+    if tracker and tracker.previous_response_id and not tracker.conversation_id:
+        return tracker.updated_effort
+    return None
+
+
+def _model_attempt_input(
+    model: Model,
+    items: list[TResponseInputItem],
+    settings: ModelSettings,
+    on_model_dispatch: Callable[[bool], None] | None,
+    *,
+    stream: bool,
 ) -> list[TResponseInputItem]:
     """Validate the actual request after hooks, including on retries."""
     items = items if isinstance(items, list) else list(items)
-    validate_run_settings(settings, items)
+    validate_run_settings(settings, items, model=model)
     if on_model_dispatch is not None:
-        on_model_dispatch()
+        # Once the adapter reports dispatch, even a failed request spends a turn.
+        if model._reports_dispatch(stream=stream) and _requests_deadline(settings, items):
+            defer_model_dispatch(model, partial(on_model_dispatch, True))
+        else:
+            # A worker can select an incompatible adapter when resuming a checkpoint.
+            if reject := getattr(type(model), "_reject_persistent_reasoning", None):
+                reject(settings, items)
+            on_model_dispatch(False)
     return items
 
 
@@ -2816,7 +2862,7 @@ async def run_single_turn_streamed(
     on_response_hooks_started: Callable[[], None] | None = None,
     run_state: RunState[Any] | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
-    on_model_dispatch: Callable[[], None] | None = None,
+    on_model_dispatch: Callable[[bool], None] | None = None,
 ) -> SingleStepResult:
     """Run a single streamed turn and emit events as results arrive."""
     await wait_for_parent_input_guardrails()
@@ -3010,13 +3056,20 @@ async def run_single_turn_streamed(
         session, context_wrapper, filtered.input, model_settings
     )
 
+    updated_effort: str | None = None
+
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
+        nonlocal updated_effort
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
+        items = _model_attempt_input(
+            model, filtered.input, model_settings, on_model_dispatch, stream=True
+        )
+        updated_effort = _request_effort(items, model_settings, server_conversation_tracker)
         return model.stream_response(
             filtered.instructions,
-            _model_attempt_input(filtered.input, model_settings, on_model_dispatch),
+            items,
             model_settings,
             all_tools,
             output_schema,
@@ -3174,6 +3227,10 @@ async def run_single_turn_streamed(
             streamed_result._record_run_loop_failure(terminal_error, "model")
             raise terminal_error
 
+    if final_response._configuration_updates or (
+        server_conversation_tracker and not conversation_id and final_response.response_id
+    ):
+        final_response._updated_effort = updated_effort
     # Fold in earlier attempts once, after the stream has finished successfully.
     final_response.usage = apply_retry_attempt_usage(
         final_response.usage, stream_failed_retry_attempts[0], reported_usage
@@ -3187,7 +3244,7 @@ async def run_single_turn_streamed(
         # Streaming uses the same rewind helper, so a successful retry must restore delivered
         # input tracking before the next turn computes server-managed deltas.
         server_conversation_tracker.mark_input_as_sent(filtered.input)
-        server_conversation_tracker.mark_input_as_accepted(filtered.input)
+        server_conversation_tracker.mark_input_as_accepted(filtered.input, final_response)
         server_conversation_tracker.track_server_items(final_response)
     if run_state is not None:
         run_state._handoff_guardrails_pending = False
@@ -3280,7 +3337,7 @@ async def run_single_turn(
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
-    on_model_dispatch: Callable[[], None] | None = None,
+    on_model_dispatch: Callable[[bool], None] | None = None,
 ) -> SingleStepResult:
     """Run a single non-streaming turn of the agent loop."""
     await wait_for_parent_input_guardrails()
@@ -3414,7 +3471,7 @@ async def get_new_response(
     defer_llm_end_hooks: bool = False,
     reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
-    on_model_dispatch: Callable[[], None] | None = None,
+    on_model_dispatch: Callable[[bool], None] | None = None,
 ) -> ModelResponse:
     """Call the model and return the raw response, handling retries and hooks."""
     public_agent = bindings.public_agent
@@ -3498,25 +3555,35 @@ async def get_new_response(
     compaction_input_digests = prepare_compaction_model_input(
         session, context_wrapper, filtered.input, model_settings
     )
+    updated_effort: str | None = None
+
+    def get_model_response() -> Awaitable[ModelResponse]:
+        nonlocal updated_effort
+        items = _model_attempt_input(
+            model, filtered.input, model_settings, on_model_dispatch, stream=False
+        )
+        updated_effort = _request_effort(items, model_settings, server_conversation_tracker)
+        return model.get_response(
+            system_instructions=filtered.instructions,
+            input=items,
+            model_settings=model_settings,
+            tools=all_tools,
+            output_schema=output_schema,
+            handoffs=handoffs,
+            tracing=get_model_tracing_impl(
+                run_config.tracing_disabled, run_config.trace_include_sensitive_data
+            ),
+            previous_response_id=previous_response_id,
+            conversation_id=conversation_id,
+            prompt=prompt_config,
+        )
+
     with (
         model_run_context(tool_use_tracker),
         record_failed_attempt_usage_on_error(context_wrapper.usage) as reported_usage,
     ):
         new_response = await get_response_with_retry(
-            get_response=lambda: model.get_response(
-                system_instructions=filtered.instructions,
-                input=_model_attempt_input(filtered.input, model_settings, on_model_dispatch),
-                model_settings=model_settings,
-                tools=all_tools,
-                output_schema=output_schema,
-                handoffs=handoffs,
-                tracing=get_model_tracing_impl(
-                    run_config.tracing_disabled, run_config.trace_include_sensitive_data
-                ),
-                previous_response_id=previous_response_id,
-                conversation_id=conversation_id,
-                prompt=prompt_config,
-            ),
+            get_response=get_model_response,
             rewind=rewind_model_request,
             retry_settings=model_settings.retry,
             reported_usage=reported_usage,
@@ -3529,12 +3596,16 @@ async def get_new_response(
                 isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
             ),
         )
+    if new_response._configuration_updates or (
+        server_conversation_tracker and not conversation_id and new_response.response_id
+    ):
+        new_response._updated_effort = updated_effort
     if server_conversation_tracker is not None:
         # Retry helpers rewind sent-input tracking before replaying a failed request. Mark the
         # filtered input as delivered again once a retry succeeds so subsequent turns only send
         # new deltas.
         server_conversation_tracker.mark_input_as_sent(filtered.input)
-        server_conversation_tracker.mark_input_as_accepted(filtered.input)
+        server_conversation_tracker.mark_input_as_accepted(filtered.input, new_response)
         server_conversation_tracker.track_server_items(new_response)
 
     record_compaction_model_response(

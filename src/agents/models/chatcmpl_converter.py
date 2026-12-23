@@ -1094,7 +1094,7 @@ class Converter:
 
         raise UserError(
             f"Hosted tools are not supported with the ChatCompletions API. Got tool type: "
-            f"{type(tool)}, tool: {tool}"
+            f"{type(tool).__name__}. Use the Responses API instead."
         )
 
     @classmethod

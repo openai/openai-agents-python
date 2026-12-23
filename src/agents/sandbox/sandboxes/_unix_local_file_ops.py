@@ -176,6 +176,18 @@ class _FileOps:
         with self.parent(path, for_write=True) as (parent_fd, name):
             _remove_at(parent_fd, name, recursive=recursive)
 
+    @staticmethod
+    def entry_identity(parent_fd: int, name: str) -> tuple[int, int, int, int]:
+        parent = os.fstat(parent_fd)
+        entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        return parent.st_dev, parent.st_ino, entry.st_dev, entry.st_ino
+
+    def unlink(self, path: Path, expected: tuple[int, int, int, int] | None) -> None:
+        with self.parent(path, for_write=True) as (parent_fd, name):
+            if expected is not None and self.entry_identity(parent_fd, name) != expected:
+                raise OSError("File or parent changed before removal")
+            os.unlink(name, dir_fd=parent_fd)
+
     def listing(self, path: Path) -> list[dict[str, str | int]]:
         with self.parent(path) as (parent_fd, name):
             entry = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -306,6 +318,14 @@ def _main() -> None:
     elif operation == "ls":
         (path,) = paths
         print(json.dumps(files.listing(path), ensure_ascii=True))
+    elif operation == "unlink":
+        (path,) = paths
+        missing_ok, expected = json.load(sys.stdin.buffer)
+        try:
+            files.unlink(path, tuple(expected) if expected is not None else None)
+        except FileNotFoundError:
+            if not missing_ok:
+                raise
     elif operation == "rename":
         source, destination = paths
         files.rename(source, destination)

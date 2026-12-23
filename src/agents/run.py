@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import warnings
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
@@ -114,11 +115,13 @@ from .run_internal.guardrails import (
     RunSettingsCheck,
     input_guardrail_tool_gate_scope,
     track_input_guardrail_task,
+    validate_provider_output,
 )
 from .run_internal.items import (
     copy_input_items,
     ensure_nested_history_run_item_occurrence_key,
     normalize_resumed_input,
+    prepare_initial_guardrail_input,
     reconcile_nested_history_owned_input_after_rewrite,
 )
 from .run_internal.model_provider_lifecycle import (
@@ -201,7 +204,7 @@ from .run_internal.tool_use_tracker import (
 from .run_state import RunState
 from .sandbox.memory.rollouts import terminal_metadata_for_exception
 from .sandbox.runtime import SandboxRuntime
-from .tool import dispose_resolved_computers
+from .tool import _computer_run_scope, _dispose_run_computers
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import (
     Span,
@@ -299,10 +302,20 @@ def _validate_initial_session(
     input: str | list[TResponseInputItem] | RunState[Any],
     has_hooks: bool,
 ) -> RunSettingsCheck | None:
-    if isinstance(input, RunState) and conversation_id is None:
-        conversation_id = input._conversation_id
+    expired = False
+    if isinstance(input, RunState):
+        if conversation_id is None:
+            conversation_id = input._conversation_id
+        # A saved approval can follow an expiry or an update from an earlier response.
+        for response in input._model_responses:
+            if response._configuration_updates:
+                validate_provider_output(response)
+            if response.checkpoint_reason == "reasoning_deadline_exceeded":
+                expired = True
     if _persistent_reasoning.supports_session(session, conversation_id):
-        return None
+        if not isinstance(input, RunState):
+            return None
+        return partial(_persistent_reasoning.validate_worker_deadline, required=expired)
     if isinstance(input, RunState):
         # Approved work can run before the next model call, even after an opt-out.
         history = _persistent_reasoning.has_provider_history(
@@ -669,16 +682,23 @@ class AgentRunner:
                         input,
                         kwargs.get("hooks") is not None,
                     )
+
+                    async def run_body() -> RunResult:
+                        # The response owner can run this body in a separate task.
+                        async with contextlib.AsyncExitStack() as resources:
+                            return await self._run_impl(starting_agent, input, resources, **kwargs)
+
                     with (
                         agent_tool_configuration_run(configuration_agent),
                         input_guardrail_tool_gate_scope(
                             should_cancel_parallel_model_task_on_input_guardrail_trip,
                             settings_check=settings_check,
+                            run_state=input if isinstance(input, RunState) else None,
                         ),
                     ):
                         return await _run_with_response_owner(
                             input if isinstance(input, RunState) else None,
-                            lambda: self._run_impl(starting_agent, input, **kwargs),
+                            run_body,
                         )
                 except BaseException as error:
                     failed = True
@@ -708,6 +728,7 @@ class AgentRunner:
         self,
         starting_agent: Agent[TContext],
         input: str | list[TResponseInputItem] | RunState[TContext],
+        resources: contextlib.AsyncExitStack,
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResult:
         context = kwargs.get("context")
@@ -771,6 +792,7 @@ class AgentRunner:
                 run_state=run_state,
                 context=context,
             )
+            await resources.enter_async_context(_computer_run_scope(context_wrapper))
             context_wrapper._resolve_function_approval_owners(starting_agent)
             context = context_wrapper.context
 
@@ -791,6 +813,7 @@ class AgentRunner:
                 auto_previous_response_id=auto_previous_response_id,
             )
             context_wrapper = ensure_context_wrapper(context)
+            await resources.enter_async_context(_computer_run_scope(context_wrapper))
             context_wrapper._resolve_function_approval_owners(starting_agent)
             context = context_wrapper.context
             set_agent_tool_state_scope(context_wrapper, uuid4().hex)
@@ -1013,6 +1036,7 @@ class AgentRunner:
 
                 pending_server_items: list[RunItem] | None = None
                 pending_input_admission_items: list[InputItem] = []
+                checked_input: list[TResponseInputItem] = []
                 input_guardrail_results: list[InputGuardrailResult] = (
                     list(run_state._input_guardrail_results) if run_state is not None else []
                 )
@@ -1021,8 +1045,10 @@ class AgentRunner:
                 def _attempt_input_guardrail_results() -> list[InputGuardrailResult]:
                     return input_guardrail_results[input_guardrail_attempt_start:]
 
-                def _commit_model_turn() -> None:
-                    if run_state is not None and _has_output_guardrails(current_agent, run_config):
+                def _commit_model_turn(dispatched: bool) -> None:
+                    if run_state is not None and (
+                        dispatched or _has_output_guardrails(current_agent, run_config)
+                    ):
                         run_state._current_turn = current_turn
 
                 def _commit_server_response(
@@ -1035,6 +1061,7 @@ class AgentRunner:
                         run_state=run_state,
                         tracker=server_conversation_tracker,
                         admission_items=pending_input_admission_items,
+                        checked_input=checked_input,
                         generated_items=generated_items,
                         session_items=session_items,
                         model_response=model_response,
@@ -1167,7 +1194,9 @@ class AgentRunner:
                             await run_input_guardrails(
                                 starting_agent,
                                 sequential_guardrails,
-                                copy_input_items(original_input),
+                                prepare_initial_guardrail_input(
+                                    original_input, run_config, streamed=False
+                                ),
                                 context_wrapper,
                                 input_guardrail_results,
                             )
@@ -1646,8 +1675,8 @@ class AgentRunner:
                         if run_state._current_step is None:
                             run_state._current_step = NextStepRunAgain()
 
-                        pending_input = run_state.pending_input
-                        if pending_input:
+                        checked_input = list(run_state._pending_input)
+                        if checked_input:
                             pending_guardrails = current_agent.input_guardrails + (
                                 run_config.input_guardrails or []
                             )
@@ -1655,7 +1684,7 @@ class AgentRunner:
                                 await run_input_guardrails(
                                     current_agent,
                                     pending_guardrails,
-                                    pending_input,
+                                    run_state.pending_input,
                                     context_wrapper,
                                     input_guardrail_results,
                                 )
@@ -1666,26 +1695,25 @@ class AgentRunner:
                             max_turns is None or current_turn < max_turns
                         ):
                             await resume_pending_session_write(
-                                run_state, session, wrapper=context_wrapper
+                                run_state,
+                                session,
+                                wrapper=context_wrapper,
+                                checked_input=checked_input,
                             )
-                        if pending_input:
-                            admission_items = await admit_pending_input(
+                        if checked_input:
+                            pending_input_admission_items = await admit_pending_input(
                                 run_state=run_state,
+                                checked_input=checked_input,
                                 agent=current_agent,
                                 session=session,
                                 server_conversation_tracker=server_conversation_tracker,
                                 store=store_setting,
                                 wrapper=context_wrapper,
+                                generated_items=generated_items,
+                                session_items=session_items,
                             )
-                            generated_items.extend(admission_items)
-                            session_items.extend(admission_items)
                             if pending_server_items is not None:
-                                pending_server_items.extend(admission_items)
-                            pending_input_admission_items = [
-                                item for item in admission_items if isinstance(item, InputItem)
-                            ]
-                            if not run_state._pending_input:
-                                run_state._retain_history(list(generated_items), session_items)
+                                pending_server_items.extend(pending_input_admission_items)
                     current_turn += 1
                     if max_turns is not None and current_turn > max_turns:
                         _error_tracing.attach_error_to_span(
@@ -1886,7 +1914,9 @@ class AgentRunner:
                                     await run_input_guardrails(
                                         starting_agent,
                                         sequential_guardrails,
-                                        copy_input_items(original_input),
+                                        prepare_initial_guardrail_input(
+                                            original_input, run_config, streamed=False
+                                        ),
                                         context_wrapper,
                                         input_guardrail_results,
                                     )
@@ -1942,7 +1972,9 @@ class AgentRunner:
                                     run_input_guardrails(
                                         starting_agent,
                                         parallel_guardrails,
-                                        copy_input_items(original_input),
+                                        prepare_initial_guardrail_input(
+                                            original_input, run_config, streamed=False
+                                        ),
                                         context_wrapper,
                                         input_guardrail_results,
                                     )
@@ -2703,7 +2735,7 @@ class AgentRunner:
                             try:
                                 await _run_cleanup(
                                     "protected",
-                                    dispose_resolved_computers,
+                                    _dispose_run_computers,
                                     run_context=context_wrapper,
                                 )
                             except Exception as error:
@@ -3128,6 +3160,7 @@ class AgentRunner:
                 sandbox_runtime.apply_result_metadata(streamed_result)
 
         # Kick off the actual agent loop in the background and return the streamed result object.
+        @_computer_run_scope(context_wrapper, stream=streamed_result)
         async def run_loop_impl() -> None:
             configuration_agent = (
                 run_state._current_agent
@@ -3140,7 +3173,7 @@ class AgentRunner:
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
                 agent_tool_configuration_run(configuration_agent),
-                input_guardrail_tool_gate_scope(settings_check=settings_check),
+                input_guardrail_tool_gate_scope(settings_check=settings_check, run_state=run_state),
                 track_span_usage(),
             ):
                 await start_streaming(

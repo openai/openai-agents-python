@@ -99,8 +99,8 @@ from agents.run_internal.run_loop import (
 from agents.run_state import (
     CURRENT_SCHEMA_VERSION,
     MCP_APPROVAL_SCHEMA_VERSION,
-    MCP_OMISSION_SCHEMA_VERSION,
     PROVIDER_ITEMS_SCHEMA_VERSION,
+    RESPONSE_METADATA_SCHEMA_VERSION,
     SCHEMA_VERSION_SUMMARIES,
     SUPPORTED_SCHEMA_VERSIONS,
     RunState,
@@ -9091,7 +9091,7 @@ class TestRunStateSerializationEdgeCases:
                 "1.25",
                 CURRENT_SCHEMA_VERSION,
                 MCP_APPROVAL_SCHEMA_VERSION,
-                MCP_OMISSION_SCHEMA_VERSION,
+                RESPONSE_METADATA_SCHEMA_VERSION,
                 PROVIDER_ITEMS_SCHEMA_VERSION,
             }
         )

@@ -317,7 +317,7 @@ agent = Agent(
 The `tool_use_behavior` parameter in the `Agent` configuration controls how tool outputs are handled:
 
 - `"run_llm_again"`: The default. Tools are run, and the LLM processes the results to produce a final response.
-- `"stop_on_first_tool"`: The output of the first tool call is used as the final response, without further LLM processing.
+- `"stop_on_first_tool"`: The runner uses the first function tool's output as the final response. If the same model response also requests a [handoff](handoffs.md), the runner handles the handoff after the tool runs and before deciding whether to end the run. A successful handoff lets the receiving agent continue the run, even after a pause for [tool approval](results.md#add-input-before-resuming).
 
 ```python
 from agents import Agent
