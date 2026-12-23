@@ -22,6 +22,18 @@ def recovery() -> ScriptedModel:
     )
 
 
+async def test_natural_requests_are_the_default_and_stress_is_opt_in() -> None:
+    query = "What does PDF stand for?"
+    natural = ScriptedModel([[assistant_message("Portable Document Format")]])
+    directed = ScriptedModel([[assistant_message("No skill applies.")]])
+    await probe(selection_skills(), query, natural)
+    await probe(selection_skills(), query, directed, stress=True)
+    assert natural.calls[0].input == [{"role": "user", "content": query}]
+    assert natural.calls[0].system_instructions == directed.calls[0].system_instructions
+    assert "Consult the applicable skill before answering." in str(directed.calls[0].input)
+    assert query in str(directed.calls[0].input)
+
+
 async def test_recovery_preserves_order_and_excludes_listing() -> None:
     trace = await probe(selection_skills(), "Check failed builds", recovery(), catalog="compact")
     assert trace.tools == ("list_skills", "read_skill", "read_skill")
@@ -52,6 +64,29 @@ async def test_last_read_can_finish_without_reaching_a_model() -> None:
     )
     assert trace.exhausted and trace.turns == 3
     assert trace.reads == (Read("gh-address-comments", True, True), Read("gh-fix-ci", True, False))
+
+
+@pytest.mark.parametrize("stress", [False, True])
+def test_reach_runtime_identifies_and_forwards_the_request_mode(
+    tmp_path: Path, stress: bool
+) -> None:
+    pytest.importorskip("reach.metrics")
+    models: list[ScriptedModel] = []
+
+    def make_model() -> ScriptedModel:
+        model = ScriptedModel([[assistant_message("Done")]])
+        models.append(model)
+        return model
+
+    runtime = sdk_runtime("scripted", model_factory=make_model, stress=stress)
+    assert runtime.name == ("agents-sdk-full-stress" if stress else "agents-sdk-full-natural")
+    study = selection_study(tmp_path, runtime)
+    assert len(models) == len(study.query_set.queries) == 29
+    for model, query in zip(models, study.query_set.queries, strict=True):
+        if stress:
+            assert "Consult the applicable skill before answering." in str(model.calls[0].input)
+        else:
+            assert model.calls[0].input == [{"role": "user", "content": query.text}]
 
 
 def test_official_reach_scores_recovery_and_separates_errors(tmp_path: Path) -> None:

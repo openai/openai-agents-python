@@ -149,6 +149,7 @@ async def evaluate(
     transfer = case.name.startswith("transfer-")
     routes = {"R72": "pending", "S38": "in_transit"}
     lookup_description = "Get the current order's status using the appropriate service route."
+    instructions: str | None
     if transfer:
         services, routes = service_catalog()
         skills = list(services.values())
@@ -158,10 +159,7 @@ async def evaluate(
         instructions = INSTRUCTIONS
     elif routing:
         skills = selection_skills()
-        instructions = (
-            "Route this request to a relevant skill using read_skill. "
-            "If none applies, reply NO_SKILL. Do not perform the task."
-        )
+        instructions = None
     else:
         skills = list(SUPPORT)
         instructions = (
@@ -243,7 +241,7 @@ async def evaluate(
                         None,
                     )
     correct_actions = actions == ([case.route] if case.route else [])
-    abstained = answer is not None and not reads and (not routing or answer == "NO_SKILL")
+    abstained = answer is not None and not reads
     selected = reads[0] == case.target if reads else case.target is None and abstained
     followed = (
         reads == [case.target] and delivered_at is not None and delivered_at <= first_action

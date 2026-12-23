@@ -31,6 +31,7 @@ from agents.run_config import CallModelData, ModelInputData
 
 from ._skill_eval import Catalog, cases, selection_skills
 
+# Keep the historical selection instruction for the opt-in stress test.
 TASK = (
     "Decide whether a skill applies to the request below. Consult the applicable skill "
     "before answering. If none applies or clarification is needed, do not open a skill. "
@@ -69,6 +70,7 @@ async def probe(
     catalog: Catalog = "full",
     max_turns: int = 5,
     settings: ModelSettings | None = None,
+    stress: bool = False,
 ) -> Trace:
     """Collect ordered attempts, exact tool results and receipt in later model input."""
     documents = {s.name: s.markdown for s in skills}
@@ -97,7 +99,7 @@ async def probe(
     try:
         run = await Runner.run(
             agent,
-            TASK + query,
+            TASK + query if stress else query,
             max_turns=max_turns,
             run_config=RunConfig(tracing_disabled=True, call_model_input_filter=observe),
         )
@@ -158,13 +160,14 @@ def sdk_runtime(
     max_turns: int = 5,
     model_factory: Callable[[], Model] | None = None,
     settings: ModelSettings | None = None,
+    stress: bool = False,
     record: Callable[[str, Trace], None] | None = None,
 ) -> Any:
     """Build a synchronous Reach runtime for trusted catalogs. Supply a fresh model per probe."""
     from reach.runtime import AgentOptions, AgentRuntime, CatalogFit, SelectionOutcome
 
     class SDKRuntime(AgentRuntime):
-        name = "agents-sdk-" + catalog
+        name = "agents-sdk-" + catalog + ("-stress" if stress else "-natural")
 
         names_only = catalog == "compact"
 
@@ -204,6 +207,7 @@ def sdk_runtime(
                     catalog=catalog,
                     max_turns=self.max_turns,
                     settings=settings,
+                    stress=stress,
                 )
 
             if model_factory is not None:
@@ -296,6 +300,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
     parser.add_argument("--catalog", choices=["full", "compact"], default="full")
+    parser.add_argument(
+        "--stress",
+        action="store_true",
+        help="Prepend an explicit skill selection task instead of sending each request as written.",
+    )
     args = parser.parse_args()
     if (
         os.environ.get("OPENAI_API_KEY_SOURCE") != "service-account"
@@ -304,7 +313,7 @@ def main() -> int:
         raise SystemExit("A service account is required.")
     from reach.metrics import classification_report
 
-    runtime = sdk_runtime(args.model, catalog=args.catalog)
+    runtime = sdk_runtime(args.model, catalog=args.catalog, stress=args.stress)
     with tempfile.TemporaryDirectory() as directory:
         study = selection_study(Path(directory), runtime)
     report = classification_report(study.results, study.query_set.queries)

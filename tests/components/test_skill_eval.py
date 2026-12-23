@@ -45,8 +45,12 @@ async def test_browse_is_neutral_and_stopping_does_not_imply_delivery(catalog: C
 
 @pytest.mark.parametrize("unwanted", [False, True])
 async def test_negative_counts_even_an_unsuccessful_read(unwanted: bool) -> None:
-    model = ScriptedModel([[read("missing")] if unwanted else [assistant_message("NO_SKILL")]])
-    row = await evaluate(cases("selection")[-1], "full", model)
+    reply = read("missing") if unwanted else assistant_message("The slope is constant.")
+    model = ScriptedModel([[reply]])
+    case = cases("selection")[-1]
+    row = await evaluate(case, "full", model)
+    assert model.calls[0].input == [{"role": "user", "content": case.prompt}]
+    assert (model.calls[0].system_instructions or "").startswith("## Direct skills")
     assert row["abstained"] == row["first_correct"] == (not unwanted)
 
 
@@ -113,8 +117,8 @@ async def test_exhausted_browsing_is_a_failure_with_usage() -> None:
 
 @pytest.mark.parametrize("catalog", ["full", "compact"])
 async def test_candidate_preserves_task_catalog_and_tools(catalog: Catalog) -> None:
-    sdk = ScriptedModel([[assistant_message("NO_SKILL")]])
-    challenger = ScriptedModel([[assistant_message("NO_SKILL")]])
+    sdk = ScriptedModel([[assistant_message("Please clarify.")]])
+    challenger = ScriptedModel([[assistant_message("Please clarify.")]])
     case = cases("selection")[-1]
     await evaluate(case, catalog, sdk)
     await evaluate(case, catalog, challenger, variant="intent")
