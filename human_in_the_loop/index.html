@@ -1279,6 +1279,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#resume-a-run-on-a-timer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Resume a run on a timer
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#long-running-approvals" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5393,6 +5404,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#resume-a-run-on-a-timer" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Resume a run on a timer
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#long-running-approvals" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5765,6 +5787,39 @@
 <li><strong>Sessions and memory</strong>: Pass a session to <code>Runner.run</code> to preserve conversation history across turns, and use <code>RunState</code> to preserve approval decisions when resuming a paused run. SQLite and OpenAI Conversations session variants are in <code>examples/memory/memory_session_hitl_example.py</code> and <code>examples/memory/openai_session_hitl_example.py</code>.</li>
 <li><strong>Realtime agents</strong>: The realtime demo exposes WebSocket messages that approve or reject tool calls via <code>approve_tool_call</code> / <code>reject_tool_call</code> on the <code>RealtimeSession</code> (see <code>examples/realtime/app/server.py</code> for the server-side handlers and <a href="../realtime/guide/#tool-approvals">Realtime guide</a> for the API surface).</li>
 </ul>
+<h2 id="resume-a-run-on-a-timer">Resume a run on a timer</h2>
+<p>For a reminder, your app can use a tool approval to pause the run until the reminder is due. The worker can exit while your app waits. This pattern works without <a href="../running_agents/#persistent-reasoning">persistent reasoning</a>.</p>
+<p>Run the <a href="https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/scheduled_wait.py">scheduled wait example</a> from the repository root. It uses a scripted model and a simulated clock, so you don't need an API key.</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>uv<span class="w"> </span>run<span class="w"> </span>python<span class="w"> </span>examples/agent_patterns/scheduled_wait.py
+</span></code></pre></div>
+<p>The agent requests a six-hour wait. Two hours later, a second worker reads the saved wake time and prints <code>4 hours left.</code> The user says they already checked the report, so the worker cancels the reminder.</p>
+<p>Keep <code>wait_for</code> as the only tool on this agent. It requires approval. After the run pauses, call <code>schedule_wait(result.to_state(), now=...)</code>. For a <a href="../streaming/#streaming-and-approvals">streamed run</a>, finish reading the stream first.</p>
+<p>The example checks for one pending <code>wait_for</code> call, a duration of 1 to 86,400 seconds, and a remaining model turn. Save the returned <code>ScheduledWait</code> on the server. It holds the serialized state, tool call ID, and <code>wake_at</code> in Unix seconds. Set a timer for <code>wake_at</code>.</p>
+<table>
+<thead>
+<tr>
+<th>What arrives</th>
+<th>What the worker does</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A timer fires early</td>
+<td>Keep the record and set the timer for the original wake time. Skip the model call.</td>
+</tr>
+<tr>
+<td>A user message arrives before the wake time</td>
+<td>Claim the record, reject the wait, and add the message to the state.</td>
+</tr>
+<tr>
+<td>A timer or message arrives at or after the wake time</td>
+<td>Claim the record, approve the wait, and add any message to the state.</td>
+</tr>
+</tbody>
+</table>
+<p>The example uses in-memory dictionaries. In production, check ownership and claim the record in one transaction so only one worker can resume it. Keep the record until you save the result.</p>
+<p>Pass the same time and message to <code>claim_wait()</code> and <code>prepare_resume()</code>. Only the worker that claims the record should call <code>prepare_resume()</code>. Pass the returned <code>RunState</code> to the runner with the original guardrails, hooks, and session.</p>
+<p>If a guardrail blocks an early message, the session may already contain the rejection of the wait. <a href="#recovering-after-a-crash">Check the saved outcome</a> before retrying. Never approve a call that already has a result.</p>
 <h2 id="long-running-approvals">Long-running approvals</h2>
 <p><code>RunState</code> is designed to be durable. Use <code>state.to_json()</code> or <code>state.to_string()</code> to store pending work in a database or queue and recreate it later with <code>RunState.from_json(...)</code> or <code>RunState.from_string(...)</code>.</p>
 <h3 id="keep-approval-state-on-the-server">Keep approval state on the server</h3>
@@ -5795,6 +5850,7 @@
 <p>Serialized run state includes your app context plus SDK-managed runtime metadata such as approvals, usage, serialized <code>tool_input</code>, nested agent-as-tool resumptions, trace metadata, and server-managed conversation settings. If you plan to store or transmit serialized state, treat <code>RunContextWrapper.context</code> as persisted data and avoid placing secrets there unless you intentionally want them to travel with the state.</p>
 <h2 id="versioning-pending-tasks">Versioning pending tasks</h2>
 <p>If approvals may sit for a while, store a version marker for your agent definitions or SDK alongside the serialized state. You can then route deserialization to the matching code path to avoid incompatibilities when models, prompts, or tool definitions change.</p>
+<p>Snapshots with model checkpoints, turn decisions, provider timing records, or saved reasoning effort updates require a worker that can read <code>RunState</code> schema <code>1.29</code>. This also applies when a nested run needs that schema. Older workers reject the snapshot.</p>
 <p>During a rolling upgrade, update the workers that read checkpoints before enabling new writers, or route checkpoints to compatible workers. For example, SDK <code>0.26.2</code> can read schema <code>1.22</code> from <code>0.26.1</code>, but every save with <code>0.26.2</code> writes schema <code>1.26</code>, even when you load and save an older checkpoint without changing any approvals. If you roll back to <code>0.26.1</code>, those workers cannot resume the newly saved checkpoints.</p>
 
 

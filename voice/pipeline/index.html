@@ -5662,6 +5662,7 @@
       dataclass
   " href="../../ref/voice/events/#agents.voice.events.VoiceStreamEventError"><code>VoiceStreamEventError</code></a>, which is an error event.</li>
 </ol>
+<p>If the model pauses at a checkpoint, <code>SingleAgentVoiceWorkflow</code> raises <code>UserError</code>. The user may already have heard part of the response. To <a href="../../running_agents/#resume-in-another-process">save and resume the run</a>, implement a custom <a class="autorefs autorefs-internal" title="VoiceWorkflowBase" href="../../ref/voice/workflow/#agents.voice.workflow.VoiceWorkflowBase"><code>VoiceWorkflowBase</code></a>.</p>
 <p>Terminal pipeline errors are raised while the application consumes <a class="autorefs autorefs-internal" title="stream
 
 

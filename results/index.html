@@ -5715,6 +5715,15 @@
 <td><code>last_response_id</code></td>
 </tr>
 <tr>
+<td>Why the model paused and how to resume the run</td>
+<td><a class="autorefs autorefs-internal" title="checkpoint_reason
+
+
+  
+      property
+  " href="../ref/result/#agents.result.RunResultBase.checkpoint_reason"><code>checkpoint_reason</code></a> and <code>to_state()</code></td>
+</tr>
+<tr>
 <td>Pending approvals and a resumable snapshot</td>
 <td><code>interruptions</code> and <code>to_state()</code></td>
 </tr>
@@ -5738,7 +5747,7 @@
 <ul>
 <li>a <code>str</code>, if the last agent did not have an <code>output_type</code> defined</li>
 <li>an object of type <code>last_agent.output_type</code>, if the model produced the final answer and the last agent had an output type defined</li>
-<li><code>None</code>, if the run stopped before a final output was produced, for example because it paused on an approval interruption</li>
+<li><code>None</code>, if the run stopped before producing a final output, for example at a checkpoint or a tool approval</li>
 </ul>
 <p>If <a href="../agents/#tool-use-behavior">tool use behavior</a> ends the run with a tool result, for example with <code>stop_on_first_tool</code>, the SDK skips the model step that parses the answer using <code>output_type</code>. For a custom <code>output_type</code>, validate the tool result yourself before treating <code>final_output</code> as that type.</p>
 <p>Output guardrails run before the run finishes. If an output guardrail expects a Pydantic model, have the tool return a validated model instance. Check the output type in the guardrail before reading model fields, because tool errors can produce a string instead. <code>final_output_as()</code> does not parse or convert the value.</p>
@@ -5746,7 +5755,30 @@
 <p class="admonition-title">Note</p>
 <p><code>final_output</code> is typed as <code>Any</code>. Handoffs can change which agent finishes the run, so the SDK cannot statically know the full set of possible output types.</p>
 </div>
-<p>For a streamed run, finish consuming <code>stream_events()</code> and check for pending approvals before you read <code>final_output</code>. See <a href="../streaming/#choose-what-to-show-users">Choose what to show users</a>.</p>
+<p>For a streamed run, finish consuming <a href="../streaming/#choose-what-to-show-users"><code>stream_events()</code></a> first. Check why the run stopped before you display an answer.</p>
+<table>
+<thead>
+<tr>
+<th>What you see</th>
+<th>What to do</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>result.checkpoint_reason == "reasoning_deadline_exceeded"</code></td>
+<td>Save <code>result.to_state()</code>. The model paused, and <code>interruptions</code> is empty. <a href="../running_agents/#resume-in-another-process">Renew the deadline</a> if you want the agent to continue and it has turns left.</td>
+</tr>
+<tr>
+<td><code>result.interruptions</code> contains tool calls</td>
+<td><a href="#interruptions-and-run-state">Review the calls</a> and approve or reject each one on the saved state.</td>
+</tr>
+<tr>
+<td>The agent finished with an answer</td>
+<td>Use <code>result.final_output</code>. Earlier messages can describe work in progress.</td>
+</tr>
+</tbody>
+</table>
+<p>Custom models can supply other checkpoint reasons. Follow the model's instructions for resuming. After cancellation, <a href="../streaming/#cancel-streaming-after-the-current-turn">check where the run stopped</a> before starting another turn.</p>
 <h2 id="choose-which-messages-to-show-in-chat">Choose which messages to show in chat</h2>
 <p>One user question can start several runs. A router might return <code>math</code> to select a tutor. The tutor answers the question in a second run. Each run has its own <code>final_output</code>. Neither the <code>assistant</code> role nor a message's <code>phase</code> tells you which output belongs in chat.</p>
 <p>Keep the visible chat in your app. In this example, the two runs share a <a href="../running_agents/#server-managed-conversations">server-managed conversation</a>. The tutor already has the question and the routing decision in its history, so the second run sends only a new instruction.</p>
@@ -5885,6 +5917,12 @@
   
       dataclass
   " href="../ref/items/#agents.items.MessageOutputItem"><code>MessageOutputItem</code></a> for assistant messages</li>
+<li><a class="autorefs autorefs-internal" title="ProviderItem
+
+
+  
+      dataclass
+  " href="../ref/items/#agents.items.ProviderItem"><code>ProviderItem</code></a> for provider output the SDK keeps for replay, such as the reasoning deadline and hosted clock calls</li>
 <li><a class="autorefs autorefs-internal" title="ReasoningItem
 
 
@@ -6070,7 +6108,7 @@
 
   
       async
-  " href="../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a> first, then inspect <code>result.interruptions</code> and resume from <code>result.to_state()</code>. For the full approval flow, see <a href="../human_in_the_loop/">Human-in-the-loop</a>.</p>
+  " href="../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a> first. Check <a href="#final-output">why the run stopped</a> before resuming from <code>result.to_state()</code>. For the full approval flow, see <a href="../human_in_the_loop/">Human-in-the-loop</a>.</p>
 <h3 id="server-managed-continuation">Server-managed continuation</h3>
 <p><a class="autorefs autorefs-internal" title="last_response_id
 
@@ -6125,12 +6163,12 @@
   
       class-attribute
       instance-attribute
-  " href="../ref/result/#agents.result.RunResultStreaming.is_complete"><code>is_complete</code></a> to see whether the streamed run has fully finished</li>
+  " href="../ref/result/#agents.result.RunResultStreaming.is_complete"><code>is_complete</code></a> to see whether the stream has ended, including at a checkpoint or approval</li>
 <li><a class="autorefs autorefs-internal" title="cancel" href="../ref/result/#agents.result.RunResultStreaming.cancel"><code>cancel(...)</code></a> to stop the run immediately or after the current turn</li>
 </ul>
 <p>Keep consuming <code>stream_events()</code> until the async iterator finishes. A streaming run is not complete until that iterator ends, and summary properties such as <code>final_output</code>, <code>interruptions</code>, <code>raw_responses</code>, and session-persistence side effects may still be settling after the last visible token arrives.</p>
 <p>If you call <code>cancel()</code>, continue consuming <code>stream_events()</code> so cancellation and cleanup can finish correctly.</p>
-<p>Python does not expose a separate streamed <code>completed</code> promise or <code>error</code> property. Streaming failures that terminate the run are raised by <code>stream_events()</code>, and <code>is_complete</code> reflects whether the run has reached its terminal state.</p>
+<p>Python does not expose a separate streamed <code>completed</code> promise or <code>error</code> property. <code>stream_events()</code> raises errors that terminate the run.</p>
 <h3 id="raw-responses">Raw responses</h3>
 <p><a class="autorefs autorefs-internal" title="raw_responses
 
