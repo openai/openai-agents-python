@@ -12,6 +12,7 @@ from typing_extensions import Unpack
 from . import _debug
 from .agent import Agent
 from .agent_tool_state import set_agent_tool_state_scope
+from .components.internal.skill_selection import skill_selection_scope
 from .components.internal.skill_tracing import track_skill_deliveries
 from .exceptions import (
     AgentsException,
@@ -960,6 +961,7 @@ class AgentRunner:
                 reattach_resumed_trace=is_resumed_state,
             ),
             track_span_usage(),
+            skill_selection_scope(),
             track_skill_deliveries(disabled=run_config.tracing_disabled),
         ):
             if is_resumed_state and run_state is not None:
@@ -3329,6 +3331,7 @@ class AgentRunner:
                 agent_tool_configuration_run(configuration_agent),
                 input_guardrail_tool_gate_scope(settings_check=settings_check, run_state=run_state),
                 track_span_usage(),
+                skill_selection_scope(),
                 track_skill_deliveries(disabled=run_config.tracing_disabled),
             ):
                 await start_streaming(

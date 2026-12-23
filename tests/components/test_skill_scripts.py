@@ -28,10 +28,10 @@ async def echo(skill: Skill, path: str, args: list[str], check_access: Callable[
     return skill.resource_bytes(path).decode()
 
 
-def call(target: ScriptRuntime, skill: Skill, *, path: str = PATH, call_id: str = "script") -> Any:
+def call(name: str, *, path: str = PATH, call_id: str = "script") -> Any:
     return function_call(
         "run_skill_script",
-        {"script_id": target.script_id(skill), "path": path, "args": []},
+        {"skill_name": name, "path": path, "args": []},
         call_id=call_id,
     )
 
@@ -80,7 +80,7 @@ async def test_script_approval_preserves_completed_reads_and_audit(sandbox: bool
             [function_call("read_skill", {"skill_name": "status"}, call_id="body")],
             [
                 function_call("read_skill", {"skill_name": "status"}, call_id="again"),
-                call(target, skill),
+                call(skill.name),
             ],
             [assistant_message("done")],
         ]
@@ -97,7 +97,7 @@ async def test_script_approval_preserves_completed_reads_and_audit(sandbox: bool
         return RunConfig(sandbox={"session": scripted_sandbox_session()} if sandbox else None)
 
     result = await Runner.run(agent, "Run the report", run_config=config())
-    assert target.script_id(skill) in str(model.calls[1].input)
+    assert "Use skill_name status" in str(model.calls[1].input)
     assert not any(event.tool_name == "run_skill_script" for event in events)
     if sandbox:
         state = result.to_state()
@@ -146,7 +146,7 @@ async def test_script_source_and_history_do_not_grant_execution_after_handoff() 
     )
     result = await Runner.run(agent, "inspect")
     assert result.last_agent is next_agent
-    assert target.script_id(skill) in str(model.calls[-1].input)
+    assert "Use skill_name status" in str(model.calls[-1].input)
     assert "run_skill_script" in [t.name for t in model.calls[0].tools]
     assert "run_skill_script" not in [t.name for t in model.calls[-1].tools]
     assert not result.interruptions
@@ -158,7 +158,7 @@ async def test_script_rechecks_deferred_access_before_resume() -> None:
     ran = False
     store = SkillStore(tenant="team", principal="operator", authorize=lambda *_: allowed)
 
-    async def fetch() -> str:
+    async def fetch(revision: str) -> str:
         return BODY
 
     async def execute(
@@ -184,7 +184,12 @@ async def test_script_rechecks_deferred_access_before_resume() -> None:
         agent = Agent(
             name="Desk",
             skills=[skill],
-            model=ScriptedModel([[call(target, skill)]]),
+            model=ScriptedModel(
+                [
+                    [function_call("read_skill", {"skill_name": "status"}, call_id="read")],
+                    [call(skill.name)],
+                ]
+            ),
             experimental={"components": [Skills(script_runtime=target)]},
         )
         pending = await Runner.run(agent, "run")
@@ -220,7 +225,8 @@ async def test_script_failure_boundary(mode: str) -> None:
     target = ScriptRuntime(extensions=[".py"], runner=execute, runtime_id="test")
     model = ScriptedModel(
         [
-            [call(target, skill, path="../other" if mode == "path" else PATH)],
+            [function_call("read_skill", {"skill_name": "status"}, call_id="read")],
+            [call(skill.name, path="../other" if mode == "path" else PATH)],
             [assistant_message("done")],
         ]
     )
@@ -283,10 +289,10 @@ async def test_skills_defaults_overrides_and_read_only_sibling() -> None:
             for name in ("ordinary", "private", "returns")
         ]
         + [
-            [call(shared, ordinary, call_id="default")],
-            [call(restricted, private, call_id="override")],
-            [call(shared, private, call_id="wrong")],
-            [call(shared, read_only.skills[0], call_id="denied")],
+            [call("ordinary:status", call_id="default")],
+            [call("private:status", call_id="override")],
+            [call("status", call_id="wrong")],
+            [call("returns:status", call_id="denied")],
             [assistant_message("done")],
         ]
     )
@@ -296,9 +302,9 @@ async def test_skills_defaults_overrides_and_read_only_sibling() -> None:
         str(item.output) for item in result.new_items if isinstance(item, ToolCallOutputItem)
     ]
     assert "list_skills" in [tool.name for tool in model.calls[0].tools]
-    assert shared.script_id(ordinary) in outputs[0] and "Package ID" not in outputs[0]
-    assert restricted.script_id(private) in outputs[1] and "Package ID" not in outputs[1]
-    assert "Package ID" in outputs[2] and "run_skill_script" not in outputs[2]
+    assert "skill_name ordinary:status" in outputs[0] and "read_skill_resource" not in outputs[0]
+    assert "skill_name private:status" in outputs[1] and "read_skill_resource" not in outputs[1]
+    assert "skill_name returns:status" in outputs[2] and "run_skill_script" not in outputs[2]
     assert outputs[3:5] == ["completed", "Skill script failed."]
     assert all("Unknown script" in output for output in outputs[5:])
     assert calls == [("shared", "ordinary"), ("restricted", "private")]
@@ -326,3 +332,129 @@ async def test_runtime_alone_grants_nothing_and_resources_default_to_readable() 
         )
         assert [t.name for t in model.calls[0].tools] == expected
     assert skill.resource_bytes(PATH) == b"source"
+
+
+@pytest.mark.asyncio
+async def test_named_followups_require_current_selection_after_handoff() -> None:
+    ran: list[str] = []
+
+    async def run(skill: Skill, path: str, args: list[str], check: Callable[[], None]) -> str:
+        ran.append(skill.resource_bytes(path).decode())
+        return "complete"
+
+    runtime = ScriptRuntime(extensions=[".py"], runner=run, needs_approval=True, runtime_id="test")
+    settings = Skills(script_runtime=runtime)
+    old = snapshot()
+    new = Skill.from_zip(bundle({**FILES_WITH_SCRIPT, PATH: "replacement"}), allow_scripts=True)
+    assert old._pin != new._pin and old.name == new.name
+
+    def resource(call_id: str) -> Any:
+        return function_call(
+            "read_skill_resource",
+            {"skill_name": "status", "path": PATH, "offset": 0},
+            call_id=call_id,
+        )
+
+    model = ScriptedModel(
+        [
+            [function_call("read_skill", {"skill_name": "status"}, call_id="first")],
+            [function_call("transfer_to_next", {}, call_id="transfer")],
+            [resource("stale"), call("status", call_id="stale-script")],
+            [function_call("read_skill", {"skill_name": "status"}, call_id="second")],
+            [resource("current")],
+            [call("status")],
+            [assistant_message("done")],
+        ]
+    )
+    next_agent = Agent(
+        name="Next", skills=[new], model=model, experimental={"components": [settings]}
+    )
+    agent = Agent(
+        name="Desk",
+        skills=[old],
+        model=model,
+        handoffs=[next_agent],
+        experimental={"components": [settings]},
+    )
+    pending = await Runner.run(agent, "Run", run_config=RunConfig(tracing_disabled=True))
+    assert not ran
+    assert "Unknown package" in str(model.calls[3].input)
+    assert "Unknown script" in str(model.calls[3].input)
+    assert "replacement" in str(model.calls[5].input)
+    assert all(
+        secret not in str(model.calls[5].input)
+        for secret in (old._pin, new._pin, runtime.script_id(new))
+    )
+    saved = pending.to_state().to_string()
+    with pytest.raises(UserError, match="pinned skill"):
+        await RunState.from_string(agent.clone(handoffs=[next_agent.clone(skills=[old])]), saved)
+    state = await RunState.from_string(agent, saved)
+    (request,) = state.get_interruptions()
+    assert request.raw_item.call_id == "script"
+    state.approve(request)
+    result = await Runner.run(agent, state)
+    assert result.final_output == "done" and ran == ["replacement"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_qualified_reads_do_not_select_a_last_package() -> None:
+    skills = [
+        Skill.from_zip(bundle({**FILES_WITH_SCRIPT, PATH: name}), source=name)
+        for name in ("one", "two")
+    ]
+    model = ScriptedModel(
+        [
+            [
+                function_call("read_skill", {"skill_name": name + ":status"}, call_id=name)
+                for name in ("one", "two")
+            ],
+            [
+                function_call(
+                    "read_skill_resource",
+                    {"skill_name": name, "path": PATH, "offset": 0},
+                    call_id="file" + str(i),
+                )
+                for i, name in enumerate(("two:status", "status", "one:status"))
+            ],
+            [assistant_message("done")],
+        ]
+    )
+    result = await Runner.run(Agent(name="Desk", model=model, skills=skills), "Read both")
+    outputs = [item.output for item in result.new_items if isinstance(item, ToolCallOutputItem)]
+    assert '"two"' in outputs[2] and "Unknown package" in outputs[3] and '"one"' in outputs[4]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_wrapper_reuse_does_not_select_a_script_in_a_new_run(streamed: bool) -> None:
+    from agents import RunContextWrapper
+
+    wrapper = RunContextWrapper(context=None)
+    model = ScriptedModel(
+        [
+            [function_call("read_skill", {"skill_name": "status"}, call_id="first")],
+            [assistant_message("done")],
+            [call("status", call_id="before-read")],
+            [function_call("read_skill", {"skill_name": "status"}, call_id="second")],
+            [call("status", call_id="after-read")],
+            [assistant_message("done")],
+        ]
+    )
+    runtime = ScriptRuntime(extensions=[".py"], runtime_id="test", runner=echo)
+    agent = Agent(
+        name="Desk",
+        skills=[snapshot()],
+        model=model,
+        experimental={"components": [Skills(script_runtime=runtime)]},
+    )
+    await Runner.run(agent, "Read", context=wrapper)
+    if streamed:
+        stream = Runner.run_streamed(agent, "Run", context=wrapper)
+        async for _ in stream.stream_events():
+            pass
+        items = stream.new_items
+    else:
+        items = (await Runner.run(agent, "Run", context=wrapper)).new_items
+    before, _, after = [item.output for item in items if isinstance(item, ToolCallOutputItem)]
+    assert "Unknown script" in before
+    assert after == FILES_WITH_SCRIPT[PATH]

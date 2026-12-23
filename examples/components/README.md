@@ -215,7 +215,15 @@ body_only = desk.clone(experimental={"components": [Skills(allow_resources=False
 
 Directory, ZIP, Git and eager OpenAI imports normally snapshot `references/`, `assets/` and `scripts/` at import time. Keep directories stable during import. Review these files before exposing them to the model. An agent setting affects model access to an existing snapshot. To skip collecting files at the source, pass `allow_resources=False` to the factory and leave script execution off. An agent cannot restore files omitted at import. A factory with `allow_scripts=True` retains the files even if its reader is disabled. Scripts can read staged data and return it in their output.
 
-Only a package with readable text adds the shared `read_skill_resource` tool. It uses the package ID from the procedure and an exact relative path. Empty paths list up to eight readable entries. Read up to 4,096 characters at a time and continue with `next_offset`. A body-only catalog adds no resource tool. The application can retrieve bytes with `skill.resource_bytes("assets/card.bin")`. Keep confidential files outside the approved folders. For a deferred Markdown reader, supply preapproved files from the same revision with `store.defer(..., resources=files)`, where `files` maps relative paths to bytes. Deferred OpenAI imports support the body only.
+Read the procedure first or select it in the application. Each follow-up names its own skill, so the model can work with multiple packages in parallel. Use the catalog spelling, including `source:name` when two skills share a name. A handoff to a different revision requires a fresh read. Read the procedure again for new work after starting or resuming a run, even if you reuse a context wrapper. A Realtime agent update starts a new selection scope. The SDK checks pending script approvals against the original catalog and invocation before continuing.
+
+```text
+read_skill(skill_name="returns")
+read_skill_resource(skill_name="returns", path="references/limits.txt", offset=0)
+run_skill_script(skill_name="returns", path="scripts/quote.py", args=["3"])
+```
+
+Only a package with readable text adds the shared `read_skill_resource` tool. Use the same `skill_name` as `read_skill` and an exact relative path. Empty paths list up to eight readable entries. Read up to 4,096 characters at a time and continue with `next_offset`. A body-only catalog adds no resource tool. The application can retrieve bytes with `skill.resource_bytes("assets/card.bin")`. Keep confidential files outside the approved folders. For a deferred Markdown reader, supply preapproved files from the same revision with `store.defer(..., resources=files)`, where `files` maps relative paths to bytes. Deferred OpenAI imports support the body only.
 
 ### Run scripts from a trusted skill
 
@@ -248,7 +256,7 @@ agent = Agent(name="Assistant", skills=skills, plugins=[plugin])
 
 `Skill.from_directories` reads visible immediate subdirectories containing `SKILL.md`, in sorted order. It ignores directory symlinks and does not search recursively. A malformed skill document raises an error. Set `source=` to distinguish collections with overlapping names. `Plugin.from_directory` uses its existing manifest and `skills/<name>/` validation. Inspect `plugin.skipped` for rejected entries. The execution grant belongs to the plugin as supplied in `plugins=`, including when it has an alias. It covers the scripts of accepted skills only. It does not enable plugin hooks or root-level scripts.
 
-Review the entire collection before opting in and again before loading a changed directory. Both APIs grant execution to **all** supported scripts in the next snapshot, including new files. Set `allowed_scripts` on a runtime to restrict entry points. When a standalone and a plugin skill share a name, their qualified names, script IDs and permissions remain separate.
+Review the entire collection before opting in and again before loading a changed directory. Both APIs grant execution to **all** supported scripts in the next snapshot, including new files. Set `allowed_scripts` on a runtime to restrict entry points. When a standalone and a plugin skill share a name, their qualified names, snapshots and permissions remain separate.
 
 ### Choose an execution environment
 
@@ -284,10 +292,10 @@ agent = Agent(
 
 Here `reports` uses the shared runtime. `reference` remains read-only. `finance` uses a separate application-supplied `finance_script_runtime`. A failed command or an empty allowlist never triggers a retry in another environment. To use a shared runtime only for individually enabled packages, pass `Skills(script_runtime=script_runtime)` without enabling scripts globally.
 
-The SDK discovers supported entry points anywhere under `scripts/` and includes them with the procedure. The model can call `run_skill_script` with the script ID, exact relative path and an argument list. The SDK checks the registration again before it dispatches. Neither reading the procedure nor inspecting source executes a file. The script ID identifies the snapshot and execution settings. Keep the application permission decision independent of the model and conversation history.
+The SDK discovers supported entry points anywhere under `scripts/` and includes them with the procedure. The model can call `run_skill_script` with the same `skill_name`, exact relative path and an argument list. The SDK checks the registration again before it dispatches. Neither reading the procedure nor inspecting source executes a file. The SDK tracks the pinned snapshot and execution settings internally. Keep the application permission decision independent of the model and conversation history.
 
 - Omit `allowed_scripts` to enable all supported entry points for the trusted skill, including any added when you import a new revision. Pin and review the package before updates. Pass `allowed_scripts=["scripts/report.py"]` to narrow the grant, or `allowed_scripts=[]` to disable it. The list applies to each package independently. Only existing matches are offered. Invalid relative paths and unsupported extensions raise an error.
-- Set `needs_approval=True` for actions that require a decision. Inspect the script ID, path and arguments and approve only the intended call. All registrations on one agent share the tool name, so a blanket tool approval can cover other scripts too. Persisted approvals require the same skill and execution policy on restore.
+- Set `needs_approval=True` for actions that require a decision. Inspect the skill name, path and arguments and approve only the intended call. All registrations on one agent share the tool name, so a blanket tool approval can cover other scripts too. Persisted approvals require the same skill and execution policy on restore.
 - The sandbox client creates a fresh session for each invocation, independent of any SandboxAgent workspace. The SDK stages the approved package resources, passes the relative path and arguments to the configured command with `shell=False`, requests a 30-second timeout, rejects stdout over 64 KiB, then closes and deletes the session. An explicit allowlist also excludes other files under `scripts/` from the workspace. Include any required helpers.
 - Choose a backend and command suitable for untrusted arguments. The client and its options control isolation, credentials, resource limits and network access. Use a dedicated environment without secrets. Never use a command that interprets the arguments as shell code. Scripts can read the staged files and send data to allowed destinations. Change `runtime_id` when the environment or its permissions change.
 

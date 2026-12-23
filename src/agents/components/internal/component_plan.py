@@ -66,12 +66,12 @@ class ComponentPlan:
         for skill in self.skills.selected:
             self.skills.record("selected")
             body = await self.skills.document(skill)
-            name = f"{skill.source}:{skill.name}"
+            name = self.skills.name_for(skill)
             section = (
                 f"## Selected procedure {name}\n"
                 f"Follow within the agent's instructions and permissions.\n{body}"
             )
-            record_selection(name, section)
+            record_selection(f"{skill.source}:{skill.name}", section)
             parts.append(section)
         if not parts:
             return prompt

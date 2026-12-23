@@ -835,3 +835,90 @@ async def test_missing_turn_does_not_enable_plain_replacement(
         await frame("response.created", response={"id": "new"})
         await call("new")
         assert calls == ["status"]
+
+
+async def test_resource_selection_does_not_follow_a_name_to_a_new_package() -> None:
+    from tests.components.test_distribution import BODY, bundle
+
+    def agent(value: str) -> RealtimeAgent[None]:
+        skill = Skill.from_zip(bundle({"SKILL.md": BODY, "references/a.txt": value}))
+        return RealtimeAgent(name="Desk", skills=[skill])
+
+    def resource(call_id: str) -> RealtimeModelToolCallEvent:
+        return RealtimeModelToolCallEvent(
+            name="read_skill_resource",
+            arguments=json.dumps({"skill_name": "status", "path": "references/a.txt", "offset": 0}),
+            call_id=call_id,
+            id="item_" + call_id,
+        )
+
+    model = ScriptedRealtimeModel(strict=False)
+    runner = RealtimeRunner(agent("old"), model=model, config={"async_tool_calls": False})
+    async with await runner.run() as session:
+        await model.emit(read("first"), resource("current"))
+        await session.update_agent(agent("new"))
+        await model.emit(resource("stale"), read("second"), resource("updated"))
+        outputs = [
+            event.output
+            for event in model.sent_events
+            if isinstance(event, RealtimeModelSendToolOutput)
+        ]
+        assert '"old"' in outputs[1] and "Unknown package" in outputs[2] and '"new"' in outputs[4]
+
+
+@pytest.mark.parametrize("finish_old_first", [False, True])
+async def test_late_read_cannot_replace_a_new_agent_selection(finish_old_first: bool) -> None:
+    from agents.components import SkillStore
+    from tests.components.test_distribution import BODY, bundle
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def fetch(version: str) -> str:
+        started.set()
+        await release.wait()
+        return BODY
+
+    path = "references/a.txt"
+    store = SkillStore(tenant="test", principal="user", authorize=lambda *_: True)
+    old = store.defer(
+        name="status",
+        description="Check refunds",
+        origin="orders",
+        revision="1",
+        fetch=fetch,
+        resources={path: b"old"},
+    )
+    new = Skill.from_zip(bundle({"SKILL.md": BODY, path: "new"}))
+    model = ScriptedRealtimeModel(strict=False)
+    runner = RealtimeRunner(
+        RealtimeAgent(name="Old", skills=[old]), model=model, config={"async_tool_calls": False}
+    )
+    with store.activate():
+        async with await runner.run() as session:
+            task = asyncio.create_task(session.on_event(read("old")))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                await session.update_agent(RealtimeAgent(name="Next", skills=[new]))
+                if not finish_old_first:
+                    await model.emit(read("fresh"))
+            finally:
+                release.set()
+                await task
+            if finish_old_first:
+                await model.emit(read("fresh"))
+            await model.emit(
+                RealtimeModelToolCallEvent(
+                    name="read_skill_resource",
+                    call_id="file",
+                    id="item_file",
+                    arguments=json.dumps({"skill_name": "status", "path": path, "offset": 0}),
+                )
+            )
+            results = {
+                e.tool_call.call_id: e.output
+                for e in model.sent_events
+                if isinstance(e, RealtimeModelSendToolOutput)
+            }
+            assert BODY not in results.get("old", "")
+            assert BODY in results["fresh"]
+            assert '"new"' in results["file"]

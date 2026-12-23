@@ -108,7 +108,7 @@ async def main() -> None:
                 checked
                 and request.tool_name == "run_skill_script"
                 and json.loads(request.arguments or "{}")
-                == {"script_id": script_runtime.script_id(skill), "path": SCRIPT, "args": ["3"]}
+                == {"skill_name": skill.name, "path": SCRIPT, "args": ["3"]}
             ):
                 print("The simulated reviewer approved the three-badge job.")
                 state.approve(request)

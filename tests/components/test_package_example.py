@@ -32,7 +32,7 @@ async def test_approved_operation_is_pinned(mode: str) -> None:
             [
                 function_call(
                     "run_skill_script",
-                    {"script_id": target.script_id(skill), "path": demo.SCRIPT, "args": args},
+                    {"skill_name": skill.name, "path": demo.SCRIPT, "args": args},
                     call_id="batch",
                 )
             ],
@@ -44,14 +44,18 @@ async def test_approved_operation_is_pinned(mode: str) -> None:
         name="Desk",
         model=model,
         skills=[skill],
-        experimental={"components": [Skills(script_runtime=target)]},
+        experimental={"components": [Skills(selected_skills=[skill.name], script_runtime=target)]},
     )
     pending = await Runner.run(agent, "render")
     saved = pending.to_state().to_string()
     assert not job.events
     if mode == "changed":
         replacement = replace(target, needs_approval=False)
-        agent = agent.clone(experimental={"components": [Skills(script_runtime=replacement)]})
+        agent = agent.clone(
+            experimental={
+                "components": [Skills(selected_skills=[skill.name], script_runtime=replacement)]
+            }
+        )
         with pytest.raises(UserError, match="pinned skill"):
             await RunState.from_string(agent, saved)
         assert not job.events and job.artifact is None

@@ -29,6 +29,7 @@ from .._tool_identity import (
 )
 from .._tool_invocation import tool_invocation_identity
 from ..agent import Agent
+from ..components.internal.skill_selection import SkillSelections, skill_selection_scope
 from ..exceptions import (
     ModelBehaviorError,
     ToolInputGuardrailTripwireTriggered,
@@ -217,6 +218,9 @@ class _RealtimeDispatchSnapshot:
     handoffs: tuple[Handoff[Any, RealtimeAgent[Any]], ...]
     settings: RealtimeSessionModelSettings | None = None
     superseded: bool = False
+    selections: SkillSelections = dataclasses.field(
+        default_factory=SkillSelections, compare=False, repr=False
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1723,11 +1727,13 @@ class RealtimeSession(RealtimeModelListener):
                 if self._closing or self._closed:
                     return
 
-                result = await invoke_function_tool(
-                    function_tool=func_tool,
-                    context=tool_context,
-                    arguments=event.arguments,
-                )
+                # A late read can finish after update_agent() has committed a different catalog.
+                with skill_selection_scope(snapshot.selections):
+                    result = await invoke_function_tool(
+                        function_tool=func_tool,
+                        context=tool_context,
+                        arguments=event.arguments,
+                    )
                 if self._closing or self._closed:
                     return
 
@@ -2590,6 +2596,7 @@ class RealtimeSession(RealtimeModelListener):
         )
         return _RealtimeDispatchSnapshot(
             agent=snapshot.agent,
+            selections=snapshot.selections,
             tools=tuple(tools),
             handoffs=tuple(cast(list[Handoff[Any, RealtimeAgent[Any]]], handoffs)),
         )

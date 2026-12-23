@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from ...run_context import RunContextWrapper
 from ...run_internal.script_sessions import run_to_completion, script_session
 from ...tool import FunctionTool, function_tool
+from ...tool_context import ToolContext
 from ..skill import Skill
 from .skill_loading import read_skill_body
+from .skill_selection import current_selections
 
 if TYPE_CHECKING:
     from ...sandbox.session import BaseSandboxClient
@@ -67,6 +69,7 @@ class ScriptBinding:
 
     skill: Skill
     runtime: ScriptRuntime
+    name: str
 
     @property
     def paths(self) -> tuple[str, ...]:
@@ -91,26 +94,41 @@ class ScriptBinding:
 
 
 def bind_script_tool(
-    scripts: Sequence[ScriptBinding], *, check_access: Callable[[], None]
+    scripts: Sequence[ScriptBinding],
+    *,
+    is_selected: Callable[[str], bool],
+    check_access: Callable[[], None],
 ) -> FunctionTool:
-    registry = {binding.script_id: binding for binding in scripts}
+    registry = {binding.name: binding for binding in scripts}
 
     async def needs_approval(
         context: RunContextWrapper[Any], params: dict[str, Any], call_id: str
     ) -> bool:
-        script_id = params.get("script_id")
-        env = registry.get(script_id) if isinstance(script_id, str) else None
-        return env is not None and env.runtime.needs_approval and params.get("path") in env.paths
+        name = params.get("skill_name")
+        env = registry.get(name) if isinstance(name, str) else None
+        if env is None or not env.runtime.needs_approval or params.get("path") not in env.paths:
+            return False
+        if not is_selected(env.name):
+            # A concurrent read must not turn this skipped approval into an executable call.
+            current_selections().calls[call_id] = None
+            return False
+        return True
 
     @function_tool(needs_approval=needs_approval)
-    async def run_skill_script(script_id: str, path: str, args: list[str]) -> str:
-        """Run a supported script from a skill. Use the exact script ID and path from the procedure.
+    async def run_skill_script(
+        ctx: RunContextWrapper[Any], skill_name: str, path: str, args: list[str]
+    ) -> str:
+        """Run a script using the exact skill name and path from the procedure.
 
         Supply individual arguments without an interpreter or shell. Pass [] for no arguments.
         """
-        env = registry.get(script_id)
-        if env is None or path not in env.paths:
-            return "Unknown script. Check the current procedure."
+        env = registry.get(skill_name)
+        selected = env is not None and is_selected(skill_name)
+        calls = current_selections().calls
+        if isinstance(ctx, ToolContext) and ctx.tool_call_id in calls:
+            selected = env is not None and calls[ctx.tool_call_id] == env.script_id
+        if env is None or path not in env.paths or not selected:
+            return "Unknown script. Read the current procedure first."
         check_access()
         if env.skill._binding:
             await read_skill_body(env.skill)

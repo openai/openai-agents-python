@@ -241,20 +241,20 @@ async def test_reader_uses_exact_frozen_package(tmp_path: Path, kind: str) -> No
         await Runner.run(base.clone(model=first), "help")
         assert [t.name for t in first.calls[0].tools] == ["read_skill", "read_skill_resource"]
         item: Any = first.calls[-1].input[-1]
-        key = item["output"].split("Package ID: ")[-1]
-        assert len(key) == 64
+        assert "skill_name status" in item["output"] and skill._pin not in item["output"]
 
-        def read(path: str, n: int, offset: int = 0, package: str = key) -> Any:
+        def read(path: str, n: int, offset: int = 0, package: str = "status") -> Any:
             return [
                 function_call(
                     "read_skill_resource",
-                    {"package_id": package, "path": path, "offset": offset},
+                    {"skill_name": package, "path": path, "offset": offset},
                     call_id=f"file{n}",
                 )
             ]
 
         model = ScriptedModel(
             [
+                [function_call("read_skill", {"skill_name": "status"}, call_id="body")],
                 read("", 1),
                 read("references/rules.txt", 2),
                 read("references/rules.txt", 3, 4096),
@@ -266,7 +266,7 @@ async def test_reader_uses_exact_frozen_package(tmp_path: Path, kind: str) -> No
             ]
         )
         await Runner.run(base.clone(model=model), "read")
-        out = [call.input[-1]["output"] for call in model.calls[1:]]
+        out = [call.input[-1]["output"] for call in model.calls[2:]]
         assert json.loads(out[0])["paths"] == ["references/rules.txt", "scripts/show.py"]
         assert json.loads(out[1]) == {"text": "a" * 4096, "next_offset": 4096}
         assert json.loads(out[2]) == {"text": "end", "next_offset": None}

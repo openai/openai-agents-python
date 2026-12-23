@@ -2768,12 +2768,12 @@ async def resolve_interrupted_turn(
         allow_apply_patch_function_fallback=False,
     )
     # Completed reads were excluded above. A pending name has no durable source revision.
-    if binding := execution_agent._component_plan.skills:
+    if skill_binding := execution_agent._component_plan.skills:
         if any(
             run.function_tool is reader
             for run in classified.functions
-            for reader in binding.tools
-            if reader is not binding.script_tool
+            for reader in skill_binding.tools
+            if reader is not skill_binding.script_tool
         ):
             raise UserError("Cannot resume a pending direct skill request. Select the skill again.")
     current_functions = {run.tool_call.call_id: run for run in classified.functions}
@@ -2983,6 +2983,14 @@ async def resolve_interrupted_turn(
                     "binding. Restore the original MCP server configuration and tool listing, "
                     "or start a new run."
                 )
+            if (
+                skill_binding is not None
+                and current_function.function_tool is skill_binding.script_tool
+                and approval_record is not None
+                and approval_status is True
+            ):
+                # The catalog digest and approval bind this target and its arguments.
+                skill_binding.bind_approved_script(call_id, call.arguments)
             reconciled_functions.append(_rebind_function_run(stale_function, current_function))
             continue
 

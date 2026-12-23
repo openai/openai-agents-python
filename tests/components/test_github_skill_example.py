@@ -112,7 +112,7 @@ async def test_sandbox_call_and_cleanup(skill: Skill) -> None:
                 function_call(
                     "run_skill_script",
                     {
-                        "script_id": scripts.script_id(skill),
+                        "skill_name": skill.name,
                         "path": path,
                         "args": ["one argument", "--flag"],
                     },
@@ -126,7 +126,7 @@ async def test_sandbox_call_and_cleanup(skill: Skill) -> None:
     agent = Agent(
         name="Docs",
         skills=[skill],
-        experimental={"components": [Skills(script_runtime=scripts)]},
+        experimental={"components": [Skills(selected_skills=[skill.name], script_runtime=scripts)]},
         model=model,
     )
     result = await Runner.run(agent, "research")
@@ -167,7 +167,7 @@ async def test_sandbox_failures_release_the_session(skill: Skill, outcome: str) 
     scripts = sandbox(client, None)
     call = function_call(
         "run_skill_script",
-        {"script_id": scripts.script_id(skill), "path": HELPER, "args": []},
+        {"skill_name": skill.name, "path": HELPER, "args": []},
         call_id="run",
     )
     model = ScriptedModel([[call], [assistant_message("done")]])
@@ -175,7 +175,12 @@ async def test_sandbox_failures_release_the_session(skill: Skill, outcome: str) 
     agent = Agent(
         name="Docs",
         skills=[skill],
-        experimental={"components": [Skills(script_runtime=scripts), ToolAudit(events.append)]},
+        experimental={
+            "components": [
+                Skills(selected_skills=[skill.name], script_runtime=scripts),
+                ToolAudit(events.append),
+            ]
+        },
         model=model,
     )
     if outcome == "cancel":
@@ -205,14 +210,14 @@ async def test_resume_pins_sandbox_staging_policy(skill: Skill) -> None:
     target = replace(sandbox(client, [HELPER, OTHER]), needs_approval=True)
     call = function_call(
         "run_skill_script",
-        {"script_id": target.script_id(skill), "path": HELPER, "args": []},
+        {"skill_name": skill.name, "path": HELPER, "args": []},
         call_id="run",
     )
     model = ScriptedModel([[call], [assistant_message("done")]])
     agent = Agent(
         name="Docs",
         skills=[skill],
-        experimental={"components": [Skills(script_runtime=target)]},
+        experimental={"components": [Skills(selected_skills=[skill.name], script_runtime=target)]},
         model=model,
     )
     state = (await Runner.run(agent, "run")).to_state()
@@ -220,7 +225,14 @@ async def test_resume_pins_sandbox_staging_policy(skill: Skill) -> None:
     saved = state.to_string()
     # The same entry points with no allowlist would also stage scripts/notes.txt.
     broader = agent.clone(
-        experimental={"components": [Skills(script_runtime=replace(target, allowed_scripts=None))]}
+        experimental={
+            "components": [
+                Skills(
+                    selected_skills=[skill.name],
+                    script_runtime=replace(target, allowed_scripts=None),
+                )
+            ]
+        }
     )
     with pytest.raises(UserError, match="pinned skill"):
         await RunState.from_string(broader, saved)
@@ -255,14 +267,16 @@ async def test_revoked_sibling_blocks_sandbox_execution(skill: Skill, revoke: st
         target = sandbox(client, None)
         call = function_call(
             "run_skill_script",
-            {"script_id": target.script_id(skill), "path": HELPER, "args": []},
+            {"skill_name": skill.name, "path": HELPER, "args": []},
             call_id="run",
         )
         model = ScriptedModel([[call], [assistant_message("done")]])
         agent = Agent(
             name="Docs",
             skills=[skill, sibling],
-            experimental={"components": [Skills(script_runtime=target), audit]},
+            experimental={
+                "components": [Skills(selected_skills=[skill.name], script_runtime=target), audit]
+            },
             model=model,
         )
         with pytest.raises(UserError, match="access denied"):
@@ -337,13 +351,13 @@ async def test_runner_waits_for_script_deletion_on_cancel(skill: Skill, entry: s
     scripts = sandbox(client, None)
     call = function_call(
         "run_skill_script",
-        {"script_id": scripts.script_id(skill), "path": HELPER, "args": []},
+        {"skill_name": skill.name, "path": HELPER, "args": []},
         call_id="run",
     )
     # A synchronous worker may try another invocation after parent cancellation.
     late = function_call(
         "run_skill_script",
-        {"script_id": scripts.script_id(skill), "path": HELPER, "args": []},
+        {"skill_name": skill.name, "path": HELPER, "args": []},
         call_id="late",
     )
     model = ScriptedModel(
@@ -352,7 +366,7 @@ async def test_runner_waits_for_script_deletion_on_cancel(skill: Skill, entry: s
     agent = Agent(
         name="Docs",
         skills=[skill],
-        experimental={"components": [Skills(script_runtime=scripts)]},
+        experimental={"components": [Skills(selected_skills=[skill.name], script_runtime=scripts)]},
         model=model,
     )
     if entry in ("nested", "worker"):
@@ -425,13 +439,15 @@ async def test_detached_script_job_owns_its_own_cleanup(skill: Skill, mode: str)
     script_runtime = sandbox(client, None)
     call = function_call(
         "run_skill_script",
-        {"script_id": script_runtime.script_id(skill), "path": HELPER, "args": []},
+        {"skill_name": skill.name, "path": HELPER, "args": []},
         call_id="run",
     )
     child = Agent(
         name="Worker",
         skills=[skill],
-        experimental={"components": [Skills(script_runtime=script_runtime)]},
+        experimental={
+            "components": [Skills(selected_skills=[skill.name], script_runtime=script_runtime)]
+        },
         model=ScriptedModel([[call], [assistant_message("complete")]]),
     )
     jobs: list[asyncio.Task[Any]] = []

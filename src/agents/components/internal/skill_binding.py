@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from ..skill import Skill
 from . import skill_resources, skill_tracing
 from .skill_instructions import render_catalog
 from .skill_loading import check_access, read_skill_body
+from .skill_selection import current_selections
 
 if TYPE_CHECKING:
     from ..plugin import Plugin
@@ -28,12 +30,27 @@ class SkillBinding:
     instructions: str
     tools: tuple[FunctionTool, ...]
     names: frozenset[str]
+    ambiguous_names: frozenset[str]
     deferred: tuple[Skill, ...]
     selected: tuple[Skill, ...] = ()
     diagnostics: bool = False
     scripts: tuple[ScriptBinding, ...] = ()
     script_tool: FunctionTool | None = None
     resource_pins: frozenset[str] = frozenset()
+
+    def name_for(self, skill: Skill) -> str:
+        return _catalog_name(skill, self.ambiguous_names)
+
+    def bind_approved_script(self, call_id: str, arguments: str) -> None:
+        try:
+            name = json.loads(arguments)["skill_name"]
+        except (ValueError, TypeError, KeyError):
+            raise UserError("Cannot resume an invalid skill script request.") from None
+        for script in self.scripts:
+            if script.name == name and script.runtime.needs_approval:
+                current_selections().calls[call_id] = script.script_id
+                return
+        raise UserError("Restore the original approved skill script.")
 
     def record(self, status: str, *, size: int | None = None) -> None:
         if self.diagnostics:
@@ -64,16 +81,21 @@ class SkillBinding:
         else:
             body = skill.markdown
         self.record("result", size=len(body))
+        name = self.name_for(skill)
         for scripts in self.scripts:
             if scripts.skill is skill:
                 body += (
                     "\n\nUse run_skill_script for the following entry points when needed. "
-                    f"Use script_id {scripts.script_id} and pass [] for no arguments.\n"
+                    f"Use skill_name {name} and pass [] for no arguments.\n"
                     + "\n".join(scripts.paths)
                 )
-        if self.resource_pins and (pin := skill._pin) in self.resource_pins:
-            return f"{body}\n\nUse read_skill_resource for linked files. Package ID: {pin}"
+        if self.resource_pins and skill._pin in self.resource_pins:
+            return f"{body}\n\nUse read_skill_resource with skill_name {name} for linked files."
         return body
+
+
+def _catalog_name(skill: Skill, ambiguous: frozenset[str]) -> str:
+    return f"{skill.source}:{skill.name}" if skill.name in ambiguous else skill.name
 
 
 def _readable(skill: Skill) -> bool:
@@ -109,10 +131,9 @@ def bind_skills(
         if aliases[name] not in selected:
             selected.append(aliases[name])
 
+    ambiguous = frozenset(name for name, count in counts.items() if count > 1)
     catalog = {
-        (s.name if counts[s.name] == 1 else f"{s.source}:{s.name}"): s
-        for s in skills
-        if not s.manual_only and s not in selected
+        _catalog_name(s, ambiguous): s for s in skills if not s.manual_only and s not in selected
     }
     active = [*catalog.values(), *selected]
     instructions, listing = render_catalog(catalog, compact=compact) if catalog else ("", "")
@@ -131,6 +152,8 @@ def bind_skills(
             binding.record("unknown")
             return "Unknown skill. Choose a name from the direct skill catalog."
         document = await binding.document(skill)
+        if skill_name in pins:
+            current_selections().names[skill_name] = pins[skill_name]
         if isinstance(ctx, ToolContext):
             skill_tracing.record_read(ctx.tool_call_id, f"{skill.source}:{skill.name}", document)
         return document
@@ -152,13 +175,16 @@ def bind_skills(
     packaged = {id(s) for plugin in plugins for s in plugin.skills}
     packages: dict[str, Skill] = {}
     scripts: list[ScriptBinding] = []
+    pins: dict[str, str] = {}
     for skill in active:
+        name = _catalog_name(skill, ambiguous)
         policy = skill._policy
         readable = (
             settings.allow_resources if policy.allow_resources is None else policy.allow_resources
         )
         if readable and _readable(skill):
-            packages[skill._pin] = skill
+            packages[name] = skill
+            pins[name] = skill._pin
 
         enabled = settings.allow_scripts if policy.allow_scripts is None else policy.allow_scripts
         if not allow_runtime or not enabled:
@@ -172,19 +198,24 @@ def bind_skills(
 
             runtime = local_runtime()
         if runtime is not None and runtime.paths(skill):
-            scripts.append(ScriptBinding(skill, runtime))
+            script = ScriptBinding(skill, runtime, name)
+            scripts.append(script)
+            pins[name] = script.script_id
+
+    def is_selected(name: str) -> bool:
+        return name not in catalog or current_selections().names.get(name) == pins[name]
 
     if packages:
 
         @function_tool
-        async def read_skill_resource(package_id: str, path: str, offset: int = 0) -> str:
-            """Read package text using the ID from the procedure. Never executes files.
+        async def read_skill_resource(skill_name: str, path: str, offset: int = 0) -> str:
+            """Read text using the exact skill name from the procedure. Never executes files.
 
             Pass a relative path or an empty path to list files. Resume with next_offset.
             """
             binding.check_access()
-            package = packages.get(package_id)
-            if package is None:
+            package = packages.get(skill_name)
+            if package is None or not is_selected(skill_name):
                 return "Unknown package. Read the current procedure first."
             if package._binding:
                 await read_skill_body(package)
@@ -195,18 +226,21 @@ def bind_skills(
 
     script_tool = None
     if scripts:
-        script_tool = bind_script_tool(scripts, check_access=lambda: binding.check_access())
+        script_tool = bind_script_tool(
+            scripts, is_selected=is_selected, check_access=lambda: binding.check_access()
+        )
         tools.append(script_tool)
 
     binding = SkillBinding(
         instructions=instructions,
         tools=tuple(tools),
+        ambiguous_names=ambiguous,
         names=frozenset(counts) | frozenset(catalog),
         deferred=tuple(s for s in active if s._binding),
         selected=tuple(selected),
         diagnostics=settings.diagnostics,
         scripts=tuple(scripts),
         script_tool=script_tool,
-        resource_pins=frozenset(packages),
+        resource_pins=frozenset(s._pin for s in packages.values()),
     )
     return binding

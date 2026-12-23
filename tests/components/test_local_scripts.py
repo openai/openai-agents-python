@@ -35,24 +35,16 @@ def package(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def request(script_id: str, path: str = ENTRY) -> Any:
+def request(name: str, path: str = ENTRY) -> Any:
     return function_call(
         "run_skill_script",
-        {"script_id": script_id, "path": path, "args": ["two words", "--help"]},
+        {"skill_name": name, "path": path, "args": ["two words", "--help"]},
         call_id="script",
     )
 
 
-async def discover(agent: Agent[Any], name: str = "status") -> str:
-    model = ScriptedModel(
-        [
-            [function_call("read_skill", {"skill_name": name}, call_id="read")],
-            [assistant_message("ok")],
-        ]
-    )
-    await Runner.run(agent.clone(model=model), "Read the procedure")
-    assert "run_skill_script" in [t.name for t in model.calls[0].tools]
-    return str(model.calls[1].input).split("Use script_id ")[1].split()[0]
+def read(name: str) -> Any:
+    return function_call("read_skill", {"skill_name": name}, call_id="read")
 
 
 @pytest.mark.asyncio
@@ -64,10 +56,9 @@ async def test_trusted_directory_executes_the_saved_bytes_only_on_request(
     agent = Agent(name="Desk", skills=[skill])
     (package / ENTRY).write_text("print('replacement')")
     (package / "assets/card.txt").write_text("replacement")
-    script_id = await discover(agent)
-    model = ScriptedModel([[request(script_id)], [assistant_message("done")]])
+    model = ScriptedModel([[read(skill.name)], [request(skill.name)], [assistant_message("done")]])
     await Runner.run(agent.clone(model=model), "Render")
-    assert "Admit ['two words', '--help'] None" in str(model.calls[1].input)
+    assert "Admit ['two words', '--help'] None" in str(model.calls[-1].input)
 
 
 @pytest.mark.asyncio
@@ -111,12 +102,12 @@ async def test_explicit_environment_never_retries_on_the_host(
     )
     spawn = AsyncMock()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    model = ScriptedModel([[request(target.script_id(skill))], [assistant_message("done")]])
+    model = ScriptedModel([[request(skill.name)], [assistant_message("done")]])
     agent = Agent(
         name="Desk",
         skills=[skill],
         model=model,
-        experimental={"components": [Skills(script_runtime=target)]},
+        experimental={"components": [Skills(selected_skills=[skill.name], script_runtime=target)]},
     )
     state = (await Runner.run(agent, "run")).to_state()
     state.approve(state.get_interruptions()[0])
@@ -172,10 +163,9 @@ async def test_bulk_directory_and_plugin_grants_are_scoped(
             ]
         spawn.assert_not_called()
     for name in ("local:status", "store:status", "store:quote", "local:quote"):
-        key = await discover(agent, name)
-        model = ScriptedModel([[request(key)], [assistant_message("done")]])
+        model = ScriptedModel([[read(name)], [request(name)], [assistant_message("done")]])
         await Runner.run(agent.clone(model=model), "run")
-        assert f"ran {name}" in str(model.calls[1].input)
+        assert f"ran {name}" in str(model.calls[-1].input)
     disabled = ScriptRuntime.sandbox(
         client=Mock(backend_id="test"),
         options=None,
@@ -191,7 +181,7 @@ async def test_bulk_directory_and_plugin_grants_are_scoped(
             )
         ]
     )
-    key = await discover(agent, "store:quote")
-    model = ScriptedModel([[request(key)], [assistant_message("done")]])
+    name = "store:quote"
+    model = ScriptedModel([[read(name)], [request(name)], [assistant_message("done")]])
     await Runner.run(narrowed.clone(model=model), "run")
-    assert "Unknown script" in str(model.calls[1].input)
+    assert "Unknown script" in str(model.calls[-1].input)
