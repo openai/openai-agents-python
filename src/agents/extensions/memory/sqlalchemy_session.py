@@ -587,10 +587,21 @@ class SQLAlchemySession(SessionABC):
 
     async def pop_item(self) -> TResponseInputItem | None:
         """Remove the most recent item after its transaction settles."""
-        await self._ensure_tables()
-        return await _await_mutation(self._run_sqlite_write_with_retry(self._pop_item))
+        return await self._pop_item_with_validation()
 
-    async def _pop_item(self) -> TResponseInputItem | None:
+    _validatable_pop = pop_item
+
+    async def _pop_item_with_validation(
+        self, validate: Callable[[TResponseInputItem], None] | None = None
+    ) -> TResponseInputItem | None:
+        await self._ensure_tables()
+        return await _await_mutation(
+            self._run_sqlite_write_with_retry(lambda: self._pop_item(validate))
+        )
+
+    async def _pop_item(
+        self, validate: Callable[[TResponseInputItem], None] | None = None
+    ) -> TResponseInputItem | None:
         """Remove and return the most recent item from the session.
 
         Returns:
@@ -609,7 +620,7 @@ class SQLAlchemySession(SessionABC):
                         .limit(1)
                     )
 
-                    if self._engine.dialect.delete_returning:
+                    if validate is None and self._engine.dialect.delete_returning:
                         # DELETE ... RETURNING is the claim: only the transaction that
                         # removes the current tail receives its payload. This avoids relying
                         # on DBAPI rowcount, which some dialects report as unknown.
@@ -633,17 +644,41 @@ class SQLAlchemySession(SessionABC):
                                 return None
                             retry_claim = True
                     else:
-                        # Dialects without DELETE ... RETURNING claim the row with a
-                        # transaction-scoped lock before deleting it. The lock, rather than
-                        # rowcount, establishes ownership of the returned payload.
+                        # Authenticate before DELETE, even with driver-level autocommit.
                         result = await sess.execute(tail.with_for_update())
                         claimed = result.one_or_none()
                         if claimed is None:
                             return None
                         row_id, row = claimed
-                        await sess.execute(
-                            delete(self._messages).where(self._messages.c.id == row_id)
-                        )
+                        remove = delete(self._messages).where(self._messages.c.id == row_id)
+                        item = None
+                        if validate is not None:
+                            try:
+                                item = await self._deserialize_item(row)
+                            except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                                retry_claim = True
+                            else:
+                                validate(item)
+
+                        if self._engine.dialect.delete_returning:
+                            # Some dialects omit FOR UPDATE. Only return the validated
+                            # candidate if this DELETE claimed it while it was still last.
+                            tail_id = tail.with_only_columns(self._messages.c.id).scalar_subquery()
+                            result = await sess.execute(
+                                remove.where(self._messages.c.id == tail_id).returning(
+                                    self._messages.c.id
+                                )
+                            )
+                            if result.scalar_one_or_none() is None:
+                                continue
+                        else:
+                            # Autocommit can release the lock before DELETE. Retry a lost
+                            # claim, but keep relying on the lock for unknown row counts.
+                            deleted = await sess.execute(remove)
+                            if getattr(deleted, "rowcount", None) == 0:
+                                continue
+                        if validate is not None and not retry_claim:
+                            return item
 
             if retry_claim:
                 continue
