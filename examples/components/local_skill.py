@@ -1,10 +1,10 @@
 """Ask a trusted local skill to calculate a shipping quote."""
 
 import asyncio
-from pathlib import Path
 
 from agents import Agent, Runner, ToolCallOutputItem
 from agents.components import Skill
+from examples.components import ASSETS
 from examples.components.tool_audit import report_skill_read
 
 
@@ -12,7 +12,7 @@ async def main() -> None:
     # allow_scripts=True grants host access to the skill's Python and Node scripts. Review them first.
     # Omit allow_scripts for the default read-only behavior.
     # Loading the skill runs nothing. The model can request execution via run_skill_script.
-    skill = Skill.from_directory(Path(__file__).parent / "postage", allow_scripts=True)
+    skill = Skill.from_directory(ASSETS / "skills/postage", allow_scripts=True)
     # A regular Agent supplies the execution tool without an extra component or sandbox client.
     agent = Agent(name="Shipping desk", skills=[skill])
     question = "What do we charge for standard shipping on a 2.4 kg parcel?"

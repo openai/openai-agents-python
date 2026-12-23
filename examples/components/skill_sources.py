@@ -2,22 +2,21 @@
 
 import asyncio
 import json
-from pathlib import Path
 
 from agents import Agent, Runner, ToolCallOutputItem
 from agents.components import Plugin, Skill
 from agents.experimental.components import Skills, ToolAudit
+from examples.components import ASSETS
 from examples.components.tool_audit import log_event
 
 
 async def main() -> None:
-    root = Path(__file__).parent
     # The plugin includes its policy table by default. Keep execution off even if the agent enables it.
-    returns = Plugin.from_directory(root / "returns", allow_scripts=False)
+    returns = Plugin.from_directory(ASSETS / "plugins/returns", allow_scripts=False)
     if returns.skipped:
         raise ValueError(returns.skipped)
     # Both sources publish "status". The model can choose between returns:status and shipping:status.
-    shipping = Skill.from_directory(root / "shipping/skills/status", source="shipping")
+    shipping = Skill.from_directory(ASSETS / "skills/status", source="shipping")
     audit = ToolAudit(emit=log_event)
     full = Agent(
         name="Support",

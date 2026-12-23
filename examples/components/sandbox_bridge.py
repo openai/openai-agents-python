@@ -1,7 +1,6 @@
 """Use a live model with three capability selections and an in-memory sandbox."""
 
 import asyncio
-from pathlib import Path
 
 from agents import RunConfig, Runner
 from agents.components import Skill
@@ -9,11 +8,12 @@ from agents.experimental.components import ToolAudit
 from agents.sandbox import SandboxAgent
 from agents.sandbox.capabilities import Shell
 from agents.testing import scripted_sandbox_session
+from examples.components import ASSETS
 from examples.components.tool_audit import log_event, report_skill_read
 
 
 async def main() -> None:
-    policy = Skill.from_directory(Path(__file__).parent / "returns/skills/policy")
+    policy = Skill.from_directory(ASSETS / "plugins/returns/skills/policy")
     # Workspace capabilities can change independently of the policy reader and its observer.
     desk = SandboxAgent(
         name="Default",

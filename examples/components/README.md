@@ -9,8 +9,8 @@ from agents import Agent
 from agents.components import Skill
 from agents.experimental.components import Skills, ToolAudit
 
-root = Path("examples/components")
-policy = Skill.from_directory(root / "returns/skills/policy")
+assets = Path("examples/components/assets")
+policy = Skill.from_directory(assets / "plugins/returns/skills/policy")
 support = Agent(
     name="Support",
     instructions="Help customers with their orders.",
@@ -22,6 +22,16 @@ support = Agent(
 For direct skills alone, use `Agent(name="Support", skills=[policy])`. You only need `Skill` from `agents.components`. The optional `experimental` settings and imports under `agents.experimental` may change as we learn how applications combine components. You can annotate a reusable settings dictionary with `ExperimentalAgentConfig` from `agents.experimental`.
 
 Here the **skill** is the procedure, the **loader** makes that procedure available, and the **observer** receives notifications. The SDK supplies the loader because the agent has a skill. The application still decides which actions to expose, which orders the caller may access and when a refund needs approval.
+
+### Where the examples keep their files
+
+Start with [standalone.py](standalone.py) for a single skill or [plugin.py](plugin.py) for a plugin and a direct skill. The Python modules share an [ASSETS path](__init__.py) relative to this directory.
+
+- [assets/skills/](assets/skills/) holds standalone skills and collections. For example, [postage](assets/skills/postage/) includes its own rate table and calculator.
+- [assets/plugins/](assets/plugins/) holds complete plugins. Load [returns](assets/plugins/returns/) to get both procedures, or open its [policy](assets/plugins/returns/skills/policy/SKILL.md) directly as the example above does.
+- [workflows/](workflows/) contains runnable applications that combine these packages.
+
+The outer `assets/` directory is an example convention. Inside a skill, paths such as `assets/rates.json` are relative to that skill's `SKILL.md`. Copy the entire skill or plugin directory when reusing it.
 
 ## Choose a configuration point
 
@@ -90,8 +100,8 @@ A manual-only skill stays out of automatic discovery and ordinary reader dispatc
 ### When two skills have the same name
 
 ```python
-returns = Skill.from_directory(root / "returns/skills/status", source="returns")
-shipping = Skill.from_directory(root / "shipping/skills/status", source="shipping")
+returns = Skill.from_directory(assets / "plugins/returns/skills/status", source="returns")
+shipping = Skill.from_directory(assets / "skills/status", source="shipping")
 desk = support.clone(skills=[policy, returns, shipping])
 ```
 
@@ -110,18 +120,18 @@ from agents import Agent
 from agents.components import Plugin, Skill
 from agents.realtime import RealtimeAgent, RealtimeRunner
 
-root = Path("examples/components")
-package = Plugin.from_directory(root / "returns")
+assets = Path("examples/components/assets")
+package = Plugin.from_directory(assets / "plugins/returns")
 if package.skipped:
     raise ValueError(package.skipped)
-delivery = Skill.from_directory(root / "shipping/skills/status", source="shipping")
+delivery = Skill.from_directory(assets / "skills/status", source="shipping")
 
 chat = Agent(name="Orders", skills=[delivery], plugins=[package])
 voice = RealtimeAgent(name="Orders", skills=[delivery], plugins=[package])
 runner = RealtimeRunner(voice)
 ```
 
-The [returns manifest](returns/plugin.json) uses the [Agent Plugins 1.1.0 format](https://agent-plugins.org/specification). Choose a trusted directory that stays unchanged during inspection. The SDK validates the root manifest locally and reads each immediate `skills/<name>/SKILL.md` using the same frontmatter subset as standalone skills. An invalid manifest raises `UserError`. Invalid individual skills and unsupported entries appear in `package.skipped`. Symlink entries, executable hooks and extension behavior are unsupported. Check required entries before starting a run.
+The [returns manifest](assets/plugins/returns/plugin.json) uses the [Agent Plugins 1.1.0 format](https://agent-plugins.org/specification). Choose a trusted directory that stays unchanged during inspection. The SDK validates the root manifest locally and reads each immediate `skills/<name>/SKILL.md` using the same frontmatter subset as standalone skills. An invalid manifest raises `UserError`. Invalid individual skills and unsupported entries appear in `package.skipped`. Symlink entries, executable hooks and extension behavior are unsupported. Check required entries before starting a run.
 
 The two agents share the snapshot. They see `policy`, `returns:status` and `shipping:status`. Use `alias=` on `from_directory` to distinguish packages with the same name. To refresh a package, read it again and use `clone(plugins=[replacement])`. Clear packaged skills with `clone(plugins=[])`. Standalone skills remain available. On `Agent` and `SandboxAgent`, one experimental loader applies to both sources. A sandbox receives these procedures as tool results. Files are only staged through sandbox capabilities.
 
@@ -198,7 +208,7 @@ A skill or plugin inherits each omitted setting from the agent. An explicit `Tru
 from agents.components import Plugin
 from agents.experimental.components import Skills
 
-returns = Plugin.from_directory(root / "returns", allow_scripts=False)
+returns = Plugin.from_directory(assets / "plugins/returns", allow_scripts=False)
 desk = Agent(name="Returns", plugins=[returns])
 body_only = desk.clone(experimental={"components": [Skills(allow_resources=False)]})
 ```
@@ -316,14 +326,27 @@ The same question can produce different tool choices. In [standalone.py](standal
 
 ### Workflows
 
-The [workflows](workflows/) directory combines components with application decisions and simulated effects. Run a module with `uv run python -m examples.components.workflows.refund` or substitute one of the other module names.
+Run a workflow from the repository root. Each uses the SDK's default model and synthetic data. The examples print proposals or simulate effects locally.
 
-- [Quote return shipping](workflows/return_quote.py). Select the plugin's return policy up front. Carry the conversation into a second run and use the direct postage skill once the customer supplies a weight.
-- [Approve a badge batch](workflows/badge_approval.py). Read the batch limit, review a script request and generate an artifact in memory.
-- [Audit a return](workflows/returns_audit.py). Compare the same refund approval with and without a tool observer.
-- [Follow a refund](workflows/refund.py). The application supplies customer preferences, summarizes an earlier exchange and exposes document search and a deferred order lookup. The skill describes the procedure. One `ToolAudit` observes both the skill reader and the application functions. Remove `experimental` to disable the audit while keeping the skill and approval requirement.
+```sh
+uv run python -m examples.components.workflows.venue_handoff
+uv run python -m examples.components.workflows.session_planner
+uv run python -m examples.components.workflows.incident_updates
+```
 
-The combined workflow uses a Responses model with tool search. Only the simulated reviewer can approve the exact USD 30 refund for order R7. The in-memory ledger records the result. The model may stop before requesting approval. In production, use a durable transaction to prevent duplicate payments across processes.
+The first two use the same [conference plugin](assets/plugins/conference/). Compare who chooses the procedure and what the application can verify.
+
+| Workflow | What to look for |
+| --- | --- |
+| [Route a venue question](workflows/venue_handoff.py) | The welcome desk can hand off the conversation. Only the venue agent has the plugin. Check the handoff and the returned directions separately. |
+| [Plan a conference visit](workflows/session_planner.py) | The app selects the sessions procedure. The model can request the [program](assets/plugins/conference/skills/sessions/references/program.json). The app checks the proposed IDs, topics and times against the same snapshot. |
+| [Draft incident updates](workflows/incident_updates.py) | Load a [collection](assets/skills/incident/) with `Skill.from_directories`. Each draft gets its own procedure and a fresh conversation. Compare the customer notice with the shift brief. |
+| [Quote return shipping](workflows/return_quote.py) | Keep the plugin's return policy in the instructions across two runs. Once the customer supplies the weight, the direct postage skill can run its local calculator. |
+| [Approve a badge batch](workflows/badge_approval.py) | Read the batch limit, review a script request and generate an artifact in memory. |
+| [Audit a return](workflows/returns_audit.py) | Compare the same refund approval with and without a tool observer. |
+| [Follow a refund](workflows/refund.py) | Combine customer preferences, a summary of earlier messages, document search and a deferred order lookup. One `ToolAudit` observes both the skill reader and application functions. |
+
+Run `uv run python -m examples.components.workflows.refund` with a Responses model that supports tool search. Only the simulated reviewer can approve the exact USD 30 refund for order R7. The in-memory ledger records the result. The model may stop before requesting approval. In production, use a durable transaction to prevent duplicate payments across processes.
 
 ### Create and use a temporary OpenAI skill
 

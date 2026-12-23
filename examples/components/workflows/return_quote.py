@@ -1,18 +1,17 @@
 """Check eligibility and quote postage once the customer provides the parcel weight."""
 
 import asyncio
-from pathlib import Path
 
 from agents import Agent, Runner, ToolCallOutputItem
 from agents.components import Plugin, Skill
 from agents.experimental.components import Skills
+from examples.components import ASSETS
 
 
 async def main() -> None:
-    root = Path(__file__).parents[1]
-    returns = Plugin.from_directory(root / "returns", allow_scripts=False)
+    returns = Plugin.from_directory(ASSETS / "plugins/returns", allow_scripts=False)
     # Only the reviewed postage package may run its calculator on the host.
-    postage = Skill.from_directory(root / "postage", allow_scripts=True)
+    postage = Skill.from_directory(ASSETS / "skills/postage", allow_scripts=True)
     agent = Agent(
         name="Return quotes",
         instructions=(

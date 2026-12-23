@@ -1,17 +1,17 @@
 """Compare a model-selected skill with one selected by the app."""
 
 import asyncio
-from pathlib import Path
 from typing import Any
 
 from agents import Agent, RunConfig, Runner
 from agents.components import Skill
 from agents.experimental.components import Skills, ToolAudit, ToolEvent
 from agents.run_config import CallModelData, ModelInputData
+from examples.components import ASSETS
 
 
 async def main() -> None:
-    policy = Skill.from_directory(Path(__file__).parent / "returns/skills/policy")
+    policy = Skill.from_directory(ASSETS / "plugins/returns/skills/policy")
     events: list[ToolEvent] = []
     # The default loader comes with skills=. We add ToolAudit only to show what the model calls.
     audit = ToolAudit(emit=events.append)

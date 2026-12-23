@@ -8,11 +8,11 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from agents import Agent, Runner, ToolCallOutputItem
 from agents.components import Skill
 from agents.experimental.components import ScriptRuntime
+from examples.components import ASSETS
 from examples.components.tool_audit import report_skill_read
 
 SCRIPT = "scripts/render.sql"
@@ -84,7 +84,7 @@ async def main() -> None:
     )
     # Give this skill its own runtime, even when the agent has a different default.
     skill = Skill.from_directory(
-        Path(__file__).parent / "badges", allow_scripts=True, script_runtime=script_runtime
+        ASSETS / "skills/badges", allow_scripts=True, script_runtime=script_runtime
     )
     agent = Agent(
         name="Events",

@@ -1,11 +1,11 @@
 """Observe the same procedure as a direct skill and as part of a plugin."""
 
 import asyncio
-from pathlib import Path
 
 from agents import Agent, Runner, RunResult, ToolCallOutputItem
 from agents.components import Plugin, Skill
 from agents.experimental.components import ToolAudit, ToolEvent
+from examples.components import ASSETS
 
 
 def log_event(event: ToolEvent) -> None:
@@ -27,7 +27,7 @@ def report_skill_read(result: RunResult, skill: Skill) -> None:
 
 
 async def main() -> None:
-    policy = Skill.from_directory(Path(__file__).parent / "returns/skills/policy")
+    policy = Skill.from_directory(ASSETS / "plugins/returns/skills/policy")
     # ToolAudit reports calls. We inspect the returned text separately because a read can fail.
     direct = Agent(
         name="Direct",

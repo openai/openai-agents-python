@@ -1,10 +1,10 @@
 """Use a returns plugin alone, then combine it with a shipping skill."""
 
 import asyncio
-from pathlib import Path
 
 from agents import Agent, Runner, ToolCallOutputItem
 from agents.components import Plugin, Skill
+from examples.components import ASSETS
 
 
 async def ask(agent: Agent, question: str) -> None:
@@ -27,9 +27,8 @@ async def ask(agent: Agent, question: str) -> None:
 
 
 async def main() -> None:
-    root = Path(__file__).parent
     # The plugin manifest and its skills/ directory travel together.
-    returns = Plugin.from_directory(root / "returns")
+    returns = Plugin.from_directory(ASSETS / "plugins/returns")
     if returns.skipped:
         raise ValueError(returns.skipped)
     desk = Agent(name="Returns", plugins=[returns])
@@ -38,7 +37,7 @@ async def main() -> None:
     await ask(desk, "Under our store policy, can I return an unworn coat delivered 12 days ago?")
 
     # Both sources define status. The SDK qualifies those two names and keeps policy short.
-    shipping = Skill.from_directory(root / "shipping/skills/status", source="shipping")
+    shipping = Skill.from_directory(ASSETS / "skills/status", source="shipping")
     combined = Agent(name="Support", plugins=[returns], skills=[shipping])
     print("\n2. Plugin and direct skill. Available names - policy, returns:status, shipping:status")
     await ask(

@@ -1,10 +1,10 @@
 """Load a catalog entry now and its document only if the model selects it."""
 
 import asyncio
-from pathlib import Path
 
 from agents import Agent, Runner, ToolCallOutputItem
 from agents.components.sources import SkillStore
+from examples.components import ASSETS
 
 
 async def main() -> None:
@@ -15,7 +15,7 @@ async def main() -> None:
         authorize=lambda origin, version: (origin, version) in grants,
     )
     # The application maps approved revisions to fixed content outside the agent.
-    snapshots = {"v1": Path(__file__).parent / "shipping/skills/status/SKILL.md"}
+    snapshots = {"v1": ASSETS / "skills/status/SKILL.md"}
 
     document: str | None = None
 

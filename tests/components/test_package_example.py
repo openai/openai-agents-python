@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -13,11 +12,12 @@ from agents import Agent, Runner, RunState, UserError
 from agents.components import Skill
 from agents.experimental.components import ScriptRuntime, Skills
 from agents.testing import ScriptedModel, assistant_message, function_call
+from examples.components import ASSETS
 from examples.components.workflows import badge_approval as demo
 
 
 def registration(job: demo.BadgeJob) -> tuple[Skill, ScriptRuntime]:
-    skill = Skill.from_directory(Path(demo.__file__).parent / "badges", allow_scripts=True)
+    skill = Skill.from_directory(ASSETS / "skills/badges", allow_scripts=True)
     return skill, ScriptRuntime(
         extensions=[".sql"], runner=job.execute, runtime_id="test", needs_approval=True
     )
