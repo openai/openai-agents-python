@@ -7,7 +7,8 @@ import os
 import re
 import stat
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
+from functools import partial
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Literal
 
@@ -177,6 +178,17 @@ class LocalDir(BaseEntry):
         *,
         user: str | User | None = None,
     ) -> list[MaterializedFile]:
+        return await self._apply(session, dest, base_dir, user=user)
+
+    async def _apply(
+        self,
+        session: BaseSandboxSession,
+        dest: Path,
+        base_dir: Path,
+        *,
+        user: str | User | None,
+        completion_file: Path | None = None,
+    ) -> list[MaterializedFile]:
         files: list[MaterializedFile] = []
         if self.src:
             source_grants = session.state.manifest.extra_path_grants
@@ -184,35 +196,37 @@ class LocalDir(BaseEntry):
                 base_dir,
                 source_grants=source_grants,
             )
-            # Minimal v1: copy all files recursively.
             try:
                 await session.mkdir(dest, parents=True, user=user)
-                files = []
                 local_files = self._list_local_dir_files(
                     base_dir=base_dir,
                     src_root=src_root,
                     source_grants=source_grants,
                 )
 
-                def _make_copy_task(child: Path) -> Callable[[], Awaitable[MaterializedFile]]:
-                    async def _copy() -> MaterializedFile:
-                        return await self._copy_local_dir_file(
-                            base_dir=base_dir,
-                            session=session,
-                            src_root=src_root,
-                            src=src_root / child,
-                            dest_root=dest,
-                            user=user,
-                            source_grants=source_grants,
-                        )
+                async def copy_child(child: Path) -> MaterializedFile:
+                    return await self._copy_local_dir_file(
+                        base_dir=base_dir,
+                        session=session,
+                        src_root=src_root,
+                        src=src_root / child,
+                        dest_root=dest,
+                        preserve_execute_bits=child != completion_file,
+                        user=user,
+                        source_grants=source_grants,
+                    )
 
-                    return _copy
-
-                copied_files = await gather_in_order(
-                    [_make_copy_task(child) for child in local_files],
+                files = await gather_in_order(
+                    [
+                        partial(copy_child, child)
+                        for child in local_files
+                        if child != completion_file
+                    ],
                     max_concurrency=session._max_local_dir_file_concurrency,
                 )
-                files.extend(copied_files)
+                if completion_file is not None and completion_file in local_files:
+                    # Use the same cancellation-aware dispatch for the final data file.
+                    files.extend(await gather_in_order([partial(copy_child, completion_file)]))
             except OSError as e:
                 raise LocalDirReadError(src=src_root, cause=e) from e
             if user is None:
@@ -481,6 +495,7 @@ class LocalDir(BaseEntry):
         src_root: Path,
         src: Path,
         dest_root: Path,
+        preserve_execute_bits: bool = True,
         user: str | User | None = None,
         source_grants: tuple[SandboxPathGrant, ...] = (),
     ) -> MaterializedFile:
@@ -496,10 +511,17 @@ class LocalDir(BaseEntry):
             )
             with os.fdopen(fd, "rb") as f:
                 fd = None
+                mode = os.fstat(f.fileno()).st_mode if preserve_execute_bits else 0
                 checksum = _sha256_handle(f)
                 f.seek(0)
                 await session.mkdir(child_dest.parent, parents=True, user=user)
-                await session.write(child_dest, f, user=user)
+                # Follow the snapshot policy for execute bits without importing host access modes.
+                if mode & stat.S_IXUSR:
+                    await session._write_with_execute_bits(
+                        child_dest, f, execute_bits=mode & 0o111, user=user
+                    )
+                else:
+                    await session.write(child_dest, f, user=user)
         except OSError as e:
             raise LocalFileReadError(src=src, cause=e) from e
         finally:

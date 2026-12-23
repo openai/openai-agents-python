@@ -15,17 +15,19 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
 
+from agents.sandbox.entries import LocalDir
 from agents.sandbox.errors import (
     ExecNonZeroError,
     InvalidManifestPathError,
     WorkspaceArchiveWriteError,
 )
 from agents.sandbox.manifest import Manifest, SandboxPathGrant
+from agents.sandbox.session import SandboxSession
 from agents.sandbox.snapshot import NoopSnapshot
 from agents.sandbox.types import User
 
@@ -79,6 +81,43 @@ def _worker(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[by
         except OSError as error:
             return subprocess.CompletedProcess(command, 1, b"", str(error).encode())
     return subprocess.CompletedProcess(command, 0, stdout.getvalue().encode(), b"")
+
+
+@pytest.mark.asyncio
+async def test_local_dir_user_write_sets_permissions_on_the_open_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    script = source / "run"
+    script.write_bytes(b"helper")
+    script.chmod(0o750)
+    root = tmp_path / "workspace"
+    dest = root / "bundle"
+    dest.mkdir(parents=True)
+    session = unix_local.UnixLocalSandboxSession(
+        state=unix_local.UnixLocalSandboxSessionState(
+            manifest=Manifest(root=str(root)), snapshot=NoopSnapshot(id="user-copy")
+        )
+    )
+    # Run the actual user worker without sudo and replace the leaf before the copy finishes.
+    monkeypatch.setattr(unix_local.shutil, "which", lambda command: "/usr/bin/sudo")
+    monkeypatch.setattr(subprocess, "run", _worker)
+    monkeypatch.setattr(session, "_check_mkdir_with_exec", AsyncMock(return_value=dest))
+    target = dest / "run"
+    original = dest / "original"
+    copy = unix_local.shutil.copyfileobj
+
+    def replace_leaf(src: io.IOBase, dst: io.IOBase) -> None:
+        copy(src, dst)
+        target.rename(original)
+        target.touch(mode=0o600)
+
+    monkeypatch.setattr(unix_local.shutil, "copyfileobj", replace_leaf)
+    await LocalDir(src=source).apply(SandboxSession(session), dest, tmp_path, user="example-user")
+    assert original.read_bytes() == b"helper"
+    assert original.stat().st_mode & 0o111 == 0o110
+    assert target.stat().st_mode & 0o111 == 0
 
 
 @pytest.mark.asyncio

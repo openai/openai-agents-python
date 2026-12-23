@@ -1030,6 +1030,35 @@ class BaseSandboxSession(abc.ABC):
         :param user: Optional sandbox user to perform the write as.
         """
 
+    async def _write_with_execute_bits(
+        self,
+        path: Path,
+        data: io.IOBase,
+        *,
+        execute_bits: int,
+        user: str | User | None = None,
+    ) -> None:
+        """Stage an executable LocalDir child while retaining the backend's read/write defaults."""
+
+        async def apply_metadata(command: str, *args: str) -> None:
+            result = await self.exec(command, *args, sandbox_path_str(path), shell=False, user=user)
+            if not result.ok():
+                # A write event includes the error message even when command output is disabled.
+                raise WorkspaceArchiveWriteError(
+                    path=path, context={"operation": command, "exit_code": result.exit_code}
+                )
+
+        if user is not None:
+            # Some providers check access as the user but upload as the default account.
+            # Have the selected user create the file so they can change its mode after upload.
+            path = await self._validate_path_access(path, for_write=True)
+            await apply_metadata("touch")
+        await self.write(path, data, user=user)
+        classes = "".join(
+            name for name, bit in (("u", 0o100), ("g", 0o010), ("o", 0o001)) if execute_bits & bit
+        )
+        await apply_metadata("chmod", f"{classes}+x")
+
     async def _write_new_file(
         self,
         path: Path,
