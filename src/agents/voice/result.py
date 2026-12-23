@@ -145,8 +145,9 @@ class StreamedAudioResult:
 
     async def _add_error(self, error: Exception):
         await self._queue.put(VoiceStreamEventError(error))
-        # The producer still owns the trace here. Leave active speech to stream cleanup,
-        # which cancels and joins outstanding segments before finishing their group.
+
+    def _finish_failed_turn(self) -> None:
+        # Stream cleanup cancels and joins any outstanding segments before finishing their group.
         if self._tracing_span is not None and all(task.done() for task in self._tasks):
             try:
                 self._finish_turn()
