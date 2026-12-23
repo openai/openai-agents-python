@@ -186,6 +186,7 @@ class A2AExecutor(AgentExecutor):
     loop. Clients can see cancellation before cleanup finishes. A terminal status cannot undo prior
     tool effects. The application owns authorization, prepared resources, and durable checkpoints.
     Process one follow-up at a time per task. Check task liveness when claiming a decision.
+    This executor can resume approval interruptions. A model checkpoint fails the task.
 
     The input mapper, preparation callback, and output mapper can be synchronous or asynchronous.
     Use `with_publisher` for explicit A2A updates. Runner event streaming is unsupported.
@@ -389,7 +390,11 @@ class A2AExecutor(AgentExecutor):
         # unhandled failure in execute() after the scope exits.
         result = await _run_with_cancellation(invoke)
         await publication.close()
-        if result.interruptions:
+        if result.checkpoint_reason is not None:
+            await publication.invalid_request(
+                "This executor cannot resume a model checkpoint.", paused=False
+            )
+        elif result.interruptions:
             if self._approvals is None:
                 raise ValueError("An interrupted run requires an approval handler")
             await self._approvals.save(context, result.to_state())

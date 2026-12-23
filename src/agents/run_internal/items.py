@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
@@ -31,6 +31,7 @@ from ..models.fake_id import FAKE_RESPONSES_ID
 from ..tool import DEFAULT_APPROVAL_REJECTION_MESSAGE
 
 if TYPE_CHECKING:
+    from ..model_settings import ModelSettings
     from ..run_config import RunConfig
 
 REJECTION_MESSAGE = DEFAULT_APPROVAL_REJECTION_MESSAGE
@@ -75,6 +76,7 @@ __all__ = [
     "apply_reasoning_item_id_policy",
     "copy_input_items",
     "drop_orphan_function_calls",
+    "has_opaque_model_history",
     "ensure_input_item_format",
     "prepare_initial_guardrail_input",
     "prepare_model_input_items",
@@ -160,6 +162,23 @@ class NestedHistoryOwnedItemRef:
     input_index: int
     run_item: RunItem | None = field(default=None, compare=False, repr=False)
     input_item: TResponseInputItem | None = field(default=None, compare=False, repr=False)
+
+
+def has_opaque_model_history(settings: ModelSettings, items: Sequence[TResponseInputItem]) -> bool:
+    """Check for request overrides or references to history the runner cannot inspect."""
+    extra_args = settings.extra_args or {}
+    history_keys = {"conversation", "previous_response_id", "input", "messages"}
+    return any(
+        isinstance(body, Mapping) and not history_keys.isdisjoint(body)
+        for body in (extra_args, settings.extra_body, extra_args.get("extra_body"))
+    ) or any(
+        isinstance(item, Mapping)
+        and (
+            item.get("type") == "item_reference"
+            or (item.get("type") is None and "id" in item and "role" not in item)
+        )
+        for item in items
+    )
 
 
 def nested_history_run_item_occurrence_key(run_item: RunItem | None) -> str | None:

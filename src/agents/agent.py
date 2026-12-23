@@ -33,7 +33,7 @@ from .agent_tool_state import (
     record_agent_tool_run_result,
     set_agent_tool_state_scope,
 )
-from .exceptions import ModelBehaviorError, UserError
+from .exceptions import ModelBehaviorError, UserError, _AgentToolCheckpointError
 from .guardrail import InputGuardrail, OutputGuardrail
 from .handoffs import Handoff
 from .logger import log_model_and_tool_action_error, logger
@@ -704,6 +704,12 @@ class Agent(AgentBase, Generic[TContext]):
         2. In handoffs, the new agent takes over the conversation. In this tool, the new agent is
            called as a tool, and the conversation is continued by the original agent.
 
+        An agent tool cannot return a reasoning checkpoint to its caller. Run agents that
+        use persistent reasoning at the top level. To replace a child's native reasoning deadline,
+        pass ``run_config=RunConfig(model_settings=ModelSettings(reasoning={}))``.
+        If a handoff callback chooses the destination, the runner can check that agent only
+        after the callback returns. Make the callback safe to retry.
+
         Args:
             tool_name: The name of the tool. If not provided, the agent's name will be used.
             tool_description: The description of the tool, which should indicate what it does and
@@ -791,12 +797,11 @@ class Agent(AgentBase, Generic[TContext]):
                     f"Failed to serialize structured tool input for {tool_name}: {exc}"
                 ) from exc
 
-        from .run_internal.guardrails import agent_tool_input_guardrails
-
-        @agent_tool_input_guardrails()
         async def _run_agent_impl(context: ToolContext, input_json: str) -> Any:
+            from .models._persistent_reasoning import validate_agent_tool
             from .result import RunResultBase
             from .run import DEFAULT_MAX_TURNS, Runner
+            from .run_internal.guardrails import agent_tool_run_scope
             from .tool_context import ToolContext
 
             tool_name = (
@@ -820,6 +825,15 @@ class Agent(AgentBase, Generic[TContext]):
             if validation_failed:
                 raise ModelBehaviorError(base_message)
 
+            resolved_run_config = resolve_run_config(
+                context.run_config if isinstance(context, ToolContext) else None
+            )
+
+            def child_settings() -> ModelSettings:
+                overrides = resolved_run_config.model_settings if resolved_run_config else None
+                return self.model_settings.resolve(overrides)
+
+            validate_agent_tool(child_settings())
             params_data = _normalize_tool_input(parsed_params, tool_name)
             resolved_input = await resolve_agent_tool_input(
                 params=params_data,
@@ -830,9 +844,6 @@ class Agent(AgentBase, Generic[TContext]):
                 raise ModelBehaviorError("Agent tool called with invalid input")
 
             resolved_max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
-            resolved_run_config = resolve_run_config(
-                context.run_config if isinstance(context, ToolContext) else None
-            )
             tool_state_scope_id = get_agent_tool_state_scope(context)
             if isinstance(context, ToolContext):
                 # Use a fresh ToolContext to avoid sharing approval state with parent runs.
@@ -1004,6 +1015,9 @@ class Agent(AgentBase, Generic[TContext]):
                     resume_state._context.usage = context.usage
 
             if run_result is None:
+                if input_builder is not None and resume_state is None:
+                    # A fresh run can save the builder's input before its first model call.
+                    validate_agent_tool(child_settings(), resolved_input)
                 child = cast(Agent[Any], self)
                 child_input = resume_state if resume_state is not None else resolved_input
                 # Resolve the application context on resume without losing nested approvals.
@@ -1020,7 +1034,7 @@ class Agent(AgentBase, Generic[TContext]):
                 }
                 if on_stream is not None:
                     stream_handler = on_stream
-                    with _agent_tool_run(context):
+                    with _agent_tool_run(context), agent_tool_run_scope(validate_agent_tool):
                         run_result_streaming = Runner.run_streamed(
                             starting_agent=child, input=child_input, **options
                         )
@@ -1122,12 +1136,17 @@ class Agent(AgentBase, Generic[TContext]):
                         raise
                     run_result = run_result_streaming
                 else:
-                    with _agent_tool_run(context):
+                    with _agent_tool_run(context), agent_tool_run_scope(validate_agent_tool):
                         run_result = await Runner.run(
                             starting_agent=child, input=child_input, **options
                         )
             assert run_result is not None
             _require_tool_output()
+            if getattr(run_result, "checkpoint_reason", None) is not None:
+                raise _AgentToolCheckpointError(
+                    "An agent tool paused at a model checkpoint. Run it as a top-level agent "
+                    "to save and resume its RunState."
+                )
 
             # Store the run result by tool call identity so nested interruptions can be read later.
             interruptions = getattr(run_result, "interruptions", None)

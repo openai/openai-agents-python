@@ -46,6 +46,7 @@ from .._tool_identity import (
 from ..agent import Agent
 from ..agent_tool_state import (
     _interruptions_for_checkpoint,
+    _nested_decision_state,
     _questions_to_offer,
     consume_agent_tool_run_result,
     get_agent_tool_state_scope,
@@ -67,6 +68,7 @@ from ..exceptions import (
     _raise_data_redacted_error,
 )
 from ..items import (
+    InputItem,
     ItemHelpers,
     MCPApprovalResponseItem,
     RunItem,
@@ -76,6 +78,7 @@ from ..items import (
 )
 from ..logger import log_tool_action_error as _log_tool_action_error, logger
 from ..model_settings import ModelSettings
+from ..models._persistent_reasoning import validate_agent_tool
 from ..run_config import RunConfig, ToolErrorFormatterArgs
 from ..run_context import RunContextWrapper
 from ..tool import (
@@ -123,6 +126,7 @@ from .guardrails import (
     cancel_tools_on_input_guardrail_rejection,
     input_guardrail_rejection,
     raise_if_input_guardrail_rejected,
+    validate_run_settings,
 )
 from .items import (
     REJECTION_MESSAGE,
@@ -1270,6 +1274,7 @@ async def resolve_approval_status(
     call_id: str,
     raw_item: Any,
     agent: Agent[Any],
+    run_config: RunConfig,
     context_wrapper: RunContextWrapper[Any],
     tool_namespace: str | None = None,
     tool_lookup_key: FunctionToolLookupKey | None = None,
@@ -1297,6 +1302,7 @@ async def resolve_approval_status(
         return approval_status, approval_item
     if on_approval is not None:
         _raise_if_stopped()
+        validate_tool_settings(agent, run_config)
     _issued_approval(context_wrapper, approval_item)
     if on_approval is not None:
         decision_result = on_approval(context_wrapper, approval_item)
@@ -1665,6 +1671,18 @@ def _uses_programmatic_output_schema(
     return function_tool.output_json_schema is not None and _is_programmatic_tool_call(tool_call)
 
 
+def validate_tool_settings(
+    agent: Agent[Any], config: RunConfig, prepared_overrides: ModelSettings | None = None
+) -> None:
+    """An approval or start hook can change settings before the next model request."""
+    validate_run_settings(
+        agent.model_settings,
+        prepared_overrides=prepared_overrides,
+        overrides=config.model_settings,
+        model=config.model if config.model is not None else agent.model,
+    )
+
+
 class _FunctionToolBatchExecutor:
     """Own the mutable state needed to execute and arbitrate a function-tool batch."""
 
@@ -1683,6 +1701,7 @@ class _FunctionToolBatchExecutor:
         tool_input_guardrail_results: list[ToolInputGuardrailResult] | None,
         tool_output_guardrail_results: list[ToolOutputGuardrailResult] | None,
     ) -> None:
+        self.bindings = bindings
         self.execution_agent = bindings.execution_agent
         self.public_agent = bindings.public_agent
         self.tool_runs = tool_runs
@@ -2218,11 +2237,26 @@ class _FunctionToolBatchExecutor:
         is_nested_continuation = _interruptions_for_checkpoint(pending_nested_result) is not None
         if not is_nested_continuation:
             _raise_if_stopped()
+            if func_tool._is_agent_tool and (resolve := func_tool._resolve_agent_tool_run_config):
+                # Reject known deadlines before hooks run or the approved call is spent.
+                config = resolve(self.config)
+                settings = func_tool._agent_instance.model_settings
+                validate_agent_tool(settings.resolve(config.model_settings if config else None))
+            validate_tool_settings(
+                self.public_agent, self.config, self.bindings.model_settings_overrides
+            )
             dispatch = self.context_wrapper._mark_tool_invocation_executed(
                 tool_call,
                 tool_lookup_key=get_function_tool_lookup_key_for_tool(func_tool),
             )
         else:
+            # A restored child resumes saved input even if its builder has changed.
+            saved = _nested_decision_state(pending_nested_result)
+            validate_agent_tool(None, saved._original_input)
+            validate_agent_tool(None, saved._pending_input)
+            for item in saved._generated_items:
+                if isinstance(item, InputItem):
+                    validate_agent_tool(None, [item.raw_item])
             dispatch = _tool_dispatch(self.context_wrapper, None)
         with dispatch:
             if not is_nested_continuation:
@@ -2319,6 +2353,9 @@ class _FunctionToolBatchExecutor:
     ) -> Any:
         bypass_output_schema = False
         raise_if_input_guardrail_rejected()
+        validate_tool_settings(
+            self.public_agent, self.config, self.bindings.model_settings_overrides
+        )
         if (
             func_tool._is_agent_tool
             and (plan := _resume_plan_for(self.context_wrapper)) is not None

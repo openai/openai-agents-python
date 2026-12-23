@@ -128,6 +128,7 @@ async def execute_mcp_approval_requests(
     agent: Agent[Any],
     approval_requests: list[ToolRunMCPApprovalRequest],
     context_wrapper: RunContextWrapper[Any],
+    validate_settings: Callable[[], None] | None = None,
 ) -> list[RunItem]:
     """Run hosted MCP approval callbacks and return approval response items."""
 
@@ -168,6 +169,8 @@ async def execute_mcp_approval_requests(
                     "committed. Start a new request instead of retrying the invocation."
                 )
             _raise_if_stopped()
+            if validate_settings is not None:
+                validate_settings()
             with context_wrapper._mark_tool_invocation_executed(request_item):
                 callback = approval_request.mcp_tool.on_approval_request
                 assert callback is not None, "Callback is required for MCP approval requests"
@@ -919,6 +922,7 @@ async def _append_mcp_callback_results(
     requests: Sequence[ToolRunMCPApprovalRequest],
     context_wrapper: RunContextWrapper[Any],
     append_item: Callable[[RunItem], None],
+    validate_settings: Callable[[], None],
 ) -> None:
     """Execute MCP approval callbacks and append results when present."""
     if not requests:
@@ -926,6 +930,7 @@ async def _append_mcp_callback_results(
     approval_results = await execute_mcp_approval_requests(
         agent=agent,
         approval_requests=list(requests),
+        validate_settings=validate_settings,
         context_wrapper=context_wrapper,
     )
     for result in approval_results:

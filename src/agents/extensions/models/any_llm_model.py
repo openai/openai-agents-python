@@ -31,6 +31,7 @@ from ...items import ItemHelpers, ModelResponse, TResponseInputItem, TResponseSt
 from ...logger import log_model_action_debug, logger
 from ...model_settings import ModelSettings
 from ...models._openai_retry import get_openai_retry_advice
+from ...models._persistent_reasoning import reject_persistent_reasoning
 from ...models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
@@ -262,6 +263,8 @@ def _normalize_any_llm_message(message: ChatCompletionMessage) -> ChatCompletion
 class AnyLLMModel(Model):
     """Use any-llm as an adapter layer for chat completions and native Responses where supported."""
 
+    _reject_persistent_reasoning = staticmethod(reject_persistent_reasoning)
+
     def __init__(
         self,
         model: str,
@@ -325,6 +328,7 @@ class AnyLLMModel(Model):
         conversation_id: str | None = None,
         prompt: ResponsePromptParam | None = None,
     ) -> ModelResponse:
+        self._reject_persistent_reasoning(model_settings, input)
         if self._selected_api() == "responses":
             return await self._get_response_via_responses(
                 system_instructions=system_instructions,
@@ -363,6 +367,7 @@ class AnyLLMModel(Model):
         conversation_id: str | None = None,
         prompt: ResponsePromptParam | None = None,
     ) -> AsyncIterator[TResponseStreamEvent]:
+        self._reject_persistent_reasoning(model_settings, input)
         # `aclosing` forwards an early `aclose()` on this generator to the delegate, so the
         # delegate's cleanup runs deterministically instead of waiting for garbage collection.
         # The guarantee stops at the iterator any-llm returns: as of any-llm 1.11.0 its

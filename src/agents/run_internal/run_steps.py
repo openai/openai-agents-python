@@ -274,7 +274,8 @@ class NextStepFinalOutput:
 
 @dataclass
 class NextStepRunAgain:
-    pass
+    checkpoint_reason: str | None = None
+    """Why the provider paused before the next model call, if it did."""
 
 
 @dataclass
@@ -339,6 +340,23 @@ class SingleStepResult:
 
     has_recovered_items: bool = False
     """Whether this step delivers items checkpointed before a failed callback."""
+
+    def continuation_step(self, *, resuming: bool) -> NextStepRunAgain | None:
+        """Keep a checkpoint or advance a resumed run to its next model call."""
+        if isinstance(self.next_step, NextStepRunAgain):
+            return self.next_step if resuming or self.next_step.checkpoint_reason else None
+        if resuming and isinstance(self.next_step, NextStepHandoff):
+            return NextStepRunAgain()
+        return None
+
+    @property
+    def pause_step(self) -> NextStepInterruption | NextStepRunAgain | None:
+        """Both kinds of pause return control to the caller. Only approvals need a decision."""
+        if isinstance(self.next_step, NextStepInterruption):
+            return self.next_step
+        if isinstance(self.next_step, NextStepRunAgain) and self.next_step.checkpoint_reason:
+            return self.next_step
+        return None
 
     @property
     def generated_items(self) -> list[RunItem]:

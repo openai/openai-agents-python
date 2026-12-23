@@ -1031,6 +1031,46 @@ async def test_server_filter_omission_remains_pending_for_later_nonstream_turn()
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("end_turn", [None, True])
+async def test_server_tool_can_stage_input_when_filter_defers_all_pending_input(
+    streamed: bool,
+    end_turn: bool | None,
+) -> None:
+    model, agent, state, _ = await _make_after_turn_state(auto_previous_response_id=True)
+    state.add_input("Use my work address")
+
+    @function_tool(failure_error_function=None)
+    def book() -> str:
+        state.add_input("Email the ticket")
+        return "ticket"
+
+    def defer(data: CallModelData[Any]) -> ModelInputData:
+        items = data.model_data.input
+        if len(model.calls) == 1:
+            items = [item for item in items if _message_text(item) != "Use my work address"]
+        return ModelInputData(input=items, instructions=data.model_data.instructions)
+
+    agent.tools.append(book)
+    book_step = ModelStep(output=[get_function_tool_call("book", "{}", "book")], end_turn=end_turn)
+    model.extend([book_step, [get_text_message("Done")]])
+    config = RunConfig(call_model_input_filter=defer)
+    if streamed:
+        stream = Runner.run_streamed(agent, state, run_config=config)
+        async for _ in stream.stream_events():
+            pass
+        assert stream.final_output == "Done"
+    else:
+        assert (await Runner.run(agent, state, run_config=config)).final_output == "Done"
+    assert model.calls[-1].input == [
+        {"type": "function_call_output", "call_id": "book", "output": "ticket"},
+        {"role": "user", "content": "Use my work address"},
+        {"role": "user", "content": "Email the ticket"},
+    ]
+    assert not state.pending_input
+
+
+@pytest.mark.asyncio
 async def test_server_filter_omission_survives_streamed_state_round_trip() -> None:
     model, agent, state, calls = await _make_after_turn_state(auto_previous_response_id=True)
     state.add_input("Late input")
@@ -1184,9 +1224,12 @@ async def test_server_response_acceptance_commits_before_hook_failure(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streamed_failure", [False, True])
+@pytest.mark.parametrize(
+    "streamed_failure, snapshot", [(False, False), (True, False), (True, True)]
+)
 async def test_server_acceptance_commits_before_invocation_validation_failure(
     streamed_failure: bool,
+    snapshot: bool,
 ) -> None:
     model, agent, state, calls = await _make_after_turn_state(auto_previous_response_id=True)
     state.add_input("Late input")
@@ -1205,6 +1248,8 @@ async def test_server_acceptance_commits_before_invocation_validation_failure(
         with pytest.raises(ModelBehaviorError, match="completed tool call ID"):
             async for _event in failed.stream_events():
                 pass
+        if snapshot:
+            state = failed.to_state()
     else:
         with pytest.raises(ModelBehaviorError, match="completed tool call ID"):
             await Runner.run(agent, state)
@@ -1289,11 +1334,16 @@ async def test_server_accepted_computer_start_hook_failure_is_not_replayed(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("streamed_failure", [False, True])
+@pytest.mark.parametrize(
+    "streamed_failure, snapshot", [(False, False), (True, False), (True, True)]
+)
 @pytest.mark.parametrize("failure_phase", ["start", "end"])
+@pytest.mark.parametrize("serialize", [False, True])
 async def test_server_accepted_tool_side_effect_failure_is_safe(
     streamed_failure: bool,
+    snapshot: bool,
     failure_phase: str,
+    serialize: bool,
 ) -> None:
     class FailToolHook(RunHooks[Any]):
         async def on_tool_start(
@@ -1335,6 +1385,8 @@ async def test_server_accepted_tool_side_effect_failure_is_safe(
         with pytest.raises(UserError, match="tool hook failed"):
             async for _event in failed.stream_events():
                 pass
+        if snapshot:
+            state = failed.to_state()
     else:
         with pytest.raises(UserError, match="tool hook failed"):
             await Runner.run(agent, state, hooks=FailToolHook())
@@ -1345,7 +1397,8 @@ async def test_server_accepted_tool_side_effect_failure_is_safe(
     assert state._current_step.llm_end_hooks_started
     assert calls == (["Paris"] if failure_phase == "start" else ["Paris", "Rome"])
 
-    state = await RunState.from_json(agent, state.to_json())
+    if serialize:
+        state = await RunState.from_json(agent, state.to_json())
     if failure_phase == "start":
         with pytest.raises(ModelBehaviorError, match="output was not committed"):
             await Runner.run(agent, state)
@@ -1355,8 +1408,23 @@ async def test_server_accepted_tool_side_effect_failure_is_safe(
     recovered = await Runner.run(agent, state)
     assert recovered.final_output == "Recovered"
     assert calls == ["Paris", "Rome"]
-    retry_model_input = cast(list[TResponseInputItem], model.calls[-1].input)
-    assert [_message_text(item) for item in retry_model_input].count("Late input") == 0
+    assert model.calls[-1].input == [
+        {
+            "type": "function_call_output",
+            "call_id": "call-retry-destination",
+            "output": "recorded:Rome",
+        }
+    ]
+    replay = recovered.to_state().to_json()
+    for history in (
+        recovered.to_input_list(),
+        recovered.to_input_list(mode="normalized"),
+        [item["raw_item"] for item in replay["generated_items"]],
+        [item["raw_item"] for item in replay["session_items"]],
+    ):
+        pair = [item for item in history if item.get("call_id") == "call-retry-destination"]
+        assert [item["type"] for item in pair] == ["function_call", "function_call_output"]
+        assert pair[1].get("output") == "recorded:Rome"
 
 
 @pytest.mark.asyncio

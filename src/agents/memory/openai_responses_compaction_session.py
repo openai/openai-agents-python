@@ -11,6 +11,7 @@ from .._tool_identity import get_hosted_mcp_approval_request_identity
 from ..items import TResponseInputItem
 from ..logger import log_model_and_tool_action_warning
 from ..models._openai_shared import get_default_openai_client
+from ..models._response_output import reject_reasoning_update
 from ..run_internal.items import (
     ReasoningItemIdPolicy,
     apply_reasoning_item_id_policy,
@@ -97,7 +98,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
 
     Works with OpenAI Responses API models only. Wraps any Session (except
     OpenAIConversationsSession) and automatically calls the OpenAI responses.compact
-    API after each turn when the decision hook returns True.
+    API after each turn when the decision hook returns True. The runner skips
+    automatic compaction when the exchange contains a configuration update or
+    refers to history it cannot inspect.
 
     Automatic compaction matches stored history against the latest successful model
     exchange, preserving order and repeated occurrences. Native SQLite, async SQLite, and
@@ -326,8 +329,12 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         is_automatic = wrapper is not None and getattr(
             wrapper, "_session_compaction_is_automatic", False
         )
+        model_exchange: tuple[tuple[str, ...], ReasoningItemIdPolicy | None] = getattr(
+            wrapper, "_session_compaction_model_exchange", ((), None)
+        )
+        model_items, reasoning_item_id_policy = model_exchange
         # Keep the saved response ID and store setting even if the run stops.
-        if is_automatic and _stop_requested():
+        if is_automatic and (not model_items or _stop_requested()):
             return
         snapshot: _CompactionSnapshot | None = None
         if read_snapshot is None:
@@ -387,10 +394,6 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             }
         )
 
-        model_exchange: tuple[tuple[str, ...], ReasoningItemIdPolicy | None] = getattr(
-            wrapper, "_session_compaction_model_exchange", ((), None)
-        )
-        model_items, reasoning_item_id_policy = model_exchange
         # A branch's default read can omit items that fit in the model exchange
         # before the latest append. Count the matched suffix before declining.
         if not should_compact and not (
@@ -1065,6 +1068,7 @@ def _normalize_compaction_output_items(items: list[Any]) -> list[TResponseInputI
             # user-style input_text content inside ResponseOutputMessage.
             output_item = item.model_dump(exclude_unset=True, warnings=False)
 
+        reject_reasoning_update(output_item)
         if (
             isinstance(output_item, dict)
             and output_item.get("type") == "message"

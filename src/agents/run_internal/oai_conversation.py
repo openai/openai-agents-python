@@ -197,6 +197,9 @@ class OpenAIServerConversationTracker:
     )
     delivered_item_sources: dict[int, _PreparedItemSource] = field(default_factory=dict)
 
+    # Only inherit effort along a known previous_response_id chain.
+    updated_effort: str | None = field(default=None, init=False, repr=False)
+
     # Only a fresh, unseeded chain can establish that its original input is still available.
     handoff_input_digest: str | None = field(default=None, init=False, repr=False)
 
@@ -262,7 +265,8 @@ class OpenAIServerConversationTracker:
             accepted_results.update(response._accepted_tool_result_digests)
             if response.response_id is not None:
                 latest_response_id = response.response_id
-            for output_item in response.output:
+                self.updated_effort = response._updated_effort
+            for output_item in response._ordered_output():
                 if output_item is None:
                     continue
                 _track_object_once(self.server_items, output_item)
@@ -390,7 +394,7 @@ class OpenAIServerConversationTracker:
             return
 
         server_item_fingerprints: set[str] = set()
-        for output_item in model_response.output:
+        for output_item in model_response._ordered_output():
             if output_item is None:
                 continue
             _track_object_once(self.server_items, output_item)
@@ -427,6 +431,7 @@ class OpenAIServerConversationTracker:
             and model_response.response_id is not None
         ):
             self.previous_response_id = model_response.response_id
+            self.updated_effort = model_response._updated_effort
 
     def mark_input_as_sent(self, items: Sequence[TResponseInputItem]) -> None:
         """Mark delivered inputs so we do not send them again after pauses or retries."""

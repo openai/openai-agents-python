@@ -31,6 +31,7 @@ from ....exceptions import UserError
 from ....handoffs import Handoff
 from ....items import TResponseInputItem
 from ....model_settings import ModelSettings
+from ....models._persistent_reasoning import reject_persistent_reasoning
 from ....models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
@@ -380,6 +381,8 @@ def _construct_event(event_type: str, payload: dict[str, Any]) -> ResponseStream
 class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
     """Experimental Responses model backed by OpenAI-hosted multi-agent orchestration."""
 
+    _reject_persistent_reasoning = staticmethod(reject_persistent_reasoning)
+
     def __init__(
         self,
         model: str | ChatModel,
@@ -455,6 +458,7 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         stream: bool = False,
         prompt: ResponsePromptParam | None = None,
     ) -> dict[str, Any]:
+        self._reject_persistent_reasoning(model_settings, input)
         self._validate_beta_settings(model_settings, tools, handoffs)
         kwargs = super()._build_response_create_kwargs(
             system_instructions=system_instructions,

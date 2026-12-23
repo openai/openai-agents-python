@@ -45,6 +45,7 @@ from ...items import ModelResponse, TResponseInputItem, TResponseStreamEvent
 from ...logger import log_model_action_debug, logger
 from ...model_settings import ModelSettings
 from ...models._openai_retry import get_openai_retry_advice
+from ...models._persistent_reasoning import reject_persistent_reasoning
 from ...models._retry_runtime import should_disable_provider_managed_retries
 from ...models._trace import (
     model_config_for_trace,
@@ -154,6 +155,8 @@ class LitellmModel(Model):
     Anthropic, Gemini, Mistral, and many other models.
     See supported models here: [litellm models](https://docs.litellm.ai/docs/providers).
     """
+
+    _reject_persistent_reasoning = staticmethod(reject_persistent_reasoning)
 
     def __init__(
         self,
@@ -537,6 +540,7 @@ class LitellmModel(Model):
         stream: bool = False,
         prompt: Any | None = None,
     ) -> litellm.types.utils.ModelResponse | tuple[Response, AsyncStream[ChatCompletionChunk]]:
+        self._reject_persistent_reasoning(model_settings, input)
         # Preserve reasoning messages for tool calls when reasoning is on
         # This is needed for models like Claude 4 Sonnet/Opus which support interleaved thinking
         preserve_thinking_blocks = (

@@ -39,6 +39,7 @@ from ..usage import (
 from ..util._error_tracing import model_span_errors
 from ..util._json import _to_dump_compatible
 from ._openai_retry import get_openai_retry_advice
+from ._persistent_reasoning import reject_persistent_reasoning
 from ._retry_runtime import should_disable_provider_managed_retries
 from ._trace import model_config_for_trace, populate_generation_span, record_generation_tools
 from .chatcmpl_converter import Converter
@@ -67,6 +68,7 @@ class OpenAIChatCompletionsModel(Model):
     non-streaming message keeps its empty output.
     """
 
+    _reject_persistent_reasoning = staticmethod(reject_persistent_reasoning)
     _OFFICIAL_OPENAI_SUPPORTED_INPUT_CONTENT_TYPES = frozenset(
         {"input_text", "input_image", "input_audio", "input_file"}
     )
@@ -665,6 +667,7 @@ class OpenAIChatCompletionsModel(Model):
         stream: bool = False,
         prompt: ResponsePromptParam | None = None,
     ) -> ChatCompletion | tuple[Response, AsyncStream[ChatCompletionChunk]]:
+        self._reject_persistent_reasoning(model_settings, input)
         self._handle_unsupported_prompt(prompt)
         self._handle_unsupported_reasoning_settings(model_settings)
         self._validate_official_openai_input_content_types(input)
