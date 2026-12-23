@@ -1509,7 +1509,9 @@ async def test_streamed_approval_retry_preserves_pending_input_history(submissio
             model=OpenAIResponsesModel("synthetic-model", client),
             tools=[protected_tool],
         )
-        interrupted = Runner.run_streamed(agent, "Initial request", auto_previous_response_id=True)
+        interrupted = Runner.run_streamed(
+            agent, "Initial request", auto_previous_response_id=True, max_turns=2
+        )
         async for _ in interrupted.stream_events():
             pass
         assert len(interrupted.interruptions) == 1

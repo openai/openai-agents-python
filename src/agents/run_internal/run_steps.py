@@ -270,6 +270,8 @@ class NextStepHandoff:
 @dataclass
 class NextStepFinalOutput:
     output: Any
+    accepts_followup: bool = False
+    """A valid model answer can be followed by live input. Explicit stops cannot."""
 
 
 @dataclass

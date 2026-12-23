@@ -54,12 +54,14 @@ from .run_config import (
     OutputGuardrailBlockedMessageFormatter,
     ReasoningItemIdPolicy,
     RunConfig,
+    RunInputQueue,
     RunOptions,
     ToolErrorFormatter,
     ToolErrorFormatterArgs,
     ToolExecutionConfig,
     ToolNameCollisionPolicy as ToolNameCollisionPolicy,
     ToolNotFoundBehavior,
+    _input_queue_scope,
 )
 from .run_context import RunContextWrapper, TContext
 from .run_error_handlers import RunErrorHandlers
@@ -74,7 +76,8 @@ from .run_internal.agent_runner_helpers import (
     finalize_conversation_tracking,
     get_unsent_tool_call_ids_for_interrupted_state,
     input_guardrails_triggered,
-    record_continuation,
+    record_accepted_turn,
+    record_cancelled_steer,
     reject_unrecoverable_terminal_state,
     resolve_processed_response,
     resolve_resumed_context,
@@ -128,6 +131,7 @@ from .run_internal.model_provider_lifecycle import (
     _close_runner_owned_model_provider,
     _normalize_run_config_for_runner,
 )
+from .run_internal.model_retry import _ModelSteered
 from .run_internal.oai_conversation import OpenAIServerConversationTracker
 from .run_internal.prompt_cache_key import PromptCacheKeyResolver
 from .run_internal.resume_progress import (
@@ -152,8 +156,10 @@ from .run_internal.run_cancellation import (
 )
 from .run_internal.run_grouping import resolve_run_grouping_id
 from .run_internal.run_loop import (
+    _PreparedTurn,
     _safe_redacted_persistence_error,
     _ToolTaskCancellation,
+    check_pending_input,
     cleanup_models_after_run,
     finalize_max_turns_handler_output,
     get_output_schema,
@@ -228,6 +234,7 @@ __all__ = [
     "AgentRunner",
     "Runner",
     "RunConfig",
+    "RunInputQueue",
     "RunOptions",
     "RunState",
     "RunContextWrapper",
@@ -357,11 +364,17 @@ class Runner:
         agent produces a final answer, a tool needs approval or the model pauses
         at a checkpoint. A progress response with ``end_turn=False`` requests
         another turn within the original ``max_turns`` limit.
+        With ``RunConfig.input_queue``, a queued follow-up can start another
+        turn after an answer.
 
         If ``result.checkpoint_reason`` is set, ``final_output`` is ``None`` and
         ``interruptions`` is empty. Save ``result.to_state()`` without approving
         anything. Resume with the saved state when the provider can continue.
         The next request uses one of the remaining turns.
+
+        The runner calls ``RunHooks.on_agent_end`` and ``AgentHooks.on_end`` before
+        it runs output guardrails for each answer. These hooks and checks can run more
+        than once. Await ``Runner.run()`` before publishing ``result.final_output``.
 
         In two cases, the agent may raise an exception:
 
@@ -469,11 +482,16 @@ class Runner:
         agent produces a final answer, a tool needs approval or the model pauses
         at a checkpoint. A progress response with ``end_turn=False`` requests
         another turn within the original ``max_turns`` limit.
+        With ``RunConfig.input_queue``, a queued follow-up can start another
+        turn after an answer.
 
         If ``result.checkpoint_reason`` is set, ``final_output`` is ``None`` and
         ``interruptions`` is empty. Save ``result.to_state()`` without approving
         anything. Resume with the saved state when the provider can continue.
         The next request uses one of the remaining turns.
+
+        As in ``Runner.run()``, end hooks and output guardrails can run for several
+        answers. Wait for ``run_sync()`` to return before publishing ``result.final_output``.
 
         In two cases, the agent may raise an exception:
 
@@ -571,6 +589,8 @@ class Runner:
         agent produces a final answer, a tool needs approval or the model pauses
         at a checkpoint. A progress response with ``end_turn=False`` requests
         another turn within the original ``max_turns`` limit.
+        With ``RunConfig.input_queue``, a queued follow-up can start another
+        turn after an answer.
 
         Finish reading ``result.stream_events()`` before checking the outcome.
         ``result.is_complete`` can be true even when the run paused.
@@ -578,6 +598,11 @@ class Runner:
         ``interruptions`` is empty. Save ``result.to_state()`` without approving
         anything. Resume with the saved state when the provider can continue.
         The next request uses one of the remaining turns.
+
+        The runner calls ``RunHooks.on_agent_end`` and ``AgentHooks.on_end`` before
+        it runs output guardrails for each answer. These hooks and checks can run
+        more than once. A message event can arrive before the checks finish. Wait
+        for the stream to end before publishing ``result.final_output``.
 
         In two cases, the agent may raise an exception:
 
@@ -682,11 +707,17 @@ class AgentRunner:
                         input,
                         kwargs.get("hooks") is not None,
                     )
+                    input_queue = run_config.input_queue
+                    steer = trace_stack.enter_context(
+                        _input_queue_scope(input_queue, recover=not isinstance(input, RunState))
+                    )
 
                     async def run_body() -> RunResult:
                         # The response owner can run this body in a separate task.
                         async with contextlib.AsyncExitStack() as resources:
-                            return await self._run_impl(starting_agent, input, resources, **kwargs)
+                            return await self._run_impl(
+                                starting_agent, input, resources, input_queue, steer, **kwargs
+                            )
 
                     with (
                         agent_tool_configuration_run(configuration_agent),
@@ -714,6 +745,10 @@ class AgentRunner:
                             _close_runner_owned_model_provider,
                             run_config.model_provider,
                         )
+                if not failed and input_queue is not None and input_queue._in_flight:
+                    # Deliver cancellation requested during cleanup before handing off the state.
+                    await asyncio.sleep(0)
+                    input_queue._in_flight.clear()
 
         self = cast(Any, None)
         starting_agent = cast(Any, None)
@@ -729,6 +764,8 @@ class AgentRunner:
         starting_agent: Agent[TContext],
         input: str | list[TResponseInputItem] | RunState[TContext],
         resources: contextlib.AsyncExitStack,
+        input_queue: RunInputQueue | None,
+        steer: asyncio.Future[None] | None,
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResult:
         context = kwargs.get("context")
@@ -862,6 +899,7 @@ class AgentRunner:
                 previous_response_id=previous_response_id,
                 auto_previous_response_id=auto_previous_response_id,
                 reasoning_item_id_policy=resolved_reasoning_item_id_policy,
+                live_input_ids=set() if input_queue is not None else None,
             )
         else:
             server_conversation_tracker = None
@@ -1015,6 +1053,10 @@ class AgentRunner:
                         server_conversation_tracker=server_conversation_tracker,
                         run_state=run_state,
                     )
+                    if server_conversation_tracker is not None:
+                        finalized_result._withheld_original = (
+                            server_conversation_tracker.withheld_original()
+                        )
                     sandbox_runtime.apply_result_metadata(finalized_result)
                     if run_state is not None:
                         finalized_result._generated_prompt_cache_key = (
@@ -1034,6 +1076,7 @@ class AgentRunner:
                     completed_result = finalized_result
                     return finalized_result
 
+                turn_result: SingleStepResult | _ModelSteered
                 pending_server_items: list[RunItem] | None = None
                 pending_input_admission_items: list[InputItem] = []
                 checked_input: list[TResponseInputItem] = []
@@ -1045,7 +1088,11 @@ class AgentRunner:
                 def _attempt_input_guardrail_results() -> list[InputGuardrailResult]:
                     return input_guardrail_results[input_guardrail_attempt_start:]
 
+                dispatched_turn = current_turn
+
                 def _commit_model_turn(dispatched: bool) -> None:
+                    nonlocal dispatched_turn
+                    dispatched_turn = current_turn
                     if run_state is not None and (
                         dispatched or _has_output_guardrails(current_agent, run_config)
                     ):
@@ -1055,11 +1102,12 @@ class AgentRunner:
                     model_response: ModelResponse,
                     processed_response: ProcessedResponse | None,
                 ) -> bool:
-                    if run_state is None or server_conversation_tracker is None:
+                    if run_state is None:
                         return False
                     return commit_server_response(
                         run_state=run_state,
                         tracker=server_conversation_tracker,
+                        input_queue=input_queue,
                         admission_items=pending_input_admission_items,
                         checked_input=checked_input,
                         generated_items=generated_items,
@@ -1068,6 +1116,24 @@ class AgentRunner:
                         processed_response=processed_response,
                         current_turn=current_turn,
                         resuming=resuming_continuation,
+                    )
+
+                def _record_turn(
+                    turn: SingleStepResult, next_step: NextStepRunAgain | None = None
+                ) -> None:
+                    if run_state is None:
+                        return
+                    record_accepted_turn(
+                        run_state,
+                        next_step=next_step,
+                        current_turn=current_turn,
+                        model_responses=model_responses,
+                        processed_response=turn.processed_response,
+                        generated_items=generated_items,
+                        session_items=session_items,
+                        tool_input_guardrail_results=tool_input_guardrail_results,
+                        tool_output_guardrail_results=tool_output_guardrail_results,
+                        tool_use_tracker_snapshot=_tool_use_tracker_snapshot(),
                     )
 
                 def _mark_response_hooks_started() -> None:
@@ -1154,10 +1220,43 @@ class AgentRunner:
                     current_task_span.finish(reset_current=True)
                 raise
 
+            async def _prepare_next_input(*, after_answer: bool = True) -> _PreparedTurn | None:
+                nonlocal steer
+                if run_state is None:
+                    return None
+                # A steer during admission can still supersede this prepared turn.
+                if after_answer and input_queue is not None:
+                    steer = input_queue._steering
+                return await check_pending_input(
+                    current_bindings,
+                    run_config,
+                    run_state,
+                    context_wrapper,
+                    input_guardrail_results,
+                    input_queue if after_answer or not initial_request else None,
+                    tool_use_tracker,
+                    current_span,
+                    checked_input=checked_input,
+                    original_input=original_input,
+                    hooks=hooks,
+                    should_run_agent_start_hooks=should_run_agent_start_hooks,
+                    completed_turn=(current_turn, output_guardrail_results)
+                    if after_answer
+                    else None,
+                )
+
+            prepared_followup: _PreparedTurn | None = None
+            initial_request = not is_resumed_state
             try:
                 while True:
                     if await _begin_ordinary_turn(run_state):
                         resume = None
+                    if (
+                        not initial_request
+                        and input_queue is not None
+                        and prepared_followup is None
+                    ):
+                        steer = input_queue._steering
                     validate_output_guardrails_with_server_managed_conversation(
                         current_agent,
                         run_config,
@@ -1180,7 +1279,7 @@ class AgentRunner:
                     resuming_turn = is_resumed_state
                     all_input_guardrails = (
                         starting_agent.input_guardrails + (run_config.input_guardrails or [])
-                        if current_turn == 0 and not resuming_turn
+                        if initial_request
                         else []
                     )
                     sequential_guardrails = [
@@ -1620,12 +1719,16 @@ class AgentRunner:
                                     store=store_setting,
                                     wrapper=context_wrapper,
                                 )
-                                if session is None:
-                                    take_held_session_write(run_state)
                                 # The append and any post-append maintenance both succeeded,
                                 # so the turn is durable and the state is open again.
                                 if run_state is not None:
                                     run_state._terminal_unrecoverable = False
+                                if turn_result.next_step.accepts_followup:
+                                    prepared_followup = await _prepare_next_input(after_answer=True)
+                                    if prepared_followup is not None:
+                                        continue
+                                if session is None:
+                                    take_held_session_write(run_state)
                                 current_step = getattr(run_state, "_current_step", None)
                                 approvals_from_state = approvals_from_step(current_step)
                                 result = RunResult(
@@ -1671,26 +1774,16 @@ class AgentRunner:
 
                             continue
 
-                    if run_state is not None:
+                    prepared_turn = prepared_followup
+                    prepared_followup = None
+                    admit_input = (
+                        input_queue is None or max_turns is None or current_turn < max_turns
+                    )
+                    if run_state is not None and admit_input:
                         if run_state._current_step is None:
                             run_state._current_step = NextStepRunAgain()
-
-                        checked_input = list(run_state._pending_input)
-                        if checked_input:
-                            pending_guardrails = current_agent.input_guardrails + (
-                                run_config.input_guardrails or []
-                            )
-                            try:
-                                await run_input_guardrails(
-                                    current_agent,
-                                    pending_guardrails,
-                                    run_state.pending_input,
-                                    context_wrapper,
-                                    input_guardrail_results,
-                                )
-                            finally:
-                                run_state._input_guardrail_results = list(input_guardrail_results)
-
+                        if prepared_turn is None:
+                            prepared_turn = await _prepare_next_input(after_answer=False)
                         if run_state.checkpoint_reason and (
                             max_turns is None or current_turn < max_turns
                         ):
@@ -1711,9 +1804,11 @@ class AgentRunner:
                                 wrapper=context_wrapper,
                                 generated_items=generated_items,
                                 session_items=session_items,
+                                input_queue=input_queue,
                             )
                             if pending_server_items is not None:
                                 pending_server_items.extend(pending_input_admission_items)
+                    initial_request = False
                     current_turn += 1
                     if max_turns is not None and current_turn > max_turns:
                         _error_tracing.attach_error_to_span(
@@ -1873,12 +1968,6 @@ class AgentRunner:
                         ),
                     )
 
-                    items_for_model = (
-                        pending_server_items
-                        if server_conversation_tracker is not None and pending_server_items
-                        else generated_items
-                    )
-
                     check_input = handoff_input_check(
                         run_state=run_state,
                         agent=current_agent,
@@ -1939,7 +2028,10 @@ class AgentRunner:
                                     run_single_turn(
                                         bindings=current_bindings,
                                         original_input=original_input,
-                                        generated_items=items_for_model,
+                                        generated_items=generated_items,
+                                        pending_server_items=pending_server_items,
+                                        steer=steer,
+                                        prepared_turn=prepared_turn,
                                         hooks=hooks,
                                         context_wrapper=context_wrapper,
                                         run_config=run_config,
@@ -2061,7 +2153,10 @@ class AgentRunner:
                             turn_result = await run_single_turn(
                                 bindings=current_bindings,
                                 original_input=original_input,
-                                generated_items=items_for_model,
+                                generated_items=generated_items,
+                                pending_server_items=pending_server_items,
+                                steer=steer,
+                                prepared_turn=prepared_turn,
                                 hooks=hooks,
                                 context_wrapper=context_wrapper,
                                 run_config=run_config,
@@ -2089,6 +2184,7 @@ class AgentRunner:
                         if isinstance(
                             error, asyncio.CancelledError
                         ) and not _is_tool_local_cancellation(error):
+                            record_cancelled_steer(run_state, steer, current_turn, dispatched_turn)
                             raise
                         if (
                             partial_tool_results
@@ -2163,6 +2259,22 @@ class AgentRunner:
                     last_saved_input_snapshot_for_rewind = None
                     should_run_agent_start_hooks = False
 
+                    if isinstance(turn_result, _ModelSteered):
+                        # A steer before dispatch supersedes the plan, not a model attempt.
+                        if not turn_result.dispatched:
+                            current_turn -= 1
+                        if (
+                            server_conversation_tracker is not None
+                            and not is_resumed_state
+                            and not model_responses
+                        ):
+                            server_conversation_tracker.remember_initial_steer()
+                        pending_input_admission_items = []
+                        pending_server_items = None
+                        if run_state is not None:
+                            run_state._current_turn = current_turn
+                            run_state._current_step = NextStepRunAgain()
+                        continue
                     model_responses.append(turn_result.model_response)
                     input_before_turn_rewrite = original_input
                     original_input = turn_result.original_input
@@ -2181,7 +2293,19 @@ class AgentRunner:
                         resuming=resuming_continuation
                         and (owner is None or owner.delegation is None)
                     )
-                    if (
+                    tool_input_guardrail_results.extend(turn_result.tool_input_guardrail_results)
+                    tool_output_guardrail_results.extend(turn_result.tool_output_guardrail_results)
+                    publish_history = (
+                        continuation is None
+                        and (owner is None or owner.delegation is None)
+                        and (input_queue is not None)
+                    )
+                    # Publish final answers only after output guardrails and persistence succeed.
+                    if publish_history and not isinstance(
+                        turn_result.next_step, NextStepFinalOutput
+                    ):
+                        _record_turn(turn_result)
+                    elif not publish_history and (
                         pending_input_admission_items
                         and run_state is not None
                         and continuation is None
@@ -2212,9 +2336,6 @@ class AgentRunner:
                         pending_server_items = list(turn_result.new_step_items)
                         server_conversation_tracker.track_server_items(turn_result.model_response)
 
-                    tool_input_guardrail_results.extend(turn_result.tool_input_guardrail_results)
-                    tool_output_guardrail_results.extend(turn_result.tool_output_guardrail_results)
-
                     pause_step = turn_result.pause_step
                     continuation_state = (
                         run_state
@@ -2225,18 +2346,7 @@ class AgentRunner:
                         if isinstance(turn_result.next_step, NextStepHandoff):
                             run_state._current_agent = turn_result.next_step.new_agent
                             run_state._original_input = copy_input_items(original_input)
-                        record_continuation(
-                            run_state,
-                            next_step=continuation,
-                            current_turn=current_turn,
-                            model_responses=model_responses,
-                            processed_response=turn_result.processed_response,
-                            generated_items=generated_items,
-                            session_items=session_items,
-                            tool_input_guardrail_results=tool_input_guardrail_results,
-                            tool_output_guardrail_results=tool_output_guardrail_results,
-                            tool_use_tracker_snapshot=_tool_use_tracker_snapshot(),
-                        )
+                        _record_turn(turn_result, continuation)
                     items_to_save_turn = list(turn_session_items)
                     if pause_step is None:
                         if session_persistence_enabled:
@@ -2448,6 +2558,13 @@ class AgentRunner:
                             )
                             if run_state is not None:
                                 run_state._terminal_unrecoverable = False
+
+                            if publish_history:
+                                _record_turn(turn_result)
+                            if turn_result.next_step.accepts_followup:
+                                prepared_followup = await _prepare_next_input(after_answer=True)
+                                if prepared_followup is not None:
+                                    continue
 
                             if session is None and run_state is not None:
                                 # A detached completion has no Session to settle against
@@ -2881,17 +2998,43 @@ class AgentRunner:
         input: str | list[TResponseInputItem] | RunState[TContext],
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResultStreaming:
+        run_config, owns_model_provider = _normalize_run_config_for_runner(kwargs.get("run_config"))
+        # Claim before preparing a resume, which can change the caller's RunState.
+        with contextlib.ExitStack() as startup:
+            steer = startup.enter_context(_input_queue_scope(run_config.input_queue))
+            streamed_result = self._run_streamed_impl(
+                starting_agent, input, run_config, steer, kwargs
+            )
+            if steer is not None:
+                # The task can be cancelled before entering its own try/finally.
+                assert streamed_result.run_loop_task is not None
+                queue_scope = startup.pop_all()
+                streamed_result.run_loop_task.add_done_callback(lambda _: queue_scope.close())
+        if owns_model_provider:
+            model_provider = run_config.model_provider
+            streamed_result._ensure_model_provider_cleanup_on_completion(
+                lambda: _close_runner_owned_model_provider(model_provider)
+            )
+        streamed_result.ensure_sandbox_cleanup_on_completion()
+        return streamed_result
+
+    def _run_streamed_impl(
+        self,
+        starting_agent: Agent[TContext],
+        input: str | list[TResponseInputItem] | RunState[TContext],
+        run_config: RunConfig,
+        steer: asyncio.Future[None] | None,
+        kwargs: RunOptions[TContext],
+    ) -> RunResultStreaming:
+        input_queue = run_config.input_queue
         context = kwargs.get("context")
         max_turns = kwargs.get("max_turns", DEFAULT_MAX_TURNS)
         hooks = cast(RunHooks[TContext], validate_run_hooks(kwargs.get("hooks")))
-        run_config = kwargs.get("run_config")
         error_handlers = kwargs.get("error_handlers")
         previous_response_id = kwargs.get("previous_response_id")
         auto_previous_response_id = kwargs.get("auto_previous_response_id", False)
         conversation_id = kwargs.get("conversation_id")
         session = kwargs.get("session")
-
-        run_config, owns_model_provider = _normalize_run_config_for_runner(run_config)
 
         if isinstance(input, RunState):
             input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
@@ -3191,6 +3334,8 @@ class AgentRunner:
                     session=session,
                     run_state=run_state,
                     trace_workflow_name=trace_workflow_name,
+                    input_queue=input_queue,
+                    steer=steer,
                     is_resumed_state=is_resumed_state,
                     sandbox_runtime=sandbox_runtime,
                 )
@@ -3209,16 +3354,12 @@ class AgentRunner:
             run_state if is_resumed_state else None, streamed_result, run_loop_impl
         )
         with _IndependentRunnerScope():
-            streamed_result.run_loop_task = asyncio.create_task(
-                _await_data_redacted_error_boundary(run_loop)
-            )
-        if owns_model_provider:
-            model_provider = run_config.model_provider
-            streamed_result._ensure_model_provider_cleanup_on_completion(
-                lambda: _close_runner_owned_model_provider(model_provider)
-            )
-        if sandbox_runtime.enabled:
-            streamed_result.ensure_sandbox_cleanup_on_completion()
+            coroutine = _await_data_redacted_error_boundary(run_loop)
+            try:
+                streamed_result.run_loop_task = asyncio.create_task(coroutine)
+            except BaseException:
+                coroutine.close()
+                raise
         return streamed_result
 
 

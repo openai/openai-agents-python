@@ -664,7 +664,7 @@ async def test_hosted_mcp_resume_uses_only_current_retry_metadata(
         contexts.append(context)
         return provider_policy(context)
 
-    async def record_delay(delay: float) -> None:
+    async def record_delay(delay: float, *_args: object) -> None:
         delays.append(delay)
 
     monkeypatch.setattr("agents.run_internal.model_retry._sleep_for_retry", record_delay)

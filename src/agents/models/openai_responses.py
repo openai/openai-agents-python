@@ -1986,6 +1986,9 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
 
         try:
             await self._ws_connection.close()
+        except asyncio.CancelledError:
+            self._force_abort_websocket_connection(self._ws_connection)
+            raise
         except Exception:
             self._force_abort_websocket_connection(self._ws_connection)
         finally:

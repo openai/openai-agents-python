@@ -19,6 +19,7 @@ from .exceptions import (
     InputGuardrailTripwireTriggered,
     MaxTurnsExceeded,
     RunErrorDetails,
+    UserError,
     _await_data_redacted_error_boundary,
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
@@ -50,7 +51,7 @@ from .run_internal.run_steps import (
     QueueCompleteSentinel,
 )
 from .run_state import RunState, _PendingSessionWrite, _validate_nested_checkpoint
-from .stream_events import StreamEvent
+from .stream_events import RawResponsesStreamEvent, StreamEvent
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import Trace
 from .tracing.traces import TraceState
@@ -60,7 +61,7 @@ from .util._pretty_print import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Callable
 
     from .agent_tool_state import _IssuedApproval
     from .run_internal.resume_progress import _StreamResponse
@@ -70,6 +71,13 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 _FailureStage = Literal["model", "input_guardrail", "output_guardrail"]
+
+
+@dataclass(kw_only=True)
+class _BufferedModelEvent(RawResponsesStreamEvent):
+    """Raw output that the consumer may still need to skip after a steer."""
+
+    superseded: Callable[[], bool]
 
 
 @dataclass(frozen=True)
@@ -201,6 +209,21 @@ def _populate_state_from_result(
     interruptions = list(getattr(result, "interruptions", []))
     if interruptions:
         state._current_step = NextStepInterruption(interruptions=interruptions)
+
+    withheld = result._withheld_original
+    if withheld and state.has_remaining_turns and result.final_output is None:
+        # Stored chains treat original input as delivered after restore. Transfer
+        # only known withheld occurrences to the existing pending input batch.
+        initial = ItemHelpers.input_to_new_input_list(state._original_input)
+        if any(index >= len(initial) or initial[index] != item for index, item in withheld.items()):
+            raise UserError("Cannot recover the withheld task after the original input changed.")
+        pending = [item for index, item in enumerate(initial) if index in withheld]
+        if any(item.get("type") == "mcp_approval_response" for item in pending):
+            raise UserError("Cannot recover a task containing a hosted approval. Review it again.")
+        state._pending_input[:0] = pending
+        state._original_input = [
+            item for index, item in enumerate(initial) if index not in withheld
+        ]
 
     trace_state = getattr(result, "_trace_state", None)
     if trace_state is None:
@@ -453,6 +476,9 @@ class RunResultBase(abc.ABC):
     """Root agent graph used when converting the result back into RunState."""
     _generated_prompt_cache_key: str | None = field(default=None, init=False, repr=False)
     """SDK-generated prompt cache key captured during the run."""
+    _withheld_original: dict[int, TResponseInputItem] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _pending_input_for_state: list[TResponseInputItem] = field(
         default_factory=list, init=False, repr=False
     )
@@ -761,6 +787,7 @@ class RunResultStreaming(RunResultBase):
     _initial_input_guardrails_pending: bool = field(default=False, init=False, repr=False)
     _triggered_input_guardrail_result: InputGuardrailResult | None = field(default=None, repr=False)
     _output_guardrails_task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    _live_output_unverified: bool = field(default=False, init=False, repr=False)
     _stored_exception: BaseException | None = field(default=None, repr=False)
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
@@ -1249,6 +1276,10 @@ class RunResultStreaming(RunResultBase):
 
                 item_acknowledgement_pending = True
                 try:
+                    if isinstance(item, _BufferedModelEvent):
+                        if item.superseded():
+                            continue
+                        item = RawResponsesStreamEvent(data=item.data)
                     yield item
                 finally:
                     acknowledge_item()
@@ -1480,6 +1511,15 @@ class RunResultStreaming(RunResultBase):
         if self._initial_input_guardrails_pending:
             # Resume skips the original input checks. Only close this detached snapshot.
             state._terminal_unrecoverable = True
+        if self._live_output_unverified and self._state is not None:
+            # The stream can expose a candidate before its guardrails finish. A detached
+            # snapshot resumes from the admitted input, not the unverified answer.
+            state._generated_items = list(self._state._generated_items)
+            state._session_items = list(self._state._session_items)
+            state._model_responses = list(self._state._model_responses)
+            state._output_guardrail_results = list(self._state._output_guardrail_results)
+            state._last_processed_response = self._state._last_processed_response
+            state._mark_generated_items_merged_with_last_processed()
         if (
             isinstance(self._state, RunState)
             and self._last_processed_response is not None

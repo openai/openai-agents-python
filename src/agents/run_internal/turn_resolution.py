@@ -407,6 +407,7 @@ async def execute_final_output_step(
     pre_step_items: list[RunItem],
     new_step_items: list[RunItem],
     final_output: Any,
+    accepts_followup: bool = False,
     hooks: RunHooks[Any],
     context_wrapper: RunContextWrapper[Any],
     tool_input_guardrail_results: list[ToolInputGuardrailResult],
@@ -429,7 +430,7 @@ async def execute_final_output_step(
         model_response=new_response,
         pre_step_items=pre_step_items,
         new_step_items=new_step_items,
-        next_step=NextStepFinalOutput(final_output),
+        next_step=NextStepFinalOutput(final_output, accepts_followup=accepts_followup),
         tool_input_guardrail_results=tool_input_guardrail_results,
         tool_output_guardrail_results=tool_output_guardrail_results,
         output_guardrail_results=[],
@@ -444,6 +445,7 @@ async def execute_final_output(
     pre_step_items: list[RunItem],
     new_step_items: list[RunItem],
     final_output: Any,
+    accepts_followup: bool = False,
     hooks: RunHooks[Any],
     context_wrapper: RunContextWrapper[Any],
     tool_input_guardrail_results: list[ToolInputGuardrailResult],
@@ -461,6 +463,7 @@ async def execute_final_output(
         pre_step_items=pre_step_items,
         new_step_items=new_step_items,
         final_output=final_output,
+        accepts_followup=accepts_followup,
         hooks=hooks,
         context_wrapper=context_wrapper,
         tool_input_guardrail_results=tool_input_guardrail_results,
@@ -1474,10 +1477,12 @@ async def execute_tools_and_side_effects(
                 if output_schema is not None:
                     _raise_if_stopped()
                 if output_schema is not None and not output_schema.is_plain_text():
+                    accepts_followup = False
                     if potential_final_output_text:
                         validation_error: ModelBehaviorError | None = None
                         try:
                             final_output = output_schema.validate_json(potential_final_output_text)
+                            accepts_followup = True
                         except ModelBehaviorError as error:
                             if _is_error_data_redacted(error):
                                 validation_error = error
@@ -1538,31 +1543,22 @@ async def execute_tools_and_side_effects(
                         if message_item is not None:
                             new_step_items.append(message_item)
 
-                    return await execute_final_output_call(
-                        public_agent=public_agent,
-                        original_input=original_input,
-                        new_response=new_response,
-                        pre_step_items=pre_step_items,
-                        new_step_items=new_step_items,
-                        final_output=final_output,
-                        hooks=hooks,
-                        context_wrapper=context_wrapper,
-                        tool_input_guardrail_results=tool_input_guardrail_results,
-                        tool_output_guardrail_results=tool_output_guardrail_results,
-                    )
-                if output_schema is None or output_schema.is_plain_text():
-                    return await execute_final_output_call(
-                        public_agent=public_agent,
-                        original_input=original_input,
-                        new_response=new_response,
-                        pre_step_items=pre_step_items,
-                        new_step_items=new_step_items,
-                        final_output=potential_final_output_text or "",
-                        hooks=hooks,
-                        context_wrapper=context_wrapper,
-                        tool_input_guardrail_results=tool_input_guardrail_results,
-                        tool_output_guardrail_results=tool_output_guardrail_results,
-                    )
+                else:
+                    final_output = potential_final_output_text or ""
+                    accepts_followup = True
+                return await execute_final_output_call(
+                    public_agent=public_agent,
+                    original_input=original_input,
+                    new_response=new_response,
+                    pre_step_items=pre_step_items,
+                    new_step_items=new_step_items,
+                    final_output=final_output,
+                    accepts_followup=accepts_followup,
+                    hooks=hooks,
+                    context_wrapper=context_wrapper,
+                    tool_input_guardrail_results=tool_input_guardrail_results,
+                    tool_output_guardrail_results=tool_output_guardrail_results,
+                )
 
     except Exception:
         _publish_completed_tools()
