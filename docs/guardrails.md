@@ -9,7 +9,7 @@ There are two kinds of guardrails:
 
 ## Workflow boundaries
 
-Guardrails are attached to agents and tools, but they do not all run at the same points in a workflow:
+These defaults apply to a run with one user request. [Follow-ups during a run](#input-guardrails-for-live-messages) can trigger checks on other agents.
 
 -   **Input guardrails** run only for the first agent by default. You can also [check the destination agent's input after each handoff](#input-guardrails-after-a-handoff).
 -   **Output guardrails** run only for the agent that produces the final output.
@@ -43,7 +43,7 @@ If you pass a [session](sessions/index.md) to the runner, it saves the user inpu
 
 ### Input guardrails after a handoff
 
-To check what each destination agent receives, attach `input_guardrails` to those agents and pass `RunConfig(run_handoff_input_guardrails=True)` to the runner. After each handoff, the runner waits for the destination agent's checks to pass before making that agent's first model call, even for guardrails configured with `run_in_parallel=True`. The runner does not repeat `RunConfig.input_guardrails`.
+To check what each destination agent receives, attach `input_guardrails` to those agents and pass `RunConfig(run_handoff_input_guardrails=True)` to the runner. After each handoff, the runner waits for the destination agent's checks to pass before making that agent's first model call, even for guardrails configured with `run_in_parallel=True`. This handoff check doesn't repeat `RunConfig.input_guardrails`.
 
 A tripwire stops the destination model call. Tools on the source agent, handoff callbacks, and destination setup may already have run.
 
@@ -53,7 +53,18 @@ The runner does not fetch server history. A guarded handoff raises `UserError` i
 
 For runs that pause for approval, use local history and enable the option from the start and on every resume. If you omit it on resume, the runner raises `UserError`. Retry the same `RunState` with the option enabled. A checkpoint taken during a guarded handoff before the destination's first successful model response cannot be resumed.
 
+### Input guardrails for live messages
+
+The active agent checks [live messages](running_agents.md#send-input-to-an-active-run). After a handoff, the receiving agent can check a message twice.
+
+1. The runner checks the new batch with the active agent's input guardrails and those on `RunConfig`. These checks run even when `run_handoff_input_guardrails=False`. If they reject the batch, the live messages stay in the queue.
+2. If you enable [handoff checks](#input-guardrails-after-a-handoff), the receiving agent also checks its full input before its first model call. If this check fails, the queue can already be empty and the session can contain the messages.
+
+[Check where the messages are](results.md#add-input-before-resuming) before sending a replacement.
+
 ## Output guardrails
+
+With [live input](running_agents.md#send-input-to-an-active-run), a follow-up can start another turn after an answer. Each agent that produces a candidate answer runs its own output guardrails. For example, if a follow-up leads to a handoff, the runner can check the first agent's answer and then the receiving agent's answer.
 
 Output guardrails run in 3 steps:
 
@@ -63,7 +74,7 @@ Output guardrails run in 3 steps:
 
 !!! Note
 
-    Output guardrails are intended to run on the final agent output, so an agent's guardrails only run if the agent is the *last* agent. Similar to the input guardrails, we do this because guardrails tend to be related to the actual Agent - you'd run different guardrails for different agents, so colocating the code is useful for readability.
+    End hooks and output guardrails can run more than once. Wait for `Runner.run()` to return or finish consuming `result.stream_events()` before publishing the [final output](results.md#final-output).
 
     Output guardrails always run after the agent completes, so they don't support the `run_in_parallel` parameter.
 

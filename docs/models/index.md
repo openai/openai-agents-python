@@ -380,6 +380,8 @@ You can integrate other LLM providers with these built-in paths:
 2. [`ModelProvider`][agents.models.interface.ModelProvider] is at the `Runner.run` level. This lets you say "use a custom model provider for all agents in this run". See a configurable example in [examples/model_providers/custom_example_provider.py](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/custom_example_provider.py).
 3. [`Agent.model`][agents.agent.Agent.model] lets you specify the model on a specific Agent instance. This enables you to mix and match different providers for different agents. See a configurable example in [examples/model_providers/custom_example_agent.py](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/custom_example_agent.py).
 
+If your provider accepts [live input](../running_agents.md#send-input-to-an-active-run), [`Model.get_live_input_mode()`][agents.models.interface.Model.get_live_input_mode] tells the runner when to deliver it. The default, `"steer"`, allows the runner to interrupt a request after it checks the tools and conversation settings. Return `"queue"` if canceling a request could leave remote work running. Return `"defer"` while the provider needs other input first, such as a tool result.
+
 In cases where you do not have an API key from `platform.openai.com`, we recommend disabling tracing via `set_tracing_disabled()`, or setting up a [different tracing processor](../tracing.md).
 
 ``` python

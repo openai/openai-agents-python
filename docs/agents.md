@@ -226,7 +226,8 @@ The callback context also changes depending on the event:
 
 Typical hook timing:
 
--   `on_agent_start`: when a specific agent begins running; `on_agent_end`: when that agent finishes producing a final output.
+-   `on_agent_start` runs when an agent starts.
+-   `on_agent_end` runs when the agent proposes an answer. With [live input](running_agents.md#send-input-to-an-active-run), this hook can run more than once. Wait for the [final output](results.md#final-output) before publishing an answer.
 -   `on_llm_start` / `on_llm_end`: immediately around each model call.
 - `on_tool_start` / `on_tool_end`: around each local tool invocation. For function tools, the hook `context` is typically a `ToolContext`, so you can inspect tool-call metadata such as `tool_call_id`.
 -   `on_handoff`: when control moves from one agent to another.

@@ -127,7 +127,7 @@ Resubmitting computer-tool items as conversation input uses the raw Responses pa
 
 [`new_items`][agents.result.RunResultBase.new_items] gives you the richest view of what happened during the run. Common item types are:
 
--   [`InputItem`][agents.items.InputItem] for input admitted from `RunState.pending_input` immediately before a resumed model call
+-   [`InputItem`][agents.items.InputItem] for input the runner accepts from [a live queue](running_agents.md#send-input-to-an-active-run) or from `RunState.pending_input` before a model call
 -   [`MessageOutputItem`][agents.items.MessageOutputItem] for assistant messages
 -   [`ReasoningItem`][agents.items.ReasoningItem] for reasoning items
 -   [`ToolSearchCallItem`][agents.items.ToolSearchCallItem] and [`ToolSearchOutputItem`][agents.items.ToolSearchOutputItem] for Responses tool search requests and loaded tool-search results
@@ -202,6 +202,12 @@ Recovery fails closed when the Session history is not an exact match. Use the or
 This recovery does not apply after the run has accepted a final output, completed its output guardrails and terminal hooks, and then failed to persist that final turn. Replaying that state could repeat terminal lifecycle effects, so the SDK marks the `RunState` as unrecoverable. Every later `Runner.run(...)` or `Runner.run_streamed(...)` attempt with that state raises [`UserError`][agents.exceptions.UserError] before Session reconciliation, sandbox preparation, model calls, tools, guardrails, or hooks. The marker survives `RunState` serialization. Start a new run instead of retrying that state. This boundary also applies to a terminal function-tool output and to a `max_turns` handler output that was accepted for history.
 
 #### Add input before resuming
+
+If the run is still active, use [`RunInputQueue`](running_agents.md#send-input-to-an-active-run). After a [guardrail blocks a follow-up](guardrails.md#input-guardrails-for-live-messages), wait for the run to stop. Check `updates.pending_input`, `state.pending_input` if you have a saved state, and any session history before retrying.
+
+To replace a message still in the queue, call `updates.take_pending_input()`. Queue the replacement and any other messages you want to keep. `state.clear_pending_input()` only clears input on the state.
+
+If you steer a run that uses `previous_response_id`, `state.pending_input` can contain the original task. Keep that task when you replace the correction. If a request times out, check whether the provider received the task before sending it again. If the SDK can't restore a hosted tool approval, review the action again before you approve it.
 
 Use [`RunState.add_input()`][agents.run_state.RunState.add_input] when new user input arrives after a run pauses or stops after a completed turn, but before the unfinished run reaches its next model call. A string becomes a user message, and multiple calls preserve insertion order. The staged input is part of serialized `RunState`, so it survives `to_json()` / `from_json()` and `to_string()` / `from_string()` round trips.
 

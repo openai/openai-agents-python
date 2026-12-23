@@ -142,6 +142,7 @@ Use `RunConfig` to override behavior for a single run without changing each agen
 
 ##### Guardrails, handoffs, and model input shaping
 
+-   [`input_queue`][agents.run.RunConfig.input_queue] lets a user [add a follow-up or correct an active run](#send-input-to-an-active-run).
 -   [`input_guardrails`][agents.run.RunConfig.input_guardrails], [`output_guardrails`][agents.run.RunConfig.output_guardrails]: A list of input or output guardrails to include on all runs.
 -   [`run_handoff_input_guardrails`][agents.run.RunConfig.run_handoff_input_guardrails] (default `False`): Wait for the destination agent's input guardrails before its first model call after each handoff. See [Input guardrails after a handoff](guardrails.md#input-guardrails-after-a-handoff) for history and resume requirements.
 -   [`handoff_input_filter`][agents.run.RunConfig.handoff_input_filter]: A global input filter to apply to all handoffs, if the handoff doesn't already have one. The input filter allows you to edit the inputs that are sent to the new agent. See the documentation in [`Handoff.input_filter`][agents.handoffs.Handoff.input_filter] for more details.
@@ -294,9 +295,78 @@ There are four common ways to carry state into the next turn:
     (`conversation_id`, `previous_response_id`, or `auto_previous_response_id`) in the
     same run. Choose one approach per call.
 
+### Send input to an active run
+
+Suppose a user asks for a meeting announcement, then changes the time while the agent is writing. Pass a [`RunInputQueue`][agents.run_config.RunInputQueue] to the runner so the user can correct the time without starting a second run. You can use the queue with `Runner.run()` or `Runner.run_streamed()` without enabling persistent reasoning.
+
+| What the user wants | What to call | What happens |
+| --- | --- | --- |
+| Add a detail | `updates.add_input("Include Room 2.")` | The current request can finish. The runner can send the follow-up on the next model call, even after an answer. |
+| Correct a mistake | `updates.steer("Start at 7 PM instead.")` | The runner interrupts an open request if it can safely repeat it. Otherwise, it queues the correction. |
+| Stop after the current turn | [`result.cancel(mode="after_turn")`](streaming.md#cancel-streaming-after-the-current-turn) | The streamed run stops after the turn. Check the queue for messages the runner didn't take. |
+
+Create a queue for one active run. An input handler on the same event loop can call either queue method as soon as `Runner.run_streamed()` returns. Both methods take a string and return immediately. This example uses your [OpenAI API key](quickstart.md#set-an-openai-api-key).
+
+```python
+import asyncio
+
+from agents import Agent, RunInputQueue, Runner
+
+
+async def main():
+    updates = RunInputQueue()
+    result = Runner.run_streamed(
+        Agent(name="Editor"),
+        "Announce that book club starts at 6 PM.",
+        run_config={"input_queue": updates},
+    )
+
+    # Simulate a correction from the user.
+    updates.steer("Start at 7 PM instead.")
+    async for _event in result.stream_events():
+        pass
+
+    if result.checkpoint_reason or result.interruptions:
+        print("The run paused for review.")
+    else:
+        print(result.final_output)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+Here the correction arrives before the first request starts, so the runner sends both messages in one turn. Once the runner sends a request, it counts toward `max_turns` even if steering interrupts it. Retries share that turn. A provider can charge for an interrupted request without reporting token usage.
+
+Steering never stops a tool that has started. With hosted tools or a mutable conversation, the runner can queue the correction to avoid repeating work.
+
+After a [handoff](handoffs.md), the receiving agent can see the follow-up. Its [input guardrails](guardrails.md#input-guardrails-for-live-messages) check the new messages. Nested [agents used as tools](agents.md#manager-agents-as-tools) don't inherit the queue.
+
+Check who can send messages and limit each sender's rate. The queue holds up to 64 pending messages and 64 KiB of UTF-8 text in total. Messages awaiting a model response still count. If a message would exceed either limit, both methods raise `UserError` before adding it or interrupting the request.
+
+To try `add_input()` without an API key, run the [live input example](https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/live_input.py) from the repository root.
+
+```bash
+uv run python examples/agent_patterns/live_input.py
+```
+
+The example adds a room as the first answer arrives. The end hook runs twice. The app prints only the last answer, which includes Room 2.
+
+#### Keep messages when a run stops
+
+The queue lives in your process. `RunState` doesn't save messages still in the queue. If a process can restart, save user messages in your app before queuing them. Track which messages the agent has already received so you can avoid sending them twice.
+
+Check `updates.pending_input` after the run stops, even if you got a final answer. It returns a copy of the messages the runner hasn't taken. For example, the agent can answer on its last turn and leave a follow-up in the queue. Save that message for the next user turn.
+
+If the run paused, you can pass the same queue when you resume. To transfer messages to another worker, call `updates.take_pending_input()` after the run stops. It removes and returns the messages in order. Calling it during an active run raises `UserError`.
+
+For a reasoning deadline, call `state = result.to_state()` and check `state.has_remaining_turns`. If turns remain and you want to renew, call `state.add_input([OpenAIResponsesModel.persistent_reasoning_update()])` first. Then [call `state.add_input(text)`](results.md#add-input-before-resuming) for each message. Preserve any input already in `state.pending_input`. Keep the messages until you save the updated state.
+
+For an approval, check whether the tool result can end the run. If it can, `state.add_input()` can raise `UserError` even with turns left. Keep the message separately for the next user turn. Adding input never approves a tool.
+
 ### Conversations/chat threads
 
-Calling any of the run methods can result in one or more agents running (and hence one or more LLM calls), but it represents a single logical turn in a chat conversation. For example:
+By default, a run represents one turn in a chat conversation. Several agents and model calls can contribute to that turn. For example:
 
 1. User turn: user enters text
 2. Runner run: first agent calls LLM, runs tools, does a handoff to a second agent, second agent runs more tools, and then produces an output.
