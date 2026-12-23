@@ -276,10 +276,11 @@ async def test_payment_outcome_survives_a_sibling_failure_reaching_the_batch_fir
 
     payment: FunctionTool
     if handler == "mcp":
-        from mcp.types import CallToolResult, Tool as MCPTool
+        from mcp.types import CallToolResult
 
         from agents.mcp import MCPUtil
         from tests.mcp.helpers import FakeMCPServer
+        from tests.mcp.model_compat import Tool as MCPTool
 
         class Bank(FakeMCPServer):
             async def call_tool(self, *args: Any, **kwargs: Any) -> CallToolResult:
@@ -352,10 +353,11 @@ async def test_payment_outcome_survives_a_sibling_failure_reaching_the_batch_fir
 def test_bank_decline_before_the_waiter_is_stopped(
     monkeypatch: pytest.MonkeyPatch, kind: str, stop: str
 ) -> None:
-    from mcp.types import CallToolResult, Tool as MCPTool
+    from mcp.types import CallToolResult
 
     from agents.mcp import MCPUtil
     from tests.mcp.helpers import FakeMCPServer
+    from tests.mcp.model_compat import Tool as MCPTool
 
     async def check() -> None:
         loop = asyncio.get_running_loop()
@@ -636,10 +638,11 @@ async def test_cancelling_the_waiter_does_not_erase_the_banks_decline() -> None:
 async def test_mcp_cleanup_error_after_a_stop_does_not_resolve_the_payment(
     monkeypatch: pytest.MonkeyPatch, receipt: str
 ) -> None:
-    from mcp.types import CallToolResult, TextContent, Tool as MCPTool
+    from mcp.types import CallToolResult, TextContent
 
     from agents.mcp import MCPUtil
     from tests.mcp.helpers import FakeMCPServer
+    from tests.mcp.model_compat import Tool as MCPTool
 
     events: list[str] = []
     charged, selected = asyncio.Event(), asyncio.Event()
