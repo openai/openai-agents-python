@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shlex
 import shutil
 
 import httpx2
@@ -48,18 +49,11 @@ async def main() -> None:
             inherit_host_environment=False, host_environment_allowlist=()
         ),
         options=None,
-        command=[
-            executable,
-            "run",
-            "--no-config",
-            "--no-npm",
-            "--no-remote",
-            "--no-prompt",
-            "--unstable-detect-cjs",
-            "--allow-read=.",
-            "--allow-env",
-            "--allow-net=developers.openai.com:443",
-        ],
+        # Quote the executable so a path containing spaces stays one argument.
+        command=(
+            f"{shlex.quote(executable)} run --no-config --no-npm --no-remote --no-prompt "
+            "--unstable-detect-cjs --allow-read=. --allow-env --allow-net=developers.openai.com:443"
+        ),
         extensions=[".js", ".mjs"],
         runtime_id="public-docs-v1",
     )

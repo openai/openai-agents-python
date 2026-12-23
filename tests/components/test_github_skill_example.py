@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from concurrent.futures import Future
 from dataclasses import replace
 from threading import Event
@@ -38,11 +39,16 @@ def skill() -> Skill:
     )
 
 
-def sandbox(client: Any, allowed: list[str] | None) -> ScriptRuntime:
+def sandbox(
+    client: Any,
+    allowed: list[str] | None,
+    *,
+    command: str | Sequence[str] = ("runtime", "run"),
+) -> ScriptRuntime:
     return ScriptRuntime.sandbox(
         client=client,
         options=None,
-        command=["runtime", "run"],
+        command=command,
         extensions=[".js", ".ts"],
         runtime_id="test",
         allowed_scripts=allowed,
@@ -83,13 +89,23 @@ async def test_discovery_and_optional_allowlist(skill: Skill, allowed: list[str]
     client.create.assert_not_called()
 
 
+@pytest.mark.parametrize("command", ["   ", "'' run", "runtime 'unclosed"])
+def test_invalid_command_fails_before_session_creation(command: str) -> None:
+    client = Mock(backend_id="test", create=AsyncMock())
+    with pytest.raises(UserError, match="sandbox command"):
+        sandbox(client, None, command=command)
+    client.create.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_sandbox_call_and_cleanup(skill: Skill) -> None:
     session = scripted_sandbox_session(
         [{"method": "exec", "result": ExecResult(stdout=b"current", stderr=b"", exit_code=0)}]
     )
     client = Mock(backend_id="test", create=AsyncMock(return_value=session), delete=AsyncMock())
-    scripts = sandbox(client, [HELPER])
+    scripts = sandbox(client, [HELPER], command='"my runtime" run --label "two words" "" $HOME')
+    argv = ["my runtime", "run", "--label", "two words", "", "$HOME"]
+    assert scripts.script_id(skill) == sandbox(client, [HELPER], command=argv).script_id(skill)
     model = ScriptedModel(
         [
             [
@@ -121,7 +137,7 @@ async def test_sandbox_call_and_cleanup(skill: Skill) -> None:
     assert entries[HELPER].content == b"fixture"
     assert entries["assets/card.txt"].content == b"card"
     assert OTHER not in entries
-    assert session.calls[0].args == ("runtime", "run", HELPER, "one argument", "--flag")
+    assert session.calls[0].args == (*argv, HELPER, "one argument", "--flag")
     assert session.calls[0].kwargs["shell"] is False
     assert not await session.running()
     client.delete.assert_awaited_once_with(session)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeVar
@@ -83,7 +84,7 @@ class ScriptRuntime:
         *,
         client: BaseSandboxClient[_Options],
         options: _Options,
-        command: Sequence[str],
+        command: str | Sequence[str],
         extensions: Sequence[str],
         runtime_id: str,
         allowed_scripts: Sequence[str] | None = None,
@@ -93,10 +94,17 @@ class ScriptRuntime:
 
         The client and options determine isolation, credentials, and network access.
         Choose a stable runtime_id and change it when that configuration changes.
-        The command receives the relative script path followed by untrusted arguments.
+        Pass an argument sequence or a string with POSIX quoting. The SDK splits
+        strings once with shlex.split and runs the command with shell=False.
+        The relative script path and untrusted arguments are appended as separate arguments.
         """
         from .internal.skill_scripts import sandbox_runner
 
+        if isinstance(command, str):
+            try:
+                command = shlex.split(command)
+            except ValueError as exc:
+                raise UserError("Invalid quoting in sandbox command.") from exc
         argv = _strings(command)
         if not argv or not argv[0].strip():
             raise UserError("Specify a sandbox command.")

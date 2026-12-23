@@ -262,7 +262,7 @@ from agents.components import ScriptRuntime, Skills
 script_runtime = ScriptRuntime.sandbox(
     client=client,
     options=options,
-    command=["python3", "-I"],
+    command="python3 -I",
     extensions=[".py"],
     runtime_id="reports-v1",
 )
@@ -279,6 +279,8 @@ agent = Agent(
     },
 )
 ```
+
+`command="python3 -I"` and `command=["python3", "-I"]` produce the same arguments. The SDK splits a string once with `shlex.split` using POSIX quoting. Quote paths containing spaces or use a list for exact arguments. The SDK runs the command with `shell=False` and appends the script path and each model argument separately.
 
 Here `reports` uses the shared runtime. `reference` remains read-only. `finance` uses a separate application-supplied `finance_script_runtime`. A failed command or an empty allowlist never triggers a retry in another environment. To use a shared runtime only for individually enabled packages, pass `Skills(script_runtime=script_runtime)` without enabling scripts globally.
 
