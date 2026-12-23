@@ -51,6 +51,8 @@ class Plugins(AgentComponent):
             if self.strict and plugin.skipped:
                 # The declaration may contain private or untrusted strings. Details stay on Plugin.
                 raise UserError("Plugin contains skipped declarations. Inspect Plugin.skipped.")
+            # Check revision approval against the manifest name so installing a
+            # package under a different catalog alias cannot change its approval.
             origin = PluginOrigin(
                 name=plugin._declared_name or plugin.name,
                 alias=plugin.name,
@@ -86,6 +88,8 @@ class Plugins(AgentComponent):
 
     def validate(self, outputs: PluginOutputs) -> None:
         """Required entries can be absent even when no declaration was skipped."""
+        # Check the filtered plugin outputs before merging direct registrations.
+        # An unrelated skill on the agent cannot satisfy a package requirement.
         names = {f"{entry.skill.source}:{entry.skill.name}" for entry in outputs.skills}
         if not self.required_skills.issubset(names):
             raise UserError("Missing required plugin skill.")

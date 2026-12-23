@@ -48,7 +48,9 @@ def resolve_components(
             loader_owner, loader = index, contribution.loader
         observers.extend(contribution.observers)
 
-    # Resolve owners before expansion. Only surviving registrations need a loader.
+    # Choose the adapter and loader independently of their registration order.
+    # A plugin can supply the only skills, or just MCP clients. Expand it before
+    # deciding whether the combined catalog needs a default loader.
     outputs = PluginOutputs()
     if plugins:
         if adapter is None:

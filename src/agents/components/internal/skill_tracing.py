@@ -57,6 +57,8 @@ def _matches_document(output: object, digest: bytes) -> bool:
 
 
 def record_read(call_id: str, name: str, document: str) -> None:
+    # A run can stop at the tool result, or a filter can replace it. Count delivery
+    # only when a later model input contains the same call ID and document.
     if state := _current.get():
         state.reads[call_id] = (name, _fingerprint(document))
 

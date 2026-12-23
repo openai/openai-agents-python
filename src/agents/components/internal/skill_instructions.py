@@ -9,6 +9,9 @@ from ..skill import Skill
 
 def render_catalog(catalog: Mapping[str, Skill], *, compact: bool) -> tuple[str, str]:
     """Return the initial instructions and the full listing shared with list_skills."""
+    # Reuse Full's listing for list_skills() so both paths show the same descriptions.
+    # Compact can save context on direct reads. Browsing adds a tool round trip
+    # and can put the full listing into history alongside the names.
     names = sorted(catalog)
     listing = "\n".join(f"- {key}: {catalog[key].description}" for key in names)
 

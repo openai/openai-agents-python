@@ -42,6 +42,8 @@ def activate(store: SkillStore) -> Iterator[None]:
     try:
         yield
     finally:
+        # Child tasks inherit the activation. Resetting this context alone would
+        # leave those tasks able to use the store after the caller exits the scope.
         activation.active = False
         _active.reset(token)
 
@@ -78,6 +80,8 @@ async def read_skill_body(skill: Skill) -> str:
             entry.pending = asyncio.create_task(_load(skill, fetch=entry.fetch))
         entry.readers += 1
         try:
+            # Cancelling one reader must leave the fetch available to the others.
+            # The last reader owns cleanup if the fetch is still running.
             body = await asyncio.shield(entry.pending)
             check_access(skill)
             entry.body = body

@@ -58,6 +58,8 @@ class SkillBinding:
                 pass
 
     def check_access(self) -> None:
+        # The agent advertises one fixed catalog. If a grant expires, silently
+        # dropping an entry could change which skill a short name identifies.
         try:
             for skill in self.deferred:
                 check_access(skill)
@@ -111,6 +113,9 @@ def bind_skills(
 ) -> SkillBinding:
     """Bind the listing, explicit choices and readers to the same snapshot."""
     compact = settings.catalog == "compact"
+    # Reserve names before filtering. If one of two "status" skills is manual-only,
+    # the other still needs its source prefix so the name means the same thing
+    # to the application and the model.
     counts = Counter(entry.skill.name for entry in registrations)
     aliases: dict[str, SkillRegistration] = {}
     for entry in registrations:
@@ -137,6 +142,8 @@ def bind_skills(
         for entry in registrations
         if not entry.skill.manual_only and entry not in selected
     }
+    # The plan puts selected procedures directly in the instructions. They still
+    # need their resource and script bindings even though they bypass read_skill.
     active = [*available.values(), *selected]
     catalog = {name: entry.skill for name, entry in available.items()}
     instructions, listing = render_catalog(catalog, compact=compact) if catalog else ("", "")
@@ -146,6 +153,8 @@ def bind_skills(
         """Return the Markdown procedure for an exact name in the direct skill catalog."""
         binding.record("request")
         binding.check_access()
+        # Application selections accept aliases. The model can only read a name
+        # as displayed, so guessing a qualified alias cannot reveal a hidden skill.
         skill = catalog.get(skill_name)
         if skill is None:
             choices = sorted(key for key, item in catalog.items() if item.name == skill_name)
@@ -204,6 +213,9 @@ def bind_skills(
             pins[name] = entry.selection_pin(script.script_id)
 
     def is_selected(name: str) -> bool:
+        # Callers have already matched an active package. Only application-selected
+        # packages bypass the read. For the rest, a handoff can reuse the same name
+        # for a different revision, so the earlier read must match the pin too.
         return name not in catalog or current_selections().names.get(name) == pins[name]
 
     if packages:

@@ -23,6 +23,9 @@ class Skills(contributions.AgentComponent):
     Agent-wide execution requires a runtime and never implicitly selects the host.
     """
 
+    # Full puts each name and description in the instructions. Compact lists names
+    # and lets the model request all descriptions with list_skills(). Both modes
+    # let the model call read_skill directly for a procedure it recognizes.
     catalog: Literal["full", "compact"] = "full"
     _: KW_ONLY
     selected_skills: Sequence[str] = ()
