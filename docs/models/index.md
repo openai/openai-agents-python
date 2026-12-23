@@ -65,6 +65,7 @@ Start with the simplest path that fits your setup:
 | If you are trying to... | Recommended path | Read more |
 | --- | --- | --- |
 | Use OpenAI models only | Use the default OpenAI provider with the Responses model path | [OpenAI models](#openai-models) |
+| Give an agent more time to try and verify a solution | Set a reasoning deadline on the Responses API | [Persistent reasoning](../running_agents.md#persistent-reasoning) |
 | Use OpenAI Responses API over websocket transport | Keep the Responses model path and enable websocket transport | [Responses WebSocket transport](#responses-websocket-transport) |
 | Use OpenAI-hosted subagents | Use the experimental hosted multi-agent model | [Hosted multi-agent](#hosted-multi-agent-experimental) |
 | Use one non-OpenAI provider | Start with the built-in provider integration points | [Non-OpenAI models](#non-openai-models) |
@@ -397,6 +398,12 @@ agent = Agent(name="Helping Agent", instructions="You are a Helping Agent", mode
 
     In these examples, we use the Chat Completions API/model, because many LLM providers still do not support the Responses API. If your LLM provider does support it, we recommend using Responses.
 
+### Report progress or pause a run
+
+If you implement a custom [`Model`][agents.models.interface.Model], set `end_turn=False` on [`ModelResponse`][agents.items.ModelResponse] to request another turn after a progress message. To pause before the next model call, set `checkpoint_reason` to a reason your app can handle. Only return a checkpoint when you can replay the output and no action awaits execution.
+
+For a stream, validate the terminal event and yield the copy returned by [`Model.with_turn_decision()`][agents.models.interface.Model.with_turn_decision]. The runner uses the adapter's decision. Fields with the same names in the raw event don't control the run.
+
 ## Mixing models in one workflow
 
 Within a single workflow, you may want to use different models for each agent. For example, you could use a smaller, faster model for triage, while using a larger, more capable model for complex tasks. When configuring an [`Agent`][agents.Agent], you can select a specific model by either:
@@ -467,6 +474,16 @@ english_agent = Agent(
 ## Advanced OpenAI Responses settings
 
 When you are on the OpenAI Responses path and need more control, start with `ModelSettings`.
+
+### Reasoning deadlines
+
+Use [persistent reasoning](../running_agents.md#persistent-reasoning) to give the model time to check its work across multiple calls. To control how much reasoning the model uses on a request, set `reasoning.effort` instead. You can't combine the two settings.
+
+Use the standard OpenAI Responses model with a top-level agent. A parent can't resume a checkpoint from an [agent used as a tool](../agents.md#manager-agents-as-tools). Run that agent separately or leave the deadline off the child. A top-level agent with a deadline can still call ordinary tools.
+
+Leave `truncation` unset. The SDK reserves the `clock` namespace for the hosted tool. Persistent reasoning doesn't support Chat Completions, `conversation_id`, `OpenAIConversationsSession`, or [hosted multi-agent](#hosted-multi-agent-experimental). You can use local history or [chain stored responses](../results.md#server-managed-continuation) with `previous_response_id`.
+
+Check the worker's deadline setting before resuming an approved tool. After a deadline checkpoint or with a staged renewal, an [`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel] instance lets the SDK check the setting before running the tool. With a model name or the default model, the tool can run first. If the SDK then reports a missing setting, correct it and resume from the updated `RunState` to keep the tool result.
 
 ### Common advanced `ModelSettings` options
 

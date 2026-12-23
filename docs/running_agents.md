@@ -32,18 +32,17 @@ When you call any of the three `Runner` methods above, you pass in a starting ag
 -   a list of input items in the OpenAI Responses API format, or
 -   a [`RunState`][agents.run_state.RunState] when resuming a paused run or a run stopped with `cancel(mode="after_turn")`. The state can also carry [input staged for the next resumed model call](results.md#add-input-before-resuming).
 
-The runner then runs a loop:
+By default, the runner calls the current agent's model and uses its response to decide what to do next.
 
-1. We call the LLM for the current agent, with the current input.
-2. The LLM produces its output.
-    1. If the runner classifies the LLM's output as final output, the loop ends and we return the result.
-    2. If the LLM requests a handoff, we update the current agent and input, and re-run the loop.
-    3. If the LLM produces tool calls, we run those tool calls, append the results, and re-run the loop.
-3. If another turn would exceed `max_turns`, the runner raises [`MaxTurnsExceeded`][agents.exceptions.MaxTurnsExceeded]. You can [inspect completed work](#inspect-completed-work-after-a-turn-limit) or pass `max_turns=None` to disable this limit.
+| Model response | What the runner does |
+| --- | --- |
+| Final answer | Checks the output guardrails and returns the [result](results.md#final-output). |
+| Handoff | Switches to the receiving agent and calls its model. |
+| Tool calls | Calls the tools or pauses for [approval](human_in_the_loop.md). By default, the runner sends the tool results back to the model. |
+| Progress update with `end_turn=False` | Calls the model again. With [persistent reasoning](#persistent-reasoning), the model can keep working even after it sends a message with no tool calls. |
+| Checkpoint | Pauses and returns a result you can [save and resume](#resume-in-another-process), for example when the model reaches a reasoning deadline. |
 
-!!! note
-
-    The rule for whether the LLM output is considered as a "final output" is that it produces text output with the desired type, and there are no tool calls.
+If another turn would exceed `max_turns`, the runner raises [`MaxTurnsExceeded`][agents.exceptions.MaxTurnsExceeded] by default. You can [inspect completed work](#inspect-completed-work-after-a-turn-limit) or pass `max_turns=None` to disable this limit.
 
 ### Streaming
 
@@ -272,6 +271,206 @@ Scope notes:
 -   This only changes reasoning items generated/forwarded by the SDK when it builds follow-up input.
 -   It does not rewrite user-supplied initial input items.
 -   `call_model_input_filter` can still intentionally reintroduce reasoning IDs after this policy is applied.
+
+## Persistent reasoning
+
+Use [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) for tasks that can take many attempts. The [agent loop](#the-agent-loop) already lets the model call tools repeatedly. With persistent reasoning, the model can manage its time across those calls. Give the agent a way to check each change and tell it when to stop.
+
+| Task | How the agent checks its work |
+| --- | --- |
+| Migrate an API client | Update one package at a time. Run its tests, then run the full suite to find callers that still use the old API. |
+| Fix a checkout bug | Reproduce the failure on a test site. After each fix, retry checkout in a desktop and a mobile browser. |
+| Reconcile two reports | Match records by ID, investigate differences, and list any entries that still don't match. |
+
+If time runs out, the runner can return a **checkpoint**. You can save the unfinished run and give the agent more time without starting over. If you only need a reminder at a specific time, [schedule a wait](human_in_the_loop.md#resume-a-run-on-a-timer).
+
+Persistent reasoning is in beta on the Responses API. Before you run the example, [set your API key](quickstart.md#set-an-openai-api-key) and set [`OPENAI_DEFAULT_MODEL`](models/index.md#default-model) to a supported model such as `gpt-6.3-astra`. Use `openai` 3.67.0 or another version of the Python client that includes `ResponseReasoningDeadline`.
+
+Set `reasoning.experimental.persistent.deadline` to `"24h"`, the only supported value. Leave `reasoning.effort` unset. The SDK adds the hosted `clock` tool and requests encrypted reasoning for later calls. See [which settings you can combine](models/index.md#reasoning-deadlines).
+
+### Migrate an API client
+
+An export job calls `fetch()` to get a list of users. After an API change, `fetch()` returns a dictionary with two keys, `items` and `next_cursor`. The old code now loops over the keys, so `user["id"]` raises a `TypeError`.
+
+The script runs two regression tests and sends the failures to the agent. The agent can call the `run_tests` [function tool](tools.md#function-tools) after each edit. In this example, the second test catches a fix that silently drops users.
+
+| What `export_ids` does | One page | Two pages |
+| --- | --- | --- |
+| Loops over `fetch()` | `TypeError` | `TypeError` |
+| Reads `fetch()["items"]` | Passes | Returns `[101]` instead of `[101, 102]`. |
+| Passes `next_cursor` to `fetch()` until the cursor is `None` | Passes | Passes |
+
+The agent might fix both failures on its first try. If the runner returns a checkpoint after the second test fails, the saved run includes the proposed code and the test report. The agent can use both to decide what to change next.
+
+Start Docker and install the SDK with [Docker support](sandbox/clients.md#local-clients). The tool tests each version in a fresh container with networking disabled. It uses sample data and leaves your project files alone.
+
+```bash
+pip install "openai-agents[docker]"
+docker pull python:3.14-slim
+```
+
+Save the following helper as `export_tests.py`. It prints each version of the function and sends the test report to the agent. If the code keeps fetching the same page, the tool can report a timeout after 10 seconds. The agent can try another edit within the same reasoning deadline.
+
+??? example "Test helper and regression tests (export_tests.py)"
+
+    ```python
+    from contextlib import closing
+
+    from docker import from_env  # type: ignore[import-untyped]
+
+    from agents.sandbox import ExecTimeoutError, Manifest
+    from agents.sandbox.entries import File
+    from agents.sandbox.sandboxes.docker import DockerSandboxClient, DockerSandboxClientOptions
+
+    original = """def export_ids(fetch):
+        return [user["id"] for user in fetch()]
+    """
+
+    tests = """import unittest
+    from export import export_ids
+
+
+    class ExportTests(unittest.TestCase):
+        def test_one_page(self):
+            def fetch(cursor=None):
+                return {"items": [{"id": 101}], "next_cursor": None}
+
+            self.assertEqual(export_ids(fetch), [101])
+
+        def test_two_pages(self):
+            pages = {
+                None: {"items": [{"id": 101}], "next_cursor": "abc"},
+                "abc": {"items": [{"id": 102}], "next_cursor": None},
+            }
+            self.assertEqual(export_ids(lambda cursor=None: pages[cursor]), [101, 102])
+    """
+
+
+    async def run_tests(source: str) -> str:
+        """Run both tests against the complete source of export.py."""
+        manifest = Manifest(
+            entries={
+                "export.py": File(content=source.encode()),
+                "test_export.py": File(content=tests.encode()),
+            }
+        )
+        with closing(from_env()) as docker:
+            client = DockerSandboxClient(docker)
+            session = await client.create(
+                manifest=manifest,
+                options=DockerSandboxClientOptions(image="python:3.14-slim", network_mode="none"),
+            )
+            try:
+                async with session:
+                    try:
+                        result = await session.exec("python -m unittest -v", timeout=10)
+                    except ExecTimeoutError:
+                        report = "Tests timed out after 10 seconds. Check that the cursor advances."
+                    else:
+                        output = result.stderr.decode(errors="replace")
+                        report = f"Exit code {result.exit_code}\n{output}"
+            finally:
+                await client.delete(session)
+        print(source, report, sep="\n")
+        return report
+    ```
+
+### Start a run and renew the deadline once
+
+This example can finish in a few turns. A migration across many packages may need more time. The 24-hour deadline includes time spent waiting for tools. A step in progress can finish after the deadline. Your client, proxy, or [model-call timeout](models/index.md#model-call-timeouts) can end a request sooner.
+
+Each turn counts toward `max_turns` (10 by default), even if the model only reports progress. Renewing the deadline keeps the original turn count and limit. A longer run can cost more.
+
+Save this script as `migration.py` next to `export_tests.py`. The script allows 12 model turns in total and at most one renewal. It keeps the checkpoint in memory.
+
+```python
+import asyncio
+
+from export_tests import original, run_tests
+
+from agents import Agent, ModelSettings, OpenAIResponsesModel, Runner, RunState
+from agents.decorators import tool
+
+
+async def migration_task() -> str:
+    failures = await run_tests(original)
+    return f"""Migrate export_ids(fetch) to the new API. fetch(cursor=None) returns
+a page with items and next_cursor. Keep every user ID in the original order.
+Call run_tests with the full source after each edit. Use the failures to guide
+your next change. When both tests pass, summarize the fix. If you get stuck,
+report the remaining failure.
+
+Original export.py:
+{original}
+Test results:
+{failures}"""
+
+
+def make_agent() -> Agent:
+    return Agent(
+        name="Migration assistant",
+        tools=[tool(run_tests)],
+        model_settings=ModelSettings(
+            reasoning={"experimental": {"persistent": {"deadline": "24h"}}},
+        ),
+    )
+
+
+async def migrate():
+    task = await migration_task()
+    result = await Runner.run(make_agent(), task, max_turns=12)
+    if result.checkpoint_reason == "reasoning_deadline_exceeded":
+        saved = result.to_state().to_string()
+
+        # Another process can start here with the same agent definition.
+        agent = make_agent()
+        state = await RunState.from_string(agent, saved)
+        if state.has_remaining_turns:
+            state.add_input([OpenAIResponsesModel.persistent_reasoning_update()])
+            result = await Runner.run(agent, state)
+    return result
+
+
+if __name__ == "__main__":
+    result = asyncio.run(migrate())
+    if result.checkpoint_reason or result.interruptions:
+        saved_state = result.to_state().to_string()
+        print("The run paused for review.")
+    else:
+        print(result.final_output)
+```
+
+Run `python migration.py`. The first report shows two errors. Look for `Ran 2 tests` and `OK` below the version that passes. Review that code before you use it. If the run pauses again or has no turns left at the deadline, the script prints a pause message.
+
+To try a renewal without Docker, an API key, or a 24-hour wait, run the [reasoning deadlines example](https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/reasoning_deadlines.py) from the repository root.
+
+```bash
+uv run python examples/agent_patterns/reasoning_deadlines.py
+```
+
+The example simulates a deadline and resumes a report review. It prints a shortfall of 30 units. Pass `max_renewals=0` to the example's `main()` to see the pause instead. Your app decides how many renewals to allow.
+
+### Resume in another process
+
+When `result.checkpoint_reason` is `"reasoning_deadline_exceeded"`, the model has paused. `result.final_output` is `None` and `result.interruptions` is empty. For a [streamed run](streaming.md#streaming-and-reasoning-deadlines), finish reading the stream first.
+
+1. Save `result.to_state().to_string()` in [trusted server storage](human_in_the_loop.md#keep-approval-state-on-the-server). A session or `previous_response_id` alone can't restore the turn count.
+2. Let one process claim the checkpoint. Make sure it uses a [compatible SDK version](human_in_the_loop.md#versioning-pending-tasks). Restore the state with `RunState.from_string()` and the same agent definition, including instructions, tools, and deadline.
+3. Check `state.has_remaining_turns`. If the deadline expired on the last turn, keep the checkpoint for review. If turns remain, record the renewal attempt and previous deadline before sending the request.
+4. Stage a [configuration update][agents.models.openai_responses.OpenAIResponsesModel.persistent_reasoning_update] with `state.add_input()`. Setting `"24h"` on the agent keeps the same deadline. The update requests another 24 hours.
+5. Pass the state to `Runner.run()` or `Runner.run_streamed()` with the original guardrails, hooks, and [session](sessions/index.md#resuming-interrupted-runs-with-the-same-session). The runner checks the update with the [input guardrails](guardrails.md#input-guardrails) before sending it. Check the [new result](results.md#final-output) before showing an answer.
+
+If the model asks to keep working with `end_turn=False` on the last turn, the runner raises [`MaxTurnsExceeded`][agents.exceptions.MaxTurnsExceeded] by default.
+
+### Check whether a renewal succeeded
+
+Before a second renewal, check that the service extended the deadline. The [reasoning deadlines example](https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/reasoning_deadlines.py) looks in `result.raw_responses` for a `reasoning_deadline` item with `reason="updated"` and a different `deadline`. After [compaction](models/index.md#advanced-openai-responses-settings), the API can send `reason="activated"` with the same deadline. That doesn't grant more time.
+
+If a request times out, you may have no result to inspect. Keep the attempt on record. Don't send another renewal until you know what happened to the previous request.
+
+!!! warning "A tool finishes after the deadline"
+
+    You can only use the renewal code above if the runner returns a checkpoint. If you send a tool result alone after the deadline, the API can return HTTP 400 before you get a checkpoint. To continue that turn through the Responses API, send the tool result followed by a `configuration_update` in the same request. See [Handle an expired deadline](https://developers.openai.com/api/docs/guides/persistent-reasoning#handle-an-expired-deadline).
 
 ## State and conversation management
 
@@ -696,7 +895,7 @@ The SDK raises exceptions in certain cases. The full list is in [`agents.excepti
 -   [`ModelBehaviorError`][agents.exceptions.ModelBehaviorError]: This exception occurs when the underlying model (LLM) produces unexpected or invalid outputs. This can include:
     -   Malformed JSON: When the model provides a malformed JSON structure for tool calls or in its direct output, especially if a specific `output_type` is defined.
     -   Unexpected tool-related failures: When the model fails to use tools in an expected manner
-    -   Failed or incomplete non-streaming Responses calls: `OpenAIResponsesModel` and the Responses path in `AnyLLMModel` raise this exception when the returned response has terminal status `failed` or `incomplete`. The exception identifies the terminal status and includes available error or incomplete details from the response.
+    -   `OpenAIResponsesModel` and the Responses path in `AnyLLMModel` raise this exception for failed or incomplete non-streaming responses. The exception includes the status and available details. With [persistent reasoning](#persistent-reasoning), `OpenAIResponsesModel` can return a checkpoint for `reasoning_deadline_exceeded` if the SDK can safely replay the output. A partial tool call or a different cutoff, such as `max_output_tokens`, still raises an error.
 -   [`ToolTimeoutError`][agents.exceptions.ToolTimeoutError]: This exception is raised when a function tool call exceeds its configured timeout and the tool uses `timeout_behavior="raise_exception"`.
 -   [`UserError`][agents.exceptions.UserError]: This exception is raised when you (the person writing code using the SDK) make an error while using the SDK. This typically results from incorrect code implementation, invalid configuration, or misuse of the SDK's API.
 -   [`InputGuardrailTripwireTriggered`][agents.exceptions.InputGuardrailTripwireTriggered], [`OutputGuardrailTripwireTriggered`][agents.exceptions.OutputGuardrailTripwireTriggered]: `InputGuardrailTripwireTriggered` is raised when an input guardrail's conditions are met, and `OutputGuardrailTripwireTriggered` is raised when an output guardrail's conditions are met. Input guardrails check incoming messages before processing, while output guardrails check the agent's final response before delivery.

@@ -35,7 +35,9 @@ print(result.final_output)  # "Approximately 39 million"
 
 ## Resuming interrupted runs with the same session
 
-If a run pauses for approval, resume it with the same session instance (or another instance configured with the same session ID and the same underlying storage backend) so the resumed turn continues the same stored conversation history.
+If a run pauses for approval or reaches a [reasoning deadline](../running_agents.md#persistent-reasoning), save `result.to_state()`. Resume with the same session instance or a new instance that uses the same session ID and storage backend. The session keeps the conversation history. The saved run state tells the runner where to continue.
+
+For a tool approval, resolve the pending calls before resuming.
 
 ```python
 result = await Runner.run(
@@ -284,7 +286,9 @@ result = await Runner.run(agent, "Hello", session=session)
 print(result.final_output)
 ```
 
-By default, after each turn, the SDK checks whether the compaction candidate meets the threshold and compacts only if it does.
+By default, the SDK checks whether the history meets the compaction threshold after each turn. The runner skips automatic standalone compaction if the latest model input or output includes a `configuration_update`, such as a deadline renewal. It also skips this step if it can't inspect the history, for example when the input contains an `item_reference`.
+
+You can configure [server-side compaction](../models/index.md#advanced-openai-responses-settings) separately with `ModelSettings.context_management`. Compaction doesn't renew a reasoning deadline.
 
 If you restore a run with `RunState.from_json()` to approve a tool call, the runner can save the tool result and final answer but skip automatic compaction. The saved state doesn't tell the runner whether another writer changed the session during the pause. A later turn with new input can compact the history after reading it again.
 

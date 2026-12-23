@@ -36,8 +36,8 @@ The most common properties of an agent are:
 | `tools` | no | Tools the agent can call. See [Tools](tools.md). |
 | `mcp_servers` | no | MCP servers that provide MCP-backed tools to the agent. See the [MCP guide](mcp.md). |
 | `mcp_config` | no | Fine-tune how MCP tools are prepared, such as converting their schemas to strict mode and formatting MCP failures. See the [MCP guide](mcp.md#agent-level-mcp-configuration). |
-| `input_guardrails` | no | Check input when this agent starts the run. To also check input when another agent hands off to this agent, enable [input guardrails after a handoff](guardrails.md#input-guardrails-after-a-handoff). |
-| `output_guardrails` | no | Guardrails that run on the final output for this agent. See [Guardrails](guardrails.md). |
+| `input_guardrails` | no | Check the initial request if this agent starts the run. Also check new input when this agent receives it. To check the destination agent's full input, enable [input guardrails after a handoff](guardrails.md#input-guardrails-after-a-handoff). |
+| `output_guardrails` | no | Check each answer this agent proposes. See [Guardrails](guardrails.md). |
 | `output_type` | no | Structured output type instead of plain text. See [Output types](#output-types). |
 | `hooks` | no | Agent-scoped lifecycle callbacks. See [Lifecycle events (hooks)](#lifecycle-events-hooks). |
 | `tool_use_behavior` | no | Control whether tool results loop back to the model or end the run. See [Tool use behavior](#tool-use-behavior). |
@@ -259,7 +259,7 @@ For the full callback surface, see the [Lifecycle API reference](ref/lifecycle.m
 
 ## Guardrails
 
-Guardrails allow you to run checks/validations on user input in parallel to the agent running, and on the agent's output once it is produced. For example, you could screen the user's input and agent's output for relevance. Read more in the [guardrails](guardrails.md) documentation.
+Input guardrails can check the initial request while the agent runs. Output guardrails check the answer the agent proposes. For example, you could screen the user's input and agent's output for relevance. Read more in the [guardrails](guardrails.md) documentation.
 
 ## Cloning/copying agents
 
