@@ -615,7 +615,7 @@ def record_cancelled_steer(
 def record_accepted_turn(
     run_state: RunState[Any],
     *,
-    next_step: NextStepRunAgain | None,
+    next_step: NextStepRunAgain | NextStepInterruption | None,
     current_turn: int,
     model_responses: list[ModelResponse],
     processed_response: ProcessedResponse | None,

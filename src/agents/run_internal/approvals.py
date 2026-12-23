@@ -49,7 +49,9 @@ def filter_tool_approvals(interruptions: Sequence[Any]) -> list[ToolApprovalItem
 
 
 def approvals_from_step(step: Any) -> list[ToolApprovalItem]:
-    """Return approvals from a step that may or may not contain interruptions."""
+    """Return only approvals ready to publish in results, state or memory."""
+    if getattr(step, "awaiting_session_write", False):
+        return []
     interruptions = getattr(step, "interruptions", None)
     if interruptions is None:
         return []

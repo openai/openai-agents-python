@@ -24,6 +24,7 @@ from .helpers import (
     _EXPECTED_PAIR,
     _PREAMBLE_TEXT,
     _call_ids,
+    _FailingResumeSession,
     _make_deferring_agent,
     _make_multi_approval_agent,
     _make_partial_filter_handoff_agent,
@@ -459,12 +460,15 @@ async def test_a_new_park_during_a_detached_resume_joins_the_held_batch(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True])
-async def test_a_gate_off_reinterruption_keeps_the_still_pending_call(streamed: bool) -> None:
+@pytest.mark.parametrize("fail_append", [False, True])
+async def test_a_gate_off_reinterruption_keeps_the_still_pending_call(
+    streamed: bool, fail_append: bool
+) -> None:
     # Approving one of two held calls and resuming with the default behavior turns the
     # gate off, so the re-interruption exit settles the batch mid-run. The unapproved
     # call's output does not exist yet because it is still pending, not because a
     # filter removed it; dropping it there orphans its output on the final resume.
-    session = SimpleListSession()
+    session = _FailingResumeSession()
     resume_agent = _make_multi_approval_agent(tool_use_behavior="run_llm_again")
 
     first = await _run(_make_multi_approval_agent(), "go", session, streamed=streamed)
@@ -478,11 +482,19 @@ async def test_a_gate_off_reinterruption_keeps_the_still_pending_call(streamed: 
         )
     )
 
-    second = await _run(resume_agent, state, session, streamed=streamed)
-    assert len(second.interruptions) == 1
-    state = await _serialized_round_trip(second, resume_agent)
-    for interruption in state.get_interruptions():
-        state.approve(interruption)
+    if fail_append:
+        session.failure = "before"
+        with pytest.raises(RuntimeError, match="session append failed"):
+            await _run(resume_agent, state, session, streamed=streamed)
+        assert [item.raw_item.call_id for item in state.get_interruptions()] == ["call_PARKED_2"]
+        state = await RunState.from_json(resume_agent, state.to_json())
+    else:
+        second = await _run(resume_agent, state, session, streamed=streamed)
+        assert len(second.interruptions) == 1
+        state = await _serialized_round_trip(second, resume_agent)
+    (remaining,) = state.get_interruptions()
+    assert remaining.raw_item.call_id == "call_PARKED_2"
+    state.approve(remaining)
     final = await _run(resume_agent, state, session, streamed=streamed)
     assert final.final_output == "done"
 

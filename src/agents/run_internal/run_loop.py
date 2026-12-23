@@ -838,7 +838,7 @@ async def _wait_for_streamed_input_checks(streamed_result: RunResultStreaming) -
 def _record_streamed_turn(
     streamed_result: RunResultStreaming,
     processed_response: ProcessedResponse | None,
-    next_step: NextStepRunAgain | None = None,
+    next_step: NextStepRunAgain | NextStepInterruption | None = None,
 ) -> None:
     run_state = streamed_result._state
     if run_state is None:
@@ -2609,7 +2609,8 @@ async def start_streaming(
                 # A cooperative agent tool still owns its approval and any unsettled outputs.
                 owner = _current_owner()
                 continuation = turn_result.continuation_step(
-                    resuming=resuming_continuation and (owner is None or owner.delegation is None)
+                    resuming=resuming_continuation and (owner is None or owner.delegation is None),
+                    with_session=session is not None and server_conversation_tracker is None,
                 )
                 publish_history = (
                     continuation is None
@@ -2797,9 +2798,7 @@ async def start_streaming(
                             turn_session_items,
                             turn_result.model_response.response_id,
                             store_setting,
-                            resumed_write_state=(
-                                run_state if turn_result.model_response.checkpoint_reason else None
-                            ),
+                            resumed_write_state=run_state if continuation is not None else None,
                         )
                     if run_state is not None and isinstance(pause_step, NextStepInterruption):
                         # An approval is actionable only after saving or holding its call.

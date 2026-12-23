@@ -1119,7 +1119,8 @@ class AgentRunner:
                     )
 
                 def _record_turn(
-                    turn: SingleStepResult, next_step: NextStepRunAgain | None = None
+                    turn: SingleStepResult,
+                    next_step: NextStepRunAgain | NextStepInterruption | None = None,
                 ) -> None:
                     if run_state is None:
                         return
@@ -2291,7 +2292,8 @@ class AgentRunner:
                     owner = _current_owner()
                     continuation = turn_result.continuation_step(
                         resuming=resuming_continuation
-                        and (owner is None or owner.delegation is None)
+                        and (owner is None or owner.delegation is None),
+                        with_session=session_persistence_enabled,
                     )
                     tool_input_guardrail_results.extend(turn_result.tool_input_guardrail_results)
                     tool_output_guardrail_results.extend(turn_result.tool_output_guardrail_results)
