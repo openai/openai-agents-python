@@ -67,7 +67,7 @@ from ..memory.session import (
 from ..model_settings import ModelSettings
 from ..models._persistent_reasoning import has_provider_history, is_replay_output
 from ..models.fake_id import FAKE_RESPONSES_ID
-from ..run_config import RunConfig
+from ..run_config import RunConfig, RunInputQueue
 from ..run_context import RunContextWrapper
 from ..run_state import RunState, _PendingSessionWrite
 from .blocked_output import (
@@ -220,6 +220,7 @@ async def admit_pending_input(
     wrapper: RunContextWrapper[Any],
     generated_items: list[RunItem],
     session_items: list[RunItem],
+    input_queue: RunInputQueue | None,
 ) -> list[InputItem]:
     """Admit staged RunState input into the active conversation ownership boundary.
 
@@ -231,7 +232,25 @@ async def admit_pending_input(
     pending_input = copy.deepcopy(checked_input)
 
     _raise_if_stopped()
+    # History keeps the last response for an approval ID. Check before saving a batch.
+    staged = {
+        item.get("approval_request_id")
+        for item in pending_input
+        if item.get("type") == "mcp_approval_response"
+    }
+    if staged and any(
+        isinstance(item, MCPApprovalResponseItem) and item.raw_item["approval_request_id"] in staged
+        for item in chain(generated_items, session_items)
+    ):
+        raise UserError("Pending input cannot replace an issued hosted approval.")
     admission_items = [InputItem(agent=agent, raw_item=item) for item in pending_input]
+    if input_queue is not None and server_conversation_tracker is not None:
+        live = {id(raw) for _, raw in input_queue._in_flight}
+        server_conversation_tracker.live_input_ids = {
+            item.input_id
+            for item, raw in zip(admission_items, checked_input, strict=True)
+            if id(raw) in live
+        }
     local_session = session if server_conversation_tracker is None else None
 
     async def admit() -> None:
@@ -239,6 +258,8 @@ async def admit_pending_input(
             await save_result_to_session(
                 local_session, [], list(admission_items), None, store=store, wrapper=wrapper
             )
+            if input_queue is not None:
+                input_queue._saved = len(input_queue._in_flight)
         generated_items.extend(admission_items)
         session_items.extend(admission_items)
         if server_conversation_tracker is None:
@@ -280,7 +301,8 @@ def discard_unaccepted_input(
 def commit_server_response(
     *,
     run_state: RunState[Any],
-    tracker: OpenAIServerConversationTracker,
+    tracker: OpenAIServerConversationTracker | None,
+    input_queue: RunInputQueue | None,
     admission_items: list[InputItem],
     checked_input: list[TResponseInputItem],
     generated_items: list[RunItem],
@@ -290,7 +312,12 @@ def commit_server_response(
     current_turn: int,
     resuming: bool,
 ) -> bool:
-    """Save a server response before local hooks or tools can fail on a resumed turn."""
+    """Save confirmed input or protected results before local hooks or tools can fail."""
+    if tracker is None:
+        if input_queue is not None:
+            input_queue._in_flight.clear()
+            input_queue._saved = 0
+        return False
     accepted_ids: set[str] = set()
     if admission_items:
         accepted_ids = discard_unaccepted_input(
@@ -306,17 +333,22 @@ def commit_server_response(
         }
         pending = run_state._pending_input
         pending[:] = [raw for raw in pending if id(raw) not in confirmed]
+        if input_queue is not None:
+            live = input_queue._in_flight
+            live[:] = [entry for entry in live if id(entry[1]) not in confirmed]
 
-    if not accepted_ids:
+    # A live message can arrive during the request or a filter can omit it.
+    # Save any confirmed approval or patch result before running local hooks.
+    delivered = bool(model_response._accepted_tool_result_digests)
+    if not (
+        accepted_ids
+        or tracker.tracking_steered_task
+        or (delivered and (admission_items or tracker.live_input_ids is not None))
+    ):
         if not resuming:
             return False
-        # Keep an ordinary step open so tools can stage input. A deferred batch
-        # can still deliver an approval or patch result that must not be resent.
-        delivered = bool(model_response._accepted_tool_result_digests)
-        protected = delivered and (
-            bool(admission_items)
-            or has_provider_history(run_state._original_input, generated_items)
-        )
+        # Keep an ordinary step open so tools can stage input.
+        protected = delivered and has_provider_history(run_state._original_input, generated_items)
         # Provider control or replay records may precede the confirming response.
         if not protected and not any(
             response.checkpoint_reason is not None

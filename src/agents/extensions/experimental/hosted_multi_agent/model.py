@@ -591,6 +591,11 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         self._request_lock = None
         self._request_lock_loop_ref = None
 
+    def get_live_input_mode(self) -> Literal["queue", "defer"]:
+        # An open hosted response can only receive tool outputs. Let remote
+        # work settle before starting a new response with the user's text.
+        return "defer" if self._active_response is not None else "queue"
+
     async def _cleanup_on_run_end(self, owner: object) -> None:
         active = self._active_response
         if active is not None and active.owner is owner:

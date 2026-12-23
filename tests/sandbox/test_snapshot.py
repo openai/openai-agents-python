@@ -10,16 +10,31 @@ from typing import Literal
 import pytest
 from pydantic import PrivateAttr, ValidationError
 
-from agents.sandbox import Manifest, RemoteSnapshot, RemoteSnapshotSpec, resolve_snapshot
+from agents import RunConfig, Runner
+from agents.sandbox import (
+    Manifest,
+    RemoteSnapshot,
+    RemoteSnapshotSpec,
+    SandboxAgent,
+    SandboxRunConfig,
+    resolve_snapshot,
+)
 from agents.sandbox.entries import Dir, File
-from agents.sandbox.errors import SnapshotPersistError
+from agents.sandbox.errors import SnapshotPersistError, SnapshotRestoreError
 from agents.sandbox.materialization import MaterializationResult
-from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxSessionState
-from agents.sandbox.session import Dependencies, SandboxSessionState
+from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient, UnixLocalSandboxSessionState
+from agents.sandbox.session import (
+    CallbackSink,
+    Dependencies,
+    Instrumentation,
+    SandboxSessionEvent,
+    SandboxSessionState,
+)
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.sandbox_session import SandboxSession
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot, SnapshotBase
 from agents.sandbox.types import ExecResult, User
+from agents.testing import ScriptedModel, assistant_message
 from tests.utils.factories import TestSessionState
 
 
@@ -769,6 +784,140 @@ class _UploadDownloadOnlyRemoteSnapshotClient:
 
     async def download(self, snapshot_id: str) -> io.IOBase:
         return io.BytesIO(b"downloaded")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
+async def test_failed_snapshot_resume_preserves_files_for_retry(streamed: bool) -> None:
+    # Use real UnixLocal archives and inject only a transient storage failure.
+    class Store(_FakeRemoteSnapshotClient):
+        async def download(self, snapshot_id: str) -> io.IOBase:
+            if not self.downloads:
+                self.downloads.append(snapshot_id)
+                raise ConnectionError("Download unavailable")
+            return await super().download(snapshot_id)
+
+    store = Store()
+    client = UnixLocalSandboxClient(
+        dependencies=Dependencies().bind_value("store", store), inherit_host_environment=False
+    )
+    session = await client.create(snapshot=RemoteSnapshotSpec(client_dependency_key="store"))
+    root = Path(session.state.manifest.root)
+    try:
+        async with session:
+            (root / "report.txt").write_bytes(b"work")
+        saved = client.serialize_session_state(session.state)
+    finally:
+        await client.delete(session)
+    assert not root.exists()
+    assert len(store.uploads) == 1
+
+    agent = SandboxAgent(name="dev", model=ScriptedModel([[assistant_message("done")]]))
+    config = RunConfig(
+        sandbox=SandboxRunConfig(
+            client=client, session_state=client.deserialize_session_state(saved)
+        ),
+        tracing_disabled=True,
+    )
+    with pytest.raises(SnapshotRestoreError):
+        if streamed:
+            result = Runner.run_streamed(agent, "resume", run_config=config)
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(agent, "resume", run_config=config)
+
+    assert not root.exists()
+    assert len(store.uploads) == 1
+    retry = await client.resume(client.deserialize_session_state(saved))
+    try:
+        async with retry:
+            assert (root / "report.txt").read_bytes() == b"work"
+    finally:
+        await client.delete(retry)
+    assert len(store.uploads) == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_start_event_preserves_seed_snapshot(tmp_path: Path) -> None:
+    def fail_start(event: SandboxSessionEvent, _session: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "start":
+            raise ValueError("Start sink failed")
+
+    snapshot = LocalSnapshot(id="seed", base_path=tmp_path)
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    seed = await client.create(snapshot=snapshot)
+    try:
+        async with seed:
+            (Path(seed.state.manifest.root) / "report.txt").write_bytes(b"work")
+    finally:
+        await client.delete(seed)
+    archive = tmp_path / "seed.tar"
+    original = archive.read_bytes()
+
+    instrumented = UnixLocalSandboxClient(
+        instrumentation=Instrumentation(sinks=[CallbackSink(fail_start, on_error="raise")]),
+        inherit_host_environment=False,
+    )
+    agent = SandboxAgent(name="dev", model=ScriptedModel([[assistant_message("done")]]))
+    config = RunConfig(
+        sandbox=SandboxRunConfig(client=instrumented, snapshot=snapshot), tracing_disabled=True
+    )
+    with pytest.raises(RuntimeError, match="sandbox event sink failed"):
+        await Runner.run(agent, "resume", run_config=config)
+    assert archive.read_bytes() == original
+    retry = await client.create(snapshot=snapshot)
+    try:
+        async with retry:
+            assert (Path(retry.state.manifest.root) / "report.txt").read_bytes() == b"work"
+    finally:
+        await client.delete(retry)
+
+
+@pytest.mark.asyncio
+async def test_failed_restore_on_preserved_workspace_can_retry_same_session(tmp_path: Path) -> None:
+    # Interrupt hydration after the previous workspace has already been cleared.
+    class Session(_ResumeTrackingSession):
+        async def hydrate_workspace(self, data: io.IOBase) -> None:
+            if self.clear_calls == 1:
+                raise asyncio.CancelledError
+            await super().hydrate_workspace(data)
+
+    store = _FakeRemoteSnapshotClient()
+    await store.upload("saved", io.BytesIO(b"last good workspace"))
+    session = Session(
+        snapshot=RemoteSnapshot(id="saved", client_dependency_key="store"),
+        workspace_root=tmp_path,
+    )
+    session.set_dependencies(Dependencies().bind_value("store", store))
+    with pytest.raises(asyncio.CancelledError):
+        await session.start()
+    await session.stop()
+    assert store.uploads == [("saved", b"last good workspace")]
+
+    await session.start()
+    assert session.hydrate_payloads == [b"last good workspace"]
+    await session.stop()
+    assert store.uploads[-1] == ("saved", b"persisted-workspace")
+
+
+@pytest.mark.asyncio
+async def test_preserved_workspace_still_saves_after_ephemeral_setup_fails(tmp_path: Path) -> None:
+    # Fail after reuse has been selected, without touching the durable workspace.
+    class Session(_ResumeTrackingSession):
+        async def _reapply_ephemeral_manifest_on_resume(self) -> None:
+            raise RuntimeError("Ephemeral setup failed")
+
+    store = _FakeRemoteSnapshotClient()
+    session = Session(
+        snapshot=RemoteSnapshot(id="saved", client_dependency_key="store"),
+        workspace_root=tmp_path,
+    )
+    session.set_dependencies(Dependencies().bind_value("store", store))
+    with pytest.raises(RuntimeError, match="Ephemeral setup failed"):
+        await session.start()
+    await session.aclose()
+    assert store.uploads == [("saved", b"persisted-workspace")]
 
 
 @pytest.mark.asyncio

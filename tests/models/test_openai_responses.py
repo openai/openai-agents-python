@@ -4191,15 +4191,27 @@ async def test_hosted_mcp_approval_retries_only_before_websocket_send(monkeypatc
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-async def test_hosted_mcp_websocket_replays_post_send_disconnect_with_explicit_approval(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("failure", ["disconnect", "send", "receive"])
+@pytest.mark.parametrize("approve", [False, True], ids=["blocked", "approved"])
+async def test_hosted_mcp_websocket_replay_requires_explicit_approval(
+    monkeypatch: pytest.MonkeyPatch, failure: str, approve: bool
 ) -> None:
-    # Use two sockets to exercise transport advice and count sends before and after approval.
-    model = OpenAIResponsesWSModel("test-model", openai_client=cast(Any, DummyWSClient()))
-    first = DummyWSConnection([])
-    monkeypatch.setattr(
-        first, "recv", AsyncMock(side_effect=_connection_closed_error("peer closed"))
-    )
+    # Fail at the socket boundary so the adapter identifies the phase and we can count sends.
+    class FailingConnection(DummyWSConnection):
+        async def send(self, payload: str) -> None:
+            await super().send(payload)
+            if failure == "send":
+                raise asyncio.TimeoutError
+
+        async def recv(self) -> str:
+            if failure == "receive":
+                raise asyncio.TimeoutError
+            raise _connection_closed_error("peer closed")
+
+    client = DummyWSClient()
+    client.timeout = 5.0
+    model = OpenAIResponsesWSModel("test-model", openai_client=cast(Any, client))
+    first = FailingConnection([])
     second = DummyWSConnection([_response_completed_frame("resp-retry", 1)])
     monkeypatch.setattr(model, "_open_websocket_connection", AsyncMock(side_effect=[first, second]))
 
@@ -4207,7 +4219,7 @@ async def test_hosted_mcp_websocket_replays_post_send_disconnect_with_explicit_a
 
     def policy(context: RetryPolicyContext) -> RetryDecision:
         contexts.append(context)
-        return RetryDecision(retry=True, approve_unsafe_replay=True, delay=0)
+        return RetryDecision(retry=True, approve_unsafe_replay=approve, delay=0)
 
     agent = Agent(
         name="test",
@@ -4215,20 +4227,27 @@ async def test_hosted_mcp_websocket_replays_post_send_disconnect_with_explicit_a
         model_settings=ModelSettings(retry=ModelRetrySettings(max_retries=1, policy=policy)),
     )
     try:
-        result = await Runner.run(
+        run = Runner.run(
             agent,
             [{"type": "mcp_approval_response", "approval_request_id": "req", "approve": True}],
         )
+        if approve:
+            result = await run
+            assert result.last_response_id == "resp-retry"
+            assert len(second.sent_messages) == 1
+            assert second.sent_messages[0]["input"] == first.sent_messages[0]["input"]
+        else:
+            with pytest.raises(RuntimeError if failure == "disconnect" else TimeoutError):
+                await run
+            assert not second.sent_messages
+
         (context,) = contexts
         assert context.replay_safety == "unsafe"
         assert not context.stateful_request and not context.response_started
-        assert result.last_response_id == "resp-retry"
-        assert len(first.sent_messages) == len(second.sent_messages) == 1
-        assert (
-            first.sent_messages[0]["input"]
-            == second.sent_messages[0]["input"]
-            == [{"type": "mcp_approval_response", "approval_request_id": "req", "approve": True}]
-        )
+        assert len(first.sent_messages) == 1
+        assert first.sent_messages[0]["input"] == [
+            {"type": "mcp_approval_response", "approval_request_id": "req", "approve": True}
+        ]
     finally:
         await model.close()
 

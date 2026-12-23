@@ -1127,7 +1127,10 @@ async def test_rejected_renewal_preserves_the_last_turn(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("arrival", ["held output", "session input", "server input"])
-async def test_resume_admits_only_the_checked_input(stream: bool, arrival: str) -> None:
+@pytest.mark.parametrize("live", [False, True])
+async def test_resume_admits_only_the_checked_input(stream: bool, arrival: str, live: bool) -> None:
+    from agents import RunInputQueue
+
     class Session(SimpleListSession):
         async def add_items(self, items: list[TResponseInputItem]) -> None:
             marker = "Working" if arrival == "held output" else "Continue"
@@ -1163,9 +1166,12 @@ async def test_resume_admits_only_the_checked_input(stream: bool, arrival: str) 
     state = (
         await Runner.run(agent, "Start", session=session, auto_previous_response_id=server)
     ).to_state()
+    updates = RunInputQueue() if live else None
     if arrival != "held output":
-        state.add_input("Continue")
-    result = await _run(agent, state, stream, session=session)
+        (updates or state).add_input("Continue")
+    result = await _run(
+        agent, state, stream, session=session, run_config=RunConfig(input_queue=updates)
+    )
     assert "Blocked" not in str(model.calls[-1].input)
     if session is not None:
         assert "Blocked" not in str(await session.get_items())

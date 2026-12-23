@@ -3,7 +3,7 @@ from __future__ import annotations
 import abc
 import enum
 from collections.abc import AsyncIterator
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
 from openai.types.responses import ResponseCompletedEvent, ResponseIncompleteEvent
 from openai.types.responses.response_prompt_param import ResponsePromptParam
@@ -73,6 +73,21 @@ class Model(abc.ABC):
     ) -> ModelSettings:
         """Adjust the inferred fields after the runner resolves explicit overrides."""
         return settings
+
+    def get_live_input_mode(self) -> Literal["steer", "queue", "defer"]:
+        """Tell the runner how this model can accept live input.
+
+        Return ``"steer"`` (the default) if the runner can cancel an open request
+        and safely start another. The runner also checks the request's tools and
+        conversation settings before interrupting.
+
+        Return ``"queue"`` if cancelling the local request could leave remote work
+        running. The runner lets the request finish and delivers the correction
+        as a follow-up. Return ``"defer"`` while a protocol requires other input
+        first, such as outstanding tool results. The runner checks again before
+        taking messages from the queue.
+        """
+        return "steer"
 
     async def _cleanup_on_run_end(self, owner: object) -> None:
         """Release run-scoped resources after the runner finishes using this model."""

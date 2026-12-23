@@ -843,6 +843,14 @@ class Agent(AgentBase, Generic[TContext]):
             if not isinstance(resolved_input, str) and not isinstance(resolved_input, list):
                 raise ModelBehaviorError("Agent tool called with invalid input")
 
+            # The parent can attach a queue while the input builder runs.
+            if (
+                run_config is None
+                and resolved_run_config is not None
+                and resolved_run_config.input_queue is not None
+            ):
+                resolved_run_config = dataclasses.replace(resolved_run_config, input_queue=None)
+
             resolved_max_turns = max_turns if max_turns is not None else DEFAULT_MAX_TURNS
             tool_state_scope_id = get_agent_tool_state_scope(context)
             if isinstance(context, ToolContext):

@@ -1386,7 +1386,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                     replay_safety="safe",
                     reason=str(request.error),
                 )
-            if stateful_request:
+            if stateful_request or request.has_hosted_mcp:
                 return ModelRetryAdvice(
                     suggested=False,
                     replay_safety="unsafe",
@@ -1986,6 +1986,9 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
 
         try:
             await self._ws_connection.close()
+        except asyncio.CancelledError:
+            self._force_abort_websocket_connection(self._ws_connection)
+            raise
         except Exception:
             self._force_abort_websocket_connection(self._ws_connection)
         finally:

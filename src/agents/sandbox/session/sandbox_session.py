@@ -534,9 +534,16 @@ class SandboxSession(BaseSandboxSession):
 
         await self._instrumentation.emit(event)
 
-    @instrumented_op("start")
     async def start(self) -> None:
+        # A start event can fail before the backend has a chance to restore the workspace.
+        self._inner._workspace_incomplete = True
+        await self._start_with_instrumentation()
+
+    @instrumented_op("start")
+    async def _start_with_instrumentation(self) -> None:
         await self._inner.start()
+        # A provider can successfully reconnect without calling the base start method.
+        self._inner._workspace_incomplete = False
 
     @instrumented_op("stop")
     @redact_mount_error_data
