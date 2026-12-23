@@ -274,13 +274,13 @@ Scope notes:
 
 ## Persistent reasoning
 
-Use [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) when an agent can learn from each attempt. Give the agent a way to check its work and a clear goal.
+Use [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning) for tasks that can take many attempts. The [agent loop](#the-agent-loop) already lets the model call tools repeatedly. With persistent reasoning, the model can manage its time across those calls. Give the agent a way to check each change and tell it when to stop.
 
 | Task | How the agent checks its work |
 | --- | --- |
-| Migrate a codebase | Update one package at a time, run the tests, and use failures to guide the next change. |
+| Migrate an API client | Update one package at a time. Run its tests, then run the full suite to find callers that still use the old API. |
+| Fix a checkout bug | Reproduce the failure on a test site. After each fix, retry checkout in a desktop and a mobile browser. |
 | Reconcile two reports | Match records by ID, investigate differences, and list any entries that still don't match. |
-| Schedule a tournament | Check each team's availability and revise the schedule until no team or court has two matches at once. |
 
 If time runs out, the runner can return a **checkpoint**. You can save the unfinished run and give the agent more time without starting over. If you only need a reminder at a specific time, [schedule a wait](human_in_the_loop.md#resume-a-run-on-a-timer).
 
@@ -288,54 +288,136 @@ Persistent reasoning is in beta on the Responses API. Before you run the example
 
 Set `reasoning.experimental.persistent.deadline` to `"24h"`, the only supported value. Leave `reasoning.effort` unset. The SDK adds the hosted `clock` tool and requests encrypted reasoning for later calls. See [which settings you can combine](models/index.md#reasoning-deadlines).
 
+### Migrate an API client
+
+An export job calls `fetch()` to get a list of users. After an API change, `fetch()` returns a dictionary with two keys, `items` and `next_cursor`. The old code now loops over the keys, so `user["id"]` raises a `TypeError`.
+
+The script runs two regression tests and sends the failures to the agent. The agent can call the `run_tests` [function tool](tools.md#function-tools) after each edit. In this example, the second test catches a fix that silently drops users.
+
+| What `export_ids` does | One page | Two pages |
+| --- | --- | --- |
+| Loops over `fetch()` | `TypeError` | `TypeError` |
+| Reads `fetch()["items"]` | Passes | Returns `[101]` instead of `[101, 102]`. |
+| Passes `next_cursor` to `fetch()` until the cursor is `None` | Passes | Passes |
+
+The agent might fix both failures on its first try. If the runner returns a checkpoint after the second test fails, the saved run includes the proposed code and the test report. The agent can use both to decide what to change next.
+
+Start Docker and install the SDK with [Docker support](sandbox/clients.md#local-clients). The tool tests each version in a fresh container with networking disabled. It uses sample data and leaves your project files alone.
+
+```bash
+pip install "openai-agents[docker]"
+docker pull python:3.14-slim
+```
+
+Save the following helper as `export_tests.py`. It prints each version of the function and sends the test report to the agent. If the code keeps fetching the same page, the tool can report a timeout after 10 seconds. The agent can try another edit within the same reasoning deadline.
+
+??? example "Test helper and regression tests (export_tests.py)"
+
+    ```python
+    from contextlib import closing
+
+    from docker import from_env  # type: ignore[import-untyped]
+
+    from agents.sandbox import ExecTimeoutError, Manifest
+    from agents.sandbox.entries import File
+    from agents.sandbox.sandboxes.docker import DockerSandboxClient, DockerSandboxClientOptions
+
+    original = """def export_ids(fetch):
+        return [user["id"] for user in fetch()]
+    """
+
+    tests = """import unittest
+    from export import export_ids
+
+
+    class ExportTests(unittest.TestCase):
+        def test_one_page(self):
+            def fetch(cursor=None):
+                return {"items": [{"id": 101}], "next_cursor": None}
+
+            self.assertEqual(export_ids(fetch), [101])
+
+        def test_two_pages(self):
+            pages = {
+                None: {"items": [{"id": 101}], "next_cursor": "abc"},
+                "abc": {"items": [{"id": 102}], "next_cursor": None},
+            }
+            self.assertEqual(export_ids(lambda cursor=None: pages[cursor]), [101, 102])
+    """
+
+
+    async def run_tests(source: str) -> str:
+        """Run both tests against the complete source of export.py."""
+        manifest = Manifest(
+            entries={
+                "export.py": File(content=source.encode()),
+                "test_export.py": File(content=tests.encode()),
+            }
+        )
+        with closing(from_env()) as docker:
+            client = DockerSandboxClient(docker)
+            session = await client.create(
+                manifest=manifest,
+                options=DockerSandboxClientOptions(image="python:3.14-slim", network_mode="none"),
+            )
+            try:
+                async with session:
+                    try:
+                        result = await session.exec("python -m unittest -v", timeout=10)
+                    except ExecTimeoutError:
+                        report = "Tests timed out after 10 seconds. Check that the cursor advances."
+                    else:
+                        output = result.stderr.decode(errors="replace")
+                        report = f"Exit code {result.exit_code}\n{output}"
+            finally:
+                await client.delete(session)
+        print(source, report, sep="\n")
+        return report
+    ```
+
 ### Start a run and renew the deadline once
 
-The deadline gives the agent 24 hours to work. The agent can finish early, and a step in progress can finish after the deadline. Time spent waiting for tools counts toward the 24 hours. Your client, proxy, or [model-call timeout](models/index.md#model-call-timeouts) can end a request sooner.
+This example can finish in a few turns. A migration across many packages may need more time. The 24-hour deadline includes time spent waiting for tools. A step in progress can finish after the deadline. Your client, proxy, or [model-call timeout](models/index.md#model-call-timeouts) can end a request sooner.
 
 Each turn counts toward `max_turns` (10 by default), even if the model only reports progress. Renewing the deadline keeps the original turn count and limit. A longer run can cost more.
 
-Suppose your continuous integration (CI) tests take 60 minutes on one worker. Can you split them across three workers so they finish in 20 minutes?
-
-The agent proposes a split. The [function tool](tools.md#function-tools) `check_plan` checks that the agent assigned each suite exactly once. It adds up the estimated time for each CI worker. The agent can use those totals to revise the plan. The tool uses sample timings and never starts a CI job.
-
-Save this example as `ci_plan.py`. It allows 12 model turns in total and at most one renewal. It keeps the checkpoint in memory to show what you can pass to another process.
+Save this script as `migration.py` next to `export_tests.py`. The script allows 12 model turns in total and at most one renewal. It keeps the checkpoint in memory.
 
 ```python
 import asyncio
 
+from export_tests import original, run_tests
+
 from agents import Agent, ModelSettings, OpenAIResponsesModel, Runner, RunState
 from agents.decorators import tool
 
-minutes = {"api": 12, "ui": 11, "db": 9, "search": 8, "auth": 7, "jobs": 6, "cache": 4, "logs": 3}
-task = (
-    f"Split these test suites across three CI workers. Minutes per suite: {minutes}. "
-    "Each worker runs one suite at a time. Call check_plan to check your split. "
-    "If any worker needs more than 20 minutes, revise the split and check again. "
-    "Return the assignments and the time for each worker."
-)
 
+async def migration_task() -> str:
+    failures = await run_tests(original)
+    return f"""Migrate export_ids(fetch) to the new API. fetch(cursor=None) returns
+a page with items and next_cursor. Keep every user ID in the original order.
+Call run_tests with the full source after each edit. Use the failures to guide
+your next change. When both tests pass, summarize the fix. If you get stuck,
+report the remaining failure.
 
-@tool
-def check_plan(workers: list[list[str]]) -> str:
-    """Check the plan. Provide one list of test suite names per worker."""
-    assigned = [name for worker in workers for name in worker]
-    if len(workers) != 3 or sorted(assigned) != sorted(minutes):
-        return "Use three workers and assign each test suite exactly once."
-    totals = [sum(minutes[name] for name in worker) for worker in workers]
-    return f"Minutes per worker: {totals}"
+Original export.py:
+{original}
+Test results:
+{failures}"""
 
 
 def make_agent() -> Agent:
     return Agent(
-        name="CI planner",
-        tools=[check_plan],
+        name="Migration assistant",
+        tools=[tool(run_tests)],
         model_settings=ModelSettings(
             reasoning={"experimental": {"persistent": {"deadline": "24h"}}},
         ),
     )
 
 
-async def plan_tests():
+async def migrate():
+    task = await migration_task()
     result = await Runner.run(make_agent(), task, max_turns=12)
     if result.checkpoint_reason == "reasoning_deadline_exceeded":
         saved = result.to_state().to_string()
@@ -350,7 +432,7 @@ async def plan_tests():
 
 
 if __name__ == "__main__":
-    result = asyncio.run(plan_tests())
+    result = asyncio.run(migrate())
     if result.checkpoint_reason or result.interruptions:
         saved_state = result.to_state().to_string()
         print("The run paused for review.")
@@ -358,9 +440,9 @@ if __name__ == "__main__":
         print(result.final_output)
 ```
 
-Run `python ci_plan.py` to print the proposed plan or a pause message. For example, if the first CI worker runs `api`, `search`, and `cache`, the tool might report `[24, 16, 20]`. Moving `cache` to the second worker gives `[20, 20, 20]`.
+Run `python migration.py`. The first report shows two errors. Look for `Ran 2 tests` and `OK` below the version that passes. Review that code before you use it. If the run pauses again or has no turns left at the deadline, the script prints a pause message.
 
-This small task can finish before the deadline. To try the renewal without an API key or a 24-hour wait, run the [reasoning deadlines example](https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/reasoning_deadlines.py) from the repository root.
+To try a renewal without Docker, an API key, or a 24-hour wait, run the [reasoning deadlines example](https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/reasoning_deadlines.py) from the repository root.
 
 ```bash
 uv run python examples/agent_patterns/reasoning_deadlines.py

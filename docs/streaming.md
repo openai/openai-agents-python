@@ -67,17 +67,18 @@ if __name__ == "__main__":
 
 With [persistent reasoning](running_agents.md#persistent-reasoning), a raw `response.incomplete` event can signal a deadline. Let the runner check whether it can resume the run. If the stream raises an error, handle the error before using the result.
 
-To stream the [CI planner](running_agents.md#start-a-run-and-renew-the-deadline-once), save this script next to `ci_plan.py`. The script prints the UTC deadline when it arrives, then prints the final answer or a pause message.
+To stream the [API client migration](running_agents.md#migrate-an-api-client), save this script as `stream_migration.py` next to `export_tests.py` and `migration.py`. Start Docker and run `python stream_migration.py`. The test helper prints each revision and its test report. The script prints the UTC deadline when it arrives, then the final answer or a pause message when the stream ends.
 
 ```python
 import asyncio
 
-from ci_plan import make_agent, task
+from migration import make_agent, migration_task
 
 from agents import ProviderItem, Runner
 
 
 async def main():
+    task = await migration_task()
     result = Runner.run_streamed(make_agent(), task, max_turns=12)
     async for event in result.stream_events():
         if event.type == "run_item_stream_event" and isinstance(event.item, ProviderItem):
