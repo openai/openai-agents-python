@@ -11,8 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agents import Agent, RunContextWrapper, Runner, RunState, UserError
-from agents.components import Plugin, Skill
-from agents.experimental.components import ScriptRuntime, Skills
+from agents.components import Plugin, ScriptRuntime, Skill, Skills
 from agents.realtime import RealtimeAgent
 from agents.sandbox import ExecResult, SandboxAgent
 from agents.testing import ScriptedModel, assistant_message, function_call, scripted_sandbox_session

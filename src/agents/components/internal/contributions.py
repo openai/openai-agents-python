@@ -10,7 +10,7 @@ from ..skill import Skill
 from .skill_binding import SkillBinding
 
 if TYPE_CHECKING:
-    from ...experimental.components import ToolEvent
+    from ..tool_audit import ToolEvent
 
 
 class Loader(Protocol):

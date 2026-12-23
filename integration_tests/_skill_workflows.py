@@ -16,9 +16,8 @@ from agents import (
     Runner,
     TResponseInputItem,
 )
-from agents.components import Skill
+from agents.components import Skill, Skills
 from agents.decorators import tool
-from agents.experimental.components import Skills
 from agents.run_config import CallModelData, ModelInputData
 
 from ._skill_eval import Catalog, Variant, replace_guidance

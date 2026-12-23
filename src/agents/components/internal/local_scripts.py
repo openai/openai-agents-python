@@ -10,8 +10,8 @@ from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ...experimental.components import ScriptRuntime
 from ...run_internal.script_sessions import run_to_completion, script_session
+from ..script_runtime import ScriptRuntime
 from ..skill import Skill
 from .archive import path_parts
 

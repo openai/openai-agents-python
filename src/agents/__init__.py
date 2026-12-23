@@ -16,6 +16,7 @@ from .agent import (
 )
 from .agent_output import AgentOutputSchema, AgentOutputSchemaBase
 from .apply_diff import apply_diff
+from .components import Plugin, Skill
 from .computer import AsyncComputer, Button, Computer, Environment
 from .editor import ApplyPatchEditor, ApplyPatchOperation, ApplyPatchResult
 from .exceptions import (
@@ -373,6 +374,8 @@ __all__ = [
     "Agent",
     "AgentBase",
     "AgentToolStreamEvent",
+    "Plugin",
+    "Skill",
     "StopAtTools",
     "ToolsToFinalOutputFunction",
     "ToolsToFinalOutputResult",

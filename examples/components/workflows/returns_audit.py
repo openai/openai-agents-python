@@ -3,10 +3,9 @@
 import asyncio
 from dataclasses import dataclass
 
-from agents import Agent, Runner
-from agents.components import Skill
+from agents import Agent, Runner, Skill
+from agents.components import ToolAudit, ToolEvent
 from agents.decorators import tool
-from agents.experimental.components import ToolAudit, ToolEvent
 from examples.components import ASSETS
 from examples.components.tool_audit import log_event, report_skill_read
 

@@ -12,10 +12,8 @@ import pytest
 from openai import AsyncOpenAI
 
 from agents import Agent, RunConfig, Runner, RunState, UserError
-from agents.components import Plugin, Skill
-from agents.components.sources import GitSource, SkillStore
+from agents.components import GitSource, Plugin, Skill, Skills, SkillStore
 from agents.decorators import tool
-from agents.experimental.components import Skills
 from agents.sandbox import SandboxAgent
 from agents.testing import ScriptedModel, assistant_message, function_call, scripted_sandbox_session
 from tests.components.test_distribution import BODY, FILES, SHA, bundle

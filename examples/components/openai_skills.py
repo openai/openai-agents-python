@@ -14,9 +14,9 @@ from agents import (
     OpenAIProvider,
     RunConfig,
     Runner,
+    Skill,
     ToolCallOutputItem,
 )
-from agents.components import Skill
 
 
 @asynccontextmanager

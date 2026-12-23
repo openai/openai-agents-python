@@ -5,9 +5,8 @@ A component adds a reusable behavior to an agent. Imagine a support team with tw
 ```python
 from pathlib import Path
 
-from agents import Agent
-from agents.components import Skill
-from agents.experimental.components import Skills, ToolAudit
+from agents import Agent, Skill
+from agents.components import Skills, ToolAudit
 
 assets = Path("examples/components/assets")
 policy = Skill.from_directory(assets / "plugins/returns/skills/policy")
@@ -19,7 +18,9 @@ support = Agent(
 )
 ```
 
-For direct skills alone, use `Agent(name="Support", skills=[policy])`. You only need `Skill` from `agents.components`. The optional `experimental` settings and imports under `agents.experimental` may change as we learn how applications combine components. You can annotate a reusable settings dictionary with `ExperimentalAgentConfig` from `agents.experimental`.
+For direct skills alone, use `Agent(name="Support", skills=[policy])`. All component types are available from `agents.components`. For convenience, `agents` also exports `Skill` and `Plugin`. Both import paths give you the same classes.
+
+Use `Skill` for one procedure and `Skills` to configure how the agent handles its catalog. The `experimental` field and its components, including `Skills` and `ToolAudit`, may change. If you need a type annotation for the whole `experimental` dictionary, use `from agents.agent import ExperimentalAgentConfig`.
 
 Here the **skill** is the procedure, the **loader** makes that procedure available, and the **observer** receives notifications. The SDK supplies the loader because the agent has a skill. The application still decides which actions to expose, which orders the caller may access and when a refund needs approval.
 
@@ -62,7 +63,7 @@ Only supply documents that the model and the intended audience may see. Tool res
 ## Replace one behavior and keep the rest
 
 ```python
-from agents.experimental.components import ToolEvent
+from agents.components import ToolEvent
 
 events: list[ToolEvent] = []
 compact = support.clone(
@@ -116,8 +117,7 @@ Run [plugin.py](plugin.py) with `uv run python -m examples.components.plugin`. I
 ```python
 from pathlib import Path
 
-from agents import Agent
-from agents.components import Plugin, Skill
+from agents import Agent, Plugin, Skill
 from agents.realtime import RealtimeAgent, RealtimeRunner
 
 assets = Path("examples/components/assets")
@@ -205,8 +205,8 @@ The experimental `Skills` component controls discovery and access for both direc
 A skill or plugin inherits each omitted setting from the agent. An explicit `True` or `False` on its factory overrides that setting, including when you clone the agent. These are defaults, so decide which packages to trust before loading them.
 
 ```python
-from agents.components import Plugin
-from agents.experimental.components import Skills
+from agents import Plugin
+from agents.components import Skills
 
 returns = Plugin.from_directory(assets / "plugins/returns", allow_scripts=False)
 desk = Agent(name="Returns", plugins=[returns])
@@ -222,8 +222,7 @@ Only a package with readable text adds the shared `read_skill_resource` tool. It
 For a regular `Agent`, explicitly grant a **trusted local directory** permission to run its bundled scripts on your host. This also snapshots the package resources. No script runs during loading or agent construction.
 
 ```python
-from agents import Agent
-from agents.components import Skill
+from agents import Agent, Skill
 
 skill = Skill.from_directory("./my-skill", allow_scripts=True)
 agent = Agent(name="Assistant", skills=[skill])
@@ -240,7 +239,7 @@ Run `uv run python -m examples.components.local_skill` to see a trusted local sk
 To trust a local collection, grant permission once at the directory boundary.
 
 ```python
-from agents.components import Plugin, Skill
+from agents import Plugin, Skill
 
 skills = Skill.from_directories("./skills", allow_scripts=True)
 plugin = Plugin.from_directory("./my-plugin", allow_scripts=True)
@@ -256,9 +255,8 @@ Review the entire collection before opting in and again before loading a changed
 `ScriptRuntime` describes how to execute scripts. Pass it to `Skills` as the default or to a factory for an individual override. A runtime by itself grants no permission. Agent-wide `allow_scripts=True` requires a runtime. Git, ZIP, OpenAI and deferred skills also need an explicit runtime to execute anything. Realtime supports reading only.
 
 ```python
-from agents import Agent
-from agents.components import Skill
-from agents.experimental.components import ScriptRuntime, Skills
+from agents import Agent, Skill
+from agents.components import ScriptRuntime, Skills
 
 # The application supplies the sandbox client and its options.
 script_runtime = ScriptRuntime.sandbox(
@@ -380,8 +378,8 @@ The model decides whether to read the skill and run a helper. The application su
 ### Private repositories and CI
 
 ```python
-from agents.components import Plugin, Skill
-from agents.components.sources import GitSource
+from agents import Plugin, Skill
+from agents.components import GitSource
 
 # Supply a dedicated authenticated httpx2.AsyncClient with your enterprise API base URL.
 git = GitSource.github(client, "team/operations")

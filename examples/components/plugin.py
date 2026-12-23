@@ -2,8 +2,7 @@
 
 import asyncio
 
-from agents import Agent, Runner, ToolCallOutputItem
-from agents.components import Plugin, Skill
+from agents import Agent, Plugin, Runner, Skill, ToolCallOutputItem
 from examples.components import ASSETS
 
 

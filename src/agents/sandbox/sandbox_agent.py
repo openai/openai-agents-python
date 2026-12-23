@@ -14,10 +14,9 @@ from .manifest import Manifest, _coerce_manifest
 from .types import User
 
 if TYPE_CHECKING:
-    from ..agent import MCPConfig, StopAtTools, ToolsToFinalOutputFunction
+    from ..agent import ExperimentalAgentConfig, MCPConfig, StopAtTools, ToolsToFinalOutputFunction
     from ..agent_output import AgentOutputSchemaBase
     from ..components import Plugin, Skill
-    from ..experimental import ExperimentalAgentConfig
     from ..guardrail import InputGuardrail, OutputGuardrail
     from ..handoffs import Handoff
     from ..lifecycle import AgentHooks

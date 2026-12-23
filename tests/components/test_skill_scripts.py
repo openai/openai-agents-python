@@ -10,10 +10,8 @@ from typing import Any
 import pytest
 
 from agents import Agent, RunConfig, Runner, RunState, ToolCallOutputItem, UserError
-from agents.components import Plugin, Skill
-from agents.components.sources import SkillStore
+from agents.components import Plugin, ScriptRuntime, Skill, Skills, SkillStore, ToolAudit, ToolEvent
 from agents.decorators import tool
-from agents.experimental.components import ScriptRuntime, Skills, ToolAudit, ToolEvent
 from agents.sandbox import SandboxAgent
 from agents.testing import ScriptedModel, assistant_message, function_call, scripted_sandbox_session
 from tests.components.test_distribution import BODY, FILES, bundle

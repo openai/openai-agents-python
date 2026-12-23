@@ -3,7 +3,7 @@
 import asyncio
 
 from agents import Agent, Runner, ToolCallOutputItem
-from agents.components.sources import SkillStore
+from agents.components import SkillStore
 from examples.components import ASSETS
 
 

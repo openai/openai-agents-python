@@ -6,10 +6,8 @@ import shutil
 
 import httpx2
 
-from agents import Agent, Runner, ToolCallItem, ToolCallOutputItem
-from agents.components import Skill
-from agents.components.sources import GitSource
-from agents.experimental.components import ScriptRuntime, Skills
+from agents import Agent, Runner, Skill, ToolCallItem, ToolCallOutputItem
+from agents.components import GitSource, ScriptRuntime, Skills
 from examples.components.tool_audit import report_skill_read
 
 REVISION = "49f948faa9258a0c61caceaf225e179651397431"

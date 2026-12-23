@@ -8,8 +8,7 @@ import pytest
 from mcp.types import Tool as MCPTool
 
 from agents import Agent, RunConfig, RunContextWrapper, Runner, UserError
-from agents.components import Plugin, Skill
-from agents.experimental.components import Skills, ToolAudit, ToolEvent
+from agents.components import Plugin, Skill, Skills, ToolAudit, ToolEvent
 from agents.mcp import MCPServerStreamableHttp
 from agents.realtime import RealtimeAgent, RealtimeRunner
 from agents.realtime.testing import ScriptedRealtimeModel

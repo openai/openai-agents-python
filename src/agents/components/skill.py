@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
 
-    from ..experimental.components import ScriptRuntime
+    from .script_runtime import ScriptRuntime
     from .sources import GitSource, SkillStore
 
 from .._skill_metadata import _parse_frontmatter

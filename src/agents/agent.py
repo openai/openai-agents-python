@@ -38,9 +38,9 @@ from .agent_tool_state import (
 )
 from .components import Plugin, Skill
 from .components.internal.component_plan import ComponentPlan
-from .components.internal.component_resolver import resolve_components, snapshot_experimental
+from .components.internal.component_resolver import resolve_components
+from .components.internal.contributions import AgentComponent as _AgentComponent
 from .exceptions import ModelBehaviorError, UserError, _AgentToolCheckpointError
-from .experimental import ExperimentalAgentConfig
 from .guardrail import InputGuardrail, OutputGuardrail
 from .handoffs import Handoff
 from .logger import log_model_and_tool_action_error, logger
@@ -161,6 +161,32 @@ class StopAtTools(TypedDict):
     """A list of tool names, any of which will stop the agent from running further."""
 
 
+# TODO: Keep composition experimental until multiple apps validate replacement and conflicts.
+# Verify lifecycle and resume behavior and review the public API before promoting components=.
+# Keep the resolver and decide how to migrate settings and handle mixed declarations.
+class ExperimentalAgentConfig(TypedDict, total=False):
+    """Opt-in agent settings whose contracts may change."""
+
+    components: Sequence[_AgentComponent]
+
+
+def _snapshot_experimental_config(
+    config: ExperimentalAgentConfig | None,
+) -> ExperimentalAgentConfig | None:
+    if config is None:
+        return None
+    if not isinstance(config, dict):
+        raise TypeError("Agent experimental must be a dictionary.")
+    if any(key != "components" for key in config):
+        raise UserError("Unknown experimental setting. Only 'components' is supported.")
+    if "components" not in config:
+        return {}
+    items = config["components"]
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        raise TypeError("Agent experimental.components must be a sequence.")
+    return {"components": tuple(items)}
+
+
 class MCPConfig(TypedDict):
     """Configuration for MCP servers."""
 
@@ -251,7 +277,7 @@ class AgentBase(Generic[TContext]):
             if name in self.__dict__:
                 raise AttributeError(f"Use agent.clone({name}=...) to replace {name}.")
             if name == "experimental":
-                value = snapshot_experimental(value)
+                value = _snapshot_experimental_config(value)
             else:
                 if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
                     raise TypeError(f"Agent {name} must be a sequence.")

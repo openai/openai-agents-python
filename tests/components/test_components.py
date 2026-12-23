@@ -6,19 +6,17 @@ from typing import Any, cast
 import pytest
 
 from agents import Agent, RunContextWrapper, Runner, UserError
-from agents.components import Plugin, Skill
+from agents.components import Plugin, Skill, Skills, ToolEvent
 from agents.components.internal.contributions import AgentComponent, Contributions
 from agents.decorators import tool
-from agents.experimental.components import Skills, ToolEvent
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 
 def test_component_positional_arguments_are_limited_to_primary_inputs() -> None:
     from inspect import Parameter, signature
 
-    from agents.components import Plugin
+    from agents.components import GitSource
     from agents.components.internal.openai_source import import_skill
-    from agents.components.sources import GitSource
 
     assert signature(import_skill).parameters["version"].default == "default"
     assert signature(Skill.from_openai).parameters["version"].default == "default"
@@ -39,16 +37,28 @@ def test_component_positional_arguments_are_limited_to_primary_inputs() -> None:
         assert all(parameters[name].kind == Parameter.POSITIONAL_OR_KEYWORD for name in positional)
 
 
-def test_public_component_types_are_defined_outside_internal_modules() -> None:
-    from agents import components, experimental
-    from agents.components import sources
-    from agents.experimental import components as builtins
+def test_public_component_imports() -> None:
+    import agents
+    from agents import components
 
-    for module in (components, sources, experimental, builtins):
-        for name in module.__all__:
-            cls = getattr(module, name)
-            assert "internal" not in cls.__module__.split(".")
-            assert not cls.__module__.split(".")[-1].startswith("_")
+    assert set(components.__all__) == {
+        "GitSource",
+        "Plugin",
+        "ScriptRuntime",
+        "Skill",
+        "Skills",
+        "SkillStore",
+        "ToolAudit",
+        "ToolEvent",
+    }
+    assert set(components.__all__).intersection(agents.__all__) == {"Plugin", "Skill"}
+    assert agents.Skill is components.Skill
+    assert agents.Plugin is components.Plugin
+    for name in components.__all__:
+        cls = getattr(components, name)
+        assert cls.__module__.startswith("agents.components.")
+        assert "internal" not in cls.__module__.split(".")
+        assert not cls.__module__.split(".")[-1].startswith("_")
 
 
 def test_agent_component_fields_follow_released_fields() -> None:
@@ -199,8 +209,8 @@ async def test_stop_on_first_tool_returns_the_tool_payload(browse: bool, package
 async def test_experimental_snapshot_and_clone(sandbox: bool) -> None:
     from inspect import Parameter, signature
 
-    from agents.experimental import ExperimentalAgentConfig
-    from agents.experimental.components import ToolAudit
+    from agents.agent import ExperimentalAgentConfig
+    from agents.components import ToolAudit
     from agents.sandbox import SandboxAgent
 
     build = SandboxAgent if sandbox else Agent
@@ -239,15 +249,9 @@ async def test_experimental_snapshot_and_clone(sandbox: bool) -> None:
         base.experimental = None
 
 
-def test_experimental_exports_and_invalid_settings() -> None:
-    from agents import components
-    from agents.experimental import components as experimental
+def test_invalid_experimental_settings() -> None:
     from agents.sandbox import SandboxAgent
 
-    assert components.__all__ == ["Plugin", "Skill"]
-    assert set(experimental.__all__) == {"Skills", "ScriptRuntime", "ToolAudit", "ToolEvent"}
-    for name in experimental.__all__:
-        assert not hasattr(components, name)
     for build in (Agent, SandboxAgent):
         with pytest.raises(UserError, match="Unknown"):
             build(name="Desk", experimental=cast(Any, {"component": []}))

@@ -25,8 +25,7 @@ from agents import (
     Runner,
     ToolCallOutputItem,
 )
-from agents.components import Skill
-from agents.experimental.components import Skills
+from agents.components import Skill, Skills
 from agents.run_config import CallModelData, ModelInputData
 
 from ._skill_eval import Catalog, cases, selection_skills

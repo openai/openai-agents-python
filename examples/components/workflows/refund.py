@@ -9,13 +9,13 @@ from agents import (
     RunConfig,
     RunContextWrapper,
     Runner,
+    Skill,
     ToolCallOutputItem,
     ToolSearchTool,
     TResponseInputItem,
 )
-from agents.components import Skill
+from agents.components import ToolAudit, ToolEvent
 from agents.decorators import tool
-from agents.experimental.components import ToolAudit, ToolEvent
 from agents.run_config import CallModelData, ModelInputData
 
 

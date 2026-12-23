@@ -436,7 +436,7 @@ async def test_queued_reader_preserves_guardrail_recovery(
 
 @pytest.mark.parametrize("handoff", [True, False])
 async def test_late_call_never_uses_new_catalog(handoff: bool) -> None:
-    from agents.components.sources import SkillStore
+    from agents.components import SkillStore
     from agents.realtime.model_events import RealtimeModelTurnStartedEvent
 
     reads = []

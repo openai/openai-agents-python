@@ -2,8 +2,7 @@
 
 import asyncio
 
-from agents import Agent, Runner, ToolCallOutputItem
-from agents.components import Skill
+from agents import Agent, Runner, Skill, ToolCallOutputItem
 from examples.components import ASSETS
 from examples.components.tool_audit import report_skill_read
 

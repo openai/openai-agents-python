@@ -6,9 +6,8 @@ from typing import Any
 import pytest
 
 from agents import Agent, AgentHooks, Runner, RunState, UserError, handoff
-from agents.components import Plugin, Skill
+from agents.components import Plugin, Skill, Skills, ToolAudit, ToolEvent
 from agents.decorators import tool
-from agents.experimental.components import Skills, ToolAudit, ToolEvent
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 

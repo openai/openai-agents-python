@@ -9,9 +9,8 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
 
-from agents import Agent, Runner, ToolCallOutputItem
-from agents.components import Skill
-from agents.experimental.components import ScriptRuntime
+from agents import Agent, Runner, Skill, ToolCallOutputItem
+from agents.components import ScriptRuntime
 from examples.components import ASSETS
 from examples.components.tool_audit import report_skill_read
 

@@ -6,9 +6,8 @@ from typing import Any
 import pytest
 
 from agents import Agent, RunConfig, Runner, UserError, handoff
-from agents.components import Skill
+from agents.components import Skill, ToolAudit, ToolEvent
 from agents.decorators import tool
-from agents.experimental.components import ToolAudit, ToolEvent
 from agents.sandbox import Manifest, SandboxAgent
 from agents.sandbox.capabilities import (
     Capability,

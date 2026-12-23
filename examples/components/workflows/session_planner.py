@@ -5,9 +5,8 @@ import json
 
 from pydantic import BaseModel
 
-from agents import Agent, Runner, ToolCallOutputItem
-from agents.components import Plugin
-from agents.experimental.components import Skills
+from agents import Agent, Plugin, Runner, ToolCallOutputItem
+from agents.components import Skills
 from examples.components import ASSETS
 
 

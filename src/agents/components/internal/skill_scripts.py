@@ -15,8 +15,8 @@ from ..skill import Skill
 from .skill_loading import read_skill_body
 
 if TYPE_CHECKING:
-    from ...experimental.components import ScriptRuntime
     from ...sandbox.session import BaseSandboxClient
+    from ..script_runtime import ScriptRuntime
 
 _Options = TypeVar("_Options")
 

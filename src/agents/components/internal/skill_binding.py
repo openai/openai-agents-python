@@ -18,8 +18,8 @@ from .skill_instructions import render_catalog
 from .skill_loading import check_access, read_skill_body
 
 if TYPE_CHECKING:
-    from ...experimental.components import Skills
     from ..plugin import Plugin
+    from ..skills import Skills
     from .skill_scripts import ScriptBinding
 
 

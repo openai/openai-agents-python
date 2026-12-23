@@ -20,7 +20,7 @@ from .skill import Skill
 if TYPE_CHECKING:
     import httpx2
 
-    from ..experimental.components import ScriptRuntime
+    from .script_runtime import ScriptRuntime
 
 __all__ = ["GitSource", "SkillStore"]
 

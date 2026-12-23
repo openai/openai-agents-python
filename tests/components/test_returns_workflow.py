@@ -10,9 +10,8 @@ import pytest
 from openai.types.responses import ResponseCompactionItem
 
 from agents import Agent, AgentHooks, RunConfig, Runner, RunState
-from agents.components import Plugin, Skill
+from agents.components import Plugin, Skill, Skills, ToolAudit, ToolEvent
 from agents.decorators import tool
-from agents.experimental.components import Skills, ToolAudit, ToolEvent
 from agents.testing import ScriptedModel, assistant_message, function_call
 from examples.components.workflows.returns_audit import Refund, record_refund
 from tests.mcp.helpers import FakeMCPServer

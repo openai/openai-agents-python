@@ -15,10 +15,8 @@ import pytest
 from openai import AsyncOpenAI
 
 from agents import Agent, FunctionTool, RunConfig, Runner, RunState, UserError
-from agents.components import Plugin, Skill
-from agents.components.sources import GitSource, SkillStore
+from agents.components import GitSource, Plugin, Skill, Skills, SkillStore
 from agents.decorators import tool
-from agents.experimental.components import Skills
 from agents.realtime import RealtimeAgent, RealtimeRunner
 from agents.realtime.model_events import RealtimeModelToolCallEvent
 from agents.realtime.model_inputs import RealtimeModelSendToolOutput

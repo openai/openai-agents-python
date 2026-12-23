@@ -2,9 +2,8 @@
 
 import asyncio
 
-from agents import Agent, Runner
-from agents.components import Skill
-from agents.experimental.components import Skills
+from agents import Agent, Runner, Skill
+from agents.components import Skills
 from examples.components import ASSETS
 
 REPORT = (

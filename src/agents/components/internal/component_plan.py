@@ -11,9 +11,9 @@ from ..._tool_identity import (
     get_function_tool_qualified_name,
 )
 from ...exceptions import UserError
-from ...experimental.components import ToolEvent
 from ...tool import FunctionTool, Tool
 from ...tracing import custom_span
+from ..tool_audit import ToolEvent
 from .skill_binding import SkillBinding
 from .skill_tracing import record_selection
 

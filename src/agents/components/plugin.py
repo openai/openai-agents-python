@@ -17,8 +17,8 @@ from .internal.plugin_mcp import bind_servers
 from .skill import Skill
 
 if TYPE_CHECKING:
-    from ..experimental.components import ScriptRuntime
     from ..mcp import MCPServerStreamableHttp
+    from .script_runtime import ScriptRuntime
     from .sources import GitSource
 
 __all__ = ["Plugin"]

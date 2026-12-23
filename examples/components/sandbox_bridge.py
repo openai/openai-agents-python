@@ -2,9 +2,8 @@
 
 import asyncio
 
-from agents import RunConfig, Runner
-from agents.components import Skill
-from agents.experimental.components import ToolAudit
+from agents import RunConfig, Runner, Skill
+from agents.components import ToolAudit
 from agents.sandbox import SandboxAgent
 from agents.sandbox.capabilities import Shell
 from agents.testing import scripted_sandbox_session

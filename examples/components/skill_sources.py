@@ -3,9 +3,8 @@
 import asyncio
 import json
 
-from agents import Agent, Runner, ToolCallOutputItem
-from agents.components import Plugin, Skill
-from agents.experimental.components import Skills, ToolAudit
+from agents import Agent, Plugin, Runner, Skill, ToolCallOutputItem
+from agents.components import Skills, ToolAudit
 from examples.components import ASSETS
 from examples.components.tool_audit import log_event
 

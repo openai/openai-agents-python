@@ -9,9 +9,8 @@ from time import perf_counter
 from typing import Any, Literal
 
 from agents import Agent, MaxTurnsExceeded, Model, ModelSettings, RunConfig, Runner
-from agents.components import Skill
+from agents.components import Skill, Skills
 from agents.decorators import tool
-from agents.experimental.components import Skills
 from agents.run_config import CallModelData, ModelInputData
 
 from ._skill_service import DESCRIPTION, INSTRUCTIONS, services as service_rows

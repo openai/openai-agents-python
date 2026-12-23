@@ -15,7 +15,7 @@ from ...exceptions import UserError
 from .archive import MAX_BYTES, MAX_FILES, path_parts
 
 if TYPE_CHECKING:
-    from ...experimental.components import ScriptRuntime
+    from ..script_runtime import ScriptRuntime
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -32,7 +32,7 @@ class SkillPolicy:
             if flag is not None and not isinstance(flag, bool):
                 raise TypeError("Skill permissions must be boolean.")
         if self.script_runtime is not None:
-            from ...experimental.components import ScriptRuntime
+            from ..script_runtime import ScriptRuntime
 
             if not isinstance(self.script_runtime, ScriptRuntime):
                 raise TypeError("script_runtime must be a ScriptRuntime.")

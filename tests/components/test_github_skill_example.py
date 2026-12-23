@@ -12,10 +12,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from agents import Agent, Runner, RunState, UserError
-from agents.components import Skill
-from agents.components.sources import SkillStore
+from agents.components import ScriptRuntime, Skill, Skills, SkillStore, ToolAudit, ToolEvent
 from agents.decorators import tool
-from agents.experimental.components import ScriptRuntime, Skills, ToolAudit, ToolEvent
 from agents.sandbox import ExecResult
 from agents.testing import ScriptedModel, assistant_message, function_call, scripted_sandbox_session
 from tests.components.test_distribution import BODY, bundle

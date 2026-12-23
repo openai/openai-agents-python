@@ -9,8 +9,7 @@ from typing import Any
 import pytest
 
 from agents import Agent, Runner, RunState, UserError
-from agents.components import Skill
-from agents.experimental.components import ScriptRuntime, Skills
+from agents.components import ScriptRuntime, Skill, Skills
 from agents.testing import ScriptedModel, assistant_message, function_call
 from examples.components import ASSETS
 from examples.components.workflows import badge_approval as demo

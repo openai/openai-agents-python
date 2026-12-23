@@ -2,9 +2,8 @@
 
 import asyncio
 
-from agents import Agent, Runner, ToolCallOutputItem
-from agents.components import Plugin, Skill
-from agents.experimental.components import Skills
+from agents import Agent, Plugin, Runner, Skill, ToolCallOutputItem
+from agents.components import Skills
 from examples.components import ASSETS
 
 

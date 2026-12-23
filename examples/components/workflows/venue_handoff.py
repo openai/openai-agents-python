@@ -2,8 +2,7 @@
 
 import asyncio
 
-from agents import Agent, HandoffOutputItem, Runner
-from agents.components import Plugin
+from agents import Agent, HandoffOutputItem, Plugin, Runner
 from examples.components import ASSETS
 from examples.components.tool_audit import report_skill_read
 
