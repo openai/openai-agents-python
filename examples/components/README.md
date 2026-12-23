@@ -64,6 +64,29 @@ An explicit loader replaces the implicit loader for every direct skill on this a
 
 The SDK snapshots the settings dictionary and the skill and component sequences at construction. Use `clone` to change the configuration. Omitting `experimental` retains all settings. Supplying a dictionary replaces the entire group, so include each observer you want to keep. Use `compact.clone(experimental=None)` to remove explicit settings and return to the default Full loader. Direct skills stay in place. Unknown keys and conflicting loaders fail during construction.
 
+### When the application knows which procedure to use
+
+For one run, give the Runner a clone with the trusted choice. The experimental loader resolves every ID before the first request. It includes each selected procedure once in this agent's instructions on each turn and leaves other discoverable skills available on demand. Passing the selection through a clone keeps it out of handoff targets and nested agents. Keep that clone for any resume. Reusing it for another run repeats the selection.
+
+```python
+from dataclasses import replace
+
+from agents import Runner
+
+restricted = support.clone(skills=[replace(policy, manual_only=True)])
+chosen = restricted.clone(
+    experimental={
+        "components": [
+            SkillLoader(selected_skills=["standalone:policy"]),
+            ToolAudit(emit=print),
+        ]
+    },
+)
+result = await Runner.run(chosen, "Can I return my jacket?")
+```
+
+A manual-only skill stays out of automatic discovery and ordinary reader dispatch. Quoting a name cannot select it. Only take selections from authorized application state. Short names must be unique across the whole catalog. The qualified form works even for a unique name. Unknown or ambiguous choices raise an error. Selecting a deferred document triggers its authorized read before inference. A selected procedure consumes input tokens on every request. Keep it short and protect instructions like other sensitive input.
+
 ### When two skills have the same name
 
 ```python
@@ -106,6 +129,8 @@ For an optional `mcp.json`, pass `servers={"orders": orders_client}` to `from_di
 
 Realtime uses the Full catalog. Observe calls through session events. A read adds a tool round trip before the model can use the document. The session sends the catalog and its reader together at startup, after handoffs and on `await session.update_agent(next_agent)`. Initial instruction and tool overrides, including SIP overrides, replace the application defaults and retain the skill catalog and its reader. To remove the reader, clear both sources on the agent.
 
+A call from an earlier active response cannot switch to a replacement agent's tools. After a turn ends, calls carrying that response ID are refused. This also protects a replacement with only ordinary tools. The WebSocket adapter forwards the response ID and checks that tool settings were acknowledged before a new response began, including when attaching to an existing call. When attaching with `call_id` in the connection settings or URL query, the SDK refuses even ordinary tool calls from a response whose start it missed. Wait for settings confirmation and start a new response on that connection. An outstanding tool configuration can cause a refusal. The SDK assigns each settings update an ID and preserves an explicit `event_id` on raw updates. Use a unique ID for each pending update. A rejected tracing update leaves the active tools available. If a tool configuration is rejected, submit a new configuration with `update_agent()` and wait for confirmation before starting a fresh response. If an error has no client event ID while settings are pending, reconnect to restore a reliable association between writes and acknowledgements. Start a fresh response with the current settings. Custom transports should send matching turn and call response IDs. Without an ID or an active turn the SDK has only the current dispatch context. Custom transports must discard delayed calls they cannot associate with a turn.
+
 A superseded lookup cannot initiate a new answer through the SDK's WebSocket transport. Custom transports own any response they defer after accepting an output. Earlier tool results may remain in shared conversation history. Start a separate session if the next agent must have no access to that history.
 
 ## Observe calls without taking control
@@ -118,7 +143,9 @@ Each `ToolAudit` receives a `ToolEvent` with a phase, agent name, tool name and 
 
 A start event indicates invocation. An end event can include a call whose error was converted to a tool result. Cancellation or a propagated error may leave a start without an end. An approval denial prevents invocation. Use the payment service's own records to establish whether money moved. A parent observer does not automatically subscribe to the internal calls of a nested agent.
 
-For every run you might save and restore, give agents stable, unique names. Route a saved run to the same agent graph and skill revision that created it. For agents that share a name, `RunState` checks the skill snapshot and the declared paths from the starting agent. Use distinct route names even for conditionally disabled siblings on those paths. Declare each target directly or with `handoff(target)`. When a custom handoff returns an agent outside the declared graph, the SDK refuses to save if name-based restoration could lose or substitute the active agent's components. The same requirement applies to an active parent whose tool invokes an agent with components. Give these parents distinct names so the SDK can verify the binding before saving. A changed body can invalidate a checkpoint even if agent order stays the same. `RunState` rejects ties that leave skill or observer ownership ambiguous. Finish saved runs on the original configuration. A completed read remains part of history unless filtered. A pending direct reader request cannot be resumed against a new catalog. The application supplies the callbacks again when rebuilding the agents.
+Enable `SkillLoader(diagnostics=True)` for metadata-only `skill_read` spans. The status distinguishes a request, a trusted selection, ambiguous or unknown names, denial, fetch, sharing an in-flight load, cache hit and the result length in characters. Disabling tracing disables those spans. Other tracing settings still govern ordinary tool and model payloads. Set `RunConfig(trace_include_sensitive_data=False)` when inspecting sensitive runs. To check delivery separately, match a call ID to the corresponding function output in `RunHooks.on_llm_start` after input filtering. Avoid logging the output. A model adapter can confirm the final input it received. A stopped run may have no next request.
+
+For every run you might save and restore, give agents stable, unique names. Route a saved run to the same agent graph and skill revision that created it. For agents that share a name, `RunState` checks the skill snapshot and the declared paths from the starting agent. Use distinct route names even for conditionally disabled siblings on those paths. Declare each target directly or with `handoff(target)`. When a custom handoff returns an agent outside the declared graph, the SDK refuses to save if name-based restoration could lose or substitute the active agent's components. The same requirement applies to an active parent whose tool invokes an agent with components. Give these parents distinct names so the SDK can verify the binding before saving. The checkpoint checks the entire catalog, including local documents, selected entries, resources and known suppliers. Editing even an unrelated document can invalidate a pending approval. Restore the original configuration or start a new decision. Preserve the original local file paths. Restore pre-change prototype checkpoints on their original worker version. `RunState` rejects ties that leave skill or observer ownership ambiguous. Finish saved runs on the original configuration. A completed read remains part of history unless filtered. A pending direct reader request cannot be resumed against a new catalog. The application supplies the callbacks again when rebuilding the agents.
 
 An approval covers the proposed call. Keep the approved effect in a trusted application record. Before writing, compare the current grant, amount, currency, destination and operation ID against that record. Request a fresh decision if the effect changed. Enforce idempotency at the service that performs the write, including retries of a saved run. See [the local refund example](returns_audit.py).
 
@@ -145,7 +172,18 @@ Use the sandbox `Skills` capability when the procedure needs files in the worksp
 
 ## Keep file access and execution separate
 
-A procedure may refer to a file such as `references/limits.txt`. In the [package example](package.py), the application selects a small set of files and takes an in-memory snapshot. Only the selected document includes its revision. The optional `read_skill_resource` function tool checks the revision against the active agent's documents. It looks up exact relative names in the snapshot. Model input never becomes a host file path. The revision identifies content and is not a permission grant. Treat every registered text file as visible to the model. Supply bytes for application-only assets. To continue a long file, pass the same revision and path with the returned `next_offset` until it is null.
+For an approved directory, set `resources=True` on `Skill.from_directory` or `Plugin.from_directory`. The same flag works on ZIP and Git imports and eager OpenAI imports. Keep the directory stable while loading. All files under `references/`, `assets/` and `scripts/` are snapshotted with the document. Review them before opting in. The model can request recognized UTF-8 text formats such as Markdown, plain text, JSON, SQL and Python source. It cannot execute a script by reading it.
+
+```python
+from agents.components import Plugin
+
+returns = Plugin.from_directory(root / "returns", resources=True)
+desk = Agent(name="Returns", plugins=[returns])
+```
+
+Only a package with readable text adds the shared `read_skill_resource` tool. It uses the package ID from the procedure and an exact relative path. Empty paths list up to eight readable entries. Read up to 4,096 characters at a time and continue with `next_offset`. A body-only catalog adds no resource tool. The application can retrieve bytes with `skill.resource_bytes("assets/card.bin")`. Keep confidential files outside the approved folders. For a deferred Markdown reader, supply preapproved files from the same revision with `store.defer(..., resources=files)`, where `files` maps relative paths to bytes. Deferred OpenAI imports support the body only.
+
+A procedure may refer to a file such as `references/limits.txt`. For a custom allowlist instead of the shared reader, see the [package example](package.py). There the application selects a small set of files and takes an in-memory snapshot. Only the selected document includes its revision. The optional `read_skill_resource` function tool checks the revision against the active agent's documents. It looks up exact relative names in the snapshot. Model input never becomes a host file path. The revision identifies content and is not a permission grant. Treat every registered text file as visible to the model. Supply bytes for application-only assets. To continue a long file, pass the same revision and path with the returned `next_offset` until it is null.
 
 Reading a script has no side effects. An application can register a separate operation when it trusts the exact program, its template, the requested inputs and the execution environment. The example runs one fixed SQL statement against a new in-memory database. A change to the package or batch size gives the operation a different tool name. The app also checks the grant at dispatch. These are application tools built on the SDK's normal approval mechanism. Registering a skill alone installs neither a filesystem reader nor a command runner.
 
@@ -161,7 +199,27 @@ Set `OPENAI_API_KEY` in your environment and run the example from the repository
 uv run python -m examples.components.standalone
 ```
 
-Replace `standalone` with `skill_sources`, `returns_audit`, `sandbox_bridge` or `package` to explore the other component combinations. Use `uv run pytest tests/components` for deterministic checks without a model.
+Change the module name to try another configuration. Model responses can vary. Use `uv run pytest tests/components` for deterministic checks without a model.
+
+### Did the agent use the skill?
+
+The same question can produce different tool choices. In [standalone.py](standalone.py), look for one of three outcomes.
+
+| Output | What happened | What to check next |
+| --- | --- | --- |
+| `Skill NOT LOADED` | The model answered with only the catalog entry available. | If this route must always apply the policy, select it in the app. |
+| `Skill LOADED on demand` | The model requested the policy and received it in a tool result on a later request. | Check which details the answer asks the customer to provide. |
+| `Skill LOADED by the app` | The first request already included the policy in the instructions. | Expect zero reader calls for this skill. |
+
+`ToolAudit` counts reader calls in this example. A call can fail, and a catalog lookup alone does not supply the procedure. The example also checks the model input with `call_model_input_filter` and returns it unchanged. Delivery does not prove the answer followed the procedure. Compare the answer with the short policy printed at the end. In production, keep private skill content out of logs and enforce any required approvals in application code.
+
+### What changes when you compose an agent?
+
+- [Observe a skill reader](tool_audit.py). Move the same skill into a plugin on a clone. Both agents keep the observer. It receives the call ID and phase when the model invokes the reader.
+- [Change the loader](skill_sources.py). The plugin and a direct skill both define `status`. Compare Full and Compact with the same audit callback. A refund question should lead to `returns:status` and its processing-time reference. The observer shows which tools ran. Check the procedure and the timing table separately. The app displays approved customer guidance directly from the package even when the model skips the lookup.
+- [Follow a refund](refund_workflow.py). The application supplies customer preferences, summarizes an earlier exchange and exposes document search and a deferred order lookup. The skill describes the procedure. One `ToolAudit` observes both the skill reader and the application functions. Remove `experimental` to disable the audit while keeping the skill and approval requirement.
+
+The combined workflow uses a Responses model with tool search. Only the simulated reviewer can approve the exact USD 30 refund for order R7. The in-memory ledger records the result. The model may stop before requesting approval. In production, use a durable transaction to prevent duplicate payments across processes.
 
 ### Create and use a temporary OpenAI skill
 
@@ -184,7 +242,7 @@ An agent consumes a prepared catalog. Your application decides which documents t
 | A private Git repository | Use an authenticated client or inject a resolver and archive reader. Keep the resulting commit SHA in your release record. |
 | An OpenAI skill | Use `await Skill.from_openai(client, skill_id)` with an application-owned `AsyncOpenAI` client. Omitting `version` selects the default version. Use `version="latest"` for the newest upload or a numeric version string to select a specific version. |
 
-ZIP readers accept a root document or a single enclosing directory. Set `subpath=` to select an exact directory in a larger archive. Limits apply to the entire package, including ignored entries. The readers allow up to 1,024 records, 16 MiB of archive bytes and 16 MiB of expanded data. Use stored or deflated regular files with unique, portable relative names. Readers reject links and never extract files, install hooks or grant script execution. Only the skill documents and supported plugin declarations affect the snapshot. The skill digest covers UTF-8 Markdown. The plugin digest covers the skill catalog and excludes client connections. Inspect `skipped` and review grants separately.
+ZIP readers accept a root document or a single enclosing directory. Set `subpath=` to select an exact directory in a larger archive. Limits apply to the entire package, including ignored entries. The readers allow up to 1,024 records, 16 MiB of archive bytes and 16 MiB of expanded data. Use stored or deflated regular files with unique, portable relative names. Readers reject links and never extract files, install hooks or grant script execution. Resource files are opt-in. Supply a stable repository-specific `origin=` on custom Git adapters and a supplier-specific `origin=` for ZIP bytes when identical bundles have different owners. A custom Git adapter without an origin gets a per-instance identity. GitHub-compatible adapters include the API base, repository and subpath. OpenAI imports include the configured account namespace and skill ID. Applications must verify the actual tenant, credentials, current grants and MCP endpoints independently. The skill digest covers UTF-8 Markdown. The plugin digest covers the skill catalog and excludes client connections. Inspect `skipped` and review grants separately.
 
 ### Read a public skill from GitHub
 
@@ -212,4 +270,8 @@ By default imports are eager. The application controls access to the resulting s
 
 Use `with store.activate():` around the entire run, including streamed consumption, Realtime session or checkpoint restoration. The synchronous authorization callback must check current application grants for each origin and revision, including cache hits. For OpenAI entries the origin includes an API and account hash and the skill ID. Keep one consistent authorization policy across a graph. Access failures stop catalog delivery. Use immutable revisions, unique origins and, for custom readers, an approved document digest when available. Concurrent reads share a fetch. A failed read can retry the pinned revision. Refresh by constructing a new snapshot.
 
-Workers restoring versioned catalogs need RunState schema 1.30, the same graph and an equivalent authorized index. Rebuild the store from trusted configuration and pass concrete versions on restore. Historical tool outputs can contain previously read documents. Protect saved history and start a new session when the audience changes. Revocation prevents new reads and cannot retract earlier disclosures.
+A revoked entry blocks the whole active catalog, including requests for a different skill. For a new run, filter a trusted index for the current principal, reload authorized entries and construct a fresh agent. Start a separate conversation when customers change. Never silently remove entries from a pending run because an alias could change owners.
+
+To load a collection, keep an application allowlist of immediate child names and call the existing directory factories in sorted order. Fail on duplicates and missing selections. An empty selection requires no directory access. Check required skill names in `plugin.skills`, required client objects in `plugin.servers` and omissions in `plugin.skipped`. Bind only the expected declaration keys to dedicated connected clients. A missing declaration may have no skipped entry.
+
+Workers restoring skill catalogs need RunState schema 1.30, the same graph and an equivalent authorized index. Rebuild the store from trusted configuration and pass concrete versions on restore. Historical tool outputs can contain previously read documents. Protect saved history and start a new session when the audience changes. Revocation prevents new reads and cannot retract earlier disclosures.

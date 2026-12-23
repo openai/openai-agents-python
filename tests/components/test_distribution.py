@@ -216,6 +216,13 @@ async def test_pinned_private_git_and_enterprise_base(tmp_path: Path) -> None:
         imported = await Plugin.from_git(source, ref="release", subpath="billing")
         assert imported == package
         assert "secret" not in repr(imported)
+        files["skills/status/references/rules.txt"] = "verified"
+        sparse = await Plugin.from_git(source, ref="release", subpath="billing")
+        with pytest.raises(KeyError):
+            sparse.skills[0].resource_bytes("references/rules.txt")
+        rich = await Plugin.from_git(source, ref="release", subpath="billing", resources=True)
+        assert rich.skills[0].resource_bytes("references/rules.txt") == b"verified"
+        del files["skills/status/references/rules.txt"]
         incomplete.extend(
             [
                 {"type": "tree", "path": "skills/empty", "sha": "5" * 40},
@@ -922,7 +929,11 @@ async def test_openai_example_cleanup(
         task = asyncio.create_task(run_demo(client, code="demo-code"))
         if cancel_at:
             await asyncio.wait_for(pending.wait(), timeout=5)
-            task.cancel()
+            task.cancel("initial")
+            if cancel_at == "create":
+                # Let the owner receive the first cancellation while the POST is still blocked.
+                await asyncio.sleep(0)
+                task.cancel("shutdown")
             release.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -942,3 +953,46 @@ async def test_openai_example_cleanup(
     output = capsys.readouterr()
     assert ("Deletion unconfirmed for temporary skill: skill_new" in output.err) is delete_fails
     assert "private diagnostic" not in output.err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["file", "zip", "plugin"])
+async def test_restore_after_local_policy_change(tmp_path: Path, kind: str) -> None:
+    writes = []
+
+    @tool(needs_approval=True)
+    def refund() -> str:
+        writes.append(30)
+        return "recorded"
+
+    model = ScriptedModel(
+        [
+            [function_call("read_skill", {"skill_name": "status"}, call_id="read")],
+            [function_call("refund", {}, call_id="write")],
+            [assistant_message("done")],
+        ]
+    )
+
+    def build(body: str) -> Agent[Any]:
+        base = Agent(name="Desk", tools=[refund], model=model)
+        if kind == "plugin":
+            return base.clone(
+                plugins=[Plugin.from_zip(bundle({**FILES, "skills/status/SKILL.md": body}))]
+            )
+        if kind == "zip":
+            return base.clone(skills=[Skill.from_zip(bundle({"SKILL.md": body}))])
+        path = tmp_path / "SKILL.md"
+        path.write_text(body)
+        return base.clone(skills=[Skill.from_file(path)])
+
+    paused = await Runner.run(build(BODY), "Refund $30")
+    saved = paused.to_state().to_json()
+    assert "Refund marker" in str(model.calls[1].input)
+    with pytest.raises(UserError, match="pinned"):
+        await RunState.from_json(build(BODY + " changed"), saved)
+    assert not writes
+    agent = build(BODY)
+    restored = await RunState.from_json(agent, saved)
+    restored.approve(restored.get_interruptions()[0])
+    await Runner.run(agent, restored)
+    assert writes == [30]

@@ -47,6 +47,8 @@ def resolve_components(
         observers.extend(contribution.observers)
     binding = None
     selection = None
+    if not skills and isinstance(loader, SkillLoader) and loader.selected_skills:
+        raise UserError("Cannot select a skill without a catalog.")
     if skills:
         selected = loader if loader is not None else SkillLoader()
         binding = selected.bind(skills)

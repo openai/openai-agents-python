@@ -479,12 +479,11 @@ def _agent_identity_signature(agent: Agent[Any]) -> str:
     }
 
     if binding := agent._component_plan.skills:
+        if binding.selected:
+            signature["selected_skills"] = [s._pin for s in binding.selected]
         signature["skill_tools"] = sorted(tool.name for tool in binding.tools)
         # Only the ordinal derived from this ordering is persisted, never the skill snapshot.
-        signature["skills"] = sorted(
-            (s.source, s.name, s.description, s.markdown, s.revision or "", s._binding or "")
-            for s in agent._all_skills()
-        )
+        signature["skills"] = sorted((s.source, s.name, s._pin) for s in agent._all_skills())
 
     default_manifest = getattr(agent, "default_manifest", None)
     if default_manifest is not None:

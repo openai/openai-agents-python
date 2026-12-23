@@ -216,6 +216,7 @@ class _RealtimeDispatchSnapshot:
     tools: tuple[Tool, ...]
     handoffs: tuple[Handoff[Any, RealtimeAgent[Any]], ...]
     settings: RealtimeSessionModelSettings | None = None
+    superseded: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -325,6 +326,7 @@ class RealtimeSession(RealtimeModelListener):
         self._active_output_response_generation: int | None = None
         self._active_output_response_id: str | None = None
         self._active_output_response_agent: RealtimeAgent[Any] | None = None
+        self._response_dispatch: _RealtimeDispatchSnapshot | None = None
         self._debounce_text_length = self._run_config.get("guardrails_settings", {}).get(
             "debounce_text_length", 100
         )
@@ -663,6 +665,7 @@ class RealtimeSession(RealtimeModelListener):
             # A later delta or end can arrive after settlement but before the start resumes.
             # Callbacks awaited by the sender must not wait behind its independent reader.
             agent = self._current_agent
+            origin = self._current_dispatch_snapshot
             async with nullcontext() if blocking else self._response_admission:
                 if event.type == "turn_ended" or self._closing or self._closed:
                     return None
@@ -686,6 +689,8 @@ class RealtimeSession(RealtimeModelListener):
                         return None
                     if committed is not None:
                         agent = committed.agent
+                        origin = committed
+                self._response_dispatch = origin
                 self._active_output_response_generation = generation
                 self._active_output_response_id = event.response_id
                 self._active_output_response_agent = agent
@@ -703,6 +708,8 @@ class RealtimeSession(RealtimeModelListener):
         if self._closing or self._closed:
             return
 
+        origin = self._response_dispatch
+        response_id = self._active_output_response_id
         if not await self._put_event(RealtimeRawModelEvent(data=event, info=self._event_info)):
             return
         if self._closing or self._closed:
@@ -736,6 +743,27 @@ class RealtimeSession(RealtimeModelListener):
         elif event.type == "function_call":
             if dispatch_snapshot is not None and dispatch_snapshot.agent is not agent_snapshot:
                 dispatch_snapshot = None
+            # Plain streams without turn events retain their original receipt semantics.
+            # Once turns are tracked, even a plain replacement must match the active response.
+            stale = origin is not None and origin is not dispatch_snapshot
+            if event.response_id is not None:
+                require_turn = bool(
+                    self._latest_output_response_generation
+                    or agent_snapshot._component_plan.skills
+                    or agent_snapshot.mcp_servers
+                    or agent_snapshot.plugins
+                )
+                if require_turn and event.response_id != response_id:
+                    stale = True
+                if isinstance(
+                    self._model, OpenAIRealtimeWebSocketModel
+                ) and not self._model._accepts_tool_response(
+                    event.response_id, require_turn=require_turn
+                ):
+                    stale = True
+            # Keep ordinary reservation, retry and completion semantics for a refused call.
+            if dispatch_snapshot is not None and stale:
+                dispatch_snapshot = dataclasses.replace(dispatch_snapshot, superseded=True)
             if self._async_tool_calls:
                 self._enqueue_tool_call_task(
                     event, agent_snapshot, dispatch_snapshot, update_order=update_order
@@ -947,6 +975,7 @@ class RealtimeSession(RealtimeModelListener):
                 self._active_output_response_generation = None
                 self._active_output_response_id = None
                 self._active_output_response_agent = None
+                self._response_dispatch = None
 
                 await self._put_event(
                     RealtimeAgentEndEvent(
@@ -1314,6 +1343,7 @@ class RealtimeSession(RealtimeModelListener):
             if not decision:
                 if self._closing or self._closed:
                     return False
+                pending_output.tool_end_event = None
                 event.output = "Skill lookup superseded by an agent update."
                 event.start_response = False
             elif isinstance(self._model, OpenAIRealtimeWebSocketModel):
@@ -1589,6 +1619,16 @@ class RealtimeSession(RealtimeModelListener):
                 return
 
             snapshot = await self._resolve_dispatch_snapshot(agent, dispatch_snapshot)
+            if snapshot.superseded:
+                await self._send_tool_output_completion(
+                    _PendingToolOutput(
+                        tool_call=event,
+                        output="Tool call superseded by an agent update.",
+                        start_response=False,
+                    )
+                )
+                mark_completed = True
+                return
             snapshot = await self._filter_enabled_dispatch_snapshot(snapshot)
             if self._closing or self._closed:
                 return
@@ -1705,7 +1745,7 @@ class RealtimeSession(RealtimeModelListener):
                         tool_call=event,
                         output=_serialize_tool_output(result),
                         skill_owner=dispatch_snapshot
-                        if agent._is_skill_reader(func_tool)
+                        if agent._is_skill_reader(func_tool) is True
                         else None,
                         start_response=True,
                         tool_end_event=RealtimeToolEnd(
@@ -2467,6 +2507,7 @@ class RealtimeSession(RealtimeModelListener):
         self._active_output_response_generation = None
         self._active_output_response_id = None
         self._active_output_response_agent = None
+        self._response_dispatch = None
         self._item_transcripts.clear()
         self._item_guardrail_run_counts.clear()
         self._pending_output_guardrails.clear()

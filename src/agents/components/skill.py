@@ -6,7 +6,7 @@ import hashlib
 import os
 import re
 import stat
-from dataclasses import KW_ONLY, dataclass, field
+from dataclasses import KW_ONLY, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,6 +17,7 @@ if TYPE_CHECKING:
 
 from .._skill_metadata import _parse_frontmatter
 from ..exceptions import UserError
+from .internal import skill_resources as resources_api
 from .internal.archive import read_zip
 
 __all__ = ["Skill"]
@@ -37,6 +38,10 @@ class Skill:
     source: str = "standalone"
 
     revision: str | None = field(default=None, repr=False)
+    manual_only: bool = False
+    """Exclude this skill from discovery until the application selects it explicitly."""
+    _origin: str = field(default="", repr=False, compare=False)
+    _files: resources_api.Files = field(default=(), repr=False)
     _binding: str | None = field(default=None, repr=False)
     _expected: str | None = field(default=None, repr=False)
 
@@ -46,6 +51,28 @@ class Skill:
         return (
             self._expected if self._binding else hashlib.sha256(self.markdown.encode()).hexdigest()
         )
+
+    @property
+    def _pin(self) -> str:
+        return resources_api.fingerprint(
+            self.source,
+            self.name,
+            self.description,
+            self.revision,
+            self.sha256,
+            self._binding,
+            self._origin,
+            self.manual_only,
+            [(p, hashlib.sha256(b).hexdigest()) for p, b in self._files],
+        )
+
+    def resource_bytes(self, path: str) -> bytes:
+        """Return a snapshotted file, including binary templates, to the application."""
+        if self._binding:
+            from .internal.skill_loading import check_access
+
+            check_access(self)
+        return dict(self._files)[path]
 
     def __post_init__(self) -> None:
         for key in ("name", "source"):
@@ -65,9 +92,14 @@ class Skill:
                 raise UserError("Skills require a nonempty description and Markdown document.")
 
     @classmethod
-    def from_directory(cls, directory: str | Path, *, source: str = "standalone") -> Skill:
+    def from_directory(
+        cls, directory: str | Path, *, source: str = "standalone", resources: bool = False
+    ) -> Skill:
         """Read SKILL.md once from an application-selected, trusted directory."""
-        return cls.from_file(Path(directory) / "SKILL.md", source=source)
+        skill = cls.from_file(Path(directory) / "SKILL.md", source=source)
+        if resources:
+            return replace(skill, _files=resources_api.local_files(Path(directory)))
+        return skill
 
     @classmethod
     def from_file(cls, path: str | Path, *, source: str = "standalone") -> Skill:
@@ -82,7 +114,10 @@ class Skill:
 
         with open(path, encoding="utf-8", newline="", opener=open_file) as stream:
             markdown = stream.read()
-        return cls.from_markdown(markdown, source=source)
+        return replace(
+            cls.from_markdown(markdown, source=source),
+            _origin=resources_api.fingerprint("file", str(path.resolve())),
+        )
 
     @classmethod
     def from_zip(
@@ -93,22 +128,36 @@ class Skill:
         subpath: str | None = None,
         expected_sha256: str | None = None,
         revision: str | None = None,
+        resources: bool = False,
+        origin: str = "",
     ) -> Skill:
-        """Load only SKILL.md. The optional digest covers the original ZIP bytes."""
+        """Load SKILL.md and optional resources. The digest covers the original ZIP bytes."""
         files = read_zip(data, marker="SKILL.md", subpath=subpath, expected_sha256=expected_sha256)
         try:
             markdown = files["SKILL.md"].decode()
         except UnicodeDecodeError:
             markdown = ""
-        return cls.from_markdown(markdown, source=source, revision=revision)
+        return replace(
+            cls.from_markdown(markdown, source=source, revision=revision),
+            _origin=resources_api.fingerprint("zip", origin, subpath),
+            _files=resources_api.snapshot(files) if resources else (),
+        )
 
     @classmethod
     async def from_git(
-        cls, git: GitSource, *, ref: str, subpath: str = "", source: str = "standalone"
+        cls,
+        git: GitSource,
+        *,
+        ref: str,
+        subpath: str = "",
+        source: str = "standalone",
+        resources: bool = False,
     ) -> Skill:
         """Resolve a ref once and import one pinned skill."""
-        sha, data = await git.archive(ref, subpath=subpath)
-        return cls.from_zip(data, source=source, revision=sha)
+        sha, data = await git.archive(ref, subpath=subpath, resources=resources)
+        return cls.from_zip(
+            data, source=source, revision=sha, resources=resources, origin=git._identity(subpath)
+        )
 
     @classmethod
     async def from_openai(
@@ -119,11 +168,14 @@ class Skill:
         version: str = "default",
         source: str = "standalone",
         store: SkillStore | None = None,
+        resources: bool = False,
     ) -> Skill:
         """Import the default version unless specified. A store defers the pinned ZIP download."""
         from .internal.openai_source import import_skill
 
-        return await import_skill(client, skill_id, version=version, source=source, store=store)
+        return await import_skill(
+            client, skill_id, version=version, source=source, store=store, resources=resources
+        )
 
     @classmethod
     def from_markdown(

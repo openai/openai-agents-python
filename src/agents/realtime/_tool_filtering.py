@@ -52,7 +52,7 @@ async def apply_settings_overrides(
     settings.update(overrides)
     if "instructions" in overrides:
         settings["instructions"] = (
-            agent._component_plan.append_instructions(overrides["instructions"]) or ""
+            await agent._component_plan.append_instructions(overrides["instructions"]) or ""
         )
     if "tools" in overrides:
         tools = await filter_enabled_tools(overrides.get("tools") or [], context, agent)

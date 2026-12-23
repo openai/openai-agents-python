@@ -9,25 +9,31 @@ from agents.experimental.components import ToolAudit
 from agents.sandbox import SandboxAgent
 from agents.sandbox.capabilities import Shell
 from agents.testing import scripted_sandbox_session
+from examples.components.tool_audit import log_event, report_skill_read
 
 
 async def main() -> None:
+    policy = Skill.from_directory(Path(__file__).parent / "returns/skills/policy")
     desk = SandboxAgent(
         name="Default",
         instructions="Handle returns using the supplied policy. No workspace access is needed.",
-        skills=[Skill.from_directory(Path(__file__).parent / "returns/skills/policy")],
-        experimental={"components": [ToolAudit(emit=print)]},
+        skills=[policy],
+        experimental={"components": [ToolAudit(emit=log_event)]},
     )
+    print("The same return policy is available with three simulated workspace configurations.")
+    print('Customer asks "Can I return my order?"')
     for agent in (
         desk,
         desk.clone(name="Shell only", capabilities=[Shell()]),
         desk.clone(name="Empty", capabilities=[]),
     ):
-        print(agent.name, [cap.type for cap in agent.capabilities])
+        capabilities = ", ".join(cap.type for cap in agent.capabilities) or "none"
+        print(f"\n{agent.name} configuration - workspace capabilities: {capabilities}")
         # Only the sandbox is simulated. Each agent sends real model requests.
         config = RunConfig(sandbox={"session": scripted_sandbox_session()}, tracing_disabled=True)
         result = await Runner.run(agent, "Can I return my order?", run_config=config)
-        print(result.final_output)
+        report_skill_read(result, policy)
+        print(f"  Model answer - {result.final_output}")
 
 
 if __name__ == "__main__":

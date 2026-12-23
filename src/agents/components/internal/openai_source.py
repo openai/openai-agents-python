@@ -24,7 +24,13 @@ async def import_skill(
     version: str = "default",
     source: str = "standalone",
     store: SkillStore | None = None,
+    resources: bool = False,
 ) -> Skill:
+    if store is not None and resources:
+        raise UserError(
+            "Import OpenAI resources eagerly or supply pinned files to SkillStore.defer."
+        )
+
     # Scope IDs to the configured API and account without retaining credentials on the agent.
     def account() -> tuple[str, str | None, str | None]:
         return str(client.base_url), client.organization, client.project
@@ -52,7 +58,7 @@ async def import_skill(
     if metadata is None:
         raise UserError("Could not resolve the requested skill version.")
 
-    async def fetch(pinned: str) -> str:
+    async def package(pinned: str) -> Skill:
         if account() != pinned_account:
             raise ValueError
         async with client.skills.versions.content.with_streaming_response.retrieve(
@@ -61,7 +67,12 @@ async def import_skill(
             data = await read_bounded(response.iter_bytes())
         if account() != pinned_account:
             raise ValueError
-        return Skill.from_zip(data).markdown
+        return Skill.from_zip(
+            data, source=source, revision=pinned, origin=origin, resources=resources
+        )
+
+    async def fetch(pinned: str) -> str:
+        return (await package(pinned)).markdown
 
     if store is not None:
         return store.defer(
@@ -73,7 +84,7 @@ async def import_skill(
             source=source,
         )
     try:
-        skill = Skill.from_markdown(await fetch(version), source=source, revision=version)
+        skill = await package(version)
         if (skill.name, skill.description) == (metadata.name, metadata.description):
             return skill
     except Exception:

@@ -25,7 +25,7 @@ def validate_sha(value: str) -> str:
 
 
 def github_readers(
-    client: httpx2.AsyncClient, repo: str
+    client: httpx2.AsyncClient, repo: str, *, resources: bool = False
 ) -> tuple[Callable[[str], Awaitable[str]], Callable[[str, str], Awaitable[bytes]]]:
     if (
         client.base_url.scheme != "https"
@@ -92,7 +92,10 @@ def github_readers(
                     continue
                 if row["type"] != "blob" or row["mode"] not in ("100644", "100755"):
                     raise ValueError
-                if not re.fullmatch(
+                include_file = resources and re.fullmatch(
+                    r"(?:skills/[^/]+/)?(?:references|assets|scripts)/.+", name
+                )
+                if not include_file and not re.fullmatch(
                     r"(skills|SKILL\.md|plugin\.json|mcp\.json|hooks\.json|skills/[^/]+/SKILL\.md)",
                     name,
                 ):

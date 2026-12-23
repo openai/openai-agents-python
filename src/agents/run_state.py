@@ -4759,7 +4759,7 @@ def _skill_pin(
     *,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
 ) -> str | None:
-    # Even an unversioned skill edit can change a same-name approval owner's ordinal.
+    # Bind every policy, including local documents. Duplicate owners also need route identity.
     counts = Counter(agent.name for agent in agents.values())
     names = {
         agent.name
@@ -4774,12 +4774,7 @@ def _skill_pin(
             UserError,
         )
     # Opaque bindings distinguish tenants without serializing principals or fetch functions.
-    snapshots = sorted(
-        (key, s.source, s.name, s.description, s.revision, s._binding or "", s.sha256 or "")
-        for key, agent in agents.items()
-        for s in agent._all_skills()
-        if s.revision or key in owners
-    )
+    snapshots = sorted((key, s._pin) for key, agent in agents.items() for s in agent._all_skills())
     packages = sorted(
         (key, plugin.name, plugin.revision, plugin.sha256)
         for key, agent in agents.items()
@@ -4788,7 +4783,12 @@ def _skill_pin(
     )
     if not snapshots and not packages:
         return None
-    payload = [snapshots, packages, routes] if routes else [snapshots, packages]
+    choices = sorted(
+        (key, [s._pin for s in binding.selected])
+        for key, agent in agents.items()
+        if (binding := agent._component_plan.skills) and binding.selected
+    )
+    payload = [snapshots, packages, routes, choices]
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 

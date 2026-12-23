@@ -11,9 +11,11 @@ from agents import UserError
 from agents.components import Plugin, Skill
 from agents.decorators import tool
 from agents.realtime import RealtimeAgent, RealtimeRunner
+from agents.realtime.model import RealtimeModelConfig, RealtimeModelListener
 from agents.realtime.model_events import RealtimeModelToolCallEvent
 from agents.realtime.model_inputs import (
     RealtimeModelSendEvent,
+    RealtimeModelSendRawMessage,
     RealtimeModelSendSessionUpdate,
     RealtimeModelSendToolOutput,
 )
@@ -430,3 +432,406 @@ async def test_queued_reader_preserves_guardrail_recovery(
             assert messages == ["Check a different order"]
         else:
             assert len(messages) == 1 and messages[0].startswith("guardrail triggered:")
+
+
+@pytest.mark.parametrize("handoff", [True, False])
+async def test_late_call_never_uses_new_catalog(handoff: bool) -> None:
+    from agents.components.sources import SkillStore
+    from agents.realtime.model_events import RealtimeModelTurnStartedEvent
+
+    reads = []
+
+    async def fetch(version: str) -> str:
+        reads.append(version)
+        return "---\nname: status\ndescription: Shipping\n---\nnew-marker"
+
+    store = SkillStore(tenant="test", principal="user", authorize=lambda *_: True)
+    shipping = store.defer(
+        name="status", description="Shipping", origin="dispatch", revision="v1", fetch=fetch
+    )
+    target = RealtimeAgent(name="Shipping", skills=[shipping])
+    source = RealtimeAgent(name="Returns", skills=[REFUND], handoffs=[target])
+    model = ScriptedRealtimeModel(strict=False)
+    runner = RealtimeRunner(source, model=model, config={"async_tool_calls": False})
+    with store.activate():
+        async with await runner.run() as session:
+            await model.emit(RealtimeModelTurnStartedEvent(response_id="returns"))
+            if handoff:
+                await model.emit(
+                    RealtimeModelToolCallEvent(
+                        name="transfer_to_shipping", call_id="move", arguments="{}"
+                    )
+                )
+            else:
+                await session.update_agent(target)
+            await model.emit(read("late"))
+            assert reads == []
+            stale = model.sent_events[-1]
+            assert isinstance(stale, RealtimeModelSendToolOutput)
+            assert not stale.start_response and "marker" not in stale.output
+            await model.emit(RealtimeModelTurnStartedEvent(response_id="shipping"))
+            await model.emit(read("fresh"))
+            assert reads == ["v1"]
+            fresh = model.sent_events[-1]
+            assert isinstance(fresh, RealtimeModelSendToolOutput)
+            assert fresh.start_response and "new-marker" in fresh.output
+
+
+async def test_late_mcp_call_has_no_replacement_backend() -> None:
+    from agents.realtime.model_events import RealtimeModelTurnStartedEvent
+    from tests.mcp.helpers import FakeMCPServer
+
+    first, second = FakeMCPServer(), FakeMCPServer()
+    for server in (first, second):
+        server.add_tool("lookup", {"type": "object"})
+    source = RealtimeAgent(name="Returns", mcp_servers=[first])
+    target = RealtimeAgent(name="Shipping", mcp_servers=[second])
+    model = ScriptedRealtimeModel(strict=False)
+    runner = RealtimeRunner(source, model=model, config={"async_tool_calls": False})
+    async with await runner.run() as session:
+        await model.emit(RealtimeModelTurnStartedEvent(response_id="one"))
+        await session.update_agent(target)
+        await model.emit(RealtimeModelToolCallEvent(name="lookup", arguments="{}", call_id="stale"))
+        assert not first.tool_calls and not second.tool_calls
+        await model.emit(RealtimeModelTurnStartedEvent(response_id="two"))
+        await model.emit(
+            RealtimeModelToolCallEvent(name="lookup", arguments="{}", call_id="current")
+        )
+        assert second.tool_calls == ["lookup"]
+
+
+async def test_ended_response_cannot_reach_a_plain_replacement() -> None:
+    from agents.realtime.model_events import (
+        RealtimeModelTurnEndedEvent,
+        RealtimeModelTurnStartedEvent,
+    )
+    from tests.mcp.helpers import FakeMCPServer
+
+    first = FakeMCPServer()
+    first.add_tool("lookup", {"type": "object"})
+    calls = []
+
+    @tool
+    def lookup() -> str:
+        calls.append("local")
+        return "new"
+
+    model = ScriptedRealtimeModel(strict=False)
+    source = RealtimeAgent(name="Returns", mcp_servers=[first])
+    runner = RealtimeRunner(source, model=model, config={"async_tool_calls": False})
+    async with await runner.run() as session:
+        await model.emit(RealtimeModelTurnStartedEvent(response_id="one"))
+        await session.update_agent(RealtimeAgent(name="Shipping", tools=[lookup]))
+        await model.emit(RealtimeModelTurnEndedEvent(response_id="one"))
+        late = RealtimeModelToolCallEvent(
+            name="lookup", arguments="{}", call_id="stale", response_id="one"
+        )
+        await model.emit(late)
+        stale = model.sent_events[-1]
+        assert isinstance(stale, RealtimeModelSendToolOutput)
+        assert not calls and not first.tool_calls and not stale.start_response
+        await model.emit(RealtimeModelTurnStartedEvent(response_id="two"))
+        await model.emit(late)
+        await model.emit(
+            RealtimeModelToolCallEvent(
+                name="lookup", arguments="{}", call_id="fresh", response_id="two"
+            )
+        )
+        assert calls == ["local"]
+
+
+async def test_transport_rejects_an_unacknowledged_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exercise provider conversion, response ownership and actual outgoing frame selection.
+    model = OpenAIRealtimeWebSocketModel()
+    socket = AsyncMock()
+
+    async def connect(options: Any) -> None:
+        monkeypatch.setattr(model, "_websocket", socket)
+        await model._update_session_config(options["initial_model_settings"])
+
+    async def frame(kind: str, **fields: Any) -> None:
+        await model._handle_ws_event({"type": kind, "event_id": kind, **fields})
+
+    async def call(response: str, identifier: str) -> str:
+        await frame(
+            "response.output_item.done",
+            response_id=response,
+            output_index=0,
+            item={
+                "type": "function_call",
+                "status": "completed",
+                "id": "item_" + identifier,
+                "name": "read_skill",
+                "call_id": identifier,
+                "arguments": read(identifier).arguments,
+            },
+        )
+        payload = json.loads(socket.send.await_args_list[-1].args[0])
+        assert payload["item"]["call_id"] == identifier
+        return str(payload["item"]["output"])
+
+    monkeypatch.setattr(model, "connect", connect)
+    source = RealtimeAgent(name="Returns", skills=[REFUND])
+    runner = RealtimeRunner(source, model=model, config={"async_tool_calls": False})
+    async with await runner.run() as session:
+        await frame("response.created", response={"id": "attached"})
+        await frame("session.updated", session={"type": "realtime"})
+        assert "marker" not in await call("attached", "initial")
+        await frame("response.done", response={"id": "attached"})
+        await frame("response.created", response={"id": "r1"})
+        await session.update_agent(RealtimeAgent(name="Shipping", plugins=[DELIVERY]))
+        assert "marker" not in await call("r1", "late")
+        await frame("response.done", response={"id": "r1"})
+        await frame("response.created", response={"id": "r2"})
+        await frame("session.updated", session={"type": "realtime"})
+        assert "marker" not in await call("r2", "early")
+        await frame("response.done", response={"id": "r2"})
+        await frame("response.created", response={"id": "r3"})
+        assert "marker" not in await call("r1", "wrong")
+        assert "new-marker" in await call("r3", "fresh")
+        await frame("response.done", response={"id": "r3"})
+        await asyncio.gather(*model._response_create_tasks)
+        assert (
+            sum(
+                json.loads(c.args[0])["type"] == "response.create"
+                for c in socket.send.await_args_list
+            )
+            == 1
+        )
+
+
+async def test_tracing_update_does_not_supersede_the_initial_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Only a socket double can interleave the initial tool and tracing acknowledgements.
+    from agents.tracing import get_trace_provider
+
+    model = OpenAIRealtimeWebSocketModel()
+    socket = AsyncMock()
+    monkeypatch.setattr(get_trace_provider(), "is_disabled", lambda: False)
+    calls = []
+
+    @tool
+    def lookup() -> str:
+        calls.append("lookup")
+        return "ok"
+
+    async def frame(kind: str, **fields: Any) -> None:
+        await model._handle_ws_event({"type": kind, "event_id": kind, **fields})
+
+    monkeypatch.setattr(model, "_create_websocket_connection", AsyncMock(return_value=socket))
+    runner = RealtimeRunner(
+        RealtimeAgent(name="Desk", tools=[lookup]), model=model, config={"async_tool_calls": False}
+    )
+    async with await runner.run(model_config={"api_key": "synthetic-key"}) as session:
+        await session.send_message("check")
+        await frame("session.created", session={"type": "realtime", "model": "gpt-realtime"})
+        writes = [json.loads(c.args[0]) for c in socket.send.await_args_list]
+        assert "tracing" in writes[-1]["session"]
+        await frame("session.updated", session={"type": "realtime"})
+        await frame("response.created", response={"id": "first"})
+        await frame("session.updated", session={"type": "realtime"})
+        await frame(
+            "response.output_item.done",
+            response_id="first",
+            output_index=0,
+            item={
+                "type": "function_call",
+                "status": "completed",
+                "name": "lookup",
+                "id": "lookup-item",
+                "call_id": "call",
+                "arguments": "{}",
+            },
+        )
+        await frame("response.done", response={"id": "first"})
+        await asyncio.gather(*model._response_create_tasks)
+        assert calls == ["lookup"]
+
+
+@pytest.mark.parametrize(
+    "rejected",
+    ["catalog", "tracing", "replacement", "unrelated", "unidentified", "listener", "raw"],
+)
+async def test_settings_errors_do_not_confirm_another_write(
+    monkeypatch: pytest.MonkeyPatch, rejected: str
+) -> None:
+    # A socket double exposes the client IDs and the independent server acknowledgement IDs.
+    from agents.tracing import get_trace_provider
+
+    model = OpenAIRealtimeWebSocketModel()
+    socket = AsyncMock()
+    monkeypatch.setattr(get_trace_provider(), "is_disabled", lambda: False)
+    monkeypatch.setattr(model, "_create_websocket_connection", AsyncMock(return_value=socket))
+
+    async def frame(kind: str, **fields: Any) -> None:
+        await model._handle_ws_event({"type": kind, "event_id": "server", **fields})
+
+    def updates() -> list[str]:
+        frames = [json.loads(c.args[0]) for c in socket.send.await_args_list]
+        return [w["event_id"] for w in frames if w["type"] == "session.update"]
+
+    async def settle(identifier: str | None, *, fail: bool = False) -> None:
+        if fail:
+            await frame(
+                "error",
+                error={
+                    "type": "invalid_request_error",
+                    "message": "Rejected",
+                    "event_id": identifier,
+                },
+            )
+        else:
+            await frame("session.updated", session={"type": "realtime"})
+
+    async def call(name: str) -> str:
+        await frame("response.created", response={"id": name})
+        await frame(
+            "response.output_item.done",
+            response_id=name,
+            output_index=0,
+            item={
+                "type": "function_call",
+                "status": "completed",
+                "id": "item_" + name,
+                "name": "read_skill",
+                "call_id": "call_" + name,
+                "arguments": read(name).arguments,
+            },
+        )
+        item = json.loads(socket.send.await_args_list[-1].args[0])["item"]
+        assert item["call_id"] == "call_" + name
+        await frame("response.done", response={"id": name})
+        await asyncio.gather(*model._response_create_tasks)
+        return str(item["output"])
+
+    source = RealtimeAgent(name="Returns", skills=[REFUND])
+    target = RealtimeAgent(name="Shipping", plugins=[DELIVERY])
+    runner = RealtimeRunner(source, model=model, config={"async_tool_calls": False})
+    config: RealtimeModelConfig = {"api_key": "synthetic-key", "call_id": "synthetic-call"}
+    async with await runner.run(model_config=config) as session:
+        await frame("session.created", session={"type": "realtime", "model": "gpt-realtime"})
+        catalog, tracing = updates()
+        assert catalog and tracing and catalog != tracing
+        if rejected == "raw":
+            raw = RealtimeModelSendRawMessage(
+                message={
+                    "type": "session.update",
+                    "other_data": {
+                        "session": {"type": "realtime", "instructions": "Be brief."},
+                        "event_id": "client-7",
+                    },
+                }
+            )
+            await model.send_event(raw)
+            assert updates() == [catalog, tracing, "client-7"]
+            with pytest.raises(UserError, match="event_id"):
+                await model.send_event(raw)
+            assert updates() == [catalog, tracing, "client-7"]
+        if rejected == "unrelated":
+            await settle("other-request", fail=True)
+        if rejected == "listener":
+
+            class Listener(RealtimeModelListener):
+                async def on_event(self, event: Any) -> None:
+                    if event.type == "raw_server_event" and event.data["type"] == "error":
+                        raise RuntimeError("Observer failed")
+
+            model.add_listener(Listener())
+            # The native socket reader reports a listener error and continues with the next frame.
+            with pytest.raises(RuntimeError, match="Observer failed"):
+                await settle(catalog, fail=True)
+        else:
+            await settle(
+                None if rejected == "unidentified" else catalog,
+                fail=rejected in ("catalog", "unidentified"),
+            )
+        await settle(tracing, fail=rejected == "tracing")
+        if rejected == "raw":
+            await settle("client-7", fail=True)
+        assert ("old-marker" in await call("first")) == (
+            rejected not in ("catalog", "unidentified", "listener")
+        )
+        await session.update_agent(target)
+        await settle(updates()[-1], fail=rejected == "replacement")
+        assert ("new-marker" in await call("next")) == (
+            rejected not in ("replacement", "unidentified")
+        )
+        if rejected == "replacement":
+            await session.update_agent(target)
+            await settle(updates()[-1])
+            assert "new-marker" in await call("retry")
+        assert len(set(updates())) == len(updates())
+    if rejected == "unidentified":
+        async with await runner.run(model_config=config):
+            await settle(updates()[-1])
+            assert "old-marker" in await call("reconnected")
+
+
+@pytest.mark.parametrize("connection", ["listener", "sip", "url"])
+async def test_missing_turn_does_not_enable_plain_replacement(
+    monkeypatch: pytest.MonkeyPatch, connection: str
+) -> None:
+    # Only the native wire can miss a turn start at attachment or during raw event delivery.
+    model = OpenAIRealtimeSIPModel() if connection == "sip" else OpenAIRealtimeWebSocketModel()
+    socket = AsyncMock()
+    monkeypatch.setattr(model, "_create_websocket_connection", AsyncMock(return_value=socket))
+    calls: list[str] = []
+
+    @tool
+    def read_skill(skill_name: str) -> str:
+        calls.append(skill_name)
+        return "replacement"
+
+    class Listener(RealtimeModelListener):
+        async def on_event(self, event: Any) -> None:
+            if event.type == "raw_server_event" and event.data["type"] == "response.created":
+                raise RuntimeError("Observer failed")
+
+    async def frame(kind: str, **fields: Any) -> None:
+        await model._handle_ws_event({"type": kind, "event_id": kind, **fields})
+
+    async def call(response: str) -> None:
+        await frame(
+            "response.output_item.done",
+            response_id=response,
+            output_index=0,
+            item={
+                "type": "function_call",
+                "status": "completed",
+                "id": "item_" + response,
+                "name": "read_skill",
+                "call_id": response,
+                "arguments": read(response).arguments,
+            },
+        )
+        await frame("response.done", response={"id": response})
+        await asyncio.gather(*model._response_create_tasks)
+
+    source = RealtimeAgent(name="Returns", skills=[REFUND])
+    runner = RealtimeRunner(source, model=model, config={"async_tool_calls": False})
+    config: RealtimeModelConfig = {"api_key": "synthetic-key"}
+    if connection == "sip":
+        config["call_id"] = "existing-call"
+    elif connection == "url":
+        config["url"] = "wss://api.openai.com/v1/realtime?call_id=existing-call"
+    async with await runner.run(model_config=config) as session:
+        await frame("session.updated", session={"type": "realtime"})
+        if connection == "listener":
+            listener = Listener()
+            model.add_listener(listener)
+            with pytest.raises(RuntimeError, match="Observer failed"):
+                await frame("response.created", response={"id": "old"})
+            model.remove_listener(listener)
+        await session.update_agent(RealtimeAgent(name="Next", tools=[read_skill]))
+        await frame("session.updated", session={"type": "realtime"})
+        await call("old")
+        await call("old")
+        assert calls == []
+        assert not any(
+            json.loads(c.args[0])["type"] == "response.create" for c in socket.send.await_args_list
+        )
+        assert "superseded" in json.loads(socket.send.await_args_list[-1].args[0])["item"]["output"]
+        await frame("response.created", response={"id": "new"})
+        await call("new")
+        assert calls == ["status"]

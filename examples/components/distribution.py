@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 
-from agents import Agent, RunConfig, Runner
+from agents import Agent, RunConfig, Runner, ToolCallOutputItem
 from agents.components.sources import SkillStore
 
 
@@ -17,9 +17,13 @@ async def main() -> None:
     # The application maps approved revisions to fixed content outside the agent.
     snapshots = {"v1": Path(__file__).parent / "shipping/skills/status/SKILL.md"}
 
+    document: str | None = None
+
     async def fetch(revision: str) -> str:
-        print(f"Reading shipping procedure {revision}")
-        return await asyncio.to_thread(snapshots[revision].read_text, encoding="utf-8")
+        nonlocal document
+        print(f"  The model requested the shipping procedure. Loading {revision} from disk.")
+        document = await asyncio.to_thread(snapshots[revision].read_text, encoding="utf-8")
+        return document
 
     shipping = store.defer(
         name="status",
@@ -29,11 +33,23 @@ async def main() -> None:
         fetch=fetch,
     )
     agent = Agent(name="Desk", skills=[shipping])
+    print("The catalog has a shipping entry. Its instructions have not been loaded yet.")
+    print('Customer asks "Where is my replacement order?"')
     with store.activate():
         result = await Runner.run(
             agent, "Where is my replacement order?", run_config=RunConfig(tracing_disabled=True)
         )
-        print(result.final_output)
+
+    if document is None:
+        print("Skill NOT LOADED - the shipping document stayed on disk.")
+    elif any(
+        isinstance(item, ToolCallOutputItem) and item.output == document
+        for item in result.new_items
+    ):
+        print("Skill LOADED - read_skill returned the shipping procedure from v1.")
+    else:
+        print("The app fetched the document, but the reader did not return it.")
+    print(f"Model answer - {result.final_output}")
 
 
 if __name__ == "__main__":

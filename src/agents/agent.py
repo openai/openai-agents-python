@@ -707,7 +707,11 @@ class Agent(AgentBase, Generic[TContext]):
             )
 
         super().__post_init__()
-        if self._component_plan.skills and self.tool_use_behavior == "stop_on_first_tool":
+        if (
+            self._component_plan.skills
+            and self._component_plan.skills.tools
+            and self.tool_use_behavior == "stop_on_first_tool"
+        ):
             warnings.warn(
                 "With stop_on_first_tool, a skill list or procedure may become the final answer "
                 "before the model can use it. Use run_llm_again to apply the skill or "
@@ -1349,7 +1353,7 @@ class Agent(AgentBase, Generic[TContext]):
         if self._component_plan.sandbox_tools is not None:
             # The sandbox places the listing before its capability and workspace sections.
             return prompt
-        return self._component_plan.append_instructions(prompt)
+        return await self._component_plan.append_instructions(prompt)
 
     async def _resolve_instructions(self, run_context: RunContextWrapper[TContext]) -> str | None:
         if isinstance(self.instructions, str):

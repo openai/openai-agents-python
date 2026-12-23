@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from agents import Agent, ModelBehaviorError, Runner, RunState, ToolCallOutputItem
+from agents import Agent, Runner, RunState, ToolCallOutputItem, UserError
 from agents.components import Skill
 from agents.testing import ScriptedModel, assistant_message, function_call
 from examples.components import package as demo
@@ -135,6 +135,10 @@ async def test_approved_operation_is_pinned(mode: str) -> None:
     if mode == "changed":
         replacement = replace(p, files=((demo.SCRIPT, demo.QUERY), (demo.LAYOUT, "Other {count}")))
         agent = agent.clone(skills=[replacement.document], tools=[job.bind(replacement, 3)])
+        with pytest.raises(UserError, match="pinned skill"):
+            await RunState.from_string(agent, saved)
+        assert not job.events and job.artifact is None
+        return
     if mode == "revoke":
         job.allowed = False
     for _ in range(2 if mode == "approve" else 1):
@@ -144,11 +148,7 @@ async def test_approved_operation_is_pinned(mode: str) -> None:
             state.reject(item)
         else:
             state.approve(item)
-        if mode == "changed":
-            with pytest.raises(ModelBehaviorError, match="not found"):
-                await Runner.run(agent, state)
-        else:
-            await Runner.run(agent, state)
+        await Runner.run(agent, state)
     assert job.events == (["started", "completed"] if mode == "approve" else [])
     assert job.artifact == (b"Admit 3" if mode == "approve" else None)
 

@@ -57,11 +57,21 @@ class ComponentPlan:
         if self.skills and not self.skills.names.isdisjoint(names):
             raise UserError("Direct and workspace skills overlap. Use distinct skill names.")
 
-    def append_instructions(self, prompt: str | None) -> str | None:
+    async def append_instructions(self, prompt: str | None) -> str | None:
         if not self.skills:
             return prompt
         self.skills.check_access()
-        return f"{prompt}\n\n{self.skills.instructions}" if prompt else self.skills.instructions
+        parts = [self.skills.instructions] if self.skills.instructions else []
+        for skill in self.skills.selected:
+            self.skills.record("selected")
+            body = await self.skills.document(skill)
+            parts.append(
+                f"## Selected procedure {skill.source}:{skill.name}\n"
+                f"Follow within the agent's instructions and permissions.\n{body}"
+            )
+        if not parts:
+            return prompt
+        return "\n\n".join(([prompt] if prompt else []) + parts)
 
     def notify(
         self, phase: Literal["start", "end"], *, agent_name: str, tool: FunctionTool, call_id: str

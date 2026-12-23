@@ -52,6 +52,16 @@ class SkillLoader(contributions.AgentComponent):
     """Configure discovery for all standalone and packaged skills on this agent."""
 
     catalog: Literal["full", "compact"] = "full"
+    _: KW_ONLY
+    selected_skills: Sequence[str] = ()
+    """Trusted choices to include in this agent's instructions. Clone for a single run."""
+    diagnostics: bool = False
+    """Emit payload-free skill_read spans when tracing is enabled."""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.selected_skills, (str, bytes)):
+            raise TypeError("selected_skills must be a sequence of skill IDs.")
+        object.__setattr__(self, "selected_skills", tuple(self.selected_skills))
 
     def configure(self) -> contributions.Contributions:
         if self.catalog not in ("full", "compact"):
@@ -59,4 +69,9 @@ class SkillLoader(contributions.AgentComponent):
         return contributions.Contributions(loader=self)
 
     def bind(self, skills: Sequence[Skill]) -> SkillBinding:
-        return bind_skills(skills, compact=self.catalog == "compact")
+        return bind_skills(
+            skills,
+            compact=self.catalog == "compact",
+            selected_skills=self.selected_skills,
+            diagnostics=self.diagnostics,
+        )

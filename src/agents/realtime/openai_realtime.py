@@ -8,9 +8,11 @@ import json
 import math
 import os
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal, TypeAlias, cast
+from urllib.parse import parse_qs
 
 import pydantic
 import websockets
@@ -608,6 +610,11 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         self._tracing_config: RealtimeModelTracingConfig | Literal["auto"] | None = None
         self._playback_tracker: RealtimePlaybackTracker | None = None
         self._created_session: OpenAISessionCreateRequest | None = None
+        # Only errors echo the client event ID. Successes settle writes in socket order.
+        self._pending_settings: dict[str, None] | None = {}
+        self._catalog_event_id: str | None = None
+        self._confirmed_response_id: str | None = None
+        self._allow_turnless_tools = False
         self._server_event_type_adapter = get_server_event_type_adapter()
         self._call_id: str | None = None
         self._transport_config: TransportConfig | None = transport_config
@@ -664,6 +671,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             else:
                 url = options.get("url", f"wss://api.openai.com/v1/realtime?model={self.model}")
 
+            # Check for URL-only attachments without caching the full endpoint.
+            attached = bool(call_id) or "call_id" in parse_qs(
+                url.partition("#")[0].partition("?")[2]
+            )
             headers: dict[str, str] = {}
             if options.get("headers") is not None:
                 # For customizing request headers
@@ -682,6 +693,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             )
             if model_name:
                 self._model_before_override = previous_model
+            # A fresh socket can deliver plain calls without turns. An attached call may already
+            # have an active response whose tools were configured before this connection existed.
+            self._allow_turnless_tools = not attached
             self._close_requested = False
             try:
                 self._websocket_task = asyncio.create_task(self._listen_for_messages())
@@ -876,11 +890,25 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             return await self._send_user_input(event, send_if=send_if)
         return await super().send_event_if(event, send_if)
 
+    def _accepts_tool_response(self, response_id: str, *, require_turn: bool) -> bool:
+        if self._pending_settings is None or self._catalog_event_id is None:
+            return False
+        if not require_turn:
+            return self._allow_turnless_tools
+        return self._confirmed_response_id == response_id
+
     async def _send_raw_message(self, event: OpenAIRealtimeClientEvent) -> None:
         """Send a raw message to the model."""
         assert self._websocket is not None, "Not connected"
+        if isinstance(event, OpenAISessionUpdateEvent):
+            if event.event_id is None:
+                event = event.model_copy(update={"event_id": uuid.uuid4().hex})
+            elif self._pending_settings is not None and event.event_id in self._pending_settings:
+                # Two pending writes with the same ID would share a single acknowledgement.
+                raise UserError("A session.update with this event_id is already pending.")
         payload = event.model_dump_json(exclude_unset=True)
         if isinstance(event, OpenAISessionUpdateEvent):
+            assert event.event_id is not None
             # The socket can write the frame before its flow-control wait completes.
             for scope in reversed(_DELIVERY_SCOPES.get()):
                 if scope.model is self and scope.connect_check is not None:
@@ -889,6 +917,11 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                 if scope.model is self and scope.update is not None:
                     scope.update_unsent = False
                     break
+            if self._pending_settings is not None:
+                self._pending_settings[event.event_id] = None
+            if "tools" in event.session.model_fields_set:
+                self._catalog_event_id = event.event_id
+                self._confirmed_response_id = None
         await self._websocket.send(payload)
 
     async def _send_raw_message_if(
@@ -1315,7 +1348,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             )
         )
 
-    async def _handle_output_item(self, item: ConversationItem) -> None:
+    async def _handle_output_item(
+        self, item: ConversationItem, *, response_id: str | None = None
+    ) -> None:
         """Handle response output item events (function calls and messages)."""
         if item.type == "function_call" and item.status == "completed":
             tool_call = RealtimeToolCallItem(
@@ -1337,6 +1372,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                     name=item.name or "",
                     arguments=item.arguments or "",
                     id=item.id or "",
+                    response_id=response_id,
                 )
             )
         elif item.type == "message":
@@ -1422,6 +1458,10 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         self._audio_state_tracker = ModelAudioTracker()
         self._current_item_id = None
         self._created_session = None
+        self._pending_settings = {}
+        self._catalog_event_id = None
+        self._confirmed_response_id = None
+        self._allow_turnless_tools = False
         if self._playback_tracker is not None:
             self._playback_tracker.on_interrupted()
 
@@ -1457,8 +1497,32 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         message = (getattr(error, "message", None) or "").lower()
         return code == "bad_response_create" or "response.create" in message
 
+    def _settle_settings(self, outcome: AllRealtimeServerEvents | None) -> None:
+        pending = self._pending_settings
+        if not pending:
+            return
+        if outcome is not None and outcome.type == "session.updated":
+            del pending[next(iter(pending))]
+            return
+        failed = outcome.error.event_id if outcome is not None and outcome.type == "error" else None
+        if failed is None:
+            # Without attribution only a fresh connection can establish the acknowledgement order.
+            self._pending_settings = None
+            self._confirmed_response_id = None
+        elif failed in pending:
+            del pending[failed]
+            if failed == self._catalog_event_id:
+                self._catalog_event_id = None
+                self._confirmed_response_id = None
+
     async def _handle_ws_event(self, event: dict[str, Any]):
-        await self._emit_event(RealtimeModelRawServerEvent(data=event))
+        raw = RealtimeModelRawServerEvent(data=event)
+        # Record settings and response boundaries before a fallible listener can interrupt delivery.
+        kind = _server_event_type(event)
+        settings_outcome = kind in ("session.updated", "error")
+        control_event = settings_outcome or kind in ("response.created", "response.done")
+        if not control_event:
+            await self._emit_event(raw)
         # The public interface defined on this Agents SDK side (e.g., RealtimeMessageItem)
         # must be the same even after the GA migration, so this part does the conversion
         if isinstance(event, dict) and event.get("type") in (
@@ -1513,19 +1577,42 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             parsed: AllRealtimeServerEvents = self._server_event_type_adapter.validate_python(
                 validation_event
             )
-        except pydantic.ValidationError as e:
-            _log_server_event_validation_failure(event)
-            await self._emit_event(RealtimeModelErrorEvent(error=e))
-            return
         except Exception as e:
+            if settings_outcome:
+                self._settle_settings(None)
+            if control_event:
+                await self._emit_event(raw)
             _log_server_event_validation_failure(event)
-            event_type = str(_server_event_type(event))
-            exception_event = RealtimeModelExceptionEvent(
-                exception=e,
-                context=f"Failed to validate server event: {event_type}",
-            )
-            await self._emit_event(exception_event)
+            if isinstance(e, pydantic.ValidationError):
+                await self._emit_event(RealtimeModelErrorEvent(error=e))
+            else:
+                event_type = str(_server_event_type(event))
+                exception_event = RealtimeModelExceptionEvent(
+                    exception=e,
+                    context=f"Failed to validate server event: {event_type}",
+                )
+                await self._emit_event(exception_event)
             return
+
+        if settings_outcome:
+            self._settle_settings(parsed)
+        elif parsed.type == "response.created":
+            self._allow_turnless_tools = False
+            pending = self._pending_settings
+            catalog = self._catalog_event_id
+            # A later acknowledgement cannot change the catalog of this response.
+            confirmed = pending is not None and catalog is not None and catalog not in pending
+            self._confirmed_response_id = parsed.response.id if confirmed else None
+            await self._mark_response_created(parsed.response.id)
+        elif parsed.type == "response.done":
+            response_id = getattr(parsed.response, "id", None)
+            if response_id is None or response_id == self._confirmed_response_id:
+                self._confirmed_response_id = None
+            if response_id is not None:
+                self._interrupted_audio_response_ids.discard(response_id)
+            await self._mark_response_done(response_id)
+        if control_event:
+            await self._emit_event(raw)
 
         if parsed.type == "response.output_audio.delta":
             await self._handle_audio_delta(parsed)
@@ -1609,13 +1696,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                 if not automatic_response_cancellation_enabled:
                     await self._cancel_response()
         elif parsed.type == "response.created":
-            await self._mark_response_created(parsed.response.id)
             await self._emit_event(RealtimeModelTurnStartedEvent(response_id=parsed.response.id))
         elif parsed.type == "response.done":
             response_id = getattr(parsed.response, "id", None)
-            if response_id is not None:
-                self._interrupted_audio_response_ids.discard(response_id)
-            await self._mark_response_done(response_id)
             if parsed.response.usage is not None:
                 await self._emit_event(
                     _ConversionHelper.convert_response_usage(parsed.response.usage)
@@ -1687,7 +1770,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             parsed.type == "response.output_item.added"
             or parsed.type == "response.output_item.done"
         ):
-            await self._handle_output_item(parsed.item)
+            await self._handle_output_item(parsed.item, response_id=parsed.response_id)
         elif parsed.type == "input_audio_buffer.timeout_triggered":
             await self._emit_event(
                 RealtimeModelInputAudioTimeoutTriggeredEvent(

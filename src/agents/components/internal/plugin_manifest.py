@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import re
 import stat
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from ...exceptions import UserError
 from ..skill import Skill
+from . import skill_resources
 
 SCHEMA = "https://agent-plugins.org/schemas/1.1.0/"
 _METADATA = {
@@ -100,7 +102,9 @@ def _validate_entry(skill: Skill, directory: str) -> None:
         raise ValueError
 
 
-def load_directory_skills(path: Path, *, source: str, skipped: list[str]) -> tuple[Skill, ...]:
+def load_directory_skills(
+    path: Path, *, source: str, skipped: list[str], resources: bool
+) -> tuple[Skill, ...]:
     try:
         if not stat.S_ISDIR(path.lstat().st_mode) or path.resolve() != path:
             raise ValueError
@@ -115,7 +119,7 @@ def load_directory_skills(path: Path, *, source: str, skipped: list[str]) -> tup
         try:
             if not stat.S_ISDIR(entry.lstat().st_mode) or entry.resolve() != entry:
                 raise ValueError
-            skill = Skill.from_directory(entry, source=source)
+            skill = Skill.from_directory(entry, source=source, resources=resources)
             _validate_entry(skill, entry.name)
             skills.append(skill)
         except _INVALID:
@@ -124,7 +128,13 @@ def load_directory_skills(path: Path, *, source: str, skipped: list[str]) -> tup
 
 
 def load_archive_skills(
-    files: dict[str, bytes], *, name: str, revision: str | None, skipped: list[str]
+    files: dict[str, bytes],
+    *,
+    name: str,
+    revision: str | None,
+    skipped: list[str],
+    resources: bool,
+    origin: str,
 ) -> tuple[Skill, ...]:
     if "skills" in files:
         skipped.append("Invalid skills directory.")
@@ -136,7 +146,10 @@ def load_archive_skills(
             body = files.get(f"skills/{directory}/SKILL.md", b"")
             skill = Skill.from_markdown(body.decode(), source=name, revision=revision)
             _validate_entry(skill, directory)
-            skills.append(skill)
+            attachments = (
+                skill_resources.snapshot(files, prefix=f"skills/{directory}/") if resources else ()
+            )
+            skills.append(replace(skill, _files=attachments, _origin=origin))
         except _INVALID:
             skipped.append(f"Invalid skill: {directory}")
     return tuple(skills)

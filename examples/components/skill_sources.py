@@ -1,37 +1,69 @@
-"""Switch discovery modes without changing the sources or their names."""
+"""Compare discovery modes for a plugin and a direct skill with the same name."""
 
 import asyncio
+import json
 from pathlib import Path
 
 from agents import Agent, RunConfig, Runner, ToolCallOutputItem
 from agents.components import Plugin, Skill
-from agents.experimental.components import SkillLoader
+from agents.experimental.components import SkillLoader, ToolAudit
+from examples.components.tool_audit import log_event
 
 
 async def main() -> None:
     root = Path(__file__).parent
-    returns = Plugin.from_directory(root / "returns")
+    returns = Plugin.from_directory(root / "returns", resources=True)
     if returns.skipped:
         raise ValueError(returns.skipped)
-    agent = Agent(
+    shipping = Skill.from_directory(root / "shipping/skills/status", source="shipping")
+    audit = ToolAudit(emit=log_event)
+    full = Agent(
         name="Support",
         plugins=[returns],
-        skills=[Skill.from_directory(root / "shipping/skills/status", source="shipping")],
+        skills=[shipping],
+        experimental={"components": [audit]},
     )
-    compact = agent.clone(experimental={"components": [SkillLoader(catalog="compact")]})
-    for mode, variant in (("Full", agent), ("Compact", compact)):
+    # Replacing the settings replaces the component list, so include the observer again.
+    compact = full.clone(experimental={"components": [SkillLoader(catalog="compact"), audit]})
+    question = "My refund for order R7 was issued to my card. How long should it take?"
+    print(f'Customer asks "{question}"')
+    print("Two skills share the name status. One tracks shipments and the other tracks refunds.")
+    status = next(skill for skill in returns.skills if skill.name == "status")
+    timing = status.resource_bytes("references/timing.md").decode()
+    for agent, heading in (
+        (full, "Full catalog - names and descriptions are visible immediately"),
+        (compact, "Compact catalog - the model can request descriptions with list_skills"),
+    ):
+        print(f"\n{heading}")
         result = await Runner.run(
-            variant,
-            "My refund was issued last Friday. Where is it?",
+            agent,
+            question,
             run_config=RunConfig(tracing_disabled=True),
         )
-        print(mode)
-        for item in result.new_items:
-            if isinstance(item, ToolCallOutputItem):
-                for skill in (*variant.skills, *returns.skills):
-                    if item.output == skill.markdown:
-                        print(f"Read {skill.source}:{skill.name}")
-        print(result.final_output)
+        documents = [
+            item.output
+            for item in result.new_items
+            if isinstance(item, ToolCallOutputItem) and isinstance(item.output, str)
+        ]
+        sources = [
+            f"{skill.source}:{skill.name}"
+            for skill in (shipping, *returns.skills)
+            if any(text.startswith(skill.markdown) for text in documents)
+        ]
+        if sources:
+            print("  Skill LOADED -", ", ".join(sources))
+        else:
+            print("  Skill NOT LOADED - no procedure was returned.")
+        # The approved table fits in a single JSON tool result. A listing alone is insufficient.
+        if any(json.dumps(timing, ensure_ascii=False) in text for text in documents):
+            print("  Reference LOADED - the reader returned the store's refund times.")
+        else:
+            print("  Reference MISSING - do not quote this estimate to the customer.")
+        print(f"  Model answer - {result.final_output}")
+
+    # The app can always display the approved wording directly from the trusted package.
+    print("\nCustomer guidance from the store's reference")
+    print(timing.strip())
 
 
 if __name__ == "__main__":

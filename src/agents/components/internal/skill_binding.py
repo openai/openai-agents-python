@@ -8,7 +8,9 @@ from dataclasses import dataclass
 
 from ...exceptions import UserError
 from ...tool import FunctionTool, function_tool
+from ...tracing import custom_span
 from ..skill import Skill
+from . import skill_resources
 from .skill_instructions import render_catalog
 from .skill_loading import check_access, read_skill_body
 
@@ -19,43 +21,99 @@ class SkillBinding:
     tools: tuple[FunctionTool, ...]
     names: frozenset[str]
     deferred: tuple[Skill, ...]
+    selected: tuple[Skill, ...] = ()
+    diagnostics: bool = False
+
+    def record(self, status: str, *, size: int | None = None) -> None:
+        if self.diagnostics:
+            with custom_span("skill_read", data={"status": status, "characters": size}):
+                pass
 
     def check_access(self) -> None:
-        for skill in self.deferred:
-            check_access(skill)
+        try:
+            for skill in self.deferred:
+                check_access(skill)
+        except UserError:
+            self.record("denied")
+            raise
+
+    async def document(self, skill: Skill) -> str:
+        self.check_access()
+        if skill._binding:
+            entry = check_access(skill)
+            self.record(
+                "cache_hit" if entry.body is not None else "join" if entry.pending else "fetch"
+            )
+            try:
+                body = await read_skill_body(skill)
+            except UserError as error:
+                self.record("denied" if str(error) == "Skill access denied." else "unavailable")
+                raise
+            self.check_access()
+        else:
+            body = skill.markdown
+        self.record("result", size=len(body))
+        if _readable(skill):
+            return f"{body}\n\nUse read_skill_resource for linked files. Package ID: {skill._pin}"
+        return body
 
 
-def bind_skills(skills: Sequence[Skill], *, compact: bool) -> SkillBinding:
-    """Build the listing and readers over exactly the same snapshot."""
+def _readable(skill: Skill) -> bool:
+    return any(skill_resources.text(path, data) is not None for path, data in skill._files)
+
+
+def bind_skills(
+    skills: Sequence[Skill],
+    *,
+    compact: bool,
+    selected_skills: Sequence[str] = (),
+    diagnostics: bool = False,
+) -> SkillBinding:
+    """Bind the listing, explicit choices and readers to the same snapshot."""
     counts = Counter(skill.name for skill in skills)
-    catalog: dict[str, Skill] = {}
+    aliases: dict[str, Skill] = {}
     for skill in skills:
-        key = skill.name if counts[skill.name] == 1 else f"{skill.source}:{skill.name}"
-        if key in catalog:
+        qualified = f"{skill.source}:{skill.name}"
+        if qualified in aliases:
             raise UserError(
                 "Duplicate skill identity. Set distinct source labels for same-name skills."
             )
-        catalog[key] = skill
+        aliases[qualified] = skill
+        if counts[skill.name] == 1:
+            aliases[skill.name] = skill
 
-    instructions, listing = render_catalog(catalog, compact=compact)
+    selected: list[Skill] = []
+    for name in selected_skills:
+        if name not in aliases:
+            raise UserError("Unknown or ambiguous selected skill. Use a qualified source:name.")
+        if aliases[name] not in selected:
+            selected.append(aliases[name])
+
+    catalog = {
+        (s.name if counts[s.name] == 1 else f"{s.source}:{s.name}"): s
+        for s in skills
+        if not s.manual_only and s not in selected
+    }
+    active = [*catalog.values(), *selected]
+    instructions, listing = render_catalog(catalog, compact=compact) if catalog else ("", "")
 
     @function_tool
     async def read_skill(skill_name: str) -> str:
         """Return the Markdown procedure for an exact name in the direct skill catalog."""
+        binding.record("request")
         binding.check_access()
         skill = catalog.get(skill_name)
         if skill is None:
             choices = sorted(key for key, item in catalog.items() if item.name == skill_name)
             if choices:
+                binding.record("ambiguous")
                 return "Ambiguous skill. Choose one of: " + ", ".join(choices)
+            binding.record("unknown")
             return "Unknown skill. Choose a name from the direct skill catalog."
-        # TODO: Scope reference reads to their source and authorize scripts separately.
-        if skill._binding:
-            return await read_skill_body(skill)
-        return skill.markdown
+        return await binding.document(skill)
 
-    tools = [read_skill]
-    if compact:
+    tools = [read_skill] if catalog else []
+    if compact and catalog:
 
         @function_tool
         async def list_skills() -> str:
@@ -65,10 +123,32 @@ def bind_skills(skills: Sequence[Skill], *, compact: bool) -> SkillBinding:
 
         tools.append(list_skills)
 
+    packages = {s._pin: s for s in active if _readable(s)}
+    if packages:
+
+        @function_tool
+        async def read_skill_resource(package_id: str, path: str, offset: int = 0) -> str:
+            """Read package text using the ID from the procedure. Never executes files.
+
+            Pass a relative path or an empty path to list files. Resume with next_offset.
+            """
+            binding.check_access()
+            package = packages.get(package_id)
+            if package is None:
+                return "Unknown package. Read the current procedure first."
+            if package._binding:
+                await read_skill_body(package)
+                binding.check_access()
+            return skill_resources.page(package._files, path, offset)
+
+        tools.append(read_skill_resource)
+
     binding = SkillBinding(
         instructions=instructions,
         tools=tuple(tools),
         names=frozenset(counts) | frozenset(catalog),
-        deferred=tuple(s for s in skills if s._binding),
+        deferred=tuple(s for s in active if s._binding),
+        selected=tuple(selected),
+        diagnostics=diagnostics,
     )
     return binding

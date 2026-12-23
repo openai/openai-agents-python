@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from .._config_coercion import coerce_dataclass_config
 from ..exceptions import UserError
-from .internal import plugin_manifest
+from .internal import plugin_manifest, skill_resources
 from .internal.archive import read_zip
 from .internal.plugin_mcp import bind_servers
 from .skill import Skill
@@ -57,7 +57,15 @@ class Plugin:
         skills = []
         for item in self.skills:
             skill = coerce_dataclass_config(item, Skill, parameter_name="plugin.skills[]")
-            skills.append(skill if skill.source == self.name else replace(skill, source=self.name))
+            skills.append(
+                skill
+                if skill.source == self.name
+                else replace(
+                    skill,
+                    source=self.name,
+                    _origin=skill_resources.fingerprint(skill.source, skill._origin),
+                )
+            )
         object.__setattr__(self, "skills", tuple(skills))
         object.__setattr__(self, "servers", tuple(self.servers))
         object.__setattr__(self, "skipped", tuple(self.skipped))
@@ -71,10 +79,18 @@ class Plugin:
         subpath: str = "",
         servers: Mapping[str, MCPServerStreamableHttp] | None = None,
         alias: str | None = None,
+        resources: bool = False,
     ) -> Plugin:
         """Import the selected package at a concrete Git commit."""
-        sha, data = await git.archive(ref, subpath=subpath)
-        return cls.from_zip(data, servers=servers, alias=alias, revision=sha)
+        sha, data = await git.archive(ref, subpath=subpath, resources=resources)
+        return cls.from_zip(
+            data,
+            servers=servers,
+            alias=alias,
+            revision=sha,
+            resources=resources,
+            origin=git._identity(subpath),
+        )
 
     @classmethod
     def from_zip(
@@ -85,7 +101,9 @@ class Plugin:
         expected_sha256: str | None = None,
         servers: Mapping[str, MCPServerStreamableHttp] | None = None,
         alias: str | None = None,
+        resources: bool = False,
         revision: str | None = None,
+        origin: str = "",
     ) -> Plugin:
         """Inspect an in-memory bundle. The optional digest covers the original ZIP bytes."""
         files = read_zip(
@@ -93,11 +111,17 @@ class Plugin:
         )
         skipped: list[str] = []
         name = plugin_manifest.manifest_name(files["plugin.json"], skipped=skipped)
+        supplier = skill_resources.fingerprint("plugin", name, origin, subpath)
         if alias is not None:
             name = alias
         entries = {key.partition("/")[0] for key in files}
         skills = plugin_manifest.load_archive_skills(
-            files, name=name, revision=revision, skipped=skipped
+            files,
+            name=name,
+            revision=revision,
+            skipped=skipped,
+            resources=resources,
+            origin=supplier,
         )
         bound = (
             bind_servers(files.get("mcp.json", b""), servers=servers or {}, skipped=skipped)
@@ -115,6 +139,7 @@ class Plugin:
         *,
         servers: Mapping[str, MCPServerStreamableHttp] | None = None,
         alias: str | None = None,
+        resources: bool = False,
     ) -> Plugin:
         """Inspect a trusted, stable local directory. Never connect or run package commands.
 
@@ -123,11 +148,10 @@ class Plugin:
         """
         root = Path(directory).resolve()
         skipped: list[str] = []
-        name = plugin_manifest.manifest_name(root / "plugin.json", skipped=skipped)
-        if alias is not None:
-            name = alias
+        declared = plugin_manifest.manifest_name(root / "plugin.json", skipped=skipped)
+        name = alias if alias is not None else declared
         skills = plugin_manifest.load_directory_skills(
-            root / "skills", source=name, skipped=skipped
+            root / "skills", source=declared, skipped=skipped, resources=resources
         )
         bound = bind_servers(root / "mcp.json", servers=servers or {}, skipped=skipped)
         # TODO: Support hooks only after defining permissions and lifecycle for every hook phase.

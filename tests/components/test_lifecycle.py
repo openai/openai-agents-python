@@ -219,10 +219,8 @@ async def test_pending_app_call_cannot_be_redirected_to_a_new_skill_reader() -> 
     replacement = base.clone(
         tools=[], skills=[Skill("policy", description="Help", markdown="new-source")]
     )
-    state = await RunState.from_string(replacement, paused.to_state().to_string())
-    state.approve(state.get_interruptions()[0])
-    with pytest.raises(UserError, match="pending direct skill"):
-        await Runner.run(replacement, state)
+    with pytest.raises(UserError, match="pinned skill"):
+        await RunState.from_string(replacement, paused.to_state().to_string())
     assert len(model.calls) == 1
 
 

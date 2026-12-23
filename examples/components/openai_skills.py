@@ -47,9 +47,15 @@ async def temporary_skill(client: AsyncOpenAI, *, name: str, document: str) -> A
         if created is None:
             # Collect the original POST response so cancellation cannot discard the cleanup ID.
             try:
-                created = await upload
+                while not upload.done():
+                    try:
+                        await asyncio.shield(upload)
+                    except asyncio.CancelledError:
+                        # A second cancellation must not cancel the outstanding POST.
+                        continue
+                created = upload.result()
                 print("Created temporary skill:", created.id, flush=True)
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 print(
                     "Upload unconfirmed. Check the project for a temporary skill.", file=sys.stderr
                 )
@@ -98,10 +104,11 @@ For North Pier, reply with just the dispatch code {code}.
             raise RuntimeError("The agent did not read the uploaded skill.")
         if result.final_output.strip() != code:
             raise RuntimeError("The agent did not return the expected dispatch code.")
-        print("Verified read_skill and dispatch code:", code)
+        print(f"The agent read the skill and returned the expected North Pier code {code}.")
 
 
 async def main() -> None:
+    print("Only the temporary skill contains the dispatch code. The agent must read it to answer.")
     async with AsyncOpenAI(max_retries=0, timeout=60) as client:
         await run_demo(
             client,

@@ -5,13 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from ..exceptions import UserError
-from .internal import skill_loading
+from .internal import skill_loading, skill_resources
 from .internal.archive import path_parts
 from .internal.git_source import github_readers, validate_sha
 from .skill import Skill
@@ -33,14 +34,28 @@ class GitSource:
     resolve: Callable[[str], Awaitable[str]]
     fetch: Callable[[str, str], Awaitable[bytes]]
 
-    async def archive(self, ref: str, *, subpath: str = "") -> tuple[str, bytes]:
+    origin: str = field(default_factory=lambda: uuid4().hex)
+    """Set a stable, repository-specific key to restore across custom adapter instances."""
+    _fetch_resources: Callable[[str, str], Awaitable[bytes]] | None = None
+
+    def _identity(self, subpath: str) -> str:
+        return skill_resources.fingerprint("git", self.origin, subpath)
+
+    async def archive(
+        self, ref: str, *, subpath: str = "", resources: bool = False
+    ) -> tuple[str, bytes]:
         if subpath:
             path_parts(subpath)
         try:
             sha = validate_sha(await self.resolve(ref))
             if re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", ref) and sha != ref.lower():
                 raise ValueError
-            return sha, await self.fetch(sha, subpath)
+            fetch = (
+                self._fetch_resources
+                if resources and self._fetch_resources is not None
+                else self.fetch
+            )
+            return sha, await fetch(sha, subpath)
         except Exception:
             pass
         raise UserError("Could not fetch the pinned Git package.")
@@ -49,7 +64,13 @@ class GitSource:
     def github(cls, client: httpx2.AsyncClient, repo: str) -> GitSource:
         """Use a dedicated authenticated REST client with an HTTPS base URL, including GHES."""
         resolve, fetch = github_readers(client, repo)
-        return cls(resolve=resolve, fetch=fetch)
+        _, package = github_readers(client, repo, resources=True)
+        return cls(
+            resolve=resolve,
+            fetch=fetch,
+            origin=skill_resources.fingerprint(str(client.base_url), repo),
+            _fetch_resources=package,
+        )
 
 
 class SkillStore:
@@ -90,6 +111,7 @@ class SkillStore:
         fetch: Callable[[str], Awaitable[str]],
         source: str = "standalone",
         expected_sha256: str | None = None,
+        resources: Mapping[str, bytes] | None = None,
     ) -> Skill:
         """Register metadata and a pinned UTF-8 Markdown reader, without fetching a body."""
         if not origin or not revision:
@@ -107,6 +129,7 @@ class SkillStore:
             source=source,
             revision=revision,
             _binding=key,
+            _files=skill_resources.snapshot(resources or {}),
             _expected=expected_sha256,
         )
         if key in self._entries:

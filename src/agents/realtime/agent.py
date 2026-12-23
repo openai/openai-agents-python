@@ -152,4 +152,4 @@ class RealtimeAgent(AgentBase, Generic[TContext]):
                     "Instructions must be a string or a function, got %s", self.instructions
                 )
 
-        return self._component_plan.append_instructions(prompt)
+        return await self._component_plan.append_instructions(prompt)

@@ -11,10 +11,11 @@ from contextlib import closing
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from agents import Agent, FunctionTool, RunConfig, Runner
+from agents import Agent, FunctionTool, RunConfig, Runner, ToolCallOutputItem
 from agents.components import Skill
 from agents.decorators import tool
 from agents.tool_context import ToolContext
+from examples.components.tool_audit import report_skill_read
 
 SCRIPT = "scripts/render.sql"
 LAYOUT = "assets/badge.txt"
@@ -198,16 +199,39 @@ async def main() -> None:
         tools=[*resource_tools(package), renderer],
     )
     config = RunConfig(tracing_disabled=True)
+    print("The agent can read the badge template. Rendering three badges needs approval.")
     result = await Runner.run(agent, "Create a batch of three event badges.", run_config=config)
     if result.interruptions:
         state = result.to_state()
         for request in state.get_interruptions():
             if request.tool_name == renderer.name:
+                print("The simulated reviewer approved the local badge renderer.")
                 state.approve(request)
             else:
                 state.reject(request)
         result = await Runner.run(agent, state, run_config=config)
-    print(result.final_output, job.events, job.artifact)
+    report_skill_read(result, package.document)
+    # The demo's short batch rules fit on one page. Check that the model requested them.
+    rules = package.read("references/limits.txt", 0)
+    if any(
+        isinstance(item, ToolCallOutputItem) and item.output == rules for item in result.new_items
+    ):
+        print("The reader returned the batch limit before the run finished.")
+    else:
+        print(
+            "The reader did not return the batch limit. The app only authorized a batch of three."
+        )
+    if job.artifact is not None:
+        print(f'Generated badge.txt in memory - "{job.artifact.decode()}"')
+    elif job.events:
+        print(f"Renderer stopped - {job.events[-1]}. No badge was created.")
+    else:
+        print("The renderer did not run.")
+    print(
+        "Still waiting for approval."
+        if result.interruptions
+        else f"Model answer - {result.final_output}"
+    )
 
 
 if __name__ == "__main__":

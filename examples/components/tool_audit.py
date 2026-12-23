@@ -1,0 +1,54 @@
+"""Observe the same procedure as a direct skill and as part of a plugin."""
+
+import asyncio
+from pathlib import Path
+
+from agents import Agent, RunConfig, Runner, RunResult, ToolCallOutputItem
+from agents.components import Plugin, Skill
+from agents.experimental.components import ToolAudit, ToolEvent
+
+
+def log_event(event: ToolEvent) -> None:
+    action = "Started" if event.phase == "start" else "Finished"
+    print(f"  {action} {event.tool_name} (call ...{event.call_id[-6:]})")
+
+
+def report_skill_read(result: RunResult, skill: Skill) -> None:
+    """Check for the exact document returned by these single-skill examples."""
+    if any(
+        isinstance(item, ToolCallOutputItem) and item.output == skill.markdown
+        for item in result.new_items
+    ):
+        print(f"  Skill LOADED - read_skill returned the full {skill.name} procedure.")
+    else:
+        print(f"  Skill NOT LOADED - no tool returned the {skill.name} procedure.")
+
+
+async def main() -> None:
+    policy = Skill.from_directory(Path(__file__).parent / "returns/skills/policy")
+    direct = Agent(
+        name="Direct",
+        skills=[policy],
+        experimental={"components": [ToolAudit(emit=log_event)]},
+    )
+    # The clone keeps the observer. Only the source of the procedure changes.
+    packaged = direct.clone(
+        name="Packaged", skills=[], plugins=[Plugin("returns", skills=(policy,))]
+    )
+
+    question = "Can I return an unworn jacket delivered yesterday?"
+    print(f'Customer asks "{question}"')
+    print("Matching call IDs pair the start and end of each tool invocation.")
+    for agent, source in ((direct, "a direct skill"), (packaged, "the returns plugin")):
+        print(f"\nPolicy available from {source}")
+        result = await Runner.run(
+            agent,
+            question,
+            run_config=RunConfig(tracing_disabled=True),
+        )
+        report_skill_read(result, policy)
+        print(f"  Model answer - {result.final_output}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

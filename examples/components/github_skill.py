@@ -24,7 +24,8 @@ async def main() -> None:
             ref=REVISION,
             subpath="skills/.curated/define-goal",
         )
-    print("Imported skill:", skill.name, skill.revision)
+    print(f"The app imported {skill.name} from openai/skills at commit {REVISION[:12]}.")
+    print("The agent can read the procedure and draft a goal. It cannot change any files.")
 
     # Only the Markdown reader is available. The agent cannot create or update goals.
     agent = Agent(
@@ -44,7 +45,8 @@ async def main() -> None:
         for item in result.new_items
     ):
         raise RuntimeError("The agent did not read the imported skill.")
-    print(result.final_output)
+    print(f"Skill LOADED - read_skill returned {skill.name} to the agent.")
+    print(f"\nDraft goal - {result.final_output}")
 
 
 if __name__ == "__main__":

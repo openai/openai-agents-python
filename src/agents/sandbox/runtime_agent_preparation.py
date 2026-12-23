@@ -219,7 +219,7 @@ def build_sandbox_instructions(
                 agent=public_agent,
             )
         plan = public_agent._component_plan
-        additional = plan.append_instructions(additional)
+        additional = await plan.append_instructions(additional)
         if additional:
             parts.append(_instruction_section("Agent instructions", additional))
 

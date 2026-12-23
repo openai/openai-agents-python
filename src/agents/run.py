@@ -675,9 +675,6 @@ class AgentRunner:
             failed = False
             try:
                 try:
-                    if isinstance(input, RunState):
-                        input._validate_skill_access()
-                        input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
                     if run_config.tracing_disabled:
                         workflow_name, trace_id, group_id, metadata, tracing = (
                             resolve_trace_settings(
@@ -695,6 +692,9 @@ class AgentRunner:
                                 disabled=True,
                             )
                         )
+                    if isinstance(input, RunState):
+                        input._validate_skill_access()
+                        input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
                     configuration_agent = (
                         input._current_agent
                         if isinstance(input, RunState) and input._current_agent is not None
@@ -3041,10 +3041,6 @@ class AgentRunner:
         conversation_id = kwargs.get("conversation_id")
         session = kwargs.get("session")
 
-        if isinstance(input, RunState):
-            input._validate_skill_access()
-            input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
-
         # Synchronous setup can invoke application providers before the task starts.
         # Restore caller context before creating the independently masked background task.
         with (
@@ -3060,6 +3056,10 @@ class AgentRunner:
             if run_config.tracing_disabled
             else contextlib.nullcontext(),
         ):
+            if isinstance(input, RunState):
+                input._validate_skill_access()
+                input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
+
             # Handle RunState input
             is_resumed_state = isinstance(input, RunState)
             run_state: RunState[TContext] | None = None
