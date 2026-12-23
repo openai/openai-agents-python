@@ -931,7 +931,7 @@ async def stream_response_with_retry(
     reported_usage: dict[int, Usage] | None = None,
     on_failure: Callable[[Exception], None] | None = None,
     turn_steering: _TurnSteering | None = None,
-    recover_steered_input: Callable[[], None] | None = None,
+    recover_steered_input: Callable[[Exception, ModelRetryAdvice], bool] | None = None,
 ) -> AsyncGenerator[TResponseStreamEvent, None]:
     policy_attempt = 1
     # A hidden retry could mask uncertain delivery with a later replay-safe failure.
@@ -1149,16 +1149,14 @@ async def stream_response_with_retry(
                     has_hosted_mcp=has_hosted_mcp,
                 )
             )
-            if recover_steered_input is not None:
-                if (
-                    provider_advice is not None
-                    and provider_advice.replay_safety == "safe"
-                    and not provider_advice.response_started
-                ):
-                    # Restore before the retry policy runs, even if retries are exhausted.
-                    recover_steered_input()
-                else:
-                    recover_steered_input = None
+            # Recover before the policy runs. Uncertain delivery rules out recovery
+            # even if a later attempt is refused.
+            if recover_steered_input is not None and (
+                provider_advice is None
+                or provider_advice.response_started
+                or not recover_steered_input(error, provider_advice)
+            ):
+                recover_steered_input = None
             decision = await _evaluate_retry(
                 error=error,
                 attempt=policy_attempt,

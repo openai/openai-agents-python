@@ -15,6 +15,7 @@ from functools import partial
 from typing import Any, TypeVar, cast
 from uuid import uuid4
 
+from openai import RateLimitError
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
@@ -81,6 +82,7 @@ from ..models._run_context import defer_model_dispatch, model_run_context, model
 from ..models.fake_id import normalize_response_id
 from ..models.interface import Model
 from ..result import RunResultStreaming, _BufferedModelEvent
+from ..retry import ModelRetryAdvice
 from ..run_config import ModelInputData, ReasoningItemIdPolicy, RunConfig, RunInputQueue
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
@@ -3521,10 +3523,22 @@ async def run_single_turn_streamed(
     withheld = streamed_result._withheld_original
     stream_event_count = 0
 
-    def recover_steered_input() -> None:
+    def recover_steered_input(error: Exception, advice: ModelRetryAdvice) -> bool:
         # Dispatch hid these originals. A hook may since have revoked steering.
-        if steer is not None and not stream_event_count:
-            streamed_result._withheld_original = withheld
+        if steer is None or stream_event_count:
+            return False
+        # Before the first response ID, a plain 429 leaves replay safety unset.
+        # Keep the refused task without changing what the retry policy sees.
+        if advice.replay_safety != "safe" and not (
+            previous_response_id is None
+            and isinstance(model, openai_responses.OpenAIResponsesModel)
+            and isinstance(error, RateLimitError)
+            and advice.suggested is True
+            and advice.replay_safety is None
+        ):
+            return False
+        streamed_result._withheld_original = withheld
+        return True
 
     retry_stream = stream_response_with_retry(
         get_stream=get_model_stream,

@@ -3511,9 +3511,10 @@ async def test_busy_socket_keeps_a_noninterruptible_replacement(
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("parent", ["parent", None])
 @pytest.mark.parametrize("failure", ["exhausted", "lost_reply", "cancelled_retry"])
 async def test_first_replacement_recovers_the_task_only_after_safe_failures(
-    stream: bool, failure: str
+    stream: bool, parent: str | None, failure: str
 ) -> None:
     from contextlib import nullcontext
 
@@ -3527,7 +3528,7 @@ async def test_first_replacement_recovers_the_task_only_after_safe_failures(
 
     def handle(request: httpx2.Request) -> httpx2.Response:
         body = json.loads(request.content)
-        sent.append((body["previous_response_id"], body["input"]))
+        sent.append((body.get("previous_response_id"), body["input"]))
         if len(sent) <= failed_attempts:
             if failure == "lost_reply":
                 raise httpx2.ReadTimeout("Lost reply", request=request)
@@ -3536,6 +3537,7 @@ async def test_first_replacement_recovers_the_task_only_after_safe_failures(
         return _reply(request, dict(answer, status="completed"))
 
     def retry(context: RetryPolicyContext) -> RetryDecision:
+        assert context.replay_safety == ("unknown" if parent is None else "safe")
         if failure == "cancelled_retry":
             # Cancel before the scheduled attempt can reach the transport.
             asyncio.get_running_loop().call_soon(failed.cancel)
@@ -3549,7 +3551,8 @@ async def test_first_replacement_recovers_the_task_only_after_safe_failures(
             agent,
             "Summarize",
             run_config=RunConfig(input_queue=updates),
-            previous_response_id="parent",
+            previous_response_id=parent,
+            auto_previous_response_id=parent is None,
             max_turns=2,
         )
         updates.steer("Use June")
@@ -3558,14 +3561,14 @@ async def test_first_replacement_recovers_the_task_only_after_safe_failures(
             async for _ in failed.stream_events():
                 pass
         messages = [{"role": "user", "content": text} for text in ("Summarize", "Use June")]
-        attempts = [("parent", messages)] * failed_attempts
+        attempts = [(parent, messages)] * failed_attempts
         pending = messages[1:] if failure == "lost_reply" else messages
         assert sent == attempts
         state = await RunState.from_string(agent, failed.to_state().to_string())
         assert state.pending_input == pending
         done = await _run(agent, RunInputQueue(), stream, state)
         assert done.final_output == "Done" and not done.to_state().pending_input
-        assert sent == [*attempts, ("parent", pending)]
+        assert sent == [*attempts, (parent, pending)]
 
 
 @pytest.mark.allow_call_model_methods
