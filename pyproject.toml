@@ -1,6 +1,6 @@
 [project]
 name = "openai-agents"
-version = "0.27.0"
+version = "0.29.0"
 description = "OpenAI Agents SDK"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -105,6 +105,7 @@ dev = [
   "pytest-asyncio",
   "pytest-mock>=3.14.0",
   "pytest-xdist",
+  "httpx>=0.28.1,<1",
   "rich>=13.1.0,<16",
   "mkdocs>=1.6.0",
   "mkdocs-material>=9.7.7",

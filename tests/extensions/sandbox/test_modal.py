@@ -25,6 +25,7 @@ from agents.sandbox.entries import (
     Mount,
     MountpointMountPattern,
     R2Mount,
+    RcloneMountPattern,
     S3Mount,
 )
 from agents.sandbox.entries.mounts.base import InContainerMountAdapter, MountStrategyBase
@@ -40,11 +41,11 @@ from agents.sandbox.manifest import Environment
 from agents.sandbox.materialization import MaterializedFile
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.runtime_helpers import (
-    RESOLVE_WORKSPACE_PATH_HELPER,
+    RESOLVE_WORKSPACE_PATH_COMMAND,
     WORKSPACE_FINGERPRINT_HELPER,
 )
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
-from agents.sandbox.snapshot import LocalSnapshot
+from agents.sandbox.snapshot import LocalSnapshot, LocalSnapshotSpec
 from agents.sandbox.types import ExecResult
 
 
@@ -166,7 +167,10 @@ class _RecordingMount(Mount):
                 dest: Path,
                 base_dir: Path,
             ) -> list[MaterializedFile]:
-                _ = (strategy, session, dest, base_dir)
+                _ = (strategy, base_dir)
+                mount._events.append(
+                    ("activate", mount._resolve_mount_path(session, dest).as_posix())
+                )
                 return []
 
             async def deactivate(
@@ -288,26 +292,18 @@ def _load_modal_module(
 
         def _exec(self, *command: object, **kwargs: object) -> object:
             _ = (command, kwargs)
-            resolve_helper_path = str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)
             fingerprint_helper_path = str(WORKSPACE_FINGERPRINT_HELPER.install_path)
 
             class _FakeStream:
                 def __init__(self, payload: bytes = b"") -> None:
                     self.read = _with_aio(lambda: payload)
 
+            if command[:3] == ("tar", "xf", "-"):
+                return _RecordingHydrationSandbox()._exec(*command, **kwargs)
+
             stdout = b""
-            if (
-                command[:2] == ("sh", "-c")
-                and isinstance(command[2], str)
-                and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in command[2]
-            ):
-                return types.SimpleNamespace(
-                    stdout=_FakeStream(),
-                    stderr=_FakeStream(),
-                    wait=_with_aio(lambda: 0),
-                )
-            if command and command[0] == resolve_helper_path:
-                stdout = str(command[2]).encode("utf-8")
+            if command[:4] == RESOLVE_WORKSPACE_PATH_COMMAND:
+                stdout = str(command[5]).encode("utf-8")
             if command and command[0] == fingerprint_helper_path:
                 stdout = (
                     b'{"fingerprint":"fake-workspace-fingerprint",'
@@ -1453,6 +1449,220 @@ async def test_modal_resume_creates_fresh_sandbox_for_rebound_mount_authority(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["tar", "snapshot_directory", "snapshot_filesystem"])
+async def test_modal_resume_validates_tar_before_cleanup(
+    mode: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    modal_module, _, _ = _load_modal_module(monkeypatch)
+    snapshot = LocalSnapshot(id="modal-snapshot", base_path=tmp_path)
+    await snapshot.persist(_hydration_tar_bytes(_hydration_member("data/old")))
+    state = modal_module.ModalSandboxSessionState(
+        manifest=Manifest(root="/workspace", entries={"data": _RecordingMount(ephemeral=False)}),
+        snapshot=snapshot,
+        app_name="sandbox-tests",
+        sandbox_id="sb-existing",
+        workspace_root_ready=True,
+        workspace_persistence=mode,
+    )
+    session = await modal_module.ModalSandboxClient().resume(state)
+    # Model the existing file at the provider boundary so real resume pruning is observable.
+    files = {"/workspace/keep"}
+
+    async def ls(path: Path) -> list[object]:
+        return [types.SimpleNamespace(path=name, kind=EntryKind.FILE) for name in files]
+
+    async def rm(path: Path, *, recursive: bool) -> None:
+        files.remove(path.as_posix())
+
+    monkeypatch.setattr(session._inner, "ls", ls)
+    monkeypatch.setattr(session._inner, "rm", rm)
+    with pytest.raises(modal_module.WorkspaceStartError) as error:
+        await session.start()
+    assert isinstance(error.value.cause, WorkspaceArchiveWriteError)
+    assert error.value.cause.context["member"] == "data/old"
+    assert files == {"/workspace/keep"}
+
+    await snapshot.persist(_hydration_tar_bytes(_hydration_member("local")))
+    await session.start()
+    assert not files
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "snapshot_kind", ["absent", "matching", "replacement", "directory_tar", "timeout"]
+)
+async def test_modal_resume_reuses_mounts_on_live_sandbox_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    snapshot_kind: str,
+) -> None:
+    modal_module, create_calls, _ = _load_modal_module(monkeypatch)
+    snapshot = LocalSnapshot(id="modal-snapshot", base_path=tmp_path)
+    if snapshot_kind in {"directory_tar", "timeout"}:
+        await snapshot.persist(_hydration_tar_bytes(_hydration_member("local")))
+    elif snapshot_kind != "absent":
+        await snapshot.persist(
+            io.BytesIO(modal_module._encode_snapshot_filesystem_ref(snapshot_id="snap-123"))
+        )
+    # Record attachment attempts across real resume dispatch without creating a live sandbox.
+    events: list[tuple[str, str]] = []
+    state = modal_module.ModalSandboxSessionState(
+        manifest=Manifest(
+            root="/workspace",
+            entries={
+                "remote": _RecordingMount(ephemeral=False).bind_events(events),
+                "runtime": _RecordingMount().bind_events(events),
+            },
+        ),
+        snapshot=snapshot,
+        app_name="sandbox-tests",
+        sandbox_id="sb-existing",
+        workspace_root_ready=True,
+        workspace_persistence={
+            "absent": "tar",
+            "timeout": "tar",
+            "directory_tar": "snapshot_directory",
+        }.get(snapshot_kind, "snapshot_filesystem"),
+        snapshot_fingerprint="fake-workspace-fingerprint"
+        if snapshot_kind in {"matching", "timeout"}
+        else None,
+        snapshot_fingerprint_version="workspace_tar_sha256_v1",
+    )
+    session = await modal_module.ModalSandboxClient().resume(state)
+    if snapshot_kind == "timeout":
+        # Let the real timeout handler drop the old handle before tar restore.
+        sandbox = session._inner._sandbox
+        original_exec = sandbox._exec
+
+        def timeout_on_fingerprint(*args: object, **kwargs: object) -> object:
+            if args[0] == str(WORKSPACE_FINGERPRINT_HELPER.install_path):
+                raise asyncio.TimeoutError
+            return original_exec(*args, **kwargs)
+
+        _set_aio_attr(sandbox, "exec", timeout_on_fingerprint)
+    await session.start()
+    assert events.count(("activate", "/workspace/runtime")) == 1
+    if snapshot_kind in {"replacement", "timeout"}:
+        assert len(create_calls) == 1
+        assert events.count(("activate", "/workspace/remote")) == 1
+    else:
+        assert create_calls == []
+        assert events == [("activate", "/workspace/runtime")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["unstarted", "started", "ambiguous", "replaced"])
+async def test_modal_resume_distinguishes_workspace_directory_from_attachment(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    modal_module, create_calls, _ = _load_modal_module(monkeypatch)
+    client = modal_module.ModalSandboxClient()
+    activations: list[Path] = []
+
+    # Exercise state serialization and the real readiness probe without a live rclone process.
+    async def activate(
+        self: GCSMount, session: BaseSandboxSession, dest: Path, base_dir: Path
+    ) -> list[MaterializedFile]:
+        activations.append(dest)
+        return []
+
+    monkeypatch.setattr(GCSMount, "apply", activate)
+    created = await client.create(
+        manifest=Manifest(
+            root="/workspace",
+            entries={
+                "remote": GCSMount(
+                    bucket="bucket",
+                    ephemeral=False,
+                    mount_strategy=InContainerMountStrategy(pattern=RcloneMountPattern()),
+                )
+            },
+        ),
+        options=modal_module.ModalSandboxClientOptions(
+            app_name="sandbox-tests",
+            workspace_persistence="snapshot_filesystem" if status == "replaced" else "tar",
+        ),
+    )
+    if status in {"started", "replaced"}:
+        await created.start()
+        assert created.state.workspace_root_ready
+    if status == "replaced":
+        original = created._inner._sandbox
+        _set_aio_attr(original, "snapshot_filesystem", lambda: "snap-replacement")
+        with await created.persist_workspace() as archive:
+            await created.hydrate_workspace(archive)
+        assert created._inner._sandbox is not original
+        activations.clear()
+    state = client.deserialize_session_state(client.serialize_session_state(created.state))
+    if status == "replaced":
+        assert not state.workspace_root_ready
+    resumed = await client.resume(state)
+    sandbox = resumed._inner._sandbox
+    original_exec = sandbox._exec
+
+    def probe(*args: object, **kwargs: object) -> object:
+        if args == ("test", "-d", "/workspace"):
+            return original_exec("true")
+        result = original_exec(*args, **kwargs)
+        if status == "ambiguous" and "mountpoint" in str(args):
+            _set_aio_attr(result, "wait", lambda: 1)
+        return result
+
+    _set_aio_attr(sandbox, "exec", probe)
+    assert len(create_calls) == (2 if status == "replaced" else 1)
+    if status == "ambiguous":
+        with pytest.raises(modal_module.WorkspaceStartError):
+            await resumed.start()
+        assert not resumed.state.workspace_root_ready
+        assert activations == []
+    else:
+        await resumed.start()
+        assert activations == [Path("/workspace/remote")]
+        assert resumed.state.workspace_root_ready
+
+
+@pytest.mark.asyncio
+async def test_modal_native_capture_excludes_retained_mount_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_module, _, _ = _load_modal_module(monkeypatch)
+    state = modal_module.ModalSandboxSessionState(
+        manifest=Manifest(
+            root="/workspace",
+            entries={
+                "remote": GCSMount(
+                    bucket="bucket",
+                    ephemeral=False,
+                    mount_strategy=InContainerMountStrategy(pattern=RcloneMountPattern()),
+                )
+            },
+        ),
+        snapshot=modal_module.resolve_snapshot(None, "snapshot"),
+        app_name="sandbox-tests",
+        sandbox_id="sb-existing",
+        workspace_root_ready=True,
+        workspace_persistence="snapshot_filesystem",
+    )
+    session = await modal_module.ModalSandboxClient().resume(state)
+    # Record the provider commands and image capture without running rclone.
+    sandbox = session._inner._sandbox
+    original_exec = sandbox._exec
+    calls: list[tuple[object, ...]] = []
+
+    def record_exec(*args: object, **kwargs: object) -> object:
+        calls.append(args)
+        return original_exec(*args, **kwargs)
+
+    _set_aio_attr(sandbox, "exec", record_exec)
+    _set_aio_attr(sandbox, "snapshot_filesystem", lambda: "snap-retained")
+    await session.start()
+    assert not any("rclone mount" in str(args) for args in calls)
+    await session.persist_workspace()
+    config = f"/workspace/.sandbox-rclone-config/{state.session_id.hex}"
+    assert ("rm", "-rf", "--", config) in calls
+
+
+@pytest.mark.asyncio
 async def test_modal_resume_marks_reconnected_sandbox_preserved_before_snapshot_reuse(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -1497,8 +1707,10 @@ async def test_modal_resume_restores_snapshot_when_workspace_readiness_unproven(
     await snapshot.persist(
         io.BytesIO(modal_module._encode_snapshot_filesystem_ref(snapshot_id="snap-123"))
     )
+    events: list[tuple[str, str]] = []
+    mount = _RecordingMount(ephemeral=False).bind_events(events)
     state = modal_module.ModalSandboxSessionState(
-        manifest=Manifest(root="/workspace"),
+        manifest=Manifest(root="/workspace", entries={"nested": Dir(children={"remote": mount})}),
         snapshot=snapshot,
         app_name="sandbox-tests",
         sandbox_id="sb-existing",
@@ -1516,6 +1728,7 @@ async def test_modal_resume_restores_snapshot_when_workspace_readiness_unproven(
 
     await session.start()
 
+    assert events == [("activate", "/workspace/nested/remote")]
     assert len(create_calls) == 1
     assert create_calls[0]["workdir"] == "/workspace"
     assert sys.modules["modal"].Sandbox.from_id_calls == ["sb-existing"]
@@ -1532,8 +1745,17 @@ async def test_modal_resume_restores_directory_snapshot_when_workspace_readiness
     await snapshot.persist(
         io.BytesIO(modal_module._encode_snapshot_directory_ref(snapshot_id="snap-dir-123"))
     )
+    events: list[tuple[str, str]] = []
+    mount = _RecordingMount(mount_path=Path("actual"), ephemeral=False).bind_events(events)
     state = modal_module.ModalSandboxSessionState(
-        manifest=Manifest(root="/workspace"),
+        manifest=Manifest(
+            root="/workspace",
+            entries={
+                "nested": Dir(
+                    children={"remote": mount, "other": _RecordingMount().bind_events(events)}
+                )
+            },
+        ),
         snapshot=snapshot,
         app_name="sandbox-tests",
         sandbox_id="sb-existing",
@@ -1557,6 +1779,7 @@ async def test_modal_resume_restores_directory_snapshot_when_workspace_readiness
     assert sys.modules["modal"].Image.from_id_calls == ["snap-dir-123"]
     assert inner._sandbox is not None  # noqa: SLF001
     assert inner._sandbox.mount_image_calls == [("/workspace", "snap-dir-123")]  # noqa: SLF001
+    assert events == [("mount", "/workspace/actual"), ("activate", "/workspace/nested/other")]
 
 
 @pytest.mark.asyncio
@@ -2126,12 +2349,7 @@ async def test_modal_normalize_path_preserves_safe_leaf_symlink_path(
     ) -> ExecResult:
         _ = (timeout, shell, user)
         rendered = [str(part) for part in command]
-        if (
-            rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
-        ):
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
+        if tuple(rendered[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
             return ExecResult(stdout=b"/workspace/target.txt", stderr=b"", exit_code=0)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
@@ -2164,12 +2382,7 @@ async def test_modal_normalize_path_uses_posix_commands_for_windows_paths(
         _ = (timeout, shell, user)
         rendered = [str(part) for part in command]
         commands.append(rendered)
-        if (
-            rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
-        ):
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
+        if tuple(rendered[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
             return ExecResult(stdout=b"/workspace/link.txt", stderr=b"", exit_code=0)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
@@ -2177,10 +2390,14 @@ async def test_modal_normalize_path_uses_posix_commands_for_windows_paths(
 
     normalized = await session._validate_path_access(PureWindowsPath("/workspace/link.txt"))  # noqa: SLF001
 
-    helper_path = str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)
     assert normalized.as_posix() == "/workspace/link.txt"
-    assert commands[-1] == [helper_path, "/workspace", "/workspace/link.txt", "0"]
-    assert all("\\" not in arg for arg in commands[-1])
+    assert commands[-1] == [
+        *RESOLVE_WORKSPACE_PATH_COMMAND,
+        "/workspace",
+        "/workspace/link.txt",
+        "0",
+    ]
+    assert all("\\" not in arg for arg in commands[-1][4:])
 
 
 @pytest.mark.asyncio
@@ -2228,12 +2445,7 @@ async def test_modal_normalize_path_rejects_symlink_escape(
     ) -> ExecResult:
         _ = (timeout, shell, user)
         rendered = [str(part) for part in command]
-        if (
-            rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
-        ):
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
+        if tuple(rendered[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
             return ExecResult(stdout=b"", stderr=b"workspace escape", exit_code=111)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
@@ -2244,7 +2456,7 @@ async def test_modal_normalize_path_rejects_symlink_escape(
 
 
 @pytest.mark.asyncio
-async def test_modal_normalize_path_reinstalls_helper_after_runtime_replacement(
+async def test_modal_reinstalls_fingerprint_helper_after_runtime_replacement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     modal_module, _create_calls, _registry_tags = _load_modal_module(monkeypatch)
@@ -2268,43 +2480,39 @@ async def test_modal_normalize_path_reinstalls_helper_after_runtime_replacement(
         commands.append(rendered)
         if (
             rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
+            and WORKSPACE_FINGERPRINT_HELPER.install_marker in rendered[2]
         ):
             if state.sandbox_id is None:
                 state.sandbox_id = "sb-new"
             return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered == ["test", "-x", str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)]:
+        if rendered == ["test", "-x", str(WORKSPACE_FINGERPRINT_HELPER.install_path)]:
             return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
-            return ExecResult(stdout=b"/workspace/target.txt", stderr=b"", exit_code=0)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
     monkeypatch.setattr(session, "exec", _fake_exec)
 
-    assert (await session._validate_path_access("link.txt")).as_posix() == "/workspace/link.txt"
+    await session._ensure_runtime_helper_installed(WORKSPACE_FINGERPRINT_HELPER)
     first_run_commands = list(commands)
     commands.clear()
 
     state.sandbox_id = None
-    assert (await session._validate_path_access("link.txt")).as_posix() == "/workspace/link.txt"
+    await session._ensure_runtime_helper_installed(WORKSPACE_FINGERPRINT_HELPER)
     second_run_commands = list(commands)
     commands.clear()
 
-    assert (await session._validate_path_access("link.txt")).as_posix() == "/workspace/link.txt"
+    await session._ensure_runtime_helper_installed(WORKSPACE_FINGERPRINT_HELPER)
 
-    helper_path = str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)
+    helper_path = str(WORKSPACE_FINGERPRINT_HELPER.install_path)
     assert any(
-        cmd[:2] == ["sh", "-c"] and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in cmd[2]
+        cmd[:2] == ["sh", "-c"] and WORKSPACE_FINGERPRINT_HELPER.install_marker in cmd[2]
         for cmd in first_run_commands
     )
     assert any(
-        cmd[:2] == ["sh", "-c"] and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in cmd[2]
+        cmd[:2] == ["sh", "-c"] and WORKSPACE_FINGERPRINT_HELPER.install_marker in cmd[2]
         for cmd in second_run_commands
     )
-    assert any(cmd and cmd[0] == helper_path for cmd in second_run_commands)
     assert commands == [
         ["test", "-x", helper_path],
-        [helper_path, "/workspace", "/workspace/link.txt", "0"],
     ]
 
 
@@ -3169,18 +3377,9 @@ async def test_modal_write_chunks_large_payload_before_draining(
         def _exec(self, *command: object, **kwargs: object) -> object:
             _ = kwargs
             self.commands.append(command)
-            helper_path = str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)
             if command[:3] == ("mkdir", "-p", "--"):
                 return _FakeWaitResult()
-            if (
-                command[:2] == ("sh", "-c")
-                and isinstance(command[2], str)
-                and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in command[2]
-            ):
-                return _FakeWaitResult()
-            if command == ("test", "-x", helper_path):
-                return _FakeWaitResult()
-            if command and command[0] == helper_path:
+            if command[:4] == RESOLVE_WORKSPACE_PATH_COMMAND:
                 return _FakeWaitResult(stdout=b"/workspace/nested/file.bin")
             process = _FakeProcess(limit=5)
             self.processes.append(process)
@@ -3619,6 +3818,48 @@ async def test_modal_snapshot_directory_restore_reactivates_durable_workspace_mo
 
 
 @pytest.mark.asyncio
+async def test_modal_directory_resume_remounts_only_linux_workspace_targets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Record provider mount transitions across a directory image round trip on a live sandbox.
+    modal_module, create_calls, _ = _load_modal_module(monkeypatch)
+    events: list[tuple[str, str]] = []
+    inside = "/tmp/../workspace/data"
+    client = modal_module.ModalSandboxClient()
+    created = await client.create(
+        manifest=Manifest(
+            root="/workspace",
+            entries={
+                "inside": _RecordingMount(mount_path=Path(inside), ephemeral=False).bind_events(
+                    events
+                ),
+                "outside": _RecordingMount(
+                    mount_path=Path("/mnt/remote"), ephemeral=False
+                ).bind_events(events),
+            },
+        ),
+        snapshot=LocalSnapshotSpec(base_path=tmp_path),
+        options=modal_module.ModalSandboxClientOptions(
+            app_name="sandbox-tests", workspace_persistence="snapshot_directory"
+        ),
+    )
+    await created.start()
+    events.clear()
+    with await created.persist_workspace() as archive:
+        await created.state.snapshot.persist(archive)
+    capture = list(events)
+
+    events.clear()
+    resumed = await client.resume(created.state)
+    await resumed.start()
+
+    assert len(create_calls) == 1
+    assert resumed._inner._sandbox.mount_image_calls == [("/workspace", "im-123")]
+    assert events == [("mount", inside)]
+    assert capture == [("unmount", inside), ("mount", inside)]
+
+
+@pytest.mark.asyncio
 async def test_modal_snapshot_directory_persist_only_detaches_durable_workspace_mounts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3912,8 +4153,11 @@ async def test_modal_snapshot_directory_persist_propagates_cancelled_terminal_cl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
 async def test_modal_snapshot_directory_hydrate_settles_cancelled_image_mount(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    resume: bool,
 ) -> None:
     modal_module, _create_calls, _registry_tags = _load_modal_module(monkeypatch)
     events: list[tuple[str, str]] = []
@@ -3926,11 +4170,14 @@ async def test_modal_snapshot_directory_hydrate_settles_cancelled_image_mount(
                 )
             },
         ),
-        snapshot=modal_module.resolve_snapshot(None, "snapshot"),
+        snapshot=LocalSnapshot(id="modal-snapshot", base_path=tmp_path),
         app_name="sandbox-tests",
         workspace_persistence="snapshot_directory",
     )
-    session = modal_module.ModalSandboxSession.from_state(state)
+    payload = modal_module._encode_snapshot_directory_ref(snapshot_id="snap-dir-123")
+    await state.snapshot.persist(io.BytesIO(payload))
+    wrapped = await modal_module.ModalSandboxClient().resume(state)
+    session = wrapped._inner
     await session._ensure_sandbox()  # noqa: SLF001
     assert session._sandbox is not None  # noqa: SLF001
     sandbox = session._sandbox  # noqa: SLF001
@@ -3944,9 +4191,7 @@ async def test_modal_snapshot_directory_hydrate_settles_cancelled_image_mount(
 
     sandbox.mount_image.aio = _mount_image
     hydrate_task = asyncio.create_task(
-        session.hydrate_workspace(
-            io.BytesIO(modal_module._encode_snapshot_directory_ref(snapshot_id="snap-dir-123"))
-        )
+        wrapped.start() if resume else session.hydrate_workspace(io.BytesIO(payload))
     )
     try:
         await asyncio.wait_for(mount_started.wait(), timeout=1)
@@ -4143,8 +4388,11 @@ async def test_modal_snapshot_directory_hydrate_propagates_cancelled_terminal_cl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True])
 async def test_modal_snapshot_directory_hydrate_terminates_cancelled_failed_remount(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    resume: bool,
 ) -> None:
     modal_module, _create_calls, _registry_tags = _load_modal_module(monkeypatch)
     events: list[tuple[str, str]] = []
@@ -4157,16 +4405,17 @@ async def test_modal_snapshot_directory_hydrate_terminates_cancelled_failed_remo
     )
     state = modal_module.ModalSandboxSessionState(
         manifest=Manifest(root="/workspace", entries={"remote": mount}),
-        snapshot=modal_module.resolve_snapshot(None, "snapshot"),
+        snapshot=LocalSnapshot(id="modal-snapshot", base_path=tmp_path),
         app_name="sandbox-tests",
         workspace_persistence="snapshot_directory",
     )
-    session = modal_module.ModalSandboxSession.from_state(state)
+    payload = modal_module._encode_snapshot_directory_ref(snapshot_id="snap-dir-123")
+    await state.snapshot.persist(io.BytesIO(payload))
+    wrapped = await modal_module.ModalSandboxClient().resume(state)
+    session = wrapped._inner
 
     hydrate_task = asyncio.create_task(
-        session.hydrate_workspace(
-            io.BytesIO(modal_module._encode_snapshot_directory_ref(snapshot_id="snap-dir-123"))
-        )
+        wrapped.start() if resume else session.hydrate_workspace(io.BytesIO(payload))
     )
     try:
         await asyncio.wait_for(restore_started.wait(), timeout=1)
@@ -4216,6 +4465,53 @@ async def test_modal_create_allows_snapshot_filesystem_with_modal_cloud_bucket_m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["snapshot_directory", "snapshot_filesystem"])
+async def test_modal_native_capture_never_removes_an_ancestor_of_a_mount(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    modal_module, _, _ = _load_modal_module(monkeypatch)
+    session = modal_module.ModalSandboxSession.from_state(
+        modal_module.ModalSandboxSessionState(
+            manifest=Manifest(
+                root="/workspace",
+                entries={
+                    "tmp": Dir(ephemeral=True),
+                    "remote": _RecordingMount(mount_path=Path("tmp/data[1]"), ephemeral=False),
+                },
+            ),
+            snapshot=modal_module.resolve_snapshot(None, "snapshot"),
+            app_name="sandbox-tests",
+            workspace_persistence=mode,
+        ),
+    )
+    commands: list[tuple[object, ...]] = []
+
+    async def record(*command: object, **kwargs: object) -> ExecResult:
+        commands.append(command)
+        return ExecResult(stdout=b"archive", stderr=b"", exit_code=0)
+
+    monkeypatch.setattr(session, "exec", record)
+    archive = await session.persist_workspace()
+    assert archive.read() == b"archive"
+    assert commands == [
+        (
+            "tar",
+            "cf",
+            "-",
+            "--no-wildcards",
+            "--exclude",
+            "./tmp",
+            "--exclude",
+            "./tmp/data[1]",
+            "-C",
+            "/workspace",
+            ".",
+        )
+    ]
+
+
+@pytest.mark.asyncio
 async def test_modal_snapshot_filesystem_falls_back_to_tar_for_non_detachable_mounts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4257,8 +4553,10 @@ async def test_modal_snapshot_filesystem_falls_back_to_tar_for_non_detachable_mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mount_path", [None, Path("/tmp/../workspace/data")])
 async def test_modal_create_rejects_snapshot_directory_with_cloud_bucket_mount_under_workspace(
     monkeypatch: pytest.MonkeyPatch,
+    mount_path: Path | None,
 ) -> None:
     modal_module, create_calls, _registry_tags = _load_modal_module(monkeypatch)
 
@@ -4272,12 +4570,14 @@ async def test_modal_create_rejects_snapshot_directory_with_cloud_bucket_mount_u
     ):
         await client.create(
             manifest=Manifest(
+                root="/workspace",
                 entries={
                     "remote": S3Mount(
                         bucket="bucket",
+                        mount_path=mount_path,
                         mount_strategy=modal_module.ModalCloudBucketMountStrategy(),
                     )
-                }
+                },
             ),
             options=modal_module.ModalSandboxClientOptions(
                 app_name="sandbox-tests",
@@ -4366,6 +4666,50 @@ async def test_modal_clear_workspace_root_on_resume_preserves_nested_cloud_bucke
         (Path("/workspace/a/local.txt"), True),
         (Path("/workspace/root.txt"), True),
     ]
+
+
+@pytest.mark.asyncio
+async def test_modal_delete_with_pending_pty_reads_treats_eof_as_normal_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_module, _, _ = _load_modal_module(monkeypatch)
+    client = modal_module.ModalSandboxClient()
+    session = await client.create(
+        options=modal_module.ModalSandboxClientOptions(app_name="sandbox-tests"),
+    )
+    await session.start()
+    sandbox = session._inner._sandbox
+    eof = asyncio.Event()
+    readers: list[asyncio.Task[Any]] = []
+
+    # Model Modal closing both streams after the termination request returns.
+    class Stream:
+        def __aiter__(self) -> Stream:
+            return self
+
+        async def __anext__(self) -> bytes:
+            task = asyncio.current_task()
+            assert task is not None
+            readers.append(task)
+            await eof.wait()
+            raise StopAsyncIteration
+
+    process = types.SimpleNamespace(stdout=Stream(), stderr=Stream(), poll=_with_aio(lambda: None))
+    sandbox.exec = _with_aio(lambda *args, **kwargs: process)
+    try:
+        started = await session.pty_exec_start("sleep 60", tty=True, yield_time_s=0)
+        assert started.process_id is not None
+        assert len(readers) == 2 and all(not task.done() for task in readers)
+        await client.delete(session)
+        assert sandbox.terminate_calls == 1
+        eof.set()
+        # Inspect the outcomes directly instead of waiting for garbage collection to log errors.
+        _, pending = await asyncio.wait(readers, timeout=2)
+        assert not pending
+        assert [task.exception() for task in readers] == [None, None]
+    finally:
+        eof.set()
+        await session.pty_terminate_all()
 
 
 @pytest.mark.asyncio

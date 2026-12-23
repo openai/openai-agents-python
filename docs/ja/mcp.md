@@ -4,40 +4,39 @@ search:
 ---
 # Model context protocol (MCP)
 
-[Model context protocol](https://modelcontextprotocol.io/introduction)（MCP）は、アプリケーションがツールやコンテキストを言語モデルに公開する方法を標準化します。公式ドキュメントでは、次のように説明されています。
+[Model context protocol](https://modelcontextprotocol.io/introduction) (MCP) は、アプリケーションが言語モデルにツールやコンテキストを公開する方法を標準化します。
+公式ドキュメントでは、次のように説明されています。
 
-> MCP は、アプリケーションが LLM にコンテキストを提供する方法を標準化するオープンプロトコルです。MCP は、AI
-> アプリケーション向けの USB-C ポートのようなものだと考えてください。USB-C がデバイスをさまざまな周辺機器やアクセサリーに接続するための標準化された方法を提供するのと同様に、MCP
-> は AI モデルをさまざまなデータソースやツールに接続するための標準化された方法を提供します。
+> MCPは、アプリケーションがLLMにコンテキストを提供する方法を標準化するオープンプロトコルです。AI アプリケーションの USB-C のようなものだと考えてください。USB-C がデバイスをさまざまな周辺機器やアクセサリーに接続する標準的な方法を提供するように、MCPはAI モデルをさまざまなデータソースやツールに接続する標準的な方法を提供します。
 
-Agents Python SDK は、複数の MCP トランスポートを認識します。これにより、既存の MCP サーバーを再利用したり、独自のサーバーを構築して、ファイルシステム、HTTP、またはコネクターを基盤とするツールをエージェントに公開したりできます。
+Agents Python SDK は複数のMCPトランスポートに対応しています。既存のMCPサーバーを再利用することも、独自のサーバーを構築して、ファイルシステム、HTTP、コネクターを利用するツールをエージェントに公開することもできます。
 
-!!! warning "接続前の MCP サーバーの信頼性確認"
+!!! warning "信頼できるMCPサーバーにのみ接続"
 
-    MCP ツールは、モデルコンテキスト内のデータを公開し、指定した認証情報を使用してアクションを実行できます。信頼できるサーバーにのみ接続し、最小権限の認証情報を使用してください。また、アクセストークンは URL ではなく認可フィールドまたはヘッダーに保持し、機密性の高い操作には承認を必須としてください。[OpenAI の MCP セキュリティガイダンス](https://developers.openai.com/api/docs/guides/tools-connectors-mcp#risks-and-safety)を参照してください。
+    MCPツールは、モデルのコンテキストに含まれるデータを公開したり、指定された認証情報を使って操作を実行したりできます。信頼できるサーバーにのみ接続し、必要最小限の権限を持つ認証情報を使用してください。アクセストークンは URL ではなく認証フィールドやヘッダーに格納し、機密性の高い操作には承認を必須にしてください。[OpenAIのMCPセキュリティガイダンス](https://developers.openai.com/api/docs/guides/tools-connectors-mcp#risks-and-safety)を参照してください。
 
-## MCP 統合の選択 {#choosing-an-mcp-integration}
+## MCP統合方式の選択 {#choosing-an-mcp-integration}
 
-MCP サーバーをエージェントに接続する前に、ツール呼び出しを実行する場所と、アクセス可能なトランスポートを決定してください。以下の表は、Python SDK がサポートするオプションをまとめたものです。
+MCPサーバーをエージェントに接続する前に、ツール呼び出しの実行場所と、利用可能なトランスポートを確認してください。次の表は、Python SDK が対応している選択肢をまとめたものです。
 
-| 必要なこと                                                                        | 推奨オプション                                    |
+| 要件 | 推奨オプション |
 | ------------------------------------------------------------------------------------ | ----------------------------------------------------- |
-| OpenAI の Responses API に、モデルに代わって公開アクセス可能な MCP サーバーを呼び出させる| [`HostedMCPTool`][agents.tool.HostedMCPTool] を使用する **ホステッド MCP サーバーツール** |
-| ローカルまたはリモートで実行する Streamable HTTP サーバーに接続する                  | [`MCPServerStreamableHttp`][agents.mcp.server.MCPServerStreamableHttp] を使用する **Streamable HTTP MCP サーバー** |
-| Server-Sent Events を使用する HTTP を実装したサーバーと通信する                          | [`MCPServerSse`][agents.mcp.server.MCPServerSse] を使用する **SSE 対応 HTTP MCP サーバー** |
-| ローカルプロセスを起動し、stdin/stdout 経由で通信する                             | [`MCPServerStdio`][agents.mcp.server.MCPServerStdio] を使用する **stdio MCP サーバー** |
+| モデルに代わって、OpenAIの Responses API から公開アクセス可能なMCPサーバーを呼び出す | [`HostedMCPTool`][agents.tool.HostedMCPTool] による **ホスト型MCPサーバーツール** |
+| ローカルまたはリモートで運用している Streamable HTTP サーバーに接続する | [`MCPServerStreamableHttp`][agents.mcp.server.MCPServerStreamableHttp] による **Streamable HTTP MCPサーバー** |
+| Server-Sent Events を使った HTTP を実装するサーバーと通信する | [`MCPServerSse`][agents.mcp.server.MCPServerSse] による **HTTP with SSE MCPサーバー** |
+| ローカルプロセスを起動し、標準入力と標準出力で通信する | [`MCPServerStdio`][agents.mcp.server.MCPServerStdio] による **stdio MCPサーバー** |
 
-以降のセクションでは、各オプション、その設定方法、および各トランスポートを選択すべき状況について説明します。
+以下の各セクションでは、各方式の概要、設定方法、適した用途を説明します。
 
-リモート MCP サーバーについては、サーバープロバイダーのドキュメントからエンドポイント URL と認証要件を確認してください。公開済みのサーバーは、[公式 MCP Registry](https://registry.modelcontextprotocol.io/)でも確認できます。プロバイダーの Web サイト URL とは異なる場合があるため、プロバイダーの MCP エンドポイント URL を SDK に設定してください。
+リモートMCPサーバーを利用する場合は、サーバープロバイダーのドキュメントでエンドポイント URL と認証要件を確認してください。公開されているサーバーは、[公式MCPレジストリ](https://registry.modelcontextprotocol.io/)でも探せます。SDK にはプロバイダーのMCPエンドポイント URL を設定してください。プロバイダーの Web サイトの URL とは異なる場合があります。
 
 ## MCP Python SDK v1 と v2 {#mcp-python-sdk-v1-and-v2}
 
-Agents SDK は、依存関係の範囲 `mcp>=1.19.0,<3` を通じて、`mcp` Python パッケージの両方のメジャーバージョンをサポートします。インストールされている `mcp` パッケージのバージョンは、サーバーとの間でネゴシエートされる MCP プロトコルバージョンとは別のものです。Agents SDK は、インストール済みパッケージのメジャーバージョンを検出し、stdio、SSE、および Streamable HTTP 接続を自動的に調整するため、通常のサーバー設定でバージョンを切り替える必要はありません。
+Agents SDKは、依存関係のバージョン範囲 `mcp>=1.19.0,<3` を通じて、`mcp` Python パッケージの両方のメジャーバージョンに対応しています。インストールされている `mcp` パッケージのバージョンと、サーバーとのネゴシエーションで決まるMCPプロトコルのバージョンは別のものです。Agents SDKは、インストール済みパッケージのメジャーバージョンを検出し、stdio、SSE、Streamable HTTP の接続を自動的に調整します。そのため、通常のサーバー設定にバージョン切り替えは不要です。
 
-MCP Python SDK v2 がインストールされている場合、Agents SDK は、設定されたローカルトランスポートを囲む `mode="auto"` を使用して、v2 の `mcp.Client` を作成します。クライアントは最初に、インストール済み MCP SDK がサポートする最新のプロトコルバージョンで `server/discover` プローブを送信します。最新のサーバーはプローブに応答し、クライアントはその結果を採用します。古いサーバーが `server/discover` をサポートしていない場合、クライアントは従来の `initialize` ハンドシェイクにフォールバックし、そこでネゴシエートされたプロトコルバージョンを使用します。したがって、MCP Python SDK v2 をインストールしても、すべての接続で最新の MCP プロトコルバージョンの使用が強制されるわけではありません。MCP Python SDK の[プロトコルバージョンネゴシエーションガイド](https://py.sdk.modelcontextprotocol.io/protocol-versions/)を参照してください。
+MCP Python SDK v2 がインストールされている場合、Agents SDKは、設定されたローカルトランスポートを `mode="auto"` でラップし、v2 の `mcp.Client` を作成します。クライアントはまず、インストール済みのMCP SDK が対応する最新のプロトコルバージョンで `server/discover` プローブを送信します。新しいサーバーはこのプローブに応答し、クライアントはその結果を採用します。古いサーバーが `server/discover` に対応していない場合、クライアントは従来の `initialize` ハンドシェイクにフォールバックし、そこでネゴシエーションされたプロトコルバージョンを使用します。このため、MCP Python SDK v2 をインストールしても、すべての接続で最新のMCPプロトコルバージョンが使われるわけではありません。MCP Python SDK の[プロトコルバージョンのネゴシエーションガイド](https://py.sdk.modelcontextprotocol.io/protocol-versions/)を参照してください。
 
-ほとんどのアプリケーションでは、依存関係リゾルバーに互換性のあるバージョンを選択させる必要があります。アプリケーションを 1 つのメジャーバージョンに固定する必要がある場合は、`openai-agents` とともに明示的な制約を追加してください。
+ほとんどのアプリケーションでは、依存関係リゾルバーに互換性のあるバージョンを選択させることをおすすめします。特定のメジャーバージョンに固定する必要があるアプリケーションでは、`openai-agents` とともに明示的な制約を追加してください。
 
 ```bash
 # MCP Python SDK v1
@@ -47,21 +46,21 @@ pip install "mcp>=1.19.0,<2"
 pip install "mcp>=2,<3"
 ```
 
-HTTP トランスポートのカスタマイズでは、インストール済み MCP パッケージが所有する HTTP スタックを使用する必要があります。
+HTTP トランスポートをカスタマイズする場合は、インストール済みのMCPパッケージが使用する HTTP スタックを使う必要があります。
 
-| カスタマイズ | MCP Python SDK v1 | MCP Python SDK v2 |
+| カスタマイズ項目 | MCP Python SDK v1 | MCP Python SDK v2 |
 | --- | --- | --- |
 | `params["auth"]` | `httpx.Auth` | `httpx2.Auth` |
 | `params["httpx_client_factory"]` の戻り値 | `httpx.AsyncClient` | `httpx2.AsyncClient` |
-| `MCPServerStreamableHttp` `params["ignore_initialized_notification_failure"] = True` | サポート対象 | サポート対象外。接続前に拒否されます |
+| `MCPServerStreamableHttp` の `params["ignore_initialized_notification_failure"] = True` | 対応 | 非対応。接続前に拒否されます |
 
-可能な場合は、以下の Streamable HTTP の例に示すように、`Authorization` ヘッダーを使用してください。`Authorization` ヘッダーは、どちらのパッケージバージョンでも変更せずに動作します。アプリケーションが `params["auth"]` または `params["httpx_client_factory"]` を指定する場合、それらの値では、インストール済みの `mcp` パッケージのメジャーバージョンに対応する HTTP 型を使用する必要があります。アプリケーションが `MCPServerStreamableHttp` の `params["ignore_initialized_notification_failure"] = True` を設定している場合、アップグレード前に `mcp<2` を維持するか、このオプションを無効にする必要があります。
+可能であれば、後述の Streamable HTTP の例にあるように `Authorization` ヘッダーを使用してください。`Authorization` ヘッダーは、どちらのパッケージバージョンでも変更せずに使えます。アプリケーションで `params["auth"]` または `params["httpx_client_factory"]` を指定する場合は、インストール済みの `mcp` パッケージのメジャーバージョンに対応する HTTP 型を使用してください。`MCPServerStreamableHttp` の `params["ignore_initialized_notification_failure"] = True` を設定している場合は、`mcp<2` を使い続けるか、アップグレードの前にそのオプションを無効にしてください。
 
-これらのローカルな `mcp` 依存関係の要件は、OpenAI Responses API がリモート MCP 接続を所有するため、[`HostedMCPTool`][agents.tool.HostedMCPTool] には適用されません。
+[`HostedMCPTool`][agents.tool.HostedMCPTool] ではOpenAIの Responses API がリモートMCP接続を管理するため、ローカルの `mcp` に関するこれらの依存関係の要件は適用されません。
 
-## エージェントレベルの MCP 設定 {#agent-level-mcp-configuration}
+## エージェントレベルのMCP設定 {#agent-level-mcp-configuration}
 
-トランスポートの選択に加えて、`Agent.mcp_config` を設定することで、MCP ツールの準備方法を調整できます。
+トランスポートの選択に加えて、`Agent.mcp_config` を設定することで、MCPツールの準備方法を調整できます。
 
 ```python
 from agents import Agent
@@ -81,33 +80,33 @@ agent = Agent(
 )
 ```
 
-注意事項：
+注意事項:
 
-- `convert_schemas_to_strict` はベストエフォートです。スキーマを変換できない場合は、元のスキーマが使用されます。
-- `failure_error_function` は、MCP ツール呼び出しの失敗をモデルにどのように提示するかを制御します。
-- `failure_error_function` が未設定の場合、SDK はデフォルトのツールエラーフォーマッターを使用します。
-- サーバーレベルの `failure_error_function` は、そのサーバーの `Agent.mcp_config["failure_error_function"]` をオーバーライドします。
-- `include_server_in_tool_names` はオプトインです。有効にすると、各ローカル MCP ツールは、決定論的なサーバープレフィックス付きの名前でモデルに公開されます。これにより、複数の MCP サーバーが同じ名前のツールを公開する場合の衝突を回避しやすくなります。生成される名前は ASCII セーフで、`FunctionTool` インスタンスの名前の長さ制限内に収まり、同じエージェント上のローカル `FunctionTool` インスタンスの設定済みの名前や、有効なハンドオフと衝突しません。SDK は引き続き、元のサーバー上で元の MCP ツール名を呼び出します。
+- `convert_schemas_to_strict` は可能な範囲で変換を行います。スキーマを変換できない場合は、元のスキーマが使われます。
+- `failure_error_function` は、MCPツールの呼び出し失敗をモデルに伝える方法を制御します。
+- `failure_error_function` が設定されていない場合、SDK は既定のツールエラーフォーマッターを使用します。
+- サーバーレベルの `failure_error_function` は、そのサーバーに対する `Agent.mcp_config["failure_error_function"]` より優先されます。
+- `include_server_in_tool_names` は、明示的に有効にするオプションです。有効にすると、各ローカルMCPツールは、サーバー名を接頭辞に持つ決定的な名前でモデルに公開されます。複数のMCPサーバーが同じ名前のツールを公開する場合に、名前の衝突を避けるのに役立ちます。生成される名前は ASCII 文字のみで構成され、`FunctionTool` インスタンスの名前の長さ制限に収まり、同じエージェントで設定されているローカルの `FunctionTool` インスタンスや有効なハンドオフの名前とも衝突しません。SDK は引き続き、元のサーバー上のツールを元のMCPツール名で呼び出します。
 
-## トランスポート間で共通するパターン {#shared-patterns-across-transports}
+## トランスポート共通のパターン {#shared-patterns-across-transports}
 
-トランスポートを選択した後、ほとんどの統合では、次の点についても決定する必要があります。
+トランスポートを選んだ後は、多くの統合で次の項目を検討する必要があります。
 
-- ツールのサブセットのみを公開する方法（[ツールのフィルタリング](#tool-filtering)）。
+- 一部のツールだけを公開する方法（[ツールのフィルタリング](#tool-filtering)）。
 - サーバーが再利用可能なプロンプトも提供するかどうか（[プロンプト](#prompts)）。
 - `list_tools()` をキャッシュするかどうか（[キャッシュ](#caching)）。
-- MCP アクティビティがトレースにどのように表示されるか（[トレーシング](#tracing)）。
+- MCPのアクティビティがトレースにどのように表示されるか（[トレーシング](#tracing)）。
 
-ローカル MCP サーバー（`MCPServerStdio`、`MCPServerSse`、`MCPServerStreamableHttp`）では、承認ポリシーと呼び出しごとの `_meta` ペイロードも共通の概念です。Streamable HTTP のセクションに最も完全な例があり、同じパターンを他のローカルトランスポートにも適用できます。
+ローカルMCPサーバー（`MCPServerStdio`、`MCPServerSse`、`MCPServerStreamableHttp`）では、承認ポリシーと呼び出しごとの `_meta` ペイロードも共通の概念です。Streamable HTTP のセクションに最も詳しい例があり、同じパターンをほかのローカルトランスポートにも適用できます。
 
-## 1. ホステッド MCP サーバーツール {#1-hosted-mcp-server-tools}
+## 1. ホスト型MCPサーバーツール {#1-hosted-mcp-server-tools}
 
-ホステッドツールでは、ツールのラウンドトリップ全体が OpenAI のインフラストラクチャ内で実行されます。コード側でツールの一覧取得や呼び出しを行う代わりに、[`HostedMCPTool`][agents.tool.HostedMCPTool] がサーバーラベルとオプションのコネクターメタデータを Responses API に転送します。モデルは、Python プロセスへの追加のコールバックなしに、リモートサーバーのツールを一覧取得して呼び出します。現在、ホステッドツールは、Responses API のホステッド MCP 統合をサポートする OpenAI モデルで動作します。
+ホスト型ツールでは、ツール呼び出しの一連のやり取りがすべてOpenAIのインフラストラクチャー上で行われます。コードでツールの一覧を取得して呼び出す代わりに、[`HostedMCPTool`][agents.tool.HostedMCPTool] がサーバーラベルと、必要に応じてコネクターのメタデータを Responses API に渡します。モデルは、Python プロセスへの追加のコールバックなしに、リモートサーバーのツールの一覧を取得して呼び出します。現在、ホスト型ツールは、Responses API のホスト型MCP統合に対応するOpenAIモデルで使用できます。
 
-### 基本的なホステッド MCP ツール {#basic-hosted-mcp-tool}
+### ホスト型MCPツールの基本設定 {#basic-hosted-mcp-tool}
 
-エージェントの `tools` リストに [`HostedMCPTool`][agents.tool.HostedMCPTool] を追加して、ホステッドツールを作成します。`tool_config`
-dict は、REST API に送信する JSON を反映します。
+ホスト型ツールを作成するには、エージェントの `tools` リストに [`HostedMCPTool`][agents.tool.HostedMCPTool] を追加します。`tool_config` の辞書は、
+REST API に送信する JSON と同じ構造です。
 
 ```python
 import asyncio
@@ -141,14 +140,14 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-ホステッドサーバーはツールを自動的に公開するため、`mcp_servers` に追加する必要はありません。
+ホスト型サーバーはツールを自動的に公開します。`mcp_servers` に追加する必要はありません。
 
-ホステッドツール検索でホステッド MCP サーバーを遅延ロードする場合は、`tool_config["defer_loading"] = True` を設定し、[`ToolSearchTool`][agents.tool.ToolSearchTool] をエージェントに追加します。これは OpenAI Responses モデルでのみサポートされます。ツール検索の完全な設定と制約については、[ツール](tools.md#hosted-tool-search)を参照してください。
+ホスト型ツール検索でホスト型MCPサーバーを遅延読み込みするには、`tool_config["defer_loading"] = True` を設定し、[`ToolSearchTool`][agents.tool.ToolSearchTool] をエージェントに追加します。この機能は、OpenAIの Responses API 対応モデルでのみ利用できます。ツール検索の設定手順と制約については、[ツール](tools.md#hosted-tool-search)を参照してください。
 
-### ホステッド MCP 結果のストリーミング {#streaming-hosted-mcp-results}
+### ホスト型MCPの結果のストリーミング {#streaming-hosted-mcp-results}
 
-ホステッドツールは、関数ツールとまったく同じ方法でストリーミング結果をサポートします。モデルがまだ処理中の間に、増分 MCP 出力を
-取得するには、`Runner.run_streamed` を使用します。
+ホスト型ツールは、関数ツールとまったく同じ方法で結果のストリーミングに対応しています。`Runner.run_streamed` を使うと、
+モデルが処理を続けている間に、順次届くMCPの出力を受け取れます。
 
 ```python
 result = Runner.run_streamed(agent, "Summarise this repository's top languages")
@@ -160,7 +159,7 @@ print(result.final_output)
 
 ### オプションの承認フロー {#optional-approval-flows}
 
-サーバーが機密性の高い操作を実行できる場合、各ツールの実行前に人間またはプログラムによる承認を必須にできます。`tool_config` 内の `require_approval` に、単一のポリシー（`"always"`、`"never"`）またはツール名をポリシーにマッピングする dict を設定します。Python 内で判断するには、`on_approval_request` コールバックを指定します。
+サーバーが機密性の高い操作を実行できる場合は、ツールを実行するたびに、人による承認やプログラムによる承認を必須にできます。`tool_config` の `require_approval` に、単一のポリシー（`"always"`、`"never"`）か、ツール名をポリシーに対応付ける辞書を設定します。Python 内で承認を判断するには、`on_approval_request` コールバックを指定します。
 
 ```python
 from agents import MCPToolApprovalFunctionResult, MCPToolApprovalRequest
@@ -190,11 +189,11 @@ agent = Agent(
 )
 ```
 
-コールバックは同期または非同期にでき、モデルが実行を継続するために承認データを必要とするたびに呼び出されます。
+コールバックは同期でも非同期でもよく、モデルが処理を続けるために承認情報を必要とするたびに呼び出されます。
 
-### コネクターを基盤とするホステッドサーバー {#connector-backed-hosted-servers}
+### コネクターを利用するホスト型サーバー {#connector-backed-hosted-servers}
 
-ホステッド MCP は OpenAI コネクターもサポートします。`server_url` を指定する代わりに、`connector_id` とアクセストークンを指定します。Responses API が認証を処理し、ホステッドサーバーがコネクターのツールを公開します。
+ホスト型MCPはOpenAIコネクターにも対応しています。`server_url` を指定する代わりに、`connector_id` とアクセストークンを指定します。Responses API が認証を処理し、ホスト型サーバーがコネクターのツールを公開します。
 
 ```python
 import os
@@ -210,11 +209,35 @@ HostedMCPTool(
 )
 ```
 
-ストリーミング、承認、コネクターを含む、完全に動作するホステッドツールのサンプルは、[`examples/hosted_mcp`](https://github.com/openai/openai-agents-python/tree/main/examples/hosted_mcp)にあります。
+ストリーミング、承認、コネクターを含む、実行可能なホスト型ツールのサンプルコードは、[`examples/hosted_mcp`](https://github.com/openai/openai-agents-python/tree/main/examples/hosted_mcp) にあります。
 
-## 2. Streamable HTTP MCP サーバー {#2-streamable-http-mcp-servers}
+## 2. Streamable HTTP MCPサーバー {#2-streamable-http-mcp-servers}
 
-ネットワーク接続を自身で管理する場合は、[`MCPServerStreamableHttp`][agents.mcp.server.MCPServerStreamableHttp] を使用します。Streamable HTTP サーバーは、トランスポートを管理する場合や、低レイテンシーを維持しながら独自のインフラストラクチャ内でサーバーを実行する場合に最適です。
+ネットワーク接続を自分で管理する場合は、[`MCPServerStreamableHttp`][agents.mcp.server.MCPServerStreamableHttp] を使用します。Streamable HTTP サーバーは、トランスポートを自分で制御したい場合や、レイテンシーを抑えながら自社のインフラストラクチャー内でサーバーを運用したい場合に適しています。
+
+ローカルサーバーを起動せずに Streamable HTTP を試すには、信頼できるリモートサーバーに接続します。次の例ではMCPトークンを送信しないため、サーバーが匿名リクエストを受け付けることを確認してください。このスクリプトは、ツールやモデルを呼び出さずに、ツール名を出力します。
+
+```python
+import asyncio
+
+from agents.mcp import MCPServerStreamableHttp
+
+
+async def main() -> None:
+    async with MCPServerStreamableHttp(
+        name="DeepWiki",
+        params={"url": "https://mcp.deepwiki.com/mcp", "timeout": 15},
+        client_session_timeout_seconds=15,
+    ) as server:
+        print([tool.name for tool in await server.list_tools()])
+
+
+asyncio.run(main())
+```
+
+`await server.list_tools()` は、OpenAIの API キーなしで呼び出せます。[DeepWiki の完全なサンプルコード](https://github.com/openai/openai-agents-python/tree/main/examples/mcp/streamable_http_remote_example)ではエージェントを実行するため、`OPENAI_API_KEY` が必要です。
+
+ベアラートークンを必要とするローカルサーバーでエージェントを実行するには、`OPENAI_API_KEY` と `MCP_SERVER_TOKEN` の両方を設定します。MCPトークンは `Authorization` ヘッダーで渡します。
 
 ```python
 import asyncio
@@ -250,38 +273,38 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-コンストラクターは、次の追加オプションを受け入れます。
+コンストラクターでは、次の追加オプションを指定できます。
 
-- `client_session_timeout_seconds` は MCP ClientSession の読み取りタイムアウトを制御し、`MCPServerStdio`、`MCPServerSse`、`MCPServerStreamableHttp` ではデフォルトで `5` 秒です。`datetime.timedelta` で表現可能で、1 マイクロ秒以上の正の有限値を指定すると、有限のタイムアウトが設定されます。`None` と `0` を指定すると無効になります。その他の値は、サーバーの構築時に拒否されます。
+- `client_session_timeout_seconds` はMCP ClientSession の読み取りタイムアウトを制御します。`MCPServerStdio`、`MCPServerSse`、`MCPServerStreamableHttp` では、既定値は `5` 秒です。`datetime.timedelta` で表現可能な、1 マイクロ秒以上の正の有限値を指定すると、有限のタイムアウトが設定されます。`None` または `0` を指定すると、タイムアウトは無効になります。それ以外の値は、サーバーオブジェクトの構築時に拒否されます。
 - `use_structured_content` は、テキスト出力より `tool_result.structured_content` を優先するかどうかを切り替えます。
-- `max_retry_attempts` は、SDK がこのサーバー上で `list_tools()` と `call_tool()` を再試行する回数を制限します。デフォルト（`0`）では、これらの再試行は無効です。`-1` を指定すると制限が解除されます。
+- `max_retry_attempts` は、このサーバーで SDK が `list_tools()` と `call_tool()` を再試行する回数を制限します。既定値（`0`）では、再試行は無効です。`-1` を指定すると、回数制限がなくなります。
 
-    ツールが返金を実行し、その応答が失われた場合、再試行によって 2 回目の返金が実行される可能性があります。サーバー上で呼び出すすべてのツールが安全に繰り返せる場合にのみ、再試行を有効にしてください。たとえば、決済サービスが各キーにつき 1 回のみ返金を行う場合、返金ツールは各試行で同じ冪等性キーを再利用できます。それ以外の場合は、再試行を無効のままにしてください。再試行する前に、サービスが変更を適用せずに最初のリクエストの処理を完了したことを確認してください。
+    ツールが返金を処理した後で応答が失われた場合、再試行によって二重に返金されることがあります。サーバーで呼び出すすべてのツールを安全に繰り返し実行できる場合にのみ、再試行を有効にしてください。たとえば、決済サービスがキーごとに一度しか返金を行わない場合、返金ツールは毎回同じ冪等性キーを使用できます。それ以外の場合は、再試行を無効のままにしてください。再度試す前に、サービス側で最初のリクエストの処理が完了し、変更が適用されていないことを確認してください。
 
-- `retry_backoff_seconds_base` は、指数バックオフの基本遅延を秒単位で設定します。
-- `retry_backoff_seconds_max` は、再試行間の遅延上限を秒単位で設定します。`None`（デフォルト）では、指数バックオフの上限は設定されません。
-- `max_list_pages` は、自動的な `list_tools()` または `list_prompts()` の呼び出しごとに、正常に取得できるページ数を制限します。`None`（デフォルト）では、ページ制限は適用されません。正の整数を上限として設定した場合、許可された最後のページで完了すれば成功します。それ以降も継続しようとすると、部分的なリストを返したりキャッシュしたりせずに `UserError` が発生します。
-- `tool_filter` を使用すると、ツールのサブセットのみを公開できます（[ツールのフィルタリング](#tool-filtering)を参照）。
-- `require_approval` は、ローカル MCP ツールで人間参加型の承認ポリシーを有効にします。
-- `failure_error_function` は、モデルに表示される MCP ツールの失敗メッセージをカスタマイズします。代わりにエラーを発生させるには、`None` に設定します。
-- `tool_meta_resolver` は、`call_tool()` の前に、呼び出しごとの MCP `_meta` ペイロードを注入します。
-- `custom_data_extractor` は `MCPToolCustomDataContext` を受け取り、出力された MCP ツール出力項目用の SDK 専用カスタムデータを返します。
+- `retry_backoff_seconds_base` は、指数バックオフの基本待機時間を秒単位で設定します。
+- `retry_backoff_seconds_max` は、再試行間の待機時間の上限を秒単位で設定します。`None`（既定値）では、指数バックオフに上限はありません。
+- `max_list_pages` は、自動の `list_tools()` または `list_prompts()` の 1 回の呼び出しで正常に取得できるページ数を制限します。`None`（既定値）では、ページ数の制限はありません。正の整数を指定した場合、上限のページで取得が完了すれば成功します。さらにページが続く場合は、部分的な一覧を返したりキャッシュしたりせずに `UserError` を送出します。
+- `tool_filter` を使うと、一部のツールだけを公開できます（[ツールのフィルタリング](#tool-filtering)を参照）。
+- `require_approval` は、ローカルMCPツールで人間が介在する承認ポリシーを有効にします。
+- `failure_error_function` は、モデルに表示されるMCPツールの失敗メッセージをカスタマイズします。代わりにエラーを送出するには、`None` に設定します。
+- `tool_meta_resolver` は、`call_tool()` の前に、呼び出しごとのMCP `_meta` ペイロードを挿入します。
+- `custom_data_extractor` は `MCPToolCustomDataContext` を受け取り、出力されるMCPツールの出力項目に付加する、SDK 内でのみ使用されるカスタムデータを返します。
 
-### ローカル MCP サーバーの承認ポリシー {#approval-policies-for-local-mcp-servers}
+### ローカルMCPサーバーの承認ポリシー {#approval-policies-for-local-mcp-servers}
 
-`MCPServerStdio`、`MCPServerSse`、`MCPServerStreamableHttp` は、いずれも `require_approval` を受け入れます。
+`MCPServerStdio`、`MCPServerSse`、`MCPServerStreamableHttp` は、いずれも `require_approval` を受け付けます。
 
-サポートされる形式：
+対応する形式は、次のとおりです。
 
-- すべてのツールに対する `"always"` または `"never"`。
-- `True` はすべてのツールに承認を必須とし、`False` はどのツールにも承認を必須としません（それぞれ `"always"` および `"never"` と同等です）。
-- ツールごとのマップ。例：`{"delete_file": "always", "read_file": "never"}`。
-- グループ化されたオブジェクト：`{"always": {"tool_names": [...]}, "never": {"tool_names": [...]}}`。
-- `(run_context, agent, tool) -> bool | Awaitable[bool]` というシグネチャを持つ、同期または非同期の callable。承認を必須にするには `True` を、承認なしで呼び出しを許可するには `False` を返します。
+- すべてのツールに適用する `"always"` または `"never"`。
+- `True` はすべてのツールに承認を求め、`False` はどのツールにも承認を求めません（それぞれ `"always"` と `"never"` に相当します）。
+- ツールごとのマッピング。例: `{"delete_file": "always", "read_file": "never"}`。
+- グループ化したオブジェクト: `{"always": {"tool_names": [...]}, "never": {"tool_names": [...]}}`。
+- `(run_context, agent, tool) -> bool | Awaitable[bool]` のシグネチャーを持つ同期または非同期の呼び出し可能オブジェクト。承認を必須にするには `True` を、承認なしで呼び出しを許可するには `False` を返します。
 
-ツールごとのマップとグループ化されたオブジェクトは、いずれも MCP ツール名と完全一致します。省略したツールは、サーバーが後から追加するツールも含め、承認なしで実行できます。`"*"` は、`*` という名前のツールにのみ一致します。
+ツールごとのマッピングとグループ化したオブジェクトは、どちらもMCPツール名の完全一致で判定します。指定しなかったツールは、サーバーが後から追加したものも含め、承認なしで実行できます。`"*"` は、`*` という名前のツールにのみ一致します。
 
-すべてのツールに承認を必須とするには、`require_approval="always"` を設定します。例外を設けるには、callable を使用します。次の例では、`list_files` を除くすべてのツールに承認を必須とします。
+すべてのツールに承認を必須にするには、`require_approval="always"` を設定します。例外を設けるには、呼び出し可能オブジェクトを使用します。次の例では、`list_files` 以外のすべてのツールに承認を求めます。
 
 ```python
 from agents.mcp import MCPServerStreamableHttp
@@ -293,17 +316,17 @@ server = MCPServerStreamableHttp(
 )
 ```
 
-callable は、現在の `RunContextWrapper`、エージェント、および `tool.annotations` を含む元の MCP SDK `Tool` を受け取ります。callable は、アプリケーションコンテキストまたはツールメタデータを使用して、承認が必要かどうかを判断できます。サーバーが提供するアノテーションは参考情報です。アプリケーションがサーバーによる分類を信頼している場合にのみ、承認を省略するために使用してください。
+呼び出し可能オブジェクトは、現在の `RunContextWrapper`、エージェント、および `tool.annotations` を含む元のMCP SDK の `Tool` を受け取ります。アプリケーションのコンテキストやツールのメタデータを使って、承認が必要かどうかを判断できます。サーバーが提供するアノテーションは参考情報です。アプリケーションがサーバーの分類を信頼している場合にのみ、承認を省略するために使用してください。
 
-`FunctionTool.needs_approval` callable とは異なり、ローカル MCP の `require_approval` callable は、特定の呼び出しの引数や呼び出し ID を受け取りません。
+`FunctionTool.needs_approval` の呼び出し可能オブジェクトとは異なり、ローカルMCPの `require_approval` の呼び出し可能オブジェクトは、個々の呼び出しの引数や呼び出し ID を受け取りません。
 
-`agent` を指定せずに `MCPUtil.to_function_tool()` を直接呼び出した場合、callable ポリシーは呼び出されず、変換されたツールには承認が必要になります。このフェイルクローズドのフォールバックは、従来の直接変換呼び出しに適用されます。
+`agent` を指定せずに `MCPUtil.to_function_tool()` を直接呼び出した場合、呼び出し可能なポリシーは実行されず、変換されたツールには承認が必要になります。このフェイルクローズのフォールバックは、従来の変換 API を直接呼び出す場合に適用されます。
 
-一時停止と再開を含む完全なフローについては、[人間参加型処理](human_in_the_loop.md)および `examples/mcp/get_all_mcp_tools_example/main.py` を参照してください。
+一時停止から再開までの完全なフローについては、[人間による介入](human_in_the_loop.md)と `examples/mcp/get_all_mcp_tools_example/main.py` を参照してください。
 
-### `tool_meta_resolver` を使用した呼び出しごとのメタデータ {#per-call-metadata-with-tool_meta_resolver}
+### `tool_meta_resolver` による呼び出しごとのメタデータ {#per-call-metadata-with-tool_meta_resolver}
 
-MCP サーバーが `_meta` 内のリクエストメタデータ（テナント ID やトレースコンテキストなど）を想定している場合は、`tool_meta_resolver` を使用します。以下の例では、`Runner.run(...)` に対して `context` として `dict` を渡すことを前提としています。
+MCPサーバーが `_meta` にリクエストのメタデータ（テナント ID やトレースコンテキストなど）を必要とする場合は、`tool_meta_resolver` を使用します。次の例では、`Runner.run(...)` の `context` として `dict` を渡すことを前提としています。
 
 ```python
 from agents.mcp import MCPServerStreamableHttp, MCPToolMetaContext
@@ -324,27 +347,31 @@ server = MCPServerStreamableHttp(
 )
 ```
 
-実行コンテキストが Pydantic モデル、dataclass、またはカスタムクラスの場合は、属性アクセスを使用してテナント ID を読み取ります。
+実行コンテキストが Pydantic モデル、データクラス、またはカスタムクラスの場合は、代わりに属性アクセスでテナント ID を取得します。
 
-### ハンドオフをまたぐ認証情報 {#credentials-across-handoffs}
+### ハンドオフ前後の認証情報 {#credentials-across-handoffs}
 
-2 つのエージェントが、`params["headers"]` 内に固定の `Authorization` ヘッダーを持つ `MCPServerStreamableHttp` インスタンスを共有する場合、MCP サーバーはハンドオフの前後で同じ認証情報を受け取ります。
+2 つのエージェントが `params["headers"]` に固定の `Authorization` ヘッダーを持つ `MCPServerStreamableHttp` インスタンスを共有する場合、MCPサーバーはハンドオフの前後で同じ認証情報を受け取ります。
 
-サーバーがエージェントを区別する必要がある場合は、エージェントごとに個別の `MCPServerStreamableHttp` インスタンスを作成します。どちらのインスタンスでも同じ URL を使用できます。各インスタンスには、そのエージェントに属するものとしてサーバーが検証できる認証情報を指定します。各インスタンスを、それぞれのエージェントの `mcp_servers` リストに渡します。
+サーバーでエージェントを区別する必要がある場合は、エージェントごとに別々の `MCPServerStreamableHttp` インスタンスを作成します。両方のインスタンスで同じ URL を使用できます。各インスタンスには、サーバーがそのエージェントのものだと確認できる認証情報を指定します。各インスタンスは、対応するエージェントの `mcp_servers` リストに渡します。
 
-MCP サーバーはツール呼び出しごとに認証情報を検証し、呼び出し元が要求されたリソースでそのツールを使用できるかを確認する必要があります。クライアントは、`tool_meta_resolver` を通じて `_meta` に任意のエージェント名を指定できます。この署名されていないラベルはログ記録にのみ使用し、それに基づいてアクセス権を付与しないでください。
+MCPサーバーはツール呼び出しのたびに認証情報を検証し、呼び出し元に、要求されたリソースに対してそのツールを使用する権限があるか確認する必要があります。クライアントは `tool_meta_resolver` を通じて、`_meta` に任意のエージェント名を指定できます。この署名のないラベルはログ記録にのみ使用し、これを根拠にアクセスを許可しないでください。
 
-### MCP ツールの出力：テキスト、画像、その他のコンテンツ {#mcp-tool-outputs-text-images-and-other-content}
+### MCPツールの出力: テキスト、画像、その他のコンテンツ {#mcp-tool-outputs-text-images-and-other-content}
 
-MCP の実行結果がコンテンツブロックを使用する場合、SDK はテキストコンテンツをテキスト出力として転送し、画像コンテンツをツール出力内の画像タイプのエントリにマッピングします。音声ブロックやリソースブロックなど、その他の MCP コンテンツブロック型については、SDK はブロックの有効な JSON シリアライズ値を持つテキスト出力を転送します。複数のコンテンツブロックを含むレスポンスは、出力項目のリストとして転送されます。`use_structured_content=True` が空でなくエラーでもない `structuredContent` ペイロードを選択した場合、その構造化ペイロードがこれらのコンテンツブロックより優先されます。構造化コンテンツが存在しないか空の場合は、コンテンツブロックにフォールバックします。
+MCPの結果がコンテンツブロックを使っている場合、SDK はテキストコンテンツをテキスト出力として転送し、画像コンテンツはツール出力内の画像型の項目に変換します。音声ブロックやリソースブロックなど、その他の種類のMCPコンテンツブロックは、そのブロックを有効な JSON にシリアライズした値を持つテキスト出力として転送します。複数のコンテンツブロックを含む応答は、出力項目のリストとして転送されます。`use_structured_content=True` が、空ではなくエラーでもない `structuredContent` ペイロードを選択した場合は、その構造化ペイロードがコンテンツブロックより優先されます。構造化コンテンツがないか空の場合は、コンテンツブロックにフォールバックします。
 
-## 3. SSE 対応 HTTP MCP サーバー {#3-http-with-sse-mcp-servers}
+`custom_data_extractor` コールバックでは、`context.tool_output` を使って SDK が選択した結果を確認できます。たとえば、SDK が配列 `["sale", "clearance"]` を選択した場合、このフィールドにはその配列が JSON 文字列として格納されます。SDK が代わりにコンテンツブロックを使用した場合は、変換後のブロックが格納されます。
+
+`context.structured_content` には、JSON オブジェクトの読み取り専用コピーが格納されます。配列、スカラー、または値がない場合は `None` になります。
+
+## 3. HTTP with SSE MCPサーバー {#3-http-with-sse-mcp-servers}
 
 !!! warning
 
-    MCP プロジェクトでは、Server-Sent Events トランスポートが非推奨になっています。新しい統合では Streamable HTTP または stdio を優先し、SSE は従来のサーバーでのみ使用してください。
+    MCPプロジェクトでは、Server-Sent Events トランスポートは非推奨です。新しい統合では Streamable HTTP または stdio を優先し、SSE は従来のサーバーに対してのみ使用してください。
 
-MCP サーバーが SSE 対応 HTTP トランスポートを実装している場合は、[`MCPServerSse`][agents.mcp.server.MCPServerSse] をインスタンス化します。トランスポートを除けば、API は Streamable HTTP サーバーと同一です。
+MCPサーバーが HTTP with SSE トランスポートを実装している場合は、[`MCPServerSse`][agents.mcp.server.MCPServerSse] をインスタンス化します。トランスポートを除き、API は Streamable HTTP サーバーと同じです。
 
 ```python
 from agents import Agent, Runner
@@ -370,9 +397,9 @@ async with MCPServerSse(
     print(result.final_output)
 ```
 
-## 4. stdio MCP サーバー {#4-stdio-mcp-servers}
+## 4. stdio MCPサーバー {#4-stdio-mcp-servers}
 
-ローカルサブプロセスとして実行される MCP サーバーには、[`MCPServerStdio`][agents.mcp.server.MCPServerStdio] を使用します。SDK はプロセスを起動し、パイプを開いたままにして、コンテキストマネージャーの終了時に自動的に閉じます。このオプションは、簡単な概念実証や、サーバーがコマンドラインエントリポイントのみを公開する場合に役立ちます。
+ローカルのサブプロセスとして実行するMCPサーバーには、[`MCPServerStdio`][agents.mcp.server.MCPServerStdio] を使用します。SDK はプロセスを起動してパイプを開いたままにし、コンテキストマネージャーを抜けると自動的にパイプを閉じます。この方式は、簡単な概念実証を行う場合や、サーバーがコマンドラインのエントリーポイントのみを公開している場合に便利です。
 
 ```python
 from pathlib import Path
@@ -401,13 +428,13 @@ async with MCPServerStdio(
 
 !!! tip "パッケージランナーのコールドスタート"
 
-    `npx -y` や `uvx` などのパッケージランナーは、MCP サーバーが起動する前にパッケージをダウンロードする場合があります。接続設定の時間をダウンロードに費やさないよう、接続前にパッケージをインストールしてください。
+    `npx -y` や `uvx` などのパッケージランナーは、MCPサーバーを起動する前にパッケージをダウンロードすることがあります。接続のセットアップ中にダウンロードを待たずに済むよう、接続前にパッケージをインストールしてください。
 
-    この例では、初期化と後続のセッションリクエストにより多くの時間を確保するため、`client_session_timeout_seconds` を増やしています。MCP Python SDK v1 では、初期化中のパッケージダウンロードにも対応できます。MCP Python SDK v2 では、最初の `server/discover` リクエストに、この設定では変更されない別のタイムアウトがあります。v2 のコールドスタートが遅い場合は、パッケージを事前にインストールしてください。セッションタイムアウトを増やすだけでは、接続設定のすべての段階を制御できません。
+    この例では、初期化とその後のセッションリクエストにより多くの時間を確保するために、`client_session_timeout_seconds` を引き上げています。MCP Python SDK v1 では、これにより初期化中のパッケージのダウンロード時間も確保できます。MCP Python SDK v2 では、最初の `server/discover` リクエストに別のタイムアウトがあり、この設定では変更されません。v2 のコールドスタートに時間がかかる場合は、パッケージを事前にインストールしてください。セッションのタイムアウトを延ばすだけでは、接続のセットアップの全段階を制御できません。
 
-## 5. MCP サーバーマネージャー {#5-mcp-server-manager}
+## 5. MCPサーバーマネージャー {#5-mcp-server-manager}
 
-複数の MCP サーバーがある場合は、`MCPServerManager` を使用して事前に接続し、正常に接続されたサーバーのサブセットをエージェントに公開します。コンストラクターのオプションと再接続の動作については、[MCPServerManager API リファレンス](ref/mcp/manager.md)を参照してください。
+複数のMCPサーバーがある場合は、`MCPServerManager` を使用して事前に接続し、接続に成功したサーバーだけをエージェントに公開できます。コンストラクターのオプションと再接続時の動作については、[MCPServerManager API リファレンス](ref/mcp/manager.md)を参照してください。
 
 ```python
 from agents import Agent, Runner
@@ -428,27 +455,27 @@ async with MCPServerManager(servers) as manager:
     print(result.final_output)
 ```
 
-主な動作：
+主な動作:
 
-- `drop_failed_servers=True`（デフォルト）の場合、`active_servers` には正常に接続されたサーバーのみが含まれます。
-- 入力 iterable に同じサーバーオブジェクトが繰り返し含まれている場合、マネージャーはそのサーバーを 1 回だけ所有します。`all_servers` と `active_servers` にはそれぞれ 1 つのエントリが含まれ、そのサーバーに対する接続とクリーンアップは 1 回だけ実行されます。
+- `drop_failed_servers=True`（既定値）の場合、`active_servers` に含まれるのは接続に成功したサーバーのみです。
+- 入力のイテラブルに同じサーバーオブジェクトが複数回含まれている場合でも、マネージャーはそのサーバーを 1 つとして管理します。`all_servers` と `active_servers` にはそれぞれ 1 件だけ登録され、そのサーバーの接続とクリーンアップはそれぞれ 1 回だけ実行されます。
 - 失敗は `failed_servers` と `errors` で追跡されます。
-- 最初の接続失敗時に例外を発生させるには、`strict=True` を設定します。
-- 失敗したサーバーを再試行するには `reconnect(failed_only=True)` を、すべてのサーバーを再起動するには `reconnect(failed_only=False)` を呼び出します。
-- `connect_all()`、`reconnect()`、`cleanup_all()` の呼び出しは直列化されます。1 つのライフサイクル操作がすでに実行中の場合、別のライフサイクル操作は、同じサーバーへの接続またはクリーンアップを同時に行わず、その操作が完了するまで待機します。
-- ライフサイクルの動作を調整するには、`connect_timeout_seconds`、`cleanup_timeout_seconds`、`connect_in_parallel` を設定します。どちらのライフサイクルタイムアウトもデフォルトは 10 秒です。正の有限秒、または無効にするための `None` を受け入れ、構築時と代入時の両方で検証されます。ゼロは即時の期限を作成するため拒否されます。
+- 最初の接続失敗時に例外を送出するには、`strict=True` を設定します。
+- 接続に失敗したサーバーで再試行するには `reconnect(failed_only=True)` を、すべてのサーバーを再起動するには `reconnect(failed_only=False)` を呼び出します。
+- `connect_all()`、`reconnect()`、`cleanup_all()` の呼び出しは順番に実行されます。ライフサイクル操作がすでに進行中の場合、別のライフサイクル操作は、同じサーバーの接続やクリーンアップを同時に実行せず、先の操作が完了するまで待機します。
+- ライフサイクルの動作を調整するには、`connect_timeout_seconds`、`cleanup_timeout_seconds`、`connect_in_parallel` を設定します。2 つのライフサイクルタイムアウトの既定値は、どちらも 10 秒です。秒単位の正の有限値、またはタイムアウトを無効にする `None` を指定できます。値は構築時と代入時の両方で検証されます。0 を指定すると即座に期限に達するため、拒否されます。
 
-## 共通のサーバー機能 {#common-server-capabilities}
+## サーバーの共通機能 {#common-server-capabilities}
 
-以降のセクションは、MCP サーバーの各トランスポートに適用されます。ただし、正確な API サーフェスはサーバークラスによって異なります。
+以下のセクションは、MCPサーバーの各トランスポートに共通して適用されます。利用できる API の詳細はサーバークラスによって異なります。
 
 ## ツールのフィルタリング {#tool-filtering}
 
-各 MCP サーバーはツールフィルターをサポートしており、エージェントが必要とする関数のみを公開できます。フィルタリングは、構築時または実行ごとに動的に行えます。
+各MCPサーバーはツールフィルターに対応しており、エージェントに必要な機能だけを公開できます。フィルタリングは、サーバーオブジェクトの構築時に設定することも、実行ごとに動的に行うこともできます。
 
-### 静的ツールフィルタリング {#static-tool-filtering}
+### 静的なツールフィルタリング {#static-tool-filtering}
 
-単純な許可リストとブロックリストを設定するには、[`create_static_tool_filter`][agents.mcp.create_static_tool_filter] を使用します。
+単純な許可リストやブロックリストを設定するには、[`create_static_tool_filter`][agents.mcp.create_static_tool_filter] を使用します。
 
 ```python
 from pathlib import Path
@@ -466,11 +493,11 @@ filesystem_server = MCPServerStdio(
 )
 ```
 
-`allowed_tool_names` と `blocked_tool_names` の両方を指定した場合、SDK は最初に許可リストを適用し、その後、残りのセットからブロックされたツールを削除します。
+`allowed_tool_names` と `blocked_tool_names` の両方を指定すると、SDK は先に許可リストを適用し、残ったツールからブロック対象のツールを除外します。
 
-### 動的ツールフィルタリング {#dynamic-tool-filtering}
+### 動的なツールフィルタリング {#dynamic-tool-filtering}
 
-より複雑なロジックには、[`ToolFilterContext`][agents.mcp.ToolFilterContext] を受け取る callable を渡します。callable は同期または非同期にでき、ツールを公開する場合は `True` を返します。
+より複雑な条件が必要な場合は、[`ToolFilterContext`][agents.mcp.ToolFilterContext] を受け取る呼び出し可能オブジェクトを渡します。このオブジェクトは同期でも非同期でもよく、ツールを公開する場合は `True` を返します。
 
 ```python
 from pathlib import Path
@@ -496,11 +523,11 @@ async with MCPServerStdio(
     ...
 ```
 
-フィルターコンテキストは、アクティブな `run_context`、ツールを要求している `agent`、および `server_name` を公開します。
+フィルターコンテキストでは、現在の `run_context`、ツールを要求している `agent`、および `server_name` を参照できます。
 
-## ツールガードレール {#tool-guardrails}
+## ツールのガードレール {#tool-guardrails}
 
-ローカル MCP サーバークラスは、`tool_input_guardrails` と `tool_output_guardrails` を受け入れます。SDK は、フィルタリング後に残ったすべての MCP ツールに、これらのサーバー全体のガードレールを適用します。入力ガードレールは MCP サーバー呼び出しを防止し、代替コンテンツを提供できます。一方、出力ガードレールは、SDK がモデルに実行結果を返す前に、変換された MCP の実行結果を検査します。これらのガードレールでは、[ツールガードレール](guardrails.md#tool-guardrails)で説明されているものと同じ、関数ツールの実行パイプライン、承認順序、実行結果の追跡、およびトリップワイヤー例外が使用されます。
+ローカルMCPサーバークラスは、`tool_input_guardrails` と `tool_output_guardrails` を受け付けます。SDK は、フィルタリング後に残ったすべてのMCPツールに、このサーバー共通のガードレールを適用します。入力ガードレールはMCPサーバーへの呼び出しを阻止して代替コンテンツを返すことができます。出力ガードレールは、SDK がモデルに返す前に、変換されたMCPの結果を検査します。これらのガードレールは、[ツールのガードレール](guardrails.md#tool-guardrails)で説明されているものと同じ、関数ツールの実行パイプライン、承認の順序、結果の追跡、トリップワイヤー例外を使用します。
 
 ```python
 import json
@@ -529,15 +556,15 @@ filesystem_server = MCPServerStdio(
 )
 ```
 
-この設定は、`MCPServerStdio`、`MCPServerSse`、`MCPServerStreamableHttp` などのローカル MCP サーバーオブジェクトによって公開されるツールにのみ適用されます。Responses API がホステッドツールとして実行する [`HostedMCPTool`][agents.tool.HostedMCPTool] に、クライアント側のツールガードレールを追加するものではありません。
+この設定は、`MCPServerStdio`、`MCPServerSse`、`MCPServerStreamableHttp` などのローカルMCPサーバーオブジェクトが公開するツールにのみ適用されます。Responses API がホスト型ツールとして実行する [`HostedMCPTool`][agents.tool.HostedMCPTool] に、クライアント側のツールガードレールが追加されるわけではありません。
 
 ## プロンプト {#prompts}
 
-MCP サーバーは、エージェントの instructions を動的に生成するプロンプトも提供できます。プロンプトをサポートするサーバーは、次の 2 つの
-メソッドを公開します。
+MCPサーバーは、エージェントへの指示を動的に生成するプロンプトも提供できます。プロンプトに対応するサーバーは、次の
+2 つのメソッドを公開します。
 
 - `list_prompts()` は、使用可能なプロンプトテンプレートを列挙します。
-- `get_prompt(name, arguments)` は、必要に応じてパラメーターを指定して、具体的なプロンプトを取得します。
+- `get_prompt(name, arguments)` は、具体的なプロンプトを取得します。必要に応じてパラメーターを指定できます。
 
 ```python
 from agents import Agent
@@ -557,29 +584,29 @@ agent = Agent(
 
 ## ページネーション {#pagination}
 
-組み込みのローカル MCP サーバークラスは、ツールとプロンプトの一覧取得時に `nextCursor` を自動的にたどります。`list_tools()` は、フィルターを適用したりキャッシュに格納したりする前に、ツールの完全なリストを収集します。`list_prompts()` は、`nextCursor=None` を含む 1 つの結合された実行結果を返します。後続ページでエラーが発生した場合や、サーバーが同じカーソルを繰り返した場合、部分的な実行結果を公開またはキャッシュする代わりに、操作でエラーが発生します。
+組み込みのローカルMCPサーバークラスは、ツールやプロンプトの一覧を取得する際に `nextCursor` を自動的にたどります。`list_tools()` は、フィルターを適用したりキャッシュに保存したりする前に、ツールの完全な一覧を取得します。`list_prompts()` は、`nextCursor=None` を含む 1 つの統合結果を返します。後続ページの取得に失敗した場合や、サーバーが同じカーソルを繰り返し返した場合は、部分的な結果を公開したりキャッシュしたりせず、エラーを送出します。
 
-リソースは明示的にページネーションされたままです。次のページを取得するには、`list_resources()` または `list_resource_templates()` から取得した `nextCursor` を、`cursor` 引数として渡します。
+リソースについては、引き続き明示的にページを指定する必要があります。次のページを取得するには、`list_resources()` または `list_resource_templates()` が返した `nextCursor` を `cursor` 引数として渡します。
 
 ## キャッシュ {#caching}
 
-エージェントを実行するたびに、各 MCP サーバーで `list_tools()` が呼び出されます。リモートサーバーでは顕著なレイテンシーが発生する可能性があるため、すべての MCP サーバークラスで `cache_tools_list` オプションが公開されています。ツール定義が頻繁に変更されないと確信できる場合にのみ、`True` に設定してください。後で最新のリストを強制的に取得するには、サーバーインスタンスで `invalidate_tools_cache()` を呼び出します。
+エージェントは実行のたびに、各MCPサーバーで `list_tools()` を呼び出します。リモートサーバーでは無視できないレイテンシーが発生することがあるため、すべてのMCPサーバークラスに `cache_tools_list` オプションが用意されています。ツール定義が頻繁には変更されないと確信できる場合にのみ、`True` に設定してください。後で最新の一覧を強制的に取得するには、サーバーインスタンスで `invalidate_tools_cache()` を呼び出します。
 
-`cache_tools_list=False` の場合でも、`call_tool()` は最後のツールリストを使用して必須引数を確認できます。同じサーバーインスタンスに再接続する場合は、`server.call_tool()` を直接呼び出す前に `await server.list_tools()` を実行してください。動的ツールフィルターを使用する場合は、`list_tools()` に `run_context` と `agent` を渡します。
+`cache_tools_list=False` を使用している場合でも、`call_tool()` は直近のツール一覧を利用して必須の引数を確認できます。同じサーバーインスタンスに再接続した場合は、`server.call_tool()` を直接呼び出す前に `await server.list_tools()` を実行してください。動的なツールフィルターを使用する場合は、`run_context` と `agent` を `list_tools()` に渡してください。
 
-キャッシュが有効な場合、各 `list_tools()` の実行結果には、ネストされた入力スキーマを含む、キャッシュ済みツール定義の分離されたコピーが含まれます。動的ツールフィルターのコールバックも、分離されたコピーを検査します。したがって、返されたツールやフィルターが受け取ったツールを変更しても、サーバーのキャッシュ済みスキーマや後続の `list_tools()` の実行結果は変更されません。
+キャッシュが有効な場合、`list_tools()` の各結果には、ネストされた入力スキーマも含め、キャッシュ内のツール定義から独立したコピーが格納されます。動的なツールフィルターのコールバックも、独立したコピーを検査します。そのため、返されたツールやフィルターが受け取ったツールを変更しても、サーバーにキャッシュされたスキーマや、その後の `list_tools()` の結果は変わりません。
 
 ## トレーシング {#tracing}
 
-[トレーシング](./tracing.md)は、次の項目を含む MCP アクティビティを自動的に取得します。
+[トレーシング](./tracing.md)は、以下を含むMCPのアクティビティを自動的に記録します。
 
-1. ツールを一覧取得するための MCP サーバー呼び出し。
-2. ツール呼び出しに関する MCP 関連情報。
+1. ツールの一覧を取得するためのMCPサーバーへの呼び出し。
+2. ツール呼び出しに関するMCP関連情報。
 
-![MCP トレーシングのスクリーンショット](../assets/images/mcp-tracing.jpg)
+![MCPトレーシングのスクリーンショット](../assets/images/mcp-tracing.jpg)
 
 ## 関連資料 {#further-reading}
 
-- [Model Context Protocol](https://modelcontextprotocol.io/) – 仕様および設計ガイド。
-- [examples/mcp](https://github.com/openai/openai-agents-python/tree/main/examples/mcp) – 実行可能な stdio、SSE、Streamable HTTP のサンプル。
-- [examples/hosted_mcp](https://github.com/openai/openai-agents-python/tree/main/examples/hosted_mcp) – 承認とコネクターを含む、完全なホステッド MCP のデモ。
+- [Model Context Protocol](https://modelcontextprotocol.io/) – 仕様と設計ガイド。
+- [examples/mcp](https://github.com/openai/openai-agents-python/tree/main/examples/mcp) – 実行可能な stdio、SSE、Streamable HTTP のサンプルコード。
+- [examples/hosted_mcp](https://github.com/openai/openai-agents-python/tree/main/examples/hosted_mcp) – 承認やコネクターを含む、ホスト型MCPの完全なサンプルコード。

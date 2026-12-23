@@ -317,7 +317,7 @@ class ReviewProtocolTest(unittest.TestCase):
         return {
             "schema_version": 1,
             "command": "uv run python -m unittest discover -s scripts",
-            "environment": "macOS, UV_DEFAULT_INDEX=https://pypi.org/simple",
+            "environment": "macOS, Python 3.13",
             "exit_status": 0,
             "non_mutation_basis": "The command is documented as non-mutating.",
             "before": fingerprints,

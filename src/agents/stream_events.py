@@ -35,6 +35,7 @@ class RunItemStreamEvent:
         "tool_search_called",
         "tool_search_output_created",
         "tool_output",
+        "provider_item_created",
         "reasoning_item_created",
         "mcp_approval_requested",
         "mcp_approval_response",

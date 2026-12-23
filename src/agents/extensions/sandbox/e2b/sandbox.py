@@ -49,7 +49,7 @@ from ....sandbox.errors import (
     WorkspaceWriteTypeError,
 )
 from ....sandbox.manifest import Manifest
-from ....sandbox.session import SandboxSession, SandboxSessionState
+from ....sandbox.session import SandboxSession, SandboxSessionState, snapshot_lifecycle
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
 from ....sandbox.session.bounded_read import collect_bounded
 from ....sandbox.session.dependencies import Dependencies
@@ -64,9 +64,14 @@ from ....sandbox.session.pty_types import (
     process_id_to_prune_from_meta,
     resolve_pty_write_yield_time_ms,
 )
-from ....sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER, RuntimeHelperScript
 from ....sandbox.session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
-from ....sandbox.session.tar_workspace import shell_tar_exclude_args
+from ....sandbox.session.tar_workspace import (
+    reapply_after_tar_resume,
+    retained_mount_authority_error,
+    tar_mounts_to_detach,
+    validate_workspace_tar_for_extraction,
+    workspace_tar_exclude_args,
+)
 from ....sandbox.snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ....sandbox.types import ExecResult, ExposedPortEndpoint, User
 from ....sandbox.util.retry import (
@@ -79,7 +84,6 @@ from ....sandbox.util.retry import (
 from ....sandbox.util.tar_utils import (
     UnsafeTarMemberError,
     prepare_tar_bytes_for_hydration,
-    validate_tar_bytes,
 )
 from ....sandbox.workspace_paths import posix_path_for_error, sandbox_path_str
 
@@ -288,6 +292,9 @@ class _E2BSandboxFactoryAPI:
         lifecycle: dict[str, object] | None = None,
         mcp: dict[str, dict[str, str]] | None = None,
     ) -> object:
+        raise NotImplementedError
+
+    async def get_info(self, *, sandbox_id: str, request_timeout: float) -> object:
         raise NotImplementedError
 
     async def _cls_connect(
@@ -766,9 +773,6 @@ class E2BSandboxSession(BaseSandboxSession):
 
     async def _validate_path_access(self, path: Path | str, *, for_write: bool = False) -> Path:
         return await self._validate_remote_path_access(path, for_write=for_write)
-
-    def _runtime_helpers(self) -> tuple[RuntimeHelperScript, ...]:
-        return (RESOLVE_WORKSPACE_PATH_HELPER,)
 
     def _current_runtime_helper_cache_key(self) -> object | None:
         return self.state.sandbox_id
@@ -1346,8 +1350,21 @@ class E2BSandboxSession(BaseSandboxSession):
                 wait_task.cancel()
             await asyncio.gather(wait_task, return_exceptions=True)
 
+    async def _restore_snapshot_into_workspace_on_resume(self) -> None:
+        if self._mount_relpaths_within_workspace():
+            # Validate older archives before clearing any live workspace contents.
+            async with snapshot_lifecycle.workspace_archive_on_resume(
+                self, clear_workspace=False
+            ) as archive:
+                await self._hydrate_workspace(archive, clear_before_extract=True)
+            return
+        await super()._restore_snapshot_into_workspace_on_resume()
+
+    async def _reapply_ephemeral_manifest_on_resume(self) -> None:
+        await reapply_after_tar_resume(self)
+
     def _tar_exclude_args(self) -> list[str]:
-        return shell_tar_exclude_args(self._persist_workspace_skip_relpaths())
+        return workspace_tar_exclude_args(self)
 
     @retry_async(
         retry_if=lambda exc, self, tar_cmd: (
@@ -1414,6 +1431,9 @@ class E2BSandboxSession(BaseSandboxSession):
 
         skip = self._persist_workspace_skip_relpaths()
         mount_targets = self.state.manifest.ephemeral_mount_targets()
+        # Native snapshots cannot exclude paths without detaching the volumes.
+        if any(not mount.ephemeral for mount, _ in mount_targets):
+            return await self._persist_workspace_via_tar()
         mount_skip_rel_paths: set[Path] = set()
         for _mount_entry, mount_path in mount_targets:
             try:
@@ -1510,7 +1530,7 @@ class E2BSandboxSession(BaseSandboxSession):
         tar_cmd = f"tar {excludes} -C {shlex.quote(root.as_posix())} -cf - . | base64 -w0"
         unmounted_mounts: list[tuple[Mount, Path]] = []
         unmount_error: WorkspaceArchiveReadError | None = None
-        for mount_entry, mount_path in self.state.manifest.ephemeral_mount_targets():
+        for mount_entry, mount_path in tar_mounts_to_detach(self.state.manifest):
             try:
                 await mount_entry.mount_strategy.teardown_for_snapshot(
                     mount_entry, self, mount_path
@@ -1572,6 +1592,9 @@ class E2BSandboxSession(BaseSandboxSession):
         return io.BytesIO(raw)
 
     async def hydrate_workspace(self, data: io.IOBase) -> None:
+        await self._hydrate_workspace(data, clear_before_extract=False)
+
+    async def _hydrate_workspace(self, data: io.IOBase, *, clear_before_extract: bool) -> None:
         root = self._workspace_root_path()
         error_root = posix_path_for_error(root)
         tar_path = f"/tmp/sandbox-hydrate-{self.state.session_id.hex}.tar"
@@ -1613,6 +1636,12 @@ class E2BSandboxSession(BaseSandboxSession):
                 )
                 self._sandbox = _as_sandbox_api(sandbox)
                 self.state.sandbox_id = str(_sandbox_id(sandbox))
+                # The image has a usable root, but a reconnect must rebuild its live helpers.
+                if self.state.manifest.mount_targets():
+                    self.state.workspace_root_ready = False
+                self._set_start_state_preserved(
+                    False, system=self._system_state_preserved_on_start()
+                )
                 self._workspace_root_ready = True
                 return
             except Exception as e:
@@ -1626,10 +1655,11 @@ class E2BSandboxSession(BaseSandboxSession):
                 ) from e
 
         try:
-            validate_tar_bytes(
+            if not validate_workspace_tar_for_extraction(
                 bytes(raw),
-                allow_external_symlink_targets=False,
-            )
+                protected=self._mount_relpaths_within_workspace(),
+            ):
+                return
         except UnsafeTarMemberError as e:
             raise WorkspaceArchiveWriteError(
                 path=error_root,
@@ -1643,6 +1673,8 @@ class E2BSandboxSession(BaseSandboxSession):
 
         try:
             raw = prepare_tar_bytes_for_hydration(bytes(raw))
+            if clear_before_extract:
+                await self._clear_workspace_root_on_resume()
             await self._ensure_workspace_root()
             envs = await self._resolved_envs()
             await _sandbox_write_file(
@@ -1803,23 +1835,35 @@ class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
         network_config = _e2b_network_config(state.exposed_ports)
         preserves_timeout_paused_state = state.on_timeout == "pause"
 
-        sandbox: object
-        reconnected = False
-        try:
-            # `_cls_connect` is the current async entrypoint for re-attaching to a sandbox id.
-            sandbox = await _sandbox_connect(
-                SandboxClass,
-                sandbox_id=state.sandbox_id,
-                timeout=state.sandbox_timeout,
-            )
-            if not state.pause_on_exit and not preserves_timeout_paused_state:
-                is_running = await _sandbox_is_running(
-                    sandbox, request_timeout=state.timeouts.keepalive_s
+        sandbox: object | None = None
+        mount_error = retained_mount_authority_error(state)
+        if mount_error is not None:
+            # Connecting would wake a paused sandbox with its old credentials.
+            try:
+                await SandboxClass.get_info(
+                    sandbox_id=state.sandbox_id, request_timeout=state.timeouts.keepalive_s
                 )
-                if not is_running:
-                    raise RuntimeError("sandbox_not_running")
-            reconnected = True
-        except Exception:
+            except _e2b_exception_types("SandboxNotFoundException"):
+                pass
+            else:
+                raise mount_error
+        else:
+            try:
+                sandbox = await _sandbox_connect(
+                    SandboxClass,
+                    sandbox_id=state.sandbox_id,
+                    timeout=state.sandbox_timeout,
+                )
+                if not state.pause_on_exit and not preserves_timeout_paused_state:
+                    if not await _sandbox_is_running(
+                        sandbox, request_timeout=state.timeouts.keepalive_s
+                    ):
+                        sandbox = None
+            except Exception:
+                sandbox = None
+
+        reconnected = sandbox is not None
+        if sandbox is None:
             sandbox = await _sandbox_create(
                 SandboxClass,
                 template=state.template,
@@ -1832,7 +1876,10 @@ class E2BSandboxClient(BaseSandboxClient[E2BSandboxClientOptions]):
                 lifecycle=_e2b_lifecycle(state.on_timeout, auto_resume=state.auto_resume),
                 mcp=state.mcp,
             )
-        if not reconnected:
+            if state.mount_authority_rebound:
+                # Only the original backend can retain a helper with the previous credentials.
+                state = state.model_copy()
+                state._mount_authority_rebound = False
             state.sandbox_id = str(_sandbox_id(sandbox))
             state.workspace_root_ready = False
 

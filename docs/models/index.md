@@ -65,6 +65,7 @@ Start with the simplest path that fits your setup:
 | If you are trying to... | Recommended path | Read more |
 | --- | --- | --- |
 | Use OpenAI models only | Use the default OpenAI provider with the Responses model path | [OpenAI models](#openai-models) |
+| Give an agent more time to try and verify a solution | Set a reasoning deadline on the Responses API | [Persistent reasoning](../running_agents.md#persistent-reasoning) |
 | Use OpenAI Responses API over websocket transport | Keep the Responses model path and enable websocket transport | [Responses WebSocket transport](#responses-websocket-transport) |
 | Use OpenAI-hosted subagents | Use the experimental hosted multi-agent model | [Hosted multi-agent](#hosted-multi-agent-experimental) |
 | Use one non-OpenAI provider | Start with the built-in provider integration points | [Non-OpenAI models](#non-openai-models) |
@@ -153,7 +154,11 @@ When using `context="all_turns"`, preserve the conversation through `previous_re
 
 #### ComputerTool model selection
 
-If an agent includes [`ComputerTool`][agents.tool.ComputerTool], the effective model on the actual Responses request determines which computer-tool payload the SDK sends. When the agent does not set `model`, normal SDK model-selection precedence applies. The built-in SDK default, currently [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna), supports the GA built-in `computer` tool. If `OPENAI_DEFAULT_MODEL` or `RunConfig.model` overrides that default, select a model that supports computer use. Set `model` on the agent when you want to choose a different capability and cost profile for the computer-use workload; for example, `model="gpt-6.2-sol"` selects GPT-6.2 Sol. Explicit `computer-use-preview` requests keep the older `computer_use_preview` payload.
+For browser tasks, try [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) to interpret screenshots and choose actions. Set `model="gpt-6.1-terra"` on the agent and register [`ComputerTool`][agents.tool.ComputerTool].
+
+`RunConfig.model` overrides the agent's model. If neither the run nor the agent specifies a model, the SDK uses `OPENAI_DEFAULT_MODEL`. If you leave that variable unset, the built-in default [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) also supports computer use.
+
+The model on the Responses request determines which payload the SDK sends. GPT-6.1 Terra and GPT-5.6 Luna use the built-in `computer` tool. Explicit `computer-use-preview` requests keep the older `computer_use_preview` payload.
 
 With a registered [`ComputerTool`][agents.tool.ComputerTool], `tool_choice="computer"`, `"computer_use"`, and `"computer_use_preview"` are normalized to the built-in selector that matches the effective request model. If no `ComputerTool` is registered, those strings continue to behave like ordinary function names.
 
@@ -376,6 +381,8 @@ You can integrate other LLM providers with these built-in paths:
 2. [`ModelProvider`][agents.models.interface.ModelProvider] is at the `Runner.run` level. This lets you say "use a custom model provider for all agents in this run". See a configurable example in [examples/model_providers/custom_example_provider.py](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/custom_example_provider.py).
 3. [`Agent.model`][agents.agent.Agent.model] lets you specify the model on a specific Agent instance. This enables you to mix and match different providers for different agents. See a configurable example in [examples/model_providers/custom_example_agent.py](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/custom_example_agent.py).
 
+If your provider accepts [live input](../running_agents.md#send-input-to-an-active-run), [`Model.get_live_input_mode()`][agents.models.interface.Model.get_live_input_mode] tells the runner when to deliver it. The default, `"steer"`, allows the runner to interrupt a request after it checks the tools and conversation settings. Return `"queue"` if canceling a request could leave remote work running. Return `"defer"` while the provider needs other input first, such as a tool result.
+
 In cases where you do not have an API key from `platform.openai.com`, we recommend disabling tracing via `set_tracing_disabled()`, or setting up a [different tracing processor](../tracing.md).
 
 ``` python
@@ -392,6 +399,12 @@ agent = Agent(name="Helping Agent", instructions="You are a Helping Agent", mode
 !!! note
 
     In these examples, we use the Chat Completions API/model, because many LLM providers still do not support the Responses API. If your LLM provider does support it, we recommend using Responses.
+
+### Report progress or pause a run
+
+If you implement a custom [`Model`][agents.models.interface.Model], set `end_turn=False` on [`ModelResponse`][agents.items.ModelResponse] to request another turn after a progress message. To pause before the next model call, set `checkpoint_reason` to a reason your app can handle. Only return a checkpoint when you can replay the output and no action awaits execution.
+
+For a stream, validate the terminal event and yield the copy returned by [`Model.with_turn_decision()`][agents.models.interface.Model.with_turn_decision]. The runner uses the adapter's decision. Fields with the same names in the raw event don't control the run.
 
 ## Mixing models in one workflow
 
@@ -463,6 +476,16 @@ english_agent = Agent(
 ## Advanced OpenAI Responses settings
 
 When you are on the OpenAI Responses path and need more control, start with `ModelSettings`.
+
+### Reasoning deadlines
+
+Use [persistent reasoning](../running_agents.md#persistent-reasoning) to give the model time to check its work across multiple calls. To control how much reasoning the model uses on a request, set `reasoning.effort` instead. You can't combine the two settings.
+
+Use the standard OpenAI Responses model with a top-level agent. A parent can't resume a checkpoint from an [agent used as a tool](../agents.md#manager-agents-as-tools). Run that agent separately or leave the deadline off the child. A top-level agent with a deadline can still call ordinary tools.
+
+Leave `truncation` unset. The SDK reserves the `clock` namespace for the hosted tool. Persistent reasoning doesn't support Chat Completions, `conversation_id`, `OpenAIConversationsSession`, or [hosted multi-agent](#hosted-multi-agent-experimental). You can use local history or [chain stored responses](../results.md#server-managed-continuation) with `previous_response_id`.
+
+Check the worker's deadline setting before resuming an approved tool. After a deadline checkpoint or with a staged renewal, an [`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel] instance lets the SDK check the setting before running the tool. With a model name or the default model, the tool can run first. If the SDK then reports a missing setting, correct it and resume from the updated `RunState` to keep the tool result.
 
 ### Common advanced `ModelSettings` options
 

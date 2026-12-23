@@ -56,7 +56,7 @@ from agents.sandbox.materialization import MaterializedFile
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.dependencies import Dependencies
 from agents.sandbox.session.runtime_helpers import (
-    RESOLVE_WORKSPACE_PATH_HELPER,
+    RESOLVE_WORKSPACE_PATH_COMMAND,
     WORKSPACE_FINGERPRINT_HELPER,
 )
 from agents.sandbox.snapshot import NoopSnapshot, SnapshotBase
@@ -358,8 +358,8 @@ class _FakeE2BCommands:
             return _FakeE2BResult()
         if _is_helper_present_command(command):
             return _FakeE2BResult()
-        if parts and parts[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
-            return _FakeE2BResult(stdout=parts[2])
+        if tuple(parts[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
+            return _FakeE2BResult(stdout=parts[5])
         if parts and parts[0] == str(WORKSPACE_FINGERPRINT_HELPER.install_path):
             return _FakeE2BResult(
                 stdout='{"fingerprint":"fake-workspace-fingerprint","version":"workspace_tar_sha256_v1"}\n'
@@ -843,12 +843,16 @@ def _visible_command_calls(sandbox: _FakeE2BSandbox) -> list[dict[str, object]]:
 
 
 def _is_helper_install_command(command: str) -> bool:
-    return RESOLVE_WORKSPACE_PATH_HELPER.install_marker in command
+    return WORKSPACE_FINGERPRINT_HELPER.install_marker in command
 
 
 def _is_helper_invoke_command(command: str) -> bool:
     parts = shlex.split(command)
-    return bool(parts) and parts[0].startswith("/tmp/openai-agents/bin/")
+    return (
+        tuple(parts[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND
+        or bool(parts)
+        and parts[0].startswith("/tmp/openai-agents/bin/")
+    )
 
 
 def _is_helper_present_command(command: str) -> bool:
@@ -998,12 +1002,14 @@ async def test_e2b_mkdir_probes_the_parent_with_a_posix_path() -> None:
 
 
 @pytest.mark.asyncio
-async def test_e2b_start_installs_runtime_helpers() -> None:
+async def test_e2b_start_needs_no_resolver_installation() -> None:
     session, sandbox = _session(workspace_root_ready=False)
 
     await session.start()
 
-    assert any(_is_helper_install_command(str(call["command"])) for call in sandbox.commands.calls)
+    assert not any(
+        _is_helper_install_command(str(call["command"])) for call in sandbox.commands.calls
+    )
 
 
 @pytest.mark.asyncio
@@ -1398,6 +1404,9 @@ async def test_e2b_resume_reuses_live_kill_timeout_sandbox(
             _ = request_timeout
             return True
 
+    live = _LiveSandbox()
+    live.commands.exec_root_ready = True
+
     class _FakeSandboxFactory:
         @staticmethod
         async def create(**kwargs: object) -> _FakeE2BSandbox:
@@ -1407,18 +1416,36 @@ async def test_e2b_resume_reuses_live_kill_timeout_sandbox(
         @staticmethod
         async def connect(*, sandbox_id: str, timeout: int | None = None) -> _LiveSandbox:
             connected.append((sandbox_id, timeout))
-            sandbox = _LiveSandbox()
-            sandbox.sandbox_id = sandbox_id
-            return sandbox
+            live.sandbox_id = sandbox_id
+            return live
 
     monkeypatch.setattr(
         e2b_module, "_import_sandbox_class", lambda _sandbox_type: _FakeSandboxFactory
     )
 
     client = E2BSandboxClient()
+    events: list[tuple[str, str]] = []
+    mount = _RecordingMount(ephemeral=False).bind_events(events)
     state = E2BSandboxSessionState(
         session_id=uuid.uuid4(),
-        manifest=Manifest(root="/workspace"),
+        manifest=Manifest(
+            root="/workspace",
+            entries={
+                "data": mount,
+                "tmp": Dir(
+                    ephemeral=True,
+                    children={
+                        "volume": S3Mount(
+                            bucket="bucket",
+                            access_key_id="test-only-id",
+                            secret_access_key="test-only-secret",
+                            ephemeral=False,
+                            mount_strategy=E2BCloudBucketMountStrategy(),
+                        )
+                    },
+                ),
+            },
+        ).with_in_container_mount_credential_exposure_acknowledged("tmp/volume"),
         snapshot=NoopSnapshot(id="snapshot"),
         sandbox_id="sb-live",
         sandbox_timeout=15,
@@ -1436,6 +1463,16 @@ async def test_e2b_resume_reuses_live_kill_timeout_sandbox(
     assert resumed.state.sandbox_id == "sb-live"
     assert resumed._inner._workspace_state_preserved_on_start() is True  # noqa: SLF001
     assert resumed._inner._system_state_preserved_on_start() is True  # noqa: SLF001
+
+    await resumed.start()
+    assert events == []
+    live.commands.next_result = _FakeE2BResult(
+        stdout=base64.b64encode(_tar_bytes()).decode("ascii")
+    )
+    await resumed._inner.persist_workspace()
+    command = str(live.commands.calls[-1]["command"])
+    assert f"--exclude=./.sandbox-rclone-config/{state.session_id.hex}" in command
+    assert not any("rclone mount" in str(call["command"]) for call in live.commands.calls)
 
 
 @pytest.mark.asyncio
@@ -1507,9 +1544,11 @@ async def test_e2b_resume_recreates_dead_kill_timeout_sandbox_and_preserves_mcp(
     )
 
     client = E2BSandboxClient()
+    events: list[tuple[str, str]] = []
+    mount = _RecordingMount(ephemeral=False).bind_events(events)
     state = E2BSandboxSessionState(
         session_id=uuid.uuid4(),
-        manifest=Manifest(root="/workspace"),
+        manifest=Manifest(root="/workspace", entries={"data": mount}),
         snapshot=NoopSnapshot(id="snapshot"),
         sandbox_id="sb-dead",
         sandbox_timeout=15,
@@ -1542,6 +1581,9 @@ async def test_e2b_resume_recreates_dead_kill_timeout_sandbox_and_preserves_mcp(
     assert resumed._inner._workspace_state_preserved_on_start() is False  # noqa: SLF001
     assert resumed._inner._system_state_preserved_on_start() is False  # noqa: SLF001
 
+    await resumed.start()
+    assert events == [("mount", "/workspace/data")]
+
 
 @pytest.mark.asyncio
 async def test_e2b_normalize_path_preserves_safe_leaf_symlink_path(
@@ -1557,12 +1599,7 @@ async def test_e2b_normalize_path_preserves_safe_leaf_symlink_path(
     ) -> ExecResult:
         _ = (timeout, shell, user)
         rendered = [str(part) for part in command]
-        if (
-            rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
-        ):
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
+        if tuple(rendered[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
             return ExecResult(stdout=b"/workspace/target.txt", stderr=b"", exit_code=0)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
@@ -1587,12 +1624,7 @@ async def test_e2b_normalize_path_rejects_symlink_escape(
     ) -> ExecResult:
         _ = (timeout, shell, user)
         rendered = [str(part) for part in command]
-        if (
-            rendered[:2] == ["sh", "-c"]
-            and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in rendered[2]
-        ):
-            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
+        if tuple(rendered[:4]) == RESOLVE_WORKSPACE_PATH_COMMAND:
             return ExecResult(stdout=b"", stderr=b"workspace escape", exit_code=111)
         raise AssertionError(f"unexpected command: {rendered!r}")
 
@@ -1703,6 +1735,92 @@ async def test_e2b_persist_workspace_native_snapshot_falls_back_to_tar_for_plain
 
 
 @pytest.mark.asyncio
+async def test_e2b_rejects_legacy_archive_before_clearing_retained_mount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    session, live = _session(workspace_root_ready=True)
+    live.commands.exec_root_ready = True
+    session._set_start_state_preserved(True)  # noqa: SLF001
+    session.state.manifest = Manifest(entries={"data": _RecordingMount(ephemeral=False)})
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w") as tar:
+        tar.addfile(tarfile.TarInfo("data/old-file"))
+    session.state.snapshot = _RestorableSnapshot(id="snapshot", payload=archive.getvalue())
+
+    async def unexpected_clear() -> None:
+        pytest.fail("The overlapping archive must be rejected before clearing the workspace.")
+
+    monkeypatch.setattr(session, "_clear_workspace_root_on_resume", unexpected_clear)
+    with pytest.raises(WorkspaceArchiveWriteError) as error:
+        await session.start()
+    assert "overlaps protected path" in str(error.value.context["detail"])
+
+
+@pytest.mark.asyncio
+async def test_e2b_image_replacing_connected_backend_reapplies_mount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, str]] = []
+    session, live = _session(workspace_root_ready=True)
+    live.commands.exec_root_ready = True
+    session._set_start_state_preserved(True)  # noqa: SLF001
+    session.state.manifest = Manifest(
+        entries={"data": _RecordingMount(ephemeral=False).bind_events(events)}
+    )
+    session.state.snapshot = _RestorableSnapshot(
+        id="snapshot", payload=e2b_module._encode_e2b_snapshot_ref(snapshot_id="snap-123")
+    )
+
+    class _Factory:
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            replacement = _FakeE2BSandbox()
+            replacement.sandbox_id = "sb-replacement"
+            replacement.commands.exec_root_ready = True
+            return replacement
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _sandbox_type: _Factory)
+    await session.start()
+    assert session.state.sandbox_id == "sb-replacement"
+    assert events == [("mount", "/workspace/data")]
+
+
+@pytest.mark.asyncio
+async def test_e2b_direct_image_hydration_reconnect_activates_missing_mount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Reconnect to the actual replacement double with an existing root and no live FUSE helper.
+    events: list[tuple[str, str]] = []
+    session, _ = _session(workspace_root_ready=True)
+    session.state.manifest = Manifest(
+        entries={"data": _RecordingMount(ephemeral=False).bind_events(events)}
+    )
+    replacement = _FakeE2BSandbox()
+    replacement.sandbox_id = "sb-replacement"
+    replacement.commands.exec_root_ready = True
+
+    class Factory:
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            return replacement
+
+        @staticmethod
+        async def connect(*, sandbox_id: str, timeout: int | None = None) -> _FakeE2BSandbox:
+            assert sandbox_id == replacement.sandbox_id
+            return replacement
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    await session.hydrate_workspace(
+        io.BytesIO(e2b_module._encode_e2b_snapshot_ref(snapshot_id="snap-123"))
+    )
+    assert not session.state.workspace_root_ready
+    resumed = await E2BSandboxClient().resume(session.state)
+    await resumed.start()
+    assert events == [("mount", "/workspace/data")]
+    assert resumed.state.workspace_root_ready
+
+
+@pytest.mark.asyncio
 async def test_e2b_hydrate_workspace_native_snapshot_recreates_from_snapshot_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1760,6 +1878,37 @@ async def test_e2b_hydrate_workspace_raises_on_nonzero_extract_exit() -> None:
     assert exc_info.value.context["exit_code"] == 2
     assert session.state.workspace_root_ready is False
     assert session._workspace_root_ready is False  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True])
+async def test_e2b_cancelled_capture_keeps_excluded_mount_attached(
+    monkeypatch: pytest.MonkeyPatch,
+    native: bool,
+) -> None:
+    session, _ = _session(workspace_root_ready=True)
+    events: list[tuple[str, str]] = []
+    mount = _RecordingMount(ephemeral=False).bind_events(events)
+    session.state.manifest = Manifest(entries={"remote": mount})
+    started = asyncio.Event()
+
+    # Suspend tar capture to check that cancellation leaves the volume attached.
+    async def capture(*args: object, **kwargs: object) -> None:
+        assert "--exclude=./remote" in str(args[0])
+        started.set()
+        await asyncio.Event().wait()
+
+    if native:
+        session.state.workspace_persistence = "snapshot"
+    monkeypatch.setattr(session, "_run_persist_workspace_command", capture)
+    task = asyncio.create_task(session.persist_workspace())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert events == []
 
 
 @pytest.mark.asyncio

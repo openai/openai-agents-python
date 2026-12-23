@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any, cast
 
 from ..exceptions import UserError
@@ -93,6 +94,30 @@ def _extract_call_id(item: Any) -> str | None:
     return call_id if isinstance(call_id, str) else None
 
 
+def _tool_result_key(item: Any) -> tuple[str, str] | None:
+    """Identify a result across input filter rewrites that preserve its request ID."""
+    if not isinstance(item, dict):
+        return None
+    kind = item.get("type")
+    if kind == "apply_patch_call_output":
+        identifier = item.get("call_id")
+    elif kind == "mcp_approval_response":
+        identifier = item.get("approval_request_id")
+    else:
+        return None
+    return (kind, identifier) if isinstance(identifier, str) and identifier else None
+
+
+def _tool_result_digest(item: Any) -> str | None:
+    """Identify results whose delivery cannot be inferred from an output field."""
+    if isinstance(item, dict) and (
+        item.get("type") == "mcp_approval_response"
+        or (item.get("type") == "apply_patch_call_output" and "output" not in item)
+    ):
+        return digest_input_item(item)
+    return None
+
+
 def _has_output_payload(item: Any) -> bool:
     """Return True when an item carries a local tool output payload."""
     return (isinstance(item, dict) and "output" in item) or hasattr(item, "output")
@@ -168,10 +193,21 @@ class OpenAIServerConversationTracker:
     prepared_item_sources_by_fingerprint: dict[str, list[_PreparedSourceIdentity]] = field(
         default_factory=dict
     )
+    prepared_tool_results: dict[tuple[str, str], TResponseInputItem | None] = field(
+        default_factory=dict
+    )
     delivered_item_sources: dict[int, _PreparedItemSource] = field(default_factory=dict)
+
+    # Only inherit effort along a known previous_response_id chain.
+    updated_effort: str | None = field(default=None, init=False, repr=False)
 
     # Only a fresh, unseeded chain can establish that its original input is still available.
     handoff_input_digest: str | None = field(default=None, init=False, repr=False)
+    live_input_ids: set[str] | None = field(default=None, kw_only=True, repr=False)
+    _steered_original: tuple[TResponseInputItem, ...] = field(default=(), init=False, repr=False)
+    _approval_sources: dict[str, TResponseInputItem] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def __post_init__(self):
         """Log initial tracker state to make conversation resume behavior debuggable."""
@@ -230,10 +266,13 @@ class OpenAIServerConversationTracker:
         # blindly using model_responses[-1] (which may have response_id=None for non-Responses
         # providers and would silently break the chain).
         latest_response_id: str | None = None
+        accepted_results: set[str] = set()
         for response in model_responses:
+            accepted_results.update(response._accepted_tool_result_digests)
             if response.response_id is not None:
                 latest_response_id = response.response_id
-            for output_item in response.output:
+                self.updated_effort = response._updated_effort
+            for output_item in response._ordered_output():
                 if output_item is None:
                     continue
                 _track_object_once(self.server_items, output_item)
@@ -294,6 +333,7 @@ class OpenAIServerConversationTracker:
                     continue
                 should_mark = (
                     item_id is not None
+                    or _tool_result_digest(raw_item) in accepted_results
                     or (has_call_id and (has_output_payload or is_tool_call_item))
                     or is_input_item
                     or is_tool_search_item
@@ -360,7 +400,7 @@ class OpenAIServerConversationTracker:
             return
 
         server_item_fingerprints: set[str] = set()
-        for output_item in model_response.output:
+        for output_item in model_response._ordered_output():
             if output_item is None:
                 continue
             _track_object_once(self.server_items, output_item)
@@ -397,6 +437,29 @@ class OpenAIServerConversationTracker:
             and model_response.response_id is not None
         ):
             self.previous_response_id = model_response.response_id
+            self.updated_effort = model_response._updated_effort
+
+    def remember_initial_steer(self) -> None:
+        """Call only after superseding a fresh chain's first request."""
+        if not self._steered_original:
+            self._steered_original = tuple(self.remaining_initial_input or ())
+
+    @property
+    def tracking_steered_task(self) -> bool:
+        return bool(self._steered_original)
+
+    def withheld_original(self, *, in_flight: bool = False) -> dict[int, TResponseInputItem]:
+        if not self._steered_original or not self.remaining_initial_input:
+            return {}
+        withheld = {id(item) for item in self.remaining_initial_input}
+        if in_flight:
+            # Until a reply arrives, recover only occurrences absent from this request.
+            withheld.difference_update(
+                id(source) for _, source, _ in self.delivered_item_sources.values()
+            )
+        return {
+            index: item for index, item in enumerate(self._steered_original) if id(item) in withheld
+        }
 
     def mark_input_as_sent(self, items: Sequence[TResponseInputItem]) -> None:
         """Mark delivered inputs so we do not send them again after pauses or retries."""
@@ -419,11 +482,12 @@ class OpenAIServerConversationTracker:
             elif index >= len(self.sent_items) or self.sent_items[index] is not source_item:
                 # Repeated delivery in the same order needs no history scan.
                 _track_object_once(self.sent_items, source_item)
-            fp = _fingerprint_for_tracker(source_item)
-            if fp:
-                delivered_by_content.add(fp)
-                if input_id is None:
-                    self.sent_item_fingerprints.add(fp)
+            if input_id is None and (fp := _fingerprint_for_tracker(source_item)):
+                self.sent_item_fingerprints.add(fp)
+                # A bound batch has exact occurrence receipts. Equal text must
+                # not acknowledge another original that the caller withheld.
+                if self._approval_sources is None:
+                    delivered_by_content.add(fp)
 
         if not self.remaining_initial_input:
             return
@@ -439,71 +503,113 @@ class OpenAIServerConversationTracker:
 
         self.remaining_initial_input = remaining or None
 
-    def validate_pending_input_filter(self, items: Sequence[TResponseInputItem]) -> None:
-        """Reject filter rewrites whose pending-input lineage cannot be determined safely."""
-        pending_ids = {
-            input_id
-            for _prepared_item, _source_item, input_id in self.prepared_item_sources.values()
-            if input_id is not None
-        }
-        if not pending_ids:
-            return
+    def _delivery_sources(
+        self, items: Sequence[TResponseInputItem]
+    ) -> list[_PreparedSourceIdentity | None]:
+        """Match retained items first, then assign remaining occurrences to unchanged copies."""
+        sources: list[_PreparedSourceIdentity | None] = [None] * len(items)
+        retained: set[tuple[int, str | None]] = set()
+        copies: dict[str, list[int]] = {}
+        for index, item in enumerate(items):
+            entry = self.prepared_item_sources.get(id(item))
+            if entry is not None and entry[0] is item:
+                sources[index] = (entry[1], entry[2])
+                retained.add((id(entry[1]), entry[2]))
+            elif fingerprint := _fingerprint_for_tracker(item):
+                copies.setdefault(fingerprint, []).append(index)
 
-        sources_by_fingerprint = {
-            fingerprint: list(sources)
-            for fingerprint, sources in self.prepared_item_sources_by_fingerprint.items()
-        }
-        filtered_counts_by_fingerprint: dict[str, int] = {}
-        for item in items:
-            fingerprint = _fingerprint_for_tracker(item)
-            if fingerprint:
-                filtered_counts_by_fingerprint[fingerprint] = (
-                    filtered_counts_by_fingerprint.get(fingerprint, 0) + 1
-                )
+        error = (
+            "The runner cannot safely associate a reconstructed item with pending RunState "
+            "input. Preserve the original item in filters and hooks when the order is ambiguous."
+        )
+        partial: dict[tuple[int, str | None], str] = {}
+        for fingerprint, indices in copies.items():
+            candidates = [
+                source
+                for source in self.prepared_item_sources_by_fingerprint.get(fingerprint, [])
+                if (id(source[0]), source[1]) not in retained
+            ]
+            if len(indices) < len(candidates):
+                # An original and a pending item receive different receipts.
+                input_ids = {input_id for _, input_id in candidates}
+                if None in input_ids and len(input_ids) > 1:
+                    raise UserError(error)
+                # A copied subset cannot say whether to release queue capacity.
+                live = self.live_input_ids
+                if live and input_ids & live and input_ids - live:
+                    raise UserError(error)
+                partial.update(((id(item), key), fingerprint) for item, key in candidates)
+            for index, source in zip(indices, candidates, strict=False):
+                sources[index] = source
 
-        matched_pending_ids: set[str] = set()
-        unmatched_filtered_item = False
-        for item in items:
-            direct_entry = self.prepared_item_sources.get(id(item))
-            source: _PreparedSourceIdentity | None = None
-            if direct_entry is not None and direct_entry[0] is item:
-                source = (direct_entry[1], direct_entry[2])
-
-            fingerprint = _fingerprint_for_tracker(item)
-            candidates = (
-                sources_by_fingerprint.get(fingerprint, []) if fingerprint is not None else []
+        matched = {(id(source[0]), source[1]) for source in sources if source is not None}
+        ordered = [(id(item), key) for _, item, key in self.prepared_item_sources.values()]
+        if any(source is None for source in sources) and any(
+            key[1] is not None and key not in matched for key in ordered
+        ):
+            raise UserError(error)
+        if partial:
+            # In "A, B, A", sending one copy of A could leave either "A, B"
+            # or "B, A" pending. Ignore only items we know were included.
+            possible = (partial.get(key) for key in ordered if key in partial or key not in matched)
+            groups = [key for key, _ in groupby(possible) if key is not None]
+            if len(groups) != len(set(groups)):
+                raise UserError(error)
+        if (
+            self.tracking_steered_task
+            and any(
+                source is None and item.get("type") == "mcp_approval_response"
+                for item, source in zip(items, sources, strict=True)
             )
-            if source is not None:
-                for index, candidate in enumerate(candidates):
-                    if candidate[0] is source[0] and candidate[1] == source[1]:
-                        candidates.pop(index)
-                        break
-            elif candidates:
-                candidate_input_ids = {candidate[1] for candidate in candidates}
-                if (
-                    None in candidate_input_ids
-                    and len(candidate_input_ids) > 1
-                    and fingerprint is not None
-                    and filtered_counts_by_fingerprint.get(fingerprint, 0) < len(candidates)
-                ):
-                    raise UserError(
-                        "call_model_input_filter cannot safely associate a reconstructed item "
-                        "with pending RunState input. Preserve the input item object, return an "
-                        "unchanged copy, or omit the pending item."
-                    )
-                source = candidates.pop(0)
-            else:
-                unmatched_filtered_item = True
-
-            if source is not None and source[1] is not None:
-                matched_pending_ids.add(source[1])
-
-        if pending_ids - matched_pending_ids and unmatched_filtered_item:
+            and any((id(item), None) not in matched for item in self.withheld_original().values())
+        ):
+            # Even one missing task and one new approval can be unrelated.
             raise UserError(
-                "call_model_input_filter cannot safely associate a reconstructed item with "
-                "pending RunState input. Preserve the input item object, return an unchanged "
-                "copy, or omit the pending item."
+                "The runner cannot safely associate a hosted approval with an omitted task. "
+                "Edit the original item in place if the approval replaces it, "
+                "or include all task messages."
             )
+        return sources
+
+    def snapshot_delivery(
+        self, items: Sequence[TResponseInputItem]
+    ) -> list[TResponseInputItem] | None:
+        if self._approval_sources is None:
+            return None
+        # Hooks can retain the request. Keep each item paired with the source
+        # that will receive its receipt, even while the adapter waits to send.
+        sources = self._delivery_sources(items)
+        snapshot = ItemHelpers.input_to_new_input_list(list(items))
+        for item, matched, detached in zip(items, sources, snapshot, strict=True):
+            source, input_id = matched if matched is not None else self._delivery_source(item)
+            self.delivered_item_sources[id(detached)] = (detached, source, input_id)
+        return snapshot
+
+    def validate_approval_sources(self, items: Sequence[TResponseInputItem]) -> None:
+        if self._approval_sources is None:
+            return
+        if not self.primed_from_state and not self.prepared_tool_results:
+            # A fresh request can supply an initial approval through its filter.
+            return
+        # A saved task cannot grant permission again after a lost reply. An
+        # issued approval must also receive its own receipt on a fresh run.
+        allowed = self._approval_sources.copy()
+        for item in items:
+            source, input_id = self._delivery_source(item)
+            if item.get("type") != "mcp_approval_response" and not (
+                isinstance(source, dict) and source.get("type") == "mcp_approval_response"
+            ):
+                continue
+            digest = digest_input_item(item)
+            if (
+                input_id is not None
+                or digest is None
+                or source is not allowed.pop(digest, None)
+                or digest_input_item(source) != digest
+            ):
+                raise UserError(
+                    "Cannot match the hosted approval to its issued decision. Review it again."
+                )
 
     def rewind_input(self, items: Sequence[TResponseInputItem]) -> None:
         """Rewind previously marked inputs so they can be resent."""
@@ -538,7 +644,11 @@ class OpenAIServerConversationTracker:
         """Assemble the next model input while skipping duplicates and approvals."""
         self.prepared_item_sources.clear()
         self.prepared_item_sources_by_fingerprint.clear()
+        self.prepared_tool_results.clear()
         self.delivered_item_sources.clear()
+        if not self.remaining_initial_input:
+            # Keep the last receipt through response acceptance, then release the task.
+            self._steered_original = ()
 
         prepared_initial_items: list[TResponseInputItem] = []
         prepared_generated_items: list[TResponseInputItem] = []
@@ -656,6 +766,24 @@ class OpenAIServerConversationTracker:
                 source_item, input_id = prepared_source
                 self._register_prepared_item_source(item, source_item, input_id=input_id)
 
+        self._approval_sources = None
+        pending = any(
+            input_id is not None for _, _, input_id in self.prepared_item_sources.values()
+        )
+        if (
+            pending
+            or self.tracking_steered_task
+            or (self.live_input_ids is not None and self.prepared_tool_results)
+        ):
+            # A message can arrive after dispatch. Bind issued decisions before
+            # hooks can edit them, even when the queue is still empty.
+            self._approval_sources = {
+                digest: item
+                for (kind, _), item in self.prepared_tool_results.items()
+                if kind == "mcp_approval_response"
+                and item is not None
+                and (digest := digest_input_item(item)) is not None
+            }
         return prepared_initial_items + filtered_generated_items
 
     def _register_prepared_item_source(
@@ -668,6 +796,12 @@ class OpenAIServerConversationTracker:
         if source_item is None:
             source_item = prepared_item
         self.prepared_item_sources[id(prepared_item)] = (prepared_item, source_item, input_id)
+        key = _tool_result_key(source_item)
+        if key is not None:
+            # Never guess between occurrences or acknowledge pending user input by tool ID.
+            self.prepared_tool_results[key] = (
+                source_item if input_id is None and key not in self.prepared_tool_results else None
+            )
         fingerprint = _fingerprint_for_tracker(prepared_item)
         if fingerprint:
             self.prepared_item_sources_by_fingerprint.setdefault(fingerprint, []).append(
@@ -687,7 +821,11 @@ class OpenAIServerConversationTracker:
 
         source_items = self.prepared_item_sources_by_fingerprint.get(fingerprint)
         if not source_items:
-            return direct_source if direct_source is not None else (item, None)
+            if direct_source is not None:
+                return direct_source
+            key = _tool_result_key(item)
+            source = self.prepared_tool_results.get(key) if key is not None else None
+            return (source if source is not None else item, None)
 
         source_item = direct_source if direct_source is not None else source_items[0]
         for index, candidate in enumerate(source_items):
@@ -709,14 +847,17 @@ class OpenAIServerConversationTracker:
         self.delivered_item_sources[id(item)] = (item, source_item, input_id)
         return source_item, input_id
 
-    def mark_input_as_accepted(self, items: Sequence[TResponseInputItem]) -> set[str]:
+    def mark_input_as_accepted(
+        self, items: Sequence[TResponseInputItem], response: ModelResponse
+    ) -> None:
         """Record pending-input occurrences present in a successful server request."""
-        accepted_ids: set[str] = set()
+        accepted_results: list[str] = []
         for item in items:
             if item is None:
                 continue
-            _source_item, input_id = self._delivery_source(item)
+            source_item, input_id = self._delivery_source(item)
             if input_id is not None:
-                accepted_ids.add(input_id)
-        self.accepted_input_item_ids.update(accepted_ids)
-        return accepted_ids
+                self.accepted_input_item_ids.add(input_id)
+            elif (digest := _tool_result_digest(source_item)) is not None:
+                accepted_results.append(digest)
+        response._accepted_tool_result_digests = tuple(accepted_results)

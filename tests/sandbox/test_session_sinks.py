@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import shutil
 import uuid
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -10,11 +11,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 from inline_snapshot import snapshot
 
-from agents.sandbox.entries import File
+from agents.sandbox.entries import File, InContainerMountStrategy, MountpointMountPattern, S3Mount
 from agents.sandbox.errors import (
     WorkspaceReadNotFoundError,
 )
 from agents.sandbox.manifest import Manifest
+from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
 from agents.sandbox.session import (
     CallbackSink,
     ChainedSink,
@@ -114,6 +116,63 @@ async def test_sandbox_session_apply_manifest_preserves_write_instrumentation(
 
     write_events = [event for event in events if event.op == "write"]
     assert [event.phase for event in write_events] == ["start", "finish"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restart", [False, True])
+async def test_unix_local_apply_manifest_tracks_instrumented_mount_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+    restart: bool,
+) -> None:
+    events: list[SandboxSessionEvent] = []
+    client = UnixLocalSandboxClient(
+        instrumentation=Instrumentation(
+            sinks=[CallbackSink(lambda e, _sess: events.append(e), mode="sync")],
+        ),
+        inherit_host_environment=False,
+    )
+    mount = S3Mount(
+        bucket="bucket",
+        mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+    )
+    session = await client.create(manifest=Manifest(entries={"data": mount}))
+    root = Path(session.state.manifest.root)
+    target = (root / "data").resolve()
+    attached = False
+    actions: list[str] = []
+
+    # Simulate FUSE and keep the helper's nested write on the public instrumentation path.
+    async def attach(
+        self: S3Mount, session: BaseSandboxSession, dest: Path, base_dir: Path
+    ) -> list[object]:
+        nonlocal attached
+        await session.write(root / "helper", io.BytesIO(b"local"))
+        target.mkdir(exist_ok=True)
+        actions.append("attach")
+        attached = True
+        return []
+
+    async def detach(*args: object, **kwargs: object) -> None:
+        nonlocal attached
+        actions.append("detach")
+        attached = False
+
+    monkeypatch.setattr(S3Mount, "apply", attach)
+    monkeypatch.setattr(S3Mount, "unmount", detach)
+    monkeypatch.setattr(Path, "is_mount", lambda path: attached and path.resolve() == target)
+    try:
+        await session.apply_manifest(only_ephemeral=True)
+        assert [event.phase for event in events if event.op == "write"] == ["start", "finish"]
+        if restart:
+            await session.apply_manifest()
+            await session.start()
+        await client.delete(session)
+        assert actions == ["attach", "detach"]
+        assert not root.exists()
+    finally:
+        attached = False
+        await session.shutdown()
+        shutil.rmtree(root, ignore_errors=True)
 
 
 @pytest.mark.asyncio

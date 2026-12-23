@@ -223,12 +223,14 @@ class EncryptedSession(SessionABC):
         response_id: str,
         store: bool | None = None,
         *,
+        expected_generation: int | None = None,
         wrapper: RunContextWrapper[Any] | None = None,
     ) -> None:
         session = cast(OpenAIResponsesCompactionSession, self.underlying_session)
         await session._defer_compaction(
             response_id,
             store,
+            expected_generation=expected_generation,
             read_items=lambda limit: self._read_compaction_items(limit, wrapper=wrapper),
         )
 
@@ -253,6 +255,10 @@ class EncryptedSession(SessionABC):
             except (InvalidToken, TypeError):
                 return False
 
+        if self.max_scan_items is not None and isinstance(
+            getattr(backend, "_compaction_scope", None), tuple
+        ):
+            limit = min(limit, self.max_scan_items)
         raw: _CompactionSnapshot | None = await reader(limit, prune_prefix=is_expired)
         if raw is None:
             return None
@@ -277,7 +283,9 @@ class EncryptedSession(SessionABC):
             raw_start = retained_boundary if start == 0 else positions[start]
             return await raw.replace_suffix(raw_start, self._encrypt_items(output))
 
-        return _CompactionSnapshot(items, raw.complete and retained_boundary == 0, replace_suffix)
+        return _CompactionSnapshot(
+            items, raw.complete and retained_boundary == 0, replace_suffix, tail_id=raw.tail_id
+        )
 
     async def _read_compaction_items(
         self, limit: int | None, *, wrapper: RunContextWrapper[Any] | None = None

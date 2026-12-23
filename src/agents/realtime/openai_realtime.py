@@ -121,6 +121,7 @@ from .config import (
 from .handoffs import collect_enabled_handoffs, filter_enabled_handoffs
 from .items import RealtimeMessageItem, RealtimeToolCallItem
 from .model import (
+    _DELIVERY_SCOPES,
     RealtimeModel,
     RealtimeModelConfig,
     RealtimeModelListener,
@@ -577,6 +578,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     def __init__(self, *, transport_config: TransportConfig | None = None) -> None:
         self.model = DEFAULT_REALTIME_MODEL
+        self._model_before_override: str | None = None
         self._websocket: ClientConnection | None = None
         self._websocket_task: asyncio.Task[None] | None = None
         self._connection_attempt_active = False
@@ -663,6 +665,8 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                 headers=headers,
                 transport_config=self._transport_config,
             )
+            if model_name:
+                self._model_before_override = previous_model
             self._close_requested = False
             try:
                 self._websocket_task = asyncio.create_task(self._listen_for_messages())
@@ -680,6 +684,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                 raise
         except BaseException:
             self.model = previous_model
+            self._model_before_override = None
             raise
         finally:
             api_key = None
@@ -860,6 +865,12 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         """Send a raw message to the model."""
         assert self._websocket is not None, "Not connected"
         payload = event.model_dump_json(exclude_unset=True)
+        if isinstance(event, OpenAISessionUpdateEvent):
+            # The socket can write the frame before its flow-control wait completes.
+            for scope in reversed(_DELIVERY_SCOPES.get()):
+                if scope.model is self and scope.update is not None:
+                    scope.update_unsent = False
+                    break
         await self._websocket.send(payload)
 
     async def _send_raw_message_if(
@@ -1254,6 +1265,8 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def _send_session_update(self, event: RealtimeModelSendSessionUpdate) -> None:
         """Send a session update to the model."""
+        # Configuration and serialization can fail before the socket write.
+        self.mark_session_update_unsent(event)
         await self._update_session_config(event.session_settings)
 
     async def _handle_audio_delta(self, parsed: ResponseAudioDeltaEvent) -> None:
@@ -1381,6 +1394,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         # audio_interrupted for the old item on its first speech_started and send
         # conversation.item.truncate and conversation.item.retrieve for an item id the new
         # server session has never seen.
+        if self._model_before_override is not None:
+            self.model = self._model_before_override
+            self._model_before_override = None
         self._clear_response_audio_indexes()
         self._audio_state_tracker = ModelAudioTracker()
         self._current_item_id = None

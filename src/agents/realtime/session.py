@@ -5,8 +5,10 @@ import dataclasses
 import inspect
 import json
 from collections.abc import AsyncIterator, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar as _ContextVar
 from functools import partial
+from itertools import count
 from typing import Any, cast
 from weakref import ReferenceType
 
@@ -23,6 +25,7 @@ from .._tool_identity import (
     get_function_tool_namespace,
     has_mcp_approval_policy,
     is_same_mcp_server,
+    normalize_mcp_arguments,
 )
 from .._tool_invocation import tool_invocation_identity
 from ..agent import Agent
@@ -86,7 +89,14 @@ from .items import (
     RealtimeItem,
     UserMessageItem,
 )
-from .model import RealtimeModel, RealtimeModelConfig, RealtimeModelListener
+from .model import (
+    _DELIVERY_SCOPES,
+    RealtimeModel,
+    RealtimeModelConfig,
+    RealtimeModelListener,
+    _blocking_delivery,
+    _DeliveryScope,
+)
 from .model_events import (
     RealtimeModelEndOfStreamEvent,
     RealtimeModelEvent,
@@ -160,13 +170,33 @@ def _serialize_tool_output(output: Any) -> str:
         return str(output)
 
 
+def _received_call_identity(event: RealtimeModelToolCallEvent) -> tuple[str, str, str] | None:
+    return tool_invocation_identity(
+        {
+            "type": "function_call",
+            "name": event.name,
+            "call_id": event.call_id,
+            "arguments": event.arguments,
+        }
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _AgentUpdate:
+    order: int
+    snapshot: _RealtimeDispatchSnapshot
+    event: RealtimeModelSendSessionUpdate
+
+
 @dataclasses.dataclass
 class _PendingToolOutput:
     tool_call: RealtimeModelToolCallEvent
     output: str
     start_response: bool
     tool_end_event: RealtimeToolEnd | None = None
-    session_update: RealtimeModelSendSessionUpdate | None = None
+    handoff: tuple[RealtimeAgent[Any], _AgentUpdate] | None = None
+    handoff_order: int | None = None
+    sending: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -247,6 +277,14 @@ class RealtimeSession(RealtimeModelListener):
         """
         self._model = model
         self._current_agent = agent
+        self._agent_update_order = count(1)
+        self._committed_agent_update = 0
+        # A semaphore reserves the slot for the next waiter before that task resumes.
+        self._agent_update_slot = asyncio.Semaphore(1)
+        self._pending_dispatch: asyncio.Future[_RealtimeDispatchSnapshot | None] | None = None
+        self._response_admission = asyncio.Lock()
+        self._waiting_tool_calls: dict[str, RealtimeModelToolCallEvent] = {}
+        self._deferred_handoffs: list[asyncio.Task[None]] | None = None
         self._context_wrapper = RunContextWrapper(context)
         self._event_info = RealtimeEventInfo(context=self._context_wrapper)
         self._history: list[RealtimeItem] = []
@@ -459,18 +497,21 @@ class RealtimeSession(RealtimeModelListener):
             # Cleanup is already waiting for this tracked task, so waiting here would form a cycle.
             raise asyncio.CancelledError
 
-        if cleanup_task is None:
-            self._closing = True
-            # Event delivery has stopped, even if transport cleanup must later be retried.
-            self._wake_event_iterators()
-            cleanup_task = asyncio.create_task(
-                self._cleanup(),
-                name="agents-realtime-session-cleanup",
-            )
-            self._cleanup_task = cleanup_task
-            cleanup_task.add_done_callback(self._on_cleanup_task_done)
+        await asyncio.shield(cleanup_task or self._start_cleanup())
 
-        await asyncio.shield(cleanup_task)
+    def _start_cleanup(self) -> asyncio.Task[None]:
+        self._closing = True
+        if self._pending_dispatch is not None and not self._pending_dispatch.done():
+            self._pending_dispatch.set_result(None)
+        # Event delivery has stopped, even if transport cleanup must later be retried.
+        self._wake_event_iterators()
+        cleanup_task = asyncio.create_task(
+            self._cleanup(),
+            name="agents-realtime-session-cleanup",
+        )
+        self._cleanup_task = cleanup_task
+        cleanup_task.add_done_callback(self._on_cleanup_task_done)
+        return cleanup_task
 
     async def send_message(self, message: RealtimeUserInput) -> None:
         """Send a message to the model."""
@@ -485,28 +526,158 @@ class RealtimeSession(RealtimeModelListener):
         await self._model.send_event(RealtimeModelSendInterrupt(force_response_cancel=True))
 
     async def update_agent(self, agent: RealtimeAgent) -> None:
-        """Update the active agent for this session and apply its settings to the model."""
-        updated_settings = await self._get_updated_model_settings_from_agent(
-            starting_settings=None,
-            agent=agent,
+        """Switch the active agent after the model accepts the settings submission.
+
+        Independent readers wait for the submission in progress at receipt.
+        Callbacks blocking the sender use the previously committed agent.
+        An inline tool or listener that blocks the submission cannot update this session
+        reentrantly. Such calls raise UserError. Independent updates wait for their turn.
+        If a settings submission fails or is cancelled with an unknown outcome,
+        the session closes. Start a new session before continuing.
+        """
+        self._check_reentrant_agent_update()
+        update = await self._prepare_agent_update(agent, next(self._agent_update_order))
+        # Another submission may have started while resolving dynamic settings.
+        self._check_reentrant_agent_update()
+        await self._submit_agent_update(update)
+
+    def _blocks_agent_update(self) -> bool:
+        # A child reader inherits context even when the sender never waits for it.
+        return self._agent_update_slot.locked() and any(
+            scope.model is self._model
+            and (scope.sender is None or scope.sender is asyncio.current_task())
+            for scope in _DELIVERY_SCOPES.get()
         )
-        updated_snapshot = self._dispatch_snapshot_from_settings(agent, updated_settings)
 
-        self._current_agent = agent
-        self._current_dispatch_snapshot = updated_snapshot
+    def _inline_tool_delivery(self) -> AbstractContextManager[None]:
+        # The SDK awaits child tasks during filtering, timed execution and handoff preparation.
+        if self._blocks_agent_update():
+            return _blocking_delivery(_DeliveryScope(self._model))
+        return nullcontext()
 
-        await self._model.send_event(
-            RealtimeModelSendSessionUpdate(session_settings=updated_settings)
+    def _check_reentrant_agent_update(self) -> None:
+        if self._blocks_agent_update():
+            raise UserError(
+                "Cannot await update_agent() from an inline tool or listener during an agent "
+                "update on this session. Request the update after the callback returns."
+            )
+
+    async def _prepare_agent_update(self, agent: RealtimeAgent[Any], order: int) -> _AgentUpdate:
+        settings = await self._get_updated_model_settings_from_agent(
+            starting_settings=None, agent=agent
+        )
+        return _AgentUpdate(
+            order,
+            self._dispatch_snapshot_from_settings(agent, settings),
+            RealtimeModelSendSessionUpdate(session_settings=settings),
         )
 
-    def _reconcile_output_response(self, response_id: str) -> None:
-        if self._active_output_response_generation is None:
-            self._latest_output_response_generation += 1
-            self._active_output_response_generation = self._latest_output_response_generation
-            self._active_output_response_id = response_id
-            self._active_output_response_agent = self._current_agent
-        elif self._active_output_response_id is None:
-            self._active_output_response_id = response_id
+    async def _submit_agent_update(
+        self, update: _AgentUpdate, output: _PendingToolOutput | None = None
+    ) -> None:
+        # Resolve settings concurrently, but publish the exact submitted snapshot in send order.
+        deferred: list[asyncio.Task[None]] = []
+        async with self._agent_update_slot:
+            # Finish admitting responses from the settled submission before the next
+            # sender can deliver inline events. Release this lock before sending.
+            async with self._response_admission:
+                if self._closing or self._closed:
+                    return
+                if update.order <= self._committed_agent_update:
+                    return
+                self._deferred_handoffs = deferred
+                scope = _DeliveryScope(self._model, update.event, sender=asyncio.current_task())
+                pending = self._pending_dispatch = asyncio.get_running_loop().create_future()
+            try:
+                with _blocking_delivery(scope):
+                    await self._model.send_event(update.event)
+            except BaseException:
+                # Stop dispatch before releasing the slot. Cleanup may need to cancel
+                # this very handoff or listener, so it must not be awaited here.
+                if not scope.update_unsent and not self._closing and not self._closed:
+                    if output is not None:
+                        # A model-initiated handoff has no update_agent caller to notify.
+                        self._put_event_nowait(
+                            RealtimeError(
+                                info=self._event_info,
+                                error={
+                                    "message": "Handoff settings write failed. Closing session."
+                                },
+                            )
+                        )
+                    self._start_cleanup()
+                raise
+            else:
+                if not pending.done():
+                    pending.set_result(update.snapshot)
+            finally:
+                if not pending.done():
+                    pending.set_result(None)
+                self._pending_dispatch = None
+                self._deferred_handoffs = None
+            if self._closing or self._closed:
+                return
+            self._current_agent = update.snapshot.agent
+            self._current_dispatch_snapshot = update.snapshot
+            self._committed_agent_update = update.order
+            if output is not None and output.handoff is not None:
+                source, _ = output.handoff
+                output.handoff = None
+                self._put_event_nowait(
+                    RealtimeHandoffEvent(
+                        from_agent=source, to_agent=update.snapshot.agent, info=self._event_info
+                    )
+                )
+        if deferred:
+            await asyncio.gather(
+                *(asyncio.shield(task) for task in deferred), return_exceptions=True
+            )
+
+    async def _admit_model_event(
+        self, event: RealtimeModelEvent
+    ) -> _RealtimeDispatchSnapshot | None:
+        """Bind a new call or response to the submission pending at receipt."""
+        pending = self._pending_dispatch
+        blocking = pending is not None and self._blocks_agent_update()
+        if event.type in ("turn_started", "output_text_delta", "transcript_delta", "turn_ended"):
+            # A later delta or end can arrive after settlement but before the start resumes.
+            # Callbacks awaited by the sender must not wait behind its independent reader.
+            agent = self._current_agent
+            async with nullcontext() if blocking else self._response_admission:
+                if event.type == "turn_ended" or self._closing or self._closed:
+                    return None
+                if self._active_output_response_generation is not None:
+                    if event.type != "turn_started":
+                        if self._active_output_response_id is None:
+                            self._active_output_response_id = event.response_id
+                        return None
+                    if (
+                        event.response_id is not None
+                        and event.response_id == self._active_output_response_id
+                    ):
+                        return None
+
+                # Supersede older guardrail feedback immediately, even during a settings write.
+                self._latest_output_response_generation += 1
+                generation = self._latest_output_response_generation
+                if pending is not None and not blocking:
+                    committed = await asyncio.shield(pending)
+                    if self._closing or self._closed:
+                        return None
+                    if committed is not None:
+                        agent = committed.agent
+                self._active_output_response_generation = generation
+                self._active_output_response_id = event.response_id
+                self._active_output_response_agent = agent
+                return None
+        if event.type != "function_call" or pending is None or blocking:
+            return None
+
+        self._waiting_tool_calls[event.call_id] = event
+        try:
+            return await asyncio.shield(pending)
+        finally:
+            self._waiting_tool_calls.pop(event.call_id, None)
 
     async def on_event(self, event: RealtimeModelEvent) -> None:
         if self._closing or self._closed:
@@ -517,22 +688,49 @@ class RealtimeSession(RealtimeModelListener):
         if self._closing or self._closed:
             return
 
+        agent_snapshot = self._current_agent
+        dispatch_snapshot = self._current_dispatch_snapshot
+        update_order = None
+        if event.type == "function_call":
+            waiting = self._waiting_tool_calls.get(event.call_id)
+            if waiting is not None:
+                # A replay cannot overtake the first receipt while its route is unresolved.
+                if _received_call_identity(waiting) != _received_call_identity(event):
+                    raise ModelBehaviorError(
+                        "Model reused a Realtime tool call ID for a different invocation. "
+                        "Use a unique call ID for each tool invocation."
+                    )
+                return
+            update_order = next(self._agent_update_order)
+
+        committed = await self._admit_model_event(event)
+        if self._closing or self._closed:
+            return
+        if committed is not None:
+            agent_snapshot = committed.agent
+            dispatch_snapshot = committed
+            del committed
+
         if event.type == "error":
             await self._put_event(RealtimeError(info=self._event_info, error=event.error))
         elif event.type == "function_call":
-            agent_snapshot = self._current_agent
-            dispatch_snapshot = self._current_dispatch_snapshot
             if dispatch_snapshot is not None and dispatch_snapshot.agent is not agent_snapshot:
                 dispatch_snapshot = None
             if self._async_tool_calls:
-                self._enqueue_tool_call_task(event, agent_snapshot, dispatch_snapshot)
+                self._enqueue_tool_call_task(
+                    event, agent_snapshot, dispatch_snapshot, update_order=update_order
+                )
             else:
-                handle_kwargs: dict[str, Any] = {"agent_snapshot": agent_snapshot}
+                handle_kwargs: dict[str, Any] = {
+                    "agent_snapshot": agent_snapshot,
+                    "update_order": update_order,
+                }
                 if dispatch_snapshot is not None:
                     handle_kwargs["dispatch_snapshot"] = dispatch_snapshot
                 redacted_error: ModelBehaviorError | None = None
                 try:
-                    await self._handle_tool_call(event, **handle_kwargs)
+                    with self._inline_tool_delivery():
+                        await self._handle_tool_call(event, **handle_kwargs)
                 except ModelBehaviorError as error:
                     if not _is_error_data_redacted(error):
                         raise
@@ -588,7 +786,6 @@ class RealtimeSession(RealtimeModelListener):
             )
         elif event.type == "transcript_delta":
             item_id = event.item_id
-            self._reconcile_output_response(event.response_id)
             self._record_output_guardrail_delta(
                 item_id,
                 event.delta,
@@ -606,7 +803,6 @@ class RealtimeSession(RealtimeModelListener):
             )
         elif event.type == "output_text_delta":
             assert isinstance(event, RealtimeModelOutputTextDeltaEvent)
-            self._reconcile_output_response(event.response_id)
             self._record_output_guardrail_delta(
                 event.item_id,
                 event.delta,
@@ -691,19 +887,9 @@ class RealtimeSession(RealtimeModelListener):
             self._model_stream_ended = True
             self._wake_event_iterators()
         elif event.type == "turn_started":
-            is_late_start_for_active_response = (
-                event.response_id is not None
-                and event.response_id == self._active_output_response_id
-                and self._active_output_response_generation is not None
-            )
-            if not is_late_start_for_active_response:
-                self._latest_output_response_generation += 1
-                self._active_output_response_generation = self._latest_output_response_generation
-                self._active_output_response_id = event.response_id
-                self._active_output_response_agent = self._current_agent
             await self._put_event(
                 RealtimeAgentStartEvent(
-                    agent=self._current_agent,
+                    agent=self._active_output_response_agent or agent_snapshot,
                     info=self._event_info,
                 )
             )
@@ -733,7 +919,7 @@ class RealtimeSession(RealtimeModelListener):
                 # A handoff inside the response has already moved _current_agent to the
                 # new agent, so the agent that produced this turn is the one captured at
                 # turn_started, the same snapshot the output guardrails use.
-                ended_agent = self._active_output_response_agent or self._current_agent
+                ended_agent = self._active_output_response_agent or agent_snapshot
 
                 # Clear guardrail state for next turn.
                 self._item_transcripts.clear()
@@ -1024,7 +1210,26 @@ class RealtimeSession(RealtimeModelListener):
             return
 
         call_id = pending_output.tool_call.call_id
+        if pending_output.sending:
+            return
         self._pending_tool_outputs[call_id] = pending_output
+        pending_output.sending = True
+        if (
+            pending_output.handoff is not None
+            and not self._async_tool_calls
+            and self._blocks_agent_update()
+        ):
+            # The sender may be awaiting this listener. Only defer the competing send.
+            task = asyncio.create_task(self._complete_pending_output(pending_output))
+            if self._deferred_handoffs is not None:
+                self._deferred_handoffs.append(task)
+            self._tool_call_tasks.add(task)
+            task.add_done_callback(self._on_tool_call_task_done)
+            return
+        await self._complete_pending_output(pending_output)
+
+    async def _complete_pending_output(self, pending_output: _PendingToolOutput) -> None:
+        call_id = pending_output.tool_call.call_id
         try:
             output_sent = await self._send_pending_tool_output(pending_output)
         except Exception as exc:
@@ -1032,6 +1237,8 @@ class RealtimeSession(RealtimeModelListener):
                 self._pending_tool_outputs.pop(call_id, None)
                 return
             raise _PendingToolOutputSendError(call_id, exc) from exc
+        finally:
+            pending_output.sending = False
         if not output_sent:
             self._pending_tool_outputs.pop(call_id, None)
             return
@@ -1045,8 +1252,18 @@ class RealtimeSession(RealtimeModelListener):
     async def _send_pending_tool_output(self, pending_output: _PendingToolOutput) -> bool:
         if self._closing or self._closed:
             return False
-        if pending_output.session_update is not None:
-            await self._model.send_event(pending_output.session_update)
+        if pending_output.handoff is not None:
+            update = pending_output.handoff[1]
+            pending_output.handoff_order = update.order
+            await self._submit_agent_update(update, pending_output)
+        # A nested handoff or an intervening update before replay can supersede this output.
+        if (
+            pending_output.handoff_order is not None
+            and pending_output.handoff_order < self._committed_agent_update
+        ):
+            pending_output.handoff = None
+            pending_output.output = "Handoff superseded by a newer agent update."
+            pending_output.start_response = False
         if self._closing or self._closed:
             return False
         await self._model.send_event(
@@ -1119,7 +1336,7 @@ class RealtimeSession(RealtimeModelListener):
 
     async def approve_tool_call(self, call_id: str, *, always: bool = False) -> None:
         """Approve a pending tool call and resume execution."""
-        if self._closing or self._closed:
+        if self._closing or self._closed or self._model_stream_ended:
             return
 
         pending = self._pending_tool_calls.get(call_id)
@@ -1154,13 +1371,14 @@ class RealtimeSession(RealtimeModelListener):
                     call_id_reserved=True,
                 )
             else:
-                await self._handle_tool_call(
-                    pending.tool_call,
-                    agent_snapshot=pending.agent,
-                    dispatch_snapshot=pending.dispatch_snapshot,
-                    from_pending_approval=True,
-                    call_id_reserved=True,
-                )
+                with self._inline_tool_delivery():
+                    await self._handle_tool_call(
+                        pending.tool_call,
+                        agent_snapshot=pending.agent,
+                        dispatch_snapshot=pending.dispatch_snapshot,
+                        from_pending_approval=True,
+                        call_id_reserved=True,
+                    )
         except Exception:
             if call_id in self._active_tool_invocations:
                 self._finish_tool_call(call_id, mark_completed=False)
@@ -1221,8 +1439,11 @@ class RealtimeSession(RealtimeModelListener):
         dispatch_snapshot: _RealtimeDispatchSnapshot | None = None,
         from_pending_approval: bool = False,
         call_id_reserved: bool = False,
+        update_order: int | None = None,
     ) -> None:
         """Handle a tool call event."""
+        if update_order is None:
+            update_order = next(self._agent_update_order)
         mark_completed = False
         agent = dispatch_snapshot.agent if dispatch_snapshot is not None else agent_snapshot
         agent = agent if agent is not None else self._current_agent
@@ -1258,7 +1479,10 @@ class RealtimeSession(RealtimeModelListener):
             "type": "function_call",
             "name": event.name,
             "call_id": event.call_id,
-            "arguments": event.arguments,
+            # Redelivery must match the arguments bound when the route was first resolved.
+            "arguments": normalize_mcp_arguments(recorded_route.mcp_server_ref, event.arguments)
+            if recorded_route is not None
+            else event.arguments,
         }
         current_lookup_key = (
             recorded_route.lookup_key
@@ -1309,6 +1533,7 @@ class RealtimeSession(RealtimeModelListener):
             return
 
         tool_context: ToolContext[Any] | None = None
+        keep_reserved_until_close = False
         try:
             if pending_output is not None:
                 await self._send_tool_output_completion(pending_output)
@@ -1327,6 +1552,9 @@ class RealtimeSession(RealtimeModelListener):
 
             if event.name in function_map:
                 func_tool = function_map[event.name]
+                arguments = normalize_mcp_arguments(func_tool._mcp_server_ref, event.arguments)
+                if arguments != event.arguments:
+                    event = dataclasses.replace(event, arguments=arguments)
                 approval_item = self._build_tool_approval_item(func_tool, event, agent)
                 self._bind_resolved_tool_invocation(
                     event.call_id,
@@ -1363,6 +1591,10 @@ class RealtimeSession(RealtimeModelListener):
                 if approval_status is None:
                     return
 
+                # Guardrails can yield while the shared approval changes, even on redelivery.
+                used_per_call_approval = self._context_wrapper._has_per_call_approval(
+                    approval_item, event.call_id
+                )
                 self._context_wrapper._mark_tool_invocation_executed(
                     approval_item.raw_item,
                     tool_lookup_key=approval_item.tool_lookup_key,
@@ -1384,6 +1616,11 @@ class RealtimeSession(RealtimeModelListener):
                         )
                     )
                     mark_completed = True
+                    return
+
+                if self._model_stream_ended and used_per_call_approval:
+                    # A queued duplicate must still see the reservation when no output will follow.
+                    keep_reserved_until_close = True
                     return
 
                 await self._put_event(
@@ -1462,41 +1699,15 @@ class RealtimeSession(RealtimeModelListener):
                         f"Handoff {handoff.tool_name} returned invalid result: {type(result)}"
                     )
 
-                # Store previous agent for event
-                previous_agent = agent
-
-                # Get updated model settings from new agent
-                updated_settings = await self._get_updated_model_settings_from_agent(
-                    starting_settings=None,
-                    agent=result,
-                )
+                update = await self._prepare_agent_update(result, update_order)
                 if self._closing or self._closed:
                     return
-                updated_snapshot = self._dispatch_snapshot_from_settings(result, updated_settings)
-
-                # Update current agent
-                self._current_agent = result
-                self._current_dispatch_snapshot = updated_snapshot
-
-                # Send handoff event
-                await self._put_event(
-                    RealtimeHandoffEvent(
-                        from_agent=previous_agent,
-                        to_agent=self._current_agent,
-                        info=self._event_info,
-                    )
-                )
-
-                # Send the session update before the tool output that triggers a new response.
-                transfer_message = handoff.get_transfer_message(result)
                 await self._send_tool_output_completion(
                     _PendingToolOutput(
                         tool_call=event,
-                        output=transfer_message,
+                        output=handoff.get_transfer_message(result),
                         start_response=True,
-                        session_update=RealtimeModelSendSessionUpdate(
-                            session_settings=updated_settings
-                        ),
+                        handoff=(agent, update),
                     )
                 )
                 mark_completed = True
@@ -1527,7 +1738,8 @@ class RealtimeSession(RealtimeModelListener):
         finally:
             if tool_context is not None:
                 tool_context._function_tool_arguments = None
-            self._finish_tool_call(event.call_id, mark_completed=mark_completed)
+            if not keep_reserved_until_close:
+                self._finish_tool_call(event.call_id, mark_completed=mark_completed)
 
     def _begin_tool_call(
         self,
@@ -1588,6 +1800,13 @@ class RealtimeSession(RealtimeModelListener):
         )
         if resolved_identity is None:
             raise ModelBehaviorError("Realtime tool calls require a canonical invocation identity.")
+        # A retry already has a resolved identity, even if a filter failed after approval.
+        if (
+            previous is not None
+            and (previous.mcp_binding is not None or route.mcp_binding is not None)
+            and resolved_identity != preliminary_identity
+        ):
+            raise UserError("Cannot retry a local MCP tool call with different arguments.")
 
         active_identity = self._active_tool_invocations.get(call_id)
         if active_identity not in {None, preliminary_identity, resolved_identity}:
@@ -2079,6 +2298,7 @@ class RealtimeSession(RealtimeModelListener):
         *,
         from_pending_approval: bool = False,
         call_id_reserved: bool = False,
+        update_order: int | None = None,
     ) -> None:
         """Run tool calls in the background to avoid blocking realtime transport."""
         if self._closing or self._closed:
@@ -2094,7 +2314,16 @@ class RealtimeSession(RealtimeModelListener):
         if call_id_reserved:
             handle_kwargs["call_id_reserved"] = True
 
-        task = asyncio.create_task(self._handle_tool_call(event, **handle_kwargs))
+        # Reserve handoff order before the background task can be delayed.
+        handle_kwargs["update_order"] = (
+            update_order if update_order is not None else next(self._agent_update_order)
+        )
+        # The listener does not await background tool execution.
+        token = _DELIVERY_SCOPES.set(())
+        try:
+            task = asyncio.create_task(self._handle_tool_call(event, **handle_kwargs))
+        finally:
+            _DELIVERY_SCOPES.reset(token)
         self._tool_call_tasks.add(task)
         task.add_done_callback(self._on_tool_call_task_done)
 

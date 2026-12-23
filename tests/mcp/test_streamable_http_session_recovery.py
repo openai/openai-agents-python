@@ -35,6 +35,7 @@ class Peer:
         self.issue_id = True
         self.unavailable: str | None = None
         self.rpc_error: int | None = None
+        self.next_tools_cursor: str | None = None
         self.hold: str | None = None
         self.started = asyncio.Event()
         self.release = asyncio.Event()
@@ -99,7 +100,7 @@ class Peer:
         if self.expire == method:
             self.expire = None
             return http.Response(404, request=request)
-        if method == "notifications/initialized":
+        if method in ("notifications/initialized", "notifications/cancelled"):
             return http.Response(202, request=request)
         results = {
             "initialize": {
@@ -113,6 +114,9 @@ class Peer:
             "prompts/list": {"prompts": []},
         }
         body = {"jsonrpc": "2.0", "id": data["id"]}
+        if method == "tools/list" and self.next_tools_cursor is not None:
+            results[method] = {"tools": [], "nextCursor": self.next_tools_cursor}
+            self.next_tools_cursor = None
         if method in results:
             body["result"] = results[method]
         else:
@@ -486,6 +490,40 @@ async def test_filtered_isolated_retry_checks_its_own_definition_and_preserves_s
         assert peer.posts[-1] == ("tools/list", "s2")
         assert (await server.list_tools(context, agent))[0].description is None
         assert server.session_id == "s1"
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_isolated_discovery_checks_connection_before_each_page(disconnect):
+    peer = Peer()
+    async with peer.server(max_retry_attempts=2, failure_error_function=None) as server:
+        context = RunContextWrapper(context=None)
+        (tool,) = await Agent(name="reader", mcp_servers=[server]).get_mcp_tools(context)
+        assert isinstance(tool, FunctionTool)
+        peer.rpc_error = -32001 if MCP_V2 else 408
+        peer.hold = "tools/list"
+        peer.next_tools_cursor = "second"
+        pending = asyncio.create_task(tool.on_invoke_tool(context, "{}"))
+        try:
+            await asyncio.wait_for(peer.started.wait(), 3)
+            if disconnect:
+                await server.cleanup()
+            else:
+                # An isolated listing does not publish to the shared cache.
+                server.invalidate_tools_cache()
+            peer.release.set()
+            if disconnect:
+                with pytest.raises(UserError):
+                    await asyncio.wait_for(pending, 3)
+            else:
+                await asyncio.wait_for(pending, 3)
+        finally:
+            peer.release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        assert peer.posts.count(("tools/list", "s2")) == (1 if disconnect else 2)
+        assert peer.effects == ([] if disconnect else ["call"])
+    assert all(client.is_closed for client in peer.clients)
 
 
 @pytest.mark.parametrize(
@@ -967,9 +1005,155 @@ async def test_isolated_rejection_survives_client_close_failure():
         assert peer.effects == []
 
 
-@pytest.mark.parametrize("scenario", ["disconnect", "reconnect"])
-async def test_default_retries_use_the_live_connection_after_backoff(monkeypatch, scenario):
-    peer = Peer()
+class DelayedReplyPeer(Peer):
+    """Pause the first completed action before delivering its response."""
+
+    reject = False
+
+    async def handle(self, request):
+        response = await super().handle(request)
+        if self.effects and not self.started.is_set():
+            self.started.set()
+            await self.release.wait()
+            if self.reject:
+                return http.Response(503, request=request)
+        return response
+
+
+@pytest.mark.parametrize(
+    "budget, reply", [(1, "success"), (1, "failure"), (2, "success"), (2, "cancel")]
+)
+async def test_isolated_close_failure_respects_retry_limit_and_cancellation(budget, reply):
+    peer = DelayedReplyPeer()
+
+    async def fail_close():
+        raise ValueError("close failed")
+
+    peer.on_close[1] = fail_close
+    async with peer.server(enabled=False, max_retry_attempts=budget) as server:
+        peer.rpc_error = -32001 if MCP_V2 else 408
+        pending = asyncio.create_task(server.call_tool("record", {}))
+        try:
+            await asyncio.wait_for(peer.started.wait(), 3)
+            peer.reject = reply == "failure"
+            if reply == "cancel":
+                pending.cancel()
+        finally:
+            peer.release.set()
+        if reply == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pending, 3)
+        elif reply == "failure" and not MCP_V2:
+            # The failing close hook masks the v1 transport failure.
+            with pytest.raises(UserError, match="Isolated MCP request failed") as error:
+                await asyncio.wait_for(pending, 3)
+            assert error.value.__cause__ is None
+            assert error.value.__context__ is None
+        elif budget == 1:
+            with pytest.raises(ValueError, match="close failed"):
+                await asyncio.wait_for(pending, 3)
+        else:
+            await asyncio.wait_for(pending, 3)
+        expected = 2 if reply == "success" and budget == 2 else 1
+        assert peer.effects == ["call"] * expected
+        assert peer.posts.count(("tools/call", "s1")) == expected
+    assert all(client.is_closed for client in peer.clients)
+
+
+@pytest.mark.skipif(MCP_V2, reason="MCP v1 can report the HTTP failure during teardown.")
+@pytest.mark.parametrize("reconnect", [False, True])
+async def test_isolated_http_error_survives_shared_cleanup(reconnect):
+    peer = DelayedReplyPeer()
+    peer.reject = True
+    async with peer.server(enabled=False, max_retry_attempts=2) as server:
+        peer.rpc_error = 408
+        pending = asyncio.create_task(server.call_tool("record", {}))
+        try:
+            await asyncio.wait_for(peer.started.wait(), 3)
+            await server.cleanup()
+            if reconnect:
+                await server.connect()
+        finally:
+            peer.release.set()
+        with pytest.raises(UserError, match="HTTP error 503"):
+            await asyncio.wait_for(pending, 3)
+        assert peer.effects == ["call"]
+    assert all(client.is_closed for client in peer.clients)
+
+
+@pytest.mark.skipif(MCP_V2, reason="MCP v1 can report the HTTP failure during teardown.")
+async def test_isolated_lookup_cannot_retry_on_a_replacement_connection():
+    peer = DelayedReplyPeer()
+    peer.tools.append(dict(peer.tools[0], name="lookup"))
+    peer.reject = True
+
+    async def resolve_meta(ctx):
+        await server.call_tool("lookup", {"ref": "lookup"})
+
+    async with peer.server(
+        enabled=False,
+        tool_meta_resolver=resolve_meta,
+        max_retry_attempts=2,
+        failure_error_function=None,
+    ) as server:
+        agent = Agent(
+            name="reader",
+            mcp_servers=[server],
+            mcp_config={"tool_needs_approval": lambda *_: False},
+        )
+        context = RunContextWrapper(context=None)
+        tool, _ = await agent.get_mcp_tools(context)
+        assert isinstance(tool, FunctionTool)
+        peer.rpc_error = 408
+        pending = asyncio.create_task(tool.on_invoke_tool(context, "{}"))
+        try:
+            await asyncio.wait_for(peer.started.wait(), 3)
+            await server.cleanup()
+            await server.connect()
+        finally:
+            peer.release.set()
+        with pytest.raises(UserError, match="HTTP error 503"):
+            await asyncio.wait_for(pending, 3)
+        assert peer.effects == ["lookup"]
+        assert ("tools/call", "s3") not in peer.posts
+    assert all(client.is_closed for client in peer.clients)
+
+
+@pytest.mark.parametrize("code", [-32000, -32001])
+async def test_complete_rpc_errors_observe_backoff_before_each_retry(monkeypatch, code):
+    # Use a real MCP client because the transport can produce the same errors as the peer.
+    events = []
+
+    class BusyPeer(Peer):
+        async def handle(self, request):
+            if request.method == "POST" and json.loads(request.content)["method"] == "tools/call":
+                events.append("call")
+                if events.count("call") <= 2:
+                    self.rpc_error = code
+            return await super().handle(request)
+
+    peer = BusyPeer()
+    sleep = asyncio.sleep
+
+    async def record_backoff(delay):
+        if delay in (0.25, 0.375):
+            events.append(delay)
+        else:
+            await sleep(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_backoff)
+    async with peer.server(
+        enabled=False, max_retry_attempts=2, retry_backoff_seconds_max=0.375
+    ) as server:
+        server.retry_backoff_seconds_base = 0.25
+        await server.call_tool("record", {})
+        assert events == ["call", 0.25, "call", 0.375, "call"]
+        assert peer.effects == ["call"]
+    assert all(client.is_closed for client in peer.clients)
+
+
+@pytest.fixture
+def paused_backoff(monkeypatch):
     sleeping = asyncio.Event()
     resume = asyncio.Event()
     sleep = asyncio.sleep
@@ -983,6 +1167,59 @@ async def test_default_retries_use_the_live_connection_after_backoff(monkeypatch
 
     # Pause only the SDK's retry delay so the owning task can reconnect during backoff.
     monkeypatch.setattr(asyncio, "sleep", pause_retry)
+    return sleeping, resume
+
+
+@pytest.mark.skipif(not MCP_V2, reason="MCP v2 can report a lost response as a JSON-RPC error.")
+@pytest.mark.parametrize("during", ["backoff", "initialize", "reconnect"])
+async def test_delayed_isolated_retry_stops_when_the_shared_session_closes(paused_backoff, during):
+    peer = Peer()
+    sleeping, resume = paused_backoff
+
+    async def close():
+        # The shared client has closed, but the SDK still holds its session until teardown ends.
+        if during == "backoff":
+            resume.set()
+            await asyncio.wait({pending}, timeout=3)
+
+    peer.on_close[0] = close
+    async with peer.server(enabled=False, max_retry_attempts=2) as server:
+        server.retry_backoff_seconds_base = 17
+        peer.rpc_error = -32000
+        pending = asyncio.create_task(server.call_tool("record", {}))
+        try:
+            await asyncio.wait_for(sleeping.wait(), 3)
+            if during != "backoff":
+                peer.hold = "initialize"
+                resume.set()
+                await asyncio.wait_for(peer.started.wait(), 3)
+            await server.cleanup()
+            if during == "reconnect":
+                await server.connect()
+            peer.release.set()
+            with pytest.raises(UserError, match="session changed"):
+                await asyncio.wait_for(pending, 3)
+        finally:
+            resume.set()
+            peer.release.set()
+            if not pending.done():
+                pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        assert not peer.effects
+        if during == "reconnect":
+            assert server.session_id == "s3"
+            await server.call_tool("record", {"ref": "fresh"})
+            assert peer.effects == ["fresh"]
+        else:
+            assert peer.initializations == ([None] if during == "backoff" else [None, None])
+            assert server.session_id is None
+    assert all(client.is_closed for client in peer.clients)
+
+
+@pytest.mark.parametrize("scenario", ["disconnect", "reconnect"])
+async def test_default_retries_use_the_live_connection_after_backoff(paused_backoff, scenario):
+    peer = Peer()
+    sleeping, resume = paused_backoff
     async with peer.server(enabled=False, max_retry_attempts=2) as server:
         server.retry_backoff_seconds_base = 17
         peer.rpc_error = -32602

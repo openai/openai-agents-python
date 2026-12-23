@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import traceback
 from collections.abc import AsyncIterator
 from typing import Any, cast
 
@@ -40,6 +41,7 @@ from openai.types.shared import Reasoning
 from agents import (
     Agent,
     HandoffInputData,
+    HostedMCPTool,
     ModelResponse,
     ModelRetryAdviceRequest,
     ModelSettings,
@@ -65,7 +67,59 @@ from agents.models._retry_runtime import provider_managed_retries_disabled
 from agents.models.chatcmpl_helpers import HEADERS_OVERRIDE, ChatCmplHelpers
 from agents.models.fake_id import FAKE_RESPONSES_ID
 from agents.tool import Tool
+from agents.usage import Usage
 from tests.testing_processor import fetch_ordered_spans
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("include_data", [False, True])
+async def test_hosted_tool_error_omits_settings(
+    stream: bool, include_data: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Exercise the real converter and fail if the adapter reaches the transport.
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        pytest.fail("Unsupported tools must fail before sending a request.")
+
+    hosted = HostedMCPTool(
+        tool_config={
+            "type": "mcp",
+            "server_label": "dummy_label",
+            "server_url": "https://dummy-server.invalid",
+            "headers": {"X-Test": "dummy-header"},
+            "authorization": "dummy-authorization",
+        }
+    )
+    caplog.set_level(logging.DEBUG, logger="openai.agents")
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(name="test", model=OpenAIChatCompletionsModel("fake", client), tools=[hosted])
+        config = RunConfig(trace_include_sensitive_data=include_data)
+        with pytest.raises(UserError) as caught:
+            if stream:
+                async for _ in Runner.run_streamed(agent, "hi", run_config=config).stream_events():
+                    pass
+            else:
+                await Runner.run(agent, "hi", run_config=config)
+
+    error = caught.value
+    spans = fetch_ordered_spans()
+    (agent_span,) = [span for span in spans if span.span_data.type == "agent"]
+    assert agent_span.error is not None
+    diagnostics = [
+        repr(error),
+        "".join(traceback.format_exception(error)),
+        caplog.text,
+        repr([span.export() for span in spans]),
+    ]
+    for marker in ("dummy_label", "dummy-server", "dummy-header", "dummy-authorization"):
+        assert all(marker not in output for output in diagnostics)
+    assert error.__cause__ is error.__context__ is None
+    assert "HostedMCPTool" in str(error)
+    assert "Responses API" in str(error)
+    assert ("HostedMCPTool" in repr(agent_span.error)) == include_data
 
 
 def _minimal_chat_completion(content: str = "ok") -> ChatCompletion:
@@ -485,6 +539,102 @@ async def test_runner_normalizes_nullable_chat_usage(
     assert normalized.input_tokens_details.cached_tokens == (3 if counts is not None else 0)
     assert normalized.output_tokens_details.reasoning_tokens == (2 if counts is not None else 0)
     assert result.raw_responses[0].raw_usage == usage
+
+
+def _chat_usage_client(usage: dict[str, int | None], *, truncated: bool = False) -> AsyncOpenAI:
+    # Exercise the client's field-presence handling for both JSON and SSE.
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        content = None if truncated else "Hello"
+        reason = "length" if truncated else "stop"
+        if not json.loads(request.content).get("stream"):
+            payload = _minimal_chat_completion().model_dump()
+            payload["choices"][0]["message"]["content"] = content
+            payload["choices"][0]["finish_reason"] = reason
+            payload["usage"] = usage
+            return httpx2.Response(200, json=payload)
+
+        base = {"id": "resp-id", "created": 0, "model": "fake", "object": "chat.completion.chunk"}
+        choice = {"index": 0, "delta": {"content": content}, "finish_reason": reason}
+        chunks = [{**base, "choices": [choice]}, {**base, "choices": [], "usage": usage}]
+        body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+        return httpx2.Response(
+            200, content=body + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"}
+        )
+
+    return AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://provider.example/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
+    )
+
+
+def _assert_chat_usage_total(normalized: Usage, expected: int) -> None:
+    assert normalized.requests == 1
+    assert normalized.total_tokens == expected
+    assert [entry.total_tokens for entry in normalized.request_usage_entries] == [expected]
+    spans = fetch_ordered_spans()
+    for kind in ("generation", "task"):
+        span = next(span for span in spans if span.span_data.type == kind)
+        assert span.span_data.usage is not None
+        assert span.span_data.usage["total_tokens"] == expected
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize(
+    ("stream", "usage", "expected"),
+    [
+        (False, {"prompt_tokens": 11, "completion_tokens": 7}, 18),
+        (True, {"prompt_tokens": 11, "completion_tokens": 7}, 18),
+        (True, {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": None}, 0),
+        (True, {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 0}, 0),
+        (False, {"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 20}, 20),
+        (False, {"prompt_tokens": 11}, 0),
+    ],
+    ids=["json", "sse", "null", "zero", "reported", "partial"],
+)
+async def test_runner_chat_usage_total(
+    stream: bool, usage: dict[str, int | None], expected: int
+) -> None:
+    async with _chat_usage_client(usage) as client:
+        agent = Agent(
+            name="test",
+            model=OpenAIChatCompletionsModel("fake", client),
+            model_settings=ModelSettings(preserve_raw_usage=True),
+        )
+        if stream:
+            result = Runner.run_streamed(agent, "hi")
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(agent, "hi")
+
+    assert result.final_output == "Hello"
+    assert result.raw_responses[0].raw_usage == usage
+    assert result.raw_responses[0].usage.total_tokens == expected
+    normalized = result.context_wrapper.usage
+    assert (normalized.input_tokens, normalized.output_tokens) == (
+        11,
+        usage.get("completion_tokens", 0),
+    )
+    _assert_chat_usage_total(normalized, expected)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+async def test_truncated_chat_usage_without_total(stream: bool) -> None:
+    usage: dict[str, int | None] = {"prompt_tokens": 11, "completion_tokens": 7}
+    async with _chat_usage_client(usage, truncated=True) as client:
+        agent = Agent(name="test", model=OpenAIChatCompletionsModel("fake", client))
+        with pytest.raises(ModelBehaviorError, match="finish_reason='length'") as exc:
+            if stream:
+                result = Runner.run_streamed(agent, "hi")
+                async for _ in result.stream_events():
+                    pass
+            else:
+                await Runner.run(agent, "hi")
+
+    assert exc.value.run_data is not None
+    _assert_chat_usage_total(exc.value.run_data.context_wrapper.usage, 18)
 
 
 @pytest.mark.allow_call_model_methods
@@ -1188,7 +1338,8 @@ async def test_get_response_warns_and_ignores_prompt_by_default(
         prompt=cast(Any, {"id": "pmpt_123"}),
     )
 
-    assert "Reusable prompts are only supported by the Responses API" in caplog.text
+    assert "saved_prompts_deprecated" in caplog.text
+    assert "Remove `prompt`" in caplog.text
     assert "Ignoring `prompt`" in caplog.text
     assert captured_prompt is None
 
@@ -1251,7 +1402,7 @@ async def test_get_response_rejects_prompt_in_strict_mode(monkeypatch) -> None:
         strict_feature_validation=True,
     ).get_model("gpt-4")
 
-    with pytest.raises(UserError, match="Reusable prompts"):
+    with pytest.raises(UserError, match=r"Reusable prompts.*saved_prompts_deprecated"):
         await model.get_response(
             system_instructions=None,
             input="",

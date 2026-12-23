@@ -87,9 +87,7 @@ def _fake_helper_exec_result(command: str, *, symlinks: dict[str, str]) -> _Fake
             stderr=resolved.stderr,
         )
 
-    if "INSTALL_RUNTIME_HELPER_V1" in command or command.startswith(
-        "test -x /tmp/openai-agents/bin/resolve-workspace-path-"
-    ):
+    if "INSTALL_RUNTIME_HELPER_V1" in command:
         return _FakeExecResult()
 
     return None
@@ -1366,6 +1364,35 @@ class TestWorkspacePersistence:
 
 
 class TestWorkspaceHydration:
+    @pytest.mark.asyncio
+    async def test_aliased_bucket_stays_out_of_workspace_archives(
+        self, fake_sandbox: _FakeSandboxInstance
+    ) -> None:
+        # The fake provider records the real mount and tar commands without attaching a bucket.
+        session = _make_session(fake_sandbox)
+        session.state.manifest = Manifest(
+            root="/workspace",
+            entries={
+                "volume": S3Mount(
+                    bucket="example-bucket",
+                    mount_path=Path("//workspace/data"),
+                    mount_strategy=_bl_strategy(),
+                    ephemeral=False,
+                )
+            },
+        )
+        await session.start()
+        archive = _make_tar({"local.txt": b"local"})
+        fake_sandbox.fs.files[f"/tmp/bl-persist-{session.state.session_id.hex}.tar"] = archive
+        await session.persist_workspace()
+        commands = [call[0]["command"] for call in fake_sandbox.process.exec_calls]
+        assert any("s3fs" in cmd and "//workspace/data" in cmd for cmd in commands)
+        assert any("--exclude=./data" in cmd for cmd in commands)
+        assert session._workspace_resume_mount_skip_relpaths() == {Path("data")}
+        await session.hydrate_workspace(io.BytesIO(archive))
+        with pytest.raises(WorkspaceArchiveWriteError):
+            await session.hydrate_workspace(io.BytesIO(_make_tar({"data/report": b"stale"})))
+
     @pytest.mark.asyncio
     async def test_hydrate_workspace(self, fake_sandbox: _FakeSandboxInstance) -> None:
         session = _make_session(fake_sandbox)
@@ -4242,6 +4269,56 @@ class TestCoerceExecTimeout:
 
 
 class TestDriveMounts:
+    @pytest.mark.asyncio
+    async def test_persist_keeps_drive_attached_for_reconnect(
+        self, fake_sandbox: _FakeSandboxInstance
+    ) -> None:
+        from agents.extensions.sandbox.blaxel.mounts import (
+            BlaxelDriveMount,
+            BlaxelDriveMountStrategy,
+        )
+
+        session = _make_session(fake_sandbox, _make_state(pause_on_exit=True))
+        session.state.manifest = Manifest(
+            root="/workspace",
+            entries={
+                "data": BlaxelDriveMount(
+                    drive_name="test-drive",
+                    drive_mount_path="/workspace/actual",
+                    ephemeral=False,
+                    mount_strategy=BlaxelDriveMountStrategy(),
+                ),
+            },
+        )
+        fake_sandbox.drives.mount_error = RuntimeError("cannot reattach")
+        fake_sandbox.fs.files[f"/tmp/bl-persist-{session.state.session_id.hex}.tar"] = _make_tar({})
+        await session.persist_workspace()
+        assert "--exclude=./actual" in fake_sandbox.process.exec_calls[0][0]["command"]
+        assert not fake_sandbox.drives.unmount_calls
+        assert not fake_sandbox.drives.mount_calls
+
+    @pytest.mark.parametrize("path", ["/mnt/data", "/workspace/actual"])
+    def test_drive_archive_exclusions_follow_the_provider_path(self, path: str) -> None:
+        from agents.extensions.sandbox.blaxel.mounts import (
+            BlaxelDriveMount,
+            BlaxelDriveMountStrategy,
+        )
+
+        mount = BlaxelDriveMount(
+            drive_name="test-drive",
+            drive_mount_path=path,
+            ephemeral=False,
+            mount_strategy=BlaxelDriveMountStrategy(),
+        )
+        session = _make_session(_FakeSandboxInstance())
+        session.state.manifest = Manifest(root="/workspace", entries={"data": mount})
+        assert session._tar_exclude_args() == (
+            [] if path == "/mnt/data" else ["--exclude=./actual"]
+        )
+        assert session._workspace_resume_mount_skip_relpaths() == (
+            set() if path == "/mnt/data" else {Path("actual")}
+        )
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("operation", ["activate", "restore_after_snapshot"])
     @pytest.mark.parametrize(

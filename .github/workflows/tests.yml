@@ -158,7 +158,7 @@ jobs:
         run: make sync
       - name: Run tests with coverage
         if: steps.changes.outputs.run == 'true' && matrix.python-version == '3.14'
-        run: make coverage
+        run: uv run python .github/scripts/run_parallel_coverage.py
       - name: Test realtime demo in Chromium
         if: steps.changes.outputs.run == 'true' && matrix.python-version == '3.14'
         run: |

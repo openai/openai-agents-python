@@ -574,17 +574,41 @@
   ],
   "public_properties": [
     {
+      "class_name": "RunResultBase",
+      "module": "agents.result",
+      "names": [
+        "checkpoint_reason"
+      ]
+    },
+    {
+      "class_name": "RunResult",
+      "module": "agents.result",
+      "names": [
+        "checkpoint_reason"
+      ]
+    },
+    {
       "class_name": "RunResultStreaming",
       "module": "agents.result",
       "names": [
-        "failure_stage"
+        "failure_stage",
+        "checkpoint_reason"
+      ]
+    },
+    {
+      "class_name": "RunInputQueue",
+      "module": "agents.run_config",
+      "names": [
+        "pending_input"
       ]
     },
     {
       "class_name": "RunState",
       "module": "agents.run_state",
       "names": [
-        "pending_input"
+        "pending_input",
+        "checkpoint_reason",
+        "has_remaining_turns"
       ]
     },
     {
@@ -752,7 +776,9 @@
         "error",
         "responder",
         "stream_events",
-        "retry_advice"
+        "retry_advice",
+        "checkpoint_reason",
+        "end_turn"
       ]
     },
     {

@@ -137,6 +137,46 @@ async def test_native_resume_preserves_unchanged_and_trusted_checkpoint_decision
     assert len(executed) + len(editor.operations) == (1 if decision == "approve" else 0)
 
 
+@pytest.mark.parametrize("kind", ["shell", "patch"])
+@pytest.mark.parametrize("decision", ["approve", "reject"])
+@pytest.mark.asyncio
+async def test_pending_native_call_survives_rename_during_save(kind: str, decision: str) -> None:
+    executed: list[str] = []
+    editor = RecordingEditor()
+    tool = (
+        ShellTool(executor=_executor(executed, "shell"), name="terminal", needs_approval=True)
+        if kind == "shell"
+        else ApplyPatchTool(editor=editor, name="patcher", needs_approval=True)
+    )
+    call = make_shell_call("native") if kind == "shell" else make_apply_patch_dict("native")
+    model = ScriptedModel(steps=[[call], [assistant_message("done")]])
+    agent = Agent(name="native", tools=[tool], model=model)
+    config = RunConfig(tracing_disabled=True)
+    first = await Runner.run(agent, "synthetic", run_config=config)
+    state = first.to_state()
+    original_name = tool.name
+    tool.name = "renamed"
+    checkpoint = state.to_json()
+    assert tool.name == "renamed"
+    tool.name = original_name
+
+    restored = await RunState.from_json(agent, checkpoint)
+    (pending,) = restored.get_interruptions()
+    assert pending.tool_name == original_name
+    if decision == "approve":
+        restored.approve(pending)
+    else:
+        restored.reject(pending, rejection_message="declined")
+    resumed = await Runner.run(agent, restored, run_config=config)
+    assert resumed.final_output == "done"
+    assert executed == (["shell"] if kind == "shell" and decision == "approve" else [])
+    assert len(editor.operations) == (1 if kind == "patch" and decision == "approve" else 0)
+    outputs = [item for item in resumed.new_items if item.type == "tool_call_output_item"]
+    assert [item.call_id for item in outputs] == ["native"]
+    if decision == "reject":
+        assert outputs[0].output == "declined"
+
+
 @pytest.mark.parametrize("pending_kind", ["shell", "patch"])
 @pytest.mark.asyncio
 async def test_completed_native_sibling_is_not_replayed_or_revalidated(pending_kind: str) -> None:

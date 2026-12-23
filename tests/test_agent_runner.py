@@ -7826,3 +7826,144 @@ async def test_execute_approved_tools_timeout_can_raise_exception() -> None:
             approval_item=approval_item,
             approve=True,
         )
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("conversation", [True, False])
+@pytest.mark.parametrize("delivery", ["accepted", "pending", "withheld", "legacy", "rewritten"])
+@pytest.mark.parametrize("patch", [True, False])
+@pytest.mark.asyncio
+async def test_resume_server_tool_response_once(
+    streamed: bool, conversation: bool, delivery: str, patch: bool
+) -> None:
+    from openai.types.responses.response_apply_patch_tool_call import ResponseApplyPatchToolCall
+
+    from agents import ApplyPatchTool
+    from agents.editor import ApplyPatchOperation, ApplyPatchResult
+    from agents.items import TResponseOutputItem
+    from agents.run import CallModelData, ModelInputData
+
+    from .test_apply_patch_tool import RecordingEditor
+
+    class QuietEditor(RecordingEditor):
+        def update_file(self, operation: ApplyPatchOperation) -> ApplyPatchResult:
+            self.operations.append(operation)
+            return ApplyPatchResult(status="completed")
+
+    @function_tool(needs_approval=True)
+    def gate() -> str:
+        return "approved"
+
+    editor = QuietEditor()
+    first: TResponseOutputItem
+    expected: dict[str, object]
+    rewritten = delivery == "rewritten"
+    if patch:
+        first = ResponseApplyPatchToolCall.model_validate(
+            {
+                "type": "apply_patch_call",
+                "id": "patch",
+                "call_id": "a",
+                "status": "completed",
+                "operation": {"type": "update_file", "path": "test.md", "diff": "-a\n+b\n"},
+            }
+        )
+        expected = {"type": "apply_patch_call_output", "call_id": "a", "status": "completed"}
+    else:
+        first = McpApprovalRequest(
+            id="a",
+            type="mcp_approval_request",
+            arguments="{}",
+            name="lookup",
+            server_label="server",
+        )
+        expected = {"type": "mcp_approval_response", "approval_request_id": "a", "approve": True}
+
+    delivered = dict(expected)
+    if rewritten:
+        if patch:
+            delivered["output"] = "done"
+        else:
+            expected.update(approve=False, reason="private reason")
+            delivered["approve"] = False
+
+    def filter_result(data: CallModelData[Any]) -> ModelInputData:
+        for item in data.model_data.input:
+            if item != expected:
+                continue
+            if not rewritten:
+                return ModelInputData(input=[get_text_input_item("wait")], instructions=None)
+            copy: dict[str, Any] = dict(item)
+            if patch:
+                copy["output"] = "done"
+            else:
+                copy.pop("reason")
+            return ModelInputData(input=[cast(TResponseInputItem, copy)], instructions=None)
+        return data.model_data
+
+    pending = delivery == "pending"
+    second = get_function_tool_call("gate", "{}", call_id="b")
+    outputs: list[list[TResponseOutputItem]] = [[first, second]] if pending else [[first], [second]]
+    outputs.append([get_text_message("done")])
+    model = ScriptedModel()
+    model.extend(
+        [get_exact_output_stream_step(output) for output in outputs] if streamed else outputs
+    )
+    agent = Agent(
+        name="test",
+        model=model,
+        tools=[
+            gate,
+            ApplyPatchTool(editor=editor),
+            HostedMCPTool(
+                tool_config=Mcp(
+                    type="mcp", server_label="server", server_url="https://server.example/mcp"
+                ),
+                on_approval_request=lambda _: (
+                    {"approve": False, "reason": "private reason"}
+                    if rewritten
+                    else {"approve": True}
+                ),
+            ),
+        ],
+    )
+    result = await _run_agent_with_optional_streaming(
+        agent,
+        input="start",
+        run_config=RunConfig(call_model_input_filter=filter_result)
+        if delivery in {"withheld", "rewritten"}
+        else None,
+        streamed=streamed,
+        conversation_id="conv" if conversation else None,
+        previous_response_id=None if conversation else "resp",
+    )
+    saved = json.loads(json.dumps(result.to_state().to_json()))
+    if delivery == "legacy":
+        # Older snapshots contain the same history but no evidence of delivery.
+        saved["model_responses"][-1].pop("accepted_tool_result_digests")
+        saved["last_model_response"].pop("accepted_tool_result_digests", None)
+        saved["$schemaVersion"] = "1.26"
+    state = await RunState.from_json(agent, saved)
+    (approval,) = state.get_interruptions()
+    state.approve(approval)
+    resumed = await _run_agent_with_optional_streaming(agent, input=state, streamed=streamed)
+    assert resumed.final_output == "done"
+    assert len(editor.operations) == int(patch)
+    assert [item for item in model.calls[-1].input if item.get("call_id") == "b"] == [
+        {"type": "function_call_output", "call_id": "b", "output": "approved"}
+    ]
+    deliveries = [
+        [item for item in call.input if item.get("type") == expected["type"]]
+        for call in model.calls[1:]
+    ]
+    assert (
+        deliveries
+        == {
+            "accepted": [[expected], []],
+            "rewritten": [[delivered], []],
+            "pending": [[expected]],
+            "withheld": [[], [expected]],
+            "legacy": [[expected], [expected]],
+        }[delivery]
+    )
+    assert saved["$schemaVersion"] == ("1.28" if delivery in {"accepted", "rewritten"} else "1.26")

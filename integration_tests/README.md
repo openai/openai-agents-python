@@ -4,7 +4,6 @@ These tests exercise the exact wheel produced by `uv build` after installing it 
 
 Run the complete release-oriented matrix with:
 
-    export UV_DEFAULT_INDEX=https://pypi.org/simple
     test "${OPENAI_API_KEY_SOURCE:-}" = service-account
     make integration-tests
 

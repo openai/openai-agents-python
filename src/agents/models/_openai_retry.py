@@ -9,7 +9,7 @@ from ._retry_runtime import (
     get_request_id as _get_request_id,
     get_retry_after,
     get_status_code as _get_status_code,
-    iter_error_chain as _iter_error_chain,
+    retry_error_chain,
 )
 
 
@@ -18,23 +18,17 @@ def _is_stateful_request(request: ModelRetryAdviceRequest) -> bool:
 
 
 def _build_normalized_error(
-    error: Exception,
-    *,
-    retry_after: float | None,
+    errors: tuple[Exception, ...],
 ) -> ModelRetryNormalizedError:
     return ModelRetryNormalizedError(
-        status_code=_get_status_code(error),
-        error_code=_get_error_code(error),
-        message=str(error),
-        request_id=_get_request_id(error),
-        retry_after=retry_after,
+        status_code=_get_status_code(errors),
+        error_code=_get_error_code(errors),
+        message=str(errors[0]),
+        request_id=_get_request_id(errors),
+        retry_after=get_retry_after(errors),
         is_abort=False,
-        is_network_error=any(
-            isinstance(candidate, APIConnectionError) for candidate in _iter_error_chain(error)
-        ),
-        is_timeout=any(
-            isinstance(candidate, APITimeoutError) for candidate in _iter_error_chain(error)
-        ),
+        is_network_error=any(isinstance(candidate, APIConnectionError) for candidate in errors),
+        is_timeout=any(isinstance(candidate, APITimeoutError) for candidate in errors),
     )
 
 
@@ -58,14 +52,11 @@ def get_openai_retry_advice(request: ModelRetryAdviceRequest) -> ModelRetryAdvic
             reason=str(error),
         )
 
-    retry_after = get_retry_after(error)
-
-    normalized = _build_normalized_error(error, retry_after=retry_after)
+    errors = retry_error_chain(error, has_hosted_mcp=request.has_hosted_mcp)
+    normalized = _build_normalized_error(errors)
+    retry_after = normalized.retry_after
     stateful_request = _is_stateful_request(request)
-    # An unrelated exception being handled by the caller cannot authorize hosted MCP replay.
-    should_retry_header = _get_header_value(
-        error, "x-should-retry", include_context=not request.has_hosted_mcp
-    )
+    should_retry_header = _get_header_value(errors, "x-should-retry")
     if should_retry_header is not None:
         header_value = should_retry_header.lower().strip()
         if header_value == "true":

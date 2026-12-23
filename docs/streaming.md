@@ -12,7 +12,9 @@ A `message_output_created` event means the agent finished one message. The agent
 
 In a single run with a handoff, you can receive text from the first agent and then from the specialist. If your app runs a router and a specialist separately, each run can have its own final output. [Choose which messages to show in chat](results.md#choose-which-messages-to-show-in-chat) before you send them to the client.
 
-If your UI needs only the final answer, wait for `result.stream_events()` to finish successfully and check for [pending approvals](#streaming-and-approvals) before reading `result.final_output`. For structured output, select the fields you want to display from the validated object. Text deltas can split a JSON field across events or contain parts of several fields.
+If your UI needs only the final answer, wait for `result.stream_events()` to finish successfully. Check [`result.checkpoint_reason`](results.md#final-output) and [`result.interruptions`](#streaming-and-approvals) before reading `result.final_output`. A stream can end with `is_complete=True` while the agent is paused.
+
+For structured output, select the fields you want to display from the validated object. Text deltas can split a JSON field across events or contain parts of several fields.
 
 Keep SDK events on the server. Raw events can contain fragments of tool arguments, and run items can contain the full arguments or tool results. [Trace settings](tracing.md#sensitive-data) such as `trace_include_sensitive_data=False` leave the event stream unchanged. Even a text delta can repeat private data. Send only content your application has checked for the current user.
 
@@ -61,6 +63,42 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+## Streaming and reasoning deadlines
+
+With [persistent reasoning](running_agents.md#persistent-reasoning), a raw `response.incomplete` event can signal a deadline. Let the runner check whether it can resume the run. If the stream raises an error, handle the error before using the result.
+
+To stream the [API client migration](running_agents.md#migrate-an-api-client), save this script as `stream_migration.py` next to `export_tests.py` and `migration.py`. Start Docker and run `python stream_migration.py`. The test helper prints each revision and its test report. The script prints the UTC deadline when it arrives, then the final answer or a pause message when the stream ends.
+
+```python
+import asyncio
+
+from migration import make_agent, migration_task
+
+from agents import ProviderItem, Runner
+
+
+async def main():
+    task = await migration_task()
+    result = Runner.run_streamed(make_agent(), task, max_turns=12)
+    async for event in result.stream_events():
+        if event.type == "run_item_stream_event" and isinstance(event.item, ProviderItem):
+            item = event.item.raw_item
+            if item["type"] == "reasoning_deadline":
+                print("Deadline (UTC)", item["deadline"])
+    return result
+
+
+if __name__ == "__main__":
+    result = asyncio.run(main())
+    if result.checkpoint_reason or result.interruptions:
+        saved = result.to_state().to_string()
+        print("The run paused for review.")
+    else:
+        print(result.final_output)
+```
+
+If `result.checkpoint_reason == "reasoning_deadline_exceeded"`, [restore `saved` and stage a renewal](running_agents.md#resume-in-another-process). If a tool needs approval, [review its arguments](#streaming-and-approvals). You can switch between `Runner.run()` and `Runner.run_streamed()` when you resume.
+
 ## Streaming and approvals
 
 Streaming is compatible with runs that pause for tool approval. If a tool requires approval, `result.stream_events()` finishes and pending approvals are exposed in [`RunResultStreaming.interruptions`][agents.result.RunResultStreaming.interruptions]. Convert the result to a [`RunState`][agents.run_state.RunState] with `result.to_state()`, approve or reject the interruption, and then resume with `Runner.run_streamed(...)`.
@@ -83,7 +121,11 @@ For a full pause/resume walkthrough, see the [human-in-the-loop guide](human_in_
 
 ## Cancel streaming after the current turn
 
+To correct a request while the agent keeps working, [steer the run](running_agents.md#send-input-to-an-active-run). If steering interrupts the request, the runner drops unread events from that request. Your UI may already show earlier text. Treat it as a draft until the stream ends.
+
 If you need to stop a streaming run in the middle, call [`result.cancel()`][agents.result.RunResultStreaming.cancel]. By default this stops the run immediately. To let the current turn finish cleanly before stopping, call `result.cancel(mode="after_turn")` instead.
+
+If you cancel while the runner prepares a follow-up, it skips input guardrails that haven't started for that follow-up. A local session write that has already started can delay cancellation. Set a timeout on your session client. After the stream ends, [check for pending messages](running_agents.md#keep-messages-when-a-run-stops).
 
 A streamed run is not complete until `result.stream_events()` finishes. The SDK may still be persisting session items, finalizing approval state, or compacting history after the last visible token.
 
@@ -138,12 +180,15 @@ This example assumes one consumer and cooperative asynchronous tools. A further 
 -   `tool_search_called`
 -   `tool_search_output_created`
 -   `tool_output`
+-   `provider_item_created`
 -   `reasoning_item_created`
 -   `mcp_approval_requested`
 -   `mcp_approval_response`
 -   `mcp_list_tools`
 
 `handoff_occured` is intentionally misspelled for backward compatibility.
+
+`provider_item_created` carries a [`ProviderItem`][agents.items.ProviderItem]. For example, `event.item.raw_item["type"]` can be `reasoning_deadline`, `current_time_reminder`, `clock_call`, or `clock_call_output`. The Responses API runs the clock. You don't need to send a tool result.
 
 A handoff call is emitted only as `handoff_requested`; it is not also emitted as `tool_called`. Ordinary function tool calls in the same turn still emit `tool_called`.
 
