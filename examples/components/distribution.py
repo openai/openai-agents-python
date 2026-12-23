@@ -35,6 +35,7 @@ async def main() -> None:
     agent = Agent(name="Desk", skills=[shipping])
     print("The catalog has a shipping entry. Its instructions have not been loaded yet.")
     print('Customer asks "Where is my replacement order?"')
+    # Keep the store active during the run so reads use this customer's grants, even on cache hits.
     with store.activate():
         result = await Runner.run(agent, "Where is my replacement order?")
 

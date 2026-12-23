@@ -9,7 +9,7 @@ from mcp.types import Tool as MCPTool
 
 from agents import Agent, RunConfig, RunContextWrapper, Runner, UserError
 from agents.components import Plugin, Skill
-from agents.experimental.components import SkillLoader, ToolAudit, ToolEvent
+from agents.experimental.components import Skills, ToolAudit, ToolEvent
 from agents.mcp import MCPServerStreamableHttp
 from agents.realtime import RealtimeAgent, RealtimeRunner
 from agents.realtime.testing import ScriptedRealtimeModel
@@ -91,7 +91,7 @@ async def test_single_loader_and_observer_for_both_sources(package: Path, sandbo
         skills=[Skill("status", description="Delivery progress", markdown="shipping-marker")],
         plugins=plugins,
         model=model,
-        experimental={"components": [ToolAudit(events.append), SkillLoader("compact")]},
+        experimental={"components": [ToolAudit(events.append), Skills("compact")]},
     )
     plugins.clear()
     run_config = RunConfig(sandbox={"session": scripted_sandbox_session()}) if sandbox else None

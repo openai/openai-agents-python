@@ -6,15 +6,17 @@ from pathlib import Path
 
 from agents import Agent, Runner, ToolCallOutputItem
 from agents.components import Plugin, Skill
-from agents.experimental.components import SkillLoader, ToolAudit
+from agents.experimental.components import Skills, ToolAudit
 from examples.components.tool_audit import log_event
 
 
 async def main() -> None:
     root = Path(__file__).parent
-    returns = Plugin.from_directory(root / "returns", resources=True)
+    # The plugin includes its policy table by default. Keep execution off even if the agent enables it.
+    returns = Plugin.from_directory(root / "returns", allow_scripts=False)
     if returns.skipped:
         raise ValueError(returns.skipped)
+    # Both sources publish "status". The model can choose between returns:status and shipping:status.
     shipping = Skill.from_directory(root / "shipping/skills/status", source="shipping")
     audit = ToolAudit(emit=log_event)
     full = Agent(
@@ -23,8 +25,9 @@ async def main() -> None:
         skills=[shipping],
         experimental={"components": [audit]},
     )
+    # Compact shows names first. The model can still read a skill directly or list descriptions.
     # Replacing the settings replaces the component list, so include the observer again.
-    compact = full.clone(experimental={"components": [SkillLoader(catalog="compact"), audit]})
+    compact = full.clone(experimental={"components": [Skills(catalog="compact"), audit]})
     question = "My refund for order R7 was issued to my card. How long should it take?"
     print(f'Customer asks "{question}"')
     print("Two skills share the name status. One tracks shipments and the other tracks refunds.")

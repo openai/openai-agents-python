@@ -8,7 +8,7 @@ import pytest
 from agents import Agent, AgentHooks, Runner, RunState, UserError, handoff
 from agents.components import Plugin, Skill
 from agents.decorators import tool
-from agents.experimental.components import SkillLoader, ToolAudit, ToolEvent
+from agents.experimental.components import Skills, ToolAudit, ToolEvent
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 
@@ -94,7 +94,7 @@ async def test_same_name_handoff_checkpoint_reorders_skills(
             "status", description="Check status", markdown=f"{source}-marker", source=source
         )
         return Agent(
-            experimental={"components": [SkillLoader("compact")] if compact else []},
+            experimental={"components": [Skills("compact")] if compact else []},
             name="Desk",
             model=model,
             tools=[authorize],
@@ -319,7 +319,7 @@ async def test_resume_does_not_repeat_a_read_in_the_same_response_as_an_approval
         model=model,
         tools=[submit],
         skills=[Skill("policy", description="Check eligibility", markdown="policy-body")],
-        experimental={"components": [SkillLoader(diagnostics=True), ToolAudit(events.append)]},
+        experimental={"components": [Skills(diagnostics=True), ToolAudit(events.append)]},
     )
     paused = await Runner.run(agent, "Check and submit")
     assert [(e.phase, e.call_id) for e in events] == [("start", "read"), ("end", "read")]
@@ -391,7 +391,7 @@ async def test_component_resolution_follows_agent_spans(streamed: bool) -> None:
     from agents import RunConfig, trace
     from tests.testing_processor import fetch_ordered_spans
 
-    class PrivateLoader(SkillLoader):
+    class PrivateLoader(Skills):
         pass
 
     skill = Skill("policy", description="Private summary", markdown="Private data")
@@ -409,7 +409,7 @@ async def test_component_resolution_follows_agent_spans(streamed: bool) -> None:
         name="Second",
         plugins=[Plugin("private", skills=(skill,))],
         model=model,
-        experimental={"components": [SkillLoader(diagnostics=True), ToolAudit(events.append)]},
+        experimental={"components": [Skills(diagnostics=True), ToolAudit(events.append)]},
     )
     first = Agent(
         name="First",
@@ -462,10 +462,8 @@ async def test_default_and_explicit_loader_match(packaged: bool) -> None:
 
     before = await snapshot(agent)
     assert [name for name, *_ in before[1]] == ["read_skill"]
-    assert before == await snapshot(agent.clone(experimental={"components": [SkillLoader()]}))
-    assert before != await snapshot(
-        agent.clone(experimental={"components": [SkillLoader("compact")]})
-    )
+    assert before == await snapshot(agent.clone(experimental={"components": [Skills()]}))
+    assert before != await snapshot(agent.clone(experimental={"components": [Skills("compact")]}))
     assert before == await snapshot(agent)
 
 
@@ -475,7 +473,7 @@ async def test_default_and_explicit_loader_match(packaged: bool) -> None:
 async def test_application_checks_the_approved_effect_at_dispatch(change: str) -> None:
     from dataclasses import replace
 
-    from examples.components.returns_audit import Refund, record_refund
+    from examples.components.workflows.returns_audit import Refund, record_refund
 
     original = Refund(amount=30, currency="USD", destination="card", operation="order-1")
     approved: Refund | None = None

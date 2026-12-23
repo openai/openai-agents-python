@@ -14,6 +14,7 @@ from examples.components.tool_audit import log_event, report_skill_read
 
 async def main() -> None:
     policy = Skill.from_directory(Path(__file__).parent / "returns/skills/policy")
+    # Workspace capabilities can change independently of the policy reader and its observer.
     desk = SandboxAgent(
         name="Default",
         instructions="Handle returns using the supplied policy. No workspace access is needed.",

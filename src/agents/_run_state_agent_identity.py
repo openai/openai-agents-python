@@ -479,6 +479,10 @@ def _agent_identity_signature(agent: Agent[Any]) -> str:
     }
 
     if binding := agent._component_plan.skills:
+        if binding.resource_pins:
+            signature["skill_resources"] = sorted(binding.resource_pins)
+        if binding.scripts:
+            signature["skill_scripts"] = sorted(s.script_id for s in binding.scripts)
         if binding.selected:
             signature["selected_skills"] = [s._pin for s in binding.selected]
         signature["skill_tools"] = sorted(tool.name for tool in binding.tools)

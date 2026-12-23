@@ -7,10 +7,42 @@ import json
 import os
 import stat
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 from ...exceptions import UserError
 from .archive import MAX_BYTES, MAX_FILES, path_parts
+
+if TYPE_CHECKING:
+    from ...experimental.components import ScriptRuntime
+
+
+@dataclass(frozen=True, kw_only=True)
+class SkillPolicy:
+    """Trusted factory settings. An omitted permission inherits the agent setting."""
+
+    allow_resources: bool | None = None
+    allow_scripts: bool | None = None
+    script_runtime: ScriptRuntime | None = None
+    local: Literal["skill", "plugin"] | None = None
+
+    def __post_init__(self) -> None:
+        for flag in (self.allow_resources, self.allow_scripts):
+            if flag is not None and not isinstance(flag, bool):
+                raise TypeError("Skill permissions must be boolean.")
+        if self.script_runtime is not None:
+            from ...experimental.components import ScriptRuntime
+
+            if not isinstance(self.script_runtime, ScriptRuntime):
+                raise TypeError("script_runtime must be a ScriptRuntime.")
+            if self.allow_scripts is not True:
+                raise UserError("script_runtime requires allow_scripts=True.")
+
+    @property
+    def include_files(self) -> bool:
+        return self.allow_resources is not False or self.allow_scripts is True
+
 
 ROOTS = ("references", "assets", "scripts")
 Files = tuple[tuple[str, bytes], ...]
@@ -91,6 +123,8 @@ def text(path: str, data: bytes) -> str | None:
         ".py",
         ".sh",
         ".js",
+        ".cjs",
+        ".mjs",
         ".ts",
         ".css",
         ".jinja",

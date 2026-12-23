@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from openai import AsyncOpenAI
 
+    from ..experimental.components import ScriptRuntime
     from .sources import GitSource, SkillStore
 
 from .._skill_metadata import _parse_frontmatter
@@ -44,6 +45,10 @@ class Skill:
     _files: resources_api.Files = field(default=(), repr=False)
     _binding: str | None = field(default=None, repr=False)
     _expected: str | None = field(default=None, repr=False)
+    # Only the trusted directory factory can grant local execution, never a config mapping.
+    _policy: resources_api.SkillPolicy = field(
+        default_factory=resources_api.SkillPolicy, repr=False
+    )
 
     @property
     def sha256(self) -> str | None:
@@ -75,6 +80,8 @@ class Skill:
         return dict(self._files)[path]
 
     def __post_init__(self) -> None:
+        if not isinstance(self._policy, resources_api.SkillPolicy):
+            raise TypeError("Use a skill factory to configure permissions.")
         for key in ("name", "source"):
             value = getattr(self, key)
             if not isinstance(value, str) or not re.fullmatch(r"[\w.-]+", value):
@@ -93,13 +100,67 @@ class Skill:
 
     @classmethod
     def from_directory(
-        cls, directory: str | Path, *, source: str = "standalone", resources: bool = False
+        cls,
+        directory: str | Path,
+        *,
+        source: str = "standalone",
+        allow_resources: bool | None = None,
+        allow_scripts: bool | None = None,
+        script_runtime: ScriptRuntime | None = None,
     ) -> Skill:
-        """Read SKILL.md once from an application-selected, trusted directory."""
+        """Read a trusted directory without starting any scripts.
+
+        allow_scripts=True includes resources. A skill-specific script_runtime overrides the agent
+        default. Without either runtime a regular Agent runs Python and JavaScript on this host.
+        Only opt in after reviewing the package. This does not provide isolation.
+        """
+        policy = resources_api.SkillPolicy(
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
+            local="skill" if allow_scripts is True else None,
+        )
         skill = cls.from_file(Path(directory) / "SKILL.md", source=source)
-        if resources:
-            return replace(skill, _files=resources_api.local_files(Path(directory)))
-        return skill
+        files = resources_api.local_files(Path(directory)) if policy.include_files else ()
+        return replace(skill, _files=files, _policy=policy)
+
+    @classmethod
+    def from_directories(
+        cls,
+        directory: str | Path,
+        *,
+        source: str = "standalone",
+        allow_resources: bool | None = None,
+        allow_scripts: bool | None = None,
+        script_runtime: ScriptRuntime | None = None,
+    ) -> tuple[Skill, ...]:
+        """Load visible direct child directories containing SKILL.md, in path order.
+
+        Skip symlink directories and non-skill entries. Invalid documents raise.
+        allow_scripts=True trusts every discovered package for execution on the host.
+        """
+        resources_api.SkillPolicy(
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
+            local="skill" if allow_scripts is True else None,
+        )
+        root = Path(directory).resolve(strict=True)
+        return tuple(
+            cls.from_directory(
+                entry,
+                source=source,
+                allow_resources=allow_resources,
+                allow_scripts=allow_scripts,
+                script_runtime=script_runtime,
+            )
+            for entry in sorted(root.iterdir())
+            if not entry.name.startswith(".")
+            and not entry.is_symlink()
+            and entry.is_dir()
+            and entry.resolve() == entry
+            and (entry / "SKILL.md").is_file()
+        )
 
     @classmethod
     def from_file(cls, path: str | Path, *, source: str = "standalone") -> Skill:
@@ -128,10 +189,17 @@ class Skill:
         subpath: str | None = None,
         expected_sha256: str | None = None,
         revision: str | None = None,
-        resources: bool = False,
+        allow_resources: bool | None = None,
+        allow_scripts: bool | None = None,
+        script_runtime: ScriptRuntime | None = None,
         origin: str = "",
     ) -> Skill:
         """Load SKILL.md and optional resources. The digest covers the original ZIP bytes."""
+        policy = resources_api.SkillPolicy(
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
+        )
         files = read_zip(data, marker="SKILL.md", subpath=subpath, expected_sha256=expected_sha256)
         try:
             markdown = files["SKILL.md"].decode()
@@ -139,8 +207,9 @@ class Skill:
             markdown = ""
         return replace(
             cls.from_markdown(markdown, source=source, revision=revision),
+            _policy=policy,
             _origin=resources_api.fingerprint("zip", origin, subpath),
-            _files=resources_api.snapshot(files) if resources else (),
+            _files=resources_api.snapshot(files) if policy.include_files else (),
         )
 
     @classmethod
@@ -151,12 +220,25 @@ class Skill:
         ref: str,
         subpath: str = "",
         source: str = "standalone",
-        resources: bool = False,
+        allow_resources: bool | None = None,
+        allow_scripts: bool | None = None,
+        script_runtime: ScriptRuntime | None = None,
     ) -> Skill:
         """Resolve a ref once and import one pinned skill."""
-        sha, data = await git.archive(ref, subpath=subpath, resources=resources)
+        policy = resources_api.SkillPolicy(
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
+        )
+        sha, data = await git.archive(ref, subpath=subpath, resources=policy.include_files)
         return cls.from_zip(
-            data, source=source, revision=sha, resources=resources, origin=git._identity(subpath)
+            data,
+            source=source,
+            revision=sha,
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
+            origin=git._identity(subpath),
         )
 
     @classmethod
@@ -168,14 +250,29 @@ class Skill:
         version: str = "default",
         source: str = "standalone",
         store: SkillStore | None = None,
-        resources: bool = False,
+        allow_resources: bool | None = None,
+        allow_scripts: bool | None = None,
+        script_runtime: ScriptRuntime | None = None,
     ) -> Skill:
         """Import the default version unless specified. A store defers the pinned ZIP download."""
         from .internal.openai_source import import_skill
 
-        return await import_skill(
-            client, skill_id, version=version, source=source, store=store, resources=resources
+        policy = resources_api.SkillPolicy(
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
         )
+        skill = await import_skill(
+            client,
+            skill_id,
+            version=version,
+            source=source,
+            store=store,
+            resources=policy.include_files
+            if store is None
+            else bool(allow_resources or allow_scripts),
+        )
+        return replace(skill, _policy=policy)
 
     @classmethod
     def from_markdown(

@@ -18,7 +18,7 @@ from agents import (
 )
 from agents.components import Skill
 from agents.decorators import tool
-from agents.experimental.components import SkillLoader
+from agents.experimental.components import Skills
 from agents.run_config import CallModelData, ModelInputData
 
 from ._skill_eval import Catalog, Variant, replace_guidance
@@ -262,7 +262,7 @@ async def evaluate_workflow(
         model=model,
         tools=[lookup],
         skills=list(docs.values()),
-        experimental={"components": [SkillLoader(catalog)]},
+        experimental={"components": [Skills(catalog)]},
         model_settings=ModelSettings(max_tokens=512, parallel_tool_calls=False, store=False),
     )
     history: list[TResponseInputItem] = []

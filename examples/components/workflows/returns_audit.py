@@ -46,7 +46,7 @@ async def simulate(*, observe: bool, approve: bool) -> None:
         # Resolve the current grant and order again here in an application with mutable records.
         return record_refund(current, approved=approved, allowed=True, ledger=ledger)
 
-    policy = Skill.from_directory(Path(__file__).parent / "returns/skills/policy")
+    policy = Skill.from_directory(Path(__file__).parents[1] / "returns/skills/policy")
     agent = Agent(
         name="Returns",
         instructions=(

@@ -292,7 +292,11 @@ class AgentBase(Generic[TContext]):
             else ()
         )
         self._component_plan: ComponentPlan = resolve_components(
-            skills=self._all_skills(), components=components, plugin_count=len(self.plugins)
+            skills=self._all_skills(),
+            components=components,
+            plugins=self.plugins,
+            allow_runtime=isinstance(self, Agent),
+            allow_local=type(self) is Agent,
         )
         self._validate_component_bindings()
 

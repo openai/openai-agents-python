@@ -2770,7 +2770,10 @@ async def resolve_interrupted_turn(
     # Completed reads were excluded above. A pending name has no durable source revision.
     if binding := execution_agent._component_plan.skills:
         if any(
-            run.function_tool is reader for run in classified.functions for reader in binding.tools
+            run.function_tool is reader
+            for run in classified.functions
+            for reader in binding.tools
+            if reader is not binding.script_tool
         ):
             raise UserError("Cannot resume a pending direct skill request. Select the skill again.")
     current_functions = {run.tool_call.call_id: run for run in classified.functions}

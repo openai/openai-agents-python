@@ -6,7 +6,8 @@ from collections.abc import Callable, Sequence
 
 from ...exceptions import UserError
 from ...experimental import ExperimentalAgentConfig
-from ...experimental.components import SkillLoader, ToolEvent
+from ...experimental.components import Skills, ToolEvent
+from ..plugin import Plugin
 from ..skill import Skill
 from .component_plan import ComponentPlan
 from .contributions import AgentComponent, Loader
@@ -28,7 +29,12 @@ def snapshot_experimental(config: ExperimentalAgentConfig | None) -> Experimenta
 
 
 def resolve_components(
-    *, skills: Sequence[Skill], components: Sequence[AgentComponent], plugin_count: int
+    *,
+    skills: Sequence[Skill],
+    components: Sequence[AgentComponent],
+    plugins: Sequence[Plugin],
+    allow_runtime: bool,
+    allow_local: bool = False,
 ) -> ComponentPlan:
     loader: Loader | None = None
     owner: int | None = None
@@ -47,13 +53,18 @@ def resolve_components(
         observers.extend(contribution.observers)
     binding = None
     selection = None
-    if not skills and isinstance(loader, SkillLoader) and loader.selected_skills:
+    if not skills and isinstance(loader, Skills) and loader.selected_skills:
         raise UserError("Cannot select a skill without a catalog.")
     if skills:
-        selected = loader if loader is not None else SkillLoader()
-        binding = selected.bind(skills)
+        selected = loader if loader is not None else Skills()
+        if isinstance(selected, Skills):
+            binding = selected.bind(
+                skills, plugins=plugins, allow_runtime=allow_runtime, allow_local=allow_local
+            )
+        else:
+            binding = selected.bind(skills)
         # Never export a user-defined class name, repr or catalog value.
-        if type(selected) is SkillLoader:
+        if type(selected) is Skills:
             selection = (
                 "default" if loader is None else "explicit",
                 "compact" if selected.catalog == "compact" else "full",
@@ -61,5 +72,5 @@ def resolve_components(
         else:
             selection = ("replacement", "custom")
     return ComponentPlan(
-        skills=binding, observers=tuple(observers), selection=selection, plugin_count=plugin_count
+        skills=binding, observers=tuple(observers), selection=selection, plugin_count=len(plugins)
     )

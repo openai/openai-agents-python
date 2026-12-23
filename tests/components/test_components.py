@@ -9,7 +9,7 @@ from agents import Agent, RunContextWrapper, Runner, UserError
 from agents.components import Plugin, Skill
 from agents.components.internal.contributions import AgentComponent, Contributions
 from agents.decorators import tool
-from agents.experimental.components import SkillLoader, ToolEvent
+from agents.experimental.components import Skills, ToolEvent
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 
@@ -89,13 +89,13 @@ class Bundle(AgentComponent):
         self.events = events
 
     def configure(self) -> Contributions:
-        return Contributions(loader=SkillLoader("compact"), observers=(self.events.append,))
+        return Contributions(loader=Skills("compact"), observers=(self.events.append,))
 
 
 def test_early_conflicts() -> None:
     model = ScriptedModel()
     base = Agent(name="Desk", model=model)
-    for pair in ([Bundle([]), SkillLoader()], [SkillLoader(), Bundle([])]):
+    for pair in ([Bundle([]), Skills()], [Skills(), Bundle([])]):
         with pytest.raises(UserError, match=r"components\[0\].*components\[1\]"):
             base.clone(experimental={"components": pair})
     with pytest.raises(TypeError, match="component"):
@@ -186,7 +186,7 @@ async def test_stop_on_first_tool_returns_the_tool_payload(browse: bool, package
             model=model,
             skills=[] if packaged else [skill],
             plugins=[Plugin("returns", skills=(skill,))] if packaged else [],
-            experimental={"components": [SkillLoader("compact")]},
+            experimental={"components": [Skills("compact")]},
             tool_use_behavior="stop_on_first_tool",
         )
         result = await Runner.run(agent, "Can I return this?")
@@ -209,7 +209,7 @@ async def test_experimental_snapshot_and_clone(sandbox: bool) -> None:
     assert params["skills"].kind is Parameter.KEYWORD_ONLY
     assert "components" not in params
     events: list[ToolEvent] = []
-    items = [SkillLoader("compact"), ToolAudit(events.append)]
+    items = [Skills("compact"), ToolAudit(events.append)]
     config: ExperimentalAgentConfig = {"components": items}
     policy = Skill("policy", description="Check eligibility", markdown="eligible")
     base = build(name="Desk", skills=[policy], experimental=config)
@@ -245,7 +245,7 @@ def test_experimental_exports_and_invalid_settings() -> None:
     from agents.sandbox import SandboxAgent
 
     assert components.__all__ == ["Plugin", "Skill"]
-    assert set(experimental.__all__) == {"SkillLoader", "ToolAudit", "ToolEvent"}
+    assert set(experimental.__all__) == {"Skills", "ScriptRuntime", "ToolAudit", "ToolEvent"}
     for name in experimental.__all__:
         assert not hasattr(components, name)
     for build in (Agent, SandboxAgent):
@@ -255,7 +255,7 @@ def test_experimental_exports_and_invalid_settings() -> None:
             with pytest.raises(TypeError):
                 build(name="Desk", experimental=cast(Any, invalid))
         with pytest.raises(UserError, match="loader"):
-            build(name="Desk", experimental={"components": [SkillLoader(), SkillLoader()]})
+            build(name="Desk", experimental={"components": [Skills(), Skills()]})
 
 
 async def test_skill_warning_only_applies_to_blanket_stops() -> None:

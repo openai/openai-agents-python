@@ -181,6 +181,7 @@ from .run_internal.run_steps import (
     ProcessedResponse,
     SingleStepResult,
 )
+from .run_internal.script_sessions import ScriptSessions
 from .run_internal.session_persistence import (
     _is_plain_function_batch,
     _session_get_items,
@@ -714,6 +715,7 @@ class AgentRunner:
                         _input_queue_scope(input_queue, recover=not isinstance(input, RunState))
                     )
 
+                    @ScriptSessions().track()
                     async def run_body() -> RunResult:
                         # The response owner can run this body in a separate task.
                         async with contextlib.AsyncExitStack() as resources:
@@ -3311,6 +3313,7 @@ class AgentRunner:
                 sandbox_runtime.apply_result_metadata(streamed_result)
 
         # Kick off the actual agent loop in the background and return the streamed result object.
+        @streamed_result._script_sessions.track()
         @_computer_run_scope(context_wrapper, stream=streamed_result)
         async def run_loop_impl() -> None:
             configuration_agent = (

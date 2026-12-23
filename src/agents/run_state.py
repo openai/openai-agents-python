@@ -2543,25 +2543,31 @@ class RunState(Generic[TContext, TAgent]):
         has_provider_items = _has_provider_items(result) or any(
             is_timing_input(item) for item in _run_state_raw_items(result)
         )
-        if (
-            has_provider_items
-            or policy_agents
-            or any("mcp_approval_agents" in child for child in _nested_run_states(result))
-        ):
-            result["$schemaVersion"] = (
-                PROVIDER_ITEMS_SCHEMA_VERSION if has_provider_items else MCP_APPROVAL_SCHEMA_VERSION
-            )
-            result["mcp_approval_agents"] = policy_agents
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
-        if not has_provider_items and _has_response_metadata(result):
-            result["$schemaVersion"] = RESPONSE_METADATA_SCHEMA_VERSION
         pin = _skill_pin(agents)
-        if pin or any("skill_catalog_digest" in child for child in _nested_run_states(result)):
+        has_catalog = pin is not None or any(
+            "skill_catalog_digest" in child for child in _nested_run_states(result)
+        )
+        if (
+            has_catalog
+            or has_provider_items
+            or policy_agents
+            or any("mcp_approval_agents" in child for child in _nested_run_states(result))
+        ):
+            result["mcp_approval_agents"] = policy_agents
+
+        # The outer snapshot must require a reader that understands all nested runs.
+        if has_catalog:
             result["$schemaVersion"] = SKILL_CATALOG_SCHEMA_VERSION
             result["skill_catalog_digest"] = pin
-            result["mcp_approval_agents"] = policy_agents
+        elif has_provider_items:
+            result["$schemaVersion"] = PROVIDER_ITEMS_SCHEMA_VERSION
+        elif _has_response_metadata(result):
+            result["$schemaVersion"] = RESPONSE_METADATA_SCHEMA_VERSION
+        elif "mcp_approval_agents" in result:
+            result["$schemaVersion"] = MCP_APPROVAL_SCHEMA_VERSION
         if self._requires_handoff_input_guardrails:
             result["requires_handoff_input_guardrails"] = True
         if self._terminal_unrecoverable or self._handoff_guardrails_pending:
@@ -4789,6 +4795,21 @@ def _skill_pin(
         if (binding := agent._component_plan.skills) and binding.selected
     )
     payload = [snapshots, packages, routes, choices]
+    resources = sorted(
+        (key, sorted(binding.resource_pins))
+        for key, agent in agents.items()
+        if (binding := agent._component_plan.skills) and binding.resource_pins
+    )
+    if resources:
+        payload.append(["resources", resources])
+    scripts = sorted(
+        (key, script.script_id)
+        for key, agent in agents.items()
+        if (binding := agent._component_plan.skills)
+        for script in binding.scripts
+    )
+    if scripts:
+        payload.append(scripts)
     return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
 
 

@@ -15,7 +15,7 @@ from agents import Agent, RunConfig, Runner, RunState, UserError
 from agents.components import Plugin, Skill
 from agents.components.sources import GitSource, SkillStore
 from agents.decorators import tool
-from agents.experimental.components import SkillLoader
+from agents.experimental.components import Skills
 from agents.sandbox import SandboxAgent
 from agents.testing import ScriptedModel, assistant_message, function_call, scripted_sandbox_session
 from tests.components.test_distribution import BODY, FILES, SHA, bundle
@@ -36,9 +36,7 @@ async def checkpoint(skill: Skill, *, choose: bool = False) -> tuple[Agent[Any],
         tools=[charge],
     )
     if choose:
-        agent = agent.clone(
-            experimental={"components": [SkillLoader(selected_skills=[skill.name])]}
-        )
+        agent = agent.clone(experimental={"components": [Skills(selected_skills=[skill.name])]})
     return agent, (await Runner.run(agent, "Refund USD 30")).to_state().to_string()
 
 
@@ -107,7 +105,7 @@ async def test_identical_documents_do_not_authorize_a_source_switch() -> None:
 async def test_trusted_selection_is_local_to_the_clone(sandbox: bool) -> None:
     skill = replace(Skill.from_markdown(BODY), manual_only=True)
     names = ["returns:status", "status"]
-    loader = SkillLoader(selected_skills=names)
+    loader = Skills(selected_skills=names)
     names.clear()
     model = ScriptedModel(
         [
@@ -172,7 +170,7 @@ async def test_deferred_choice_and_revoked_sibling() -> None:
         both = agent.clone(
             skills=[a, b],
             model=model,
-            experimental={"components": [SkillLoader(selected_skills=["a:status"])]},
+            experimental={"components": [Skills(selected_skills=["a:status"])]},
         )
         with pytest.raises(UserError, match="denied"):
             await Runner.run(both, "check")
@@ -209,7 +207,8 @@ async def test_reader_uses_exact_frozen_package(tmp_path: Path, kind: str) -> No
         base = Agent(name="Desk", skills=[skill])
     elif kind == "zip":
         plugin = Plugin.from_zip(
-            bundle({**FILES, **{"skills/status/" + k: v for k, v in files.items()}}), resources=True
+            bundle({**FILES, **{"skills/status/" + k: v for k, v in files.items()}}),
+            allow_resources=True,
         )
         skill = plugin.skills[0]
         base = Agent(name="Desk", plugins=[plugin])
@@ -222,16 +221,16 @@ async def test_reader_uses_exact_frozen_package(tmp_path: Path, kind: str) -> No
         (path / "SKILL.md").write_text(BODY)
         (tmp_path / "plugin.json").write_text(FILES["plugin.json"])
         if kind == "plugin":
-            plugin = Plugin.from_directory(tmp_path, resources=True)
+            plugin = Plugin.from_directory(tmp_path, allow_resources=True)
             skill = plugin.skills[0]
             base = Agent(name="Desk", plugins=[plugin])
         else:
-            skill = Skill.from_directory(path, resources=True)
+            skill = Skill.from_directory(path, allow_resources=True)
             base = Agent(name="Desk", skills=[skill])
         (path / "references/rules.txt").write_text("changed")
         (path / "scripts/link").symlink_to(tmp_path / "plugin.json")
         with pytest.raises(UserError):
-            Skill.from_directory(path, resources=True)
+            Skill.from_directory(path, allow_resources=True)
 
     with store.activate():
         assert skill.resource_bytes("assets/card.bin") == b"\xff\x00"
@@ -298,7 +297,7 @@ async def test_read_diagnostics_do_not_contain_the_document() -> None:
             name="Desk",
             skills=[skill],
             model=model,
-            experimental={"components": [SkillLoader(diagnostics=True)]},
+            experimental={"components": [Skills(diagnostics=True)]},
         )
         await Runner.run(agent, "check", run_config=RunConfig(trace_include_sensitive_data=False))
         data = [
@@ -353,7 +352,7 @@ async def test_read_is_distinct_from_delivery_when_tracing_is_disabled(filtered:
         name="Desk",
         skills=[Skill.from_markdown(BODY)],
         model=model,
-        experimental={"components": [SkillLoader(diagnostics=True)]},
+        experimental={"components": [Skills(diagnostics=True)]},
     )
     result = await Runner.run(
         agent,
@@ -383,7 +382,7 @@ async def test_disabled_resume_tracing_masks_denied_read(streamed: bool) -> None
             name="status", description="Check refunds", origin="demo", revision="1", fetch=fetch
         )
         original, saved = await checkpoint(entry)
-        agent = original.clone(experimental={"components": [SkillLoader(diagnostics=True)]})
+        agent = original.clone(experimental={"components": [Skills(diagnostics=True)]})
         state = await RunState.from_string(agent, saved)
         allowed = False
         config = RunConfig(tracing_disabled=True)
@@ -428,7 +427,7 @@ async def test_trace_only_skills_present_at_dispatch(streamed: bool, filtered: b
         model=model,
         skills=[policy],
         plugins=[Plugin("support", skills=(policy,))],
-        experimental={"components": [SkillLoader(selected_skills=["standalone:status"])]},
+        experimental={"components": [Skills(selected_skills=["standalone:status"])]},
     )
     config = RunConfig(call_model_input_filter=prepare, trace_include_sensitive_data=True)
     if streamed:

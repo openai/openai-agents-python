@@ -14,9 +14,11 @@ def log_event(event: ToolEvent) -> None:
 
 
 def report_skill_read(result: RunResult, skill: Skill) -> None:
-    """Check for the exact document returned by these single-skill examples."""
+    """Check for the complete document before any package or script metadata."""
     if any(
-        isinstance(item, ToolCallOutputItem) and item.output == skill.markdown
+        isinstance(item, ToolCallOutputItem)
+        and isinstance(item.output, str)
+        and item.output.startswith(skill.markdown)
         for item in result.new_items
     ):
         print(f"  Skill LOADED - read_skill returned the full {skill.name} procedure.")
@@ -26,6 +28,7 @@ def report_skill_read(result: RunResult, skill: Skill) -> None:
 
 async def main() -> None:
     policy = Skill.from_directory(Path(__file__).parent / "returns/skills/policy")
+    # ToolAudit reports calls. We inspect the returned text separately because a read can fail.
     direct = Agent(
         name="Direct",
         skills=[policy],

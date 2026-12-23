@@ -6,18 +6,20 @@ from typing import Any
 
 from agents import Agent, RunConfig, Runner
 from agents.components import Skill
-from agents.experimental.components import SkillLoader, ToolAudit, ToolEvent
+from agents.experimental.components import Skills, ToolAudit, ToolEvent
 from agents.run_config import CallModelData, ModelInputData
 
 
 async def main() -> None:
     policy = Skill.from_directory(Path(__file__).parent / "returns/skills/policy")
     events: list[ToolEvent] = []
+    # The default loader comes with skills=. We add ToolAudit only to show what the model calls.
     audit = ToolAudit(emit=events.append)
     automatic = Agent(name="Returns", skills=[policy], experimental={"components": [audit]})
-    # Replacing the loader also replaces the component list. Keep the same observer.
+    # Select by source:name to include the policy in the first request without a reader call.
+    # Replacing the component list also replaces the observer, so include it again.
     selected = automatic.clone(
-        experimental={"components": [SkillLoader(selected_skills=["standalone:policy"]), audit]}
+        experimental={"components": [Skills(selected_skills=["standalone:policy"]), audit]}
     )
 
     # ToolAudit sees reader calls. Inspect the requests to see if the model received the text.

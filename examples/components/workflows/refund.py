@@ -137,6 +137,7 @@ async def main() -> None:
         preferred_channel="text",
         order=Refund(order_id="R7", amount_usd=30, destination="original-card"),
     )
+    # The skill explains the process. The application enforces approval in the refund tool.
     returns = Skill(
         "returns",
         description="Review a customer return and submit an eligible refund.",

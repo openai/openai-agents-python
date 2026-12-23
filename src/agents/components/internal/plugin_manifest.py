@@ -119,7 +119,9 @@ def load_directory_skills(
         try:
             if not stat.S_ISDIR(entry.lstat().st_mode) or entry.resolve() != entry:
                 raise ValueError
-            skill = Skill.from_directory(entry, source=source, resources=resources)
+            skill = Skill.from_directory(
+                entry, source=source, allow_resources=None if resources else False
+            )
             _validate_entry(skill, entry.name)
             skills.append(skill)
         except _INVALID:

@@ -12,9 +12,9 @@ from openai.types.responses import ResponseCompactionItem
 from agents import Agent, AgentHooks, RunConfig, Runner, RunState
 from agents.components import Plugin, Skill
 from agents.decorators import tool
-from agents.experimental.components import SkillLoader, ToolAudit, ToolEvent
+from agents.experimental.components import Skills, ToolAudit, ToolEvent
 from agents.testing import ScriptedModel, assistant_message, function_call
-from examples.components.returns_audit import Refund, record_refund
+from examples.components.workflows.returns_audit import Refund, record_refund
 from tests.mcp.helpers import FakeMCPServer
 
 
@@ -111,7 +111,7 @@ async def test_refund_replay(mode: str, decision: str) -> None:
     else:
         components: list[Any] = [ToolAudit(broken), ToolAudit(events.append)]
         if mode != "default":
-            components.insert(0, SkillLoader("compact" if mode == "compact" else "full"))
+            components.insert(0, Skills("compact" if mode == "compact" else "full"))
         desk = desk.clone(
             skills=[other],
             plugins=[Plugin("returns", skills=(policy,))],
@@ -163,7 +163,7 @@ async def test_refund_replay(mode: str, decision: str) -> None:
 async def test_parallel_refund_requests(amount: int) -> None:
     import asyncio
 
-    from examples.components import refund_workflow as demo
+    from examples.components.workflows import refund as demo
 
     owner = asyncio.get_running_loop()
 

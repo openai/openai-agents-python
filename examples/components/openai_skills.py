@@ -37,6 +37,7 @@ async def temporary_skill(client: AsyncOpenAI, *, name: str, document: str) -> A
                 await asyncio.sleep(delay)
             else:
                 break
+        # Import the default version into the SDK. An existing skill ID lets you skip the upload.
         skill = await Skill.from_openai(client, created.id)
         if skill.revision != created.default_version or skill.markdown.strip() != document.strip():
             raise RuntimeError("The imported default version did not match the upload.")

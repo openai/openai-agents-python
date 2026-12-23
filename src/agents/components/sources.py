@@ -20,6 +20,8 @@ from .skill import Skill
 if TYPE_CHECKING:
     import httpx2
 
+    from ..experimental.components import ScriptRuntime
+
 __all__ = ["GitSource", "SkillStore"]
 
 
@@ -112,8 +114,16 @@ class SkillStore:
         source: str = "standalone",
         expected_sha256: str | None = None,
         resources: Mapping[str, bytes] | None = None,
+        allow_resources: bool | None = None,
+        allow_scripts: bool | None = None,
+        script_runtime: ScriptRuntime | None = None,
     ) -> Skill:
         """Register metadata and a pinned UTF-8 Markdown reader, without fetching a body."""
+        policy = skill_resources.SkillPolicy(
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
+        )
         if not origin or not revision:
             raise UserError("A deferred skill requires a stable origin and revision.")
         self._check(origin, revision=revision)
@@ -131,6 +141,7 @@ class SkillStore:
             _binding=key,
             _files=skill_resources.snapshot(resources or {}),
             _expected=expected_sha256,
+            _policy=policy,
         )
         if key in self._entries:
             # Refresh the client for future reads without discarding a pinned result or task.

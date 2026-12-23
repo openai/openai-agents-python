@@ -7,7 +7,7 @@ from pathlib import Path
 
 from agents import Agent
 from agents.components import Skill
-from agents.experimental.components import SkillLoader, ToolAudit
+from agents.experimental.components import Skills, ToolAudit
 
 root = Path("examples/components")
 policy = Skill.from_directory(root / "returns/skills/policy")
@@ -30,7 +30,7 @@ Here the **skill** is the procedure, the **loader** makes that procedure availab
 | An action such as looking up an order | `tools` | Exposes a callable with its existing checks and approval requirements. |
 | A reusable Markdown procedure | `skills` | Advertises its name and description and supplies a reader. |
 | A trusted package of skills and optional MCP declarations | `plugins` | Adds its procedures to the same catalog and uses only explicitly bound clients. |
-| A discovery strategy or an observer | `experimental["components"]` | Selects one loader and combines independent observers. |
+| A catalog, its access defaults or an observer | `experimental["components"]` | Uses one `Skills` configuration and combines independent observers. |
 | A workspace feature such as shell access | `SandboxAgent.capabilities` | Binds the selected capabilities to the sandbox session. |
 | Another agent that should take over | `handoffs` | Switches to that agent and its own configuration. |
 
@@ -56,7 +56,7 @@ from agents.experimental.components import ToolEvent
 
 events: list[ToolEvent] = []
 compact = support.clone(
-    experimental={"components": [SkillLoader(catalog="compact"), ToolAudit(emit=events.append)]},
+    experimental={"components": [Skills(catalog="compact"), ToolAudit(emit=events.append)]},
 )
 ```
 
@@ -77,7 +77,7 @@ restricted = support.clone(skills=[replace(policy, manual_only=True)])
 chosen = restricted.clone(
     experimental={
         "components": [
-            SkillLoader(selected_skills=["standalone:policy"]),
+            Skills(selected_skills=["standalone:policy"]),
             ToolAudit(emit=print),
         ]
     },
@@ -100,6 +100,8 @@ With only one status procedure its name is `status`. With both, the choices are 
 ## Load a plugin into a text or voice agent
 
 A plugin groups procedures and connection declarations. It supplies data to an agent. The application chooses which local packages to trust and which clients they can use. A plugin cannot register Python components.
+
+Run [plugin.py](plugin.py) with `uv run python -m examples.components.plugin`. It starts with the returns plugin, then adds a direct shipping skill. Both sources provide `status`. The model can read either or both procedures in one run. The output shows which documents the reader actually returned.
 
 ```python
 from pathlib import Path
@@ -156,11 +158,11 @@ For example, a `read_skill` span in the first turn followed by `skill_delivery` 
 
 The delivery span omits documents and arguments. `RunConfig(trace_include_sensitive_data=False)` also omits skill identifiers and keeps the delivery routes. Other spans, tool results and saved history may contain sensitive data.
 
-To diagnose configuration or loading issues, enable `SkillLoader(diagnostics=True)`. This adds `component_resolution` on activation of an agent with this loader and a nonempty skill catalog. It also adds `skill_read` events for selection, requests, unknown or ambiguous names, access denial, fetching, sharing an in-flight load, cache hits and result length. Disabling tracing suppresses these spans.
+To diagnose configuration or loading issues, enable `Skills(diagnostics=True)`. This adds `component_resolution` on activation of an agent with this loader and a nonempty skill catalog. It also adds `skill_read` events for selection, requests, unknown or ambiguous names, access denial, fetching, sharing an in-flight load, cache hits and result length. Disabling tracing suppresses these spans.
 
 For every run you might save and restore, give agents stable, unique names. Route a saved run to the same agent graph and skill revision that created it. For agents that share a name, `RunState` checks the skill snapshot and the declared paths from the starting agent. Use distinct route names even for conditionally disabled siblings on those paths. Declare each target directly or with `handoff(target)`. When a custom handoff returns an agent outside the declared graph, the SDK refuses to save if name-based restoration could lose or substitute the active agent's components. The same requirement applies to an active parent whose tool invokes an agent with components. Give these parents distinct names so the SDK can verify the binding before saving. The checkpoint checks the entire catalog, including local documents, selected entries, resources and known suppliers. Editing even an unrelated document can invalidate a pending approval. Restore the original configuration or start a new decision. Preserve the original local file paths. Restore pre-change prototype checkpoints on their original worker version. `RunState` rejects ties that leave skill or observer ownership ambiguous. Finish saved runs on the original configuration. A completed read remains part of history unless filtered. A pending direct reader request cannot be resumed against a new catalog. The application supplies the callbacks again when rebuilding the agents.
 
-An approval covers the proposed call. Keep the approved effect in a trusted application record. Before writing, compare the current grant, amount, currency, destination and operation ID against that record. Request a fresh decision if the effect changed. Enforce idempotency at the service that performs the write, including retries of a saved run. See [the local refund example](returns_audit.py).
+An approval covers the proposed call. Keep the approved effect in a trusted application record. Before writing, compare the current grant, amount, currency, destination and operation ID against that record. Request a fresh decision if the effect changed. Enforce idempotency at the service that performs the write, including retries of a saved run. See [the local refund example](workflows/returns_audit.py).
 
 ## Combine components with a sandbox
 
@@ -183,20 +185,103 @@ Use the sandbox `Skills` capability when the procedure needs files in the worksp
 
 ## Keep file access and execution separate
 
-For an approved directory, set `resources=True` on `Skill.from_directory` or `Plugin.from_directory`. The same flag works on ZIP and Git imports and eager OpenAI imports. Keep the directory stable while loading. All files under `references/`, `assets/` and `scripts/` are snapshotted with the document. Review them before opting in. The model can request recognized UTF-8 text formats such as Markdown, plain text, JSON, SQL and Python source. It cannot execute a script by reading it.
+The experimental `Skills` component controls discovery and access for both direct skills and plugins. You can omit it. The defaults are `catalog="full"`, `allow_resources=True` and `allow_scripts=False`. The sandbox capability `agents.sandbox.capabilities.Skills` stages files in a workspace and is a separate API.
+
+| Setting | When enabled | When disabled |
+| --- | --- | --- |
+| `allow_resources` | The model can request supported text files from the snapshot. | The reader hides these files. The skill procedure is still available. |
+| `allow_scripts` | A model tool call can run a permitted script in the chosen runtime. | This package offers no script execution. The model can still inspect source if file reading is enabled. |
+
+A skill or plugin inherits each omitted setting from the agent. An explicit `True` or `False` on its factory overrides that setting, including when you clone the agent. These are defaults, so decide which packages to trust before loading them.
 
 ```python
 from agents.components import Plugin
+from agents.experimental.components import Skills
 
-returns = Plugin.from_directory(root / "returns", resources=True)
+returns = Plugin.from_directory(root / "returns", allow_scripts=False)
 desk = Agent(name="Returns", plugins=[returns])
+body_only = desk.clone(experimental={"components": [Skills(allow_resources=False)]})
 ```
+
+Directory, ZIP, Git and eager OpenAI imports normally snapshot `references/`, `assets/` and `scripts/` at import time. Keep directories stable during import. Review these files before exposing them to the model. An agent setting affects model access to an existing snapshot. To skip collecting files at the source, pass `allow_resources=False` to the factory and leave script execution off. An agent cannot restore files omitted at import. A factory with `allow_scripts=True` retains the files even if its reader is disabled. Scripts can read staged data and return it in their output.
 
 Only a package with readable text adds the shared `read_skill_resource` tool. It uses the package ID from the procedure and an exact relative path. Empty paths list up to eight readable entries. Read up to 4,096 characters at a time and continue with `next_offset`. A body-only catalog adds no resource tool. The application can retrieve bytes with `skill.resource_bytes("assets/card.bin")`. Keep confidential files outside the approved folders. For a deferred Markdown reader, supply preapproved files from the same revision with `store.defer(..., resources=files)`, where `files` maps relative paths to bytes. Deferred OpenAI imports support the body only.
 
-A procedure may refer to a file such as `references/limits.txt`. For a custom allowlist instead of the shared reader, see the [package example](package.py). There the application selects a small set of files and takes an in-memory snapshot. Only the selected document includes its revision. The optional `read_skill_resource` function tool checks the revision against the active agent's documents. It looks up exact relative names in the snapshot. Model input never becomes a host file path. The revision identifies content and is not a permission grant. Treat every registered text file as visible to the model. Supply bytes for application-only assets. To continue a long file, pass the same revision and path with the returned `next_offset` until it is null.
+### Run scripts from a trusted skill
 
-Reading a script has no side effects. An application can register a separate operation when it trusts the exact program, its template, the requested inputs and the execution environment. The example runs one fixed SQL statement against a new in-memory database. A change to the package or batch size gives the operation a different tool name. The app also checks the grant at dispatch. These are application tools built on the SDK's normal approval mechanism. Registering a skill alone installs neither a filesystem reader nor a command runner.
+For a regular `Agent`, explicitly grant a **trusted local directory** permission to run its bundled scripts on your host. This also snapshots the package resources. No script runs during loading or agent construction.
+
+```python
+from agents import Agent
+from agents.components import Skill
+
+skill = Skill.from_directory("./my-skill", allow_scripts=True)
+agent = Agent(name="Assistant", skills=[skill])
+```
+
+Review every script and its dependencies before opting in. Host processes run as your account and can access your files and network. They receive model-supplied arguments. Validate those arguments in the scripts, keep secrets out of their output and use an isolated backend for stronger controls. A temporary working directory and an empty starting environment do not provide isolation.
+
+- The SDK recognizes `.py` with the current Python interpreter and `.js`, `.cjs` and `.mjs` with Node.js on PATH. It passes arguments without a shell, requests a 30-second limit for the direct child, and accepts up to 64 KiB of stdout. Use self-contained scripts that do not start background processes. Install required runtimes yourself.
+- The temporary directory contains the saved `SKILL.md`, `scripts/`, `references/` and `assets/`. Files created during execution are temporary. Return the intended result on stdout.
+- The host shortcut requires an explicit `allow_scripts=True` on a local directory factory and a regular `Agent`. It never applies to subclasses such as `SandboxAgent`, Realtime or remote imports. A configured runtime takes precedence. Removing the agent runtime on a clone can restore the local shortcut. To avoid host execution, set a runtime directly on the skill or enable execution only through `Skills` with an explicit runtime.
+
+Run `uv run python -m examples.components.local_skill` to see a trusted local skill calculate shipping costs using its bundled rate table.
+
+To trust a local collection, grant permission once at the directory boundary.
+
+```python
+from agents.components import Plugin, Skill
+
+skills = Skill.from_directories("./skills", allow_scripts=True)
+plugin = Plugin.from_directory("./my-plugin", allow_scripts=True)
+agent = Agent(name="Assistant", skills=skills, plugins=[plugin])
+```
+
+`Skill.from_directories` reads visible immediate subdirectories containing `SKILL.md`, in sorted order. It ignores directory symlinks and does not search recursively. A malformed skill document raises an error. Set `source=` to distinguish collections with overlapping names. `Plugin.from_directory` uses its existing manifest and `skills/<name>/` validation. Inspect `plugin.skipped` for rejected entries. The execution grant belongs to the plugin as supplied in `plugins=`, including when it has an alias. It covers the scripts of accepted skills only. It does not enable plugin hooks or root-level scripts.
+
+Review the entire collection before opting in and again before loading a changed directory. Both APIs grant execution to **all** supported scripts in the next snapshot, including new files. Set `allowed_scripts` on a runtime to restrict entry points. When a standalone and a plugin skill share a name, their qualified names, script IDs and permissions remain separate.
+
+### Choose an execution environment
+
+`ScriptRuntime` describes how to execute scripts. Pass it to `Skills` as the default or to a factory for an individual override. A runtime by itself grants no permission. Agent-wide `allow_scripts=True` requires a runtime. Git, ZIP, OpenAI and deferred skills also need an explicit runtime to execute anything. Realtime supports reading only.
+
+```python
+from agents import Agent
+from agents.components import Skill
+from agents.experimental.components import ScriptRuntime, Skills
+
+# The application supplies the sandbox client and its options.
+script_runtime = ScriptRuntime.sandbox(
+    client=client,
+    options=options,
+    command=["python3", "-I"],
+    extensions=[".py"],
+    runtime_id="reports-v1",
+)
+reports = Skill.from_directory("./reports")
+reference = Skill.from_directory("./reference", allow_scripts=False)
+finance = Skill.from_directory(
+    "./finance", allow_scripts=True, script_runtime=finance_script_runtime
+)
+agent = Agent(
+    name="Researcher",
+    skills=[reports, reference, finance],
+    experimental={
+        "components": [Skills(catalog="compact", allow_scripts=True, script_runtime=script_runtime)]
+    },
+)
+```
+
+Here `reports` uses the shared runtime. `reference` remains read-only. `finance` uses a separate application-supplied `finance_script_runtime`. A failed command or an empty allowlist never triggers a retry in another environment. To use a shared runtime only for individually enabled packages, pass `Skills(script_runtime=script_runtime)` without enabling scripts globally.
+
+The SDK discovers supported entry points anywhere under `scripts/` and includes them with the procedure. The model can call `run_skill_script` with the script ID, exact relative path and an argument list. The SDK checks the registration again before it dispatches. Neither reading the procedure nor inspecting source executes a file. The script ID identifies the snapshot and execution settings. Keep the application permission decision independent of the model and conversation history.
+
+- Omit `allowed_scripts` to enable all supported entry points for the trusted skill, including any added when you import a new revision. Pin and review the package before updates. Pass `allowed_scripts=["scripts/report.py"]` to narrow the grant, or `allowed_scripts=[]` to disable it. The list applies to each package independently. Only existing matches are offered. Invalid relative paths and unsupported extensions raise an error.
+- Set `needs_approval=True` for actions that require a decision. Inspect the script ID, path and arguments and approve only the intended call. All registrations on one agent share the tool name, so a blanket tool approval can cover other scripts too. Persisted approvals require the same skill and execution policy on restore.
+- The sandbox client creates a fresh session for each invocation, independent of any SandboxAgent workspace. The SDK stages the approved package resources, passes the relative path and arguments to the configured command with `shell=False`, requests a 30-second timeout, rejects stdout over 64 KiB, then closes and deletes the session. An explicit allowlist also excludes other files under `scripts/` from the workspace. Include any required helpers.
+- Choose a backend and command suitable for untrusted arguments. The client and its options control isolation, credentials, resource limits and network access. Use a dedicated environment without secrets. Never use a command that interprets the arguments as shell code. Scripts can read the staged files and send data to allowed destinations. Change `runtime_id` when the environment or its permissions change.
+
+The [badge example](workflows/badge_approval.py) demonstrates a custom environment. It accepts a reviewed SQL statement, validates the quantity and uses a template from the same snapshot. The SDK supplies the reader and the execution tool. The runner receives the skill snapshot, the relative path, the argument list and a function to recheck access to the active catalog. Call that function before committing an effect after any asynchronous preparation. A custom runner is responsible for validating untrusted arguments, current authorization, isolation, cleanup and model-safe output. Change `runtime_id` when the target or policy changes. Respond to cancellation promptly. The Runner waits for SDK-managed script sessions to finish cleanup, including those used by nested agent tools. A stalled sandbox backend can delay cancellation.
 
 Create a new `BadgeJob` for each operation and keep it through any approval pause. The example records one result in memory and stops repeated attempts on that instance. It cannot deduplicate across process restarts. Use durable application records to reconcile external effects before retrying them. The demo approves its own synthetic batch. A real application needs an independent approval decision.
 
@@ -228,7 +313,15 @@ The same question can produce different tool choices. In [standalone.py](standal
 
 - [Observe a skill reader](tool_audit.py). Move the same skill into a plugin on a clone. Both agents keep the observer. It receives the call ID and phase when the model invokes the reader.
 - [Change the loader](skill_sources.py). The plugin and a direct skill both define `status`. Compare Full and Compact with the same audit callback. A refund question should lead to `returns:status` and its processing-time reference. The observer shows which tools ran. Check the procedure and the timing table separately. The app displays approved customer guidance directly from the package even when the model skips the lookup.
-- [Follow a refund](refund_workflow.py). The application supplies customer preferences, summarizes an earlier exchange and exposes document search and a deferred order lookup. The skill describes the procedure. One `ToolAudit` observes both the skill reader and the application functions. Remove `experimental` to disable the audit while keeping the skill and approval requirement.
+
+### Workflows
+
+The [workflows](workflows/) directory combines components with application decisions and simulated effects. Run a module with `uv run python -m examples.components.workflows.refund` or substitute one of the other module names.
+
+- [Quote return shipping](workflows/return_quote.py). Select the plugin's return policy up front. Carry the conversation into a second run and use the direct postage skill once the customer supplies a weight.
+- [Approve a badge batch](workflows/badge_approval.py). Read the batch limit, review a script request and generate an artifact in memory.
+- [Audit a return](workflows/returns_audit.py). Compare the same refund approval with and without a tool observer.
+- [Follow a refund](workflows/refund.py). The application supplies customer preferences, summarizes an earlier exchange and exposes document search and a deferred order lookup. The skill describes the procedure. One `ToolAudit` observes both the skill reader and the application functions. Remove `experimental` to disable the audit while keeping the skill and approval requirement.
 
 The combined workflow uses a Responses model with tool search. Only the simulated reviewer can approve the exact USD 30 refund for order R7. The in-memory ledger records the result. The model may stop before requesting approval. In production, use a durable transaction to prevent duplicate payments across processes.
 
@@ -253,13 +346,13 @@ An agent consumes a prepared catalog. Your application decides which documents t
 | A private Git repository | Use an authenticated client or inject a resolver and archive reader. Keep the resulting commit SHA in your release record. |
 | An OpenAI skill | Use `await Skill.from_openai(client, skill_id)` with an application-owned `AsyncOpenAI` client. Omitting `version` selects the default version. Use `version="latest"` for the newest upload or a numeric version string to select a specific version. |
 
-ZIP readers accept a root document or a single enclosing directory. Set `subpath=` to select an exact directory in a larger archive. Limits apply to the entire package, including ignored entries. The readers allow up to 1,024 records, 16 MiB of archive bytes and 16 MiB of expanded data. Use stored or deflated regular files with unique, portable relative names. Readers reject links and never extract files, install hooks or grant script execution. Resource files are opt-in. Supply a stable repository-specific `origin=` on custom Git adapters and a supplier-specific `origin=` for ZIP bytes when identical bundles have different owners. A custom Git adapter without an origin gets a per-instance identity. GitHub-compatible adapters include the API base, repository and subpath. OpenAI imports include the configured account namespace and skill ID. Applications must verify the actual tenant, credentials, current grants and MCP endpoints independently. The skill digest covers UTF-8 Markdown. The plugin digest covers the skill catalog and excludes client connections. Inspect `skipped` and review grants separately.
+ZIP readers accept a root document or a single enclosing directory. Set `subpath=` to select an exact directory in a larger archive. Limits apply to the entire package, including ignored entries. The readers allow up to 1,024 records, 16 MiB of archive bytes and 16 MiB of expanded data. Use stored or deflated regular files with unique, portable relative names. Readers reject links and never extract files, install hooks or grant script execution. Resource reading is on by default. Execution requires an application grant and an explicit runtime for archives. Supply a stable repository-specific `origin=` on custom Git adapters and a supplier-specific `origin=` for ZIP bytes when identical bundles have different owners. A custom Git adapter without an origin gets a per-instance identity. GitHub-compatible adapters include the API base, repository and subpath. OpenAI imports include the configured account namespace and skill ID. Applications must verify the actual tenant, credentials, current grants and MCP endpoints independently. The skill digest covers UTF-8 Markdown. The plugin digest covers the skill catalog and excludes client connections. Inspect `skipped` and review grants separately.
 
 ### Read a public skill from GitHub
 
-[github_skill.py](github_skill.py) uses [openai-docs](https://github.com/openai/skills/tree/49f948faa9258a0c61caceaf225e179651397431/skills/.system/openai-docs) to research a support agent upgrade. Run `uv run python -m examples.components.github_skill` with Deno 2 on your PATH and an OpenAI API key. This example uses the SDK default model, the public GitHub API without a token and official OpenAI documentation. GitHub rate limits apply. The examples runner skips it unless you specify `--include-external`.
+[github_skill.py](github_skill.py) uses [openai-docs](https://github.com/openai/skills/tree/49f948faa9258a0c61caceaf225e179651397431/skills/.system/openai-docs) to research a support agent upgrade. Run `uv run python -m examples.components.github_skill` on macOS or Linux with Deno 2 on your PATH and an OpenAI API key. The example uses UnixLocalSandboxClient for this reviewed package only. It runs on your machine with host environment inheritance disabled. The example sets the JavaScript runtime permissions. The local backend alone cannot isolate untrusted code. This example uses the SDK default model, the public GitHub API without a token and official OpenAI documentation. GitHub rate limits apply. The examples runner skips it unless you specify `--include-external`.
 
-The app selects the procedure up front, so look for `via="instructions"` in the delivery trace. Loading the skill with `resources=True` makes the bundled files available for reading. It grants no execution permission. The app registers a single lookup tool without arguments. It downloads the latest model guide and checks the SHA-256 digest of `scripts/resolve-latest-model-info.js` before running that helper with Deno. The helper reads a temporary copy of the guide without network access or application credentials. The app fetches the linked migration and prompting guides from the official API docs. Compare the printed links with the recommendation. Review the script before updating the pinned commit or digest.
+The model decides whether to read the skill and run a helper. The application supplies the trusted snapshot and allows access to `developers.openai.com:443`. The script obtains the current model ID and guide links. Compare the discovered paths, the requested path, the actual result and the answer. To see the difference between reading and running a script, change the question to ask which fields the model resolution helper returns and how it forms the slug.
 
 ### Private repositories and CI
 
@@ -273,7 +366,9 @@ package = await Plugin.from_git(git, ref="release", subpath="packages/returns")
 policy = await Skill.from_git(git, ref=package.revision, subpath="policies/refunds")
 ```
 
-Use an HTTPS API base such as `https://github.example.com/api/v3/`. The GitHub-compatible adapter reads commit, tree and blob data. It refuses redirects and truncated trees. A subpath limits what is selected. The credential can still grant access to the whole repository. For another forge, use `GitSource(resolve=resolve, fetch=fetch)`. The async resolver returns a full commit SHA. The async fetcher receives that SHA and the selected subpath and returns ZIP bytes rooted there. CI can call `await git.archive(ref, subpath=subpath)` once, approve the bytes and distribute them internally with their revision. Never put credentials in source labels, refs, URLs or agent instructions.
+Use an HTTPS API base such as `https://github.example.com/api/v3/`. The GitHub-compatible adapter reads commit, tree and blob data. It refuses redirects and truncated trees. A subpath limits what is selected. The credential can still grant access to the whole repository. For another forge, use `GitSource(resolve=resolve, fetch=fetch)`. The async resolver returns a full commit SHA. The async fetcher receives that SHA and the selected subpath and returns ZIP bytes rooted there. Never put credentials in source labels, refs, URLs or agent instructions.
+
+To prepare a package in CI with the GitHub adapter, use `revision, data = await git.archive(ref, subpath=subpath, resources=True)`. The low-level `archive()` method skips files under `references/`, `assets/` and `scripts/` by default. Review the ZIP bytes and distribute them with the pinned revision and an approved digest. Including scripts in the archive grants no permission to run them.
 
 ### Decide when to fetch the body
 

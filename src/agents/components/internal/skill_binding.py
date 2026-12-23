@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...exceptions import UserError
 from ...run_context import RunContextWrapper
@@ -17,6 +17,11 @@ from . import skill_resources, skill_tracing
 from .skill_instructions import render_catalog
 from .skill_loading import check_access, read_skill_body
 
+if TYPE_CHECKING:
+    from ...experimental.components import Skills
+    from ..plugin import Plugin
+    from .skill_scripts import ScriptBinding
+
 
 @dataclass(frozen=True, kw_only=True)
 class SkillBinding:
@@ -26,6 +31,9 @@ class SkillBinding:
     deferred: tuple[Skill, ...]
     selected: tuple[Skill, ...] = ()
     diagnostics: bool = False
+    scripts: tuple[ScriptBinding, ...] = ()
+    script_tool: FunctionTool | None = None
+    resource_pins: frozenset[str] = frozenset()
 
     def record(self, status: str, *, size: int | None = None) -> None:
         if self.diagnostics:
@@ -56,8 +64,15 @@ class SkillBinding:
         else:
             body = skill.markdown
         self.record("result", size=len(body))
-        if _readable(skill):
-            return f"{body}\n\nUse read_skill_resource for linked files. Package ID: {skill._pin}"
+        for scripts in self.scripts:
+            if scripts.skill is skill:
+                body += (
+                    "\n\nUse run_skill_script for the following entry points when needed. "
+                    f"Use script_id {scripts.script_id} and pass [] for no arguments.\n"
+                    + "\n".join(scripts.paths)
+                )
+        if self.resource_pins and (pin := skill._pin) in self.resource_pins:
+            return f"{body}\n\nUse read_skill_resource for linked files. Package ID: {pin}"
         return body
 
 
@@ -68,11 +83,13 @@ def _readable(skill: Skill) -> bool:
 def bind_skills(
     skills: Sequence[Skill],
     *,
-    compact: bool,
-    selected_skills: Sequence[str] = (),
-    diagnostics: bool = False,
+    settings: Skills,
+    plugins: Sequence[Plugin],
+    allow_runtime: bool,
+    allow_local: bool,
 ) -> SkillBinding:
     """Bind the listing, explicit choices and readers to the same snapshot."""
+    compact = settings.catalog == "compact"
     counts = Counter(skill.name for skill in skills)
     aliases: dict[str, Skill] = {}
     for skill in skills:
@@ -86,7 +103,7 @@ def bind_skills(
             aliases[skill.name] = skill
 
     selected: list[Skill] = []
-    for name in selected_skills:
+    for name in settings.selected_skills:
         if name not in aliases:
             raise UserError("Unknown or ambiguous selected skill. Use a qualified source:name.")
         if aliases[name] not in selected:
@@ -129,7 +146,34 @@ def bind_skills(
 
         tools.append(list_skills)
 
-    packages = {s._pin: s for s in active if _readable(s)}
+    from .skill_scripts import ScriptBinding, bind_script_tool
+
+    # A plugin grant belongs to that import, including any alias applied to its skills.
+    packaged = {id(s) for plugin in plugins for s in plugin.skills}
+    packages: dict[str, Skill] = {}
+    scripts: list[ScriptBinding] = []
+    for skill in active:
+        policy = skill._policy
+        readable = (
+            settings.allow_resources if policy.allow_resources is None else policy.allow_resources
+        )
+        if readable and _readable(skill):
+            packages[skill._pin] = skill
+
+        enabled = settings.allow_scripts if policy.allow_scripts is None else policy.allow_scripts
+        if not allow_runtime or not enabled:
+            continue
+        runtime = (
+            policy.script_runtime if policy.script_runtime is not None else settings.script_runtime
+        )
+        source = "plugin" if id(skill) in packaged else "skill"
+        if runtime is None and allow_local and policy.local == source:
+            from .local_scripts import local_runtime
+
+            runtime = local_runtime()
+        if runtime is not None and runtime.paths(skill):
+            scripts.append(ScriptBinding(skill, runtime))
+
     if packages:
 
         @function_tool
@@ -149,12 +193,20 @@ def bind_skills(
 
         tools.append(read_skill_resource)
 
+    script_tool = None
+    if scripts:
+        script_tool = bind_script_tool(scripts, check_access=lambda: binding.check_access())
+        tools.append(script_tool)
+
     binding = SkillBinding(
         instructions=instructions,
         tools=tuple(tools),
         names=frozenset(counts) | frozenset(catalog),
         deferred=tuple(s for s in active if s._binding),
         selected=tuple(selected),
-        diagnostics=diagnostics,
+        diagnostics=settings.diagnostics,
+        scripts=tuple(scripts),
+        script_tool=script_tool,
+        resource_pins=frozenset(packages),
     )
     return binding

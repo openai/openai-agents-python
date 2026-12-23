@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from agents.components import Skill
 from agents.testing import ScriptedModel, assistant_message, function_call
 from integration_tests._skill_eval import selection_skills
 from integration_tests.skill_reach import Read, Trace, probe, sdk_runtime, selection_study
@@ -32,6 +33,25 @@ async def test_natural_requests_are_the_default_and_stress_is_opt_in() -> None:
     assert natural.calls[0].system_instructions == directed.calls[0].system_instructions
     assert "Consult the applicable skill before answering." in str(directed.calls[0].input)
     assert query in str(directed.calls[0].input)
+
+
+async def test_read_with_resource_instructions_reaches_the_next_request(tmp_path: Path) -> None:
+    (tmp_path / "SKILL.md").write_text(
+        "---\nname: returns\ndescription: Returns policy\n---\nCheck the return window.",
+        encoding="utf-8",
+    )
+    (tmp_path / "references").mkdir()
+    (tmp_path / "references/window.md").write_text("30 days", encoding="utf-8")
+    skill = Skill.from_directory(tmp_path)
+    model = ScriptedModel(
+        [
+            [function_call("read_skill", {"skill_name": "returns"}, call_id="read")],
+            [assistant_message("Done")],
+        ]
+    )
+    trace = await probe([skill], "Can I return my order?", model)
+    assert "read_skill_resource" in str(model.calls[1].input)
+    assert trace.reads == (Read("returns", True, True),)
 
 
 async def test_recovery_preserves_order_and_excludes_listing() -> None:

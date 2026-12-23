@@ -11,7 +11,7 @@ from typing import Any, Literal
 from agents import Agent, MaxTurnsExceeded, Model, ModelSettings, RunConfig, Runner
 from agents.components import Skill
 from agents.decorators import tool
-from agents.experimental.components import SkillLoader
+from agents.experimental.components import Skills
 from agents.run_config import CallModelData, ModelInputData
 
 from ._skill_service import DESCRIPTION, INSTRUCTIONS, services as service_rows
@@ -192,7 +192,7 @@ async def evaluate(
         model_settings=ModelSettings(max_tokens=512, parallel_tool_calls=False, store=False),
         tools=[] if routing else [lookup],
         skills=skills,
-        experimental={"components": [SkillLoader(catalog)]},
+        experimental={"components": [Skills(catalog)]},
         tool_use_behavior={"stop_at_tool_names": ["read_skill"]} if routing else "run_llm_again",
     )
     start = perf_counter()

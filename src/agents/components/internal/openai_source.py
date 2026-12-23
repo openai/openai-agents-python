@@ -68,7 +68,7 @@ async def import_skill(
         if account() != pinned_account:
             raise ValueError
         return Skill.from_zip(
-            data, source=source, revision=pinned, origin=origin, resources=resources
+            data, source=source, revision=pinned, origin=origin, allow_resources=resources
         )
 
     async def fetch(pinned: str) -> str:

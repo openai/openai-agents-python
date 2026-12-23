@@ -18,13 +18,19 @@ from agents import Agent, FunctionTool, RunConfig, Runner, RunState, UserError
 from agents.components import Plugin, Skill
 from agents.components.sources import GitSource, SkillStore
 from agents.decorators import tool
-from agents.experimental.components import SkillLoader
+from agents.experimental.components import Skills
 from agents.realtime import RealtimeAgent, RealtimeRunner
 from agents.realtime.model_events import RealtimeModelToolCallEvent
 from agents.realtime.model_inputs import RealtimeModelSendToolOutput
 from agents.realtime.testing import ScriptedRealtimeModel
 from agents.sandbox import SandboxAgent
-from agents.testing import ScriptedModel, assistant_message, function_call, scripted_sandbox_session
+from agents.testing import (
+    ModelStep,
+    ScriptedModel,
+    assistant_message,
+    function_call,
+    scripted_sandbox_session,
+)
 from agents.tool_context import ToolContext
 
 BODY = "---\nname: status\ndescription: Check refunds\n---\nRefund marker"
@@ -57,19 +63,30 @@ async def test_snapshots_have_one_catalog_and_no_implicit_tools(tmp_path: Path) 
     package = Plugin.from_directory(tmp_path)
     assert Plugin.from_zip(bundle({"skills/": "", "skills/status/": "", **FILES})) == package
     archive = bundle({**FILES, "skills/status/scripts/run.py": "unused", "hooks.json": "{}"})
-    loaded = Plugin.from_zip(archive, expected_sha256=hashlib.sha256(archive).hexdigest())
-    assert loaded.skills == package.skills and loaded.sha256 == package.sha256
+    loaded = Plugin.from_zip(
+        archive, expected_sha256=hashlib.sha256(archive).hexdigest(), allow_resources=False
+    )
+    assert loaded.skills == Plugin.from_directory(tmp_path, allow_resources=False).skills
+    assert loaded.sha256 == package.sha256
     assert not loaded.servers and loaded.skipped == ("Executable hooks are unsupported.",)
     direct = Skill("status", description="Check refunds", markdown=BODY, source="returns")
     for skill in (
         Skill.from_markdown(BODY, source="returns"),
         Skill.from_file(path / "SKILL.md", source="returns"),
         Skill.from_directory(path, source="returns"),
-        Skill.from_zip(archive, subpath="skills/status", source="returns"),
+        Skill.from_zip(archive, subpath="skills/status", source="returns", allow_resources=False),
         Skill.from_zip(bundle({"one/SKILL.md": BODY}), source="returns"),
         loaded.skills[0],
     ):
-        assert skill == direct and skill.sha256 == hashlib.sha256(BODY.encode()).hexdigest()
+        assert (
+            skill.markdown == direct.markdown
+            and skill.sha256 == hashlib.sha256(BODY.encode()).hexdigest()
+        )
+        assert (skill.name, skill.source, skill.description) == (
+            direct.name,
+            direct.source,
+            direct.description,
+        )
     prompts = []
     for agent in (
         Agent(name="Desk", skills=[direct]),
@@ -217,10 +234,12 @@ async def test_pinned_private_git_and_enterprise_base(tmp_path: Path) -> None:
         assert imported == package
         assert "secret" not in repr(imported)
         files["skills/status/references/rules.txt"] = "verified"
-        sparse = await Plugin.from_git(source, ref="release", subpath="billing")
+        sparse = await Plugin.from_git(
+            source, ref="release", subpath="billing", allow_resources=False
+        )
         with pytest.raises(KeyError):
             sparse.skills[0].resource_bytes("references/rules.txt")
-        rich = await Plugin.from_git(source, ref="release", subpath="billing", resources=True)
+        rich = await Plugin.from_git(source, ref="release", subpath="billing")
         assert rich.skills[0].resource_bytes("references/rules.txt") == b"verified"
         del files["skills/status/references/rules.txt"]
         incomplete.extend(
@@ -433,7 +452,7 @@ async def test_deferred_scope_collision_and_single_flight() -> None:
         name="Desk",
         plugins=[Plugin("returns", skills=(lazy,)), shipping],
         skills=[Skill("status", description="Delivery", markdown="Shipping")],
-        experimental={"components": [SkillLoader("compact")]},
+        experimental={"components": [Skills("compact")]},
     )
     ctx = ToolContext(context=None, tool_name="read_skill", tool_call_id="r", tool_arguments="{}")
     reader = (await agent.get_all_tools(ctx))[0]
@@ -528,6 +547,60 @@ async def test_late_revocation_and_failed_fetch_do_not_publish_or_change_revisio
         allowed = True
         assert await reader.on_invoke_tool(ctx, '{"skill_name":"status"}') == BODY
     assert calls == ["one"] * 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_skill", [False, True])
+async def test_provider_checkpoint_with_optional_skill_catalog(with_skill: bool) -> None:
+    model = ScriptedModel([ModelStep(checkpoint_reason="yield"), [assistant_message("done")]])
+    agent = Agent(
+        name="Desk", model=model, skills=[Skill.from_markdown(BODY)] if with_skill else []
+    )
+    paused = await Runner.run(agent, "Check my refund")
+    saved = paused.to_state().to_json()
+    assert saved["$schemaVersion"] == ("1.30" if with_skill else "1.29")
+    assert ("skill_catalog_digest" in saved) is with_skill
+    if with_skill:
+        with pytest.raises(UserError, match="skill catalog schema"):
+            await RunState.from_json(agent, {**saved, "$schemaVersion": "1.29"})
+    state = await RunState.from_json(agent, saved)
+    assert state.checkpoint_reason == "yield"
+    assert (await Runner.run(agent, state)).final_output == "done"
+    assert len(model.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_nested_catalog_protects_the_outer_approval_checkpoint() -> None:
+    @tool(needs_approval=True)
+    def confirm() -> str:
+        return "confirmed"
+
+    child = Agent(
+        name="Billing",
+        tools=[confirm],
+        skills=[Skill.from_markdown(BODY)],
+        model=ScriptedModel(
+            [[function_call("confirm", {}, call_id="confirm")], [assistant_message("ok")]]
+        ),
+    )
+    parent = Agent(
+        name="Desk",
+        tools=[child.as_tool("ask", "Ask billing")],
+        model=ScriptedModel(
+            [[function_call("ask", {"input": "Check"}, call_id="ask")], [assistant_message("done")]]
+        ),
+    )
+    paused = await Runner.run(parent, "Check my refund")
+    saved = paused.to_state().to_json()
+    nested = saved["last_processed_response"]["functions"][0]["agent_run_state"]
+    assert saved["$schemaVersion"] == nested["$schemaVersion"] == "1.30"
+    downgraded = {**saved, "$schemaVersion": "1.29"}
+    del downgraded["skill_catalog_digest"]
+    with pytest.raises(UserError, match="skill catalog schema"):
+        await RunState.from_json(parent, downgraded)
+    state = await RunState.from_json(parent, saved)
+    state.approve(state.get_interruptions()[0])
+    assert (await Runner.run(parent, state)).final_output == "done"
 
 
 @pytest.mark.asyncio
@@ -679,9 +752,7 @@ async def test_lazy_permissions_are_checked_after_handoff_and_on_listing() -> No
     skill = store.defer(
         name="status", description="Check refunds", origin="returns", revision="rev", fetch=fetch
     )
-    target = Agent(
-        name="Billing", skills=[skill], experimental={"components": [SkillLoader("compact")]}
-    )
+    target = Agent(name="Billing", skills=[skill], experimental={"components": [Skills("compact")]})
     with store.activate():
         ctx = ToolContext(
             context=None, tool_name="list_skills", tool_call_id="browse", tool_arguments="{}"

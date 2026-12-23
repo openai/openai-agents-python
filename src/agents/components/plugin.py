@@ -17,6 +17,7 @@ from .internal.plugin_mcp import bind_servers
 from .skill import Skill
 
 if TYPE_CHECKING:
+    from ..experimental.components import ScriptRuntime
     from ..mcp import MCPServerStreamableHttp
     from .sources import GitSource
 
@@ -57,15 +58,13 @@ class Plugin:
         skills = []
         for item in self.skills:
             skill = coerce_dataclass_config(item, Skill, parameter_name="plugin.skills[]")
-            skills.append(
-                skill
-                if skill.source == self.name
-                else replace(
+            if skill.source != self.name:
+                skill = replace(
                     skill,
                     source=self.name,
                     _origin=skill_resources.fingerprint(skill.source, skill._origin),
                 )
-            )
+            skills.append(skill)
         object.__setattr__(self, "skills", tuple(skills))
         object.__setattr__(self, "servers", tuple(self.servers))
         object.__setattr__(self, "skipped", tuple(self.skipped))
@@ -79,16 +78,25 @@ class Plugin:
         subpath: str = "",
         servers: Mapping[str, MCPServerStreamableHttp] | None = None,
         alias: str | None = None,
-        resources: bool = False,
+        allow_resources: bool | None = None,
+        allow_scripts: bool | None = None,
+        script_runtime: ScriptRuntime | None = None,
     ) -> Plugin:
         """Import the selected package at a concrete Git commit."""
-        sha, data = await git.archive(ref, subpath=subpath, resources=resources)
+        policy = skill_resources.SkillPolicy(
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
+        )
+        sha, data = await git.archive(ref, subpath=subpath, resources=policy.include_files)
         return cls.from_zip(
             data,
             servers=servers,
             alias=alias,
             revision=sha,
-            resources=resources,
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
             origin=git._identity(subpath),
         )
 
@@ -101,11 +109,18 @@ class Plugin:
         expected_sha256: str | None = None,
         servers: Mapping[str, MCPServerStreamableHttp] | None = None,
         alias: str | None = None,
-        resources: bool = False,
+        allow_resources: bool | None = None,
+        allow_scripts: bool | None = None,
+        script_runtime: ScriptRuntime | None = None,
         revision: str | None = None,
         origin: str = "",
     ) -> Plugin:
         """Inspect an in-memory bundle. The optional digest covers the original ZIP bytes."""
+        policy = skill_resources.SkillPolicy(
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
+        )
         files = read_zip(
             data, marker="plugin.json", subpath=subpath, expected_sha256=expected_sha256
         )
@@ -120,7 +135,7 @@ class Plugin:
             name=name,
             revision=revision,
             skipped=skipped,
-            resources=resources,
+            resources=policy.include_files,
             origin=supplier,
         )
         bound = (
@@ -130,7 +145,13 @@ class Plugin:
         )
         if "hooks.json" in entries:
             skipped.append("Executable hooks are unsupported.")
-        return cls(name, skills=skills, servers=bound, skipped=tuple(skipped), revision=revision)
+        return cls(
+            name,
+            skills=tuple(replace(s, _policy=policy) for s in skills),
+            servers=bound,
+            skipped=tuple(skipped),
+            revision=revision,
+        )
 
     @classmethod
     def from_directory(
@@ -139,23 +160,39 @@ class Plugin:
         *,
         servers: Mapping[str, MCPServerStreamableHttp] | None = None,
         alias: str | None = None,
-        resources: bool = False,
+        allow_resources: bool | None = None,
+        allow_scripts: bool | None = None,
+        script_runtime: ScriptRuntime | None = None,
     ) -> Plugin:
-        """Inspect a trusted, stable local directory. Never connect or run package commands.
+        """Inspect a trusted, stable local directory without connecting or running commands.
+
+        allow_scripts=True grants a regular Agent permission to execute all supported scripts
+        in this plugin's accepted skills on the host. Review all packages before opting in.
 
         Use an alias to distinguish packages with the same name. Symlink entries are
         unsupported. Only plain HTTPS Streamable HTTP declarations can bind by exact URL.
         """
+        policy = skill_resources.SkillPolicy(
+            allow_resources=allow_resources,
+            allow_scripts=allow_scripts,
+            script_runtime=script_runtime,
+            local="plugin" if allow_scripts is True else None,
+        )
         root = Path(directory).resolve()
         skipped: list[str] = []
         declared = plugin_manifest.manifest_name(root / "plugin.json", skipped=skipped)
         name = alias if alias is not None else declared
         skills = plugin_manifest.load_directory_skills(
-            root / "skills", source=declared, skipped=skipped, resources=resources
+            root / "skills", source=declared, skipped=skipped, resources=policy.include_files
         )
         bound = bind_servers(root / "mcp.json", servers=servers or {}, skipped=skipped)
         # TODO: Support hooks only after defining permissions and lifecycle for every hook phase.
         hooks = root / "hooks.json"
         if hooks.is_symlink() or hooks.exists():
             skipped.append("Executable hooks are unsupported.")
-        return cls(name, skills=skills, servers=bound, skipped=tuple(skipped))
+        return cls(
+            name,
+            skills=tuple(replace(s, _policy=policy) for s in skills),
+            servers=bound,
+            skipped=tuple(skipped),
+        )

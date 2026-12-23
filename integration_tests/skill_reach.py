@@ -26,7 +26,7 @@ from agents import (
     ToolCallOutputItem,
 )
 from agents.components import Skill
-from agents.experimental.components import SkillLoader
+from agents.experimental.components import Skills
 from agents.run_config import CallModelData, ModelInputData
 
 from ._skill_eval import Catalog, cases, selection_skills
@@ -92,7 +92,7 @@ async def probe(
         name="Selection",
         model=model,
         skills=skills,
-        experimental={"components": [SkillLoader(catalog)]},
+        experimental={"components": [Skills(catalog)]},
         model_settings=settings or ModelSettings(store=False),
     )
     exhausted = False
@@ -135,10 +135,15 @@ async def probe(
                 reads.append(Read(None, False, False))
                 continue
             body = documents[key]
-            ok = outputs.get(call.call_id) == body
+            # A package can append reader instructions. Check the whole procedure here,
+            # then compare the complete tool result with what reached a later request.
+            output = outputs.get(call.call_id)
+            ok = isinstance(output, str) and (output == body or output.startswith(body + "\n\n"))
             reads.append(
                 Read(
-                    key, ok, ok and any(req.get(call.call_id) == body for req in requests[i + 1 :])
+                    key,
+                    ok,
+                    ok and any(req.get(call.call_id) == output for req in requests[i + 1 :]),
                 )
             )
     u = run.context_wrapper.usage
@@ -189,7 +194,10 @@ def sdk_runtime(
                 if skill.name in by_name:
                     raise ValueError("Reach requires unique skill names.")
                 by_name[skill.name] = skill
-            self.documents = tuple(Skill.from_directory(by_name[k].path) for k in catalog.skills)
+            # Selection studies need only SKILL.md, even when a package bundles other files.
+            self.documents = tuple(
+                Skill.from_directory(by_name[k].path, allow_resources=False) for k in catalog.skills
+            )
             if any(
                 (s.name, s.description) != (k, by_name[k].description)
                 for s, k in zip(self.documents, catalog.skills, strict=True)
