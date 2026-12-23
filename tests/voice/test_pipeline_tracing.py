@@ -32,8 +32,10 @@ from agents.voice import (
 from agents.voice.models.openai_model_provider import OpenAIVoiceModelProvider
 from agents.voice.models.openai_stt import OpenAISTTModel
 from agents.voice.models.openai_tts import OpenAITTSModel
+from agents.voice.testing import ScriptedSTTModel, ScriptedTTSModel, ScriptedVoiceWorkflow
 from tests.testing_processor import (
     SPAN_PROCESSOR_TESTING,
+    SpanProcessorForTests,
     fetch_events,
     fetch_ordered_spans,
     fetch_traces,
@@ -200,6 +202,44 @@ async def test_released_positional_privacy_controls_exported_voice_payloads(
         assert (_ENCODED in payload) is include_audio
         assert _TRANSCRIPT not in payload
         assert _TEXT not in payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "streamed, fail_observer",
+    [(False, False), (True, False), (False, True)],
+    ids=["static", "streamed", "observer-cancelled"],
+)
+async def test_failed_speech_group_ends_before_trace(streamed: bool, fail_observer: bool) -> None:
+    ended: list[str] = []
+
+    class Recorder(SpanProcessorForTests):
+        def on_span_end(self, span: Span[Any]) -> None:
+            ended.append(span.span_data.type)
+            if fail_observer and span.span_data.type == "speech_group":
+                raise asyncio.CancelledError("observer cancelled")
+
+        def on_trace_end(self, trace: Trace) -> None:
+            ended.append("trace")
+
+    failure = RuntimeError("synthesis failed")
+    pipeline = VoicePipeline(
+        workflow=ScriptedVoiceWorkflow(_TEXT),
+        stt_model=ScriptedSTTModel(_TRANSCRIPT, sessions=_TRANSCRIPT),
+        tts_model=ScriptedTTSModel([failure]),
+    )
+    provider = get_trace_provider()
+    recorder = Recorder()
+    provider.register_processor(recorder)
+    try:
+        result = await pipeline.run(await _input(streamed))
+        with pytest.raises(RuntimeError) as caught:
+            async for _ in result.stream():
+                pass
+        assert caught.value is failure
+        assert ended == ["speech", "speech_group", "trace"]
+    finally:
+        provider.remove_processor(recorder)
 
 
 @pytest.mark.asyncio

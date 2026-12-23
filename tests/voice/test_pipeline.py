@@ -783,6 +783,7 @@ async def test_voice_pipeline_awaits_task_cleanup_after_tts_failure() -> None:
 
     second_segment_started = asyncio.Event()
     second_segment_stopped = asyncio.Event()
+    finished_spans_at_stop: list[str] = []
 
     class FailingTTS(ZeroPcmTTSModel):
         async def run(self, text: str, settings: TTSModelSettings):
@@ -796,6 +797,7 @@ async def test_voice_pipeline_awaits_task_cleanup_after_tts_failure() -> None:
             try:
                 await asyncio.Event().wait()
             finally:
+                finished_spans_at_stop.extend(span.span_data.type for span in fetch_ordered_spans())
                 second_segment_stopped.set()
 
     def split_immediately(text: str) -> tuple[str, str]:
@@ -814,6 +816,8 @@ async def test_voice_pipeline_awaits_task_cleanup_after_tts_failure() -> None:
             pass
 
     assert second_segment_stopped.is_set()
+    assert "speech_group" not in finished_spans_at_stop
+    assert [s.span_data.type for s in fetch_ordered_spans()].count("speech_group") == 1
     assert all(task.done() for task in result._tasks)
     assert result._dispatcher_task is not None
     assert result._dispatcher_task.done()

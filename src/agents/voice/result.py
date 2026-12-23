@@ -145,6 +145,14 @@ class StreamedAudioResult:
 
     async def _add_error(self, error: Exception):
         await self._queue.put(VoiceStreamEventError(error))
+        # The producer still owns the trace here. Leave active speech to stream cleanup,
+        # which cancels and joins outstanding segments before finishing their group.
+        if self._tracing_span is not None and all(task.done() for task in self._tasks):
+            try:
+                self._finish_turn()
+            except (Exception, asyncio.CancelledError):
+                # A synchronous observer failure must not replace the producer error or be retried.
+                self._tracing_span = None
 
     def _enqueue_audio_segment(self, local_queue: asyncio.Queue[VoiceStreamEvent | None]) -> None:
         self._ordered_tasks.append(local_queue)
