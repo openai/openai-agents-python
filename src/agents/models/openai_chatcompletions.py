@@ -527,12 +527,6 @@ class OpenAIChatCompletionsModel(Model):
             self._attach_stream_request_id(response, stream)
 
             final_response: Response | None = None
-            stream_for_handler: AsyncIterator[ChatCompletionChunk]
-            if self._buffer_streamed_tool_calls:
-                stream_for_handler = ChatCmplStreamHandler.buffer_tool_call_stream(stream)
-            else:
-                stream_for_handler = stream
-
             raw_usage_options: dict[str, Any] = (
                 {"preserve_raw_usage": True} if model_settings.preserve_raw_usage is True else {}
             )
@@ -541,8 +535,9 @@ class OpenAIChatCompletionsModel(Model):
             try:
                 async for chunk in ChatCmplStreamHandler.handle_stream(
                     response,
-                    cast(AsyncStream[ChatCompletionChunk], stream_for_handler),
+                    stream,
                     model=self.model,
+                    buffer_streamed_tool_calls=self._buffer_streamed_tool_calls,
                     strict_feature_validation=self._strict_feature_validation,
                     raise_on_length_truncation=True,
                     recognize_extended_content_filter=self._recognize_extended_content_filter,
