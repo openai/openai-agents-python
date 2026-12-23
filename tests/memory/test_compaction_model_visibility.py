@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import traceback
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
@@ -12,7 +13,7 @@ from openai.types.responses.response_output_item import McpApprovalRequest
 from agents import Agent, HostedMCPTool, ModelSettings, RunConfig, Runner, RunState, handoff
 from agents.handoffs import HandoffInputData
 from agents.items import TResponseInputItem
-from agents.memory import OpenAIResponsesCompactionSession, Session, SQLiteSession
+from agents.memory import OpenAIResponsesCompactionSession, Session, SessionSettings, SQLiteSession
 from agents.memory.session import SessionABC
 from agents.result import RunResult, RunResultStreaming
 from agents.run_config import CallModelData, ModelInputData
@@ -709,6 +710,187 @@ async def test_automatic_compaction_preserves_reordered_history(
     assert await session.get_items() == []
 
 
+@pytest.mark.parametrize("outer", [False, True], ids=["inner", "outer"])
+@pytest.mark.parametrize("automatic", [False, True], ids=["manual", "automatic-fallback"])
+async def test_whole_history_compaction_retains_unverifiable_encrypted_rows(
+    outer: bool, automatic: bool
+) -> None:
+    pytest.importorskip("cryptography")
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+
+    # Exercise automatic whole-history replacement on a backend without atomic suffix support.
+    backend = (
+        SimpleListSession() if automatic else SQLiteSession("test", session_settings={"limit": 1})
+    )
+    client = MagicMock()
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+    original = EncryptedSession("test", backend, "first-synthetic-key")
+    history: list[TResponseInputItem] = [{"role": "user", "content": "previous key"}]
+    session: SessionABC
+    if outer:
+        session = EncryptedSession(
+            "test",
+            OpenAIResponsesCompactionSession(
+                "test", backend, client=client, should_trigger_compaction=lambda _: automatic
+            ),
+            "second-synthetic-key",
+        )
+    else:
+        session = OpenAIResponsesCompactionSession(
+            "test",
+            EncryptedSession("test", backend, "second-synthetic-key"),
+            client=client,
+            should_trigger_compaction=lambda _: automatic,
+        )
+    try:
+        await original.add_items(history)
+        stored = await backend.get_items()
+        if automatic:
+            agent = Agent(name="worker", model=ScriptedModel([[get_text_message("reply")]]))
+            await Runner.run(agent, "next", session=session)
+        else:
+            await session.add_items([{"role": "user", "content": "next"}])
+            await session.run_compaction({"force": True})
+        assert await original.get_items(limit=10) == history
+        assert (await backend.get_items(limit=10))[:1] == stored
+        assert (await session.get_items(limit=10))[0] == {"role": "user", "content": "next"}
+        client.responses.compact.assert_not_awaited()
+    finally:
+        if isinstance(backend, SQLiteSession):
+            backend.close()
+
+
+async def test_manual_encrypted_compaction_requires_complete_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("cryptography")
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+
+    clock = [1000]
+    monkeypatch.setattr("cryptography.fernet.time.time", lambda: clock[0])
+    backend = SQLiteSession("bounded", session_settings={"limit": 1})
+    client = MagicMock()
+    summary = {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[summary]))
+    decide = MagicMock(side_effect=[False, True, True])
+    compact = OpenAIResponsesCompactionSession(
+        "bounded", backend, client=client, should_trigger_compaction=decide
+    )
+    session = EncryptedSession(
+        "bounded",
+        compact,
+        "synthetic-key",
+        ttl=10,
+        max_scan_items=2,
+    )
+    session.session_settings = SessionSettings(limit=1)
+    try:
+        await session.add_items([{"role": "user", "content": "expires"}])
+        clock[0] += 11
+        latest: TResponseInputItem = {"role": "user", "content": "latest"}
+        await session.add_items([latest])
+        stored = await backend.get_items(limit=10)
+        read = AsyncMock(wraps=backend.get_items)
+        monkeypatch.setattr(backend, "get_items", read)
+
+        # A declined policy needs only the configured retrieval window.
+        await session.run_compaction()
+        read.assert_awaited_once_with(1)
+        await session.run_compaction()
+        client.responses.compact.assert_not_awaited()
+        assert all(call.args[0] <= 2 for call in read.await_args_list)
+        assert await backend.get_items(limit=10) == stored
+
+        # A short read proves completeness, and the excluded record has verifiably expired.
+        session.max_scan_items = 3
+        await session.run_compaction()
+        client.responses.compact.assert_awaited_once_with(model=compact.model, input=[latest])
+        assert await session.get_items(limit=10) == [summary]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("outer", [False, True], ids=["logical-budget", "raw-budget"])
+async def test_manual_encrypted_compaction_respects_rollback_limit(
+    outer: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("cryptography")
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+
+    clock = [1000]
+    monkeypatch.setattr("cryptography.fernet.time.time", lambda: clock[0])
+    backend = SQLiteSession("budget")
+    client = MagicMock()
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+    if outer:
+        compact = OpenAIResponsesCompactionSession(
+            "budget", backend, client=client, max_rollback_items=2
+        )
+        encrypted = EncryptedSession("budget", compact, "synthetic-key", ttl=10)
+    else:
+        encrypted = EncryptedSession("budget", backend, "synthetic-key", ttl=10)
+        compact = OpenAIResponsesCompactionSession(
+            "budget", encrypted, client=client, max_rollback_items=2
+        )
+    session = encrypted if outer else compact
+    try:
+        # The inner wrapper can omit expired rows from the logical rollback budget.
+        await session.add_items([{"role": "user", "content": "expires"}] * (1 if outer else 2))
+        clock[0] += 11
+        latest: TResponseInputItem = {"role": "user", "content": "latest"}
+        await session.add_items([latest])
+        assert await session.get_items() == [latest]
+        encrypted.session_settings = SessionSettings(limit=1)
+        read = AsyncMock(wraps=backend.get_items)
+        monkeypatch.setattr(backend, "get_items", read)
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_awaited_once_with(model=compact.model, input=[latest])
+        if outer:
+            limits = [
+                call.args[0] if call.args else call.kwargs["limit"] for call in read.await_args_list
+            ]
+            assert max(limits) <= 3
+        assert await backend.get_items(limit=10) == []
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("outer", [False, True])
+async def test_manual_compaction_provider_error_keeps_older_history_out_of_traceback(
+    outer: bool,
+) -> None:
+    pytest.importorskip("cryptography")
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+
+    backend = SQLiteSession("limited")
+    client = MagicMock()
+    client.responses.compact = AsyncMock(side_effect=RuntimeError("provider unavailable"))
+    if outer:
+        compact = OpenAIResponsesCompactionSession("limited", backend, client=client)
+        encrypted = EncryptedSession("limited", compact, "synthetic-key")
+    else:
+        encrypted = EncryptedSession("limited", backend, "synthetic-key")
+        compact = OpenAIResponsesCompactionSession("limited", encrypted, client=client)
+    encrypted.session_settings = SessionSettings(limit=1)
+    session = encrypted if outer else compact
+    items: list[TResponseInputItem] = [
+        {"role": "user", "content": "synthetic-hidden-history"},
+        {"role": "user", "content": "latest"},
+    ]
+    try:
+        await session.add_items(items)
+        with pytest.raises(RuntimeError, match="provider unavailable") as exc:
+            await session.run_compaction({"force": True})
+        client.responses.compact.assert_awaited_once()
+        assert client.responses.compact.call_args.kwargs["input"] == items[-1:]
+        # Skip this test's own frame, which deliberately retains the original items.
+        trace = traceback.TracebackException.from_exception(exc.value, capture_locals=True)
+        assert all("synthetic-hidden-history" not in str(frame.locals) for frame in trace.stack[1:])
+        assert await session.get_items(limit=10) == items
+    finally:
+        backend.close()
+
+
 @pytest.mark.parametrize("outer", [False, True])
 async def test_manual_compaction_refreshes_expired_encrypted_history(
     outer: bool, monkeypatch: pytest.MonkeyPatch
@@ -762,6 +944,23 @@ async def test_manual_compaction_refreshes_expired_encrypted_history(
         await session.run_compaction({"force": True})
         assert client.responses.compact.call_args.kwargs["input"] == [live]
         assert await session.get_items() == [live]
+
+        # The item is still valid at the TTL boundary, but may expire during verification.
+        clock[0] += 10
+        assert await session.get_items() == [live]
+        read = backend.get_items
+
+        async def expire_during_verification(limit: int | None = None) -> list[TResponseInputItem]:
+            rows = await read(limit)
+            if limit is not None:
+                clock[0] += 1
+            return rows
+
+        client.responses.compact.reset_mock()
+        monkeypatch.setattr(backend, "get_items", expire_during_verification)
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_not_awaited()
+        assert await session.get_items() == []
     finally:
         backend.close()
 
