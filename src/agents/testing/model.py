@@ -61,7 +61,7 @@ from openai.types.responses.response_text_done_event import (
     Logprob as ResponseTextDoneLogprob,
     LogprobTopLogprob as ResponseTextDoneTopLogprob,
 )
-from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
+from openai.types.responses.response_usage import OutputTokensDetails
 from typing_extensions import TypedDict
 
 from .._tool_invocation import tool_invocation_call_id
@@ -84,6 +84,7 @@ from ..usage import (
     Usage,
     _attach_normalized_usage,
     _attach_raw_usage_snapshot,
+    _copy_input_tokens_details,
     _raw_usage_snapshot,
 )
 from ..util._error_tracing import (
@@ -1221,12 +1222,7 @@ def _response_usage_for_usage(usage: Any) -> ResponseUsage:
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
         total_tokens=usage.total_tokens,
-        input_tokens_details=InputTokensDetails.model_validate(
-            {
-                "cache_write_tokens": getattr(usage.input_tokens_details, "cache_write_tokens", 0),
-                "cached_tokens": getattr(usage.input_tokens_details, "cached_tokens", 0),
-            }
-        ),
+        input_tokens_details=_copy_input_tokens_details(usage.input_tokens_details),
         output_tokens_details=OutputTokensDetails(
             reasoning_tokens=getattr(usage.output_tokens_details, "reasoning_tokens", 0)
         ),

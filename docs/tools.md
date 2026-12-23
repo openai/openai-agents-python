@@ -261,15 +261,28 @@ Persistent decisions for local `ShellTool` and `ApplyPatchTool` can carry across
 
 Keep `needs_approval=False` when your application intentionally authorizes automatic execution, for example through an executor that enforces your sandbox policy. Hosted shell environments do not support the SDK's local `needs_approval` or `on_approval` settings.
 
+### Preview file edits with `apply_diff`
+
+If your `ApplyPatchEditor` uses [`apply_diff`][agents.apply_diff.apply_diff], compare the returned text with the original file before saving the changes. `apply_diff` uses `@@` headers to search for text. When the same header matches several lines in the file, a patch can succeed and still change the wrong function.
+
+Include enough consecutive lines in one patch hunk to match only once in the original file. For example, if several functions contain `return 5`, include the intended function's declaration and any intervening lines as unchanged text below `@@`. Prefix each unchanged line with one space and copy the original text exactly, including indentation.
+
+```diff
+@@
+ def read_timeout():
+-    return 5
++    return 10
+```
+
 ### ComputerTool and the Responses computer tool
 
 `ComputerTool` is still a local harness: you provide a [`Computer`][agents.computer.Computer] or [`AsyncComputer`][agents.computer.AsyncComputer] implementation, and the SDK maps that harness onto the OpenAI Responses API computer surface.
 
-When an [`Agent`][agents.agent.Agent] does not set `model`, normal SDK model-selection precedence applies. The built-in SDK default, currently [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna), supports computer use. If `OPENAI_DEFAULT_MODEL` or `RunConfig.model` overrides that default, select a model that supports computer use. Set `model` on the agent when you want to choose a different capability and cost profile for the computer-use workload. The example below uses [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol); you can instead select another model that supports computer use, such as [GPT-5.6 Terra](https://developers.openai.com/api/docs/models/gpt-5.6-terra) or [GPT-5.6 Luna](https://developers.openai.com/api/docs/models/gpt-5.6-luna).
+The example below uses [`gpt-6.1-terra`](https://developers.openai.com/api/docs/models/gpt-6.1-terra) to interpret screenshots and choose browser actions. You can omit `model` to use the [configured or built-in default](models/index.md#computertool-model-selection). Make sure the selected model supports computer use.
 
-For explicit requests to a model that supports the GA built-in computer tool, such as `gpt-6.2-sol`, the SDK sends the payload `{"type": "computer"}`. For requests to the older `computer-use-preview` model, the SDK continues to send the preview payload `{"type": "computer_use_preview", "environment": ..., "display_width": ..., "display_height": ...}`. This mirrors the platform's [migration from `computer-use-preview`](https://developers.openai.com/api/docs/guides/tools-computer-use-integration#migration-from-computer-use-preview):
+For models that support the generally available (GA) computer tool, the SDK sends `{"type": "computer"}`. For requests to the older `computer-use-preview` model, the SDK continues to send the preview payload `{"type": "computer_use_preview", "environment": ..., "display_width": ..., "display_height": ...}`. This mirrors the platform's [migration from `computer-use-preview`](https://developers.openai.com/api/docs/guides/tools-computer-use-integration#migration-from-computer-use-preview):
 
--   Model: `computer-use-preview` -> `gpt-6.2-sol`
+-   Model: `computer-use-preview` -> `gpt-6.1-terra`
 -   Tool selector: `computer_use_preview` -> `computer`
 -   Computer call shape: one `action` per `computer_call` -> batched `actions[]` on `computer_call`
 -   Truncation: `ModelSettings(truncation="auto")` required on the preview path -> not required on the GA path
@@ -328,7 +341,7 @@ agent = Agent(
         ComputerTool(computer=NoopComputer()),
     ],
     # Optional: omit this argument to use the configured or built-in default model.
-    model="gpt-6.2-sol",
+    model="gpt-6.1-terra",
 )
 ```
 

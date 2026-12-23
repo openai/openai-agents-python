@@ -24,9 +24,16 @@ class RealtimeModelToolCallEvent:
 
     name: str
     call_id: str
+    """The function call ID used to route the tool output to the model."""
+
     arguments: str
 
     id: str | None = None
+    """The pending tool call's `item_id`, even when it equals `call_id`.
+
+    `OpenAIRealtimeWebSocketModel` uses this ID to complete the history item after sending output.
+    """
+
     previous_item_id: str | None = None
 
     type: Literal["function_call"] = "function_call"

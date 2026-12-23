@@ -173,6 +173,10 @@ class InputItem(RunItemBase[TResponseInputItem]):
     input_id: str = field(default_factory=lambda: uuid4().hex)
     """A durable occurrence identifier used for exactly-once conversation tracking."""
 
+    def to_input_item(self) -> TResponseInputItem:
+        """Keep session and request buffers separate from the checked message."""
+        return deepcopy(super().to_input_item())
+
 
 @dataclass
 class MessageOutputItem(RunItemBase[ResponseOutputMessage]):
@@ -478,9 +482,12 @@ class ToolCallOutputItem(RunItemBase[Any]):
         if isinstance(self.raw_item, dict):
             payload = dict(self.raw_item)
             payload_type = payload.get("type")
-            if payload_type == "function_call_output" and isinstance(payload.get("output"), list):
-                # Request filters can edit structured output without rewriting the run item.
-                payload["output"] = deepcopy(payload["output"])
+            # Request filters can edit structured output without rewriting the run item.
+            output = payload.get("output")
+            if payload_type == "function_call_output" and isinstance(output, list):
+                payload["output"] = deepcopy(output)
+            elif payload_type == "computer_call_output" and isinstance(output, dict):
+                payload["output"] = output.copy()
             if payload_type == "shell_call_output":
                 payload = dict(payload)
                 payload.pop("status", None)
@@ -760,6 +767,11 @@ class ModelResponse:
     field-presence information.
     """
 
+    # Record only results accepted with this response, after input filtering and retries.
+    _accepted_tool_result_digests: tuple[str, ...] = field(
+        default=(), init=False, repr=False, compare=False, metadata={"exclude": True}
+    )
+
     # Duplicate calls can share one execution while omitting different arguments.
     _omitted_mcp_arguments: dict[int, MCPOmissions] = field(
         default_factory=dict, init=False, repr=False, compare=False, metadata={"exclude": True}
@@ -770,6 +782,11 @@ class ModelResponse:
 
     end_turn: bool | None = None
     """A provider can request another turn even when a message contains text."""
+
+    # The last effort selected by an input update for this response, after filtering.
+    _updated_effort: str | None = field(
+        default=None, init=False, repr=False, compare=False, metadata={"exclude": True}
+    )
 
     _configuration_updates: tuple[tuple[int, ModelOutputItem], ...] = field(
         default=(), init=False, repr=False

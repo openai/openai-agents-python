@@ -56,6 +56,8 @@ for i, request in enumerate(result.context_wrapper.usage.request_usage_entries):
     print(f"Request {i + 1}: {request.input_tokens} in, {request.output_tokens} out")
 ```
 
+When the runner successfully retries a model request, `usage.requests` includes the earlier failed attempts. For each failed attempt without reported usage, `usage.request_usage_entries` shows zero tokens. The actual token count for that attempt is unknown.
+
 When the SDK aggregates one [`Usage`][agents.usage.Usage] object into another, it copies the per-request entries and their nested input/output token details. Later mutation of the source usage object cannot change the aggregate's `request_usage_entries`, and mutation of the aggregate cannot change the source entries.
 
 ## Preserving provider usage payloads

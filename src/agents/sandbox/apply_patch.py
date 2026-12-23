@@ -14,6 +14,9 @@ from .errors import (
     ApplyPatchFileNotFoundError,
     ApplyPatchPathError,
     InvalidManifestPathError,
+    SandboxError,
+    WorkspaceArchiveReadError,
+    WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
 )
 from .workspace_paths import (
@@ -73,13 +76,34 @@ class WorkspaceEditor:
     ) -> ApplyPatchResult:
         format_impl = _resolve_patch_format(patch_format)
         relative_path, display_path = self._resolve_path(operation.path)
-        destination = self._session.normalize_path(relative_path)
 
         if operation.type == "delete_file":
-            await self._ensure_exists(destination, display_path=display_path)
-            await self._session.rm(destination, user=self._user)
-            return ApplyPatchResult(output=f"Deleted {display_path}")
+            try:
+                await self._session._delete_file(
+                    relative_path,
+                    user=self._user,
+                    check_read=self._ensure_exists,
+                )
+            except (FileNotFoundError, WorkspaceReadNotFoundError):
+                error: SandboxError = ApplyPatchFileNotFoundError(
+                    path=posix_path_for_error(display_path)
+                )
+            except InvalidManifestPathError:
+                error = InvalidManifestPathError(rel=display_path, reason="escape_root")
+            except WorkspaceArchiveReadError as exc:
+                error = WorkspaceArchiveReadError(
+                    path=posix_path_for_error(display_path), retryable=exc.retryable
+                )
+            except WorkspaceArchiveWriteError as exc:
+                error = WorkspaceArchiveWriteError(
+                    path=posix_path_for_error(display_path), retryable=exc.retryable
+                )
+            else:
+                return ApplyPatchResult(output=f"Deleted {display_path}")
+            # Raise outside the handler so the resolved host path stays out of the error chain.
+            raise error
 
+        destination = self._session.normalize_path(relative_path)
         if operation.diff is None:
             raise ApplyPatchDiffError(
                 message=(
@@ -187,13 +211,9 @@ class WorkspaceEditor:
                 cause=exc,
             ) from exc
 
-    async def _ensure_exists(self, destination: Path, *, display_path: str) -> None:
-        try:
-            handle = await self._session.read(destination, user=self._user)
-        except (FileNotFoundError, WorkspaceReadNotFoundError) as exc:
-            raise ApplyPatchFileNotFoundError(path=Path(display_path), cause=exc) from exc
-        else:
-            handle.close()
+    async def _ensure_exists(self, destination: Path) -> None:
+        handle = await self._session.read(destination, user=self._user)
+        handle.close()
 
     async def _write_new_text(self, destination: Path, text: str, *, display_path: str) -> None:
         # Backends with a native no-clobber primitive can reject occupied names.

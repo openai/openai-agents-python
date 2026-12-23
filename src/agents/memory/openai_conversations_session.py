@@ -110,6 +110,7 @@ class OpenAIConversationsSession(SessionABC):
             async for item in self._openai_client.conversations.items.list(
                 conversation_id=session_id,
                 order="asc",
+                include=["computer_call_output.output.image_url"],
             ):
                 all_items.append(item.model_dump(exclude_unset=True, by_alias=True))
         else:
@@ -117,6 +118,7 @@ class OpenAIConversationsSession(SessionABC):
             async for item in self._openai_client.conversations.items.list(
                 conversation_id=session_id,
                 order="desc",
+                include=["computer_call_output.output.image_url"],
             ):
                 all_items.append(item.model_dump(exclude_unset=True, by_alias=True))
                 if session_limit is not None and len(all_items) >= session_limit:

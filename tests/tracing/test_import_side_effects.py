@@ -105,8 +105,8 @@ from agents.run_internal.model_retry import _normalize_retry_error
 
 request = httpx2.Request("GET", "https://example.com")
 error = httpx2.ReadError("connection dropped", request=request)
-normalized = _normalize_retry_error(error, None)
-generic = _normalize_retry_error(ValueError("not a transport error"), None)
+normalized = _normalize_retry_error(error, None, has_hosted_mcp=False)
+generic = _normalize_retry_error(ValueError("not a transport error"), None, has_hosted_mcp=False)
 
 print(
     json.dumps(

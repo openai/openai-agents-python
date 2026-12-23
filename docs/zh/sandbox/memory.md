@@ -4,19 +4,19 @@ search:
 ---
 # 智能体记忆
 
-记忆使后续沙盒智能体的运行能够从以往的运行中学习。它不同于 SDK 的对话式 [`Session`](../sessions/index.md) 记忆，后者用于存储消息历史。记忆会将以往运行中的经验提炼到沙盒工作区的文件中。
+记忆让沙箱智能体在后续运行中借鉴以往的经验。它不同于 SDK 中用于存储消息历史的会话 [`Session`](../sessions/index.md) 记忆。记忆将以往运行中的经验提炼出来，并保存为沙箱工作区中的文件。
 
-记忆可以为后续运行降低以下三类成本：
+记忆可以降低后续运行中的三类成本：
 
-1. 智能体成本：如果智能体花费很长时间才完成某个工作流，下一次运行应当可以减少探索。这可以降低 token 用量并缩短完成时间。
-2. 用户成本：如果用户纠正了智能体或表达了偏好，后续运行可以记住这些反馈。这可以减少人工干预。
-3. 上下文成本：如果智能体之前已经完成某项任务，而用户希望在该任务的基础上继续推进，用户无需查找之前的对话，也无需重新输入全部上下文。这可以缩短任务描述。
+1. 智能体成本：如果智能体花了很长时间才完成某项工作流程，下次运行时就无须再做那么多探索。这可以减少 token 用量，缩短完成任务所需的时间。
+2. 用户成本：如果用户纠正过智能体或表达过偏好，后续运行就能记住这些反馈。这可以减少人工干预。
+3. 上下文成本：如果智能体以前完成过某项任务，而用户希望在此基础上继续，用户就无须翻找之前的对话，也不必重新输入所有背景信息。这样，任务描述可以更简短。
 
-有关修复错误、生成记忆、恢复快照以及在后续验证器运行中使用该记忆的完整双次运行示例，请参阅 [examples/sandbox/memory.py](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/memory.py)。有关使用独立记忆布局的多轮、多智能体示例，请参阅 [examples/sandbox/memory_multi_agent_multiturn.py](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/memory_multi_agent_multiturn.py)。
+请参阅代码示例 [examples/sandbox/memory.py](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/memory.py)。这个完整的两次运行示例先修复一个缺陷并生成记忆，再从快照恢复，并在后续验证运行中使用该记忆。另请参阅代码示例 [examples/sandbox/memory_multi_agent_multiturn.py](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/memory_multi_agent_multiturn.py)，了解如何在多轮、多智能体场景中使用各自独立的记忆布局。
 
-## 记忆启用 {#enable-memory}
+## 记忆的启用 {#enable-memory}
 
-将 `Memory()` 作为一项能力添加到沙盒智能体。
+将 `Memory()` 作为一项能力添加到沙箱智能体中。
 
 ```python
 from pathlib import Path
@@ -38,30 +38,30 @@ with tempfile.TemporaryDirectory(prefix="sandbox-memory-example-") as snapshot_d
     )
 ```
 
-如果启用了读取，`Memory()` 需要 `Shell()`，以便智能体在注入的摘要不足时读取和搜索记忆文件。启用实时记忆更新时（默认启用），它还需要 `Filesystem()`，以便智能体在发现过时记忆或用户要求更新记忆时更新 `memories/MEMORY.md`。
+启用读取后，`Memory()` 需要 `Shell()`，这样，当注入的摘要不足以提供所需信息时，智能体就可以读取和搜索记忆文件。启用实时记忆更新时（默认启用），它还需要 `Filesystem()`，这样，智能体发现记忆已过时或用户要求更新记忆时，就可以更新 `memories/MEMORY.md`。
 
-默认情况下，记忆产物存储在沙盒工作区的 `memories/` 下。要在后续运行中复用它们，请通过保持同一个实时沙盒会话，或从持久化的会话状态或快照中恢复，来保留并复用所配置的整个记忆目录；全新的空沙盒会从空记忆开始。
+默认情况下，记忆产物存储在沙箱工作区的 `memories/` 下。要在后续运行中复用这些产物，请保留并复用配置的整个记忆目录：可以继续使用同一个仍在运行的沙箱会话，也可以从持久化的会话状态或快照恢复。全新的空沙箱没有任何记忆。
 
-`Memory()` 同时启用记忆读取和生成。对于应读取记忆但不应生成新记忆的智能体，请使用 `Memory(generate=None)`；例如，由内部智能体、子智能体、检查器或一次性工具智能体执行的运行通常不会增加太多有价值的信息。当运行应为之后生成记忆，但用户不希望现有记忆影响本次运行时，请使用 `Memory(read=None)`。
+`Memory()` 同时启用记忆读取和生成。对于应当读取记忆但不应生成新记忆的智能体，请使用 `Memory(generate=None)`。例如，内部智能体、子智能体、检查智能体或一次性工具智能体的运行通常无法提供太多值得保留的信息。如果希望本次运行生成记忆供以后使用，但又不希望它受现有记忆影响，请使用 `Memory(read=None)`。
 
-## 记忆读取 {#read-memory}
+## 记忆的读取 {#read-memory}
 
-记忆读取采用渐进式披露。在运行开始时，SDK 会将常用提示、用户偏好和可用记忆的简短摘要（`memory_summary.md`）注入智能体的开发者提示词。这会为智能体提供足够的上下文，以判断以往工作是否可能与当前任务相关。
+读取记忆采用渐进式披露方式。运行开始时，SDK 会将一份简短的摘要（`memory_summary.md`）注入智能体的开发者提示词，其中包含通用建议、用户偏好和可用记忆。这些信息足以让智能体判断以往的工作是否可能与当前任务相关。
 
-当以往工作看起来相关时，智能体会使用当前任务中的关键词搜索所配置的记忆索引（`memories_dir` 下的 `MEMORY.md`）。仅当任务需要更多细节时，它才会打开所配置 `rollout_summaries/` 目录下对应的以往运行摘要。
+如果以往的工作可能相关，智能体会用当前任务的关键词搜索配置的记忆索引（`memories_dir` 下的 `MEMORY.md`）。只有在任务需要更多细节时，它才会打开配置的 `rollout_summaries/` 目录下与之对应的历史运行摘要。
 
-记忆可能会过时。智能体会收到指示，仅将记忆作为参考，并以当前环境为准。默认情况下，记忆读取会启用 `live_update`，因此如果智能体发现过时记忆，可以在同一次运行中更新所配置的 `MEMORY.md`。当智能体应读取但不应在运行期间修改记忆时，请禁用实时更新，例如对延迟敏感的运行。
+记忆可能会过时。智能体应仅将记忆作为参考，并以当前环境为准。默认情况下，读取记忆时会启用 `live_update`，因此，智能体如果发现记忆已过时，可以在同一次运行中更新配置的 `MEMORY.md`。如果智能体在运行期间应只读取记忆而不修改记忆，例如该运行对延迟较为敏感，请禁用实时更新。
 
-## 记忆生成 {#generate-memory}
+## 记忆的生成 {#generate-memory}
 
-一次运行结束后，沙盒运行时会将该运行片段追加到对话文件中。累积的对话文件会在沙盒会话关闭时进行处理。
+一次运行结束后，沙箱运行时会将该运行片段追加到对话文件中。累积的对话文件会在沙箱会话关闭时一并处理。
 
 记忆生成分为两个阶段：
 
-1. 阶段 1：对话提取。记忆生成模型会处理一个累积的对话文件并生成对话摘要。系统、开发者和推理内容会被省略。如果对话过长，则会截断以适应上下文窗口，同时保留开头和结尾。它还会生成原始记忆提取结果，即从对话中提取的精简笔记，供阶段 2 整合。
-2. 阶段 2：布局整合。整合智能体会读取某个记忆布局的原始记忆，在需要更多依据时打开对话摘要，并将其中的模式提取到 `MEMORY.md` 和 `memory_summary.md` 中。
+1. 第 1 阶段：对话提取。记忆生成模型处理一个累积的对话文件，并生成对话摘要。系统、开发者和推理内容不包含在内。如果对话过长，则会在保留开头和结尾的前提下截断，以适应上下文窗口。模型还会生成一份原始记忆摘录，即从对话中提炼出的简明笔记，供第 2 阶段整合。
+2. 第 2 阶段：按布局整合。整合智能体读取同一记忆布局下的原始记忆，在需要更多依据时查阅对话摘要，并将归纳出的规律写入 `MEMORY.md` 和 `memory_summary.md`。
 
-默认工作区布局如下：
+默认的工作区布局如下：
 
 ```text
 workspace/
@@ -79,7 +79,7 @@ workspace/
     └── skills/
 ```
 
-你可以使用 `MemoryGenerateConfig` 配置记忆生成：
+可以使用 `MemoryGenerateConfig` 配置记忆生成：
 
 ```python
 from agents.sandbox import MemoryGenerateConfig
@@ -93,13 +93,13 @@ memory = Memory(
 )
 ```
 
-使用 `extra_prompt` 告知记忆生成器哪些信息对你的用例最重要，例如面向 GTM 智能体的客户和公司详细信息。
+使用 `extra_prompt` 指明记忆生成器在你的使用场景中应优先关注哪些信息，例如面向市场拓展（GTM）的智能体应关注客户和公司详情。
 
-如果近期原始记忆的数量超过 `max_raw_memories_for_consolidation`（默认为 256），阶段 2 将仅保留最新对话中的记忆，并移除较旧的记忆。新近程度以对话最后一次更新时间为准。这种遗忘机制有助于让记忆反映最新环境。
+对于每个记忆布局，第 2 阶段会从最近更新的对话中选取原始记忆。`max_raw_memories_for_consolidation` 限制第 2 阶段纳入 `raw_memories.md` 的原始记忆数量（默认为 256 条）。此限制不会删除单独的原始记忆文件或对话摘要。
 
 ## 多轮对话 {#multi-turn-conversations}
 
-对于多轮沙盒聊天，请将常规 SDK `Session` 与同一个实时沙盒会话结合使用：
+对于沙箱中的多轮对话，请将 SDK 常规的 `Session` 与同一个仍在运行的沙箱会话一起使用：
 
 ```python
 from agents import Runner, SQLiteSession
@@ -128,17 +128,17 @@ async with sandbox:
     )
 ```
 
-两次运行都会传入同一个 SDK 对话会话（`session=conversation_session`），因此共享同一个 `session.session_id`。这样，两次运行都会追加到同一个记忆对话文件中。这不同于沙盒（`sandbox`），后者用于标识实时工作区，不会用作记忆对话 ID。阶段 1 会在沙盒会话关闭时看到累积的对话，因此可以从整个交流过程中提取记忆，而不是将其视为两个相互独立的轮次。
+两次运行都传入同一个 SDK 对话会话（`session=conversation_session`），因此共享同一个 `session.session_id`。这样，两次运行的内容都会追加到同一个记忆对话文件中。这与沙箱标识（`sandbox`）不同：沙箱标识用于识别当前工作区，不用作记忆对话 ID。沙箱会话关闭时，第 1 阶段会处理累积下来的对话，因此可以从整个交流过程提取记忆，而不是分别处理两个孤立的轮次。
 
-要将多次运行归入同一个记忆对话，请在各轮次中复用同一个 ID。SDK 会依次检查传递给 `Runner.run(...)` 的 `conversation_id`、`session.session_id` 和 `RunConfig.group_id`。它会去除两端的空白，并将第一个非空值用作运行记录 ID。如果这些值均不可用，则会为每次运行生成一个新 ID。
+要将多次运行归入同一个记忆对话，请在各轮中使用同一个 ID。SDK 会先检查你传给 `Runner.run(...)` 的 `conversation_id`，再依次检查 `session.session_id` 和 `RunConfig.group_id`。SDK 会去除各值首尾的空白，并将第一个非空值用作运行记录 ID（rollout ID）。如果没有可用的值，则每次运行都会生成一个新 ID。
 
-SDK 会在记录文件名 `<rollout-id>.jsonl` 中使用该运行记录 ID。该 ID 必须包含 1 至 128 个 ASCII 字符，以字母或数字开头，并且只能包含字母、数字、`.`、`_` 和 `-`。如果所选 ID 无效，运行仍可成功，但 SDK 会记录警告，并跳过保存该次运行，因此不会为其生成记忆。例如，如果你传入 `SQLiteSession("team:42")` 和 `RunConfig(group_id="team-42")`，SDK 会选择 `team:42`，而不会回退到 `team-42`。
+SDK 会在对话记录文件名 `<rollout-id>.jsonl` 中使用运行记录 ID。该 ID 必须包含 1 至 128 个 ASCII 字符，以字母或数字开头，且只能包含字母、数字、`.`、`_` 和 `-`。如果选中的 ID 无效，运行仍可能成功，但 SDK 会记录警告，并且不会保存该次运行以供生成记忆。例如，如果传入 `SQLiteSession("team:42")` 和 `RunConfig(group_id="team-42")`，SDK 会选择 `team:42`，不会回退到 `team-42`。
 
-在不区分大小写的存储中，`team-A` 和 `team-a` 之类的 ID 可能会导致 `sessions_dir` 中的记录混合，或覆盖 `memories_dir` 中已提取的记忆。对于新会话，你可以为每个对话分配唯一的不透明 ID，例如小写 UUID，并在各轮次中复用该 ID。更改现有的 SQLite 会话 ID 会选择另一份历史记录。
+在不区分大小写的存储系统上，`team-A` 和 `team-a` 这样的 ID 可能导致 `sessions_dir` 中的对话记录混在一起，或导致 `memories_dir` 中提取出的记忆被覆盖。对于新会话，可以为每个对话分配一个唯一且不含业务含义的 ID（例如小写 UUID），并在各轮中复用。更改现有的 SQLite 会话 ID 会切换到不同的会话历史。
 
-## 不同智能体的独立记忆布局 {#use-different-layouts-to-isolate-memory-for-different-agents}
+## 不同智能体之间的记忆隔离 {#use-different-layouts-to-isolate-memory-for-different-agents}
 
-阶段 2 会整合共享同一布局的多个对话中的经验，即使它们的记录彼此独立。要让不同智能体组之间的记忆相互隔离，请使用 `MemoryLayoutConfig`，为每个组的 `sessions_dir` 和 `memories_dir` 分别指定其专属的物理目录。请分别设置工作区权限，以控制哪些主体可以读取或写入这些文件。
+第 2 阶段会整合采用同一布局的各个对话中的经验，即使这些对话分别保存在不同的记录文件中。要将不同智能体组的记忆隔离开来，请使用 `MemoryLayoutConfig`，为每组的 `sessions_dir` 和 `memories_dir` 分别指定独立的物理目录。请单独设置工作区权限，以控制谁可以读取或写入这些文件。
 
 ```python
 from agents import SQLiteSession
@@ -179,4 +179,4 @@ gtm_session = SQLiteSession("gtm-q2-pipeline-review")
 engineering_session = SQLiteSession("eng-invoice-test-fix")
 ```
 
-这样可以防止 GTM 分析被整合到工程错误修复记忆中，反之亦然。
+这样，市场拓展分析就不会被整合到工程缺陷修复记忆中，反之亦然。

@@ -13,12 +13,15 @@ from uuid import uuid4
 import anyio
 import httpx2
 from a2a.types import (
+    AgentCapabilities,
     AgentCard,
+    AgentSkill,
     CancelTaskRequest,
     GetTaskRequest,
     Message,
     Part,
     Role,
+    SecurityRequirement,
     SendMessageConfiguration,
     SendMessageRequest,
     Task,
@@ -49,7 +52,17 @@ class _Failure(Exception):
 
 
 class A2AError(AgentsException):
-    """An exchange failed. An unknown outcome means a mutation may have taken effect."""
+    """An A2A exchange failed.
+
+    Attributes:
+        reason (str): Failure category. `request` indicates a size limit or a task that cannot
+            accept input. `authorization` indicates HTTP 401 or 403. `timeout` and `transport`
+            cover deadlines and other network failures. `protocol` indicates an invalid exchange.
+            `remote` indicates another HTTP error or a JSON-RPC error.
+        outcome_unknown (bool): True if a send or cancellation may have reached the service. Check
+            the task or reconcile with the service before retrying. A message ID alone does not
+            guarantee deduplication.
+    """
 
     def __init__(self, message: str, *, reason: _Reason, outcome_unknown: bool) -> None:
         super().__init__(message)
@@ -254,6 +267,17 @@ async def _closing(
         await resource.aclose()
 
 
+def _encode_rpc(method: str, request: Protobuf) -> tuple[str, bytes]:
+    rpc_id = uuid4().hex
+    body = json.dumps(
+        {"jsonrpc": "2.0", "method": method, "id": rpc_id, "params": MessageToDict(request)},
+        ensure_ascii=False,
+    ).encode()
+    if len(body) > _REQUEST_LIMIT:
+        raise _Failure("request", _REQUEST_TOO_LARGE)
+    return rpc_id, body
+
+
 class _Operation:
     """Keep delivery uncertainty local to one public call, including its preflight reads."""
 
@@ -347,19 +371,11 @@ class _Operation:
             self.client._validate(card)
         return card
 
-    async def rpc(self, method: str, request: Protobuf) -> dict[str, Any]:
-        rpc_id = uuid4().hex
-        body = json.dumps(
-            {"jsonrpc": "2.0", "method": method, "id": rpc_id, "params": MessageToDict(request)},
-            ensure_ascii=False,
-        ).encode()
-        del request  # A cancelled HTTP wait should not retain the protobuf as well as the body.
-        if len(body) > _REQUEST_LIMIT:
-            raise _Failure("request", _REQUEST_TOO_LARGE)
+    async def rpc(self, rpc_id: str, body: bytes, *, mutating: bool) -> dict[str, Any]:
         if self.client._card_url is not None:
             await self.discover()
         reply = await self._fetch(
-            self.client._url, body=body, client=self.client._http, mutating=method != "GetTask"
+            self.client._url, body=body, client=self.client._http, mutating=mutating
         )
         if reply.get("jsonrpc") != "2.0" or reply.get("id") != rpc_id:
             raise ValueError
@@ -374,7 +390,10 @@ class _Operation:
 
     async def read(self, task_id: str, context_id: str | None) -> Task:
         try:
-            result = await self.rpc("GetTask", GetTaskRequest(id=task_id, history_length=0))
+            result = await self.rpc(
+                *_encode_rpc("GetTask", GetTaskRequest(id=task_id, history_length=0)),
+                mutating=False,
+            )
             return _parse_task(result, task_id, context_id or "")
         finally:
             del task_id, context_id
@@ -383,13 +402,16 @@ class _Operation:
         try:
             if context_id is not None:
                 await self.read(request.id, context_id)
-            result = await self.rpc("CancelTask", request)
+            result = await self.rpc(*_encode_rpc("CancelTask", request), mutating=True)
             return _parse_task(result, request.id, context_id or "")
         finally:
             del request, context_id
 
     async def send(self, request: SendMessageRequest) -> Message | Task:
+        encoded = None
         try:
+            # Check the complete caller-supplied envelope before discovery or a task read.
+            encoded = _encode_rpc("SendMessage", request)
             if request.message.task_id:
                 task = await self.read(request.message.task_id, request.message.context_id)
                 if task.status.state != TaskState.TASK_STATE_INPUT_REQUIRED:
@@ -397,13 +419,14 @@ class _Operation:
                 context_id = task.context_id
                 if len(context_id) > _REQUEST_LIMIT:
                     raise _Failure("request", _REQUEST_TOO_LARGE)
-                if context_id:
+                if context_id and not request.message.context_id:
                     request.message.context_id = context_id
+                    encoded = _encode_rpc("SendMessage", request)
                 del task, context_id
-            result = await self.rpc("SendMessage", request)
+            result = await self.rpc(*encoded, mutating=True)
             sent = request.message
         finally:
-            del request
+            del request, encoded
         if ("task" in result) == ("message" in result):
             raise ValueError
         if "task" in result:
@@ -483,12 +506,18 @@ def _parse_response(data: object, message: Protobuf) -> None:
         elif isinstance(target, Protobuf):
             target.SetInParent()
             _parse_response(value, target)
-        elif isinstance(value, list):
-            for item in value:
-                _parse_response(item, target.add())
         else:
-            for key, item in value.items():
-                _parse_response(item, target[key])
+            # ParseDict can silently accept [] or "" as an empty card entry.
+            if isinstance(message, (AgentCard, AgentCapabilities, AgentSkill, SecurityRequirement)):
+                entries = value if isinstance(value, list) else value.values()
+                if any(not isinstance(item, dict) for item in entries):
+                    raise ValueError
+            if isinstance(value, list):
+                for item in value:
+                    _parse_response(item, target.add())
+            else:
+                for key, item in value.items():
+                    _parse_response(item, target[key])
 
 
 def _parse_task(data: dict[str, Any], task_id: str, context_id: str) -> Task:
@@ -510,11 +539,35 @@ def _parse_task(data: dict[str, Any], task_id: str, context_id: str) -> Task:
 
 
 class A2AClient:
-    """Use a fixed RPC URL with a card snapshot or a card refreshed before each RPC.
+    """Call one application-approved A2A 1.0 JSON-RPC endpoint.
 
-    Use separate caller-owned HTTP clients for RPCs and card retrieval, each
-    without retries or replaying authentication. The operation timeout overrides its defaults.
-    Local cancellation propagates without attempting to stop remote work.
+    Supply exactly one of `card` and `card_url`. The card must advertise the exact RPC URL with no
+    tenant or required extensions. Redirects and compressed responses are unsupported. The limits
+    are 64 KiB per serialized RPC request and 1 MiB per response, including cards.
+
+    Use dedicated HTTP clients without retries or authentication flows that replay requests. Close
+    any clients you supply after use. The SDK closes its own clients after each HTTP request. Local
+    cancellation propagates without stopping the remote task.
+
+    Args:
+        rpc_url: HTTPS endpoint without credentials, query, or fragment. HTTP is allowed for
+            `127.0.0.1` and `::1`.
+        card: Trusted Agent Card to validate and copy at construction. Create a new client to
+            refresh the snapshot.
+        card_url: Same-origin URL from which to fetch and validate the card before each RPC.
+        http_client: Caller-owned client for RPC requests, for example to supply authentication.
+        timeout: Positive finite timeout in seconds per public operation. For `send_message()`
+            and `continue_task()`, the timer starts after the client builds the local
+            `SendMessageRequest` and before JSON-RPC encoding. Discovery and preliminary task
+            reads share the same deadline. Defaults to 30 and overrides HTTP client timeouts.
+            On failure, cleanup can take up to one extra second per owned resource, capped per
+            resource by this timeout.
+        card_http_client: Separate caller-owned client for `card_url`. Card retrieval is anonymous
+            by default.
+
+    Raises:
+        httpx2.InvalidURL: The HTTP client cannot parse an endpoint URL.
+        ValueError: The configuration or supplied card fails SDK validation.
     """
 
     def __init__(
@@ -559,7 +612,15 @@ class A2AClient:
             )
 
     async def discover(self) -> AgentCard:
-        """Fetch and validate the current card or return a copy of the configured snapshot."""
+        """Inspect the configured service.
+
+        Returns:
+            The fetched and validated Agent Card. With a configured snapshot, this returns a
+            copy without network access.
+
+        Raises:
+            A2AError: Card retrieval or validation failed.
+        """
         operation = _Operation(self)
         return await operation.run(operation.discover())
 
@@ -572,7 +633,24 @@ class A2AClient:
         return_immediately: bool = False,
         accepted_output_modes: Sequence[str] = (),
     ) -> Message | Task:
-        """Start a request, optionally in a known conversation. The peer can reply directly."""
+        """Send a new user message with `SendMessage`.
+
+        Args:
+            content: Nonblank text or a nonempty sequence of A2A parts with content.
+            context_id: Existing conversation to continue with a new request. Omit for a new
+                conversation.
+            message_id: Caller-assigned message identifier. The client generates one when omitted.
+            return_immediately: Request an early reply instead of waiting for completion or
+                interruption.
+            accepted_output_modes: Media types the caller accepts, such as `["application/json"]`.
+
+        Returns:
+            A direct agent message or a task. Inspect the task status even when the RPC succeeds.
+
+        Raises:
+            ValueError: Local content, identifiers, or output mode arguments are invalid.
+            A2AError: The request exceeds the size limit or the exchange fails.
+        """
         operation = _Operation(self)
         call = operation.send(
             _request(content, message_id, context_id, return_immediately, accepted_output_modes)
@@ -589,7 +667,28 @@ class A2AClient:
         return_immediately: bool = False,
         accepted_output_modes: Sequence[str] = (),
     ) -> Message | Task:
-        """Answer an input request. The peer may change state after the preliminary check."""
+        """Answer an input request on an existing task.
+
+        The client checks for `INPUT_REQUIRED` with `GetTask` before sending `SendMessage`. The
+        task can change between calls. The client uses the task's context when available if you
+        omit it.
+
+        Args:
+            content: Text or A2A parts answering the request.
+            task_id: ID of the task waiting for input.
+            context_id: Expected conversation ID, checked against the remote task.
+            message_id: Identifier for this follow-up message. Generated when omitted.
+            return_immediately: Request an early response from the service.
+            accepted_output_modes: Media types accepted for the response to this message.
+
+        Returns:
+            A direct reply or the updated task, which can still require input.
+
+        Raises:
+            ValueError: The local message or identifiers are invalid.
+            A2AError: The task is not waiting for input, the request is too large, or an exchange
+                fails.
+        """
         operation = _Operation(self)
         call = operation.send(
             _request(
@@ -604,7 +703,19 @@ class A2AClient:
         return await operation.run(call)
 
     async def get_task(self, task_id: str, *, context_id: str | None = None) -> Task:
-        """Read once using the stored task ID and optionally check the conversation."""
+        """Read a task once with `GetTask` without requesting message history.
+
+        Args:
+            task_id: Task ID issued by this service.
+            context_id: Expected conversation ID, if known.
+
+        Returns:
+            The current task, including its status and available artifacts.
+
+        Raises:
+            ValueError: A supplied identifier is blank.
+            A2AError: The request exceeds the limit, the exchange fails, or the IDs do not match.
+        """
         try:
             _check_request_size(len(_identifier(task_id)))
             if context_id is not None:
@@ -617,12 +728,37 @@ class A2AClient:
         return await operation.run(call)
 
     async def refresh_task(self, task: Task) -> Task:
-        """Read a task from this peer again, checking its context when available."""
+        """Fetch an updated copy of a task with `GetTask`.
+
+        Args:
+            task: Task returned by this service. Its ID and any known context ID must match the
+                reply.
+
+        Returns:
+            The latest task from the service. The original object stays unchanged.
+
+        Raises:
+            ValueError: A task identifier is invalid.
+            A2AError: The read fails or the response does not match the task.
+        """
         _check_request_size(len(_identifier(task.id)))
         return await self.get_task(task.id, context_id=task.context_id or None)
 
     async def cancel_task(self, task_id: str, *, context_id: str | None = None) -> Task:
-        """Check a supplied context first. Inspect the returned state to confirm cancellation."""
+        """Ask the peer to stop work with `CancelTask`.
+
+        Args:
+            task_id: Task to cancel on this service.
+            context_id: Expected conversation ID. Supplying this adds a `GetTask` check before
+                cancellation.
+
+        Returns:
+            The task returned by the service. Check the status to confirm cancellation.
+
+        Raises:
+            ValueError: A supplied identifier is blank.
+            A2AError: The request exceeds the limit, an exchange fails, or the IDs do not match.
+        """
         _check_request_size(len(_identifier(task_id)))
         operation = _Operation(self)
         call = operation.cancel(

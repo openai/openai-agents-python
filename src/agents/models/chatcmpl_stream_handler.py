@@ -1381,7 +1381,7 @@ class ChatCmplStreamHandler:
         return ResponseUsage(
             input_tokens=usage.prompt_tokens or 0,
             output_tokens=usage.completion_tokens or 0,
-            total_tokens=usage.total_tokens or 0,
+            total_tokens=ChatCmplHelpers.get_total_tokens(usage),
             output_tokens_details=OutputTokensDetails(
                 reasoning_tokens=usage.completion_tokens_details.reasoning_tokens
                 if usage.completion_tokens_details

@@ -58,6 +58,18 @@ async def await_session_mutation(awaitable: Awaitable[_T]) -> _T:
 _await_mutation = await_session_mutation
 
 
+@dataclass
+class _CompactionTail:
+    """Carry a branch tail through adapters and the SQLite worker thread."""
+
+    # Zero denotes an empty branch. None means ownership could not be verified.
+    row_id: int | None = None
+    usage_target: object | None = None
+
+
+_compaction_tail: ContextVar[_CompactionTail | None] = ContextVar("compaction_tail", default=None)
+
+
 @dataclass(frozen=True)
 class _CompactionSnapshot:
     """Bounded logical history with a backend-owned atomic suffix replacement."""
@@ -65,6 +77,9 @@ class _CompactionSnapshot:
     items: list[TResponseInputItem]
     complete: bool
     replace_suffix: Callable[[int, list[TResponseInputItem]], Awaitable[bool]]
+    # A retained user turn can own subsequent appends after successful replacement.
+    replacement_tail: _CompactionTail | None = None
+    tail_id: int | None = None
 
 
 @runtime_checkable

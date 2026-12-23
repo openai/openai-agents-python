@@ -119,7 +119,7 @@ class VoicePipeline:
         )
 
     @contextmanager
-    def _trace_context(self) -> Iterator[None]:
+    def _trace_context(self, output: StreamedAudioResult) -> Iterator[None]:
         if self.config.tracing_disabled:
             # Let the configured provider mask both inherited contexts in the producer task.
             provider = get_trace_provider()
@@ -143,7 +143,12 @@ class VoicePipeline:
             tracing=self.config.tracing,
             disabled=False,
         ):
-            yield
+            try:
+                yield
+            except Exception:
+                # Sibling synthesis can finish while the producer closes the transcription session.
+                output._finish_failed_turn()
+                raise
 
     def _create_result(self) -> StreamedAudioResult:
         output = StreamedAudioResult(self._get_tts_model(), self.config.tts_settings, self.config)
@@ -159,7 +164,7 @@ class VoicePipeline:
 
         async def stream_events():
             # Keep the trace scope active for the entire async processing lifecycle.
-            with self._trace_context():
+            with self._trace_context(output):
                 try:
                     input_text = await self._process_audio_input(audio_input)
                     async for text_event in self.workflow.run(input_text):
@@ -182,7 +187,7 @@ class VoicePipeline:
 
         async def process_turns():
             # Keep the trace scope active for the full streamed session.
-            with self._trace_context():
+            with self._trace_context(output):
                 transcription_session = None
                 try:
                     primary_exception: BaseException | None = None
