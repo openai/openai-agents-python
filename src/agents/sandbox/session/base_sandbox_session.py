@@ -225,6 +225,8 @@ class BaseSandboxSession(abc.ABC):
     # Snapshot of serialized workspace readiness after backend startup/reconnect.
     # Providers may set this to True during start only after a preserved-backend probe succeeds.
     _start_workspace_root_ready: bool | None = None
+    # Cleanup can call stop() after a failed start, even on a previously ready session.
+    _workspace_incomplete: bool = False
     _max_manifest_entry_concurrency: int | None = DEFAULT_MAX_MANIFEST_ENTRY_CONCURRENCY
     _max_local_dir_file_concurrency: int | None = DEFAULT_MAX_LOCAL_DIR_FILE_CONCURRENCY
     _archive_limits: SandboxArchiveLimits | None = None
@@ -238,6 +240,7 @@ class BaseSandboxSession(abc.ABC):
     async def start(self) -> None:
         from .._mount_security import validate_manifest_mount_credential_boundaries
 
+        self._workspace_incomplete = True
         validate_manifest_mount_credential_boundaries(
             self.state.manifest,
             provider_backend_id=self.state.type,
@@ -249,6 +252,7 @@ class BaseSandboxSession(abc.ABC):
             await self._prepare_backend_workspace()
             await self._ensure_runtime_helpers()
             await self._start_workspace()
+            self._workspace_incomplete = False
         except Exception as e:
             await self._after_start_failed()
             wrapped = self._wrap_start_error(e)
@@ -337,6 +341,7 @@ class BaseSandboxSession(abc.ABC):
             if can_reuse_workspace:
                 # The preserved workspace already matches the snapshot, so only rebuild ephemeral
                 # manifest state that intentionally was not persisted.
+                self._workspace_incomplete = False
                 await self._reapply_ephemeral_manifest_on_resume()
             else:
                 # Fresh workspaces and drifted preserved workspaces both need the durable snapshot
@@ -345,6 +350,7 @@ class BaseSandboxSession(abc.ABC):
         elif self._can_reuse_preserved_workspace_on_resume():
             # There is no durable snapshot to restore, but a reconnected backend may still need
             # ephemeral mounts/files refreshed without reapplying the full manifest.
+            self._workspace_incomplete = False
             await self._reapply_ephemeral_manifest_on_resume()
         else:
             # A fresh backend without a restorable snapshot needs the full manifest materialized.
@@ -410,7 +416,7 @@ class BaseSandboxSession(abc.ABC):
             try:
                 # Providers can detach the entire process table before awaiting the first job.
                 await _run_cleanup(phase, self._before_stop)
-                if owner is None or not owner.cancelled:
+                if not self._workspace_incomplete and (owner is None or not owner.cancelled):
                     await self._persist_snapshot()
             except Exception as e:
                 wrapped = self._wrap_stop_error(e)
