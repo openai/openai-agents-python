@@ -1533,7 +1533,8 @@ class TestUnixLocalPty:
                 first.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await first
-            assert os.write(peer, b"response") == 8
+            written = os.write(peer, b"response")
+            assert written == 8
             await asyncio.wait_for(entry.output_notify.wait(), timeout=5)
             received = bytearray()
 
