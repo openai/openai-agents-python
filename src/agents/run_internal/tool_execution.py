@@ -112,7 +112,7 @@ from ..tool_guardrails import (
     ToolOutputGuardrailResult,
 )
 from ..tracing import Span, SpanError, function_span, get_current_trace, guardrail_span
-from ..tracing.provider import _function_tool_id_callback
+from ..tracing.provider import _function_tool_id_callback, _notify_local_tool_start
 from ..util import _coro, _error_tracing
 from ..util._approvals import evaluate_function_tool_approval
 from ..util._asyncio_tasks import _consume_future_exception, gather_with_cancel
@@ -1266,6 +1266,7 @@ async def run_tool_start_hooks(
     )
     # Check before a native tool can convert a rejection into an execution error.
     _raise_if_stopped()
+    _notify_local_tool_start()
 
 
 async def resolve_approval_status(

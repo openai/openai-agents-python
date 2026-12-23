@@ -386,6 +386,31 @@ class Usage:
             self.request_usage_entries.append(request_usage)
 
 
+def _usage_for_processor(usage: Usage) -> Usage:
+    """Copy only SDK counters, preserving the response's exact request breakdown."""
+    snapshot = Usage()
+    # add() would also synthesize missing entries or copy provider-specific fields.
+    snapshot._add_totals(usage)
+    for entry in usage.request_usage_entries:
+        details = entry.input_tokens_details
+        snapshot.request_usage_entries.append(
+            RequestUsage(
+                input_tokens=entry.input_tokens,
+                output_tokens=entry.output_tokens,
+                total_tokens=entry.total_tokens,
+                input_tokens_details=_make_input_tokens_details(
+                    cached_tokens=_cached_tokens(details),
+                    cache_write_tokens=_cache_write_tokens(details),
+                    cache_write_tokens_details=_combine_cache_write_details(details, None),
+                ),
+                output_tokens_details=OutputTokensDetails(
+                    reasoning_tokens=_reasoning_tokens(entry.output_tokens_details)
+                ),
+            )
+        )
+    return snapshot
+
+
 # Child tasks inherit the active invocations, but never their siblings' scopes.
 _span_usage_scopes: ContextVar[tuple[WeakValueDictionary[int, Usage], ...]] = ContextVar(
     "span_usage_scopes", default=()

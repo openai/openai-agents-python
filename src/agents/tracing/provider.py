@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import logging
 import os
 import threading
@@ -7,6 +9,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime, timezone
 from functools import partial
 from inspect import Parameter, signature
@@ -14,10 +17,11 @@ from typing import Any, cast
 
 from .. import _debug
 from ..logger import log_model_and_tool_action_error, logger
+from ..usage import Usage, _usage_for_processor
 from .config import TracingConfig
 from .processor_interface import TracingProcessor
 from .scope import Scope
-from .span_data import FunctionSpanData
+from .span_data import AgentSpanData, FunctionSpanData
 from .spans import NoOpSpan, Span, SpanImpl, TSpanData
 from .traces import NoOpTrace, Trace, TraceImpl
 
@@ -105,6 +109,7 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
     def __init__(self):
         # Using a tuple to avoid race conditions when iterating over processors
         self._processors: tuple[TracingProcessor, ...] = ()
+        self._runner_callbacks_disabled = False
         self._lock = threading.Lock()
 
     def add_tracing_processor(self, tracing_processor: TracingProcessor):
@@ -263,6 +268,72 @@ def _function_tool_id_callback(span: Span[FunctionSpanData]) -> Callable[[str], 
                 logger.error("Error in trace processor during on_function_tool_call_id")
 
     return notify
+
+
+# The agent span that the runner started for the current agent. Manual agent_span()
+# calls never set it, so the agent-level callbacks below skip them.
+_runner_agent_span: contextvars.ContextVar[Span[AgentSpanData] | None] = contextvars.ContextVar(
+    "openai_agents_runner_agent_span", default=None
+)
+
+
+def _notify_agent_processors(
+    span: Span[AgentSpanData] | None, method_name: str, usage: Usage | None = None
+) -> None:
+    if (
+        span is None
+        or not isinstance(span, SpanImpl)
+        or span.ended_at is not None
+        or not isinstance(span._processor, SynchronousMultiTracingProcessor)
+    ):
+        return
+    base = getattr(TracingProcessor, method_name)
+    for processor in span._processor._processors:
+        if span._processor._runner_callbacks_disabled:
+            return
+        try:
+            cls = type(processor)
+            if issubclass(cls, TracingProcessor) and getattr(cls, method_name) is not base:
+                callback = getattr(processor, method_name)
+                if usage is None:
+                    callback(span)
+                else:
+                    callback(span, _usage_for_processor(usage))
+        except (Exception, asyncio.CancelledError):
+            # This synchronous callback can observe a cancelled export. Runner
+            # cancellation is still delivered at the runner's own awaits.
+            with suppress(Exception, asyncio.CancelledError):
+                logger.error("Error in trace processor during %s", method_name)
+
+
+def _start_runner_agent_span(span: Span[AgentSpanData]) -> contextvars.Token[Any]:
+    """Mark `span` as the runner's agent span and send `on_agent_run_start`."""
+    token = _runner_agent_span.set(span)
+    _notify_agent_processors(span, "on_agent_run_start")
+    return token
+
+
+def _reset_runner_agent_span(token: contextvars.Token[Any] | None) -> None:
+    if token is None:
+        return
+    try:
+        _runner_agent_span.reset(token)
+    except ValueError:
+        # The token came from another context, for example after a streamed run
+        # moved between tasks. Clear the value instead.
+        _runner_agent_span.set(None)
+
+
+def _notify_model_call_start() -> None:
+    _notify_agent_processors(_runner_agent_span.get(), "on_model_call_start")
+
+
+def _notify_model_call_end(usage: Usage) -> None:
+    _notify_agent_processors(_runner_agent_span.get(), "on_model_call_end", usage)
+
+
+def _notify_local_tool_start() -> None:
+    _notify_agent_processors(_runner_agent_span.get(), "on_local_tool_start")
 
 
 class TraceProvider(ABC):
@@ -442,6 +513,8 @@ class DefaultTraceProvider(TraceProvider):
             self._disabled = bool(self._env_disabled)
         else:
             self._disabled = self._manual_disabled
+        # Active spans still finish normally, but stop sending new runner events.
+        self._multi_processor._runner_callbacks_disabled = self._disabled
 
     def time_iso(self) -> str:
         """Return the current time in ISO 8601 format."""
