@@ -40,12 +40,17 @@ class Plugin:
 
     revision: str | None = field(default=None, repr=False)
 
+    # Keep the manifest identity when an application filters a package with dataclasses.replace().
+    _declared_name: str | None = field(default=None, repr=False, compare=False)
+
     @property
     def sha256(self) -> str:
         """Digest the effective skill catalog independently of archive compression and clients."""
-        rows = sorted(
-            (s.name, s.description, s.sha256 or "", s._binding or "") for s in self.skills
-        )
+        return self._digest(self.skills)
+
+    @staticmethod
+    def _digest(skills: tuple[Skill, ...]) -> str:
+        rows = sorted((s.name, s.description, s.sha256 or "", s._binding or "") for s in skills)
         return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
 
     def __post_init__(self) -> None:
@@ -125,10 +130,9 @@ class Plugin:
             data, marker="plugin.json", subpath=subpath, expected_sha256=expected_sha256
         )
         skipped: list[str] = []
-        name = plugin_manifest.manifest_name(files["plugin.json"], skipped=skipped)
-        supplier = skill_resources.fingerprint("plugin", name, origin, subpath)
-        if alias is not None:
-            name = alias
+        declared = plugin_manifest.manifest_name(files["plugin.json"], skipped=skipped)
+        supplier = skill_resources.fingerprint("plugin", declared, origin, subpath)
+        name = alias if alias is not None else declared
         entries = {key.partition("/")[0] for key in files}
         skills = plugin_manifest.load_archive_skills(
             files,
@@ -147,6 +151,7 @@ class Plugin:
             skipped.append("Executable hooks are unsupported.")
         return cls(
             name,
+            _declared_name=declared,
             skills=tuple(replace(s, _policy=policy) for s in skills),
             servers=bound,
             skipped=tuple(skipped),
@@ -192,6 +197,7 @@ class Plugin:
             skipped.append("Executable hooks are unsupported.")
         return cls(
             name,
+            _declared_name=declared,
             skills=tuple(replace(s, _policy=policy) for s in skills),
             servers=bound,
             skipped=tuple(skipped),

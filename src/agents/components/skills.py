@@ -9,9 +9,7 @@ from typing import Literal
 from ..exceptions import UserError
 from .internal import contributions
 from .internal.skill_binding import SkillBinding, bind_skills
-from .plugin import Plugin
 from .script_runtime import ScriptRuntime
-from .skill import Skill
 
 __all__ = ["Skills"]
 
@@ -53,16 +51,14 @@ class Skills(contributions.AgentComponent):
 
     def bind(
         self,
-        skills: Sequence[Skill],
+        registrations: Sequence[contributions.SkillRegistration],
         *,
-        plugins: Sequence[Plugin] = (),
         allow_runtime: bool = True,
         allow_local: bool = False,
     ) -> SkillBinding:
         return bind_skills(
-            skills,
+            registrations,
             settings=self,
-            plugins=plugins,
             allow_runtime=allow_runtime,
             allow_local=allow_local,
         )

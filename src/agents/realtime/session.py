@@ -755,7 +755,7 @@ class RealtimeSession(RealtimeModelListener):
                     self._latest_output_response_generation
                     or agent_snapshot._component_plan.skills
                     or agent_snapshot.mcp_servers
-                    or agent_snapshot.plugins
+                    or agent_snapshot._component_plan.plugins.count
                 )
                 if require_turn and event.response_id != response_id:
                     stale = True

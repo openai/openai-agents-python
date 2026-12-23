@@ -298,18 +298,8 @@ class AgentBase(Generic[TContext]):
         if binding := self._component_plan.skills:
             binding.check_access()
 
-    def _all_skills(self) -> tuple[Skill, ...]:
-        return (*self.skills, *(skill for plugin in self.plugins for skill in plugin.skills))
-
     def _all_mcp_servers(self) -> list[MCPServer]:
-        if not self.plugins:
-            return self.mcp_servers
-        servers = list(self.mcp_servers)
-        for plugin in self.plugins:
-            for server in plugin.servers:
-                if not any(server is current for current in servers):
-                    servers.append(server)
-        return servers
+        return self._component_plan.mcp_servers(self.mcp_servers)
 
     def __post_init__(self) -> None:
         components = (
@@ -318,7 +308,7 @@ class AgentBase(Generic[TContext]):
             else ()
         )
         self._component_plan: ComponentPlan = resolve_components(
-            skills=self._all_skills(),
+            skills=self.skills,
             components=components,
             plugins=self.plugins,
             allow_runtime=isinstance(self, Agent),

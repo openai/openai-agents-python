@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from ..._tool_identity import (
     get_function_tool_lookup_key_for_tool,
@@ -14,8 +14,12 @@ from ...exceptions import UserError
 from ...tool import FunctionTool, Tool
 from ...tracing import custom_span
 from ..tool_audit import ToolEvent
+from .contributions import PluginOutputs, SkillRegistration
 from .skill_binding import SkillBinding
 from .skill_tracing import record_selection
+
+if TYPE_CHECKING:
+    from ...mcp import MCPServer
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -24,17 +28,28 @@ class ComponentPlan:
     observers: tuple[Callable[[ToolEvent], None], ...]
 
     selection: tuple[str, str] | None
-    plugin_count: int
+    registrations: tuple[SkillRegistration, ...]
+    plugins: PluginOutputs
 
     # A sandbox adapter owns these session-bound tools, including the explicit empty selection.
     sandbox_tools: tuple[Tool, ...] | None = None
+
+    def mcp_servers(self, direct: list[MCPServer]) -> list[MCPServer]:
+        # Public start hooks may change direct clients after the agent was constructed.
+        if not self.plugins.bindings:
+            return direct
+        servers = list(direct)
+        for binding in self.plugins.bindings:
+            if not any(binding.client is server for server in servers):
+                servers.append(binding.client)
+        return servers
 
     def trace_resolution(self) -> None:
         """Record a sanitized summary once per agent span, even if no tool runs."""
         if not self.skills or not self.skills.diagnostics:
             return
         data: dict[str, object] = {
-            "plugins": self.plugin_count,
+            "plugins": self.plugins.count,
             "observers": len(self.observers),
         }
         if self.selection:

@@ -487,7 +487,10 @@ def _agent_identity_signature(agent: Agent[Any]) -> str:
             signature["selected_skills"] = [s._pin for s in binding.selected]
         signature["skill_tools"] = sorted(tool.name for tool in binding.tools)
         # Only the ordinal derived from this ordering is persisted, never the skill snapshot.
-        signature["skills"] = sorted((s.source, s.name, s._pin) for s in agent._all_skills())
+        signature["skills"] = sorted(
+            (entry.skill.source, entry.skill.name, entry.skill._pin)
+            for entry in agent._component_plan.registrations
+        )
 
     default_manifest = getattr(agent, "default_manifest", None)
     if default_manifest is not None:
@@ -577,7 +580,9 @@ def _unresolved_component_owner(
         if agent is not current and current.name in (key, agent.name)
     )
     return any(
-        agent.plugins or agent._component_plan.skills or agent._component_plan.observers
+        agent._component_plan.plugins.count
+        or agent._component_plan.skills
+        or agent._component_plan.observers
         for candidate in candidates
         for agent in _iter_agent_graph(candidate)
     )

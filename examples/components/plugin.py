@@ -30,6 +30,9 @@ async def main() -> None:
     returns = Plugin.from_directory(ASSETS / "plugins/returns")
     if returns.skipped:
         raise ValueError(returns.skipped)
+    # A missing file has no skipped entry. Check what this workflow actually needs.
+    if not {"policy", "status"}.issubset(skill.name for skill in returns.skills):
+        raise ValueError("The returns plugin must provide policy and status.")
     desk = Agent(name="Returns", plugins=[returns])
 
     with trace("Compare a plugin with and without a direct skill"):

@@ -20,8 +20,8 @@ from .skill_loading import check_access, read_skill_body
 from .skill_selection import current_selections
 
 if TYPE_CHECKING:
-    from ..plugin import Plugin
     from ..skills import Skills
+    from .contributions import SkillRegistration
     from .skill_scripts import ScriptBinding
 
 
@@ -103,28 +103,28 @@ def _readable(skill: Skill) -> bool:
 
 
 def bind_skills(
-    skills: Sequence[Skill],
+    registrations: Sequence[SkillRegistration],
     *,
     settings: Skills,
-    plugins: Sequence[Plugin],
     allow_runtime: bool,
     allow_local: bool,
 ) -> SkillBinding:
     """Bind the listing, explicit choices and readers to the same snapshot."""
     compact = settings.catalog == "compact"
-    counts = Counter(skill.name for skill in skills)
-    aliases: dict[str, Skill] = {}
-    for skill in skills:
+    counts = Counter(entry.skill.name for entry in registrations)
+    aliases: dict[str, SkillRegistration] = {}
+    for entry in registrations:
+        skill = entry.skill
         qualified = f"{skill.source}:{skill.name}"
         if qualified in aliases:
             raise UserError(
                 "Duplicate skill identity. Set distinct source labels for same-name skills."
             )
-        aliases[qualified] = skill
+        aliases[qualified] = entry
         if counts[skill.name] == 1:
-            aliases[skill.name] = skill
+            aliases[skill.name] = entry
 
-    selected: list[Skill] = []
+    selected: list[SkillRegistration] = []
     for name in settings.selected_skills:
         if name not in aliases:
             raise UserError("Unknown or ambiguous selected skill. Use a qualified source:name.")
@@ -132,10 +132,13 @@ def bind_skills(
             selected.append(aliases[name])
 
     ambiguous = frozenset(name for name, count in counts.items() if count > 1)
-    catalog = {
-        _catalog_name(s, ambiguous): s for s in skills if not s.manual_only and s not in selected
+    available = {
+        _catalog_name(entry.skill, ambiguous): entry
+        for entry in registrations
+        if not entry.skill.manual_only and entry not in selected
     }
-    active = [*catalog.values(), *selected]
+    active = [*available.values(), *selected]
+    catalog = {name: entry.skill for name, entry in available.items()}
     instructions, listing = render_catalog(catalog, compact=compact) if catalog else ("", "")
 
     @function_tool
@@ -171,12 +174,11 @@ def bind_skills(
 
     from .skill_scripts import ScriptBinding, bind_script_tool
 
-    # A plugin grant belongs to that import, including any alias applied to its skills.
-    packaged = {id(s) for plugin in plugins for s in plugin.skills}
     packages: dict[str, Skill] = {}
     scripts: list[ScriptBinding] = []
     pins: dict[str, str] = {}
-    for skill in active:
+    for entry in active:
+        skill = entry.skill
         name = _catalog_name(skill, ambiguous)
         policy = skill._policy
         readable = (
@@ -184,7 +186,7 @@ def bind_skills(
         )
         if readable and _readable(skill):
             packages[name] = skill
-            pins[name] = skill._pin
+            pins[name] = entry.selection_pin(skill._pin)
 
         enabled = settings.allow_scripts if policy.allow_scripts is None else policy.allow_scripts
         if not allow_runtime or not enabled:
@@ -192,15 +194,14 @@ def bind_skills(
         runtime = (
             policy.script_runtime if policy.script_runtime is not None else settings.script_runtime
         )
-        source = "plugin" if id(skill) in packaged else "skill"
-        if runtime is None and allow_local and policy.local == source:
+        if runtime is None and allow_local and entry.allows_local:
             from .local_scripts import local_runtime
 
             runtime = local_runtime()
         if runtime is not None and runtime.paths(skill):
             script = ScriptBinding(skill, runtime, name)
             scripts.append(script)
-            pins[name] = script.script_id
+            pins[name] = entry.selection_pin(script.script_id)
 
     def is_selected(name: str) -> bool:
         return name not in catalog or current_selections().names.get(name) == pins[name]
@@ -239,8 +240,8 @@ def bind_skills(
         tools=tuple(tools),
         ambiguous_names=ambiguous,
         names=frozenset(counts) | frozenset(catalog),
-        deferred=tuple(s for s in active if s._binding),
-        selected=tuple(selected),
+        deferred=tuple(entry.skill for entry in active if entry.skill._binding),
+        selected=tuple(entry.skill for entry in selected),
         diagnostics=settings.diagnostics,
         scripts=tuple(scripts),
         script_tool=script_tool,

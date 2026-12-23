@@ -4780,12 +4780,15 @@ def _skill_pin(
             UserError,
         )
     # Opaque bindings distinguish tenants without serializing principals or fetch functions.
-    snapshots = sorted((key, s._pin) for key, agent in agents.items() for s in agent._all_skills())
-    packages = sorted(
-        (key, plugin.name, plugin.revision, plugin.sha256)
+    snapshots = sorted(
+        (key, entry.skill._pin)
         for key, agent in agents.items()
-        for plugin in agent.plugins
-        if plugin.revision
+        for entry in agent._component_plan.registrations
+    )
+    packages = sorted(
+        (key, *revision)
+        for key, agent in agents.items()
+        for revision in agent._component_plan.plugins.revisions
     )
     if not snapshots and not packages:
         return None
