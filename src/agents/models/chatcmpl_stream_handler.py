@@ -90,6 +90,18 @@ class StreamingState:
     # Store provider data for all output items
     provider_data: dict[str, Any] = field(default_factory=dict)
     has_warned_unsupported_choice: bool = False
+    reported_model: str | None = None
+
+    async def track_response_model(
+        self, stream: AsyncIterator[ChatCompletionChunk]
+    ) -> AsyncIterator[ChatCompletionChunk]:
+        """Capture the first model ID before buffering can discard the chunk that carries it."""
+        async for chunk in stream:
+            if self.reported_model is None:
+                model = getattr(chunk, "model", None)
+                if isinstance(model, str) and model.strip():
+                    self.reported_model = model
+            yield chunk
 
     def accumulate_thinking_block(self, block: dict[str, Any]) -> bool:
         """Fold one streamed thinking delta into the ordered block sequence.
@@ -611,6 +623,7 @@ class ChatCmplStreamHandler:
         raise_on_length_truncation: bool = False,
         require_finish_reason: bool = False,
         recognize_extended_content_filter: bool = False,
+        buffer_streamed_tool_calls: bool = False,
     ) -> AsyncIterator[TResponseStreamEvent]:
         """
         Handle a streaming chat completion response and yield response events.
@@ -630,10 +643,14 @@ class ChatCmplStreamHandler:
             require_finish_reason: Whether choice zero must have a provider finish reason
                 before completion. Enabled for the official OpenAI endpoint only.
             recognize_extended_content_filter: Also recognize colon-suffixed content-filter reasons.
+            buffer_streamed_tool_calls: Wait for complete tool calls before emitting them.
         """
         usage: CompletionUsage | None = None
         raw_usage: dict[str, Any] | None = None
         state = StreamingState()
+        chunks = state.track_response_model(stream)
+        if buffer_streamed_tool_calls:
+            chunks = cls.buffer_tool_call_stream(chunks)
         output_layout = _StreamOutputLayout()
         sequence_number = SequenceNumber()
         # Some providers (e.g. Anthropic on Amazon Bedrock via LiteLLM) signal a
@@ -646,7 +663,7 @@ class ChatCmplStreamHandler:
         content_filter_refusal: str | None = None
         saw_length = False
         saw_finish_reason = False
-        async for chunk in stream:
+        async for chunk in chunks:
             if not state.started:
                 state.started = True
                 yield ResponseCreatedEvent(
@@ -1356,6 +1373,7 @@ class ChatCmplStreamHandler:
         outputs.extend(output_layout.function_calls_after_message(state))
 
         final_response = response.model_copy()
+        final_response.model = state.reported_model or response.model
         final_response.output = outputs
 
         final_response.usage = cls._build_response_usage(usage)
