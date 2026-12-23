@@ -5957,7 +5957,7 @@
 <p>The <code>tool_use_behavior</code> parameter in the <code>Agent</code> configuration controls how tool outputs are handled:</p>
 <ul>
 <li><code>"run_llm_again"</code>: The default. Tools are run, and the LLM processes the results to produce a final response.</li>
-<li><code>"stop_on_first_tool"</code>: The output of the first tool call is used as the final response, without further LLM processing.</li>
+<li><code>"stop_on_first_tool"</code>: The runner uses the first function tool's output as the final response. If the same model response also requests a <a href="../handoffs/">handoff</a>, the runner handles the handoff after the tool runs and before deciding whether to end the run. A successful handoff lets the receiving agent continue the run, even after a pause for <a href="../results/#add-input-before-resuming">tool approval</a>.</li>
 </ul>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>

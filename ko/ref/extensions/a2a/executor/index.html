@@ -1937,7 +1937,8 @@
 <p>Use one executor per task ID namespace. Route active cancellations to the same worker and event
 loop. Clients can see cancellation before cleanup finishes. A terminal status cannot undo prior
 tool effects. The application owns authorization, prepared resources, and durable checkpoints.
-Process one follow-up at a time per task. Check task liveness when claiming a decision.</p>
+Process one follow-up at a time per task. Check task liveness when claiming a decision.
+This executor can resume approval interruptions. A model checkpoint fails the task.</p>
 <p>The input mapper, preparation callback, and output mapper can be synchronous or asynchronous.
 Use <code>with_publisher</code> for explicit A2A updates. Runner event streaming is unsupported.</p>
 
