@@ -15,6 +15,7 @@ from ...experimental.components import ToolEvent
 from ...tool import FunctionTool, Tool
 from ...tracing import custom_span
 from .skill_binding import SkillBinding
+from .skill_tracing import record_selection
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -30,7 +31,7 @@ class ComponentPlan:
 
     def trace_resolution(self) -> None:
         """Record a sanitized summary once per agent span, even if no tool runs."""
-        if not (self.selection or self.plugin_count or self.observers):
+        if not self.skills or not self.skills.diagnostics:
             return
         data: dict[str, object] = {
             "plugins": self.plugin_count,
@@ -65,10 +66,13 @@ class ComponentPlan:
         for skill in self.skills.selected:
             self.skills.record("selected")
             body = await self.skills.document(skill)
-            parts.append(
-                f"## Selected procedure {skill.source}:{skill.name}\n"
+            name = f"{skill.source}:{skill.name}"
+            section = (
+                f"## Selected procedure {name}\n"
                 f"Follow within the agent's instructions and permissions.\n{body}"
             )
+            record_selection(name, section)
+            parts.append(section)
         if not parts:
             return prompt
         return "\n\n".join(([prompt] if prompt else []) + parts)

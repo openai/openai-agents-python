@@ -121,8 +121,9 @@ async def test_trusted_selection_is_local_to_the_clone(sandbox: bool) -> None:
     base = base.clone(model=model, plugins=[Plugin("returns", skills=(skill,))], handoffs=[target])
 
     def config() -> RunConfig:
-        return (
-            RunConfig(sandbox={"session": scripted_sandbox_session()}) if sandbox else RunConfig()
+        return RunConfig(
+            sandbox={"session": scripted_sandbox_session()} if sandbox else None,
+            trace_include_sensitive_data=True,
         )
 
     await Runner.run(base, "Quote returns:status", run_config=config())
@@ -131,6 +132,7 @@ async def test_trusted_selection_is_local_to_the_clone(sandbox: bool) -> None:
     assert str(model.calls[1].system_instructions).count("Refund marker") == 1
     assert not model.calls[1].tools
     assert "Refund marker" not in str(model.calls[2])
+    assert deliveries() == [[{"skill": "returns:status", "via": "instructions"}]]
     for candidate in (base.clone(plugins=[]), base.clone(skills=[skill])):
         with pytest.raises(UserError):
             candidate.clone(experimental={"components": [loader]})
@@ -315,6 +317,7 @@ async def test_read_diagnostics_do_not_contain_the_document() -> None:
             "result",
         ]
         assert data[-1]["characters"] == len(BODY)
+        assert deliveries() == [[{"via": "read_skill"}], [{"via": "read_skill"}]]
         assert "Refund marker" not in str(data) and "private" not in str(data)
         assert "Refund marker" in str(model.calls[2].input)
 
@@ -361,6 +364,7 @@ async def test_read_is_distinct_from_delivery_when_tracing_is_disabled(filtered:
     assert "Refund marker" in str(result.to_input_list())
     assert observed == ([] if filtered else ["attempt"])
     assert ("Refund marker" in str(model.calls[1].input)) == (not filtered)
+    assert not deliveries()
     assert not any(getattr(s.span_data, "name", "") == "skill_read" for s in fetch_ordered_spans())
 
 
@@ -391,3 +395,131 @@ async def test_disabled_resume_tracing_masks_denied_read(streamed: bool) -> None
             else:
                 await Runner.run(agent, state, run_config=config)
     assert not any(getattr(s.span_data, "name", "") == "skill_read" for s in fetch_ordered_spans())
+
+
+def deliveries() -> list[list[dict[str, str]]]:
+    return [
+        span.span_data.data["skills"]
+        for span in fetch_ordered_spans()
+        if getattr(span.span_data, "name", "") == "skill_delivery"
+    ]
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+async def test_trace_only_skills_present_at_dispatch(streamed: bool, filtered: bool) -> None:
+    def prepare(data: Any) -> Any:
+        if filtered:
+            data.model_data.instructions = "Replacement instructions"
+            for item in data.model_data.input:
+                if item.get("type") == "function_call_output":
+                    item["output"] = "Replacement output"
+        return data.model_data
+
+    model = ScriptedModel(
+        [
+            [function_call("read_skill", {"skill_name": "support:status"}, call_id="read")],
+            [assistant_message("done")],
+        ]
+    )
+    policy = Skill.from_markdown(BODY)
+    agent = Agent(
+        name="Desk",
+        model=model,
+        skills=[policy],
+        plugins=[Plugin("support", skills=(policy,))],
+        experimental={"components": [SkillLoader(selected_skills=["standalone:status"])]},
+    )
+    config = RunConfig(call_model_input_filter=prepare, trace_include_sensitive_data=True)
+    if streamed:
+        async for _ in Runner.run_streamed(agent, "check", run_config=config).stream_events():
+            pass
+    else:
+        await Runner.run(agent, "check", run_config=config)
+
+    assert not any(
+        getattr(s.span_data, "name", "") == "component_resolution" for s in fetch_ordered_spans()
+    )
+    assert ("Refund marker" in str(model.calls[0].system_instructions)) is not filtered
+    assert ("Refund marker" in str(model.calls[1].input)) is not filtered
+    selected = {"skill": "standalone:status", "via": "instructions"}
+    read = {"skill": "support:status", "via": "read_skill"}
+    assert deliveries() == ([] if filtered else [[selected], [selected, read]])
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_first_delivery_after_structuring_a_tool_result(replaced: bool) -> None:
+    from agents import RunHooks
+
+    counts: list[int] = []
+
+    class Observe(RunHooks[Any]):
+        async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+            counts.append(len(deliveries()))
+
+    model = ScriptedModel(
+        [
+            [function_call("read_skill", {"skill_name": "status"}, call_id="read")],
+            [function_call("read_skill", {"skill_name": "missing"}, call_id="unknown")],
+            [assistant_message("done")],
+        ]
+    )
+
+    def prepare(data: Any) -> Any:
+        # Only the second request uses structured output. The third replays the original text.
+        if len(model.calls) == 1:
+            for item in data.model_data.input:
+                if item.get("type") == "function_call_output":
+                    text = "Replacement" if replaced else item["output"]
+                    item["output"] = [{"type": "input_text", "text": text}]
+        return data.model_data
+
+    agent = Agent(name="Desk", model=model, skills=[Skill.from_markdown(BODY)])
+    await Runner.run(
+        agent, "check", hooks=Observe(), run_config=RunConfig(call_model_input_filter=prepare)
+    )
+    assert ("Refund marker" in str(model.calls[1].input)) is not replaced
+    assert "Refund marker" in str(model.calls[2].input)
+    assert counts == ([0, 0, 1] if replaced else [0, 1, 1])
+
+
+async def test_stopped_reader_does_not_report_delivery() -> None:
+    model = ScriptedModel([[function_call("read_skill", {"skill_name": "status"}, call_id="read")]])
+    with pytest.warns(UserWarning, match="stop_on_first_tool"):
+        agent = Agent(
+            name="Desk",
+            skills=[Skill.from_markdown(BODY)],
+            model=model,
+            tool_use_behavior="stop_on_first_tool",
+        )
+    assert (await Runner.run(agent, "check")).final_output == BODY
+    assert not deliveries()
+
+
+async def test_nested_runs_do_not_consume_each_others_reads() -> None:
+    from agents import RunHooks
+
+    def desk(source: str) -> Agent[Any]:
+        return Agent(
+            name=source,
+            skills=[Skill.from_markdown(BODY, source=source)],
+            model=ScriptedModel(
+                [
+                    [function_call("read_skill", {"skill_name": "status"}, call_id="same")],
+                    [assistant_message("done")],
+                ]
+            ),
+        )
+
+    config = RunConfig(trace_include_sensitive_data=True)
+
+    class Nested(RunHooks):
+        async def on_tool_end(self, context: Any, agent: Any, tool: Any, result: object) -> None:
+            # Finish the inner read while the outer tool result still awaits dispatch.
+            await Runner.run(desk("inner"), "check", run_config=config)
+
+    await Runner.run(desk("outer"), "check", hooks=Nested(), run_config=config)
+    assert deliveries() == [
+        [{"skill": "inner:status", "via": "read_skill"}],
+        [{"skill": "outer:status", "via": "read_skill"}],
+    ]

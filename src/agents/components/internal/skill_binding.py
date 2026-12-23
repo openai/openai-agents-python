@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from ...exceptions import UserError
+from ...run_context import RunContextWrapper
 from ...tool import FunctionTool, function_tool
+from ...tool_context import ToolContext
 from ...tracing import custom_span
 from ..skill import Skill
-from . import skill_resources
+from . import skill_resources, skill_tracing
 from .skill_instructions import render_catalog
 from .skill_loading import check_access, read_skill_body
 
@@ -98,7 +101,7 @@ def bind_skills(
     instructions, listing = render_catalog(catalog, compact=compact) if catalog else ("", "")
 
     @function_tool
-    async def read_skill(skill_name: str) -> str:
+    async def read_skill(ctx: RunContextWrapper[Any], skill_name: str) -> str:
         """Return the Markdown procedure for an exact name in the direct skill catalog."""
         binding.record("request")
         binding.check_access()
@@ -110,7 +113,10 @@ def bind_skills(
                 return "Ambiguous skill. Choose one of: " + ", ".join(choices)
             binding.record("unknown")
             return "Unknown skill. Choose a name from the direct skill catalog."
-        return await binding.document(skill)
+        document = await binding.document(skill)
+        if isinstance(ctx, ToolContext):
+            skill_tracing.record_read(ctx.tool_call_id, f"{skill.source}:{skill.name}", document)
+        return document
 
     tools = [read_skill] if catalog else []
     if compact and catalog:

@@ -143,13 +143,24 @@ Each `ToolAudit` receives a `ToolEvent` with a phase, agent name, tool name and 
 
 A start event indicates invocation. An end event can include a call whose error was converted to a tool result. Cancellation or a propagated error may leave a start without an end. An approval denial prevents invocation. Use the payment service's own records to establish whether money moved. A parent observer does not automatically subscribe to the internal calls of a nested agent.
 
-Enable `SkillLoader(diagnostics=True)` for metadata-only `skill_read` spans. The status distinguishes a request, a trusted selection, ambiguous or unknown names, denial, fetch, sharing an in-flight load, cache hit and the result length in characters. Disabling tracing disables those spans. Other tracing settings still govern ordinary tool and model payloads. Set `RunConfig(trace_include_sensitive_data=False)` when inspecting sensitive runs. To check delivery separately, match a call ID to the corresponding function output in `RunHooks.on_llm_start` after input filtering. Avoid logging the output. A model adapter can confirm the final input it received. A stopped run may have no next request.
+### Trace skill delivery
+
+In a Runner trace, look for `skill_delivery` under the turn that sent a procedure to the model. Its `skills` list identifies each procedure by `source:name` and shows how it reached the model input.
+
+| `via` | What reached the model input |
+| --- | --- |
+| `read_skill` | A successful tool result matched by call ID and content after input filtering. The Runner reports the first dispatch that preserves the complete result as a string or in one `input_text` block. |
+| `instructions` | The complete procedure selected by the application was present in the instructions for this turn. No reader call is necessary. |
+
+For example, a `read_skill` span in the first turn followed by `skill_delivery` for `returns:status` in the second turn means the Runner passed that result to the model adapter. A stopped run or a filter that removes the document can leave only the tool span. The delivery span describes an SDK dispatch attempt. It cannot confirm provider receipt or whether the answer followed the procedure. The Runner tracks new reads within one invocation. Replayed history from a previous run or checkpoint does not establish a new read.
+
+The delivery span omits documents and arguments. `RunConfig(trace_include_sensitive_data=False)` also omits skill identifiers and keeps the delivery routes. Other spans, tool results and saved history may contain sensitive data.
+
+To diagnose configuration or loading issues, enable `SkillLoader(diagnostics=True)`. This adds `component_resolution` on activation of an agent with this loader and a nonempty skill catalog. It also adds `skill_read` events for selection, requests, unknown or ambiguous names, access denial, fetching, sharing an in-flight load, cache hits and result length. Disabling tracing suppresses these spans.
 
 For every run you might save and restore, give agents stable, unique names. Route a saved run to the same agent graph and skill revision that created it. For agents that share a name, `RunState` checks the skill snapshot and the declared paths from the starting agent. Use distinct route names even for conditionally disabled siblings on those paths. Declare each target directly or with `handoff(target)`. When a custom handoff returns an agent outside the declared graph, the SDK refuses to save if name-based restoration could lose or substitute the active agent's components. The same requirement applies to an active parent whose tool invokes an agent with components. Give these parents distinct names so the SDK can verify the binding before saving. The checkpoint checks the entire catalog, including local documents, selected entries, resources and known suppliers. Editing even an unrelated document can invalidate a pending approval. Restore the original configuration or start a new decision. Preserve the original local file paths. Restore pre-change prototype checkpoints on their original worker version. `RunState` rejects ties that leave skill or observer ownership ambiguous. Finish saved runs on the original configuration. A completed read remains part of history unless filtered. A pending direct reader request cannot be resumed against a new catalog. The application supplies the callbacks again when rebuilding the agents.
 
 An approval covers the proposed call. Keep the approved effect in a trusted application record. Before writing, compare the current grant, amount, currency, destination and operation ID against that record. Request a fresh decision if the effect changed. Enforce idempotency at the service that performs the write, including retries of a saved run. See [the local refund example](returns_audit.py).
-
-When Runner tracing is enabled, the `component_resolution` child span reports the number of plugins and observers and the loader selection for the active agent. The loader labels distinguish the default, an explicit built-in and a replacement. Each activation, including a resumed run, gets its own summary. It contains no skill text or application identifiers. Other spans, tool results and saved history may contain sensitive data. Apply the appropriate tracing and retention settings to the whole run.
 
 ## Combine components with a sandbox
 

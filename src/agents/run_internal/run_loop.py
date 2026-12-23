@@ -30,6 +30,7 @@ from .._tool_identity import (
 )
 from ..agent import Agent
 from ..agent_output import AgentOutputSchemaBase
+from ..components.internal.skill_tracing import trace_skill_delivery
 from ..exceptions import (
     _DATA_REDACTED_ERROR_MESSAGE,
     AgentsException,
@@ -3507,6 +3508,9 @@ async def run_single_turn_streamed(
             stream=True,
         )
         updated_effort = _request_effort(items, settings, server_conversation_tracker)
+        trace_skill_delivery(
+            filtered, include_sensitive_data=run_config.trace_include_sensitive_data
+        )
         return model.stream_response(
             filtered.instructions,
             items,
@@ -4080,6 +4084,9 @@ async def get_new_response(
             stream=False,
         )
         updated_effort = _request_effort(items, settings, server_conversation_tracker)
+        trace_skill_delivery(
+            filtered, include_sensitive_data=run_config.trace_include_sensitive_data
+        )
         return model.get_response(
             system_instructions=filtered.instructions,
             input=items,

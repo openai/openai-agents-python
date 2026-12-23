@@ -56,7 +56,7 @@ class SkillLoader(contributions.AgentComponent):
     selected_skills: Sequence[str] = ()
     """Trusted choices to include in this agent's instructions. Clone for a single run."""
     diagnostics: bool = False
-    """Emit payload-free skill_read spans when tracing is enabled."""
+    """Trace component_resolution and skill_read for agents with skills."""
 
     def __post_init__(self) -> None:
         if isinstance(self.selected_skills, (str, bytes)):
