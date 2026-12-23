@@ -11,7 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from agents import Agent, FunctionTool, RunConfig, Runner, ToolCallOutputItem
+from agents import Agent, FunctionTool, Runner, ToolCallOutputItem
 from agents.components import Skill
 from agents.decorators import tool
 from agents.tool_context import ToolContext
@@ -198,9 +198,8 @@ async def main() -> None:
         skills=[package.document],
         tools=[*resource_tools(package), renderer],
     )
-    config = RunConfig(tracing_disabled=True)
     print("The agent can read the badge template. Rendering three badges needs approval.")
-    result = await Runner.run(agent, "Create a batch of three event badges.", run_config=config)
+    result = await Runner.run(agent, "Create a batch of three event badges.")
     if result.interruptions:
         state = result.to_state()
         for request in state.get_interruptions():
@@ -209,7 +208,7 @@ async def main() -> None:
                 state.approve(request)
             else:
                 state.reject(request)
-        result = await Runner.run(agent, state, run_config=config)
+        result = await Runner.run(agent, state)
     report_skill_read(result, package.document)
     # The demo's short batch rules fit on one page. Check that the model requested them.
     rules = package.read("references/limits.txt", 0)

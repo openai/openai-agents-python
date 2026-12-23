@@ -4,7 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 
-from agents import Agent, RunConfig, Runner, ToolCallOutputItem
+from agents import Agent, Runner, ToolCallOutputItem
 from agents.components import Plugin, Skill
 from agents.experimental.components import SkillLoader, ToolAudit
 from examples.components.tool_audit import log_event
@@ -35,11 +35,7 @@ async def main() -> None:
         (compact, "Compact catalog - the model can request descriptions with list_skills"),
     ):
         print(f"\n{heading}")
-        result = await Runner.run(
-            agent,
-            question,
-            run_config=RunConfig(tracing_disabled=True),
-        )
+        result = await Runner.run(agent, question)
         documents = [
             item.output
             for item in result.new_items

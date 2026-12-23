@@ -30,7 +30,7 @@ async def main() -> None:
         capabilities = ", ".join(cap.type for cap in agent.capabilities) or "none"
         print(f"\n{agent.name} configuration - workspace capabilities: {capabilities}")
         # Only the sandbox is simulated. Each agent sends real model requests.
-        config = RunConfig(sandbox={"session": scripted_sandbox_session()}, tracing_disabled=True)
+        config = RunConfig(sandbox={"session": scripted_sandbox_session()})
         result = await Runner.run(agent, "Can I return my order?", run_config=config)
         report_skill_read(result, policy)
         print(f"  Model answer - {result.final_output}")

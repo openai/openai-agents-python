@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 
-from agents import Agent, RunConfig, Runner, ToolCallOutputItem
+from agents import Agent, Runner, ToolCallOutputItem
 from agents.components.sources import SkillStore
 
 
@@ -36,9 +36,7 @@ async def main() -> None:
     print("The catalog has a shipping entry. Its instructions have not been loaded yet.")
     print('Customer asks "Where is my replacement order?"')
     with store.activate():
-        result = await Runner.run(
-            agent, "Where is my replacement order?", run_config=RunConfig(tracing_disabled=True)
-        )
+        result = await Runner.run(agent, "Where is my replacement order?")
 
     if document is None:
         print("Skill NOT LOADED - the shipping document stayed on disk.")

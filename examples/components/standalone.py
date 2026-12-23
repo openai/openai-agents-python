@@ -51,7 +51,7 @@ async def main() -> None:
         result = await Runner.run(
             agent,
             question,
-            run_config=RunConfig(tracing_disabled=True, call_model_input_filter=inspect_request),
+            run_config=RunConfig(call_model_input_filter=inspect_request),
         )
         reads = sum(e.phase == "start" and e.tool_name == "read_skill" for e in events)
         print(f"  ToolAudit - read_skill calls observed: {reads}")

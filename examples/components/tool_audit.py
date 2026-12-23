@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 
-from agents import Agent, RunConfig, Runner, RunResult, ToolCallOutputItem
+from agents import Agent, Runner, RunResult, ToolCallOutputItem
 from agents.components import Plugin, Skill
 from agents.experimental.components import ToolAudit, ToolEvent
 
@@ -41,11 +41,7 @@ async def main() -> None:
     print("Matching call IDs pair the start and end of each tool invocation.")
     for agent, source in ((direct, "a direct skill"), (packaged, "the returns plugin")):
         print(f"\nPolicy available from {source}")
-        result = await Runner.run(
-            agent,
-            question,
-            run_config=RunConfig(tracing_disabled=True),
-        )
+        result = await Runner.run(agent, question)
         report_skill_read(result, policy)
         print(f"  Model answer - {result.final_output}")
 

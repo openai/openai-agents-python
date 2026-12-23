@@ -4,7 +4,7 @@ import asyncio
 
 import httpx2
 
-from agents import Agent, RunConfig, Runner, ToolCallOutputItem
+from agents import Agent, Runner, ToolCallOutputItem
 from agents.components import Skill
 from agents.components.sources import GitSource
 
@@ -37,7 +37,6 @@ async def main() -> None:
         "Help me define a measurable goal for reducing checkout latency. "
         "Our p95 is 480 ms and we want it below 250 ms on the same benchmark. "
         "Only draft the goal in one sentence. Do not create a goal or change any files.",
-        run_config=RunConfig(tracing_disabled=True),
         max_turns=3,
     )
     if not any(

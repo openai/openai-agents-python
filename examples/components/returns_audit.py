@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 
-from agents import Agent, RunConfig, Runner
+from agents import Agent, Runner
 from agents.components import Skill
 from agents.decorators import tool
 from agents.experimental.components import ToolAudit, ToolEvent
@@ -57,10 +57,7 @@ async def simulate(*, observe: bool, approve: bool) -> None:
         skills=[policy],
         experimental={"components": [ToolAudit(emit=events.append)] if observe else []},
     )
-    config = RunConfig(tracing_disabled=True)
-    result = await Runner.run(
-        agent, "Refund my unworn $40 jacket delivered yesterday.", run_config=config
-    )
+    result = await Runner.run(agent, "Refund my unworn $40 jacket delivered yesterday.")
     if result.interruptions:
         state = result.to_state()
         for request in state.get_interruptions():
@@ -71,7 +68,7 @@ async def simulate(*, observe: bool, approve: bool) -> None:
             else:
                 print("  Reviewer rejected this request.")
                 state.reject(request)
-        result = await Runner.run(agent, state, run_config=config)
+        result = await Runner.run(agent, state)
     else:
         print("  The model did not request an approval.")
     for event in events:

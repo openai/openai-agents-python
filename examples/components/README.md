@@ -191,7 +191,7 @@ Create a new `BadgeJob` for each operation and keep it through any approval paus
 
 ## Try it with a live model
 
-The examples use the SDK's default model. Model calls incur API charges and require access to the selected model. Responses and tool choices can vary. The examples disable tracing and use the default response storage settings. The refund ledger lives in memory and the sandbox session is simulated. No external payment or sandbox service is involved.
+The examples use the SDK's default model. Model calls incur API charges and require access to the selected model. Responses and tool choices can vary. The examples use the SDK's default tracing and response storage settings. The refund ledger lives in memory and the sandbox session is simulated. No external payment or sandbox service is involved.
 
 Set `OPENAI_API_KEY` in your environment and run the example from the repository root.
 

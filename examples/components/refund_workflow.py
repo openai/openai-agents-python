@@ -92,7 +92,7 @@ def audit(event: ToolEvent) -> None:
 async def process_return(agent: Agent[ReturnCase], case: ReturnCase) -> None:
     print(f"{case.customer} wants a refund for order {case.order.order_id}.")
     print("A summary replaces the earlier conversation. Watch the skill and order tools below.")
-    config = RunConfig(tracing_disabled=True, call_model_input_filter=compact_history)
+    config = RunConfig(call_model_input_filter=compact_history)
     result = await Runner.run(
         agent,
         [*HISTORY, {"role": "user", "content": "Please submit that order for a refund now."}],

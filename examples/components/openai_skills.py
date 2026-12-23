@@ -93,9 +93,7 @@ For North Pier, reply with just the dispatch code {code}.
             agent,
             "What is the dispatch code for a parcel going to North Pier?",
             max_turns=3,
-            run_config=RunConfig(
-                model_provider=OpenAIProvider(openai_client=client), tracing_disabled=True
-            ),
+            run_config=RunConfig(model_provider=OpenAIProvider(openai_client=client)),
         )
         if not any(
             isinstance(item, ToolCallOutputItem) and item.output == skill.markdown
