@@ -1512,6 +1512,8 @@ async def start_streaming(
         session_input_items_for_persistence: list[TResponseInputItem] | None = None
 
         def _commit_model_turn(dispatched: bool) -> None:
+            if streamed_result._cancel_mode == "immediate":
+                raise asyncio.CancelledError
             if server_conversation_tracker is not None:
                 streamed_result._withheld_original = server_conversation_tracker.withheld_original(
                     in_flight=True
@@ -3516,9 +3518,18 @@ async def run_single_turn_streamed(
             prompt=prompt_config,
         )
 
+    withheld = streamed_result._withheld_original
+    stream_event_count = 0
+
+    def recover_steered_input() -> None:
+        # Dispatch hid these originals. A hook may since have revoked steering.
+        if steer is not None and not stream_event_count:
+            streamed_result._withheld_original = withheld
+
     retry_stream = stream_response_with_retry(
         get_stream=get_model_stream,
         turn_steering=turn_steering,
+        recover_steered_input=recover_steered_input if withheld and steer is not None else None,
         rewind=rewind_model_request,
         retry_settings=model_settings.retry,
         get_retry_advice=model.get_retry_advice,
@@ -3534,7 +3545,6 @@ async def run_single_turn_streamed(
         ),
     )
 
-    stream_event_count = 0
     last_stream_event_type: str | None = None
     stream_response_id: str | None = None
     stream_request_id: str | None = None

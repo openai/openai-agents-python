@@ -931,9 +931,13 @@ async def stream_response_with_retry(
     reported_usage: dict[int, Usage] | None = None,
     on_failure: Callable[[Exception], None] | None = None,
     turn_steering: _TurnSteering | None = None,
+    recover_steered_input: Callable[[], None] | None = None,
 ) -> AsyncGenerator[TResponseStreamEvent, None]:
     policy_attempt = 1
-    requires_explicit_retry = replay_unsafe_request or has_hosted_mcp
+    # A hidden retry could mask uncertain delivery with a later replay-safe failure.
+    requires_explicit_retry = (
+        replay_unsafe_request or has_hosted_mcp or recover_steered_input is not None
+    )
     compatibility_retries_taken = 0
     disable_websocket_pre_event_retry = replay_unsafe_request or (
         _should_disable_websocket_pre_event_retry(retry_settings)
@@ -1145,6 +1149,16 @@ async def stream_response_with_retry(
                     has_hosted_mcp=has_hosted_mcp,
                 )
             )
+            if recover_steered_input is not None:
+                if (
+                    provider_advice is not None
+                    and provider_advice.replay_safety == "safe"
+                    and not provider_advice.response_started
+                ):
+                    # Restore before the retry policy runs, even if retries are exhausted.
+                    recover_steered_input()
+                else:
+                    recover_steered_input = None
             decision = await _evaluate_retry(
                 error=error,
                 attempt=policy_attempt,

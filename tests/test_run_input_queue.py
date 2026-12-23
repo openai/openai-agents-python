@@ -3510,6 +3510,66 @@ async def test_busy_socket_keeps_a_noninterruptible_replacement(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", ["exhausted", "lost_reply", "cancelled_retry"])
+async def test_first_replacement_recovers_the_task_only_after_safe_failures(
+    stream: bool, failure: str
+) -> None:
+    from contextlib import nullcontext
+
+    from openai import APITimeoutError, RateLimitError
+
+    from tests.test_persistent_reasoning import _mock_client, _reply
+
+    updates = RunInputQueue()
+    sent = []
+    failed_attempts = 2 if failure == "exhausted" else 1
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        sent.append((body["previous_response_id"], body["input"]))
+        if len(sent) <= failed_attempts:
+            if failure == "lost_reply":
+                raise httpx2.ReadTimeout("Lost reply", request=request)
+            return httpx2.Response(429, json={"error": {"message": "Try again"}})
+        answer = get_response_obj([get_text_message("Done")], "accepted").model_dump()
+        return _reply(request, dict(answer, status="completed"))
+
+    def retry(context: RetryPolicyContext) -> RetryDecision:
+        if failure == "cancelled_retry":
+            # Cancel before the scheduled attempt can reach the transport.
+            asyncio.get_running_loop().call_soon(failed.cancel)
+        return RetryDecision(retry=True, delay=0)
+
+    async with _mock_client(handle) as client:
+        agent = Agent(name="Worker", model=OpenAIResponsesModel("offline", client))
+        if failure != "lost_reply":
+            agent.model_settings.retry = ModelRetrySettings(max_retries=1, policy=retry)
+        failed = Runner.run_streamed(
+            agent,
+            "Summarize",
+            run_config=RunConfig(input_queue=updates),
+            previous_response_id="parent",
+            max_turns=2,
+        )
+        updates.steer("Use June")
+        error = {"lost_reply": APITimeoutError, "exhausted": RateLimitError}.get(failure)
+        with pytest.raises(error) if error else nullcontext():
+            async for _ in failed.stream_events():
+                pass
+        messages = [{"role": "user", "content": text} for text in ("Summarize", "Use June")]
+        attempts = [("parent", messages)] * failed_attempts
+        pending = messages[1:] if failure == "lost_reply" else messages
+        assert sent == attempts
+        state = await RunState.from_string(agent, failed.to_state().to_string())
+        assert state.pending_input == pending
+        done = await _run(agent, RunInputQueue(), stream, state)
+        assert done.final_output == "Done" and not done.to_state().pending_input
+        assert sent == [*attempts, ("parent", pending)]
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 @pytest.mark.parametrize("decision", ["none", "replace", "append"])
 async def test_replacement_timeout_keeps_only_omitted_originals(decision: str) -> None:
     from openai import APITimeoutError
