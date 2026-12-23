@@ -1133,7 +1133,12 @@ async def test_stop_before_automatic_compaction_keeps_latest_response(pause: str
         async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
             if self.answered:
                 self.reads += 1
-                if pause in {"reload", "candidates"} or (pause == "rollback" and limit == 11):
+                # The coverage reload follows approval, after the post-append candidate read.
+                if (
+                    pause == "candidates"
+                    or (pause == "reload" and approve.called)
+                    or (pause == "rollback" and limit == 11)
+                ):
                     await block()
             return await super().get_items(limit)
 
@@ -1145,7 +1150,7 @@ async def test_stop_before_automatic_compaction_keeps_latest_response(pause: str
         "history", store, client=client, should_trigger_compaction=approve, max_rollback_items=10
     )
     if pause != "candidates":
-        # With candidates cached, the bounded reload follows the first policy decision.
+        # Start with a prior decision and response ID before the new turn.
         await session.run_compaction({"response_id": "previous", "store": True})
         approve.reset_mock()
     approve.return_value = True
@@ -1157,8 +1162,11 @@ async def test_stop_before_automatic_compaction_keeps_latest_response(pause: str
 
     task = start_in_handoff(worker, lambda: Runner.run(worker, "go", session=session))
     await cancel_and_release(task, ready, release)
-    if pause in {"append", "unavailable"}:
+    if pause == "append":
         assert store.reads == 0
+    elif pause == "unavailable":
+        # Only the candidate read may run before cancellation at the snapshot boundary.
+        assert store.reads == 1
     assert approve.call_count == int(pause in {"reload", "unavailable", "rollback"})
     client.responses.compact.assert_not_called()
     assert [i.get("role") for i in await store.get_items()] == ["user", "assistant"]

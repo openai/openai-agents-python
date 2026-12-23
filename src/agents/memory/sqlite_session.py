@@ -24,6 +24,8 @@ class SQLiteSession(SessionABC):
     """
 
     session_settings: SessionSettings | None = None
+    # The retrieval limit does not remove older rows on insert.
+    _preserves_history_on_append = True
     _file_locks: ClassVar[dict[Path, threading.RLock]] = {}
     _file_lock_counts: ClassVar[dict[Path, int]] = {}
     _file_locks_guard: ClassVar[threading.Lock] = threading.Lock()
