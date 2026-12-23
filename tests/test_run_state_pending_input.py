@@ -7,7 +7,7 @@ from typing import Any, cast
 import httpx2
 import pytest
 from openai import AsyncOpenAI, BadRequestError
-from openai.types.responses import ResponseReasoningItem
+from openai.types.responses import ResponseFunctionToolCall, ResponseReasoningItem
 from openai.types.responses.response_computer_tool_call import (
     ActionScreenshot,
     ResponseComputerToolCall,
@@ -989,6 +989,117 @@ async def test_failed_server_managed_request_keeps_pending_input_for_retry() -> 
     model_input = cast(list[TResponseInputItem], model.calls[-1].input)
     assert [_message_text(item) for item in model_input].count("Late input") == 1
     assert state.pending_input == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["normal", "stream", "snapshot", "unfinished"])
+async def test_server_deferred_input_survives_tool_failure(mode: str) -> None:
+    model, agent, state, calls = await _make_after_turn_state(auto_previous_response_id=True)
+    state.add_input("Use my work address")
+
+    @function_tool(failure_error_function=None)
+    def book() -> str:
+        calls.append("book")
+        state.add_input("Email the ticket")
+        if mode == "unfinished":
+            raise RuntimeError("booking failed")
+        return "ticket"
+
+    class FailEnd(RunHooks[Any]):
+        async def on_tool_end(
+            self, context: RunContextWrapper[Any], agent: Agent[Any], tool: Tool, result: Any
+        ) -> None:
+            raise RuntimeError("end hook failed")
+
+    def defer(data: CallModelData[Any]) -> ModelInputData:
+        return ModelInputData(
+            input=data.model_data.input[:-1], instructions=data.model_data.instructions
+        )
+
+    agent.tools.append(book)
+    model.extend(
+        [
+            ModelStep(
+                output=[
+                    get_text_message("Booking").model_copy(update={"id": "msg-book"}),
+                    # Only the call ID is required for matching the restored function call.
+                    ResponseFunctionToolCall(
+                        type="function_call",
+                        name="book",
+                        arguments="{}",
+                        call_id="book",
+                        status=None,
+                    ),
+                ],
+                response_id="resp-book",
+            ),
+            [get_text_message("Done")],
+        ]
+    )
+    config = RunConfig(call_model_input_filter=defer)
+    streamed = mode in ("stream", "snapshot")
+    failed = None
+    with pytest.raises(
+        UserError, match="booking failed" if mode == "unfinished" else "end hook failed"
+    ):
+        if streamed:
+            failed = Runner.run_streamed(agent, state, hooks=FailEnd(), run_config=config)
+            async for _ in failed.stream_events():
+                pass
+        else:
+            await Runner.run(agent, state, hooks=FailEnd(), run_config=config)
+
+    pending = [
+        {"role": "user", "content": "Use my work address"},
+        {"role": "user", "content": "Email the ticket"},
+    ]
+    assert calls == ["Paris", "book"]
+    assert state.pending_input == pending
+    with pytest.raises(UserError, match="accepted model response"):
+        state.add_input("Too late")
+    if mode == "snapshot":
+        assert failed is not None
+        state = failed.to_state()
+    restored = await RunState.from_json(agent, state.to_json())
+    assert restored.pending_input == pending
+    with pytest.raises(UserError, match="accepted model response"):
+        restored.add_input("Too late")
+    if mode == "unfinished":
+        with pytest.raises(ModelBehaviorError, match="output was not committed"):
+            await Runner.run(agent, restored)
+        assert calls == ["Paris", "book"]
+        assert len(model.calls) == 2
+        return
+
+    result: RunResultBase
+    if streamed:
+        result = Runner.run_streamed(agent, restored)
+        async for _ in result.stream_events():
+            pass
+    else:
+        result = await Runner.run(agent, restored)
+
+    assert result.final_output == "Done"
+    assert calls == ["Paris", "book"]
+    assert len(model.calls) == 3
+    assert model.calls[-1].previous_response_id == "resp-book"
+    assert model.calls[-1].input == [
+        {"type": "function_call_output", "call_id": "book", "output": "ticket"},
+        *pending,
+    ]
+    assert not restored.pending_input
+    replay = result.to_state().to_json()
+    for history in (
+        result.to_input_list(),
+        result.to_input_list(mode="normalized"),
+        [item["raw_item"] for item in replay["generated_items"]],
+        [item["raw_item"] for item in replay["session_items"]],
+    ):
+        assert [item["type"] for item in history if item.get("call_id") == "book"] == [
+            "function_call",
+            "function_call_output",
+        ]
+        assert sum(item.get("id") == "msg-book" for item in history) == 1
 
 
 @pytest.mark.asyncio

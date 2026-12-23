@@ -74,7 +74,7 @@ from .run_internal.agent_runner_helpers import (
     build_resumed_stream_debug_extra,
     ensure_context_wrapper,
     finalize_conversation_tracking,
-    get_unsent_tool_call_ids_for_interrupted_state,
+    hydrate_server_conversation_tracker,
     input_guardrails_triggered,
     record_accepted_turn,
     record_cancelled_steer,
@@ -920,12 +920,8 @@ class AgentRunner:
                     )
                 except Exception:
                     session_input_items = None
-            server_conversation_tracker.hydrate_from_state(
-                original_input=run_state._original_input,
-                generated_items=run_state._generated_items,
-                model_responses=run_state._model_responses,
-                session_items=session_input_items,
-                unsent_tool_call_ids=get_unsent_tool_call_ids_for_interrupted_state(run_state),
+            hydrate_server_conversation_tracker(
+                server_conversation_tracker, run_state, session_input_items
             )
 
         tool_use_tracker = AgentToolUseTracker()
