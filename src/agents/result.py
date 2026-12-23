@@ -176,6 +176,9 @@ def _populate_state_from_result(
             # normal resume write. Keep the checkpoint's publication boundary so
             # recovery does not mistake those outputs for already persisted work.
             state._session_items = list(source_state._session_items)
+            if source_state._pending_session_write is not None:
+                # A failed append can stop the stream before it publishes this interruption.
+                state._last_processed_response = source_state._last_processed_response
             if source_state._current_step.response_accepted:
                 # Resume accepted work without publishing its completed tool outputs.
                 state._generated_items = list(source_state._generated_items)
