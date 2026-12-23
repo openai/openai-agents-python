@@ -153,7 +153,7 @@ Create a new `BadgeJob` for each operation and keep it through any approval paus
 
 ## Try it with a live model
 
-The examples use `gpt-6.3-astra` from `examples/components/__init__.py`. Model calls incur API charges and require an account with access to this model. Responses and tool choices can vary. The examples disable tracing and response storage. The refund ledger lives in memory and the sandbox session is simulated. No external payment or sandbox service is involved.
+The examples use `gpt-6.3-astra` from `examples/components/__init__.py`. Model calls incur API charges and require an account with access to this model. Responses and tool choices can vary. The examples disable tracing and use the default response storage settings. The refund ledger lives in memory and the sandbox session is simulated. No external payment or sandbox service is involved.
 
 Each module checks for `OPENAI_API_KEY` and the `OPENAI_API_KEY_SOURCE=service-account` marker before starting. Use a shell that loads the service account key and sets the marker together. The marker alone cannot verify a credential's origin. Run the following command from the repository root.
 

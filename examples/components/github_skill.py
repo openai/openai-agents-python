@@ -4,7 +4,7 @@ import asyncio
 
 import httpx2
 
-from agents import Agent, ModelSettings, RunConfig, Runner, ToolCallOutputItem
+from agents import Agent, RunConfig, Runner, ToolCallOutputItem
 from agents.components import Skill
 from agents.components.sources import GitSource
 from examples.components import live_model
@@ -33,7 +33,6 @@ async def main() -> None:
         name="Goal editor",
         skills=[skill],
         model=model,
-        model_settings=ModelSettings(store=False),
     )
     result = await Runner.run(
         agent,

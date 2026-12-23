@@ -11,7 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from agents import Agent, FunctionTool, ModelSettings, RunConfig, Runner
+from agents import Agent, FunctionTool, RunConfig, Runner
 from agents.components import Skill
 from agents.decorators import tool
 from agents.tool_context import ToolContext
@@ -196,7 +196,6 @@ async def main() -> None:
     agent = Agent(
         name="Events",
         model=live_model(),
-        model_settings=ModelSettings(store=False),
         skills=[package.document],
         tools=[*resource_tools(package), renderer],
     )

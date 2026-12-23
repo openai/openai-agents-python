@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 
-from agents import Agent, ModelSettings, RunConfig, Runner, ToolCallOutputItem
+from agents import Agent, RunConfig, Runner, ToolCallOutputItem
 from agents.components import Plugin, Skill
 from agents.experimental.components import SkillLoader
 from examples.components import live_model
@@ -17,7 +17,6 @@ async def main() -> None:
     agent = Agent(
         name="Support",
         model=live_model(),
-        model_settings=ModelSettings(store=False),
         plugins=[returns],
         skills=[Skill.from_directory(root / "shipping/skills/status", source="shipping")],
     )

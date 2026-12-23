@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 
-from agents import ModelSettings, RunConfig, Runner
+from agents import RunConfig, Runner
 from agents.components import Skill
 from agents.experimental.components import ToolAudit
 from agents.sandbox import SandboxAgent
@@ -16,7 +16,6 @@ async def main() -> None:
     desk = SandboxAgent(
         name="Default",
         model=live_model(),
-        model_settings=ModelSettings(store=False),
         instructions="Handle returns using the supplied policy. No workspace access is needed.",
         skills=[Skill.from_directory(Path(__file__).parent / "returns/skills/policy")],
         experimental={"components": [ToolAudit(emit=print)]},

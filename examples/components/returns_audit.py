@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 
-from agents import Agent, ModelSettings, RunConfig, Runner
+from agents import Agent, RunConfig, Runner
 from agents.components import Skill
 from agents.decorators import tool
 from agents.experimental.components import ToolAudit, ToolEvent
@@ -46,7 +46,6 @@ async def simulate(*, observe: bool, approve: bool) -> None:
     agent = Agent(
         name="Returns",
         model=live_model(),
-        model_settings=ModelSettings(store=False),
         instructions=(
             "Read the returns policy. If the customer requested an eligible refund, "
             "call issue_refund to request approval. Respect the decision and do not retry."

@@ -3,7 +3,7 @@
 import asyncio
 from pathlib import Path
 
-from agents import Agent, ModelSettings, RunConfig, Runner
+from agents import Agent, RunConfig, Runner
 from agents.components.sources import SkillStore
 from examples.components import live_model
 
@@ -30,9 +30,7 @@ async def main() -> None:
         revision="v1",
         fetch=fetch,
     )
-    agent = Agent(
-        name="Desk", skills=[shipping], model=model, model_settings=ModelSettings(store=False)
-    )
+    agent = Agent(name="Desk", skills=[shipping], model=model)
     with store.activate():
         result = await Runner.run(
             agent, "Where is my replacement order?", run_config=RunConfig(tracing_disabled=True)

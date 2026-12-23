@@ -12,7 +12,6 @@ from openai import AsyncOpenAI, NotFoundError
 from agents import (
     Agent,
     Model,
-    ModelSettings,
     OpenAIResponsesModel,
     RunConfig,
     Runner,
@@ -86,7 +85,6 @@ For North Pier, reply with just the dispatch code {code}.
             name="Dispatch",
             skills=[skill],
             model=model,
-            model_settings=ModelSettings(store=False),
         )
         result = await Runner.run(
             agent,
