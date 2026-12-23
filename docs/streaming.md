@@ -121,7 +121,11 @@ For a full pause/resume walkthrough, see the [human-in-the-loop guide](human_in_
 
 ## Cancel streaming after the current turn
 
+To correct a request while the agent keeps working, [steer the run](running_agents.md#send-input-to-an-active-run). If steering interrupts the request, the runner drops unread events from that request. Your UI may already show earlier text. Treat it as a draft until the stream ends.
+
 If you need to stop a streaming run in the middle, call [`result.cancel()`][agents.result.RunResultStreaming.cancel]. By default this stops the run immediately. To let the current turn finish cleanly before stopping, call `result.cancel(mode="after_turn")` instead.
+
+If you cancel while the runner prepares a follow-up, it skips input guardrails that haven't started for that follow-up. A local session write that has already started can delay cancellation. Set a timeout on your session client. After the stream ends, [check for pending messages](running_agents.md#keep-messages-when-a-run-stops).
 
 A streamed run is not complete until `result.stream_events()` finishes. The SDK may still be persisting session items, finalizing approval state, or compacting history after the last visible token.
 
