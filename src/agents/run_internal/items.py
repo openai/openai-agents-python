@@ -8,9 +8,9 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
 
 from openai.types.responses import ResponseFunctionToolCall
@@ -19,9 +19,20 @@ from pydantic import BaseModel
 from .._tool_identity import get_hosted_mcp_approval_request_identity
 from .._tool_invocation import tool_output_identity
 from ..agent_tool_state import drop_agent_tool_run_result
-from ..items import ItemHelpers, RunItem, ToolCallOutputItem, TResponseInputItem
+from ..items import (
+    ItemHelpers,
+    RunItem,
+    ToolCallOutputItem,
+    ToolSearchCallItem,
+    ToolSearchOutputItem,
+    TResponseInputItem,
+)
 from ..models.fake_id import FAKE_RESPONSES_ID
 from ..tool import DEFAULT_APPROVAL_REJECTION_MESSAGE
+
+if TYPE_CHECKING:
+    from ..model_settings import ModelSettings
+    from ..run_config import RunConfig
 
 REJECTION_MESSAGE = DEFAULT_APPROVAL_REJECTION_MESSAGE
 TOOL_CALL_SESSION_DESCRIPTION_KEY = "_agents_tool_description"
@@ -65,7 +76,9 @@ __all__ = [
     "apply_reasoning_item_id_policy",
     "copy_input_items",
     "drop_orphan_function_calls",
+    "has_opaque_model_history",
     "ensure_input_item_format",
+    "prepare_initial_guardrail_input",
     "prepare_model_input_items",
     "run_item_to_input_item",
     "run_items_to_input_items",
@@ -151,6 +164,23 @@ class NestedHistoryOwnedItemRef:
     input_item: TResponseInputItem | None = field(default=None, compare=False, repr=False)
 
 
+def has_opaque_model_history(settings: ModelSettings, items: Sequence[TResponseInputItem]) -> bool:
+    """Check for request overrides or references to history the runner cannot inspect."""
+    extra_args = settings.extra_args or {}
+    history_keys = {"conversation", "previous_response_id", "input", "messages"}
+    return any(
+        isinstance(body, Mapping) and not history_keys.isdisjoint(body)
+        for body in (extra_args, settings.extra_body, extra_args.get("extra_body"))
+    ) or any(
+        isinstance(item, Mapping)
+        and (
+            item.get("type") == "item_reference"
+            or (item.get("type") is None and "id" in item and "role" not in item)
+        )
+        for item in items
+    )
+
+
 def nested_history_run_item_occurrence_key(run_item: RunItem | None) -> str | None:
     """Return the private copy-lineage key for a run item, when one exists."""
     if run_item is None:
@@ -174,6 +204,16 @@ ReasoningItemIdPolicy = Literal["preserve", "omit"]
 def copy_input_items(value: str | list[TResponseInputItem]) -> str | list[TResponseInputItem]:
     """Return a shallow copy of input items so mutations do not leak between turns."""
     return value if isinstance(value, str) else value.copy()
+
+
+def prepare_initial_guardrail_input(
+    value: str | list[TResponseInputItem], run_config: RunConfig, *, streamed: bool
+) -> str | list[TResponseInputItem]:
+    """Apply the requested string format while retaining each runner's list-copy behavior."""
+    as_items = streamed
+    if isinstance(value, str) and run_config.input_guardrail_input_format is not None:
+        as_items = run_config.input_guardrail_input_format == "input_items"
+    return ItemHelpers.input_to_new_input_list(value) if as_items else copy_input_items(value)
 
 
 def run_item_to_input_item(
@@ -233,7 +273,7 @@ def drop_orphan_function_calls(
     """
 
     completed_call_ids = _completed_call_ids_by_type(items)
-    matched_anonymous_tool_search_calls = _matched_anonymous_tool_search_call_indexes(items)
+    matched_anonymous_tool_search_calls = _anonymous_tool_search_pairs(items)
     active_program_call_ids: set[str] = set()
     orphan_program_call_ids: set[str] = set()
 
@@ -1103,30 +1143,53 @@ def _is_retained_program_owned_item(
     )
 
 
-def _matched_anonymous_tool_search_call_indexes(payload: list[TResponseInputItem]) -> set[int]:
-    """Return anonymous tool_search_call indexes that have a later anonymous output."""
-    matched_indexes: set[int] = set()
-    pending_anonymous_outputs = 0
-
-    for index in range(len(payload) - 1, -1, -1):
-        entry = payload[index]
-        if not isinstance(entry, dict):
+def _bind_handoff_search_occurrences(
+    response_items: Sequence[RunItem],
+    generated_items: Sequence[RunItem],
+    generated_start: int | None,
+) -> None:
+    """Identify searches before a resumed handoff filter can copy or redact them."""
+    current: dict[str, str] = {}
+    ambiguous_types: set[str] = set()
+    for item in response_items:
+        if not isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem)):
             continue
+        payload = item.to_input_item()
+        if (identity := _dedupe_key(payload)) is not None:
+            current[identity] = ensure_nested_history_run_item_occurrence_key(item)
+        else:
+            ambiguous_types.add(item.type)
 
-        item_type = entry.get("type")
-        if item_type == "tool_search_output" and not isinstance(entry.get("call_id"), str):
-            pending_anonymous_outputs += 1
+    for index, item in enumerate(generated_items):
+        if not isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem)):
             continue
+        if generated_start is not None:
+            if index < generated_start:
+                ensure_nested_history_run_item_occurrence_key(item)
+            continue
+        # Older checkpoints restore separate wrappers without a response offset.
+        # Use typed call or provider IDs to distinguish earlier history.
+        payload = item.to_input_item()
+        identity = _dedupe_key(payload)
+        if identity is not None and identity in current:
+            setattr(item, _NESTED_HISTORY_RUN_ITEM_OCCURRENCE_KEY, current[identity])
+        elif identity is not None or item.type not in ambiguous_types:
+            ensure_nested_history_run_item_occurrence_key(item)
 
-        if (
-            item_type == "tool_search_call"
-            and not isinstance(entry.get("call_id"), str)
-            and pending_anonymous_outputs > 0
-        ):
-            matched_indexes.add(index)
-            pending_anonymous_outputs -= 1
 
-    return matched_indexes
+def _anonymous_tool_search_pairs(payload: Sequence[TResponseInputItem]) -> dict[int, int]:
+    """Map each anonymous search call index to its output in the original sequence."""
+    pairs: dict[int, int] = {}
+    pending: list[int] = []
+    for index, entry in enumerate(payload):
+        if not isinstance(entry, dict) or isinstance(entry.get("call_id"), str):
+            continue
+        if entry.get("type") == "tool_search_call":
+            pending.append(index)
+        elif entry.get("type") == "tool_search_output" and pending:
+            # An anonymous result completes the latest compatible request.
+            pairs[pending.pop()] = index
+    return pairs
 
 
 def _coerce_to_dict(value: object) -> dict[str, Any] | None:

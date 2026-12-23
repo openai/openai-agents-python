@@ -4,11 +4,13 @@ Agent visualization allows you to generate a structured graphical representation
 
 ## Installation
 
-Install the optional `viz` dependency group:
+Install the SDK with the `viz` extra to get the Python `graphviz` package.
 
 ```bash
 pip install "openai-agents[viz]"
 ```
+
+To render an image, [install Graphviz](https://graphviz.readthedocs.io/en/stable/manual.html#installation) on the machine that runs Python. Run `dot -V` in a terminal to check the installation. If the command prints the Graphviz version, the `dot` executable is on your `PATH`.
 
 ## Generating a graph
 
@@ -21,9 +23,9 @@ You can generate an agent visualization using the `draw_graph` function. This fu
 
 ### Example usage
 
-```python
-import os
+This script saves `agent_graph.png` in the working directory. It builds the graph without running the agents or starting the MCP server.
 
+```python
 from agents import Agent, handoff
 from agents.decorators import tool
 from agents.mcp.server import MCPServerStdio
@@ -45,13 +47,11 @@ english_agent = Agent(
     instructions="You only speak English",
 )
 
-current_dir = os.path.dirname(os.path.abspath(__file__))
-samples_dir = os.path.join(current_dir, "sample_files")
 mcp_server = MCPServerStdio(
     name="Filesystem Server, via npx",
     params={
         "command": "npx",
-        "args": ["-y", "@modelcontextprotocol/server-filesystem", samples_dir],
+        "args": ["-y", "@modelcontextprotocol/server-filesystem", "sample_files"],
     },
 )
 
@@ -63,12 +63,10 @@ triage_agent = Agent(
     mcp_servers=[mcp_server],
 )
 
-draw_graph(triage_agent)
+draw_graph(triage_agent, filename="agent_graph")
 ```
 
 ![Agent Graph](./assets/images/graph.png)
-
-This generates a graph that visually represents the structure of the **triage agent** and its connections to sub-agents and tools.
 
 `draw_graph()` recursively expands target agents supplied directly in `handoffs` or registered through `handoff(agent)`. In both forms, the graph includes each target's tools, MCP servers, and downstream handoffs. A custom `Handoff` without an available target `Agent` is rendered as a named destination only, so the graph cannot expand resources behind that destination.
 
@@ -93,17 +91,21 @@ The generated graph includes:
 ## Customizing the graph
 
 ### Showing the graph
-By default, `draw_graph` displays the graph inline. To show the graph in a separate window, write the following:
+
+Without a filename, `draw_graph` returns a `graphviz.Source` object. A Python script won't display it automatically. In a Jupyter notebook, put `draw_graph(triage_agent)` on the last line of a cell to display the graph inline.
+
+To open the graph in your system's default viewer, call `.view()` on the returned object.
 
 ```python
 draw_graph(triage_agent).view()
 ```
 
 ### Saving the graph
-By default, `draw_graph` displays the graph inline. To save it as a file, specify a filename:
+
+To save a PNG, pass a filename without the `.png` extension.
 
 ```python
 draw_graph(triage_agent, filename="agent_graph")
 ```
 
-This will generate `agent_graph.png` in the working directory.
+Graphviz writes `agent_graph.png` to the working directory.

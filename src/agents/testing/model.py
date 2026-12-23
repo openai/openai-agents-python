@@ -61,14 +61,19 @@ from openai.types.responses.response_text_done_event import (
     Logprob as ResponseTextDoneLogprob,
     LogprobTopLogprob as ResponseTextDoneTopLogprob,
 )
-from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
+from openai.types.responses.response_usage import OutputTokensDetails
 from typing_extensions import TypedDict
 
 from .._tool_invocation import tool_invocation_call_id
 from ..agent_output import AgentOutputSchemaBase
 from ..exceptions import ModelBehaviorError
 from ..handoffs import Handoff
-from ..items import ModelResponse, TResponseInputItem, TResponseOutputItem, TResponseStreamEvent
+from ..items import (
+    ModelResponse,
+    TResponseInputItem,
+    TResponseOutputItem,
+    TResponseStreamEvent,
+)
 from ..model_settings import ModelSettings
 from ..models.interface import Model, ModelTracing
 from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest
@@ -79,6 +84,7 @@ from ..usage import (
     Usage,
     _attach_normalized_usage,
     _attach_raw_usage_snapshot,
+    _copy_input_tokens_details,
     _raw_usage_snapshot,
 )
 from ..util._error_tracing import (
@@ -175,6 +181,9 @@ class ModelStep:
     call, ``responder`` to derive the result from the recorded call, or ``stream_events`` to supply
     an exact normalized event stream for advanced streaming tests. ``ScriptedModel`` also accepts
     the equivalent dictionary form described by ``ModelStepSpec``.
+
+    ``end_turn`` and ``checkpoint_reason`` apply to ordinary responses and generated streams.
+    For exact streams, use ``Model.with_turn_decision`` on the terminal event instead.
     """
 
     output: Sequence[TResponseOutputItem] = field(default_factory=tuple)
@@ -186,6 +195,8 @@ class ModelStep:
     responder: ModelResponder | None = None
     stream_events: Sequence[TResponseStreamEvent] | ModelStreamFactory | None = None
     retry_advice: ModelRetryAdvice | None = None
+    checkpoint_reason: str | None = None
+    end_turn: bool | None = None
 
     @classmethod
     def raise_error(
@@ -233,6 +244,8 @@ class ModelStepSpec(TypedDict, total=False):
     responder: ModelResponder | None
     stream_events: Sequence[TResponseStreamEvent] | ModelStreamFactory | None
     retry_advice: ModelRetryAdvice | None
+    checkpoint_reason: str | None
+    end_turn: bool | None
 
 
 _MODEL_STEP_FIELDS = frozenset(ModelStepSpec.__annotations__)
@@ -520,6 +533,8 @@ class ScriptedModel(Model):
                 response_id=step.response_id,
                 request_id=step.request_id,
                 raw_usage=step.raw_usage,
+                checkpoint_reason=step.checkpoint_reason,
+                end_turn=step.end_turn,
             )
         elif isinstance(step, Exception):
             normalized = ModelStep.raise_error(step)
@@ -556,6 +571,8 @@ class ScriptedModel(Model):
         return ModelResponse(
             output=_convert_output_items(step.output),
             usage=step.usage,
+            checkpoint_reason=step.checkpoint_reason,
+            end_turn=step.end_turn,
             response_id=step.response_id,
             request_id=step.request_id,
             raw_usage=(
@@ -690,6 +707,8 @@ def _snapshot_model_step(step: ModelStep) -> ModelStep:
         responder=step.responder,
         stream_events=stream_events,
         retry_advice=copy.deepcopy(step.retry_advice),
+        checkpoint_reason=step.checkpoint_reason,
+        end_turn=step.end_turn,
     )
 
 
@@ -783,26 +802,20 @@ def _stream_events_for_step(
     *,
     preserve_raw_usage: bool,
 ) -> list[TResponseStreamEvent]:
-    output = _convert_output_items(step.output)
-    unsupported_item = next(
-        (
-            item
-            for item in output
-            if not isinstance(
-                item,
-                ResponseApplyPatchToolCall
-                | ResponseFunctionToolCall
-                | ResponseOutputMessage
-                | ResponseReasoningItem,
+    output: list[TResponseOutputItem] = []
+    for item in _convert_output_items(step.output):
+        if not isinstance(
+            item,
+            ResponseApplyPatchToolCall
+            | ResponseFunctionToolCall
+            | ResponseOutputMessage
+            | ResponseReasoningItem,
+        ):
+            raise ModelBehaviorError(
+                f"Automatic streaming does not support {type(item).__name__}. "
+                "Use ModelStep.stream(...) to provide exact normalized stream events."
             )
-        ),
-        None,
-    )
-    if unsupported_item is not None:
-        raise ModelBehaviorError(
-            f"Automatic streaming does not support {type(unsupported_item).__name__}. "
-            "Use ModelStep.stream(...) to provide exact normalized stream events."
-        )
+        output.append(item)
     response = _response_for_step(
         step,
         output,
@@ -1137,16 +1150,16 @@ def _stream_events_for_step(
         )
         sequence_number += 1
 
-    events.append(
-        cast(
-            TResponseStreamEvent,
-            ResponseCompletedEvent(
-                type="response.completed",
-                response=response,
-                sequence_number=sequence_number,
-            ),
-        )
+    completed = ResponseCompletedEvent(
+        type="response.completed",
+        response=response,
+        sequence_number=sequence_number,
     )
+    if step.checkpoint_reason or step.end_turn is not None:
+        completed = Model.with_turn_decision(
+            completed, end_turn=step.end_turn, checkpoint_reason=step.checkpoint_reason
+        )
+    events.append(cast(TResponseStreamEvent, completed))
     return events
 
 
@@ -1209,12 +1222,7 @@ def _response_usage_for_usage(usage: Any) -> ResponseUsage:
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
         total_tokens=usage.total_tokens,
-        input_tokens_details=InputTokensDetails.model_validate(
-            {
-                "cache_write_tokens": getattr(usage.input_tokens_details, "cache_write_tokens", 0),
-                "cached_tokens": getattr(usage.input_tokens_details, "cached_tokens", 0),
-            }
-        ),
+        input_tokens_details=_copy_input_tokens_details(usage.input_tokens_details),
         output_tokens_details=OutputTokensDetails(
             reasoning_tokens=getattr(usage.output_tokens_details, "reasoning_tokens", 0)
         ),

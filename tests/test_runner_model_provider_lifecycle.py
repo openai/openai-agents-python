@@ -20,7 +20,8 @@ from agents import (
 )
 from agents.models.interface import Model, ModelProvider
 from agents.models.multi_provider import MultiProvider
-from agents.testing import ModelStep, ScriptedModel
+from agents.run_internal.run_cancellation import _run_with_cancellation
+from agents.testing import ModelStep, ScriptedModel, function_call
 from tests.model_test_helpers import get_response_obj
 
 from .test_responses import get_text_message
@@ -28,6 +29,37 @@ from .test_responses import get_text_message
 
 def _scripted_agent(*steps: Any) -> Agent[None]:
     return Agent(name="test", model=ScriptedModel(steps))
+
+
+@pytest.mark.asyncio
+async def test_cooperative_cancellation_waits_for_all_model_cleanup() -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    closed: list[ScriptedModel] = []
+
+    # Scripted responses cannot suspend resource release after a handoff.
+    class CleanupModel(ScriptedModel):
+        async def _cleanup_on_run_end(self, owner: object) -> None:
+            entered.set()
+            await release.wait()
+            closed.append(self)
+
+    first = CleanupModel([[function_call("transfer_to_second", {}, call_id="handoff")]])
+    second = CleanupModel([[get_text_message("done")]])
+    agent = Agent(name="first", model=first, handoffs=[Agent(name="second", model=second)])
+    task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(agent, "go")))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+    assert closed == [first, second]
 
 
 @pytest.mark.asyncio

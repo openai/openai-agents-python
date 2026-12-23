@@ -4,15 +4,15 @@ Guardrails enable you to do checks and validations of user input and agent outpu
 
 There are two kinds of guardrails:
 
-1. Input guardrails check the initial user input and can also check input after a handoff.
-2. Output guardrails run on the final agent output
+1. Input guardrails check the initial input and any new input you stage before resuming. You can also enable checks after a handoff.
+2. Output guardrails check the answer an agent proposes before the runner accepts it.
 
 ## Workflow boundaries
 
-Guardrails are attached to agents and tools, but they do not all run at the same points in a workflow:
+These defaults apply to a run with one user request. [Follow-ups during a run](#input-guardrails-for-live-messages) can trigger checks on other agents.
 
--   **Input guardrails** run only for the first agent by default. You can also [check the destination agent's input after each handoff](#input-guardrails-after-a-handoff).
--   **Output guardrails** run only for the agent that produces the final output.
+-   **Input guardrails** on the starting agent check the initial input. The active agent's guardrails check [input added before resuming](results.md#add-input-before-resuming). You can also [check the destination agent's input after each handoff](#input-guardrails-after-a-handoff).
+-   **Output guardrails** check a candidate answer on the agent that produced it.
 -   **Tool guardrails** run on every guarded function-tool invocation, including local MCP tools when their server configures guardrails, with input guardrails before execution and output guardrails after execution.
 
 If you need checks before and/or after each custom function-tool call in a workflow that includes managers, handoffs, or delegated specialists, use tool guardrails instead of relying only on agent-level input/output guardrails.
@@ -23,9 +23,11 @@ A guardrail can call an external classifier directly; it does not need to run an
 
 Input guardrails run in 3 steps:
 
-1. First, the guardrail receives the same input passed to the agent.
+1. The guardrail receives the initial input, a new batch of input, or the destination agent's input after a handoff.
 2. Next, the guardrail function runs to produce a [`GuardrailFunctionOutput`][agents.guardrail.GuardrailFunctionOutput], which is then wrapped in an [`InputGuardrailResult`][agents.guardrail.InputGuardrailResult]
 3. Finally, we check if [`.tripwire_triggered`][agents.guardrail.GuardrailFunctionOutput.tripwire_triggered] is true. If true, an [`InputGuardrailTripwireTriggered`][agents.exceptions.InputGuardrailTripwireTriggered] exception is raised, so you can appropriately respond to the user or handle the exception.
+
+Use `RunState.add_input()` to stage new input before resuming. Before the next model call, the runner waits for the input guardrails on the active agent and on `RunConfig`. If you only [renew a reasoning deadline](running_agents.md#resume-in-another-process), the guardrails receive a list with one `configuration_update`. A guardrail that requires a user message will block that renewal.
 
 ### Execution modes
 
@@ -39,11 +41,13 @@ An input guardrail can fail before it returns a verdict. For example, a service 
 
 For a [streaming run](streaming.md#choose-what-to-show-users), handle errors around the `async for` loop over `result.stream_events()`. With a parallel guardrail, you can receive text before the check fails. Set `run_in_parallel=False` on a check that must pass before the main agent starts. The check itself can still fail.
 
-If you pass a [session](sessions/index.md) to the runner, it saves the user input by default even if an input guardrail rejects it. This applies in both modes, with or without streaming. A later run with the same session can send the rejected input to the model. To keep that input out of session history, check it in your app and call the runner only if the check passes.
+If you pass a [session](sessions/index.md) to the runner, it saves the initial user input by default even if an input guardrail rejects it. This applies in both modes, with or without streaming. A later run with the same session can send that input to the model. To keep it out of session history, check the input in your app before calling the runner.
+
+For input staged on a `RunState`, the runner checks the new batch before saving it to the session. If these checks fail, [review the staged input](results.md#add-input-before-resuming) before retrying. A later handoff check can block a model call after the session has saved the batch.
 
 ### Input guardrails after a handoff
 
-To check what each destination agent receives, attach `input_guardrails` to those agents and pass `RunConfig(run_handoff_input_guardrails=True)` to the runner. After each handoff, the runner waits for the destination agent's checks to pass before making that agent's first model call, even for guardrails configured with `run_in_parallel=True`. The runner does not repeat `RunConfig.input_guardrails`.
+To check what each destination agent receives, attach `input_guardrails` to those agents and pass `RunConfig(run_handoff_input_guardrails=True)` to the runner. After each handoff, the runner waits for the destination agent's checks to pass before making that agent's first model call, even for guardrails configured with `run_in_parallel=True`. This handoff check doesn't repeat `RunConfig.input_guardrails`.
 
 A tripwire stops the destination model call. Tools on the source agent, handoff callbacks, and destination setup may already have run.
 
@@ -53,7 +57,18 @@ The runner does not fetch server history. A guarded handoff raises `UserError` i
 
 For runs that pause for approval, use local history and enable the option from the start and on every resume. If you omit it on resume, the runner raises `UserError`. Retry the same `RunState` with the option enabled. A checkpoint taken during a guarded handoff before the destination's first successful model response cannot be resumed.
 
+### Input guardrails for live messages
+
+The active agent checks [live messages](running_agents.md#send-input-to-an-active-run). After a handoff, the receiving agent can check a message twice.
+
+1. The runner checks the new batch with the active agent's input guardrails and those on `RunConfig`. These checks run even when `run_handoff_input_guardrails=False`. If they reject the batch, the live messages stay in the queue.
+2. If you enable [handoff checks](#input-guardrails-after-a-handoff), the receiving agent also checks its full input before its first model call. If this check fails, the queue can already be empty and the session can contain the messages.
+
+[Check where the messages are](results.md#add-input-before-resuming) before sending a replacement.
+
 ## Output guardrails
+
+With [live input](running_agents.md#send-input-to-an-active-run), a follow-up can start another turn after an answer. Each agent that produces a candidate answer runs its own output guardrails. For example, if a follow-up leads to a handoff, the runner can check the first agent's answer and then the receiving agent's answer.
 
 Output guardrails run in 3 steps:
 
@@ -63,7 +78,7 @@ Output guardrails run in 3 steps:
 
 !!! Note
 
-    Output guardrails are intended to run on the final agent output, so an agent's guardrails only run if the agent is the *last* agent. Similar to the input guardrails, we do this because guardrails tend to be related to the actual Agent - you'd run different guardrails for different agents, so colocating the code is useful for readability.
+    End hooks and output guardrails can run more than once. Wait for `Runner.run()` to return or finish consuming `result.stream_events()` before publishing the [final output](results.md#final-output).
 
     Output guardrails always run after the agent completes, so they don't support the `run_in_parallel` parameter.
 

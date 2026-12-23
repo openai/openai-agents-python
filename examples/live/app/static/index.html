@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="theme-color" content="#111116">
-    <title>GPT-Live demo</title>
+    <title>GPT-Live clothing assistant</title>
     <link rel="stylesheet" href="/static/style.css">
   </head>
   <body>
@@ -18,8 +18,8 @@
 
       <main>
         <header class="intro">
-          <h1>GPT-Live demo</h1>
-          <p class="model-label">Model: <code>gpt-live-1.1</code></p>
+          <h1>GPT-Live clothing assistant</h1>
+          <p class="model-label"><code>gpt-live-1.2</code> · Fictional orders and stock</p>
         </header>
 
         <div class="voice-console">
@@ -31,15 +31,18 @@
                 aria-pressed="false" title="Mute microphone" disabled>
                 <span class="mic-icon" aria-hidden="true"><i class="mic-slash"></i></span>
               </button>
+              <button type="button" id="camera" aria-describedby="camera-status" disabled>Share camera</button>
               <button type="button" id="play-audio" hidden>Play assistant audio</button>
             </div>
             <p id="status" class="call-status" role="status"></p>
             <p id="audio-status" class="visually-hidden" role="status"></p>
+            <p id="camera-status" class="hint" role="status">Camera off. Describe an item by voice or share video with OpenAI.</p>
             <div class="example-prompt">
               <h3>Example prompts</h3>
+              <p>"Do you have a navy hoodie in medium?"</p>
+              <p><span class="hint">With camera</span> "Do you have a top like this in the same color, size M?"</p>
               <p>"What's the status of order A zero zero four two?"</p>
               <p class="hint">After Standby, try "Actually, the last digit is three."</p>
-              <p>"Search the web for the latest OpenAI API news."</p>
             </div>
             <audio id="audio" autoplay></audio>
           </section>
@@ -58,6 +61,7 @@
             </div>
             <p id="inference" class="inference-message" role="status"></p>
             <p class="hint">After 20 seconds of inactivity, inference pauses. The call stays connected so you can speak to resume.</p>
+            <video id="preview" aria-label="Your camera preview" muted autoplay playsinline hidden></video>
           </section>
         </div>
 

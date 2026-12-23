@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import warnings as warnings_module
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -15,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx2
 import pytest
 from openai import AsyncOpenAI
+from openai.types.responses import ResponseInputTextParam
 from openai.types.responses.response_usage import (
     InputTokensDetails,
     OutputTokensDetails,
@@ -411,6 +413,106 @@ class TestOpenAIResponsesCompactionSession:
         await session.add_items(items)
 
         mock_session.add_items.assert_called_once_with(items)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("append", ["direct", "local_tool"])
+    async def test_manual_compaction_after_append_uses_current_input(self, append: str) -> None:
+        underlying = SQLiteSession("test")
+        client = MagicMock()
+        summary = {"type": "compaction", "encrypted_content": "summary"}
+        client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[summary]))
+        session = OpenAIResponsesCompactionSession(
+            "test", underlying, client=client, should_trigger_compaction=lambda _: False
+        )
+        agent = Agent(
+            name="assistant",
+            model=ScriptedModel(
+                steps=[
+                    ModelStep(output=[get_text_message("hello")], response_id="resp-first"),
+                    ModelStep(output=[get_function_tool_call("lookup")], response_id="resp-tool"),
+                ]
+            ),
+            tools=[get_function_tool(name="lookup", return_value="found")],
+            tool_use_behavior="stop_on_first_tool",
+        )
+        try:
+            await Runner.run(agent, "start", session=session)
+            if append == "direct":
+                part: ResponseInputTextParam = {"type": "input_text", "text": "new note"}
+                await session.add_items([{"role": "user", "content": [part]}])
+                part["text"] = "not stored"
+            else:
+                await Runner.run(agent, "new note", session=session)
+
+            await session.run_compaction({"force": True})
+
+            client.responses.compact.assert_awaited_once()
+            assert client.responses.compact.await_args is not None
+            request = client.responses.compact.await_args.kwargs
+            assert "previous_response_id" not in request
+            items = request["input"]
+            if append == "direct":
+                assert items[-1]["content"] == [{"type": "input_text", "text": "new note"}]
+            else:
+                assert items[-3]["content"] == "new note"
+                assert items[-2]["type"] == "function_call"
+                assert items[-1]["type"] == "function_call_output"
+                assert items[-1]["call_id"] == items[-2]["call_id"]
+                assert items[-1]["output"] == "found"
+            assert await session.get_items() == [summary]
+        finally:
+            underlying.close()
+
+    @pytest.mark.asyncio
+    async def test_empty_append_preserves_response_id(self) -> None:
+        client = MagicMock()
+        client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+        session = OpenAIResponsesCompactionSession(
+            "test", SimpleListSession(), client=client, should_trigger_compaction=lambda _: False
+        )
+        await session.run_compaction({"response_id": "resp-old"})
+        await session.add_items([])
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_awaited_once_with(
+            model=session.model, previous_response_id="resp-old"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failed_ack", [False, True])
+    async def test_append_requires_fresh_compaction_response_id(self, failed_ack: bool) -> None:
+        # Simulate a store that commits the batch before losing the acknowledgement.
+        class Store(SimpleListSession):
+            async def add_items(self, items: list[TResponseInputItem]) -> None:
+                await super().add_items(items)
+                if failed_ack:
+                    raise RuntimeError("acknowledgement failed")
+
+        client = MagicMock()
+        client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+        session = OpenAIResponsesCompactionSession(
+            "test",
+            Store(),
+            client=client,
+            compaction_mode="previous_response_id",
+            should_trigger_compaction=lambda _: False,
+        )
+        await session.run_compaction({"response_id": "resp-old"})
+        note: TResponseInputItem = {"role": "user", "content": "new note"}
+        if failed_ack:
+            with pytest.raises(RuntimeError, match="acknowledgement failed"):
+                await session.add_items([note])
+        else:
+            await session.add_items([note])
+
+        with pytest.raises(ValueError, match="requires a response_id"):
+            await session.run_compaction({"force": True})
+        client.responses.compact.assert_not_awaited()
+        assert await session.get_items() == [note]
+
+        await session.run_compaction({"force": True, "response_id": "resp-new"})
+        client.responses.compact.assert_awaited_once_with(
+            model=session.model, previous_response_id="resp-new"
+        )
 
     @pytest.mark.asyncio
     async def test_pop_item_invalidates_response_chain(self) -> None:
@@ -1245,6 +1347,63 @@ class TestOpenAIResponsesCompactionSession:
         )
         mock_session.clear_session.assert_called_once()
         mock_session.add_items.assert_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["add", "cancel_add", "clear"])
+    async def test_run_compaction_restores_history_after_in_place_clear(self, failure: str) -> None:
+        expected: list[TResponseInputItem] = [
+            {"role": "user", "content": "original"},
+            cast(
+                TResponseInputItem,
+                {
+                    "type": "function_call",
+                    "call_id": "call_123",
+                    "name": "lookup",
+                    "arguments": "{}",
+                    TOOL_CALL_SESSION_DESCRIPTION_KEY: "Look up a record.",
+                },
+            ),
+        ]
+        error = asyncio.CancelledError() if failure == "cancel_add" else RuntimeError(failure)
+
+        # SimpleListSession normally copies even when the entire history fits the limit.
+        class InPlaceSession(SimpleListSession):
+            fail_add = failure != "clear"
+
+            async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
+                if limit is None or limit >= len(self.saved_items):
+                    return self.saved_items
+                return await super().get_items(limit)
+
+            async def clear_session(self) -> None:
+                await super().clear_session()
+                if failure == "clear":
+                    raise error
+
+            async def add_items(self, items: list[TResponseInputItem]) -> None:
+                if self.fail_add:
+                    self.fail_add = False
+                    raise error
+                await super().add_items(items)
+
+        backend = InPlaceSession(history=deepcopy(expected))
+        client = MagicMock()
+        client.responses.compact = AsyncMock(
+            return_value=SimpleNamespace(output=[{"role": "assistant", "content": "compacted"}])
+        )
+        session = OpenAIResponsesCompactionSession(
+            "test",
+            backend,
+            client=client,
+            compaction_mode="input",
+            max_rollback_items=len(expected),
+        )
+
+        with pytest.raises(type(error)) as caught:
+            await session.run_compaction({"force": True})
+
+        assert caught.value is error
+        assert await session.get_items() == expected
 
     @pytest.mark.asyncio
     async def test_run_compaction_restores_history_when_replacement_add_fails(self) -> None:

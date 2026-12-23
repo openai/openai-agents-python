@@ -16,6 +16,7 @@ from .._tool_identity import get_function_tool_trace_name
 from ..agent import Agent
 from ..items import (
     HandoffCallItem,
+    ProviderItem,
     ToolCallItem,
     ToolCallItemTypes,
     ToolCallOutputItem,
@@ -79,6 +80,10 @@ class AgentToolUseTracker:
         tool_name_iter = iter(processed_response.tools_used)
         tool_names: list[str] = []
         for item in processed_response.new_items:
+            if isinstance(item, ProviderItem) and item.raw_item.get("type") == "clock_call_output":
+                # The hosted clock has no entry in tools_used and needs no local dispatch.
+                tool_names.append("clock")
+                continue
             if not isinstance(item, _PROCESSED_RESPONSE_TOOL_ITEM_TYPES):
                 continue
             tool_name = next(tool_name_iter, None)

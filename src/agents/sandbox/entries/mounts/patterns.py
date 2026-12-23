@@ -102,6 +102,32 @@ def _require_mount_config(
     return config
 
 
+_RCLONE_CONFIG = ".sandbox-rclone-config"
+_BLOBFUSE_CONFIG = ".sandbox-blobfuse-config"
+_BLOBFUSE_CACHE = ".sandbox-blobfuse-cache"
+_MOUNTPOINT_ENV = ".sandbox-mountpoint-env"
+
+
+def _session_mount_dir(prefix: str, session_hex: str) -> Path:
+    return posix_path_as_path(coerce_posix_path(f"{prefix}/{session_hex}"))
+
+
+def generated_mount_paths(pattern: object, session_hex: str) -> set[Path]:
+    """Recover SDK-owned exclusions when a retained mount does not run apply again."""
+    if isinstance(pattern, RcloneMountPattern):
+        return {_session_mount_dir(_RCLONE_CONFIG, session_hex)}
+    if isinstance(pattern, FuseMountPattern):
+        cache = (
+            posix_path_as_path(coerce_posix_path(pattern.cache_path))
+            if pattern.cache_path is not None
+            else _session_mount_dir(_BLOBFUSE_CACHE, session_hex)
+        )
+        return {_session_mount_dir(_BLOBFUSE_CONFIG, session_hex), cache}
+    if isinstance(pattern, MountpointMountPattern):
+        return {_session_mount_dir(_MOUNTPOINT_ENV, session_hex)}
+    return set()
+
+
 async def _write_sensitive_config_file(
     session: BaseSandboxSession,
     path: Path,
@@ -344,12 +370,10 @@ class FuseMountPattern(MountPatternBase):
             # Keep mount scratch state inside the workspace so session helpers can create/write it
             # through the normal workspace-scoped API.
             else posix_path_as_path(
-                coerce_posix_path(f".sandbox-blobfuse-cache/{session_id.hex}/{account}/{container}")
+                coerce_posix_path(f"{_BLOBFUSE_CACHE}/{session_id.hex}/{account}/{container}")
             )
         )
-        config_dir = posix_path_as_path(
-            coerce_posix_path(f".sandbox-blobfuse-config/{session_id.hex}")
-        )
+        config_dir = _session_mount_dir(_BLOBFUSE_CONFIG, session_id.hex)
         config_name = f"{account}_{container}".replace("/", "_")
         config_path = config_dir / f"{config_name}.yaml"
         command_mount_path = session.normalize_path(mount_path)
@@ -525,9 +549,7 @@ class MountpointMountPattern(MountPatternBase):
             command_hash = hashlib.sha256(
                 f"{bucket}\0{sandbox_path_str(path)}".encode()
             ).hexdigest()[:16]
-            config_dir = posix_path_as_path(
-                coerce_posix_path(f".sandbox-mountpoint-env/{session_id.hex}")
-            )
+            config_dir = _session_mount_dir(_MOUNTPOINT_ENV, session_id.hex)
             env_path = config_dir / f"{command_hash}.env"
             stdout_path = config_dir / f"{command_hash}.stdout"
             stderr_path = config_dir / f"{command_hash}.stderr"
@@ -914,6 +936,20 @@ class RcloneMountPattern(MountPatternBase):
                 context={"type": config.mount_type},
             )
 
+    @staticmethod
+    def _runtime_config_path(session: BaseSandboxSession, config: RcloneMountConfig) -> Path:
+        session_id = getattr(session.state, "session_id", None)
+        if session_id is None:
+            raise MountConfigError(
+                message="mount session is missing session_id",
+                context={"type": config.mount_type},
+            )
+        session_id_str = session_id.hex
+        # Keep generated rclone config under the workspace root so `session.mkdir()` /
+        # `session.write()` can handle it without special-casing absolute paths.
+        config_dir = _session_mount_dir(_RCLONE_CONFIG, session_id_str)
+        return config_dir / f"{config.remote_name}.conf"
+
     @_redact_mount_lifecycle_error
     async def apply(
         self,
@@ -940,19 +976,8 @@ class RcloneMountPattern(MountPatternBase):
                 context={"type": rclone_config.mount_type},
             )
 
-        session_id = getattr(session.state, "session_id", None)
-        if session_id is None:
-            raise MountConfigError(
-                message="mount session is missing session_id",
-                context={"type": rclone_config.mount_type},
-            )
-        session_id_str = session_id.hex
-        # Keep generated rclone config under the workspace root so `session.mkdir()` /
-        # `session.write()` can handle it without special-casing absolute paths.
-        config_dir = posix_path_as_path(
-            coerce_posix_path(f".sandbox-rclone-config/{session_id_str}")
-        )
-        config_path = config_dir / f"{rclone_config.remote_name}.conf"
+        config_path = self._runtime_config_path(session, rclone_config)
+        config_dir = config_path.parent
         await session.mkdir(path, parents=True)
         await session.mkdir(config_dir, parents=True)
         session.register_persist_workspace_skip_path(config_dir)
@@ -1013,13 +1038,34 @@ class RcloneMountPattern(MountPatternBase):
                 shell=False,
             )
 
+        # Explicit remote names can be shared by unrelated sessions on the same host.
+        config_path = session.normalize_path(self._runtime_config_path(session, rclone_config))
+        if self.mode == "fuse" and session.state.type == "unix_local":
+            from ...sandboxes.unix_local import UnixLocalSandboxSession
+
+            # Match the argv actually launched by UnixLocal, including workspace-relative paths.
+            root = session._workspace_root_path().resolve()
+            _, target_arg, config_path_arg = (
+                UnixLocalSandboxSession._workspace_relative_command_parts(
+                    ["rclone", path, config_path], root
+                )
+            )
+        else:
+            target_arg = sandbox_path_str(path)
+            config_path_arg = sandbox_path_str(config_path)
+        config_arg = re.escape(config_path_arg)
+        # A session can also mount the same remote at more than one destination.
+        source = re.escape(f"{rclone_config.remote_name}:{rclone_config.remote_path}")
+        if self.mode == "fuse":
+            command = rf"mount {source} {re.escape(target_arg)}( --read-only)?"
+        else:
+            address = self.nfs_addr or "127.0.0.1:2049"
+            command = rf"serve nfs {source} --addr {re.escape(address)}"
+        pattern = rf"^([^ ]*/)?rclone {command} --config {config_arg}( |$)"
         await session.exec(
             "sh",
             "-lc",
-            (
-                "pkill -f -- "
-                f"'rclone (mount|serve nfs) {rclone_config.remote_name}:' >/dev/null 2>&1 || true"
-            ),
+            f"pkill -f -- {shlex.quote(pattern)} >/dev/null 2>&1 || true",
             shell=False,
         )
 

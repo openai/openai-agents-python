@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Generic, Literal
@@ -15,6 +17,7 @@ from ._config_coercion import (
     coerce_dataclass_config,
     coerce_pydantic_config,
 )
+from .exceptions import UserError
 from .guardrail import InputGuardrail, OutputGuardrail
 from .handoffs import HandoffHistoryMapper, HandoffInputFilter
 from .items import TResponseInputItem
@@ -357,6 +360,129 @@ class SandboxRunConfig:
             )
 
 
+class RunInputQueue:
+    """Collect live user messages for one active run on the current event loop.
+
+    Pass the queue as ``RunConfig(input_queue=updates)``. Call ``updates.add_input(text)``
+    from another task or a stream handler to queue a follow-up after the initial request.
+    Call ``updates.steer(text)`` to interrupt an open request when safe. The runner checks
+    new messages with input guardrails before including them in the next request.
+
+    The queue holds up to 64 messages and 64 KiB of UTF-8 text in total. Both methods
+    raise ``UserError`` before queuing or interrupting if a limit would be exceeded.
+    Live messages awaiting a model response still count while the run is active.
+    Limit each sender's rate and message size before forwarding untrusted input.
+
+    A queued message can start another turn after the agent answers. End hooks and
+    output guardrails can run more than once. Wait for ``Runner.run()`` to return or
+    finish consuming ``result.stream_events()`` before you publish ``result.final_output``
+    or close resources the run still needs.
+
+    A local Session write that has started settles before cancellation so a saved
+    message doesn't return to the queue. Configure timeouts on the Session client.
+    Approvals, explicit stops and turn limits still apply. Unconsumed messages stay
+    in this queue. Pass it again on resume or call ``updates.take_pending_input()``
+    after the run stops to recover the messages. The queue is local to this process.
+    ``RunState`` does not save it, and nested agent tools do not inherit it.
+
+    The runner raises ``UserError`` if a raw request would replace a queued
+    message or a tool decision. Remove the ``input`` override for Responses
+    or the ``messages`` override for Chat Completions before you retry.
+    """
+
+    def __init__(self) -> None:
+        self._messages: list[str] = []
+        self._steering: asyncio.Future[None] | None = None
+        self._in_flight: list[tuple[str, TResponseInputItem]] = []
+        self._saved = 0
+
+    def add_input(self, text: str) -> None:
+        """Queue a user message without interrupting inference or tool execution."""
+        if not isinstance(text, str):
+            raise TypeError("Live input must be a string")
+        pending = self._messages + [message for message, _ in self._in_flight]
+        byte_limit = 64 * 1024
+        if (
+            len(pending) >= 64
+            or len(text) > byte_limit
+            or len(text.encode()) + sum(len(message.encode()) for message in pending) > byte_limit
+        ):
+            raise UserError(
+                "Live input is limited to 64 pending messages and 64 KiB of UTF-8 text."
+            )
+        self._messages.append(text)
+
+    def steer(self, text: str) -> None:
+        """Interrupt a replay-safe model request and queue text for the next turn.
+
+        The runner drops unread output and restarts from accepted history. Already
+        delivered stream events remain visible. Dispatched requests count toward the
+        turn limit and may incur charges even without a reported token count.
+
+        Once the runner accepts a response, its hooks and tools can finish. Steering
+        also queues the text without interrupting when replay could repeat remote work,
+        including hosted tools, mutable conversations, unstored response chains, saved
+        prompts and raw request overrides. Use ``add_input()`` if your provider does
+        other work that the runner cannot safely repeat.
+        """
+        self.add_input(text)
+        if self._steering is not None:
+            self._steering.set_result(None)
+            # Only the request that was in flight should observe this signal.
+            self._steering = asyncio.get_running_loop().create_future()
+
+    @property
+    def pending_input(self) -> list[str]:
+        """Return a copy of the messages the runner has yet to take."""
+        return list(self._messages)
+
+    def take_pending_input(self) -> list[str]:
+        """Remove and return all queued messages in the order they arrived.
+
+        If an active run owns the queue, this raises ``UserError`` without removing messages.
+
+        If an input guardrail rejects a follow-up, ``state.clear_pending_input()`` does
+        not remove it from the queue. After the run stops, call ``updates.take_pending_input()``.
+        Use ``updates.add_input(text)`` to queue the replacement and any messages you
+        want to keep before resuming with the same queue.
+
+        If steering interrupted the first request in a stored response chain,
+        ``state.pending_input`` may contain the original task. Keep it there when
+        you replace the rejected message. The runner can't restore a hosted tool
+        approval this way. Review the action again before you authorize it.
+
+        To transfer messages to a paused ``RunState`` instead, call ``state.add_input(text)``
+        for each returned string. Keep the list until you save the state.
+        """
+        if self._steering is not None:
+            raise UserError("Cannot take pending input while an active run owns the queue")
+        messages = self._messages
+        self._messages = []
+        return messages
+
+
+@contextmanager
+def _input_queue_scope(
+    queue: RunInputQueue | None, *, recover: bool = False
+) -> Iterator[asyncio.Future[None] | None]:
+    """Claim the queue and give the first request its steering signal."""
+    if queue is None:
+        yield None
+        return
+    if queue._steering is not None:
+        raise UserError("A RunInputQueue can belong to only one active run")
+    queue._steering = asyncio.get_running_loop().create_future()
+    try:
+        yield queue._steering
+    finally:
+        if recover:
+            # A fresh, failed run has no caller-owned state. Leave saved input in the Session.
+            queue._messages[:0] = [text for text, _ in queue._in_flight[queue._saved :]]
+        queue._in_flight.clear()
+        queue._saved = 0
+        queue._steering = None
+
+
 @dataclass
 class RunConfig:
     """Configures settings for the entire agent run."""
@@ -406,10 +532,16 @@ class RunConfig:
     """
 
     input_guardrails: list[InputGuardrail[Any]] | None = None
-    """A list of input guardrails to run on the initial run input."""
+    """Guardrails for the initial input and each batch of pending messages from
+    ``RunState`` or ``RunInputQueue``. Before sending a batch to the model, the runner
+    waits for these guardrails and the current agent's input guardrails to pass.
+    """
 
     output_guardrails: list[OutputGuardrail[Any]] | None = None
-    """A list of output guardrails to run on the final output of the run."""
+    """Guardrails that check each answer after ``RunHooks.on_agent_end`` and
+    ``AgentHooks.on_end``. With live input, the runner can check several answers in
+    one run. On success, ``result.final_output`` contains only the last answer.
+    """
 
     tracing_disabled: bool = False
     """Whether tracing is disabled for the agent run. If disabled, we will not trace the agent run.
@@ -527,8 +659,9 @@ class RunConfig:
     These checks block even when a guardrail normally runs in parallel. With local history,
     they see the destination's input after handoff and model input filters. With a fresh
     ``auto_previous_response_id=True`` chain, they also see earlier items from this run,
-    including tool results already sent to the server. Run-level input guardrails do not
-    run again. Source tools, handoff callbacks, and destination setup may already have run.
+    including tool results already sent to the server. A handoff alone does not trigger
+    run-level input guardrails. Source tools, handoff callbacks, and destination setup
+    may already have run.
 
     A guarded handoff raises ``UserError`` before the destination's first model call if it
     uses ``conversation_id``, starts with a ``previous_response_id``, or resumes server-managed
@@ -549,6 +682,21 @@ class RunConfig:
     taken during a guarded transfer, before the first destination response succeeds, cannot
     be resumed.
     """
+
+    input_guardrail_input_format: Literal["preserve", "input_items"] | None = None
+    """Choose the input format for initial agent and run-level input guardrails.
+
+    - ``None`` (default) preserves strings in non-streaming runs and wraps them in a list
+      containing a user message in streaming runs.
+    - ``"preserve"`` passes prepared strings through in both modes.
+    - ``"input_items"`` wraps prepared strings in a list containing a user message in both modes.
+
+    Prepared lists, including input combined with session history, remain lists. This option
+    does not change model input, result input, or checks after a handoff or on resume.
+    """
+
+    input_queue: RunInputQueue | None = None
+    """Optional queue for live user messages. Pass one queue per active run."""
 
     if TYPE_CHECKING:
 
@@ -582,9 +730,17 @@ class RunConfig:
                 str | OutputGuardrailBlockedMessageFormatter | None
             ) = None,
             run_handoff_input_guardrails: bool = False,
+            input_guardrail_input_format: Literal["preserve", "input_items"] | None = None,
+            input_queue: RunInputQueue | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
+        if self.input_guardrail_input_format not in (None, "preserve", "input_items"):
+            raise ValueError(
+                "input_guardrail_input_format must be 'preserve', 'input_items', or None"
+            )
+        if self.input_queue is not None and not isinstance(self.input_queue, RunInputQueue):
+            raise TypeError("input_queue must be a RunInputQueue or None")
         if not isinstance(self.run_handoff_input_guardrails, bool):
             raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):
@@ -676,6 +832,7 @@ __all__ = [
     "OutputGuardrailBlockedMessageFormatter",
     "ReasoningItemIdPolicy",
     "RunConfig",
+    "RunInputQueue",
     "RunOptions",
     "SandboxArchiveLimits",
     "SandboxConcurrencyLimits",

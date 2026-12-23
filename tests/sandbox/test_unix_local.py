@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -28,11 +29,13 @@ from agents.sandbox import (
     SandboxPathGrant,
     SandboxRunConfig,
 )
+from agents.sandbox.apply_patch import WorkspaceEditor
 from agents.sandbox.capabilities import Shell
 from agents.sandbox.errors import (
     ApplyPatchDiffError,
     ExecNonZeroError,
     ExecTimeoutError,
+    ExecTransportError,
     PtySessionNotFoundError,
     WorkspaceArchiveWriteError,
 )
@@ -877,6 +880,593 @@ async def test_unix_local_rejects_host_path_before_creating_workspace(
 
 @pytest.mark.review_optional
 class TestUnixLocalPty:
+    @pytest.mark.requires_native_macos_sandbox
+    @pytest.mark.parametrize("completed", [False, True], ids=["shutdown", "poll"])
+    def test_pipe_cleanup_does_not_wait_for_another_sessions_tty(
+        self, tmp_path: Path, completed: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        async def exercise() -> None:
+            # A private loop isolates the one-worker pool from the rest of the test suite.
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            client = UnixLocalSandboxClient()
+            workspace = tmp_path / "pipe"
+            terminal = tmp_path / "tty"
+            async with (
+                await client.create(manifest=Manifest(root=str(workspace))) as pipe,
+                await client.create(manifest=Manifest(root=str(terminal))) as tty,
+            ):
+                # Return the resolved workspace only after the TTY reader owns the worker.
+                prepared = asyncio.Event()
+                release_launch = asyncio.Event()
+                to_thread = asyncio.to_thread
+
+                async def hold_resolution(fn: Any, *args: Any, **kwargs: Any) -> Any:
+                    result = await to_thread(fn, *args, **kwargs)
+                    if getattr(fn, "__self__", None) == workspace and fn.__name__ == "resolve":
+                        prepared.set()
+                        await release_launch.wait()
+                    return result
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(asyncio, "to_thread", hold_resolution)
+                    launch = asyncio.create_task(
+                        pipe.pty_exec_start(
+                            "while [ ! -f release ]; do sleep 0.02; done; echo finished",
+                            yield_time_s=0,
+                        )
+                    )
+                    try:
+                        await asyncio.wait_for(prepared.wait(), timeout=5)
+                        prompt = await tty.pty_exec_start(
+                            "echo ready > ready; read line; echo received-$line",
+                            tty=True,
+                            yield_time_s=0,
+                        )
+                        assert prompt.process_id is not None
+                        await _wait_for_exec_file(terminal / "ready")
+                        release_launch.set()
+                        done, _ = await asyncio.wait({launch}, timeout=3)
+                        assert launch in done
+                        started = await launch
+                    finally:
+                        release_launch.set()
+                        if not launch.done():
+                            await tty.pty_terminate_all()
+                        await asyncio.gather(launch, return_exceptions=True)
+
+                assert started.process_id is not None
+                entry = cast(UnixLocalSandboxSession, pipe._inner)._pty_processes[
+                    started.process_id
+                ]
+                if completed:
+                    (workspace / "release").touch()
+                    await asyncio.wait_for(entry.output_closed.wait(), timeout=5)
+                    work: asyncio.Task[Any] = asyncio.create_task(
+                        pipe.pty_write_stdin(session_id=started.process_id, chars="")
+                    )
+                else:
+                    work = asyncio.create_task(pipe.shutdown())
+                try:
+                    done, _ = await asyncio.wait({work}, timeout=3)
+                    assert work in done
+                    result = await work
+                    if completed:
+                        assert result.exit_code == 0
+                        assert result.output == b"finished\n"
+                    else:
+                        assert entry.process.returncode == -signal.SIGKILL
+                    response = await tty.pty_write_stdin(session_id=prompt.process_id, chars="ok\n")
+                    assert b"received-ok" in response.output
+                finally:
+                    await tty.pty_terminate_all()
+                    await asyncio.gather(work, return_exceptions=True)
+
+        asyncio.run(exercise())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("operation", ["stop", "shutdown"])
+    async def test_pty_start_rejected_until_cleanup_finishes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+    ) -> None:
+        client = UnixLocalSandboxClient()
+        async with await client.create(manifest=Manifest(root=str(tmp_path))) as session:
+            inner = cast(UnixLocalSandboxSession, session._inner)
+
+            # Exercise the interval after the process table drains but before cleanup returns.
+            async def try_start() -> None:
+                with pytest.raises(ExecTransportError, match="interrupted by cleanup"):
+                    await session.pty_exec_start("echo", "late", shell=False)
+
+            async def unexpected_preparation() -> None:
+                pytest.fail("Cleanup must reject new commands before resolving the environment.")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(inner, "_resolved_exec_context", unexpected_preparation)
+                if operation == "stop":
+                    patch.setattr(inner, "_persist_snapshot", try_start)
+                    await session.stop()
+                else:
+                    patch.setattr(inner, "_shutdown_backend", try_start)
+                    await session.shutdown()
+
+    @pytest.mark.asyncio
+    async def test_stop_during_pty_preparation_prevents_spawn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = UnixLocalSandboxClient()
+        async with await client.create(manifest=Manifest(root=str(tmp_path))) as session:
+            inner = cast(UnixLocalSandboxSession, session._inner)
+            resolve = inner._resolved_exec_context
+
+            # Complete a stop inside the preparation window before any subprocess exists.
+            async def resolve_across_stop() -> tuple[dict[str, str], str]:
+                context = await resolve()
+                await session.stop()
+                return context
+
+            async def unexpected_spawn(*args: Any, **kwargs: Any) -> None:
+                pytest.fail("A stopped launch must not start a child.")
+
+            monkeypatch.setattr(inner, "_resolved_exec_context", resolve_across_stop)
+            monkeypatch.setattr(inner, "_spawn_pty", unexpected_spawn)
+            with pytest.raises(ExecTransportError, match="interrupted by cleanup"):
+                await session.pty_exec_start("echo", "stale", shell=False)
+
+    @pytest.mark.asyncio
+    @pytest.mark.requires_native_macos_sandbox
+    @pytest.mark.parametrize(
+        "operation,tty",
+        [
+            ("stop", False),
+            ("stop", True),
+            ("shutdown", False),
+            ("shutdown", True),
+            ("cancel_stop_then_shutdown", False),
+        ],
+    )
+    async def test_cleanup_during_pty_launch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tty: bool, operation: str
+    ) -> None:
+        client = UnixLocalSandboxClient()
+        manifest = Manifest(root=str(tmp_path / "workspace"))
+        async with await client.create(manifest=manifest) as session:
+            inner = cast(UnixLocalSandboxSession, session._inner)
+            spawn = inner._spawn_pty
+            terminate = inner.pty_terminate_all
+            launched: asyncio.Future[_UnixPtyProcessEntry] = (
+                asyncio.get_running_loop().create_future()
+            )
+            release = asyncio.Event()
+            draining = asyncio.Event()
+            drained = asyncio.Event()
+
+            # Hold the real child at the point before the session can register it.
+            async def delayed_spawn(*args: Any, **kwargs: Any) -> _UnixPtyProcessEntry:
+                child = await spawn(*args, **kwargs)
+                launched.set_result(child)
+                await release.wait()
+                return child
+
+            async def observe_cleanup() -> None:
+                draining.set()
+                await terminate()
+                drained.set()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(inner, "_spawn_pty", delayed_spawn)
+                patch.setattr(inner, "pty_terminate_all", observe_cleanup)
+                start = asyncio.create_task(
+                    session.pty_exec_start("sleep", "30", shell=False, tty=tty, yield_time_s=0)
+                )
+                cleanup = None
+                try:
+                    child = (await asyncio.wait_for(launched, timeout=5)).process
+                    assert child.returncode is None
+                    cleanup = asyncio.create_task(
+                        session.shutdown() if operation == "shutdown" else session.stop()
+                    )
+                    await asyncio.wait_for(draining.wait(), timeout=5)
+                    if operation == "cancel_stop_then_shutdown":
+                        cleanup.cancel()
+                        with pytest.raises(asyncio.CancelledError):
+                            await cleanup
+                        draining.clear()
+                        cleanup = asyncio.create_task(session.shutdown())
+                        await asyncio.wait_for(draining.wait(), timeout=5)
+                    assert not drained.is_set()
+                    with pytest.raises(ExecTransportError, match="interrupted by cleanup"):
+                        await session.pty_exec_start("echo", "late", shell=False, tty=tty)
+                    release.set()
+                    await asyncio.wait_for(cleanup, timeout=5)
+                    with pytest.raises(ExecTransportError) as error:
+                        await asyncio.wait_for(start, timeout=5)
+                    assert not error.value.context.get("retry_safe")
+                    assert child.returncode == -signal.SIGKILL
+                finally:
+                    release.set()
+                    await asyncio.gather(start, return_exceptions=True)
+                    if cleanup is not None:
+                        await asyncio.gather(cleanup, return_exceptions=True)
+
+            if operation == "stop":
+                update = await session.pty_exec_start("echo", "again", shell=False)
+                assert update.exit_code == 0
+                assert update.output == b"again\n"
+
+    @pytest.mark.asyncio
+    @pytest.mark.requires_native_macos_sandbox
+    @pytest.mark.parametrize("write", [False, True], ids=["start", "write"])
+    async def test_output_deadline_does_not_publish_detached_pty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, write: bool
+    ) -> None:
+        async with await UnixLocalSandboxClient().create(
+            manifest=Manifest(root=str(tmp_path / "workspace"))
+        ) as session:
+            inner = cast(UnixLocalSandboxSession, session._inner)
+            collect = inner._collect_pty_output
+            terminate = inner._terminate_pty_entry
+            collecting = asyncio.Event()
+            detached = asyncio.Event()
+            release = asyncio.Event()
+
+            # Let the real output deadline expire after removal but before the child is killed.
+            async def collect_after_detach(**kwargs: Any) -> tuple[bytes, int | None, bool]:
+                collecting.set()
+                await detached.wait()
+                return await collect(**kwargs)
+
+            async def hold_termination(entry: _UnixPtyProcessEntry) -> None:
+                detached.set()
+                await release.wait()
+                await terminate(entry)
+
+            if write:
+                started = await session.pty_exec_start("cat", shell=False, tty=True, yield_time_s=0)
+                assert started.process_id is not None
+                operation = session.pty_write_stdin(
+                    session_id=started.process_id, chars="x", yield_time_s=0
+                )
+            else:
+                operation = session.pty_exec_start("cat", shell=False, tty=True, yield_time_s=0)
+
+            monkeypatch.setattr(inner, "_collect_pty_output", collect_after_detach)
+            monkeypatch.setattr(inner, "_terminate_pty_entry", hold_termination)
+            update = asyncio.create_task(operation)
+            cleanup = None
+            try:
+                await asyncio.wait_for(collecting.wait(), timeout=5)
+                cleanup = asyncio.create_task(session.stop())
+                if write:
+                    with pytest.raises(PtySessionNotFoundError):
+                        await asyncio.wait_for(update, timeout=5)
+                else:
+                    with pytest.raises(ExecTransportError) as error:
+                        await asyncio.wait_for(update, timeout=5)
+                    assert not error.value.context.get("retry_safe")
+            finally:
+                release.set()
+                detached.set()
+                await asyncio.gather(update, return_exceptions=True)
+                if cleanup is not None:
+                    await asyncio.wait_for(cleanup, timeout=5)
+
+    @pytest.mark.asyncio
+    @pytest.mark.requires_native_macos_sandbox
+    async def test_late_write_preserves_reused_pty_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with await UnixLocalSandboxClient().create(
+            manifest=Manifest(root=str(tmp_path / "workspace"))
+        ) as session:
+            inner = cast(UnixLocalSandboxSession, session._inner)
+            old = await session.pty_exec_start("cat", shell=False, tty=True, yield_time_s=0)
+            session_id = old.process_id
+            assert session_id is not None
+            collecting = asyncio.Event()
+            release = asyncio.Event()
+            collect = inner._collect_pty_output
+
+            # Hold the old write across stop, then force a legal reuse of its released ID.
+            async def delayed_collect(**kwargs: Any) -> tuple[bytes, int | None, bool]:
+                collecting.set()
+                await release.wait()
+                return await collect(**kwargs)
+
+            write = asyncio.create_task(session.pty_write_stdin(session_id=session_id, chars="a"))
+            try:
+                with monkeypatch.context() as patch:
+                    patch.setattr(inner, "_collect_pty_output", delayed_collect)
+                    await asyncio.wait_for(collecting.wait(), timeout=5)
+                await session.stop()
+                monkeypatch.setattr(
+                    unix_local_module, "allocate_pty_process_id", lambda used: session_id
+                )
+                new = await session.pty_exec_start(
+                    "sh",
+                    "-c",
+                    'read line; echo "received:$line"',
+                    shell=False,
+                    tty=True,
+                    yield_time_s=0,
+                )
+                assert new.process_id == session_id
+            finally:
+                release.set()
+                await asyncio.wait_for(write, timeout=5)
+
+            result = await session.pty_write_stdin(
+                session_id=session_id, chars="ok\n", yield_time_s=2
+            )
+            assert result.exit_code == 0
+            assert b"received:ok" in result.output
+
+    @pytest.mark.asyncio
+    @pytest.mark.requires_native_macos_sandbox
+    @pytest.mark.skipif(not hasattr(os, "waitid"), reason="Requires non-reaping exit observation.")
+    @pytest.mark.parametrize(
+        "tty,detached",
+        [(False, False), (False, True), (True, False)],
+        ids=["pipe", "detached", "terminal"],
+    )
+    async def test_interrupted_pty_launch_after_leader_exit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tty: bool, detached: bool
+    ) -> None:
+        workspace = tmp_path / "workspace"
+        async with await UnixLocalSandboxClient().create(
+            manifest=Manifest(root=str(workspace))
+        ) as session:
+            inner = cast(UnixLocalSandboxSession, session._inner)
+            spawn = inner._spawn_pty
+            pid_path = workspace / "pids"
+            command = ("sh", "-c", "sleep 30 & echo $$ $! > pids; exit 0")
+            if tty:
+                # A child that ignores SIGHUP survives terminal closure without group cleanup.
+                command = (
+                    "sh",
+                    "-c",
+                    "trap '' HUP; sleep 30 </dev/null >/dev/null 2>&1 & echo $$ $! > pids; exit 0",
+                )
+            elif detached:
+                command = (
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    "import os, subprocess\n"
+                    "child = subprocess.Popen(['sleep', '30'], start_new_session=True)\n"
+                    "with open('pids', 'w') as f: print(os.getpid(), child.pid, file=f)",
+                )
+
+            # Observe a real exited leader without freeing its PID before cleanup takes ownership.
+            launched: asyncio.Future[_UnixPtyProcessEntry] = (
+                asyncio.get_running_loop().create_future()
+            )
+            release = asyncio.Event()
+            terminate = inner.pty_terminate_all
+
+            async def delayed_spawn(*args: Any, **kwargs: Any) -> _UnixPtyProcessEntry:
+                entry = await spawn(*args, **kwargs)
+                launched.set_result(entry)
+                await release.wait()
+                return entry
+
+            async def drain() -> None:
+                asyncio.get_running_loop().call_soon(release.set)
+                await terminate()
+
+            monkeypatch.setattr(inner, "_spawn_pty", delayed_spawn)
+            monkeypatch.setattr(inner, "pty_terminate_all", drain)
+            start = asyncio.create_task(session.pty_exec_start(*command, shell=False, tty=tty))
+            try:
+                leader = (await asyncio.wait_for(launched, timeout=5)).process
+                parent, child = map(int, (await _wait_for_exec_file(pid_path)).split())
+                assert leader.pid == parent
+                assert os.getpgid(child) == (child if detached else parent)
+                for _ in range(500):
+                    if os.waitid(os.P_PID, parent, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                        break
+                    await asyncio.sleep(0.01)
+                else:
+                    pytest.fail("The leader did not exit.")
+                await asyncio.wait_for(session.shutdown(), timeout=5)
+                with pytest.raises(ExecTransportError):
+                    await start
+                assert leader.returncode == 0
+                if detached:
+                    assert os.getpgid(child) == child
+                else:
+                    await _wait_for_exec_exit(child, orphan=True)
+            finally:
+                release.set()
+                await asyncio.gather(start, return_exceptions=True)
+                if pid_path.exists():
+                    parent, child = map(int, pid_path.read_text().split())
+                    with contextlib.suppress(ProcessLookupError):
+                        if os.getpgid(child) == (child if detached else parent):
+                            os.kill(child, signal.SIGKILL)
+
+    @pytest.mark.asyncio
+    @pytest.mark.requires_native_macos_sandbox
+    @pytest.mark.skipif(not hasattr(os, "waitid"), reason="Requires non-reaping exit observation.")
+    async def test_detached_watcher_cannot_reap_exiting_group_leader(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async with await UnixLocalSandboxClient().create(
+            manifest=Manifest(root=str(tmp_path))
+        ) as session:
+            inner = cast(UnixLocalSandboxSession, session._inner)
+            polling = asyncio.Event()
+            wait = inner._wait_pty_exit
+            terminate = inner._terminate_pty_entry
+
+            async def observe_poll(process: subprocess.Popen[bytes]) -> None:
+                polling.set()
+                await wait(process)
+
+            # Hold disposal after removal until the shell exits and the watcher settles.
+            async def delayed_termination(entry: _UnixPtyProcessEntry) -> None:
+                try:
+                    (tmp_path / "release").touch()
+                    assert entry.wait_task is not None
+                    await asyncio.wait_for(
+                        asyncio.gather(entry.wait_task, return_exceptions=True), 5
+                    )
+                    for _ in range(500):
+                        if entry.process.returncode is not None or os.waitid(
+                            os.P_PID, entry.process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                    else:
+                        pytest.fail("The detached shell did not exit.")
+                    assert entry.process.returncode is None
+                finally:
+                    await terminate(entry)
+
+            monkeypatch.setattr(inner, "_wait_pty_exit", observe_poll)
+            command = (
+                "exec >/dev/null 2>&1; sleep 30 & echo $$ $! > pids; "
+                "while [ ! -f release ]; do sleep 0.02; done"
+            )
+            pid_path = tmp_path / "pids"
+            try:
+                started = await session.pty_exec_start(
+                    "sh", "-c", command, shell=False, yield_time_s=0
+                )
+                assert started.process_id is not None
+                parent, child = map(int, (await _wait_for_exec_file(pid_path)).split())
+                assert os.getpgid(child) == parent
+                await asyncio.wait_for(polling.wait(), timeout=5)
+                monkeypatch.setattr(inner, "_terminate_pty_entry", delayed_termination)
+                await session.stop()
+                await _wait_for_exec_exit(child, orphan=True)
+            finally:
+                if pid_path.exists():
+                    parent, child = map(int, pid_path.read_text().split())
+                    with contextlib.suppress(ProcessLookupError):
+                        if os.getpgid(child) == parent:
+                            os.kill(child, signal.SIGKILL)
+
+    @pytest.mark.asyncio
+    @pytest.mark.requires_native_macos_sandbox
+    @pytest.mark.parametrize(
+        "evict,exited",
+        [
+            pytest.param(False, False, id="drain"),
+            pytest.param(True, False, id="eviction"),
+            pytest.param(
+                True,
+                True,
+                id="eviction-exited-leader",
+                marks=pytest.mark.skipif(not hasattr(os, "waitid"), reason="Needs waitid."),
+            ),
+        ],
+    )
+    async def test_shutdown_waits_for_detached_pty(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evict: bool, exited: bool
+    ) -> None:
+        from agents.sandbox.session import pty_types
+
+        async with await UnixLocalSandboxClient().create(
+            manifest=Manifest(root=str(tmp_path))
+        ) as session:
+            inner = cast(UnixLocalSandboxSession, session._inner)
+            first = await session.pty_exec_start("sleep", "30", shell=False, yield_time_s=0)
+            assert first.process_id is not None
+            victim = inner._pty_processes[first.process_id]
+            terminate = inner._terminate_pty_entry
+            detached = asyncio.Event()
+            release = asyncio.Event()
+            second_drain = asyncio.Event()
+            drain = inner.pty_terminate_all
+
+            # Hold the removed child before signaling it, while another cleanup takes its snapshot.
+            async def hold_victim(entry: _UnixPtyProcessEntry) -> None:
+                if entry is victim:
+                    detached.set()
+                    await release.wait()
+                await terminate(entry)
+
+            drained = asyncio.Event()
+            settle = unix_local_module._settle_pty_cleanup
+
+            async def observe_entries(work: Awaitable[None]) -> None:
+                await settle(work)
+                # In the eviction case, let shutdown finish closing the replacement first.
+                if asyncio.current_task() is shutdown:
+                    second_drain.set()
+
+            async def observe_drain() -> None:
+                if not evict:
+                    second_drain.set()
+                await drain()
+                drained.set()
+
+            monkeypatch.setattr(inner, "_terminate_pty_entry", hold_victim)
+            pid_path = tmp_path / "pids"
+            if evict:
+                # Select a real eviction without starting 64 commands.
+                monkeypatch.setattr(unix_local_module, "PTY_PROCESSES_MAX", 1)
+                monkeypatch.setattr(pty_types, "PTY_PROCESSES_PROTECTED_RECENT", 0)
+                command = ("sleep", "30")
+                if exited:
+                    command = ("sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $$ $! > pids; exit 0")
+                owner: asyncio.Task[Any] = asyncio.create_task(
+                    session.pty_exec_start(*command, shell=False, yield_time_s=0)
+                )
+            else:
+                owner = asyncio.create_task(session.pty_terminate_all())
+            shutdown = None
+            try:
+                await asyncio.wait_for(detached.wait(), timeout=5)
+                if exited:
+                    # Let both pipes reach EOF while the victim still holds up registration.
+                    parent, child = map(int, (await _wait_for_exec_file(pid_path)).split())
+                    (replacement,) = inner._pty_processes.values()
+                    assert replacement.process.pid == parent
+                    assert os.getpgid(child) == parent
+                    await asyncio.wait_for(asyncio.gather(*replacement.pump_tasks), timeout=5)
+                    for _ in range(500):
+                        if replacement.process.returncode is not None or os.waitid(
+                            os.P_PID, parent, os.WEXITED | os.WNOHANG | os.WNOWAIT
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                    else:
+                        pytest.fail("The replacement leader did not exit.")
+                    assert replacement.process.returncode is None
+                monkeypatch.setattr(inner, "pty_terminate_all", observe_drain)
+                if evict:
+                    monkeypatch.setattr(unix_local_module, "_settle_pty_cleanup", observe_entries)
+                shutdown = asyncio.create_task(session.shutdown())
+                await asyncio.wait_for(second_drain.wait(), timeout=5)
+                assert not drained.is_set()
+                assert victim.process.returncode is None
+                release.set()
+                await asyncio.wait_for(shutdown, timeout=5)
+                assert victim.process.returncode == -signal.SIGKILL
+                if exited:
+                    assert replacement.process.returncode == 0
+                    await _wait_for_exec_exit(child, orphan=True)
+                if evict:
+                    with pytest.raises(ExecTransportError):
+                        await owner
+                else:
+                    await owner
+            finally:
+                release.set()
+                await asyncio.gather(owner, return_exceptions=True)
+                if shutdown is not None:
+                    await asyncio.gather(shutdown, return_exceptions=True)
+                if exited and pid_path.exists():
+                    parent, child = map(int, pid_path.read_text().split())
+                    with contextlib.suppress(ProcessLookupError):
+                        if os.getpgid(child) == parent:
+                            os.kill(child, signal.SIGKILL)
+
     @pytest.mark.asyncio
     async def test_tty_start_cancellation_closes_open_file_descriptors(
         self,
@@ -892,13 +1482,13 @@ class TestUnixLocalPty:
         def openpty() -> tuple[int, int]:
             return 101, 102
 
-        async def create_subprocess(*args: object, **kwargs: object) -> None:
+        def create_subprocess(*args: object, **kwargs: object) -> None:
             _ = (args, kwargs)
             raise asyncio.CancelledError()
 
         monkeypatch.setattr(unix_local_module.os, "openpty", openpty)
         monkeypatch.setattr(unix_local_module.os, "close", close_calls.append)
-        monkeypatch.setattr(unix_local_module.asyncio, "create_subprocess_exec", create_subprocess)
+        monkeypatch.setattr(unix_local_module.subprocess, "Popen", create_subprocess)
 
         with pytest.raises(asyncio.CancelledError):
             await session.pty_exec_start("echo", "hello", shell=False, tty=True)
@@ -922,8 +1512,8 @@ class TestUnixLocalPty:
 
         monkeypatch.setattr(asyncio, "to_thread", blocked_to_thread)
         process = cast(
-            asyncio.subprocess.Process,
-            SimpleNamespace(returncode=0, pid=None),
+            subprocess.Popen[bytes],
+            SimpleNamespace(returncode=0, stdout=None, stderr=None),
         )
         entry = _UnixPtyProcessEntry(process=process, tty=True, primary_fd=123)
 
@@ -958,8 +1548,8 @@ class TestUnixLocalPty:
     ) -> None:
         session = _RecordingUnixLocalSession(tmp_path)
         process = cast(
-            asyncio.subprocess.Process,
-            SimpleNamespace(returncode=0, pid=None),
+            subprocess.Popen[bytes],
+            SimpleNamespace(returncode=0, stdout=None, stderr=None),
         )
         entry = _UnixPtyProcessEntry(process=process, tty=False)
         process_id = 1234
@@ -1190,7 +1780,6 @@ class TestUnixLocalPty:
             inner = cast(UnixLocalSandboxSession, session._inner)
             process = inner._pty_processes[started.process_id].process
             await session.stop()
-            await asyncio.wait_for(process.wait(), timeout=5)
             assert process.returncode is not None
 
             with pytest.raises(PtySessionNotFoundError):
@@ -1235,6 +1824,175 @@ class TestUnixLocalUserScopedFilesystem:
         assert session.exec_commands[0][4:6] == ("sh", "-c")
         assert session.exec_commands[0][-2:] == (str(target), "0")
         assert not any(part.startswith("rm ") for part in session.exec_commands[0])
+
+    @pytest.mark.asyncio
+    async def test_delete_file_keeps_the_parent_selected_before_the_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        first.mkdir()
+        second.mkdir()
+        (first / "item").write_bytes(b"delete")
+        (second / "item").write_bytes(b"keep")
+        current = tmp_path / "current"
+        current.symlink_to(first, target_is_directory=True)
+        session = _RecordingUnixLocalSession(tmp_path)
+        check_read = session._check_read_with_exec
+
+        # Switch the alias after the selected user's read check, before removal.
+        async def switch_parent(path: Path | str, *, user: str | User | None = None) -> Path:
+            checked = await check_read(path, user=user)
+            current.unlink()
+            current.symlink_to(second, target_is_directory=True)
+            return checked
+
+        monkeypatch.setattr(session, "_check_read_with_exec", switch_parent)
+        editor = WorkspaceEditor(session, user="example-user")
+        await editor.apply_patch(ApplyPatchOperation(type="delete_file", path="current/item"))
+
+        assert current.resolve() == second.resolve()
+        assert not (first / "item").exists()
+        assert (second / "item").read_bytes() == b"keep"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("swap", ["symlink", "directory", "worker"])
+    async def test_delete_file_rejects_replaced_parent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap: str
+    ) -> None:
+        from tests.sandbox.test_unix_local_user_file_io import _worker
+
+        first = tmp_path / "first"
+        second = tmp_path / "second"
+        saved = tmp_path / "saved"
+        first.mkdir()
+        second.mkdir()
+        readable = tmp_path / "readable"
+        readable.write_bytes(b"keep")
+        if swap == "directory":
+            # Identical leaf inodes must not hide a change of parent.
+            (first / "link").hardlink_to(readable)
+            (second / "link").hardlink_to(readable)
+        else:
+            (first / "link").symlink_to("../readable")
+            (second / "link").write_bytes(b"unrelated")
+        session = _RecordingUnixLocalSession(tmp_path)
+        check_read = session._check_read_with_exec
+
+        # Change the directory itself during the read or at the user worker boundary.
+        async def switch_parent(path: Path | str, *, user: str | User | None = None) -> Path:
+            checked = await check_read(path, user=user)
+            if swap != "worker":
+                first.rename(saved)
+                if swap == "symlink":
+                    first.symlink_to(second, target_is_directory=True)
+                else:
+                    second.rename(first)
+            return checked
+
+        def dispatch(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            if swap == "worker":
+                first.rename(saved)
+                second.rename(first)
+            return _worker(command, **kwargs)
+
+        monkeypatch.setattr(session, "_check_read_with_exec", switch_parent)
+        monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/sudo")
+        monkeypatch.setattr(subprocess, "run", dispatch)
+        editor = WorkspaceEditor(session, user="example-user")
+        with pytest.raises(WorkspaceArchiveWriteError) as caught:
+            await editor.apply_patch(ApplyPatchOperation(type="delete_file", path="first/link"))
+
+        assert caught.value.context == {"path": "first/link"}
+        assert caught.value.__context__ is None
+        assert caught.value.__cause__ is None
+        if swap == "directory":
+            assert (saved / "link").samefile(readable)
+            assert (first / "link").samefile(readable)
+        else:
+            assert (saved / "link").is_symlink()
+            assert (first / "link").read_bytes() == b"unrelated"
+        assert readable.read_bytes() == b"keep"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("target_kind", ["file", "missing", "non_directory_parent", "editor"])
+    async def test_rm_as_user_unlinks_workspace_link(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_kind: str
+    ) -> None:
+        from tests.sandbox.test_unix_local_user_file_io import _worker
+
+        # Run the user worker against real files without requiring sudo.
+        monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/sudo")
+        monkeypatch.setattr(subprocess, "run", _worker)
+        target = tmp_path / "target"
+        if target_kind != "missing":
+            target.write_bytes(b"keep")
+        link = tmp_path / "link"
+        link.symlink_to(target / "child" if target_kind == "non_directory_parent" else target)
+        session = _RecordingUnixLocalSession(tmp_path)
+
+        if target_kind == "editor":
+            await WorkspaceEditor(session, user="example-user").apply_patch(
+                ApplyPatchOperation(type="delete_file", path="link")
+            )
+        else:
+            await session.rm("link", user="example-user")
+
+        assert not link.is_symlink()
+        if target_kind == "editor":
+            assert session.exec_commands[-1][-2:] == (str(target), "0")
+        elif target_kind != "file":
+            assert not session.exec_commands
+        else:
+            assert session.exec_commands[0][-2:] == (str(target), "0")
+        if target_kind != "missing":
+            assert target.read_bytes() == b"keep"
+
+    @pytest.mark.asyncio
+    async def test_rm_as_user_rejects_a_different_checked_path(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        entry = tmp_path / "entry"
+        entry.write_bytes(b"original")
+        target = tmp_path / "other" / "target"
+        target.parent.mkdir()
+        target.write_bytes(b"keep")
+        session = _RecordingUnixLocalSession(tmp_path)
+        normalize = session._normalize_entry_path
+
+        # Replace the entry between its initial validation and the user permission check.
+        def replace_entry(path: Path | str, *, for_write: bool = False) -> Path:
+            normalized = normalize(path, for_write=for_write)
+            entry.rename(tmp_path / "original")
+            entry.symlink_to(target)
+            return normalized
+
+        monkeypatch.setattr(session, "_normalize_entry_path", replace_entry)
+        with pytest.raises(WorkspaceArchiveWriteError):
+            await session.rm("entry", user="example-user")
+        assert entry.is_symlink()
+        assert target.read_bytes() == b"keep"
+
+    @pytest.mark.asyncio
+    async def test_rm_as_user_preserves_link_on_unlink_denial(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        target = tmp_path / "target"
+        target.write_bytes(b"keep")
+        link = tmp_path / "link"
+        link.symlink_to(target)
+        session = _RecordingUnixLocalSession(tmp_path)
+
+        # The target probe succeeds, but the selected user cannot remove the link.
+        def denied(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            return subprocess.CompletedProcess(command, 1, b"", b"permission denied")
+
+        monkeypatch.setattr(shutil, "which", lambda _: "/usr/bin/sudo")
+        monkeypatch.setattr(subprocess, "run", denied)
+        with pytest.raises(WorkspaceArchiveWriteError):
+            await session.rm("link", recursive=True, user="example-user")
+        assert link.is_symlink()
+        assert target.read_bytes() == b"keep"
 
 
 class TestUnixLocalPersistWorkspaceRestorable:

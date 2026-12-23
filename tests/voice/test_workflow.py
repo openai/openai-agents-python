@@ -5,9 +5,9 @@ import json
 import pytest
 from inline_snapshot import snapshot
 
-from agents import Agent, RunContextWrapper
+from agents import Agent, RunContextWrapper, UserError
 from agents.decorators import tool
-from agents.testing import ScriptedModel
+from agents.testing import ModelStep, ScriptedModel
 
 from ..test_responses import get_function_tool, get_function_tool_call, get_text_message
 
@@ -137,6 +137,23 @@ async def test_single_agent_workflow(monkeypatch) -> None:
         ]
     )
     assert workflow._current_agent == agent
+
+
+@pytest.mark.asyncio
+async def test_single_agent_workflow_rejects_a_checkpoint_without_committing_the_turn() -> None:
+    model = ScriptedModel(
+        [ModelStep(checkpoint_reason="reasoning_deadline_exceeded"), [get_text_message("Done")]]
+    )
+    workflow = SingleAgentVoiceWorkflow(Agent("Worker", model=model))
+
+    with pytest.raises(
+        UserError, match="SingleAgentVoiceWorkflow cannot resume a model checkpoint"
+    ):
+        async for _ in workflow.run("Paused task"):
+            pass
+
+    assert [chunk async for chunk in workflow.run("New task")] == ["Done"]
+    assert model.calls[-1].input == [{"role": "user", "content": "New task"}]
 
 
 @pytest.mark.asyncio

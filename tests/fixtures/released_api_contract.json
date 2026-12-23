@@ -1,6 +1,6 @@
 {
-  "baseline": "v0.27.0",
-  "baseline_commit": "b9a85bfd5a80a91d15704d38d87a596395561963",
+  "baseline": "v0.29.0",
+  "baseline_commit": "b9c9ed11ca0ba20bc47af71205c7764b557597fd",
   "callables": {
     "Agent": {
       "dataclass_fields": [
@@ -2947,6 +2947,15 @@
             "value": null
           },
           "kind": "KEYWORD_ONLY",
+          "name": "_mcp_server_ref"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "KEYWORD_ONLY",
           "name": "_mcp_annotations"
         }
       ]
@@ -5103,6 +5112,15 @@
           },
           "init": true,
           "name": "conversation_id"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.bool",
+            "value": false
+          },
+          "init": true,
+          "name": "has_hosted_mcp"
         }
       ],
       "kind": "class",
@@ -5146,6 +5164,15 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "conversation_id"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.bool",
+            "value": false
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "has_hosted_mcp"
         }
       ]
     },
@@ -10003,6 +10030,19 @@
             }
           ]
         },
+        "get_blocked_tool_approval_call_id": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "approval_item"
+            }
+          ]
+        },
         "get_interruptions": {
           "binding": "instance",
           "execution_kind": "sync",
@@ -11576,6 +11616,15 @@
           },
           "kind": "KEYWORD_ONLY",
           "name": "tool_lookup_key"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "KEYWORD_ONLY",
+          "name": "_mcp_request_id"
         }
       ]
     },
@@ -21660,6 +21709,15 @@
           },
           "kind": "KEYWORD_ONLY",
           "name": "max_list_pages"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.bool",
+            "value": false
+          },
+          "kind": "KEYWORD_ONLY",
+          "name": "renew_expired_session"
         }
       ]
     },
@@ -23159,6 +23217,11 @@
             }
           ]
         },
+        "blocking_delivery": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
         "build_initial_session_payload": {
           "binding": "static",
           "execution_kind": "coroutine",
@@ -23223,6 +23286,19 @@
               },
               "kind": "POSITIONAL_OR_KEYWORD",
               "name": "options"
+            }
+          ]
+        },
+        "mark_session_update_unsent": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "event"
             }
           ]
         },
@@ -23478,6 +23554,11 @@
           "execution_kind": "sync",
           "parameters": []
         },
+        "blocking_delivery": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
         "close": {
           "binding": "instance",
           "execution_kind": "coroutine",
@@ -23506,6 +23587,19 @@
               },
               "kind": "VAR_POSITIONAL",
               "name": "events"
+            }
+          ]
+        },
+        "mark_session_update_unsent": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "event"
             }
           ]
         },
@@ -39882,6 +39976,26 @@
         }
       ]
     },
+    "agents.tracing.get_trace_processors": {
+      "dataclass_fields": [],
+      "execution_kind": "sync",
+      "kind": "function",
+      "parameters": []
+    },
+    "agents.tracing.remove_trace_processor": {
+      "dataclass_fields": [],
+      "execution_kind": "sync",
+      "kind": "function",
+      "parameters": [
+        {
+          "default": {
+            "kind": "required"
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "processor"
+        }
+      ]
+    },
     "agents.voice.AudioInput": {
       "dataclass_fields": [
         {
@@ -40851,6 +40965,24 @@
           },
           "kind": "KEYWORD_ONLY",
           "name": "config"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "KEYWORD_ONLY",
+          "name": "max_concurrent_tts_calls"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "KEYWORD_ONLY",
+          "name": "max_buffered_audio_bytes"
         }
       ]
     },
@@ -42197,6 +42329,12 @@
       "kind": "function",
       "parameters": []
     },
+    "get_trace_processors": {
+      "dataclass_fields": [],
+      "execution_kind": "sync",
+      "kind": "function",
+      "parameters": []
+    },
     "guardrail_span": {
       "dataclass_fields": [],
       "execution_kind": "sync",
@@ -42530,6 +42668,20 @@
           },
           "kind": "KEYWORD_ONLY",
           "name": "name"
+        }
+      ]
+    },
+    "remove_trace_processor": {
+      "dataclass_fields": [],
+      "execution_kind": "sync",
+      "kind": "function",
+      "parameters": [
+        {
+          "default": {
+            "kind": "required"
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "processor"
         }
       ]
     },
@@ -44866,7 +45018,8 @@
         "agent_tool_invocation",
         "last_agent",
         "last_response_id",
-        "run_loop_exception"
+        "run_loop_exception",
+        "failure_stage"
       ]
     },
     {
@@ -45483,6 +45636,7 @@
         "MCPServerManager",
         "LocalMCPApprovalCallable",
         "MCPUtil",
+        "MCPToolApprovalPolicy",
         "MCPToolCustomDataContext",
         "MCPToolCustomDataExtractor",
         "MCPToolMetaContext",
@@ -45882,9 +46036,11 @@
         "get_current_span",
         "get_current_trace",
         "get_trace_provider",
+        "get_trace_processors",
         "guardrail_span",
         "handoff_span",
         "response_span",
+        "remove_trace_processor",
         "set_trace_processors",
         "set_trace_provider",
         "set_tracing_disabled",
@@ -46281,7 +46437,9 @@
     "OutputGuardrailBlockedMessageArgs",
     "OutputGuardrailBlockedMessageFormatter",
     "WebSearchToolImageSettings",
-    "ImageGenerationToolConfig"
+    "ImageGenerationToolConfig",
+    "get_trace_processors",
+    "remove_trace_processor"
   ],
   "submodule_export_exclusions": [
     "agents.sandbox.sandboxes"

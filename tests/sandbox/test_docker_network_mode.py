@@ -199,6 +199,7 @@ async def test_docker_create_container_passes_network_mode_none() -> None:
     assert container is docker_client.containers.created
     assert docker_client.containers.create_calls == [
         {
+            "init": True,
             "entrypoint": ["tail"],
             "image": DEFAULT_PYTHON_SANDBOX_IMAGE,
             "detach": True,

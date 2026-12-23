@@ -2,8 +2,25 @@ from __future__ import annotations
 
 import io
 import json
+import zipfile
+from contextlib import suppress
 
 from .events import SandboxSessionEvent
+
+# Seeking to the end can consume a decoder and hide its integrity error from the next read.
+_DECODING_STREAMS: tuple[type, ...] = (zipfile.ZipExtFile,)
+with suppress(ImportError):
+    import gzip
+
+    _DECODING_STREAMS += (gzip.GzipFile,)
+with suppress(ImportError):
+    import bz2
+
+    _DECODING_STREAMS += (bz2.BZ2File,)
+with suppress(ImportError):
+    import lzma
+
+    _DECODING_STREAMS += (lzma.LZMAFile,)
 
 
 def _safe_decode(b: bytes, *, max_chars: int) -> str:
@@ -15,8 +32,16 @@ def _safe_decode(b: bytes, *, max_chars: int) -> str:
     return s
 
 
+def _is_decoding_stream(stream: object) -> bool:
+    # Buffered readers delegate end seeks to the underlying stream.
+    while isinstance(stream, io.BufferedReader):
+        stream = stream.raw
+    return isinstance(stream, _DECODING_STREAMS)
+
+
 def _best_effort_stream_len(stream: io.IOBase) -> int | None:
-    # Avoid consuming the stream. This only works for seekable streams.
+    if _is_decoding_stream(stream):
+        return None
     try:
         pos = stream.tell()
         stream.seek(0, io.SEEK_END)

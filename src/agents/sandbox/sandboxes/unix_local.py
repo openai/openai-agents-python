@@ -25,19 +25,24 @@ import termios
 import time
 import uuid
 from collections import deque
-from collections.abc import Collection, Mapping, Sequence
-from contextlib import suppress
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Literal, cast
+from typing import IO, Literal, cast
+
+from pydantic import PrivateAttr
 
 from ...logger import log_tool_action_warning
 from .._mount_security import redact_mount_error_data
+from ..entries import Mount
+from ..entries.mounts.patterns import generated_mount_paths
 from ..errors import (
     ExecNonZeroError,
     ExecTimeoutError,
     ExecTransportError,
+    PtySessionNotFoundError,
     WorkspaceArchiveReadError,
     WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
@@ -47,8 +52,7 @@ from ..errors import (
 )
 from ..files import EntryKind, FileEntry
 from ..manifest import Manifest
-from ..materialization import MaterializationResult
-from ..session import SandboxSession, SandboxSessionState
+from ..session import SandboxSession, SandboxSessionState, manifest_ops
 from ..session.base_sandbox_session import BaseSandboxSession
 from ..session.dependencies import Dependencies
 from ..session.manager import Instrumentation
@@ -57,6 +61,7 @@ from ..session.pty_types import (
     PTY_PROCESSES_MAX,
     PTY_PROCESSES_WARNING,
     PtyExecUpdate,
+    _settle_pty_cleanup,
     allocate_pty_process_id,
     clamp_pty_yield_time_ms,
     process_id_to_prune_from_meta,
@@ -291,6 +296,8 @@ def _restore_pty_child_signal_defaults() -> None:
 class UnixLocalSandboxSessionState(SandboxSessionState):
     type: Literal["unix_local"] = "unix_local"
     workspace_root_owned: bool = False
+    # Only a successful live start can establish attachment identity on this host.
+    _live_mounts: dict[Path, tuple[Mount, os.stat_result]] = PrivateAttr(default_factory=dict)
 
 
 class UnixLocalSandboxClientOptions(BaseSandboxClientOptions):
@@ -311,7 +318,7 @@ class UnixLocalSandboxClientOptions(BaseSandboxClientOptions):
 
 @dataclass
 class _UnixPtyProcessEntry:
-    process: asyncio.subprocess.Process
+    process: subprocess.Popen[bytes]
     tty: bool
     primary_fd: int | None = None
     last_used: float = field(default_factory=time.monotonic)
@@ -333,9 +340,9 @@ class UnixLocalSandboxSession(BaseSandboxSession):
     Workspace paths and SDK file API guards do not confine arbitrary Linux shell commands.
     Use this backend for trusted local execution or within externally provided isolation.
 
-    User-scoped listing and writing require sudo access to a system python3 and its standard
-    library. These operations run a trusted file worker in Python isolated mode, independently
-    of the application's interpreter or virtual environment.
+    User-scoped listing, writing, renaming, comparison and symlink removal require sudo access
+    to a system python3 and its standard library. These operations run a trusted file worker
+    in Python isolated mode, independently of the application's interpreter or virtual environment.
     """
 
     state: UnixLocalSandboxSessionState
@@ -350,6 +357,10 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         self.state = state
         self._running = False
         self._pty_lock = asyncio.Lock()
+        self._pty_drain_lock = asyncio.Lock()
+        self._pty_cleanup_depth = 0
+        self._pty_generation = 0
+        self._pty_starts: set[asyncio.Future[None]] = set()
         self._pty_processes = {}
         self._reserved_pty_process_ids = set()
         self._fd_close_tasks = set()
@@ -395,22 +406,111 @@ class UnixLocalSandboxSession(BaseSandboxSession):
     def _wrap_stop_error(self, error: Exception) -> Exception:
         return WorkspaceStopError(path=Path(self.state.manifest.root), cause=error)
 
-    async def _apply_manifest(
-        self,
-        *,
-        only_ephemeral: bool = False,
-        provision_accounts: bool = True,
-    ) -> MaterializationResult:
+    def _verified_mount_target(self, mount: Mount, path: Path) -> Path:
+        # The manifest normalizes parent segments. A helper follows symlinks before evaluating them.
+        target = path.resolve()
+        if mount._resolve_mount_path(self, path).resolve() != target:
+            raise WorkspaceStartError(path=path, context={"reason": "ambiguous_mount_target"})
+        return target
+
+    def _attached_mounts(self) -> dict[Path, tuple[Mount, os.stat_result]]:
+        return {
+            path: (mount, path.stat())
+            for mount, path in self.state.manifest.mount_targets()
+            if self._verified_mount_target(mount, path).is_mount()
+        }
+
+    async def _after_mount_applied(self, mount: Mount, dest: Path) -> None:
+        await run_blocking_workspace_io(self._record_live_mount, mount, dest)
+
+    def _record_live_mount(self, mount: Mount, dest: Path) -> None:
+        target = mount._resolve_mount_path(self, dest).resolve()
+        if target.is_mount():
+            # Runner copies the manifest. Keep an independent snapshot of the acquired mount.
+            self.state._live_mounts[target] = (mount.model_copy(deep=True), target.stat())
+
+    def _persist_workspace_skip_relpaths(self) -> set[Path]:
+        skip = super()._persist_workspace_skip_relpaths()
+        # Retained helpers do not register their config again on a new session instance.
+        for mount, _ in self.state._live_mounts.values():
+            pattern = getattr(mount.mount_strategy, "pattern", None)
+            skip.update(generated_mount_paths(pattern, self.state.session_id.hex))
+        return skip
+
+    def _recorded_attachment_paths(self) -> set[Path]:
+        return {path for path in self.state._live_mounts if path.is_mount()}
+
+    def _has_attached_workspace_mount(self) -> bool:
+        root = self._workspace_root_path().resolve()
+        return any(
+            self._workspace_relpaths_overlap(root, target)
+            for target in self._recorded_attachment_paths()
+        )
+
+    def _known_attachment(self, mount: Mount, path: Path, stat: os.stat_result) -> bool:
+        previous = self.state._live_mounts.get(path.resolve())
+        return previous is not None and previous[0] == mount and os.path.samestat(previous[1], stat)
+
+    def _should_unmount_for_delete(self, mount: Mount, path: Path) -> bool:
+        root = Path(self.state.manifest.root)
+        resolved_root = root.resolve()
+        target = self._verified_mount_target(mount, path)
+        if root.is_symlink() or target in resolved_root.parents:
+            raise OSError("Workspace root is not safe to remove")
+        if not path.is_relative_to(root):
+            if target.is_relative_to(resolved_root):
+                raise OSError("Ambiguous workspace mount path")
+            if not mount.ephemeral or not target.is_mount():
+                return False
+            if self.normalize_path(path, for_write=True).resolve() != target:
+                raise OSError("Granted mount path is redirected")
+        # Resolve the root separately so a host alias of the temporary directory is harmless.
+        elif target != resolved_root / path.relative_to(root):
+            raise OSError("Workspace mount path is redirected")
+        elif not target.is_mount():
+            return mount.ephemeral
+        if not self._known_attachment(mount, path, target.stat()):
+            raise OSError("Workspace mount ownership is unknown")
+        return True
+
+    def _retained_mounts(self) -> list[tuple[Mount, Path]]:
+        retained: list[tuple[Mount, Path]] = []
+        for path, (mount, stat) in self._attached_mounts().items():
+            if not self._known_attachment(mount, path, stat):
+                raise WorkspaceStartError(path=path, context={"reason": "unknown_existing_mount"})
+            retained.append((mount, path))
+        # Reapplying a changed manifest must not discard evidence of an older live attachment.
+        for missing in self._recorded_attachment_paths() - {path.resolve() for _, path in retained}:
+            raise WorkspaceStartError(path=missing, context={"reason": "unknown_existing_mount"})
+        return retained
+
+    def _mount_relpaths_within_workspace(self) -> set[Path]:
+        paths = super()._mount_relpaths_within_workspace()
+        # Absolute mount overrides may spell a stable workspace alias differently.
+        root = self._workspace_root_path().resolve()
+        targets = self._recorded_attachment_paths()
+        for mount, path in self.state.manifest.mount_targets():
+            # Also protect the original helper destination if a parent was redirected after start.
+            targets.add(path.resolve())
+            targets.add(mount._resolve_mount_path(self, path).resolve())
+        for target in targets:
+            if root.is_relative_to(target):
+                paths.add(Path("."))
+            elif target.is_relative_to(root):
+                paths.add(target.relative_to(root))
+        return paths
+
+    async def _manifest_for_application(self) -> Manifest:
         _assert_unix_local_host_path_grants_unsupported(self.state.manifest)
         if self.state.manifest.users or self.state.manifest.groups:
             raise ValueError(
                 "UnixLocalSandboxSession does not support manifest users or groups because "
                 "provisioning would run on the host machine"
             )
-        return await super()._apply_manifest(
-            only_ephemeral=only_ephemeral,
-            provision_accounts=provision_accounts,
-        )
+        retained = await run_blocking_workspace_io(self._retained_mounts)
+        if retained:
+            return manifest_ops.without_retained_mounts(self.state.manifest, retained)
+        return self.state.manifest
 
     async def provision_manifest_accounts(self) -> None:
         if self.state.manifest.users or self.state.manifest.groups:
@@ -418,6 +518,23 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                 "UnixLocalSandboxSession does not support manifest users or groups because "
                 "provisioning would run on the host machine"
             )
+
+    @contextmanager
+    def _pty_cleanup(self) -> Iterator[None]:
+        # Stop and shutdown nest pty_terminate_all. Reopen only after all cleanups finish.
+        self._pty_cleanup_depth += 1
+        try:
+            yield
+        finally:
+            self._pty_cleanup_depth -= 1
+
+    async def stop(self) -> None:
+        with self._pty_cleanup():
+            await super().stop()
+
+    async def shutdown(self) -> None:
+        with self._pty_cleanup():
+            await super().shutdown()
 
     async def _after_shutdown(self) -> None:
         await self._wait_for_fd_close_tasks()
@@ -527,6 +644,9 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         max_output_tokens: int | None = None,
     ) -> PtyExecUpdate:
         _ = timeout
+        if self._pty_cleanup_depth:
+            raise ExecTransportError(command=command, message="PTY startup interrupted by cleanup.")
+        generation = self._pty_generation
         env, cwd = await self._resolved_exec_context()
         workspace_root = await asyncio.to_thread(Path(cwd).resolve)
         sanitized_command = self._prepare_exec_command(*command, shell=shell, user=user)
@@ -542,64 +662,41 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             env=env,
         )
 
-        if tty:
-            primary_fd, secondary_fd = os.openpty()
+        if generation != self._pty_generation:
+            raise ExecTransportError(command=command, message="PTY startup interrupted by cleanup.")
 
-            def _preexec() -> None:
-                os.setsid()
-                fcntl.ioctl(secondary_fd, termios.TIOCSCTTY, 0)
-                # PTY children should use default terminal signal behavior even if the parent
-                # process temporarily ignores signals under the test runner.
-                _restore_pty_child_signal_defaults()
+        # Include disposal of any evicted child, but never wait for the first output.
+        registered: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._pty_starts.add(registered)
+        try:
+            entry = await self._spawn_pty(exec_command, process_cwd, env, tty)
+            async with self._pty_lock:
+                if generation == self._pty_generation:
+                    process_id = allocate_pty_process_id(self._reserved_pty_process_ids)
+                    self._reserved_pty_process_ids.add(process_id)
+                    pruned_entry = self._prune_pty_processes_if_needed()
+                    self._pty_processes[process_id] = entry
+                    process_count = len(self._pty_processes)
+                    entry.wait_task = asyncio.create_task(
+                        self._watch_process_exit(entry, process_id, registered)
+                    )
+                else:
+                    process_id = None
 
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    *exec_command,
-                    stdin=secondary_fd,
-                    stdout=secondary_fd,
-                    stderr=secondary_fd,
-                    cwd=process_cwd,
-                    env=env,
-                    preexec_fn=_preexec,
+            if process_id is None:
+                await self._terminate_pty_entry(entry)
+                raise ExecTransportError(
+                    command=command, message="PTY startup interrupted by cleanup."
                 )
-            except BaseException:
-                with suppress(OSError):
-                    os.close(primary_fd)
-                with suppress(OSError):
-                    os.close(secondary_fd)
-                raise
-            else:
-                with suppress(OSError):
-                    os.close(secondary_fd)
-                entry = _UnixPtyProcessEntry(process=process, tty=True, primary_fd=primary_fd)
-                entry.pump_tasks = [asyncio.create_task(self._pump_pty_primary_fd(entry))]
-        else:
-            process = await asyncio.create_subprocess_exec(
-                *exec_command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                cwd=process_cwd,
-                env=env,
-                start_new_session=True,
-            )
-            entry = _UnixPtyProcessEntry(process=process, tty=False)
-            entry.pump_tasks = [
-                asyncio.create_task(self._pump_process_stream(entry, process.stdout)),
-                asyncio.create_task(self._pump_process_stream(entry, process.stderr)),
-            ]
-
-        entry.wait_task = asyncio.create_task(self._watch_process_exit(entry))
-
-        pruned_entry: _UnixPtyProcessEntry | None = None
-        async with self._pty_lock:
-            process_id = allocate_pty_process_id(self._reserved_pty_process_ids)
-            self._reserved_pty_process_ids.add(process_id)
-            pruned_entry = self._prune_pty_processes_if_needed()
-            self._pty_processes[process_id] = entry
-            process_count = len(self._pty_processes)
-
-        if pruned_entry is not None:
-            await self._terminate_pty_entry(pruned_entry)
+            if pruned_entry is not None:
+                await self._terminate_pty_entry(pruned_entry)
+                if generation != self._pty_generation:
+                    raise ExecTransportError(
+                        command=command, message="PTY startup interrupted by cleanup."
+                    )
+        finally:
+            self._pty_starts.discard(registered)
+            registered.set_result(None)
 
         if process_count >= PTY_PROCESSES_WARNING:
             logger.warning(
@@ -619,7 +716,58 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             output=output,
             original_token_count=original_token_count,
             output_closed=output_closed,
+            command=command,
         )
+
+    async def _spawn_pty(
+        self, exec_command: list[str], process_cwd: str, env: dict[str, str], tty: bool
+    ) -> _UnixPtyProcessEntry:
+        # An asyncio child watcher can reap a fast shell before registration, freeing its
+        # PID for reuse. Keep the session leader waitable until we decide who owns the group.
+        # Spawn directly as the Unix asyncio transport does. Interactive readers may
+        # occupy the default executor indefinitely while cleanup waits for this launch.
+        if tty:
+            primary_fd, secondary_fd = os.openpty()
+
+            def _preexec() -> None:
+                os.setsid()
+                fcntl.ioctl(secondary_fd, termios.TIOCSCTTY, 0)
+                # PTY children should use default terminal signal behavior even if the parent
+                # process temporarily ignores signals under the test runner.
+                _restore_pty_child_signal_defaults()
+
+            try:
+                process = subprocess.Popen(  # noqa: ASYNC220
+                    exec_command,
+                    stdin=secondary_fd,
+                    stdout=secondary_fd,
+                    stderr=secondary_fd,
+                    cwd=process_cwd,
+                    env=env,
+                    preexec_fn=_preexec,
+                )
+            except BaseException:
+                with suppress(OSError):
+                    os.close(primary_fd)
+                with suppress(OSError):
+                    os.close(secondary_fd)
+                raise
+            else:
+                with suppress(OSError):
+                    os.close(secondary_fd)
+                entry = _UnixPtyProcessEntry(process=process, tty=True, primary_fd=primary_fd)
+        else:
+            child = subprocess.Popen(  # noqa: ASYNC220
+                exec_command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=process_cwd,
+                env=env,
+                start_new_session=True,
+            )
+            entry = _UnixPtyProcessEntry(process=child, tty=False)
+
+        return entry
 
     async def pty_write_stdin(
         self,
@@ -668,13 +816,31 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         )
 
     async def pty_terminate_all(self) -> None:
-        async with self._pty_lock:
-            entries = list(self._pty_processes.values())
-            self._pty_processes.clear()
-            self._reserved_pty_process_ids.clear()
+        with self._pty_cleanup():
+            # Another drain must not observe an empty table while detached entries are still live.
+            async with self._pty_drain_lock:
+                await self._drain_pty_processes()
 
-        for entry in entries:
-            await self._terminate_pty_entry(entry)
+    async def _drain_pty_processes(self) -> None:
+        async with self._pty_lock:
+            # Keep launches visible to a later shutdown even if this cleanup is cancelled.
+            self._pty_generation += 1
+            starts = self._pty_starts.copy()
+            entries = [self._detach_pty_entry(pid) for pid in list(self._pty_processes)]
+
+        async def close_entries() -> None:
+            results = await asyncio.gather(
+                *(self._terminate_pty_entry(entry) for entry in entries), return_exceptions=True
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+
+        if entries:
+            # Cancellation must not abandon the rest of the detached table.
+            await _settle_pty_cleanup(close_entries())
+        if starts:
+            await asyncio.wait(starts)
 
     async def _resolved_exec_context(self) -> tuple[dict[str, str], str]:
         if self._host_environment_allowlist is None:
@@ -694,26 +860,48 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         env["HOME"] = str(workspace)
         return env, str(workspace)
 
-    async def _pump_process_stream(
-        self,
-        entry: _UnixPtyProcessEntry,
-        stream: asyncio.StreamReader | None,
+    async def _pump_process_stream(self, entry: _UnixPtyProcessEntry, stream: IO[bytes]) -> None:
+        loop = asyncio.get_running_loop()
+        fd = stream.fileno()
+        ready = asyncio.Event()
+        os.set_blocking(fd, False)
+        loop.add_reader(fd, ready.set)
+        try:
+            while True:
+                await ready.wait()
+                ready.clear()
+                try:
+                    chunk = os.read(fd, _PTY_READ_CHUNK_BYTES)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    break
+                async with entry.output_lock:
+                    entry.output_chunks.append(chunk)
+                entry.output_notify.set()
+        finally:
+            loop.remove_reader(fd)
+            stream.close()
+
+    async def _watch_process_exit(
+        self, entry: _UnixPtyProcessEntry, process_id: int, registered: asyncio.Future[None]
     ) -> None:
-        if stream is None:
+        process = entry.process
+        if entry.tty:
+            await self._pump_pty_primary_fd(entry)
+        else:
+            entry.pump_tasks = [
+                asyncio.create_task(self._pump_process_stream(entry, stream))
+                for stream in (process.stdout, process.stderr)
+                if stream is not None
+            ]
+            await asyncio.gather(*entry.pump_tasks)
+        # EOF can precede eviction cleanup. Leave the leader waitable for cleanup
+        # if it detached this entry before registration settled.
+        await asyncio.shield(registered)
+        if self._pty_processes.get(process_id) is not entry:
             return
-
-        while True:
-            chunk = await stream.read(_PTY_READ_CHUNK_BYTES)
-            if chunk == b"":
-                break
-            async with entry.output_lock:
-                entry.output_chunks.append(chunk)
-            entry.output_notify.set()
-
-    async def _watch_process_exit(self, entry: _UnixPtyProcessEntry) -> None:
-        await entry.process.wait()
-        if entry.pump_tasks:
-            await asyncio.gather(*entry.pump_tasks, return_exceptions=True)
+        await self._wait_pty_exit(process)
         entry.output_closed.set()
         entry.output_notify.set()
 
@@ -761,20 +949,26 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         output: bytes,
         original_token_count: int | None,
         output_closed: bool,
+        command: Sequence[str | Path] | None = None,
     ) -> PtyExecUpdate:
-        exit_code: int | None = entry.process.returncode if output_closed else None
-        live_process_id: int | None = process_id
+        exit_code = entry.process.returncode if output_closed else None
+        async with self._pty_lock:
+            # Cleanup can detach an entry and reuse its ID while output collection is pending.
+            owned = self._pty_processes.get(process_id) is entry
+            if not owned and exit_code is None:
+                if command is None:
+                    raise PtySessionNotFoundError(session_id=process_id)
+                raise ExecTransportError(
+                    command=command, message="PTY startup interrupted by cleanup."
+                )
+            if owned and exit_code is not None:
+                self._detach_pty_entry(process_id)
 
-        if exit_code is not None:
-            async with self._pty_lock:
-                removed = self._pty_processes.pop(process_id, None)
-                self._reserved_pty_process_ids.discard(process_id)
-            if removed is not None:
-                await self._terminate_pty_entry(removed)
-            live_process_id = None
+        if owned and exit_code is not None:
+            await self._terminate_pty_entry(entry)
 
         return PtyExecUpdate(
-            process_id=live_process_id,
+            process_id=process_id if exit_code is None else None,
             output=output,
             exit_code=exit_code,
             original_token_count=original_token_count,
@@ -792,37 +986,62 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         if process_id is None:
             return None
 
+        return self._detach_pty_entry(process_id)
+
+    def _detach_pty_entry(self, process_id: int) -> _UnixPtyProcessEntry:
+        entry = self._pty_processes.pop(process_id)
         self._reserved_pty_process_ids.discard(process_id)
-        return self._pty_processes.pop(process_id, None)
+        # Stop polling before yielding to disposal. Only cleanup may reap a detached leader.
+        if entry.wait_task is not None:
+            entry.wait_task.cancel()
+        return entry
+
+    @staticmethod
+    async def _wait_pty_exit(process: subprocess.Popen[bytes]) -> None:
+        # Interactive terminal reads can occupy every default executor worker.
+        while process.poll() is None:  # noqa: ASYNC110 - Popen has no exit event.
+            await asyncio.sleep(0.05)
+
+    @staticmethod
+    def _signal_pty_group(process: subprocess.Popen[bytes]) -> None:
+        # Verify that the leader is still our child without consuming its exit status.
+        # Even an exited, unreaped leader pins this process group until wait().
+        with suppress(ChildProcessError, ProcessLookupError):
+            exited = False
+            if hasattr(os, "waitid"):
+                exited = (
+                    os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    is not None
+                )
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except PermissionError:
+                # Darwin reports EPERM for a group containing only a zombie leader.
+                if sys.platform != "darwin" or not exited:
+                    raise
 
     async def _terminate_pty_entry(self, entry: _UnixPtyProcessEntry) -> None:
         process = entry.process
         primary_fd = entry.primary_fd
         entry.primary_fd = None
 
-        if process.returncode is None and process.pid is not None:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-
-        for task in entry.pump_tasks:
-            task.cancel()
-        if entry.wait_task is not None:
-            entry.wait_task.cancel()
-        if entry.tty:
+        async def close_entry() -> None:
+            if entry.wait_task is not None:
+                await asyncio.gather(entry.wait_task, return_exceptions=True)
             if primary_fd is not None:
-                # On macOS we have observed os.close() on the PTY master fd block while a
-                # background reader thread is still inside os.read(). Keep the close task owned
-                # by the session without making PTY termination wait indefinitely for it.
+                # On macOS a reader thread inside os.read() can delay closing the PTY master.
                 self._schedule_fd_close(primary_fd)
+            else:
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close()
+            if process.returncode is None:
+                self._signal_pty_group(process)
+                await self._wait_pty_exit(process)
             entry.output_closed.set()
             entry.output_notify.set()
-            return
 
-        if primary_fd is not None:
-            _close_fd_quietly(primary_fd)
-        await asyncio.gather(*entry.pump_tasks, return_exceptions=True)
-        if entry.wait_task is not None:
-            await asyncio.gather(entry.wait_task, return_exceptions=True)
+        await _settle_pty_cleanup(close_entry())
 
     def _schedule_fd_close(self, fd: int) -> None:
         task = asyncio.create_task(asyncio.to_thread(_close_fd_quietly, fd))
@@ -1212,18 +1431,95 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         recursive: bool = False,
         user: str | User | None = None,
     ) -> None:
-        if user is not None:
-            normalized = await self._check_rm_with_exec(path, recursive=recursive, user=user)
-        else:
-            normalized = self.normalize_path(path, for_write=True)
+        """Remove a file or directory, unlinking workspace symlinks without deleting their targets.
+
+        Both the entry and its target must pass the existing path checks. Symlink entries
+        outside the workspace are rejected, even in writable extra path grants.
+        """
+        # Keep the target checks, but pass the named entry to descriptor-relative removal.
+        target = self.normalize_path(path, for_write=True)
+        normalized = self._normalize_entry_path(Path(path), for_write=True)
+        await self._rm_entry(normalized, target, recursive=recursive, user=user)
+
+    async def _delete_file(
+        self,
+        path: Path,
+        *,
+        user: str | User | None,
+        check_read: Callable[[Path], Awaitable[None]],
+    ) -> None:
+        entry = self._normalize_entry_path(path)
         try:
-            if recursive:
-                await run_blocking_workspace_io(partial(self._files.rm, normalized, recursive=True))
+            # Keep the parent open through both awaits so its inode cannot be reused.
+            with self._files.parent(entry) as (parent_fd, name):
+                expected = self._files.entry_identity(parent_fd, name)
+                await check_read(self.normalize_path(entry))
+                target = self.normalize_path(entry, for_write=True)
+                await self._rm_entry(entry, target, recursive=False, user=user, expected=expected)
+        except FileNotFoundError as exc:
+            raise WorkspaceReadNotFoundError(path=path, cause=exc) from exc
+        except OSError as exc:
+            raise WorkspaceArchiveReadError(path=path, cause=exc) from exc
+
+    async def _rm_entry(
+        self,
+        normalized: Path,
+        target: Path,
+        *,
+        recursive: bool,
+        user: str | User | None,
+        expected: tuple[int, int, int, int] | None = None,
+    ) -> None:
+        self._files.authorize(target, for_write=True)
+        try:
+            is_link = self._files.is_workspace_symlink(normalized)
+            dangling = (
+                user is not None and is_link and not self._files.symlink_target_exists(target)
+            )
+        except OSError as e:
+            raise WorkspaceArchiveWriteError(path=normalized, cause=e) from e
+        if not is_link and normalized != target:
+            raise WorkspaceArchiveWriteError(
+                path=normalized, context={"reason": "removal_path_changed"}
+            )
+        if user is not None:
+            if not dangling:
+                checked = await self._check_rm_with_exec(target, recursive=recursive, user=user)
+                if checked != target:
+                    raise WorkspaceArchiveWriteError(
+                        path=normalized, context={"reason": "removal_path_changed"}
+                    )
+            if is_link:
+                try:
+                    result = await self._run_file_operation_as_user(
+                        "unlink",
+                        normalized,
+                        user=user,
+                        payload=json.dumps((recursive, expected)).encode(),
+                    )
+                except OSError as e:
+                    raise WorkspaceArchiveWriteError(path=normalized, cause=e) from e
+                if result.returncode:
+                    raise WorkspaceArchiveWriteError(
+                        path=normalized,
+                        context={"operation": "unlink", "exit_code": result.returncode},
+                    )
+                return
+        try:
+            # A confirmed link must never turn into a recursive removal if its name is reused.
+            if is_link or expected is not None:
+                remove = partial(self._files.unlink, normalized, expected)
             else:
-                self._files.rm(normalized, recursive=False)
+                remove = partial(self._files.rm, normalized, recursive=recursive)
+            if recursive:
+                await run_blocking_workspace_io(remove)
+            else:
+                remove()
         except FileNotFoundError as e:
             if recursive:
                 return
+            if expected is not None:
+                raise WorkspaceArchiveWriteError(path=normalized, cause=e) from e
             raise ExecNonZeroError(
                 ExecResult(stdout=b"", stderr=str(e).encode("utf-8"), exit_code=1),
                 command=("rm", "-rf" if recursive else "--", str(normalized)),
@@ -1364,7 +1660,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             ) from e
 
     def _normalize_entry_path(self, path: Path | str, *, for_write: bool = False) -> Path:
-        # Resolve and authorize the parent without following the leaf that rename/stat owns.
+        # Resolve and authorize the parent without following the leaf that the operation owns.
         self._files.configure(self.state.manifest)
         lexical = Path(path)
         if not lexical.is_absolute():
@@ -1472,14 +1768,16 @@ class UnixLocalSandboxSession(BaseSandboxSession):
 
     async def _run_file_operation_as_user(
         self,
-        operation: Literal["ls", "write", "write_new", "write_new_private", "rename", "same_file"],
+        operation: Literal[
+            "ls", "write", "write_new", "write_new_private", "rename", "same_file", "unlink"
+        ],
         path: Path,
         *more_paths: Path,
         user: str | User,
         payload: bytes = b"",
     ) -> subprocess.CompletedProcess[bytes]:
         # Authorization is synchronous and captured for this operation before dispatch.
-        for_write = operation in ("write", "write_new", "write_new_private", "rename")
+        for_write = operation in ("write", "write_new", "write_new_private", "rename", "unlink")
         paths = [self._files.authorize(each, for_write=for_write) for each in (path, *more_paths)]
         command = self._prepare_exec_command(
             "python3",
@@ -1524,6 +1822,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             )
 
         skip = self._persist_workspace_skip_relpaths()
+        skip.update(self._mount_relpaths_within_workspace())
         buf = io.BytesIO()
 
         def _archive_workspace() -> None:
@@ -1581,7 +1880,12 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         def validate_archive() -> None:
             try:
                 with tarfile.open(fileobj=archive, mode="r:*") as tar:
-                    validate_tarfile(tar, allow_external_symlink_targets=False)
+                    self._retained_mounts()
+                    validate_tarfile(
+                        tar,
+                        reject_rel_paths=self._mount_relpaths_within_workspace(),
+                        allow_external_symlink_targets=False,
+                    )
                 archive.seek(0)
             except UnsafeTarMemberError as e:
                 raise WorkspaceArchiveWriteError(
@@ -1604,6 +1908,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         root = Path(self.state.manifest.root)
 
         def _extract_workspace() -> None:
+            self._retained_mounts()
             # Resolve the application-selected root once, including stable root aliases,
             # then bind its canonical directory without following replacement links.
             authorized_root = root.resolve(strict=False)
@@ -1617,6 +1922,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                         tar,
                         root=root,
                         root_fd=root_fd,
+                        reject_rel_paths=self._mount_relpaths_within_workspace(),
                         allow_external_symlink_targets=False,
                     )
             finally:
@@ -1728,10 +2034,25 @@ class UnixLocalSandboxClient(BaseSandboxClient[UnixLocalSandboxClientOptions | N
             raise TypeError("UnixLocalSandboxClient.delete expects a UnixLocalSandboxSession")
         if not inner.state.workspace_root_owned:
             return session
-        unmount_failed = False
-        for mount_entry, mount_path in inner.state.manifest.ephemeral_mount_targets():
+        # A changed manifest is not evidence that the original filesystem was detached.
+        if inner.state._live_mounts:
             try:
+                await run_blocking_workspace_io(inner._retained_mounts)
+            except (WorkspaceStartError, OSError):
+                return session
+        unmount_failed = False
+        for mount_entry, mount_path in inner.state.manifest.mount_targets():
+            try:
+                if not await run_blocking_workspace_io(
+                    partial(inner._should_unmount_for_delete, mount_entry, mount_path)
+                ):
+                    continue
                 await mount_entry.unmount(inner, mount_path, Path("/"))
+                # Some helpers tolerate nonzero exits for already detached mounts.
+                if await run_blocking_workspace_io(
+                    lambda path=mount_path: path.resolve().is_mount()
+                ):
+                    raise OSError("Workspace mount is still attached")
             except Exception as exc:
                 unmount_failed = True
                 log_tool_action_warning(
@@ -1740,7 +2061,7 @@ class UnixLocalSandboxClient(BaseSandboxClient[UnixLocalSandboxClientOptions | N
                     exc,
                     diagnostic_extra=partial(_mount_path_diagnostic_extra, mount_path),
                 )
-        if unmount_failed:
+        if unmount_failed or await run_blocking_workspace_io(inner._has_attached_workspace_mount):
             return session
         try:
             await run_blocking_workspace_io(shutil.rmtree, Path(inner.state.manifest.root))

@@ -1,15 +1,23 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from openai import AsyncOpenAI
 
 from agents.models._openai_shared import get_default_openai_client
 
+from ..exceptions import UserError
 from ..items import TResponseInputItem
+from ..models._persistent_reasoning import is_timing_input
 from .session import SessionABC, _await_mutation
 from .session_settings import SessionSettings, coerce_session_settings, resolve_session_limit
+
+if TYPE_CHECKING:
+    from openai.types.conversations import ConversationInputItemParam
+
+    # Older OpenAI clients do not export the separate Conversations item type.
+    _ConversationItems = list[ConversationInputItemParam]
 
 _MAX_ITEMS_PER_REQUEST = 20
 
@@ -102,6 +110,7 @@ class OpenAIConversationsSession(SessionABC):
             async for item in self._openai_client.conversations.items.list(
                 conversation_id=session_id,
                 order="asc",
+                include=["computer_call_output.output.image_url"],
             ):
                 all_items.append(item.model_dump(exclude_unset=True, by_alias=True))
         else:
@@ -109,6 +118,7 @@ class OpenAIConversationsSession(SessionABC):
             async for item in self._openai_client.conversations.items.list(
                 conversation_id=session_id,
                 order="desc",
+                include=["computer_call_output.output.image_url"],
             ):
                 all_items.append(item.model_dump(exclude_unset=True, by_alias=True))
                 if session_limit is not None and len(all_items) >= session_limit:
@@ -137,6 +147,10 @@ class OpenAIConversationsSession(SessionABC):
         """
         if not items:
             return
+        # Check the whole batch before sending any prefix to Conversations.
+        if any(is_timing_input(item) for item in items):
+            raise UserError("Conversations cannot store persistent reasoning history.")
+        conversation_items = cast("_ConversationItems", items)
 
         async with self._mutation_lock:
             session_id = await self._get_session_id()
@@ -153,7 +167,7 @@ class OpenAIConversationsSession(SessionABC):
                     await asyncio.sleep(0)
                 request = client.conversations.items.create(
                     conversation_id=session_id,
-                    items=items[offset : offset + _MAX_ITEMS_PER_REQUEST],
+                    items=conversation_items[offset : offset + _MAX_ITEMS_PER_REQUEST],
                 )
                 if multiple_requests:
                     await _await_mutation(request)

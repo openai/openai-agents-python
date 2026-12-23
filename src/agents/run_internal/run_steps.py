@@ -9,17 +9,24 @@ import dataclasses
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from openai.types.responses import ResponseComputerToolCall, ResponseFunctionToolCall
 from openai.types.responses.response_output_item import LocalShellCall, McpApprovalRequest
 
 from .._function_tool_arguments import FunctionToolApproval
-from .._tool_identity import MCPToolBinding
+from .._tool_identity import MCPOmissions, MCPToolBinding, normalize_mcp_arguments
 from ..agent import Agent, ToolsToFinalOutputResult
 from ..guardrail import OutputGuardrailResult
 from ..handoffs import Handoff
-from ..items import ModelResponse, RunItem, ToolApprovalItem, TResponseInputItem
+from ..items import (
+    HandoffOutputItem,
+    ModelResponse,
+    RunItem,
+    ToolApprovalItem,
+    ToolCallOutputItem,
+    TResponseInputItem,
+)
 from ..tool import (
     ApplyPatchTool,
     ComputerTool,
@@ -74,6 +81,18 @@ class ToolRunFunction:
     tool_call: ResponseFunctionToolCall
     function_tool: FunctionTool
     _approval_evaluation: FunctionToolApproval | None = dataclasses.field(default=None, repr=False)
+
+    omitted_mcp_arguments: MCPOmissions = dataclasses.field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        # Plan approvals, guardrails and dispatch from the same call without editing model history.
+        arguments = normalize_mcp_arguments(
+            self.function_tool._mcp_server_ref, self.tool_call.arguments, self.omitted_mcp_arguments
+        )
+        if arguments != self.tool_call.arguments:
+            self.tool_call = self.tool_call.model_copy(update={"arguments": arguments})
 
 
 @dataclass
@@ -197,6 +216,37 @@ class ProcessedResponse:
     tool_output_guardrail_result_start: int | None = None
     # First checkpointed tool output guardrail result owned by this response.
 
+    # A failed scoped plan may owe the public history an entire accepted
+    # response or just its local outputs. The two histories show what is still due.
+    _pending_publication: Literal["outputs", "response"] | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    # A resumed transfer can be confirmed while its notification is being
+    # interrupted. Retain its destination only when it can use the input as is.
+    _prepared_transfer: HandoffOutputItem | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def _queued_calls(self) -> list[object]:
+        """Return the invocation payloads the runner checks on resume, including duplicates."""
+        return [
+            *(run.tool_call for run in self.functions),
+            *(run.tool_call for run in self.handoffs),
+            *(run.tool_call for run in self.computer_actions),
+            *(run.tool_call for run in self.custom_tool_calls),
+            *(run.tool_call for run in self.local_shell_calls),
+            *(run.tool_call for run in self.shell_calls),
+            *(run.tool_call for run in self.apply_patch_calls),
+            *(run.request_item for run in self.mcp_approval_requests),
+            *(run.tool_call for run in self.function_tools_not_found),
+        ]
+
+    def _published(self) -> ProcessedResponse:
+        """A newly offered approval owns an ordinary, published continuation."""
+        # Retire init=False retry fields on the new checkpoint only.
+        return dataclasses.replace(self) if self._pending_publication is not None else self
+
     def has_tools_or_approvals_to_run(self) -> bool:
         # Handoffs, functions and computer actions need local processing
         # Hosted tools have already run, so there's nothing to do.
@@ -227,11 +277,14 @@ class NextStepHandoff:
 @dataclass
 class NextStepFinalOutput:
     output: Any
+    accepts_followup: bool = False
+    """A valid model answer can be followed by live input. Explicit stops cannot."""
 
 
 @dataclass
 class NextStepRunAgain:
-    pass
+    checkpoint_reason: str | None = None
+    """Why the provider paused before the next model call, if it did."""
 
 
 @dataclass
@@ -246,6 +299,9 @@ class NextStepInterruption:
 
     llm_end_hooks_started: bool = True
     """Whether response-end hooks started before the interruption was persisted."""
+
+    awaiting_session_write: bool = False
+    """Whether these new approvals still await their first Session save."""
 
 
 @dataclass
@@ -294,8 +350,35 @@ class SingleStepResult:
     processed_response: ProcessedResponse | None = None
     """The processed model response. This is needed for resuming from interruptions."""
 
-    has_recovered_tool_outputs: bool = False
-    """Whether this step delivers outputs checkpointed before a failed callback."""
+    has_recovered_items: bool = False
+    """Whether this step delivers items checkpointed before a failed callback."""
+
+    def continuation_step(
+        self, *, resuming: bool, with_session: bool
+    ) -> NextStepRunAgain | NextStepInterruption | None:
+        """Keep the step a caller must resume if saving this turn fails."""
+        if (
+            resuming
+            and with_session
+            and isinstance(self.next_step, NextStepInterruption)
+            and any(isinstance(item, ToolCallOutputItem) for item in self.new_step_items)
+        ):
+            # Keep the original pause for publication only after the save succeeds.
+            return dataclasses.replace(self.next_step, awaiting_session_write=True)
+        if isinstance(self.next_step, NextStepRunAgain):
+            return self.next_step if resuming or self.next_step.checkpoint_reason else None
+        if resuming and isinstance(self.next_step, NextStepHandoff):
+            return NextStepRunAgain()
+        return None
+
+    @property
+    def pause_step(self) -> NextStepInterruption | NextStepRunAgain | None:
+        """Both kinds of pause return control to the caller. Only approvals need a decision."""
+        if isinstance(self.next_step, NextStepInterruption):
+            return self.next_step
+        if isinstance(self.next_step, NextStepRunAgain) and self.next_step.checkpoint_reason:
+            return self.next_step
+        return None
 
     @property
     def generated_items(self) -> list[RunItem]:

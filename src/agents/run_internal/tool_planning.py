@@ -25,6 +25,7 @@ from .._tool_invocation import (
     tool_output_identity,
 )
 from ..agent import Agent
+from ..agent_tool_state import _questions_to_offer
 from ..exceptions import ModelBehaviorError, UserError, _mark_tool_local_cancellation
 from ..items import (
     HandoffCallItem,
@@ -45,6 +46,7 @@ from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResul
 from ..util._asyncio_tasks import gather_with_cancel
 from . import tool_execution
 from .agent_bindings import AgentBindings
+from .run_cancellation import _issued_approval, _raise_if_stopped, _stop_task
 from .run_steps import (
     ProcessedResponse,
     ToolRunApplyPatchCall,
@@ -126,6 +128,7 @@ async def execute_mcp_approval_requests(
     agent: Agent[Any],
     approval_requests: list[ToolRunMCPApprovalRequest],
     context_wrapper: RunContextWrapper[Any],
+    validate_settings: Callable[[], None] | None = None,
 ) -> list[RunItem]:
     """Run hosted MCP approval callbacks and return approval response items."""
 
@@ -165,16 +168,19 @@ async def execute_mcp_approval_requests(
                     "A Hosted MCP approval callback already ran, but its response was not "
                     "committed. Start a new request instead of retrying the invocation."
                 )
-            context_wrapper._mark_tool_invocation_executed(request_item)
-            callback = approval_request.mcp_tool.on_approval_request
-            assert callback is not None, "Callback is required for MCP approval requests"
-            maybe_awaitable_result = callback(
-                MCPToolApprovalRequest(context_wrapper, approval_request.request_item)
-            )
-            if inspect.isawaitable(maybe_awaitable_result):
-                result = await maybe_awaitable_result
-            else:
-                result = maybe_awaitable_result
+            _raise_if_stopped()
+            if validate_settings is not None:
+                validate_settings()
+            with context_wrapper._mark_tool_invocation_executed(request_item):
+                callback = approval_request.mcp_tool.on_approval_request
+                assert callback is not None, "Callback is required for MCP approval requests"
+                maybe_awaitable_result = callback(
+                    MCPToolApprovalRequest(context_wrapper, approval_request.request_item)
+                )
+                if inspect.isawaitable(maybe_awaitable_result):
+                    result = await maybe_awaitable_result
+                else:
+                    result = maybe_awaitable_result
             approval_status = result["approve"]
             reason = result.get("reason", None)
             if approval_status:
@@ -233,6 +239,9 @@ def _build_tool_output_index(items: Sequence[RunItem]) -> set[tuple[str, str]]:
     """Index tool call output items by (type, call_id) for fast lookups."""
     index: set[tuple[str, str]] = set()
     for item in items:
+        if isinstance(item, MCPApprovalResponseItem):
+            if (identity := tool_output_identity(item.raw_item)) is not None:
+                index.add(("mcp_approval_response", identity[1]))
         if not isinstance(item, ToolCallOutputItem):
             continue
         raw_item = item.raw_item
@@ -745,12 +754,8 @@ def _collect_tool_interruptions(
             interruptions.append(result.run_item)
         if getattr(result, "interruptions", None):
             interruptions.extend(result.interruptions)
-        elif getattr(result, "agent_run_result", None) and hasattr(
-            result.agent_run_result, "interruptions"
-        ):
-            nested_interruptions = result.agent_run_result.interruptions
-            if nested_interruptions:
-                interruptions.extend(nested_interruptions)
+        else:
+            interruptions.extend(_questions_to_offer(getattr(result, "agent_run_result", None)))
     for custom_tool_result in custom_tool_results:
         if isinstance(custom_tool_result, ToolApprovalItem):
             interruptions.append(custom_tool_result)
@@ -854,6 +859,7 @@ async def _collect_runs_by_approval(
         needs_approval = True
         if approval_status is None and needs_approval_checker is not None:
             try:
+                _raise_if_stopped()
                 needs_approval = await needs_approval_checker(run)
             except UserError:
                 raise
@@ -884,7 +890,7 @@ async def _collect_runs_by_approval(
             continue
 
         pending_item = existing_pending if existing_pending is not None else current_item
-        pending_interruption_adder(pending_item)
+        pending_interruption_adder(_issued_approval(context_wrapper, pending_item))
 
     return approved_runs, rejection_items
 
@@ -906,7 +912,7 @@ def _apply_manual_mcp_approvals(
     )
     approved_items: list[RunItem] = list(approved_responses)
     for approval_item in pending_items:
-        pending_interruption_adder(approval_item)
+        pending_interruption_adder(_issued_approval(context_wrapper, approval_item))
     return approved_items, pending_items
 
 
@@ -916,6 +922,7 @@ async def _append_mcp_callback_results(
     requests: Sequence[ToolRunMCPApprovalRequest],
     context_wrapper: RunContextWrapper[Any],
     append_item: Callable[[RunItem], None],
+    validate_settings: Callable[[], None],
 ) -> None:
     """Execute MCP approval callbacks and append results when present."""
     if not requests:
@@ -923,6 +930,7 @@ async def _append_mcp_callback_results(
     approval_results = await execute_mcp_approval_requests(
         agent=agent,
         approval_requests=list(requests),
+        validate_settings=validate_settings,
         context_wrapper=context_wrapper,
     )
     for result in approval_results:
@@ -995,7 +1003,7 @@ async def _select_function_tool_runs_for_resume(
 
         run._approval_evaluation = None
         pending_item = existing_pending if existing_pending is not None else current_item
-        pending_interruption_adder(pending_item)
+        pending_interruption_adder(_issued_approval(context_wrapper, pending_item))
 
     return selected
 
@@ -1048,7 +1056,7 @@ async def _execute_tool_plan(
             for task in native_tasks:
                 if not task.done():
                     cancelled_native_tasks.add(task)
-                    task.cancel()
+                    _stop_task(task, allow_result=True)
             if on_tool_error_selected is not None:
                 on_tool_error_selected()
 

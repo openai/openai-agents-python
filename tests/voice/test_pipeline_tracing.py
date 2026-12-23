@@ -32,8 +32,15 @@ from agents.voice import (
 from agents.voice.models.openai_model_provider import OpenAIVoiceModelProvider
 from agents.voice.models.openai_stt import OpenAISTTModel
 from agents.voice.models.openai_tts import OpenAITTSModel
+from agents.voice.testing import (
+    ScriptedSTTModel,
+    ScriptedTranscriptionSession,
+    ScriptedTTSModel,
+    ScriptedVoiceWorkflow,
+)
 from tests.testing_processor import (
     SPAN_PROCESSOR_TESTING,
+    SpanProcessorForTests,
     fetch_events,
     fetch_ordered_spans,
     fetch_traces,
@@ -200,6 +207,90 @@ async def test_released_positional_privacy_controls_exported_voice_payloads(
         assert (_ENCODED in payload) is include_audio
         assert _TRANSCRIPT not in payload
         assert _TEXT not in payload
+
+
+async def _record_failed_speech(
+    pipeline: VoicePipeline,
+    audio: AudioInput | StreamedAudioInput,
+    failure: RuntimeError,
+    *,
+    fail_observer: bool = False,
+) -> list[str]:
+    ended: list[str] = []
+
+    class Recorder(SpanProcessorForTests):
+        def on_span_end(self, span: Span[Any]) -> None:
+            ended.append(span.span_data.type)
+            if fail_observer and span.span_data.type == "speech_group":
+                raise asyncio.CancelledError("observer cancelled")
+
+        def on_trace_end(self, trace: Trace) -> None:
+            ended.append("trace")
+
+    provider = get_trace_provider()
+    recorder = Recorder()
+    provider.register_processor(recorder)
+    try:
+        result = await pipeline.run(audio)
+        with pytest.raises(RuntimeError) as caught:
+            async for _ in result.stream():
+                pass
+        assert caught.value is failure
+        return ended
+    finally:
+        provider.remove_processor(recorder)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "streamed, fail_observer",
+    [(False, False), (True, False), (False, True)],
+    ids=["static", "streamed", "observer-cancelled"],
+)
+async def test_failed_speech_group_ends_before_trace(streamed: bool, fail_observer: bool) -> None:
+    failure = RuntimeError("synthesis failed")
+    pipeline = VoicePipeline(
+        workflow=ScriptedVoiceWorkflow(_TEXT),
+        stt_model=ScriptedSTTModel(_TRANSCRIPT, sessions=_TRANSCRIPT),
+        tts_model=ScriptedTTSModel([failure]),
+    )
+    ended = await _record_failed_speech(
+        pipeline, await _input(streamed), failure, fail_observer=fail_observer
+    )
+    assert ended == ["speech", "speech_group", "trace"]
+
+
+@pytest.mark.asyncio
+async def test_sibling_speech_finishes_during_session_close() -> None:
+    # Coordinate the two models so the second segment can finish only during STT shutdown.
+    closing = asyncio.Event()
+    synthesized = asyncio.Event()
+    failure = RuntimeError("first segment failed")
+
+    class Session(ScriptedTranscriptionSession):
+        async def close(self) -> None:
+            closing.set()
+            await asyncio.wait_for(synthesized.wait(), timeout=5)
+            await super().close()
+
+    class Speech(ScriptedTTSModel):
+        async def run(self, text: str, settings: TTSModelSettings) -> AsyncIterator[bytes]:
+            if text == "first":
+                raise failure
+            await asyncio.wait_for(closing.wait(), timeout=5)
+            yield _PCM.tobytes()
+            synthesized.set()
+
+    session = Session(_TRANSCRIPT)
+    pipeline = VoicePipeline(
+        workflow=ScriptedVoiceWorkflow([["first", "second"]]),
+        stt_model=ScriptedSTTModel(sessions=[session]),
+        tts_model=Speech(),
+        config=VoicePipelineConfig(tts_settings=TTSModelSettings(text_splitter=lambda s: (s, ""))),
+    )
+    ended = await _record_failed_speech(pipeline, StreamedAudioInput(), failure)
+    assert session.closed
+    assert ended == ["speech", "speech", "speech_group", "trace"]
 
 
 @pytest.mark.asyncio

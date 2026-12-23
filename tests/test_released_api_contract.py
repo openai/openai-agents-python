@@ -3673,14 +3673,29 @@ def test_repository_release_policy_declares_v020_contract_surfaces() -> None:
         }
     ) == (
         {
+            "class_name": "RunResultBase",
+            "module": "agents.result",
+            "names": ["checkpoint_reason"],
+        },
+        {
+            "class_name": "RunResult",
+            "module": "agents.result",
+            "names": ["checkpoint_reason"],
+        },
+        {
             "class_name": "RunResultStreaming",
             "module": "agents.result",
-            "names": ["failure_stage"],
+            "names": ["failure_stage", "checkpoint_reason"],
+        },
+        {
+            "class_name": "RunInputQueue",
+            "module": "agents.run_config",
+            "names": ["pending_input"],
         },
         {
             "class_name": "RunState",
             "module": "agents.run_state",
-            "names": ["pending_input"],
+            "names": ["pending_input", "checkpoint_reason", "has_remaining_turns"],
         },
         {
             "class_name": "RetryPolicyContext",
@@ -4009,6 +4024,8 @@ def test_repository_release_policy_declares_public_state_surfaces() -> None:
                 "responder",
                 "stream_events",
                 "retry_advice",
+                "checkpoint_reason",
+                "end_turn",
             ],
         },
         {

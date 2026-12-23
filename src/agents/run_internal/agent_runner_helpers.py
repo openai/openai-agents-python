@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -11,10 +12,12 @@ from weakref import WeakValueDictionary
 from openai.types.responses.response_usage import OutputTokensDetails
 
 from ..agent import Agent
-from ..agent_tool_state import set_agent_tool_state_scope
+from ..agent_tool_state import (
+    set_agent_tool_state_scope,
+)
 from ..exceptions import UserError
 from ..guardrail import InputGuardrailResult
-from ..items import ModelResponse, RunItem, ToolApprovalItem, TResponseInputItem
+from ..items import ModelResponse, RunItem, TResponseInputItem
 from ..memory import Session
 from ..models.openai_agent_registration import add_openai_harness_id_to_metadata
 from ..models.openai_chatcompletions import OpenAIChatCompletionsModel
@@ -29,14 +32,15 @@ from ..tracing.traces import TraceState
 from ..usage import (
     Usage,
     _cache_write_tokens,
-    _cached_tokens,
-    _make_input_tokens_details,
+    _copy_input_tokens_details,
     _span_usage_scopes,
     _usage_delta as usage_delta,
     task_usage_to_span_data,
     total_usage_to_span_metadata,
     turn_usage_to_span_data,
 )
+from .approvals import approvals_from_step
+from .blocked_output import _synchronize_accepted_run_state
 from .items import copy_input_items
 from .oai_conversation import OpenAIServerConversationTracker
 from .run_steps import (
@@ -70,6 +74,8 @@ __all__ = [
     "finalize_conversation_tracking",
     "get_unsent_tool_call_ids_for_interrupted_state",
     "input_guardrails_triggered",
+    "record_accepted_turn",
+    "record_cancelled_steer",
     "validate_output_guardrails_with_server_managed_conversation",
     "validate_session_conversation_settings",
     "resolve_trace_settings",
@@ -93,10 +99,7 @@ def snapshot_usage(usage: Usage) -> Usage:
         input_tokens=usage.input_tokens,
         output_tokens=usage.output_tokens,
         total_tokens=usage.total_tokens,
-        input_tokens_details=_make_input_tokens_details(
-            cached_tokens=_cached_tokens(usage.input_tokens_details),
-            cache_write_tokens=_cache_write_tokens(usage.input_tokens_details),
-        ),
+        input_tokens_details=_copy_input_tokens_details(usage.input_tokens_details),
         output_tokens_details=OutputTokensDetails(
             reasoning_tokens=(
                 usage.output_tokens_details.reasoning_tokens
@@ -508,7 +511,7 @@ def build_interruption_result(
     tool_input_guardrail_results: list[ToolInputGuardrailResult],
     tool_output_guardrail_results: list[ToolOutputGuardrailResult],
     context_wrapper: RunContextWrapper[TContext],
-    interruptions: list[ToolApprovalItem],
+    pause_step: NextStepInterruption | NextStepRunAgain,
     processed_response: ProcessedResponse | None,
     tool_use_tracker: AgentToolUseTracker,
     max_turns: int | None,
@@ -532,11 +535,16 @@ def build_interruption_result(
         final_output=None,
         _last_agent=current_agent,
         input_guardrail_results=input_guardrail_results,
-        output_guardrail_results=[],
+        output_guardrail_results=(
+            list(run_state._output_guardrail_results) if run_state is not None else []
+        ),
         tool_input_guardrail_results=tool_input_guardrail_results,
         tool_output_guardrail_results=tool_output_guardrail_results,
         context_wrapper=context_wrapper,
-        interruptions=interruptions,
+        interruptions=approvals_from_step(pause_step),
+        _checkpoint_reason=(
+            pause_step.checkpoint_reason if isinstance(pause_step, NextStepRunAgain) else None
+        ),
         _last_processed_response=processed_response,
         _tool_use_tracker_snapshot=serialize_tool_use_tracker(
             tool_use_tracker,
@@ -588,6 +596,52 @@ def input_guardrails_triggered(results: list[InputGuardrailResult]) -> bool:
     return any(result.output.tripwire_triggered for result in results)
 
 
+def record_cancelled_steer(
+    run_state: RunState[Any] | None,
+    steer: asyncio.Future[None] | None,
+    current_turn: int,
+    dispatched_turn: int,
+) -> None:
+    """Cancellation during cleanup can bypass the normal steering result."""
+    if (
+        run_state is not None
+        and steer is not None
+        and steer.done()
+        and current_turn == dispatched_turn
+    ):
+        run_state._current_turn = current_turn
+
+
+def record_accepted_turn(
+    run_state: RunState[Any],
+    *,
+    next_step: NextStepRunAgain | NextStepInterruption | None,
+    current_turn: int,
+    model_responses: list[ModelResponse],
+    processed_response: ProcessedResponse | None,
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+    tool_input_guardrail_results: list[ToolInputGuardrailResult],
+    tool_output_guardrail_results: list[ToolOutputGuardrailResult],
+    tool_use_tracker_snapshot: dict[str, list[str]],
+) -> None:
+    """Keep the last completed turn on the state a caller may transfer after a failure."""
+    _synchronize_accepted_run_state(
+        run_state,
+        generated_items=generated_items,
+        session_items=session_items,
+        model_responses=model_responses,
+        tool_input_guardrail_results=tool_input_guardrail_results,
+        tool_output_guardrail_results=tool_output_guardrail_results,
+        current_turn=current_turn,
+    )
+    run_state._last_processed_response = processed_response
+    run_state._mark_generated_items_merged_with_last_processed()
+    run_state.set_tool_use_tracker_snapshot(tool_use_tracker_snapshot)
+    if next_step is not None:
+        run_state._current_step = next_step
+
+
 def update_run_state_for_interruption(
     *,
     run_state: RunState[TContext],
@@ -596,16 +650,14 @@ def update_run_state_for_interruption(
     generated_items: list[RunItem],
     session_items: list[RunItem] | None,
     current_turn: int,
-    next_step: NextStepInterruption,
+    next_step: NextStepInterruption | NextStepRunAgain,
 ) -> None:
     """Sync run-state fields needed to resume after an interruption."""
     run_state._model_responses = model_responses
     run_state._last_processed_response = processed_response
-    run_state._generated_items = generated_items
-    if session_items is not None:
-        run_state._session_items = list(session_items)
     run_state._current_step = next_step
     run_state._current_turn = current_turn
+    run_state._retain_history(generated_items, session_items)
 
 
 async def save_turn_items_if_needed(

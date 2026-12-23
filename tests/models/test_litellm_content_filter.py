@@ -8,11 +8,11 @@ from agents.model_settings import ModelSettings
 from agents.models.interface import ModelTracing
 
 
-async def _get_response(monkeypatch, *, finish_reason, content):
+async def _get_response(monkeypatch, *, finish_reason, content, tool_calls=None):
     """Drive get_response against a mocked litellm completion and return the items."""
 
     async def fake_acompletion(model, messages=None, **kwargs):
-        msg = Message(role="assistant", content=content)
+        msg = Message(role="assistant", content=content, tool_calls=tool_calls)
         choice = Choices(index=0, finish_reason=finish_reason, message=msg)
         return ModelResponse(choices=[choice], usage=Usage(0, 0, 0))
 
@@ -28,6 +28,26 @@ async def _get_response(monkeypatch, *, finish_reason, content):
         tracing=ModelTracing.DISABLED,
         previous_response_id=None,
     )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_custom_tool_call_preserves_text_and_function_calls(monkeypatch):
+    resp = await _get_response(
+        monkeypatch,
+        finish_reason="tool_calls",
+        content="Checking the weather.",
+        tool_calls=[
+            {"id": "c1", "type": "custom", "custom": {"name": "custom", "input": "raw"}},
+            {"id": "f1", "type": "function", "function": {"name": "weather", "arguments": "{}"}},
+        ],
+    )
+
+    message, call = resp.output
+    assert message.type == "message"
+    assert message.content[0].text == "Checking the weather."
+    assert call.type == "function_call"
+    assert (call.call_id, call.name, call.arguments) == ("f1", "weather", "{}")
 
 
 @pytest.mark.allow_call_model_methods

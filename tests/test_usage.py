@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from openai._models import construct_type
 from openai.types.completion_usage import (
     CompletionTokensDetails,
     CompletionUsage,
@@ -635,6 +636,106 @@ def test_usage_deserialization_defaults_legacy_cache_write_tokens() -> None:
         )
         == 0
     )
+
+
+def test_cache_write_lifetimes_survive_aggregation_and_deltas() -> None:
+    usage = Usage()
+    usage.add(
+        Usage(
+            requests=1,
+            input_tokens=1000,
+            total_tokens=1000,
+            input_tokens_details=InputTokensDetails.model_validate(
+                {
+                    "cached_tokens": 200,
+                    "cache_write_tokens": 400,
+                    "cache_write_tokens_details": {"ttl_30m_tokens": 250, "ttl_12h_tokens": 150},
+                }
+            ),
+        )
+    )
+    start = snapshot_usage(usage)
+    usage.add(
+        Usage(
+            requests=1,
+            input_tokens=1200,
+            total_tokens=1200,
+            input_tokens_details=InputTokensDetails.model_validate(
+                {
+                    "cached_tokens": 300,
+                    "cache_write_tokens": 200,
+                    "cache_write_tokens_details": {"ttl_30m_tokens": 120, "ttl_12h_tokens": 80},
+                }
+            ),
+        )
+    )
+
+    restored = deserialize_usage(serialize_usage(usage))
+    assert restored.input_tokens_details.model_dump() == {
+        "cached_tokens": 500,
+        "cache_write_tokens": 600,
+        "cache_write_tokens_details": {"ttl_30m_tokens": 370, "ttl_12h_tokens": 230},
+    }
+    assert start.input_tokens_details == restored.request_usage_entries[0].input_tokens_details
+    delta = usage_delta(start, restored)
+    assert delta.input_tokens_details == restored.request_usage_entries[1].input_tokens_details
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_nullable_provider_usage_preserves_write_counts_on_restore(complete: bool) -> None:
+    # Use the client's response parser because it accepts omitted fields without validation.
+    split = {"ttl_30m_tokens": 7}
+    if complete:
+        split["ttl_12h_tokens"] = 0
+    details = construct_type(
+        type_=InputTokensDetails,
+        value={"cache_write_tokens": 7, "cache_write_tokens_details": split},
+    )
+    usage = Usage()
+    usage.add(Usage(requests=1, input_tokens=10, total_tokens=10, input_tokens_details=details))
+    restored = deserialize_usage(serialize_usage(usage))
+    for entry in (restored, restored.request_usage_entries[0]):
+        assert entry.input_tokens_details.model_dump() == {
+            "cached_tokens": 0,
+            "cache_write_tokens": 7,
+            "cache_write_tokens_details": split if complete else None,
+        }
+
+
+def test_cache_write_lifetimes_require_complete_reporting() -> None:
+    known = Usage(
+        input_tokens_details=InputTokensDetails.model_validate(
+            {
+                "cached_tokens": 0,
+                "cache_write_tokens": 7,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 0, "ttl_12h_tokens": 7},
+            }
+        )
+    )
+    unknown = Usage(input_tokens_details=InputTokensDetails(cached_tokens=0, cache_write_tokens=3))
+    usage = Usage()
+    usage.add(known)
+    # An unchecked zero-write response can omit one bucket even with both scalars present.
+    zero_writes = construct_type(
+        type_=InputTokensDetails,
+        value={
+            "cached_tokens": 3,
+            "cache_write_tokens": 0,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 0},
+        },
+    )
+    usage.add(Usage(requests=1, input_tokens=3, total_tokens=3, input_tokens_details=zero_writes))
+    restored = deserialize_usage(serialize_usage(usage))
+    assert restored.request_usage_entries[-1].input_tokens_details.cached_tokens == 3
+    assert (
+        restored.input_tokens_details.cache_write_tokens_details
+        == known.input_tokens_details.cache_write_tokens_details
+    )
+    usage.add(unknown)
+    assert usage.input_tokens_details.cache_write_tokens_details is None
+    usage.add(known)
+    assert usage.input_tokens_details.cache_write_tokens == 17
+    assert usage.input_tokens_details.cache_write_tokens_details is None
 
 
 def test_usage_snapshot_delta_and_span_preserve_cache_write_tokens() -> None:

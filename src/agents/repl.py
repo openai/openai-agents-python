@@ -63,7 +63,8 @@ async def run_demo_loop(
     This utility allows quick manual testing and debugging of an agent from the
     command line. Conversation state is preserved across turns. When a tool needs
     approval, enter ``y`` or ``yes`` to approve that call. Enter ``exit`` or
-    ``quit`` at either prompt to stop the loop.
+    ``quit`` at either prompt to stop the loop. The demo stops at a provider
+    checkpoint. Use ``Runner`` directly to save and resume a paused run.
 
     Args:
         agent: The starting agent to run.
@@ -100,6 +101,12 @@ async def run_demo_loop(
                 if result.final_output is not None:
                     print(_display_text(result.final_output))
 
+            if result.checkpoint_reason is not None:
+                print(
+                    "The agent paused at a checkpoint. This demo cannot save it. "
+                    "Use Runner directly and save result.to_state() to resume."
+                )
+                return
             if not result.interruptions:
                 break
 

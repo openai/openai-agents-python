@@ -109,7 +109,7 @@ class MultiProvider(ModelProvider):
             openai_use_responses_websocket: Whether to use websocket transport for the OpenAI
                 responses API.
             openai_strict_feature_validation: Whether OpenAI Chat Completions models should raise
-                a UserError when callers pass Responses-only features such as previous_response_id,
+                a UserError when callers pass unsupported features such as previous_response_id,
                 conversation_id, prompt, or non-text-only tool outputs. Defaults to False, which
                 preserves the default compatibility behavior.
             openai_websocket_base_url: The websocket base URL to use for the OpenAI provider.

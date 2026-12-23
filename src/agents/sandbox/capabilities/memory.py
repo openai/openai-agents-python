@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from ...run_internal.run_cancellation import _raise_if_stopped
 from ..config import MemoryGenerateConfig, MemoryLayoutConfig, MemoryReadConfig
 from ..errors import WorkspaceReadNotFoundError
 from ..manifest import Manifest
@@ -49,6 +50,7 @@ class Memory(Capability):
         return {"shell"}
 
     async def instructions(self, manifest: Manifest) -> str | None:
+        _raise_if_stopped()
         _ = manifest
         if self.read is None:
             return None

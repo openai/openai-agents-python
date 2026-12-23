@@ -45,6 +45,7 @@ from ...items import ModelResponse, TResponseInputItem, TResponseStreamEvent
 from ...logger import log_model_action_debug, logger
 from ...model_settings import ModelSettings
 from ...models._openai_retry import get_openai_retry_advice
+from ...models._persistent_reasoning import reject_persistent_reasoning
 from ...models._retry_runtime import should_disable_provider_managed_retries
 from ...models._trace import (
     model_config_for_trace,
@@ -154,6 +155,8 @@ class LitellmModel(Model):
     Anthropic, Gemini, Mistral, and many other models.
     See supported models here: [litellm models](https://docs.litellm.ai/docs/providers).
     """
+
+    _reject_persistent_reasoning = staticmethod(reject_persistent_reasoning)
 
     def __init__(
         self,
@@ -537,6 +540,7 @@ class LitellmModel(Model):
         stream: bool = False,
         prompt: Any | None = None,
     ) -> litellm.types.utils.ModelResponse | tuple[Response, AsyncStream[ChatCompletionChunk]]:
+        self._reject_persistent_reasoning(model_settings, input)
         # Preserve reasoning messages for tool calls when reasoning is on
         # This is needed for models like Claude 4 Sonnet/Opus which support interleaved thinking
         preserve_thinking_blocks = (
@@ -960,6 +964,8 @@ class LitellmConverter:
             [
                 LitellmConverter.convert_tool_call_to_openai(tool, model=model)
                 for tool in message.tool_calls
+                # Match the Chat Completions converter's default handling of custom calls.
+                if isinstance(tool, litellm.types.utils.ChatCompletionMessageToolCall)
             ]
             if message.tool_calls
             else None
@@ -987,8 +993,8 @@ class LitellmConverter:
                     block_dict: dict[str, Any] = {}
                     if hasattr(block, "__dict__"):
                         block_dict = dict(block.__dict__.items())
-                    elif hasattr(block, "model_dump"):
-                        block_dict = block.model_dump()
+                    elif callable(model_dump := getattr(block, "model_dump", None)):
+                        block_dict = cast(dict[str, Any], model_dump())
                     else:
                         # Last resort: convert to string representation
                         block_dict = {"thinking": str(block)}

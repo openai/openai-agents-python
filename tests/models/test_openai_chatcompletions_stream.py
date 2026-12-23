@@ -5,7 +5,7 @@ from typing import Any, cast
 
 import httpx2
 import pytest
-from openai import omit
+from openai import AsyncOpenAI, omit
 from openai.types.chat.chat_completion import ChatCompletion, Choice as ChatCompletionChoice
 from openai.types.chat.chat_completion_chunk import (
     ChatCompletionChunk,
@@ -1743,7 +1743,8 @@ async def test_stream_response_warns_and_ignores_prompt_by_default(
     ):
         pass
 
-    assert "Reusable prompts are only supported by the Responses API" in caplog.text
+    assert "saved_prompts_deprecated" in caplog.text
+    assert "Remove `prompt`" in caplog.text
     assert "Ignoring `prompt`" in caplog.text
     assert captured_prompt is None
 
@@ -1807,7 +1808,7 @@ async def test_stream_response_rejects_prompt_in_strict_mode(monkeypatch) -> Non
         strict_feature_validation=True,
     ).get_model("gpt-4")
 
-    with pytest.raises(UserError, match="Reusable prompts"):
+    with pytest.raises(UserError, match=r"Reusable prompts.*saved_prompts_deprecated"):
         async for _ in model.stream_response(
             system_instructions=None,
             input="",
@@ -3823,11 +3824,13 @@ async def test_buffered_stream_content_filter_refusal_after_reasoning(monkeypatc
     assert "response.output_text.delta" not in [e.type for e in output_events]
 
 
-def _chunk_with(choices: list[Choice], usage: CompletionUsage | None = None):
+def _chunk_with(
+    choices: list[Choice], usage: CompletionUsage | None = None, *, model: str = "fake"
+) -> ChatCompletionChunk:
     return ChatCompletionChunk(
         id="chunk-id",
         created=1,
-        model="fake",
+        model=model,
         object="chat.completion.chunk",
         choices=choices,
         usage=usage,
@@ -4034,6 +4037,51 @@ async def test_buffer_tool_call_stream_does_not_duplicate_tool_calls_finish() ->
     assert finish_choices[0].delta.tool_calls is None
     assert buffered[-1].choices[0].delta.tool_calls == [tool_call_delta]
     assert buffered[-1].choices[0].finish_reason is None
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("buffered", "reported_model", "expected_model"),
+    [
+        pytest.param(False, "served-model", "served-model", id="alias"),
+        pytest.param(True, "served-model", "served-model", id="buffered"),
+        pytest.param(False, "", "requested-alias", id="missing-model"),
+    ],
+)
+async def test_streamed_run_reports_provider_model(
+    monkeypatch: pytest.MonkeyPatch, buffered: bool, reported_model: str, expected_model: str
+) -> None:
+    # Stub only the provider so the adapter builds the response from the requested alias.
+    async def create(**kwargs: Any) -> AsyncIterator[ChatCompletionChunk]:
+        assert kwargs["model"] == "requested-alias"
+        # Only the role delta names the model. Tool-call buffering drops this delta.
+        role = _chunk_with(
+            [Choice(index=0, delta=ChoiceDelta(role="assistant"))], model=reported_model
+        )
+        answer = _chunk_with(
+            [Choice(index=0, delta=ChoiceDelta(content="Hello"), finish_reason="stop")], model=""
+        )
+        trailer = _chunk_with(
+            [], CompletionUsage(prompt_tokens=2, completion_tokens=1, total_tokens=3), model=""
+        )
+        return _completion_stream(role, answer, trailer)
+
+    async with AsyncOpenAI(api_key="synthetic") as client:
+        monkeypatch.setattr(client.chat.completions, "create", create)
+        model = OpenAIChatCompletionsModel(
+            "requested-alias", client, buffer_streamed_tool_calls=buffered
+        )
+        result = Runner.run_streamed(Agent(name="test", model=model), "hi")
+        responses = [
+            event.data.response
+            async for event in result.stream_events()
+            if event.type == "raw_response_event"
+            and event.data.type in ("response.created", "response.completed")
+        ]
+
+    assert [response.model for response in responses] == ["requested-alias", expected_model]
+    assert responses[-1].output[0].model_dump()["provider_data"]["model"] == "requested-alias"
 
 
 @pytest.mark.allow_call_model_methods

@@ -4,18 +4,18 @@ search:
 ---
 # 加密会话
 
-`EncryptedSession` 可为任何会话实现提供透明加密，通过自动使旧项目过期来保护对话数据。
+`EncryptedSession` 为任意会话实现提供透明加密，保护对话数据，并让旧条目自动过期。
 
 ## 功能 {#features}
 
-- **透明加密**：使用 Fernet 加密封装任何会话
-- **会话级密钥**：使用 HKDF 密钥派生，为每个会话提供唯一的加密密钥
-- **自动过期**：TTL 到期后会静默跳过旧项目
-- **直接替换**：适用于任何现有的会话实现
+- **透明加密**: 使用 Fernet 加密封装任意会话
+- **每会话独立密钥**: 使用 HKDF 为每个会话派生独立的加密密钥
+- **自动过期**: 超过 TTL 的旧条目会被直接跳过，不会报错
+- **直接替换**: 兼容任何现有会话实现
 
 ## 安装 {#installation}
 
-加密会话需要 `encrypt` extra：
+加密会话需要安装 `encrypt` extra：
 
 ```bash
 pip install 'openai-agents[encrypt]'
@@ -23,7 +23,7 @@ pip install 'openai-agents[encrypt]'
 
 ## 快速入门 {#quick-start}
 
-此示例使用内存中的 `SQLiteSession`，并在每次执行时生成新的加密密钥。内置会话不需要单独的数据库驱动程序。对于持久化存储，请遵循[加密密钥指南](#encryption-key)，以便在进程重启后保留并复用密钥。
+此示例使用内存中的 `SQLiteSession`，每次执行时都会生成新的加密密钥。内置会话不需要单独的数据库驱动。如果使用持久化存储，请按照[加密密钥指南](#encryption-key)保存密钥，并在进程重启后复用该密钥。
 
 ```python
 import asyncio
@@ -59,7 +59,7 @@ if __name__ == "__main__":
 
 ### 加密密钥 {#encryption-key}
 
-请使用通过密码学方法生成的高熵随机主密钥，例如使用 [`Fernet.generate_key()`](https://cryptography.io/en/latest/fernet/#cryptography.fernet.Fernet.generate_key) 生成的密钥，或由应用程序的密钥管理系统配置的高熵随机密钥。请勿使用密码、易记短语或硬编码的示例值作为加密密钥。
+请使用通过密码学安全方式生成的高熵随机主密钥，例如使用 [`Fernet.generate_key()`](https://cryptography.io/en/latest/fernet/#cryptography.fernet.Fernet.generate_key) 生成的密钥，或由应用的密钥管理系统提供的高熵随机秘密值。不要使用密码、易记短语或硬编码的示例值作为加密密钥。
 
 ```python
 from cryptography.fernet import Fernet
@@ -68,7 +68,7 @@ from cryptography.fernet import Fernet
 encryption_key = Fernet.generate_key().decode("ascii")
 ```
 
-对于持久化存储，请先生成一次密钥并将其值保存在密钥管理器或其他安全存储中，然后再使用该密钥加密数据。每次启动进程时都应加载同一个密钥。以下代码片段假设部署环境将存储的密钥注入为 `SESSION_ENCRYPTION_KEY`；该环境变量名称是应用程序约定，而不是 SDK 设置。
+对于持久化存储，请只生成一次密钥，并在使用它加密数据之前，将其保存到密钥管理器或其他安全存储中。每次进程启动时都加载同一个密钥。以下代码片段假定部署环境通过 `SESSION_ENCRYPTION_KEY` 注入已保存的密钥；该环境变量名是应用自行约定的，并非 SDK 设置。
 
 ```python
 import os
@@ -83,13 +83,13 @@ session = EncryptedSession(
 )
 ```
 
-请妥善保管密钥，并将其与加密的会话数据库分开存储。要在重启后读取现有数据，请使用相同的主密钥和相同的 `session_id`。启动时生成替代密钥会导致应用程序无法解密现有记录。更改 `encryption_key` 不会重新加密已存储的记录；现有记录仍需要原始密钥，并继续受其 TTL 限制。
+请对密钥保密，并将其与加密会话数据库分开存储。要在重启后读取现有数据，请使用相同的主密钥和相同的 `session_id`。如果在启动时生成新密钥来替换原密钥，应用将无法解密现有记录。更改 `encryption_key` 不会重新加密已存储的记录；现有记录仍需使用原密钥解密，并且仍受各自 TTL 的限制。
 
-为保持向后兼容性，`EncryptedSession` 仍接受原始字符串。但这并不意味着建议使用密码或其他低熵密钥。SDK 使用 HKDF 派生会话级密钥，而不是用于密码强化。会话 ID 盐值可分隔会话密钥，但不会增加秘密熵。请参阅下文的[密钥派生](#key-derivation)。
+为保持向后兼容，`EncryptedSession` 仍接受原始字符串。这并不意味着建议使用密码或其他低熵秘密值。SDK 使用 HKDF 为各个会话派生密钥，而不是用来强化密码。作为盐值的会话 ID 用于区分会话密钥，但不会增加秘密熵。请参阅下文的[密钥派生](#key-derivation)。
 
-### TTL（生存时间） {#ttl-time-to-live}
+### TTL（存活时间） {#ttl-time-to-live}
 
-设置加密项目保持有效的时长。以下代码片段复用上文加载的 `encryption_key`：
+设置加密条目的有效时长。以下代码片段复用上文加载的 `encryption_key`：
 
 ```python
 # Items expire after 1 hour
@@ -131,7 +131,7 @@ session = EncryptedSession(
 
 ### SQLAlchemy 会话 {#with-sqlalchemy-sessions}
 
-对于以下 PostgreSQL 示例，请安装 `encrypt` 和 `sqlalchemy` extras。`sqlalchemy` extra 包含 `postgresql+asyncpg://` URL 使用的 `asyncpg` 驱动程序。
+要运行下面的 PostgreSQL 示例，请安装 `encrypt` 和 `sqlalchemy` extras。`sqlalchemy` extra 包含 `postgresql+asyncpg://` URL 所使用的 `asyncpg` 驱动。
 
 ```bash
 pip install 'openai-agents[encrypt,sqlalchemy]'
@@ -154,43 +154,52 @@ session = EncryptedSession(
 )
 ```
 
-应用程序负责释放由 `SQLAlchemySession.from_url()` 创建的引擎。当不再需要使用该引擎的所有 `SQLAlchemySession` 实例后，请在应用程序的清理流程中调用 `await underlying.engine.dispose()`，即使运行失败也应如此。
+应用负责释放由 `SQLAlchemySession.from_url()` 创建的引擎。使用该引擎的所有 `SQLAlchemySession` 实例都不再需要后，请在应用的清理流程中调用 `await underlying.engine.dispose()`，即使运行失败也要调用。
 
 !!! warning "高级会话功能"
 
-    将 `EncryptedSession` 与 `AdvancedSQLiteSession` 等高级会话实现结合使用时，请注意：
+    将 `EncryptedSession` 与 `AdvancedSQLiteSession` 等高级会话实现搭配使用时，请注意：
 
     - 由于消息内容已加密，`find_turns_by_content()` 等方法无法有效工作
-    - 基于内容的搜索作用于加密数据，因此效果会受到限制
+    - 基于内容的搜索只能对加密数据执行，因此效果有限
 
 
 
 ## 密钥派生 {#key-derivation}
 
-EncryptedSession 使用 HKDF（基于 HMAC 的密钥派生函数）为每个会话派生唯一的加密密钥：
+EncryptedSession 使用 HKDF（基于 HMAC 的密钥派生函数）为每个会话派生独立的加密密钥：
 
-- **主密钥**：您提供的加密密钥
-- **会话盐值**：会话 ID
-- **信息字符串**：`"agents.session-store.hkdf.v1"`
-- **输出**：32 字节 Fernet 密钥
+- **主密钥**: 你提供的加密密钥
+- **会话盐值**: 会话 ID
+- **信息字符串**: `"agents.session-store.hkdf.v1"`
+- **输出**: 32 字节的 Fernet 密钥
 
-使用高熵主密钥时，不同的会话 ID 会生成不同的派生密钥。复用相同的主密钥和会话 ID 会生成相同的派生密钥，使应用程序能够解密之前存储且尚未过期的项目。
+使用高熵主密钥时，不同的会话 ID 会生成不同的派生密钥。复用相同的主密钥和会话 ID 会生成相同的派生密钥，使应用能够解密此前存储且尚未过期的条目。
 
-HKDF 无法使弱主密钥抵抗密码猜测攻击。会话 ID 是非秘密盐值，并非额外的秘密密钥材料。有关密钥派生与密码强化之间的区别，请参阅 [cryptography HKDF 文档](https://cryptography.io/en/latest/hazmat/primitives/key-derivation-functions/#hkdf)。
+HKDF 无法让弱主密钥抵御密码猜测。会话 ID 是非秘密盐值，不是额外的秘密密钥材料。有关密钥派生与密码强化的区别，请参阅 [cryptography 的 HKDF 文档](https://cryptography.io/en/latest/hazmat/primitives/key-derivation-functions/#hkdf)。
 
 ## 自动过期 {#automatic-expiration}
 
-当项目超过 TTL 后，检索时会自动跳过这些项目：
+每个条目独立过期。`session.get_items()` 会跳过过期条目，但不会从底层存储中删除它们。
+
+如果运行暂停以等待审批，函数调用可能比其结果先过期。下一次运行就可能在未附带对应调用的情况下发送结果，导致 Responses API 以 HTTP 400 拒绝请求。此时工具可能已经执行。重试该操作之前，请先确认执行结果。
+
+如果应用可以[限制发送的历史记录](index.md#limiting-retrieved-history)，请为每次新运行设置大于零的条目数上限。在默认的历史记录处理方式下，运行器会省略在这段历史记录中找不到对应调用的函数结果。此示例从一个已打开的加密 `session` 中使用最多 20 个未过期的条目。
 
 ```python
-# Items older than TTL are silently ignored
-items = await session.get_items()  # Only returns non-expired items
+from agents import RunConfig, Runner, SessionSettings
 
-# Expired items don't affect session behavior
-result = await Runner.run(agent, "Continue conversation", session=session)
+result = await Runner.run(
+    agent,
+    "Continue the conversation",
+    session=session,
+    run_config=RunConfig(session_settings=SessionSettings(limit=20)),
+)
 ```
+
+条目数上限可能截断一个对话轮次，也可能省略更早的上下文。如果设置了 `session_input_callback`，运行器会跳过此检查。你的回调必须决定如何处理没有对应调用的结果。
 
 ## API 参考 {#api-reference}
 
-- [`EncryptedSession`][agents.extensions.memory.encrypt_session.EncryptedSession] - 主类
+- [`EncryptedSession`][agents.extensions.memory.encrypt_session.EncryptedSession] - 主要类
 - [`Session`][agents.memory.session.Session] - 基础会话协议

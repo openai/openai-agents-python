@@ -12,6 +12,8 @@ import inspect
 import json
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from itertools import chain
 from typing import Any, cast
 
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
@@ -22,14 +24,19 @@ from .._tool_invocation import tool_output_identity
 from ..agent import Agent
 from ..exceptions import UserError
 from ..items import (
+    CompactionItem,
     HandoffOutputItem,
     InputItem,
     ItemHelpers,
     MCPApprovalResponseItem,
+    MessageOutputItem,
     ModelResponse,
+    ReasoningItem,
     RunItem,
     ToolCallItem,
     ToolCallOutputItem,
+    ToolSearchCallItem,
+    ToolSearchOutputItem,
     TResponseInputItem,
 )
 from ..logger import (
@@ -42,6 +49,7 @@ from ..memory import (
     Session,
     SessionInputCallback,
     SessionSettings,
+    await_session_mutation,
     is_openai_responses_compaction_aware_session,
 )
 from ..memory.openai_conversations_session import (
@@ -50,12 +58,16 @@ from ..memory.openai_conversations_session import (
 )
 from ..memory.session import (
     _call_session_method,
+    _compaction_tail,
+    _CompactionTail,
     _current_history_window,
     _get_session_wrapper,
     _HistoryWindow,
 )
+from ..model_settings import ModelSettings
+from ..models._persistent_reasoning import has_provider_history, is_replay_output
 from ..models.fake_id import FAKE_RESPONSES_ID
-from ..run_config import RunConfig
+from ..run_config import RunConfig, RunInputQueue
 from ..run_context import RunContextWrapper
 from ..run_state import RunState, _PendingSessionWrite
 from .blocked_output import (
@@ -63,11 +75,14 @@ from .blocked_output import (
     _identity_sequence_start,
     _should_defer_interrupted_session_items,
 )
+from .guardrails import validate_run_settings
 from .items import (
     _TOOL_CALL_TO_OUTPUT_TYPE,
     NestedHistoryOwnedItem,
     NestedHistoryOwnedItemRef,
     ReasoningItemIdPolicy,
+    _anonymous_tool_search_pairs,
+    _dedupe_key,
     apply_reasoning_item_id_policy,
     copy_input_items,
     deduplicate_input_items_preferring_latest,
@@ -76,14 +91,17 @@ from .items import (
     ensure_input_item_format,
     ensure_nested_history_run_item_occurrence_key,
     fingerprint_input_item,
+    has_opaque_model_history,
     nested_history_run_item_occurrence_key,
     normalize_input_items_for_api,
     order_current_turn_tool_outputs,
     reconcile_nested_history_owned_input_after_rewrite,
     run_item_to_input_item,
+    run_items_to_input_items,
     strip_internal_input_item_metadata,
 )
 from .oai_conversation import OpenAIServerConversationTracker
+from .run_cancellation import _raise_if_stopped
 from .run_steps import (
     NextStepHandoff,
     NextStepInterruption,
@@ -95,7 +113,8 @@ from .tool_execution import extract_tool_call_id
 
 __all__ = [
     "admit_pending_input",
-    "commit_server_pending_input",
+    "commit_server_response",
+    "discard_unaccepted_input",
     "prepare_input_with_session",
     "persist_session_items_for_guardrail_trip",
     "reconcile_nested_history_owned_session_item_refs",
@@ -131,12 +150,19 @@ def prepare_compaction_model_input(
     session: Session | None,
     wrapper: RunContextWrapper[Any],
     input_items: list[TResponseInputItem],
+    model_settings: ModelSettings,
 ) -> tuple[str, ...] | None:
     """Snapshot the model input without retaining mutable or plaintext history."""
     if session is None or not is_openai_responses_compaction_aware_session(session):
         return None
     # A failed request must not reuse evidence from an earlier model exchange.
     wrapper._session_compaction_model_exchange = ((), None)  # type: ignore[attr-defined]
+    # Standalone compaction rejects configuration changes, including changes in a stored
+    # response's ancestry. Require a locally inspectable exchange before authorizing it.
+    if has_opaque_model_history(model_settings, input_items) or any(
+        item.get("type") == "configuration_update" for item in input_items
+    ):
+        return None
     ignore_ids = _ignore_ids_for_matching(session)
     return tuple(
         digest
@@ -158,6 +184,8 @@ def record_compaction_model_response(
     response_items = apply_reasoning_item_id_policy(
         response.to_input_items(), reasoning_item_id_policy
     )
+    if any(item.get("type") == "configuration_update" for item in response_items):
+        return
     ignore_ids = _ignore_ids_for_matching(session)
     response_digests = tuple(
         digest
@@ -171,90 +199,171 @@ def record_compaction_model_response(
     )
 
 
+def _checked_input_ids(
+    run_state: RunState[Any], checked_input: list[TResponseInputItem]
+) -> set[int]:
+    # Guardrails and Session writes can await callbacks that stage or withdraw input.
+    checked = {id(raw) for raw in checked_input}
+    if not checked.issubset(map(id, run_state._pending_input)):
+        raise UserError("Pending input was removed during validation. Retry the run.")
+    return checked
+
+
 async def admit_pending_input(
     *,
     run_state: RunState[Any],
+    checked_input: list[TResponseInputItem],
     agent: Any,
     session: Session | None,
     server_conversation_tracker: OpenAIServerConversationTracker | None,
     store: bool | None,
     wrapper: RunContextWrapper[Any],
-) -> list[RunItem]:
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+    input_queue: RunInputQueue | None,
+) -> list[InputItem]:
     """Admit staged RunState input into the active conversation ownership boundary.
 
     The caller must run pending-input guardrails first. Client-managed sessions accept the input
     before the model call, while server-managed conversations keep it pending until a model
     response confirms that the server accepted the request.
     """
-    pending_input = run_state.pending_input
-    if not pending_input:
-        return []
+    checked = _checked_input_ids(run_state, checked_input)
+    pending_input = copy.deepcopy(checked_input)
 
-    admission_items: list[RunItem] = [
-        InputItem(agent=agent, raw_item=item) for item in pending_input
-    ]
+    _raise_if_stopped()
+    # History keeps the last response for an approval ID. Check before saving a batch.
+    staged = {
+        item.get("approval_request_id")
+        for item in pending_input
+        if item.get("type") == "mcp_approval_response"
+    }
+    if staged and any(
+        isinstance(item, MCPApprovalResponseItem) and item.raw_item["approval_request_id"] in staged
+        for item in chain(generated_items, session_items)
+    ):
+        raise UserError("Pending input cannot replace an issued hosted approval.")
+    admission_items = [InputItem(agent=agent, raw_item=item) for item in pending_input]
+    if input_queue is not None and server_conversation_tracker is not None:
+        live = {id(raw) for _, raw in input_queue._in_flight}
+        server_conversation_tracker.live_input_ids = {
+            item.input_id
+            for item, raw in zip(admission_items, checked_input, strict=True)
+            if id(raw) in live
+        }
+    local_session = session if server_conversation_tracker is None else None
 
-    if session is not None and server_conversation_tracker is None:
-        await save_result_to_session(
-            session,
-            [],
-            admission_items,
-            None,
-            store=store,
-            wrapper=wrapper,
-        )
-    if server_conversation_tracker is None:
-        run_state.clear_pending_input()
+    async def admit() -> None:
+        if local_session is not None:
+            await save_result_to_session(
+                local_session, [], list(admission_items), None, store=store, wrapper=wrapper
+            )
+            if input_queue is not None:
+                input_queue._saved = len(input_queue._in_flight)
+        generated_items.extend(admission_items)
+        session_items.extend(admission_items)
+        if server_conversation_tracker is None:
+            pending = run_state._pending_input
+            pending[:] = [raw for raw in pending if id(raw) not in checked]
+            run_state._retain_history(list(generated_items), session_items)
+
+    if local_session is not None:
+        # A Session can commit before propagating cancellation. Publish the same
+        # admission before the caller can recover these messages as pending.
+        await await_session_mutation(admit())
+    else:
+        await admit()
 
     return admission_items
 
 
-def commit_server_pending_input(
+def discard_unaccepted_input(
     *,
-    run_state: RunState[Any],
     tracker: OpenAIServerConversationTracker,
     admission_items: list[InputItem],
+    generated_items: list[RunItem],
+    session_items: list[RunItem],
+) -> set[str]:
+    """Remove unconfirmed occurrences from live history, leaving caller input pending."""
+    admission_ids = {item.input_id for item in admission_items}
+    accepted_ids = admission_ids & tracker.accepted_input_item_ids
+    omitted = admission_ids - accepted_ids
+    if omitted:
+        for items in (generated_items, session_items):
+            items[:] = [
+                item
+                for item in items
+                if not (isinstance(item, InputItem) and item.input_id in omitted)
+            ]
+    return accepted_ids
+
+
+def commit_server_response(
+    *,
+    run_state: RunState[Any],
+    tracker: OpenAIServerConversationTracker | None,
+    input_queue: RunInputQueue | None,
+    admission_items: list[InputItem],
+    checked_input: list[TResponseInputItem],
     generated_items: list[RunItem],
     session_items: list[RunItem],
     model_response: ModelResponse,
     processed_response: ProcessedResponse | None,
     current_turn: int,
+    resuming: bool,
 ) -> bool:
-    """Commit only pending-input occurrences accepted by a server-managed request."""
-    if not admission_items:
+    """Save confirmed input or protected results before local hooks or tools can fail."""
+    if tracker is None:
+        if input_queue is not None:
+            input_queue._in_flight.clear()
+            input_queue._saved = 0
         return False
+    accepted_ids: set[str] = set()
+    if admission_items:
+        accepted_ids = discard_unaccepted_input(
+            tracker=tracker,
+            admission_items=admission_items,
+            generated_items=generated_items,
+            session_items=session_items,
+        )
+        confirmed = {
+            id(raw)
+            for item, raw in zip(admission_items, checked_input, strict=True)
+            if item.input_id in accepted_ids
+        }
+        pending = run_state._pending_input
+        pending[:] = [raw for raw in pending if id(raw) not in confirmed]
+        if input_queue is not None:
+            live = input_queue._in_flight
+            live[:] = [entry for entry in live if id(entry[1]) not in confirmed]
 
-    admission_ids = {item.input_id for item in admission_items}
-    accepted_ids = admission_ids & tracker.accepted_input_item_ids
-
-    def retain_accepted_admissions(items: list[RunItem]) -> None:
-        items[:] = [
-            item
-            for item in items
-            if not (
-                isinstance(item, InputItem)
-                and item.input_id in admission_ids
-                and item.input_id not in accepted_ids
+    # A live message can arrive during the request or a filter can omit it.
+    # Save any confirmed approval or patch result before running local hooks.
+    delivered = bool(model_response._accepted_tool_result_digests)
+    if not (
+        accepted_ids
+        or tracker.tracking_steered_task
+        or (delivered and (admission_items or tracker.live_input_ids is not None))
+    ):
+        if not resuming:
+            return False
+        # Keep an ordinary step open so tools can stage input.
+        protected = delivered and has_provider_history(run_state._original_input, generated_items)
+        # Provider control or replay records may precede the confirming response.
+        if not protected and not any(
+            response.checkpoint_reason is not None
+            or response.end_turn is False
+            or (
+                delivered
+                and (
+                    response.end_turn is True
+                    or any(is_replay_output(item) for item in response._ordered_output())
+                )
             )
-        ]
+            for response in chain((model_response,), reversed(run_state._model_responses))
+        ):
+            return False
 
-    retain_accepted_admissions(generated_items)
-    retain_accepted_admissions(session_items)
-    run_state._pending_input = copy.deepcopy(
-        [item.raw_item for item in admission_items if item.input_id not in accepted_ids]
-    )
-
-    # A model input filter may omit every staged occurrence. In that case the response does not
-    # acknowledge pending input, so normal turn processing owns the response and the input remains
-    # available for a later request.
-    if not accepted_ids:
-        return False
-
-    state_generated_items = list(generated_items)
-    state_session_items = list(session_items)
-
-    run_state._generated_items = state_generated_items
-    run_state._session_items = state_session_items
     if not run_state._model_responses or run_state._model_responses[-1] is not model_response:
         run_state._model_responses.append(model_response)
     run_state._last_processed_response = processed_response
@@ -272,6 +381,7 @@ def commit_server_pending_input(
     # The accepted model response is durable, but its processed items have not yet been merged
     # because local hooks and tool work can still fail. Preserve that distinction across retries.
     run_state._clear_generated_items_last_processed_marker()
+    run_state._retain_history(list(generated_items), session_items)
     return True
 
 
@@ -280,13 +390,16 @@ async def _session_get_items(
     limit: int | None | object = _SESSION_LIMIT_UNSET,
     *,
     wrapper: RunContextWrapper[Any] | None = None,
-    capture_compaction_generation: bool = False,
+    for_run_input: bool = False,
     history_window: _HistoryWindow | None = None,
 ) -> list[TResponseInputItem]:
-    """Read session items while preserving the legacy method call shape."""
+    """Read items, capturing the compaction generation when preparing new run input."""
     session_wrapper = _get_session_wrapper(session, wrapper)
 
     async def read_items() -> list[TResponseInputItem]:
+        if for_run_input:
+            # A concurrent append can keep this read waiting for the compaction lock.
+            _raise_if_stopped()
         if limit is _SESSION_LIMIT_UNSET:
             reader = session.get_items
             if history_window is None:
@@ -307,7 +420,7 @@ async def _session_get_items(
         return cast(list[TResponseInputItem], result)
 
     get_with_generation = getattr(session, "_get_items_with_generation", None)
-    if capture_compaction_generation and wrapper is not None and callable(get_with_generation):
+    if for_run_input and wrapper is not None and callable(get_with_generation):
         result, generation = await _call_session_method(get_with_generation, read_items)
         wrapper._session_compaction_generation = generation  # type: ignore[attr-defined]
         return cast(list[TResponseInputItem], result)
@@ -319,8 +432,8 @@ async def _session_add_items(
     items: list[TResponseInputItem],
     *,
     wrapper: RunContextWrapper[Any] | None = None,
-) -> None:
-    """Append session items while preserving the legacy method call shape."""
+) -> int | None:
+    """Append session items and return the verified branch tail, when available."""
     session_wrapper = _get_session_wrapper(session, wrapper)
 
     async def write_items() -> None:
@@ -329,14 +442,26 @@ async def _session_add_items(
     add_with_generation = getattr(session, "_add_items_with_generation", None)
     if wrapper is not None and callable(add_with_generation):
         expected_generation = getattr(wrapper, "_session_compaction_generation", None)
-        generation = await _call_session_method(
-            add_with_generation,
-            write_items,
-            expected_generation=expected_generation,
-        )
+        # Carry the backend's append result through adapters without exposing the run context.
+        scoped = isinstance(getattr(session, "_compaction_scope", None), tuple)
+        tail = _CompactionTail() if scoped else None
+        token = _compaction_tail.set(tail)
+        try:
+            generation = await _call_session_method(
+                add_with_generation,
+                write_items,
+                expected_generation=expected_generation,
+            )
+        finally:
+            _compaction_tail.reset(token)
+        if tail is not None:
+            wrapper._session_compaction_usage_target = (  # type: ignore[attr-defined]
+                tail.usage_target if generation is not None else None
+            )
         wrapper._session_compaction_generation = generation  # type: ignore[attr-defined]
-        return
+        return tail.row_id if tail is not None and generation is not None else None
     await write_items()
+    return None
 
 
 async def _session_pop_item(
@@ -467,6 +592,14 @@ async def prepare_input_with_session(
     old history as fresh input.
     """
 
+    if wrapper is not None:
+        # Fresh runs can reuse a context and its cumulative usage, but never the
+        # previous run's compaction ownership. Resumed runs bypass input preparation.
+        state = vars(wrapper)
+        state.pop("_session_compaction_generation", None)
+        state.pop("_session_compaction_completed", None)
+        state.pop("_session_compaction_usage_target", None)
+
     if session is None:
         return input, []
 
@@ -480,7 +613,7 @@ async def prepare_input_with_session(
             session,
             limit=resolved_settings.limit,
             wrapper=wrapper,
-            capture_compaction_generation=True,
+            for_run_input=True,
         )
     else:
         # A wrapper can delegate the default read to a store that applies its own window.
@@ -492,11 +625,12 @@ async def prepare_input_with_session(
         history = await _session_get_items(
             session,
             wrapper=wrapper,
-            capture_compaction_generation=True,
+            for_run_input=True,
             history_window=window,
         )
         if window is not None and window.limit is not None and window.limit > 0:
             history_window_limit = window.limit
+    _raise_if_stopped()
     is_openai_conversation_session = isinstance(session, OpenAIConversationsSession)
     converted_history = [
         strip_internal_input_item_metadata(ensure_input_item_format(item)) for item in history
@@ -619,7 +753,9 @@ async def prepare_input_with_session(
     deduplicated = deduplicate_input_items_preferring_latest(normalized)
 
     appended_as_inputs = [ensure_input_item_format(item) for item in appended_items]
-    return deduplicated, normalize_input_items_for_api(appended_as_inputs)
+    to_append = normalize_input_items_for_api(appended_as_inputs)
+    validate_run_settings(items=to_append)
+    return deduplicated, to_append
 
 
 async def persist_session_items_for_guardrail_trip(
@@ -720,21 +856,374 @@ def resumed_failure_items(
     if _should_defer_interrupted_session_items(agent, run_config):
         return public_items
     boundary = _current_response_boundary((), run_state._last_processed_response, run_state)
-    if not boundary.proven or boundary.generated_start is None:
+    if boundary.unpublished_prefix:
         return public_items
-    published_outputs = {
-        tool_output_identity(item.raw_item)
-        for item in public_items
-        if isinstance(item, ToolCallOutputItem)
+    return public_items + boundary.pending_items(run_state._generated_items, public_items)
+
+
+_SearchItem = ToolSearchCallItem | ToolSearchOutputItem
+
+
+def _search_pairs(items: dict[int, _SearchItem]) -> dict[int, int]:
+    """Map each search output to its request, preserving positions in the source list."""
+    positions = list(items)
+    payloads = [item.to_input_item() for item in items.values()]
+    pairs = {
+        positions[output]: positions[call]
+        for call, output in _anonymous_tool_search_pairs(payloads).items()
     }
-    return public_items + [
-        item
-        for item in run_state._generated_items[
-            boundary.generated_start + len(boundary.processed_items) :
-        ]
-        if isinstance(item, ToolCallOutputItem)
-        and tool_output_identity(item.raw_item) not in published_outputs
+    named: dict[str, int] = {}
+    for index, payload in zip(positions, payloads, strict=True):
+        call_id = payload.get("call_id")
+        if not isinstance(call_id, str):
+            continue
+        if isinstance(items[index], ToolSearchCallItem):
+            named[call_id] = index
+        elif call_id in named:
+            pairs[index] = named.pop(call_id)
+    return pairs
+
+
+def _filtered_search_pairs(
+    items: dict[int, _SearchItem],
+    original_pairs: dict[int, int],
+    identities: dict[int, int],
+    replacements: dict[int, int],
+) -> dict[int, int]:
+    """Reserve original pairs before replaying the filter's remaining replacements."""
+    positions: dict[int, list[int]] = {}
+    for index in items:
+        source = identities.get(index, replacements.get(index))
+        if source is not None:
+            positions.setdefault(source, []).append(index)
+
+    pairs: dict[int, int] = {}
+    inferred: dict[int, int] = {}
+    remaining = items.copy()
+    for result, call in original_pairs.items():
+        requests = positions.get(call, ())
+        outputs = positions.get(result, ())
+        if len(requests) != 1 or len(outputs) != 1:
+            continue
+        request, output = requests[0], outputs[0]
+        call_id = items[request].to_input_item().get("call_id")
+        output_id = items[output].to_input_item().get("call_id")
+        compatible = request < output and call_id == output_id
+        if request in identities and output in identities:
+            # Conflicting identified endpoints cannot be reassigned to other searches.
+            if compatible:
+                pairs[output] = request
+            del remaining[request], remaining[output]
+        elif compatible:
+            inferred[output] = request
+
+    def callback_pairs(records: dict[int, _SearchItem]) -> dict[int, int]:
+        # All remaining pairs of identified endpoints would conflict.
+        return {
+            output: request
+            for output, request in _search_pairs(records).items()
+            if request not in identities or output not in identities
+        }
+
+    # An edit can make a result look like another. Use content only to resolve
+    # partial selections without losing complete pairs supplied by the filter.
+    ordered = callback_pairs(remaining)
+    if inferred and len(ordered) * 2 < len(remaining):
+        reserved = set(inferred).union(inferred.values())
+        unmatched = {i: item for i, item in remaining.items() if i not in reserved}
+        proposed = {**inferred, **callback_pairs(unmatched)}
+        if len(proposed) >= len(ordered):
+            ordered = proposed
+    return {**pairs, **ordered}
+
+
+def _handoff_search_selection(
+    generated_items: Sequence[RunItem],
+    history: Sequence[RunItem],
+    split: int,
+    response_items: Sequence[RunItem],
+) -> tuple[set[int], dict[int, int]]:
+    """Return excluded positions and requests that must move with selected results."""
+    filtered = {
+        i: item
+        for i, item in enumerate(history)
+        if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem))
+    }
+    if not filtered:
+        return set(), {}
+
+    current_keys = {
+        nested_history_run_item_occurrence_key(item)
+        for item in response_items
+        if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem))
+    }
+    originals = {
+        i: item
+        for i, item in enumerate(generated_items)
+        if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem))
+    }
+    original_pairs = _search_pairs(originals)
+    by_identity: dict[str, int] = {}
+    by_content: dict[tuple[int, str], set[int]] = {}
+    outputs_per_agent: Counter[int] = Counter()
+
+    def content(item: _SearchItem) -> tuple[int, str] | None:
+        # A rebuilt item can lose both IDs but still carry its originating agent.
+        signature = fingerprint_input_item(
+            {**item.to_input_item(), "call_id": None}, ignore_ids_for_matching=True
+        )
+        return (id(item.agent), signature) if signature is not None else None
+
+    for index, item in originals.items():
+        if isinstance(item, ToolSearchOutputItem):
+            outputs_per_agent[id(item.agent)] += 1
+        payload = item.to_input_item()
+        # A named result may lose its call ID while retaining the typed provider ID.
+        provider = _dedupe_key(
+            cast(TResponseInputItem, {"type": payload["type"], "id": payload.get("id")})
+        )
+        for key in (nested_history_run_item_occurrence_key(item), _dedupe_key(payload), provider):
+            if key is not None:
+                by_identity[key] = index
+        if (signature := content(item)) is not None:
+            by_content.setdefault(signature, set()).add(index)
+
+    identities: dict[int, int] = {}
+    candidates: dict[int, set[int]] = {}
+    rebuilt: set[int] = set()
+    for index, item in filtered.items():
+        key = nested_history_run_item_occurrence_key(item) or _dedupe_key(item.to_input_item())
+        if key is not None:
+            if key in by_identity:
+                identities[index] = by_identity[key]
+                candidates[index] = {by_identity[key]}
+            else:
+                candidates[index] = set()
+        else:
+            rebuilt.add(index)
+            # A filter can copy any result and rewrite its tools to match another one.
+            # Without identity, only an explicitly selected request can resolve that ambiguity.
+            if (
+                index >= split
+                and isinstance(item, ToolSearchOutputItem)
+                and outputs_per_agent[id(item.agent)] > 1
+            ):
+                candidates[index] = set()
+                continue
+            signature = content(item)
+            candidates[index] = by_content.get(signature, set()) if signature is not None else set()
+
+    prefix = {i: item for i, item in filtered.items() if i < split}
+    selected = {i: item for i, item in filtered.items() if i >= split}
+    excluded = set(filtered)
+
+    # Account for identified endpoints before matching redacted earlier pairs.
+    # A changed payload can still belong to a retained pair when no current
+    # or selected endpoint of that kind could compete for the same position.
+    accounted = set(identities.values())
+    remaining: dict[tuple[int, str], set[int]] = {}
+    competing = {(id(selected[i].agent), selected[i].type) for i in rebuilt if i in selected}
+    for index, item in originals.items():
+        if index in accounted:
+            continue
+        kind = (id(item.agent), item.type)
+        remaining.setdefault(kind, set()).add(index)
+        owner = nested_history_run_item_occurrence_key(item)
+        if owner is None or owner in current_keys:
+            competing.add(kind)
+
+    def prefix_sources(index: int) -> set[int]:
+        item = prefix[index]
+        kind = (id(item.agent), item.type)
+        if index in rebuilt and kind not in competing:
+            # If all competitors are accounted for, redacted content cannot
+            # distinguish the remaining earlier items.
+            return remaining.get(kind, set())
+        return candidates[index]
+
+    earlier_pairs = {
+        result
+        for result, call in original_pairs.items()
+        if (owner := nested_history_run_item_occurrence_key(originals[call])) is not None
+        and owner not in current_keys
+    }
+    claims = Counter(
+        source
+        for index, matches in candidates.items()
+        if (index in rebuilt or index in selected) and len(matches) == 1
+        for source in matches
+    )
+
+    # Match replacements to individual originals before using filtered order.
+    # A model-only replacement can also have its original in the unchanged prefix.
+    replacements: dict[int, int] = {}
+    selected_sources = {source for index, source in identities.items() if index in selected}
+    for index in rebuilt:
+        item = filtered[index]
+        if isinstance(item, ToolSearchOutputItem):
+            # Redaction can make a result match a different original. A content match
+            # cannot identify its source while another result is unaccounted for.
+            missing = remaining.get((id(item.agent), item.type), set())
+            if len(missing) > 1 or not missing.issubset(candidates[index]):
+                candidates[index] = set()
+                continue
+        possible = candidates[index] - accounted
+        if not possible and index in selected:
+            possible = candidates[index] - selected_sources
+        if len(possible) == 1:
+            source = next(iter(possible))
+            if claims[source] <= 1:
+                replacements[index] = source
+
+    retained = _filtered_search_pairs(selected, original_pairs, identities, replacements)
+    prior = _filtered_search_pairs(prefix, original_pairs, identities, replacements)
+    for output, request in prior.items():
+        if current_keys or selected:
+            # Keep a complete filtered pair only if every possible origin predates the pause.
+            sources = prefix_sources(request)
+            matches = {
+                result for result in prefix_sources(output) if original_pairs.get(result) in sources
+            }
+            if not matches or not matches.issubset(earlier_pairs):
+                continue
+        retained[output] = request
+    excluded.difference_update(retained, retained.values())
+
+    # An identified request owns its source. Only compare content for unclaimed requests.
+    available: dict[tuple[int, object], list[int]] = {}
+    for index, item in prefix.items():
+        if index in excluded and isinstance(item, ToolSearchCallItem):
+            call_id = item.to_input_item().get("call_id")
+            for source in candidates[index]:
+                if index in rebuilt and source in accounted:
+                    continue
+                available.setdefault((source, call_id), []).append(index)
+
+    for index, item in selected.items():
+        if index not in excluded or not isinstance(item, ToolSearchOutputItem):
+            continue
+        if len(candidates[index]) != 1:
+            continue
+        output = next(iter(candidates[index]))
+        if index in rebuilt and claims[output] > 1:
+            continue
+        original_request = original_pairs.get(output)
+        if original_request is None:
+            continue
+        call_id = item.to_input_item().get("call_id")
+        requests = available.get((original_request, call_id), ())
+        if len(requests) != 1 or requests[0] not in excluded:
+            continue
+        call = requests[0]
+        excluded.difference_update((call, index))
+        retained[index] = call
+
+    # A single moved result can cross another retained pair. Keep its request
+    # beside it whenever replay would associate a different request.
+    replay = _search_pairs({i: item for i, item in filtered.items() if i not in excluded})
+    moved = {call: output for output, call in retained.items() if replay.get(output) != call}
+    return excluded, moved
+
+
+def _handoff_model_items(
+    history: list[RunItem],
+    *,
+    split: int,
+    response_items: Sequence[RunItem],
+    original_items: Sequence[RunItem],
+    output_start: int | None,
+) -> tuple[list[RunItem], int | None]:
+    """Apply input_items and retain the ordering boundary for surviving local outputs."""
+    # Older checkpoints can store local outputs separately from their processed calls.
+    # Match unmarked items by replay identity, including the expected typed output.
+    current_keys = {
+        key
+        for item in response_items
+        if (key := nested_history_run_item_occurrence_key(item)) is not None
+    }
+    current = run_items_to_input_items(response_items)
+
+    def response_identity(item: TResponseInputItem) -> tuple[str, object] | None:
+        identity = _dedupe_key(item)
+        if identity is None:
+            return None
+        # Only program results can repeat under the same call ID across turns.
+        return identity, item.get("id") if item.get("type") == "program_output" else None
+
+    current_ids = {response_identity(item) for item in current} - {None}
+    current_requests = {_held_pair_identity(item) for item in current} - {None}
+
+    excluded, moved = _handoff_search_selection(original_items, history, split, response_items)
+    model_items = [
+        item for index, item in enumerate(history[split:], split) if index not in excluded
     ]
+    selected = run_items_to_input_items(model_items)
+    selected_ids = {_dedupe_key(item) for item in selected} - {None}
+    selected_outputs = {tool_output_identity(item) for item in selected} - {None}
+    requests: dict[int, TResponseInputItem] = {}
+    for index, item in enumerate(history[:split]):
+        if isinstance(
+            item,
+            (
+                InputItem,
+                MessageOutputItem,
+                CompactionItem,
+                ReasoningItem,
+                ToolSearchCallItem,
+                ToolSearchOutputItem,
+            ),
+        ):
+            continue
+        key = nested_history_run_item_occurrence_key(item)
+        if key is not None and key not in current_keys:
+            continue
+        payload = run_item_to_input_item(item)
+        if payload is None:
+            continue
+        if (
+            key is None
+            and response_identity(payload) not in current_ids
+            and tool_output_identity(payload) not in current_requests
+        ):
+            continue
+
+        # Replay resolves local outputs and active parent programs.
+        excluded.add(index)
+        if _dedupe_key(payload) not in selected_ids and (
+            _held_pair_identity(payload) in selected_outputs or payload.get("type") == "program"
+        ):
+            requests[index] = payload
+
+    # Leave the callback's original prefix intact for deferred session redaction.
+    required = _held_items_safe_to_settle(list(requests.values()), model_items, None)
+    retained = {id(item) for item in required}
+    excluded.difference_update(index for index, item in requests.items() if id(item) in retained)
+    kept: list[RunItem] = []
+    deferred: dict[int, list[RunItem]] = {}
+    projected_start = None
+    for index, item in enumerate(history):
+        if index not in excluded and index not in moved:
+            if index in deferred:
+                kept.extend(deferred[index])
+            # Only local outputs are sortable. Their positions are stable even when a
+            # later exclusion removes reasoning or moves a search request.
+            if (
+                projected_start is None
+                and output_start is not None
+                and index >= output_start
+                and isinstance(item, ToolCallOutputItem)
+            ):
+                projected_start = len(kept)
+            kept.append(item)
+            continue
+        # Reasoning belongs to the immediately following model item.
+        start = len(kept)
+        while start and isinstance(kept[start - 1], ReasoningItem):
+            start -= 1
+        if index in moved:
+            deferred[moved[index]] = [*kept[start:], item]
+        del kept[start:]
+    return kept, projected_start
 
 
 def resumed_turn_items(
@@ -743,17 +1232,41 @@ def resumed_turn_items(
     """Order this attempt's pending outputs and preserve previously published history."""
     boundary = _current_response_boundary((), run_state._last_processed_response, run_state)
     call_positions: dict[str, int] = {}
-    for index, output in enumerate(turn_result.model_response.output):
+    for index, output in enumerate(turn_result.model_response._ordered_output()):
         if (call_id := extract_tool_call_id(output)) is not None:
             call_positions.setdefault(call_id, index)
-    generated_items = list(turn_result.pre_step_items) + list(turn_result.new_step_items)
-    # A handoff may filter model history, so locate its remaining response anchors again.
-    generated_output_start = _identity_sequence_start(generated_items, boundary.processed_items)
-    session_output_start = boundary.session_start
+    # Locate the response in the callback's history before selection removes its anchors.
+    generated_items = turn_result.pre_step_items + turn_result.new_step_items
+    anchors = generated_items
+    if turn_result.handoff_input_filtered:
+        # Search wrappers are isolated before the callback. Resolve their original occurrences
+        # only for the ordering lookup, leaving the filtered model payloads untouched.
+        searches: dict[str, RunItem] = {
+            key: item
+            for item in boundary.processed_items
+            if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem))
+            and (key := nested_history_run_item_occurrence_key(item)) is not None
+        }
+        if searches:
+            anchors = [
+                searches.get(key, item)
+                if isinstance(item, (ToolSearchCallItem, ToolSearchOutputItem))
+                and (key := nested_history_run_item_occurrence_key(item)) is not None
+                else item
+                for item in generated_items
+            ]
+    generated_output_start = _identity_sequence_start(anchors, boundary.processed_items)
+    session_output_start = boundary.session_output_start
     if generated_output_start is not None:
         generated_output_start += len(boundary.processed_items)
-    if session_output_start is not None:
-        session_output_start += len(boundary.processed_items)
+    if turn_result.handoff_input_filtered and turn_result.session_step_items is not None:
+        generated_items, generated_output_start = _handoff_model_items(
+            generated_items,
+            split=len(turn_result.pre_step_items),
+            response_items=boundary.items,
+            original_items=run_state._generated_items,
+            output_start=generated_output_start,
+        )
     generated_items = order_current_turn_tool_outputs(
         generated_items,
         start=generated_output_start,
@@ -778,16 +1291,25 @@ def update_run_state_after_resume(
 ) -> None:
     """Update run state fields after resolving an interruption."""
     run_state._original_input = copy_input_items(turn_result.original_input)
-    run_state._generated_items = generated_items
-    if session_items is not None:
-        run_state._session_items = list(session_items)
     next_step = turn_result.next_step
+    if isinstance(next_step, NextStepInterruption) and turn_result.processed_response is not None:
+        # Both input and result checkpoints now carry the newly offered approval.
+        turn_result.processed_response = turn_result.processed_response._published()
+        run_state._last_processed_response = turn_result.processed_response
     if isinstance(next_step, NextStepHandoff):
         # The target agent is already committed, so the rest of the turn is an ordinary
         # "run again". Normalizing here, before the fallible Session append, lets the existing
         # pending-write checkpoint carry the handoff batch without a new persisted step type.
+        run_state._current_agent = next_step.new_agent
+        if turn_result.handoff_input_filtered and run_state._last_processed_response is not None:
+            # The filter has committed the model history. Keep the tool bindings for
+            # checkpoint validation, but leave no source items for a retry to merge.
+            run_state._last_processed_response = replace(
+                run_state._last_processed_response, new_items=[]
+            )
         next_step = NextStepRunAgain()
     run_state._current_step = next_step  # type: ignore[assignment]
+    run_state._retain_history(list(generated_items), session_items)
 
 
 async def _apply_post_write_compaction(
@@ -799,6 +1321,8 @@ async def _apply_post_write_compaction(
     wrapper: RunContextWrapper[Any] | None = None,
 ) -> None:
     """Evaluate deferred/forced Responses compaction for a settled session append.
+
+    Notify the session of the saved response even when a stop skips automatic compaction.
 
     Shared by the immediate-write path in ``save_result_to_session`` and the checkpoint
     replay path in ``resume_pending_session_write``, so a batch that only settles later
@@ -813,11 +1337,19 @@ async def _apply_post_write_compaction(
     if has_local_tool_outputs:
         defer_compaction = getattr(session, "_defer_compaction", None)
         if callable(defer_compaction):
+            # Carry the originating read through the deferred decision without exposing
+            # the run context to a backend that does not accept it.
+            ownership = {}
+            if isinstance(getattr(session, "_compaction_scope", None), tuple):
+                ownership["expected_generation"] = getattr(
+                    wrapper, "_session_compaction_generation", None
+                )
             await _call_session_method(
                 defer_compaction,
                 response_id,
                 store=store,
                 wrapper=_get_session_wrapper(session, wrapper),
+                **ownership,
             )
         logger.debug(
             "skip: deferring compaction for response %s due to local tool outputs",
@@ -1003,6 +1535,16 @@ async def save_result_to_session(
             "store": store,
             "has_local_tool_outputs": has_local_tool_outputs,
         }
+        # A failed append must retry against the original predecessor, even when
+        # a newer writer supplied an identical message before reconciliation.
+        if isinstance(getattr(session, "_compaction_scope", None), tuple):
+            read_tail = getattr(session, "_compaction_tail_for_generation", None)
+            if callable(read_tail):
+                predecessor = read_tail(
+                    getattr(compaction_wrapper, "_session_compaction_generation", None)
+                )
+                if predecessor is not None:
+                    resumed_write_state._pending_session_write["compaction_tail_id"] = predecessor
         model_exchange = getattr(compaction_wrapper, "_session_compaction_model_exchange", None)
         if model_exchange is not None:
             resumed_write_state._pending_session_write["compaction_model_exchange"] = {
@@ -1549,6 +2091,8 @@ async def resume_pending_session_write(
     session: Session | None,
     *,
     wrapper: RunContextWrapper[Any] | None = None,
+    defer_held: bool = False,
+    checked_input: list[TResponseInputItem] | None = None,
 ) -> None:
     """Settle a resumed output batch before allowing further model work.
 
@@ -1560,24 +2104,20 @@ async def resume_pending_session_write(
     if pending is None:
         return
     if pending.get("held"):
-        # A held batch is the write the interruption park withheld under the
-        # output-guardrail gate, and resume entry is not a gate-legal settle point, so
-        # the declaration rides the checkpoint untouched; in particular a detached
-        # resume must not fail the boot over a batch it cannot settle. An attached
-        # Session must still be the declared one, and must fail here at boot: letting
-        # the run proceed would execute the approved tool and settle the batch into
-        # the wrong conversation. The exception to riding is a run-again checkpoint:
-        # the parked response's outputs already went back to the model, which only
-        # happens after the gate stopped applying to that response, so the batch
-        # settles here, before the next model call. This is also the only settle
-        # point such a checkpoint will ever reach, because the run-again turn's saves
-        # never arm ``resumed_write_state``.
+        # Check ownership at startup even when the resume is still gated. A
+        # run-again step can represent a passive checkpoint whose output has
+        # never gone back to the model. Wait for pending-input guardrails before
+        # releasing it. Approvals settle separately with their resolved outputs.
         if session is not None and session.session_id != pending["session_id"]:
             raise UserError(
                 "Resume the pending Session write with the original Session and session ID"
             )
         if session is None or not isinstance(run_state._current_step, NextStepRunAgain):
             return
+        if defer_held and run_state.checkpoint_reason:
+            return
+        if checked_input:
+            _checked_input_ids(run_state, checked_input)
         # The entry settle offers the batch with no accompanying resolved items, so the
         # pairing contract applies against the batch alone: a call whose output a
         # detached handoff filter dropped must not land dangling here either.
@@ -1687,10 +2227,29 @@ async def resume_pending_session_write(
                 and wrapper is not None
                 and (not acknowledged or committed)
             ):
+                # Content reconciliation decides whether to append the batch again.
+                # Only the original row can authorize replacing a branch suffix.
+                if isinstance(getattr(session, "_compaction_scope", None), tuple):
+                    original_tail = pending.get("compaction_tail_id")
+                    read_tail = getattr(session, "_compaction_tail_for_generation", None)
+                    if (
+                        original_tail is None
+                        or not callable(read_tail)
+                        or original_tail != read_tail(observed_generation)
+                    ):
+                        observed_generation = None
+                        wrapper._session_compaction_usage_target = None  # type: ignore[attr-defined]
                 wrapper._session_compaction_generation = observed_generation  # type: ignore[attr-defined]
         if append:
             # Keep the checkpoint detached from backend input retention or transformation.
-            await _session_add_items(session, copy.deepcopy(pending["items"]), wrapper=wrapper)
+            tail_id = await _session_add_items(
+                session, copy.deepcopy(pending["items"]), wrapper=wrapper
+            )
+            # Once acknowledged, the appended row replaces the predecessor as proof.
+            if tail_id is None:
+                pending.pop("compaction_tail_id", None)
+            else:
+                pending["compaction_tail_id"] = tail_id
         # Restore evidence from the successful exchange, never from all stored history.
         # A changed history after replacement must not regain compaction ownership.
         model_exchange = pending.get("compaction_model_exchange")
