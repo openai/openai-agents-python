@@ -153,28 +153,22 @@ Create a new `BadgeJob` for each operation and keep it through any approval paus
 
 ## Try it with a live model
 
-The examples use `gpt-6.3-astra` from `examples/components/__init__.py`. Model calls incur API charges and require an account with access to this model. Responses and tool choices can vary. The examples disable tracing and use the default response storage settings. The refund ledger lives in memory and the sandbox session is simulated. No external payment or sandbox service is involved.
+The examples use the SDK's default model. Model calls incur API charges and require access to the selected model. Responses and tool choices can vary. The examples disable tracing and use the default response storage settings. The refund ledger lives in memory and the sandbox session is simulated. No external payment or sandbox service is involved.
 
-Each module checks for `OPENAI_API_KEY` and the `OPENAI_API_KEY_SOURCE=service-account` marker before starting. Use a shell that loads the service account key and sets the marker together. The marker alone cannot verify a credential's origin. Run the following command from the repository root.
+Set `OPENAI_API_KEY` in your environment and run the example from the repository root.
 
 ```sh
-/bin/zsh -ic '
-  [[ "${OPENAI_API_KEY_SOURCE:-}" == "service-account" ]] || exit 78
-  uv run python -m examples.components.standalone
-'
+uv run python -m examples.components.standalone
 ```
 
 Replace `standalone` with `skill_sources`, `returns_audit`, `sandbox_bridge` or `package` to explore the other component combinations. Use `uv run pytest tests/components` for deterministic checks without a model.
 
 ### Create and use a temporary OpenAI skill
 
-[openai_skills.py](openai_skills.py) creates a skill in the client's OpenAI project. Use a service account that can create, read and delete skills and run the model. The app uploads a synthetic `SKILL.md`, calls `Skill.from_openai(client, created.id)` and checks the default version. Only the document body contains a random dispatch code. The example checks that the agent read the document and returned the correct code.
+[openai_skills.py](openai_skills.py) creates a skill in the client's OpenAI project. The API key needs permission to create, read and delete skills and run the model. The app uploads a synthetic `SKILL.md`, calls `Skill.from_openai(client, created.id)` and checks the default version. Only the document body contains a random dispatch code. The example checks that the agent read the document and returned the correct code.
 
-```bash
-/bin/zsh -ic '
-  [[ "${OPENAI_API_KEY_SOURCE:-}" == "service-account" ]] || exit 78
-  uv run python -m examples.components.openai_skills --create
-'
+```sh
+uv run python -m examples.components.openai_skills --create
 ```
 
 The example briefly polls for the first version because it can become available after the skill itself. The example prints the new skill ID and attempts to delete that ID even if import or inference fails. On cancellation it waits for the pending upload so it can delete the returned ID. A lost response or a forced exit can still leave a skill behind. If deletion is unconfirmed, check the project and remove the temporary skill using its ID. Importing a skill by itself never uploads or deletes anything.
@@ -194,7 +188,7 @@ ZIP readers accept a root document or a single enclosing directory. Set `subpath
 
 ### Read a public skill from GitHub
 
-[github_skill.py](github_skill.py) loads [define-goal](https://github.com/openai/skills/blob/49f948faa9258a0c61caceaf225e179651397431/skills/.curated/define-goal/SKILL.md) from a fixed commit of `openai/skills`. Run `uv run python -m examples.components.github_skill` in the service-account shell described above. It uses the public GitHub API without a token, so unauthenticated rate limits apply. The examples runner skips it unless you include external services with `--include-external`. Review the Markdown before changing the commit.
+[github_skill.py](github_skill.py) loads [define-goal](https://github.com/openai/skills/blob/49f948faa9258a0c61caceaf225e179651397431/skills/.curated/define-goal/SKILL.md) from a fixed commit of `openai/skills`. Run `uv run python -m examples.components.github_skill` from the repository root. It uses the public GitHub API without a token, so unauthenticated rate limits apply. The examples runner skips it unless you include external services with `--include-external`. Review the Markdown before changing the commit.
 
 The agent drafts a measurable goal from the user's request. Importing the Markdown gives the agent a procedure. Any goal-management tools mentioned in that procedure remain unavailable unless the application supplies them separately.
 

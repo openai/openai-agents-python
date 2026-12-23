@@ -8,7 +8,6 @@ from agents import Agent, RunConfig, Runner
 from agents.components import Skill
 from agents.decorators import tool
 from agents.experimental.components import ToolAudit, ToolEvent
-from examples.components import live_model
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -45,7 +44,6 @@ async def simulate(*, observe: bool, approve: bool) -> None:
 
     agent = Agent(
         name="Returns",
-        model=live_model(),
         instructions=(
             "Read the returns policy. If the customer requested an eligible refund, "
             "call issue_refund to request approval. Respect the decision and do not retry."

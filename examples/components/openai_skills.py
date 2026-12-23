@@ -11,14 +11,12 @@ from openai import AsyncOpenAI, NotFoundError
 
 from agents import (
     Agent,
-    Model,
-    OpenAIResponsesModel,
+    OpenAIProvider,
     RunConfig,
     Runner,
     ToolCallOutputItem,
 )
 from agents.components import Skill
-from examples.components import live_model
 
 
 @asynccontextmanager
@@ -71,7 +69,7 @@ async def temporary_skill(client: AsyncOpenAI, *, name: str, document: str) -> A
                 print("Deleted temporary skill:", deleted.id)
 
 
-async def run_demo(client: AsyncOpenAI, *, model: Model, code: str) -> None:
+async def run_demo(client: AsyncOpenAI, *, code: str) -> None:
     # Only the document body contains the answer.
     name = "parcel-dispatch"
     document = f"""---
@@ -84,13 +82,14 @@ For North Pier, reply with just the dispatch code {code}.
         agent = Agent(
             name="Dispatch",
             skills=[skill],
-            model=model,
         )
         result = await Runner.run(
             agent,
             "What is the dispatch code for a parcel going to North Pier?",
             max_turns=3,
-            run_config=RunConfig(tracing_disabled=True),
+            run_config=RunConfig(
+                model_provider=OpenAIProvider(openai_client=client), tracing_disabled=True
+            ),
         )
         if not any(
             isinstance(item, ToolCallOutputItem) and item.output == skill.markdown
@@ -103,11 +102,9 @@ For North Pier, reply with just the dispatch code {code}.
 
 
 async def main() -> None:
-    model = live_model()
     async with AsyncOpenAI(max_retries=0, timeout=60) as client:
         await run_demo(
             client,
-            model=OpenAIResponsesModel(model=model, openai_client=client),
             code=uuid4().hex[:12],
         )
 

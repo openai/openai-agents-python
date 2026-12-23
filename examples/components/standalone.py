@@ -7,7 +7,6 @@ from typing import Any
 from agents import Agent, RunConfig, Runner
 from agents.components import Skill
 from agents.run_config import CallModelData, ModelInputData
-from examples.components import live_model
 
 
 async def main() -> None:
@@ -15,7 +14,6 @@ async def main() -> None:
     agent = Agent(
         name="Returns",
         skills=[policy],
-        model=live_model(),
     )
 
     def inspect_request(data: CallModelData[Any]) -> ModelInputData:

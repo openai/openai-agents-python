@@ -15,7 +15,6 @@ from agents import Agent, FunctionTool, RunConfig, Runner
 from agents.components import Skill
 from agents.decorators import tool
 from agents.tool_context import ToolContext
-from examples.components import live_model
 
 SCRIPT = "scripts/render.sql"
 LAYOUT = "assets/badge.txt"
@@ -195,7 +194,6 @@ async def main() -> None:
     renderer = job.bind(package, 3)
     agent = Agent(
         name="Events",
-        model=live_model(),
         skills=[package.document],
         tools=[*resource_tools(package), renderer],
     )

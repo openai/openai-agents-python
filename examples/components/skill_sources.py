@@ -6,7 +6,6 @@ from pathlib import Path
 from agents import Agent, RunConfig, Runner, ToolCallOutputItem
 from agents.components import Plugin, Skill
 from agents.experimental.components import SkillLoader
-from examples.components import live_model
 
 
 async def main() -> None:
@@ -16,7 +15,6 @@ async def main() -> None:
         raise ValueError(returns.skipped)
     agent = Agent(
         name="Support",
-        model=live_model(),
         plugins=[returns],
         skills=[Skill.from_directory(root / "shipping/skills/status", source="shipping")],
     )

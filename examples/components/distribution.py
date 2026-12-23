@@ -5,11 +5,9 @@ from pathlib import Path
 
 from agents import Agent, RunConfig, Runner
 from agents.components.sources import SkillStore
-from examples.components import live_model
 
 
 async def main() -> None:
-    model = live_model()
     grants = {("shipping", "v1")}
     store = SkillStore(
         tenant="demo",
@@ -30,7 +28,7 @@ async def main() -> None:
         revision="v1",
         fetch=fetch,
     )
-    agent = Agent(name="Desk", skills=[shipping], model=model)
+    agent = Agent(name="Desk", skills=[shipping])
     with store.activate():
         result = await Runner.run(
             agent, "Where is my replacement order?", run_config=RunConfig(tracing_disabled=True)

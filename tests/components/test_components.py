@@ -195,23 +195,6 @@ async def test_stop_on_first_tool_returns_the_tool_payload(browse: bool, package
     assert len(model.calls) == 1
 
 
-@pytest.mark.asyncio
-async def test_live_examples_require_service_account(monkeypatch: pytest.MonkeyPatch) -> None:
-    from examples.components import (
-        package,
-        returns_audit,
-        sandbox_bridge,
-        skill_sources,
-        standalone,
-    )
-
-    monkeypatch.delenv("OPENAI_API_KEY_SOURCE", raising=False)
-    monkeypatch.setattr(Runner, "run", lambda *a, **kw: pytest.fail("Unexpected live run"))
-    for example in (standalone, skill_sources, returns_audit, sandbox_bridge, package):
-        with pytest.raises(SystemExit, match="service-account"):
-            await example.main()
-
-
 @pytest.mark.parametrize("sandbox", [False, True])
 async def test_experimental_snapshot_and_clone(sandbox: bool) -> None:
     from inspect import Parameter, signature

@@ -919,7 +919,7 @@ async def test_openai_example_cleanup(
         max_retries=0,
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(serve)),
     ) as client:
-        task = asyncio.create_task(run_demo(client, model=ScriptedModel([]), code="demo-code"))
+        task = asyncio.create_task(run_demo(client, code="demo-code"))
         if cancel_at:
             await asyncio.wait_for(pending.wait(), timeout=5)
             task.cancel()

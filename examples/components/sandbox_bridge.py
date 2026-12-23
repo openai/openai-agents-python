@@ -9,13 +9,11 @@ from agents.experimental.components import ToolAudit
 from agents.sandbox import SandboxAgent
 from agents.sandbox.capabilities import Shell
 from agents.testing import scripted_sandbox_session
-from examples.components import live_model
 
 
 async def main() -> None:
     desk = SandboxAgent(
         name="Default",
-        model=live_model(),
         instructions="Handle returns using the supplied policy. No workspace access is needed.",
         skills=[Skill.from_directory(Path(__file__).parent / "returns/skills/policy")],
         experimental={"components": [ToolAudit(emit=print)]},

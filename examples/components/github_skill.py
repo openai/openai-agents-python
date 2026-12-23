@@ -7,13 +7,11 @@ import httpx2
 from agents import Agent, RunConfig, Runner, ToolCallOutputItem
 from agents.components import Skill
 from agents.components.sources import GitSource
-from examples.components import live_model
 
 REVISION = "49f948faa9258a0c61caceaf225e179651397431"
 
 
 async def main() -> None:
-    model = live_model()
     # This public repository needs no GitHub credentials.
     # Avoid reusing connections that a proxy closes between Git tree requests.
     async with httpx2.AsyncClient(
@@ -32,7 +30,6 @@ async def main() -> None:
     agent = Agent(
         name="Goal editor",
         skills=[skill],
-        model=model,
     )
     result = await Runner.run(
         agent,
