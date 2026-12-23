@@ -1568,6 +1568,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         data: io.IOBase,
         *,
         execute_bits: int,
+        checksum: str | None = None,
         user: str | User | None = None,
     ) -> None:
         payload = coerce_write_payload(path=path, data=data)

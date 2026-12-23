@@ -55,7 +55,11 @@ from ..errors import (
 from ..files import FileEntry
 from ..manifest import Manifest
 from ..session import SandboxSession, SandboxSessionState, snapshot_lifecycle
-from ..session.base_sandbox_session import BaseSandboxSession
+from ..session.base_sandbox_session import (
+    _WRITE_EXECUTABLE_SCRIPT,
+    BaseSandboxSession,
+    _executable_mode,
+)
 from ..session.dependencies import Dependencies
 from ..session.manager import Instrumentation
 from ..session.pty_output import collect_pty_output
@@ -72,7 +76,7 @@ from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
 from ..session.workspace_payloads import coerce_write_payload, is_seekable_decoding_payload
 from ..snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ..types import ExecResult, ExposedPortEndpoint, User
-from ..util.blocking_io import run_blocking_workspace_io
+from ..util.blocking_io import run_blocking_workspace_io, wait_for_workspace_io
 from ..util.iterator_io import IteratorIO
 from ..util.retry import (
     TRANSIENT_HTTP_STATUS_CODES,
@@ -1193,6 +1197,33 @@ class DockerSandboxSession(BaseSandboxSession):
                 user=user,
             )
         return io.BytesIO(res.stdout)
+
+    async def _write_with_execute_bits(
+        self,
+        path: Path,
+        data: io.IOBase,
+        *,
+        execute_bits: int,
+        checksum: str,
+        user: str | User | None = None,
+    ) -> None:
+        # Docker can stream directly to the installer, even in a read-only parent directory.
+        path = await self._validate_path_access(path, for_write=True)
+        await wait_for_workspace_io(
+            self._stream_into_exec(
+                cmd=[
+                    "sh",
+                    "-c",
+                    _WRITE_EXECUTABLE_SCRIPT,
+                    "sh",
+                    sandbox_path_str(path),
+                    _executable_mode(execute_bits),
+                ],
+                stream=data,
+                error_path=path,
+                user=user,
+            )
+        )
 
     async def write(
         self,

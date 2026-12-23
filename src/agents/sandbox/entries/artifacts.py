@@ -518,7 +518,7 @@ class LocalDir(BaseEntry):
                 # Follow the snapshot policy for execute bits without importing host access modes.
                 if mode & stat.S_IXUSR:
                     await session._write_with_execute_bits(
-                        child_dest, f, execute_bits=mode & 0o111, user=user
+                        child_dest, f, execute_bits=mode & 0o111, checksum=checksum, user=user
                     )
                 else:
                     await session.write(child_dest, f, user=user)

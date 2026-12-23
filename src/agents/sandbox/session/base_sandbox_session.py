@@ -2,7 +2,9 @@ import abc
 import asyncio
 import io
 import shlex
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path, PurePath
 from typing import Literal, NoReturn, TypeVar
 
@@ -36,6 +38,7 @@ from ..files import FileEntry
 from ..manifest import Manifest
 from ..materialization import MaterializationResult, MaterializedFile
 from ..types import ExecResult, ExposedPortEndpoint, User
+from ..util.blocking_io import wait_for_workspace_io
 from ..util.parse_utils import parse_ls_la
 from ..workspace_paths import (
     WorkspacePathPolicy,
@@ -170,6 +173,46 @@ _WRITE_ACCESS_CHECK_SCRIPT = (
     "done\n"
     '[ -d "$parent" ] && [ -w "$parent" ] && [ -x "$parent" ]\n'
 )
+# Providers may perform binary uploads under a different account. Reserve a private
+# transfer file as the selected user and install the helper under that same identity.
+_RESERVE_UPLOAD_SCRIPT = """
+set -eC
+umask 077
+[ -w "${1%/*}/" ] || exit 73
+: > "$1"
+""".strip()
+_WRITE_EXECUTABLE_SCRIPT = """
+set -euC
+dest=$1
+# Open without truncating an existing helper so its owner and access mode survive.
+[ ! -L "$dest" ]
+if [ -e "$dest" ]; then
+    [ -f "$dest" ]
+    exec 3>> "$dest"
+else
+    exec 3> "$dest"
+fi
+[ -f /proc/self/fd/3 ]
+# Compare the leaf itself (without following links) with the opened file.
+leaf=$(stat -c '%d:%i' -- "$dest")
+[ "$leaf" = "$(stat -Lc '%d:%i' /proc/self/fd/3)" ]
+cat >| /proc/self/fd/3
+chmod "$2" /proc/self/fd/3
+""".strip()
+_INSTALL_EXECUTABLE_SCRIPT = (
+    """
+set -euC
+upload=$3
+[ ! -L "$upload" ]
+[ -f "$upload" ]
+exec 4< "$upload"
+[ -f /proc/self/fd/4 ]
+digest=$(sha256sum < /proc/self/fd/4)
+[ "${digest%% *}" = "$4" ]
+exec 0<&4
+"""
+    + _WRITE_EXECUTABLE_SCRIPT
+)
 _MKDIR_ACCESS_CHECK_SCRIPT = (
     'target="$1"\n'
     'parents="$2"\n'
@@ -199,6 +242,13 @@ _RM_ACCESS_CHECK_SCRIPT = (
     'parent=$(dirname "$target")\n'
     '[ -d "$parent" ] && [ -w "$parent" ] && [ -x "$parent" ]\n'
 )
+
+
+def _executable_mode(execute_bits: int) -> str:
+    classes = "".join(
+        name for name, bit in (("u", 0o100), ("g", 0o010), ("o", 0o001)) if execute_bits & bit
+    )
+    return f"{classes}+x"
 
 
 class BaseSandboxSession(abc.ABC):
@@ -1036,28 +1086,75 @@ class BaseSandboxSession(abc.ABC):
         data: io.IOBase,
         *,
         execute_bits: int,
+        checksum: str,
         user: str | User | None = None,
     ) -> None:
-        """Stage an executable LocalDir child while retaining the backend's read/write defaults."""
+        """Install a LocalDir executable without changing permissions by destination name."""
+        path = await self._validate_path_access(path, for_write=True)
+        upload: Path | None = None
 
-        async def apply_metadata(command: str, *args: str) -> None:
-            result = await self.exec(command, *args, sandbox_path_str(path), shell=False, user=user)
-            if not result.ok():
-                # A write event includes the error message even when command output is disabled.
-                raise WorkspaceArchiveWriteError(
-                    path=path, context={"operation": command, "exit_code": result.exit_code}
+        def install_error(exit_code: int, operation: str = "install") -> WorkspaceArchiveWriteError:
+            # Write events must not include provider command output.
+            return WorkspaceArchiveWriteError(
+                path=path, context={"operation": operation, "exit_code": exit_code}
+            )
+
+        async def reserve(candidate: Path) -> None:
+            nonlocal upload
+            result = await self.exec(
+                "sh",
+                "-c",
+                _RESERVE_UPLOAD_SCRIPT,
+                "sh",
+                sandbox_path_str(candidate),
+                shell=False,
+                user=user,
+            )
+            if result.ok():
+                # Record ownership before cancellation can return control to the caller.
+                upload = candidate
+            elif result.exit_code != 73 or candidate.parent == self._workspace_root_path():
+                raise install_error(result.exit_code)
+
+        try:
+            # An existing writable helper can live below a non-writable directory.
+            name = f".agents-upload-{uuid.uuid4().hex}"
+            for parent in path.parents:
+                candidate = await self._validate_path_access(parent / name, for_write=True)
+                await wait_for_workspace_io(reserve(candidate))
+                if upload is not None:
+                    break
+            assert upload is not None
+            await wait_for_workspace_io(self.write(upload, data, user=user))
+            result = await wait_for_workspace_io(
+                self.exec(
+                    "sh",
+                    "-c",
+                    _INSTALL_EXECUTABLE_SCRIPT,
+                    "sh",
+                    sandbox_path_str(path),
+                    _executable_mode(execute_bits),
+                    sandbox_path_str(upload),
+                    checksum,
+                    shell=False,
+                    user=user,
                 )
-
-        if user is not None:
-            # Some providers check access as the user but upload as the default account.
-            # Have the selected user create the file so they can change its mode after upload.
-            path = await self._validate_path_access(path, for_write=True)
-            await apply_metadata("touch")
-        await self.write(path, data, user=user)
-        classes = "".join(
-            name for name, bit in (("u", 0o100), ("g", 0o010), ("o", 0o001)) if execute_bits & bit
-        )
-        await apply_metadata("chmod", f"{classes}+x")
+            )
+            if not result.ok():
+                raise install_error(result.exit_code)
+        except BaseException:
+            if upload is not None:
+                with suppress(Exception, asyncio.CancelledError):
+                    await wait_for_workspace_io(self.rm(upload, user=user))
+            raise
+        try:
+            await wait_for_workspace_io(self.rm(upload, user=user))
+        except ExecNonZeroError as exc:
+            # Raise outside the handler so the write error retains no command output.
+            exit_code = exc.exit_code
+        else:
+            return
+        raise install_error(exit_code, operation="cleanup")
 
     async def _write_new_file(
         self,
