@@ -1669,9 +1669,13 @@ async def resolve_interrupted_turn(
 ) -> SingleStepResult:
     """Continue an approval or finish processing a response accepted by the server."""
     # A saved approval can resume without reclassifying the original response.
-    for item in processed_response.new_items:
+    for index, item in enumerate(processed_response.new_items):
         if isinstance(item, ProviderItem):
-            validate_provider_item(cast(TResponseInputItem, item.raw_item))
+            validate_provider_item(
+                cast(TResponseInputItem, item.raw_item),
+                processed_response.new_items[index - 1].raw_item if index else None,
+                new_response._updated_effort,
+            )
 
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent

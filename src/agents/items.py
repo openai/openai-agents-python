@@ -783,6 +783,11 @@ class ModelResponse:
     end_turn: bool | None = None
     """A provider can request another turn even when a message contains text."""
 
+    # The last effort selected by an input update for this response, after filtering.
+    _updated_effort: str | None = field(
+        default=None, init=False, repr=False, compare=False, metadata={"exclude": True}
+    )
+
     _configuration_updates: tuple[tuple[int, ModelOutputItem], ...] = field(
         default=(), init=False, repr=False
     )

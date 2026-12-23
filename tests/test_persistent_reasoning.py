@@ -1816,7 +1816,9 @@ async def test_saved_input_cannot_enable_a_reasoning_deadline(stream: bool) -> N
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("case", ["unconfigured", "configured", "unknown_tool", "effort"])
+@pytest.mark.parametrize(
+    "case", ["unconfigured", "configured", "unknown_tool", "effort", "stale", "mixed", "unpaired"]
+)
 async def test_model_output_cannot_change_reasoning(stream: bool, case: str) -> None:
     requests = 0
 
@@ -1833,7 +1835,13 @@ async def test_model_output_cannot_change_reasoning(stream: bool, case: str) -> 
         requests += 1
         tool = "unknown" if case == "unknown_tool" else "write"
         reply = get_response_obj([get_function_tool_call(tool, "{}", "call")]).model_dump()
-        reasoning = {"effort": "high"} if case == "effort" else _NATIVE
+        reasoning = _NATIVE
+        if case in {"effort", "stale", "mixed", "unpaired"}:
+            reasoning = {"effort": "high", **(_NATIVE if case == "mixed" else {})}
+            if case != "unpaired":
+                reply["output"].append(
+                    {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
+                )
         reply["output"].append({"type": "configuration_update", "id": "cu", "reasoning": reasoning})
         return _reply(request, dict(reply, status="completed"), split_update=stream)
 
@@ -1841,8 +1849,15 @@ async def test_model_output_cannot_change_reasoning(stream: bool, case: str) -> 
         agent = Agent(name="Worker", model=OpenAIResponsesModel("offline", client), tools=[write])
         if case == "configured":
             agent.model_settings.reasoning = Reasoning.model_validate(_NATIVE)
+        items: list[TResponseInputItem] = [{"role": "user", "content": "Check"}]
+        if case == "effort":
+            agent.model_settings.reasoning = Reasoning(effort="high")
+        if case in {"stale", "mixed", "unpaired"}:
+            items.append({"type": "configuration_update", "reasoning": {"effort": "high"}})
+        if case == "stale":
+            items.append({"type": "configuration_update", "reasoning": {"effort": "low"}})
         with pytest.raises(ModelBehaviorError, match="reasoning") as failed:
-            await _run(agent, "Check", stream, hooks=Hooks())
+            await _run(agent, items, stream, hooks=Hooks())
         assert requests == 1
         assert failed.value.run_data is not None
         assert failed.value.run_data.context_wrapper.usage.requests == 1
@@ -4127,6 +4142,7 @@ async def test_persistent_tool_turn_replays_completed_items(
     "fields",
     [
         {"status": "cancelled"},
+        {"status": "in_progress"},
         {
             "status": "completed",
             "output": [
@@ -4136,19 +4152,46 @@ async def test_persistent_tool_turn_replays_completed_items(
         {"status": "completed", "error": {"code": "server_error", "message": "failed"}},
     ],
 )
-async def test_persistent_http_response_must_confirm_success(fields: dict[str, Any]) -> None:
+@pytest.mark.parametrize("effort_echo", [False, True])
+async def test_replayable_http_response_must_confirm_success(
+    fields: dict[str, Any], effort_echo: bool
+) -> None:
+    class Hooks(RunHooks):
+        async def on_llm_end(self, *args: Any, **kwargs: Any) -> None:
+            pytest.fail("An unfinished response must not reach a response hook.")
+
+    @function_tool
+    def lookup() -> str:
+        pytest.fail("An unfinished response must not execute a tool.")
+
+    update: TResponseInputItem = {"type": "configuration_update", "reasoning": {"effort": "high"}}
+
     async def handle(request: httpx2.Request) -> httpx2.Response:
-        response = get_response_obj([get_text_message("Unconfirmed")], "resp_failed").model_dump()
-        return _reply(request, {**response, **fields})
+        response = get_response_obj(
+            [get_function_tool_call("lookup", "{}")], "resp_failed"
+        ).model_dump()
+        response.update(fields)
+        if effort_echo:
+            response["output"] = [
+                {"type": "compaction", "id": "cmp", "encrypted_content": "summary"},
+                dict(update, id="cu"),
+                *response["output"],
+            ]
+        return _reply(request, response)
 
     async with _mock_client(handle) as client:
         agent = Agent(
             name="Worker",
             model=OpenAIResponsesModel("offline", client),
-            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+            model_settings=ModelSettings(
+                reasoning=None if effort_echo else Reasoning.model_validate(_NATIVE)
+            ),
+            tools=[lookup],
         )
-        with pytest.raises(ModelBehaviorError, match="status="):
-            await Runner.run(agent, "Check")
+        with pytest.raises(ModelBehaviorError, match="status=") as failed:
+            await Runner.run(agent, [update] if effort_echo else "Check", hooks=Hooks())
+        assert failed.value.run_data is not None
+        assert failed.value.run_data.context_wrapper.usage.requests == 1
 
 
 @pytest.mark.allow_call_model_methods
@@ -4540,6 +4583,80 @@ async def test_compaction_format_echo_preserves_wire_keys(transport: str, mode: 
     response = result.raw_responses[0]
     assert all(getattr(item, "id", None) != "cu" for item in response.output)
     assert response.to_input_items()[1] == echo
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_effort_input_alone_in_a_conversation_keeps_the_released_schema(stream: bool) -> None:
+    agent = Agent(name="Worker", model=ScriptedModel([[get_text_message("Done")]]))
+    update: TResponseInputItem = {"type": "configuration_update", "reasoning": {"effort": "low"}}
+    result = await _run(agent, [update], stream, conversation_id="conv_1")
+    assert result.to_state().to_json()["$schemaVersion"] == "1.26"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["response", "stream", "split"])
+@pytest.mark.parametrize("mode", ["effort", "combined", "stored"])
+async def test_compaction_echo_preserves_app_effort(transport: str, mode: str) -> None:
+    @function_tool(needs_approval=True)
+    def check() -> str:
+        return "ok"
+
+    update = {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    echo: dict[str, Any] = dict(update, id="cu")
+    items = [update]
+    stored = mode == "stored"
+    if mode == "combined":
+        echo["text"] = {"format": {"type": "text"}}
+        items.append({"type": "configuration_update", "text": echo["text"]})
+    summary = {"type": "compaction", "id": "cmp", "encrypted_content": "summary"}
+    calls = 0
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        body = json.loads(request.content)
+        if calls == 1:
+            assert body["input"][: len(items)] == items
+            reply = get_response_obj(
+                [get_function_tool_call("check", "{}", "work")], "resp_check"
+            ).model_dump()
+        else:
+            if stored:
+                assert body["previous_response_id"] == "resp_check"
+                assert update not in body["input"]
+            else:
+                assert body["input"].count(echo) == 1
+                assert body["input"][body["input"].index(echo) - 1] == summary
+            reply = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+        if calls == (2 if stored else 1):
+            reply["output"][:0] = [summary, echo]
+        return _reply(request, dict(reply, status="completed"), split_update=transport == "split")
+
+    async with _mock_client(handle) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(
+                reasoning=Reasoning(effort="low"),
+                context_management=[{"type": "compaction", "compact_threshold": 200000}],
+            ),
+            tools=[check],
+        )
+        stream = transport != "response"
+        result = await _run(
+            agent,
+            [*items, {"role": "user", "content": "Check"}],
+            stream,
+            auto_previous_response_id=stored,
+        )
+        state = await RunState.from_string(agent, result.to_state().to_string())
+        state.approve(state.get_interruptions()[0])
+        done = await _run(agent, state, not stream)
+        assert done.final_output == "Done"
+        assert calls == 2
+        assert done.raw_responses[1 if stored else 0].to_input_items()[:2] == [summary, echo]
 
 
 @pytest.mark.allow_call_model_methods

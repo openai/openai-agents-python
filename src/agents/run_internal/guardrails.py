@@ -17,7 +17,7 @@ from ..guardrail import (
 )
 from ..items import ModelResponse, TResponseInputItem
 from ..model_settings import ModelSettings
-from ..models._persistent_reasoning import is_replay_output
+from ..models._persistent_reasoning import _field, is_replay_output
 from ..models._response_output import reject_reasoning_update
 from ..result import RunResultStreaming
 from ..run_context import RunContextWrapper, TContext
@@ -106,20 +106,38 @@ def validate_run_settings(
         check(settings, items, model)
 
 
-def validate_provider_item(item: TResponseInputItem) -> None:
+def validate_provider_item(
+    item: TResponseInputItem, previous: object, updated_effort: str | None
+) -> None:
     if delegated := _agent_tool_parent.get():
         # A restored child has not entered its own tool gate yet.
         delegated[1](None, [item], None)
     else:
         validate_run_settings(items=[item])
+    # Automatic compaction repeats the last effort update alongside the new summary.
+    if (
+        updated_effort is not None
+        and _field(previous, "type") == "compaction"
+        and _field(previous, "id")
+        and _field(previous, "encrypted_content")
+        and item.get("reasoning")
+        in (
+            {"effort": updated_effort},
+            {"effort": updated_effort, "experimental": None},
+        )
+    ):
+        return
     reject_reasoning_update(item)
 
 
 def validate_provider_output(response: ModelResponse) -> None:
-    for output in response._ordered_output():
+    outputs = response._ordered_output()
+    for index, output in enumerate(outputs):
         if is_replay_output(output):
             validate_provider_item(
-                cast(TResponseInputItem, output.model_dump(exclude_unset=True, by_alias=True))
+                cast(TResponseInputItem, output.model_dump(exclude_unset=True, by_alias=True)),
+                outputs[index - 1] if index else None,
+                response._updated_effort,
             )
 
 

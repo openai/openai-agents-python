@@ -340,7 +340,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
     "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
-    "1.29": "Preserves provider timing items, active checkpoints and response turn decisions.",
+    "1.29": "Preserves provider items, effort updates, checkpoints and response turn decisions.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -920,8 +920,8 @@ class RunState(Generic[TContext, TAgent]):
     Saves use schema 1.26 by default. Local MCP approval policies require at least 1.27.
     Strict MCP argument omissions, tool delivery records and pending compaction row IDs
     require at least 1.28. Without delivery records, older snapshots can resend hosted
-    MCP approvals or status-only patch results. Provider timing items, checkpoints and
-    response turn decisions require 1.29. Use a worker that supports the highest
+    MCP approvals or status-only patch results. Provider items, saved effort updates,
+    checkpoints and turn decisions require 1.29. Use a worker that supports the highest
     version needed by this run or any nested run.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
@@ -1934,6 +1934,8 @@ class RunState(Generic[TContext, TAgent]):
                     else {}
                 ),
             }
+            if resp._updated_effort is not None:
+                response["updated_effort"] = resp._updated_effort
             if resp.end_turn is not None:
                 response["end_turn"] = resp.end_turn
             if resp.checkpoint_reason is not None:
@@ -2350,7 +2352,8 @@ class RunState(Generic[TContext, TAgent]):
 
         Saves use 1.26 unless a feature needs a newer reader. Local MCP approval policies
         need 1.27. Strict MCP omissions, tool delivery records and pending compaction
-        row IDs need 1.28. Provider items, checkpoints and turn decisions need 1.29.
+        row IDs need 1.28. Provider items, saved effort updates, checkpoints and turn
+        decisions need 1.29.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -4796,7 +4799,11 @@ def _has_provider_items(saved: Mapping[str, Any]) -> bool:
         for response in responses:
             if not isinstance(response, Mapping):
                 continue
-            if "end_turn" in response or "checkpoint_reason" in response:
+            if (
+                "updated_effort" in response
+                or "end_turn" in response
+                or "checkpoint_reason" in response
+            ):
                 return True
             # A handoff filter can leave provider records only in the raw response.
             output = response.get("output")
@@ -6008,6 +6015,11 @@ def _deserialize_model_responses(responses_data: list[dict[str, Any]]) -> list[M
             checkpoint_reason=resp_data.get("checkpoint_reason"),
             end_turn=resp_data.get("end_turn"),
         )
+        if "updated_effort" in resp_data:
+            effort = resp_data["updated_effort"]
+            if not isinstance(effort, str) or not effort:
+                raise UserError("Invalid saved reasoning effort.")
+            model_response._updated_effort = effort
         digests = resp_data.get("accepted_tool_result_digests", [])
         if not isinstance(digests, list) or not all(
             isinstance(value, str)

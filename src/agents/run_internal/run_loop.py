@@ -70,7 +70,7 @@ from ..logger import (
 )
 from ..memory import Session
 from ..model_settings import ModelSettings
-from ..models._persistent_reasoning import _requests_deadline
+from ..models._persistent_reasoning import _field, _requests_deadline
 from ..models._response_terminal import (
     response_error_event_failure_error,
     response_terminal_failure_error,
@@ -2703,6 +2703,29 @@ def _prepare_request_input(
     return prepared
 
 
+def _request_effort(
+    items: list[TResponseInputItem],
+    settings: ModelSettings,
+    tracker: OpenAIServerConversationTracker | None,
+) -> str | None:
+    """Find the last explicit effort update visible to this request."""
+    if has_opaque_model_history(settings, ()):
+        return None
+    for item in reversed(items):
+        kind = _field(item, "type")
+        if kind in ("compaction", "compaction_trigger", "item_reference") or (
+            kind is None and _field(item, "id") and not _field(item, "role")
+        ):
+            return None
+        if kind == "configuration_update":
+            effort = _field(_field(item, "reasoning"), "effort")
+            if effort is not None:
+                return effort if isinstance(effort, str) and effort else None
+    if tracker and tracker.previous_response_id and not tracker.conversation_id:
+        return tracker.updated_effort
+    return None
+
+
 def _model_attempt_input(
     model: Model,
     items: list[TResponseInputItem],
@@ -3033,15 +3056,20 @@ async def run_single_turn_streamed(
         session, context_wrapper, filtered.input, model_settings
     )
 
+    updated_effort: str | None = None
+
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
+        nonlocal updated_effort
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
+        items = _model_attempt_input(
+            model, filtered.input, model_settings, on_model_dispatch, stream=True
+        )
+        updated_effort = _request_effort(items, model_settings, server_conversation_tracker)
         return model.stream_response(
             filtered.instructions,
-            _model_attempt_input(
-                model, filtered.input, model_settings, on_model_dispatch, stream=True
-            ),
+            items,
             model_settings,
             all_tools,
             output_schema,
@@ -3199,6 +3227,10 @@ async def run_single_turn_streamed(
             streamed_result._record_run_loop_failure(terminal_error, "model")
             raise terminal_error
 
+    if final_response._configuration_updates or (
+        server_conversation_tracker and not conversation_id and final_response.response_id
+    ):
+        final_response._updated_effort = updated_effort
     # Fold in earlier attempts once, after the stream has finished successfully.
     final_response.usage = apply_retry_attempt_usage(
         final_response.usage, stream_failed_retry_attempts[0], reported_usage
@@ -3523,27 +3555,35 @@ async def get_new_response(
     compaction_input_digests = prepare_compaction_model_input(
         session, context_wrapper, filtered.input, model_settings
     )
+    updated_effort: str | None = None
+
+    def get_model_response() -> Awaitable[ModelResponse]:
+        nonlocal updated_effort
+        items = _model_attempt_input(
+            model, filtered.input, model_settings, on_model_dispatch, stream=False
+        )
+        updated_effort = _request_effort(items, model_settings, server_conversation_tracker)
+        return model.get_response(
+            system_instructions=filtered.instructions,
+            input=items,
+            model_settings=model_settings,
+            tools=all_tools,
+            output_schema=output_schema,
+            handoffs=handoffs,
+            tracing=get_model_tracing_impl(
+                run_config.tracing_disabled, run_config.trace_include_sensitive_data
+            ),
+            previous_response_id=previous_response_id,
+            conversation_id=conversation_id,
+            prompt=prompt_config,
+        )
+
     with (
         model_run_context(tool_use_tracker),
         record_failed_attempt_usage_on_error(context_wrapper.usage) as reported_usage,
     ):
         new_response = await get_response_with_retry(
-            get_response=lambda: model.get_response(
-                system_instructions=filtered.instructions,
-                input=_model_attempt_input(
-                    model, filtered.input, model_settings, on_model_dispatch, stream=False
-                ),
-                model_settings=model_settings,
-                tools=all_tools,
-                output_schema=output_schema,
-                handoffs=handoffs,
-                tracing=get_model_tracing_impl(
-                    run_config.tracing_disabled, run_config.trace_include_sensitive_data
-                ),
-                previous_response_id=previous_response_id,
-                conversation_id=conversation_id,
-                prompt=prompt_config,
-            ),
+            get_response=get_model_response,
             rewind=rewind_model_request,
             retry_settings=model_settings.retry,
             reported_usage=reported_usage,
@@ -3556,6 +3596,10 @@ async def get_new_response(
                 isinstance(tool, ProgrammaticToolCallingTool) for tool in all_tools
             ),
         )
+    if new_response._configuration_updates or (
+        server_conversation_tracker and not conversation_id and new_response.response_id
+    ):
+        new_response._updated_effort = updated_effort
     if server_conversation_tracker is not None:
         # Retry helpers rewind sent-input tracking before replaying a failed request. Mark the
         # filtered input as delivered again once a retry succeeds so subsequent turns only send

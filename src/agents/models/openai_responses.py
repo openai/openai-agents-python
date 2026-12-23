@@ -1020,6 +1020,13 @@ class OpenAIResponsesModel(Model):
             response = await client.responses.create(**create_kwargs)
             if persistent:
                 failed = not is_completion(response) and checkpoint_reason(response) is None
+            elif any(
+                getattr(item, "type", None) == "configuration_update"
+                and getattr(item, "reasoning", None) is not None
+                for item in getattr(response, "output", None) or ()
+            ):
+                # Check status and unfinished calls before converting a possible effort echo.
+                failed = not is_completion(response)
             else:
                 failed = getattr(response, "status", None) in {"failed", "incomplete", "cancelled"}
             if failed:
