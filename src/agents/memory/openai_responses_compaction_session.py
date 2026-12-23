@@ -101,6 +101,17 @@ class _PendingCompactionWindow:
 
     expected: tuple[str | None, ...]
     use_default_limit: bool
+    observed_count: int = 0
+
+    def matches(self, items: tuple[str | None, ...]) -> bool:
+        """Require the appended suffix and any longer history already observed."""
+        if not items or len(items) < self.observed_count or None in items:
+            return False
+        # A shorter read ending in a repeated item could predate the append,
+        # even if the old aggregate began before the visible window.
+        if len(items) < len(self.expected) and items[-1] in self.expected[:-1]:
+            return False
+        return items[-len(self.expected) :] == self.expected[-len(items) :]
 
 
 class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwareSession):
@@ -372,7 +383,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             if not snapshot.complete:
                 raise ValueError("Cannot safely compact incomplete branch history")
         elif not is_automatic and self.max_rollback_items is not None:
-            await self._get_all_underlying_session_items()
+            await self._read_rollback_items(observe_tail=read_items is None)
 
         decision = await self._ensure_compaction_candidates(
             read_items, budget=None if is_automatic else self.max_rollback_items
@@ -551,8 +562,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 return
 
         if is_automatic and snapshot is None and self.max_rollback_items is not None:
-            await self._get_all_underlying_session_items()
-            if _stop_requested():
+            _, matches = await self._read_rollback_items(observe_tail=read_items is None)
+            if not matches or _stop_requested():
                 return
 
         logger.debug(
@@ -628,8 +639,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             )
             # Refresh after the API request so rollback cannot revive items that
             # expired while awaiting compaction. This read still honors the budget.
-            previous_items = await self._get_all_underlying_session_items()
-            if read_items is None and not self._matches_confirmed_tail(previous_items):
+            previous_items, matches = await self._read_rollback_items(
+                observe_tail=read_items is None
+            )
+            if not matches:
                 return
             try:
                 await self._replace_underlying_session_items(
@@ -700,16 +713,21 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 self._tail_id = tail.row_id
             return items, self._mutation_generation
 
-    async def _get_all_underlying_session_items(self) -> list[TResponseInputItem]:
+    async def _read_rollback_items(
+        self, *, observe_tail: bool
+    ) -> tuple[list[TResponseInputItem], bool]:
+        """Return rollback history and whether it still matches the compaction decision."""
         limit = (
             _ALL_SESSION_ITEMS_LIMIT
             if self.max_rollback_items is None
             else self.max_rollback_items + 1
         )
         items = await self.underlying_session.get_items(limit=limit)
+        # Even an overflowing read can reveal a retained item that a lagging retry misses.
+        matches = not observe_tail or self._observe_compaction_tail(items)
         if self.max_rollback_items is not None and len(items) > self.max_rollback_items:
             raise ValueError("Compaction history exceeds max_rollback_items; history was retained")
-        return items
+        return items, matches
 
     async def _replace_underlying_session_items(
         self,
@@ -811,7 +829,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         clear_error: BaseException,
     ) -> None:
         try:
-            current_items = await self._get_all_underlying_session_items()
+            current_items, _ = await self._read_rollback_items(observe_tail=False)
         except Exception as inspection_error:
             log_model_and_tool_action_warning(
                 logger,
@@ -955,6 +973,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         ):
             return None
         if isinstance(window, _PendingCompactionWindow):
+            # A short read may be stale. Keep every known position across another append.
             expected = window.expected
             use_default_limit = window.use_default_limit
         else:
@@ -1026,10 +1045,24 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         ignore_ids = self._ignore_ids_for_matching
         return tuple(digest_input_item(item, ignore_ids_for_matching=ignore_ids) for item in items)
 
-    def _matches_confirmed_tail(self, items: list[TResponseInputItem]) -> bool:
-        """Reject a later coverage or rollback read that lost the confirmed suffix."""
+    def _observe_compaction_tail(self, items: list[TResponseInputItem]) -> bool:
+        """Remember recovered items and report whether the read matches the decision."""
         window = self._compaction_window
-        if not isinstance(window, list) or not window:
+        if isinstance(window, _PendingCompactionWindow):
+            if window.use_default_limit:
+                # Only the default policy read can establish a cold window.
+                return False
+            current = self._item_digests(items[-len(window.expected) :])
+            if not window.matches(current):
+                return False
+            if len(current) == window.observed_count:
+                return True
+            # A retry must include every recovered item within the original window.
+            self._compaction_window = _PendingCompactionWindow(
+                window.expected, use_default_limit=False, observed_count=len(current)
+            )
+            return False
+        if not window:
             return True
         return self._item_digests(items[-len(window) :]) == self._item_digests(window)
 
@@ -1051,7 +1084,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         elif limit is not None or self._compaction_scope is not None:
             items = await self.underlying_session.get_items(limit=limit)
             complete = limit is not None and len(items) < limit
-            if complete and not self._matches_confirmed_tail(items):
+            if not self._observe_compaction_tail(items) and complete:
                 return None
         else:
             window = self._compaction_window
@@ -1068,15 +1101,17 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 bound = min(bound, budget)
             items = await self.underlying_session.get_items(limit=bound)
             if isinstance(window, _PendingCompactionWindow):
-                expected = window.expected
-                tail = self._item_digests(items[-len(expected) :])
-                if not tail or None in tail or tail != expected[-len(tail) :]:
+                observed = self._item_digests(items)
+                if not window.matches(observed):
                     return None
-                # A shorter read ending in a repeated item could predate the append,
-                # even if the old aggregate began before the visible window.
-                if len(tail) < len(expected) and tail[-1] in expected[:-1]:
-                    return None
-            elif not self._matches_confirmed_tail(items):
+                if not window.use_default_limit and len(items) < len(window.expected):
+                    # Treat a shorter suffix as provisional until the replacement read.
+                    self._compaction_window = _PendingCompactionWindow(
+                        window.expected, use_default_limit=False, observed_count=len(items)
+                    )
+                    history = _normalize_compaction_session_items(items)
+                    return select_compaction_candidate_items(history), history, False
+            elif not self._observe_compaction_tail(items):
                 return None
             history = _normalize_compaction_session_items(items)
             self._compaction_window = history
