@@ -1386,7 +1386,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                     replay_safety="safe",
                     reason=str(request.error),
                 )
-            if stateful_request:
+            if stateful_request or request.has_hosted_mcp:
                 return ModelRetryAdvice(
                     suggested=False,
                     replay_safety="unsafe",
