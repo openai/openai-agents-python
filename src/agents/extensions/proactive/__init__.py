@@ -1,7 +1,7 @@
 """Optional personal memory and proactive checks for the Python Agents SDK."""
 
 from ._sdk import openai_model
-from .assistant import Assistant
+from .assistant import Assistant, decide
 from .types import (
     Busy,
     CaseNote,
@@ -9,12 +9,17 @@ from .types import (
     Changes,
     Check,
     CheckState,
+    CheckView,
     Conflict,
+    Decision,
+    Delivery,
+    DeliveryResult,
     InferenceError,
     Memory,
     MemoryEdit,
     MemoryMatch,
     Observation,
+    Outcome,
     Profile,
     Receipt,
     Scope,
@@ -30,16 +35,22 @@ __all__ = [
     "Changes",
     "Check",
     "CheckState",
+    "CheckView",
     "Conflict",
+    "Decision",
+    "Delivery",
+    "DeliveryResult",
     "InferenceError",
     "Memory",
     "MemoryEdit",
     "MemoryMatch",
     "Observation",
+    "Outcome",
     "Profile",
     "Receipt",
     "Scope",
     "Summary",
     "TurnRejected",
+    "decide",
     "openai_model",
 ]
