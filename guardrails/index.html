@@ -1078,6 +1078,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#input-guardrails-for-live-messages" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Input guardrails for live messages
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5316,6 +5327,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#input-guardrails-for-live-messages" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Input guardrails for live messages
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5441,7 +5463,7 @@
 <li>Output guardrails check the answer an agent proposes before the runner accepts it.</li>
 </ol>
 <h2 id="workflow-boundaries">Workflow boundaries</h2>
-<p>Guardrails are attached to agents and tools, but they do not all run at the same points in a workflow:</p>
+<p>These defaults apply to a run with one user request. <a href="#input-guardrails-for-live-messages">Follow-ups during a run</a> can trigger checks on other agents.</p>
 <ul>
 <li><strong>Input guardrails</strong> on the starting agent check the initial input. The active agent's guardrails check <a href="../results/#add-input-before-resuming">input added before resuming</a>. You can also <a href="#input-guardrails-after-a-handoff">check the destination agent's input after each handoff</a>.</li>
 <li><strong>Output guardrails</strong> check a candidate answer on the agent that produced it.</li>
@@ -5487,7 +5509,7 @@
 <p>If you pass a <a href="../sessions/">session</a> to the runner, it saves the initial user input by default even if an input guardrail rejects it. This applies in both modes, with or without streaming. A later run with the same session can send that input to the model. To keep it out of session history, check the input in your app before calling the runner.</p>
 <p>For input staged on a <code>RunState</code>, the runner checks the new batch before saving it to the session. If these checks fail, <a href="../results/#add-input-before-resuming">review the staged input</a> before retrying. A later handoff check can block a model call after the session has saved the batch.</p>
 <h3 id="input-guardrails-after-a-handoff">Input guardrails after a handoff</h3>
-<p>To check what each destination agent receives, attach <code>input_guardrails</code> to those agents and pass <code>RunConfig(run_handoff_input_guardrails=True)</code> to the runner. After each handoff, the runner waits for the destination agent's checks to pass before making that agent's first model call, even for guardrails configured with <code>run_in_parallel=True</code>. The runner does not repeat <code>RunConfig.input_guardrails</code>.</p>
+<p>To check what each destination agent receives, attach <code>input_guardrails</code> to those agents and pass <code>RunConfig(run_handoff_input_guardrails=True)</code> to the runner. After each handoff, the runner waits for the destination agent's checks to pass before making that agent's first model call, even for guardrails configured with <code>run_in_parallel=True</code>. This handoff check doesn't repeat <code>RunConfig.input_guardrails</code>.</p>
 <p>A tripwire stops the destination model call. Tools on the source agent, handoff callbacks, and destination setup may already have run.</p>
 <p>With local history, the checks receive the input items after the handoff and model input filters have run. With a fresh <code>auto_previous_response_id=True</code> chain, the checks also include earlier items from the same run, such as tool results already sent to the server. The runner cannot check extra context supplied by a custom model.</p>
 <p>The runner does not fetch server history. A guarded handoff raises <code>UserError</code> if you use <code>conversation_id</code>, supply an initial <code>previous_response_id</code>, or resume server-managed history. Combining this option with server-managed history and <code>call_model_input_filter</code> raises <code>UserError</code> before the run starts. See <a class="autorefs autorefs-internal" title="run_handoff_input_guardrails
@@ -5498,7 +5520,15 @@
       instance-attribute
   " href="../ref/run/#agents.run.RunConfig.run_handoff_input_guardrails"><code>RunConfig.run_handoff_input_guardrails</code></a> for other restrictions on input and history.</p>
 <p>For runs that pause for approval, use local history and enable the option from the start and on every resume. If you omit it on resume, the runner raises <code>UserError</code>. Retry the same <code>RunState</code> with the option enabled. A checkpoint taken during a guarded handoff before the destination's first successful model response cannot be resumed.</p>
+<h3 id="input-guardrails-for-live-messages">Input guardrails for live messages</h3>
+<p>The active agent checks <a href="../running_agents/#send-input-to-an-active-run">live messages</a>. After a handoff, the receiving agent can check a message twice.</p>
+<ol>
+<li>The runner checks the new batch with the active agent's input guardrails and those on <code>RunConfig</code>. These checks run even when <code>run_handoff_input_guardrails=False</code>. If they reject the batch, the live messages stay in the queue.</li>
+<li>If you enable <a href="#input-guardrails-after-a-handoff">handoff checks</a>, the receiving agent also checks its full input before its first model call. If this check fails, the queue can already be empty and the session can contain the messages.</li>
+</ol>
+<p><a href="../results/#add-input-before-resuming">Check where the messages are</a> before sending a replacement.</p>
 <h2 id="output-guardrails">Output guardrails</h2>
+<p>With <a href="../running_agents/#send-input-to-an-active-run">live input</a>, a follow-up can start another turn after an answer. Each agent that produces a candidate answer runs its own output guardrails. For example, if a follow-up leads to a handoff, the runner can check the first agent's answer and then the receiving agent's answer.</p>
 <p>Output guardrails run in 3 steps:</p>
 <ol>
 <li>First, the guardrail receives the output produced by the agent.</li>
@@ -5522,7 +5552,7 @@
 </ol>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>Output guardrails are intended to run on the final agent output, so an agent's guardrails only run if the agent is the <em>last</em> agent. Similar to the input guardrails, we do this because guardrails tend to be related to the actual Agent - you'd run different guardrails for different agents, so colocating the code is useful for readability.</p>
+<p>End hooks and output guardrails can run more than once. Wait for <code>Runner.run()</code> to return or finish consuming <code>result.stream_events()</code> before publishing the <a href="../results/#final-output">final output</a>.</p>
 <p>Output guardrails always run after the agent completes, so they don't support the <code>run_in_parallel</code> parameter.</p>
 </div>
 <p>An output tripwire and an exception raised by the guardrail function have different session behavior. A tripwire rejects the candidate final output. When a tripwire fires, the runner asks the configured session to persist already-completed tool call and tool output items, together with any reasoning context required to replay those calls, while excluding the rejected candidate final output. The runner applies this tripwire rule to both streaming and non-streaming runs. When the guardrail function raises an exception instead of returning a tripwire result, the runner treats the verdict as unknown and asks the configured session to persist the completed final-turn items before surfacing the guardrail exception. If that session write also fails, the session write error takes precedence. Streaming runs use the same persistence ordering as non-streaming runs and raise the terminal exception from <code>stream_events()</code>. An immediate <a class="autorefs autorefs-internal" title="cancel" href="../ref/result/#agents.result.RunResultStreaming.cancel"><code>RunResultStreaming.cancel()</code></a> call while the output guardrail is running cancels the in-flight guardrail and does not start a final-turn session write.</p>

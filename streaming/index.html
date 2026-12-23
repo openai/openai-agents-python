@@ -5571,7 +5571,9 @@
 </span></code></pre></div>
 <p>For a full pause/resume walkthrough, see the <a href="../human_in_the_loop/">human-in-the-loop guide</a>.</p>
 <h2 id="cancel-streaming-after-the-current-turn">Cancel streaming after the current turn</h2>
+<p>To correct a request while the agent keeps working, <a href="../running_agents/#send-input-to-an-active-run">steer the run</a>. If steering interrupts the request, the runner drops unread events from that request. Your UI may already show earlier text. Treat it as a draft until the stream ends.</p>
 <p>If you need to stop a streaming run in the middle, call <a class="autorefs autorefs-internal" title="cancel" href="../ref/result/#agents.result.RunResultStreaming.cancel"><code>result.cancel()</code></a>. By default this stops the run immediately. To let the current turn finish cleanly before stopping, call <code>result.cancel(mode="after_turn")</code> instead.</p>
+<p>If you cancel while the runner prepares a follow-up, it skips input guardrails that haven't started for that follow-up. A local session write that has already started can delay cancellation. Set a timeout on your session client. After the stream ends, <a href="../running_agents/#keep-messages-when-a-run-stops">check for pending messages</a>.</p>
 <p>A streamed run is not complete until <code>result.stream_events()</code> finishes. The SDK may still be persisting session items, finalizing approval state, or compacting history after the last visible token.</p>
 <p>If you are manually continuing from <a class="autorefs autorefs-internal" title="to_input_list" href="../ref/result/#agents.result.RunResultBase.to_input_list"><code>result.to_input_list(mode="normalized")</code></a>, and <code>cancel(mode="after_turn")</code> stops after a tool turn, rerun <code>result.last_agent</code> with that normalized input to continue the unfinished existing user turn instead of appending a fresh user turn right away.</p>
 <ul>

@@ -5873,7 +5873,8 @@
 </ul>
 <p>Typical hook timing:</p>
 <ul>
-<li><code>on_agent_start</code>: when a specific agent begins running; <code>on_agent_end</code>: when that agent finishes producing a final output.</li>
+<li><code>on_agent_start</code> runs when an agent starts.</li>
+<li><code>on_agent_end</code> runs when the agent proposes an answer. With <a href="../running_agents/#send-input-to-an-active-run">live input</a>, this hook can run more than once. Wait for the <a href="../results/#final-output">final output</a> before publishing an answer.</li>
 <li><code>on_llm_start</code> / <code>on_llm_end</code>: immediately around each model call.</li>
 <li><code>on_tool_start</code> / <code>on_tool_end</code>: around each local tool invocation. For function tools, the hook <code>context</code> is typically a <code>ToolContext</code>, so you can inspect tool-call metadata such as <code>tool_call_id</code>.</li>
 <li><code>on_handoff</code>: when control moves from one agent to another.</li>
