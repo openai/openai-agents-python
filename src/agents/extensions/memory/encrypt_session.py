@@ -54,7 +54,6 @@ from ...memory.session import (
     _get_session_wrapper,
 )
 from ...memory.session_settings import SessionSettings, resolve_session_limit
-from ...memory.sqlite_session import SQLiteSession
 from ...run_context import RunContextWrapper
 
 
@@ -452,9 +451,14 @@ class EncryptedSession(SessionABC):
     ) -> TResponseInputItem | None:
         """Remove the latest readable item, skipping expired or non-envelope items.
 
-        With native ``SQLiteSession`` pops, authentication runs inside the SQLite
-        transaction. An ``InvalidToken`` failure leaves the unauthenticated item's
+        Native pops on ``SQLiteSession``, ``AsyncSQLiteSession``, ``AdvancedSQLiteSession``,
+        ``SQLAlchemySession``, and ``RedisSession`` authenticate each encrypted item
+        atomically with removal. An ``InvalidToken`` failure leaves that item's
         ciphertext and position unchanged, including when its TTL has expired.
+
+        Pooled Redis clients use ``WATCH``, ``LINDEX`` and ``LTRIM`` in a transaction.
+        Redis Cluster and dedicated single-connection clients require permission
+        to run a single-key ``EVAL`` using ``LINDEX`` and ``RPOP``.
 
         Other backends, wrappers, and subclasses overriding ``pop_item`` retain
         their existing delegation behavior. They do not provide this atomic
@@ -469,12 +473,15 @@ class EncryptedSession(SessionABC):
                 # Verify without TTL so authenticated expired items still drain.
                 self.cipher.extract_timestamp(_token_bytes(item["payload"]))
 
+        # Only the marked implementation can validate its own claim. Preserve custom pops.
+        native_pop = getattr(type(underlying), "_validatable_pop", None)
+        validated_pop = None
+        if native_pop is not None and type(underlying).pop_item is native_pop:
+            validated_pop = getattr(underlying, "_pop_item_with_validation", None)
+
         while True:
-            if (
-                isinstance(underlying, SQLiteSession)
-                and type(underlying).pop_item is SQLiteSession.pop_item
-            ):
-                enc = await underlying._pop_item_with_validation(authenticate)
+            if validated_pop is not None:
+                enc = await validated_pop(authenticate)
             else:
                 enc = await _call_session_method(underlying.pop_item, wrapper=wrapper)
             if not enc:

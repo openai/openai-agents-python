@@ -453,48 +453,41 @@ class AsyncSQLiteSession(SessionABC):
             The most recent item if it exists, None if the session is empty
         """
 
+        return await self._pop_item_with_validation()
+
+    _validatable_pop = pop_item
+
+    async def _pop_item_with_validation(
+        self, validate: Callable[[TResponseInputItem], None] | None = None
+    ) -> TResponseInputItem | None:
         async with self._write_connection() as conn:
-            cursor = await conn.execute(
-                f"""
-                DELETE FROM {self.messages_table}
-                WHERE id = (
-                    SELECT id FROM {self.messages_table}
-                    WHERE session_id = ?
-                    ORDER BY id DESC
-                    LIMIT 1
-                )
-                RETURNING message_data
-                """,
-                (self.session_id,),
-            )
-
-            result = await cursor.fetchone()
-            await cursor.close()
-            await _await_mutation(conn.commit())
-
-            while result:
-                message_data = result[0]
-                try:
-                    return cast(TResponseInputItem, json.loads(message_data))
-                except (json.JSONDecodeError, TypeError):
-                    cursor = await conn.execute(
-                        f"""
-                        DELETE FROM {self.messages_table}
-                        WHERE id = (
-                            SELECT id FROM {self.messages_table}
-                            WHERE session_id = ?
-                            ORDER BY id DESC
-                            LIMIT 1
-                        )
-                        RETURNING message_data
-                        """,
-                        (self.session_id,),
+            while True:
+                async with conn.execute(
+                    f"""
+                    DELETE FROM {self.messages_table}
+                    WHERE id = (
+                        SELECT id FROM {self.messages_table}
+                        WHERE session_id = ?
+                        ORDER BY id DESC
+                        LIMIT 1
                     )
+                    RETURNING message_data
+                    """,
+                    (self.session_id,),
+                ) as cursor:
                     result = await cursor.fetchone()
-                    await cursor.close()
+                if result is None:
                     await _await_mutation(conn.commit())
-
-        return None
+                    return None
+                try:
+                    item = cast(TResponseInputItem, json.loads(result[0]))
+                except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                    await _await_mutation(conn.commit())
+                    continue
+                if validate is not None:
+                    validate(item)
+                await _await_mutation(conn.commit())
+                return item
 
     async def clear_session(self) -> None:
         """Clear all items for this session."""

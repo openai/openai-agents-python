@@ -477,6 +477,8 @@ class SQLiteSession(SessionABC):
         """
         return await self._pop_item_with_validation()
 
+    _validatable_pop = pop_item
+
     async def _pop_item_with_validation(
         self, validate: Callable[[TResponseInputItem], None] | None = None
     ) -> TResponseInputItem | None:
