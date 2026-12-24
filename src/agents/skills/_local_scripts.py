@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import signal
 import sys
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -16,6 +18,7 @@ from .script_runtime import ScriptRuntime
 from .skill import Skill
 
 _MAX_OUTPUT = 64 * 1024
+_TIMEOUT_SECONDS = 30
 
 
 def local_runtime() -> ScriptRuntime:
@@ -44,36 +47,67 @@ async def _run(skill: Skill, path: str, args: list[str], check_access: Callable[
             return "Node.js is required to run this script."
         command = [await asyncio.to_thread(os.path.abspath, node)]
 
+    env: dict[str, str] = {}
+    if os.name == "nt":
+        # Windows needs SystemRoot to load side-by-side assemblies.
+        env["SystemRoot"] = os.environ["SystemRoot"]
+        launcher = Path(__file__).with_name("_windows_script.py")
+        command = [sys.executable, "-I", "-S", str(launcher), *command]
+
     with TemporaryDirectory() as directory:
         root = Path(directory)
         await run_to_completion(asyncio.to_thread(_stage, skill, root))
-        check_access()
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            path,
-            *args,
-            cwd=root,
-            env={},
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        process: asyncio.subprocess.Process | None = None
+
+        async def start() -> None:
+            nonlocal process
+            check_access()
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                path,
+                *args,
+                cwd=root,
+                env=env,
+                start_new_session=os.name != "nt",
+                stdin=asyncio.subprocess.PIPE if os.name == "nt" else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+
         try:
-            return await asyncio.wait_for(_output(process), timeout=30)
+            # Cancellation during launch must still leave us a handle to the process tree.
+            await run_to_completion(start())
+            assert process is not None
+            return await asyncio.wait_for(_output(process), timeout=_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             return "Skill script timed out."
         finally:
-            if process.returncode is None:
+            if process is not None:
                 await run_to_completion(_stop(process))
 
 
 async def _stop(process: asyncio.subprocess.Process) -> None:
+    if os.name == "nt":
+        # Closing the control pipe tells the launcher to terminate its entire job.
+        if process.stdin is not None:
+            process.stdin.close()
+    else:
+        # A helper can retain stdout even after the group leader has exited.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+
+    # Discard unread output without waiting for inherited writers to close.
+    # Process has no public API to close the read end of a pipe.
+    transport: asyncio.SubprocessTransport | None = getattr(process, "_transport", None)
+    if transport is not None and (pipe := transport.get_pipe_transport(1)):
+        pipe.close()
     try:
-        process.kill()
-    except ProcessLookupError:
-        # The child can exit after the returncode check. We still need to drain its output.
-        pass
-    await process.communicate()
+        await asyncio.wait_for(process.wait(), timeout=2)
+    except asyncio.TimeoutError:
+        with suppress(ProcessLookupError):
+            process.kill()
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=2)
 
 
 async def _output(process: asyncio.subprocess.Process) -> str:

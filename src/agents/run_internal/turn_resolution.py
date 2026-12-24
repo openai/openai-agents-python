@@ -1211,6 +1211,14 @@ async def execute_tools_and_side_effects(
     if processed_response.has_tools_or_approvals_to_run():
         validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
     _check_selected_handoff(processed_response.handoffs, run_config)
+    # A read earlier in this batch must not make an ineligible call eligible for approval.
+    if processed_response.functions and (skills := public_agent._skill_plan.skills):
+        for run in processed_response.functions:
+            if run.function_tool is skills.script_tool:
+                call_id = run.tool_call.call_id
+                skills.bind_script_selection(
+                    call_id, processed_response.skill_script_selections.get(call_id)
+                )
     plan = _build_plan_for_fresh_turn(
         processed_response=processed_response,
         agent=public_agent,
@@ -2999,8 +3007,8 @@ async def resolve_interrupted_turn(
                 and approval_record is not None
                 and approval_status is True
             ):
-                skill_binding.bind_approved_script(
-                    call_id, processed_response.skill_script_selections.get(call_id)
+                skill_binding.bind_script_selection(
+                    call_id, processed_response.skill_script_selections.get(call_id), approved=True
                 )
             reconciled_functions.append(_rebind_function_run(stale_function, current_function))
             continue

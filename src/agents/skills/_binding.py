@@ -54,9 +54,16 @@ class SkillBinding:
                     return script.selection_pin if script.is_selected() else None
         return None
 
-    def bind_approved_script(self, call_id: str, selection: str | None) -> None:
-        # A generic validation interruption can be approved without a prior selection.
-        current_selections().calls[call_id] = selection
+    def bind_script_selection(
+        self, call_id: str, selection: str | None, *, approved: bool = False
+    ) -> None:
+        calls = current_selections().calls
+        if approved or selection is None:
+            # An approval cannot grant a selection missing from the original response.
+            calls[call_id] = selection
+        else:
+            # Fresh eligible calls still recheck live access across awaits.
+            calls.pop(call_id, None)
 
     def record(self, status: str, *, size: int | None = None) -> None:
         if self.diagnostics:

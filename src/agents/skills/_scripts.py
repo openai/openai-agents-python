@@ -120,9 +120,12 @@ def bind_script_tool(
         env = registry.get(name) if isinstance(name, str) else None
         if env is None or not env.runtime.needs_approval or params.get("path") not in env.paths:
             return False
+        calls = current_selections().calls
+        if call_id in calls:
+            return calls[call_id] == env.selection_pin
         if not env.is_selected():
             # A concurrent read must not turn this skipped approval into an executable call.
-            current_selections().calls[call_id] = None
+            calls[call_id] = None
             return False
         return True
 
