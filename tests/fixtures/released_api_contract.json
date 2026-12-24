@@ -1,6 +1,6 @@
 {
-  "baseline": "v0.29.0",
-  "baseline_commit": "b9c9ed11ca0ba20bc47af71205c7764b557597fd",
+  "baseline": "v0.30.0",
+  "baseline_commit": "1112007260b106650c3a81f8ccbe778e2a7a23ab",
   "callables": {
     "Agent": {
       "dataclass_fields": [
@@ -4643,6 +4643,11 @@
           "execution_kind": "sync",
           "parameters": []
         },
+        "get_live_input_mode": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
         "get_response": {
           "binding": "instance",
           "execution_kind": "coroutine",
@@ -4807,6 +4812,37 @@
               "name": "prompt"
             }
           ]
+        },
+        "with_turn_decision": {
+          "binding": "static",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "event"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "end_turn"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "checkpoint_reason"
+            }
+          ]
         }
       },
       "parameters": []
@@ -4904,6 +4940,24 @@
           },
           "init": true,
           "name": "raw_usage"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "init": true,
+          "name": "checkpoint_reason"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "init": true,
+          "name": "end_turn"
         }
       ],
       "kind": "class",
@@ -4953,6 +5007,24 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "raw_usage"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "checkpoint_reason"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "end_turn"
         }
       ]
     },
@@ -6218,6 +6290,11 @@
           "execution_kind": "sync",
           "parameters": []
         },
+        "get_live_input_mode": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
         "get_response": {
           "binding": "instance",
           "execution_kind": "coroutine",
@@ -6392,6 +6469,37 @@
               },
               "kind": "POSITIONAL_OR_KEYWORD",
               "name": "prompt"
+            }
+          ]
+        },
+        "with_turn_decision": {
+          "binding": "static",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "event"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "end_turn"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "checkpoint_reason"
             }
           ]
         }
@@ -6874,6 +6982,11 @@
           "execution_kind": "sync",
           "parameters": []
         },
+        "get_live_input_mode": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
         "get_response": {
           "binding": "instance",
           "execution_kind": "coroutine",
@@ -6969,6 +7082,11 @@
             }
           ]
         },
+        "persistent_reasoning_update": {
+          "binding": "static",
+          "execution_kind": "sync",
+          "parameters": []
+        },
         "stream_response": {
           "binding": "instance",
           "execution_kind": "async_generator",
@@ -7048,6 +7166,37 @@
               },
               "kind": "POSITIONAL_OR_KEYWORD",
               "name": "prompt"
+            }
+          ]
+        },
+        "with_turn_decision": {
+          "binding": "static",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "event"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "end_turn"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "checkpoint_reason"
             }
           ]
         }
@@ -7092,6 +7241,11 @@
           "execution_kind": "sync",
           "parameters": []
         },
+        "get_live_input_mode": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
         "get_response": {
           "binding": "instance",
           "execution_kind": "coroutine",
@@ -7187,6 +7341,11 @@
             }
           ]
         },
+        "persistent_reasoning_update": {
+          "binding": "static",
+          "execution_kind": "sync",
+          "parameters": []
+        },
         "stream_response": {
           "binding": "instance",
           "execution_kind": "async_generator",
@@ -7266,6 +7425,37 @@
               },
               "kind": "POSITIONAL_OR_KEYWORD",
               "name": "prompt"
+            }
+          ]
+        },
+        "with_turn_decision": {
+          "binding": "static",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "event"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "end_turn"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "checkpoint_reason"
             }
           ]
         }
@@ -7525,6 +7715,71 @@
       "kind": "class",
       "members": {},
       "parameters": []
+    },
+    "ProviderItem": {
+      "dataclass_fields": [
+        {
+          "default": {
+            "kind": "required"
+          },
+          "init": true,
+          "name": "agent"
+        },
+        {
+          "default": {
+            "kind": "required"
+          },
+          "init": true,
+          "name": "raw_item"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.str",
+            "value": "provider_item"
+          },
+          "init": true,
+          "name": "type"
+        }
+      ],
+      "kind": "class",
+      "members": {
+        "release_agent": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
+        "to_input_item": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        }
+      },
+      "parameters": [
+        {
+          "default": {
+            "kind": "required"
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "agent"
+        },
+        {
+          "default": {
+            "kind": "required"
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "raw_item"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.str",
+            "value": "provider_item"
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "type"
+        }
+      ]
     },
     "RawResponsesStreamEvent": {
       "dataclass_fields": [
@@ -8208,6 +8463,24 @@
           },
           "init": true,
           "name": "run_handoff_input_guardrails"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "init": true,
+          "name": "input_guardrail_input_format"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "init": true,
+          "name": "input_queue"
         }
       ],
       "kind": "class",
@@ -8442,6 +8715,24 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "run_handoff_input_guardrails"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "input_guardrail_input_format"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "input_queue"
         }
       ]
     },
@@ -9017,6 +9308,44 @@
         }
       ]
     },
+    "RunInputQueue": {
+      "dataclass_fields": [],
+      "kind": "class",
+      "members": {
+        "add_input": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "text"
+            }
+          ]
+        },
+        "steer": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "text"
+            }
+          ]
+        },
+        "take_pending_input": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        }
+      },
+      "parameters": []
+    },
     "RunItemStreamEvent": {
       "dataclass_fields": [
         {
@@ -9377,6 +9706,15 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "interruptions"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "KEYWORD_ONLY",
+          "name": "_checkpoint_reason"
         }
       ]
     },
@@ -9889,6 +10227,15 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "_run_impl_task"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "KEYWORD_ONLY",
+          "name": "_checkpoint_reason"
         }
       ]
     },
@@ -13109,6 +13456,19 @@
           "execution_kind": "sync",
           "parameters": []
         },
+        "on_agent_run_start": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "span"
+            }
+          ]
+        },
         "on_function_tool_call_id": {
           "binding": "instance",
           "execution_kind": "sync",
@@ -13126,6 +13486,52 @@
               },
               "kind": "POSITIONAL_OR_KEYWORD",
               "name": "call_id"
+            }
+          ]
+        },
+        "on_local_tool_start": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "span"
+            }
+          ]
+        },
+        "on_model_call_end": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "span"
+            },
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "usage"
+            }
+          ]
+        },
+        "on_model_call_start": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "span"
             }
           ]
         },
@@ -23811,6 +24217,44 @@
         }
       ]
     },
+    "agents.run.RunInputQueue": {
+      "dataclass_fields": [],
+      "kind": "class",
+      "members": {
+        "add_input": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "text"
+            }
+          ]
+        },
+        "steer": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "text"
+            }
+          ]
+        },
+        "take_pending_input": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        }
+      },
+      "parameters": []
+    },
     "agents.run_config.OutputGuardrailBlockedMessageArgs": {
       "dataclass_fields": [
         {
@@ -23874,6 +24318,44 @@
           "name": "run_context"
         }
       ]
+    },
+    "agents.run_config.RunInputQueue": {
+      "dataclass_fields": [],
+      "kind": "class",
+      "members": {
+        "add_input": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "text"
+            }
+          ]
+        },
+        "steer": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "text"
+            }
+          ]
+        },
+        "take_pending_input": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        }
+      },
+      "parameters": []
     },
     "agents.sandbox.Capability": {
       "dataclass_fields": [],
@@ -36568,6 +37050,24 @@
           },
           "init": true,
           "name": "retry_advice"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "init": true,
+          "name": "checkpoint_reason"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "init": true,
+          "name": "end_turn"
         }
       ],
       "kind": "class",
@@ -36725,6 +37225,24 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "retry_advice"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "checkpoint_reason"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "end_turn"
         }
       ]
     },
@@ -36861,6 +37379,11 @@
           ]
         },
         "get_default_model_settings": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
+        "get_live_input_mode": {
           "binding": "instance",
           "execution_kind": "sync",
           "parameters": []
@@ -37040,6 +37563,37 @@
               },
               "kind": "KEYWORD_ONLY",
               "name": "prompt"
+            }
+          ]
+        },
+        "with_turn_decision": {
+          "binding": "static",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "event"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "end_turn"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "checkpoint_reason"
             }
           ]
         }
@@ -38138,6 +38692,24 @@
           },
           "init": true,
           "name": "retry_advice"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "init": true,
+          "name": "checkpoint_reason"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "init": true,
+          "name": "end_turn"
         }
       ],
       "kind": "class",
@@ -38295,6 +38867,24 @@
           },
           "kind": "POSITIONAL_OR_KEYWORD",
           "name": "retry_advice"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "checkpoint_reason"
+        },
+        {
+          "default": {
+            "kind": "literal",
+            "type": "builtins.NoneType",
+            "value": null
+          },
+          "kind": "POSITIONAL_OR_KEYWORD",
+          "name": "end_turn"
         }
       ]
     },
@@ -38339,6 +38929,11 @@
           ]
         },
         "get_default_model_settings": {
+          "binding": "instance",
+          "execution_kind": "sync",
+          "parameters": []
+        },
+        "get_live_input_mode": {
           "binding": "instance",
           "execution_kind": "sync",
           "parameters": []
@@ -38518,6 +39113,37 @@
               },
               "kind": "KEYWORD_ONLY",
               "name": "prompt"
+            }
+          ]
+        },
+        "with_turn_decision": {
+          "binding": "static",
+          "execution_kind": "sync",
+          "parameters": [
+            {
+              "default": {
+                "kind": "required"
+              },
+              "kind": "POSITIONAL_OR_KEYWORD",
+              "name": "event"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "end_turn"
+            },
+            {
+              "default": {
+                "kind": "literal",
+                "type": "builtins.NoneType",
+                "value": null
+              },
+              "kind": "KEYWORD_ONLY",
+              "name": "checkpoint_reason"
             }
           ]
         }
@@ -44999,7 +45625,8 @@
       "names": [
         "agent_tool_invocation",
         "last_agent",
-        "last_response_id"
+        "last_response_id",
+        "checkpoint_reason"
       ]
     },
     {
@@ -45008,7 +45635,8 @@
       "names": [
         "agent_tool_invocation",
         "last_agent",
-        "last_response_id"
+        "last_response_id",
+        "checkpoint_reason"
       ]
     },
     {
@@ -45019,14 +45647,17 @@
         "last_agent",
         "last_response_id",
         "run_loop_exception",
-        "failure_stage"
+        "failure_stage",
+        "checkpoint_reason"
       ]
     },
     {
       "class_name": "RunState",
       "module": "agents.run_state",
       "names": [
-        "pending_input"
+        "pending_input",
+        "checkpoint_reason",
+        "has_remaining_turns"
       ]
     },
     {
@@ -45138,6 +45769,13 @@
       "module": "agents.voice.models.openai_model_provider",
       "names": [
         "agent_registration"
+      ]
+    },
+    {
+      "class_name": "RunInputQueue",
+      "module": "agents.run_config",
+      "names": [
+        "pending_input"
       ]
     }
   ],
@@ -45325,6 +45963,16 @@
         {
           "annotation": "ModelRetryAdvice | None",
           "name": "retry_advice",
+          "required": false
+        },
+        {
+          "annotation": "str | None",
+          "name": "checkpoint_reason",
+          "required": false
+        },
+        {
+          "annotation": "bool | None",
+          "name": "end_turn",
           "required": false
         }
       ],
@@ -45801,6 +46449,7 @@
         "AgentRunner",
         "Runner",
         "RunConfig",
+        "RunInputQueue",
         "RunOptions",
         "RunState",
         "RunContextWrapper",
@@ -45833,6 +46482,7 @@
         "OutputGuardrailBlockedMessageFormatter",
         "ReasoningItemIdPolicy",
         "RunConfig",
+        "RunInputQueue",
         "RunOptions",
         "SandboxArchiveLimits",
         "SandboxConcurrencyLimits",
@@ -46439,7 +47089,9 @@
     "WebSearchToolImageSettings",
     "ImageGenerationToolConfig",
     "get_trace_processors",
-    "remove_trace_processor"
+    "remove_trace_processor",
+    "ProviderItem",
+    "RunInputQueue"
   ],
   "submodule_export_exclusions": [
     "agents.sandbox.sandboxes"
