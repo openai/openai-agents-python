@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import warnings
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -223,6 +224,7 @@ from .tracing import (
 )
 from .tracing.config import include_task_and_turn_spans
 from .tracing.context import TraceCtxManager, create_trace_for_run
+from .tracing.provider import _reset_runner_agent_span, _start_runner_agent_span
 from .tracing.span_data import AgentSpanData, TaskSpanData
 from .util import _error_tracing
 from .util._asyncio_tasks import _consume_future_exception
@@ -1162,6 +1164,7 @@ class AgentRunner:
                 )
 
                 current_span: Span[AgentSpanData] | None = None
+                runner_span_token: contextvars.Token[Any] | None = None
                 if (
                     is_resumed_state
                     and run_state is not None
@@ -1366,6 +1369,9 @@ class AgentRunner:
                             output_type=output_type_name,
                         )
                         current_span.start(mark_as_current=True)
+                        token = _start_runner_agent_span(current_span)
+                        if runner_span_token is None:
+                            runner_span_token = token
 
                     if run_state is not None and run_state._current_step is not None:
                         if isinstance(run_state._current_step, NextStepInterruption):
@@ -2862,6 +2868,7 @@ class AgentRunner:
                                     logger, "Failed to dispose computers after run", error
                                 )
                             finally:
+                                _reset_runner_agent_span(runner_span_token)
                                 if current_span is not None:
                                     current_span.finish(reset_current=True)
                                 if current_task_span is not None:

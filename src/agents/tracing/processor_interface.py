@@ -2,7 +2,8 @@ import abc
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from .span_data import FunctionSpanData
+    from ..usage import Usage
+    from .span_data import AgentSpanData, FunctionSpanData
     from .spans import Span
     from .traces import Trace
 
@@ -104,6 +105,45 @@ class TracingProcessor(abc.ABC):
         Match by span. A guardrail or approval can stop the tool from running.
         After approval, a new span can have the same call ID. This callback
         excludes manual spans, other kinds of tools and runs with tracing disabled.
+        """
+        return None
+
+    def on_agent_run_start(self, span: "Span[AgentSpanData]") -> None:
+        """Receive the agent span when the runner starts it, before the agent does any work.
+
+        Override this method on a `TracingProcessor` subclass to opt in. Use it to
+        set up per-agent counters, so an agent that makes no calls reports zero.
+        On resume it fires before approved tools run, even when `on_agent_start`
+        hooks do not. It excludes manual `agent_span()` calls and runs with tracing
+        disabled.
+        """
+        return None
+
+    def on_model_call_start(self, span: "Span[AgentSpanData]") -> None:
+        """Receive the runner's agent span just before it calls the model.
+
+        The runner calls this once for a logical model call, even if it retries.
+        A failed start hook does not count. The callback carries no prompt or instructions.
+        """
+        return None
+
+    def on_model_call_end(self, span: "Span[AgentSpanData]", usage: "Usage") -> None:
+        """Receive the runner's agent span when it records usage for a model call.
+
+        Each processor receives its own copy of the SDK counters, including any
+        per-request counts across retries. This includes usage reported on failure.
+        A failed call without recorded usage has no end callback. The callback
+        carries no model output.
+        """
+        return None
+
+    def on_local_tool_start(self, span: "Span[AgentSpanData]") -> None:
+        """Receive the agent span after the local tool's start hooks succeed.
+
+        This counts tool starts. Argument validation can still prevent the
+        function body from running. Local tools include function, computer,
+        shell, local shell, apply patch and custom tools. The callback carries no
+        tool object, arguments or results.
         """
         return None
 
