@@ -42,13 +42,13 @@ async def _run(skill: Skill, path: str, args: list[str], check_access: Callable[
     if path.endswith(".py"):
         command = [sys.executable, "-E", "-s", "-B"]
     else:
-        node = shutil.which("node.exe" if os.name == "nt" else "node")
+        node = shutil.which("node.exe" if sys.platform == "win32" else "node")
         if not node:
             return "Node.js is required to run this script."
         command = [await asyncio.to_thread(os.path.abspath, node)]
 
     env: dict[str, str] = {}
-    if os.name == "nt":
+    if sys.platform == "win32":
         # Windows needs SystemRoot to load side-by-side assemblies.
         env["SystemRoot"] = os.environ["SystemRoot"]
         launcher = Path(__file__).with_name("_windows_script.py")
@@ -68,8 +68,10 @@ async def _run(skill: Skill, path: str, args: list[str], check_access: Callable[
                 *args,
                 cwd=root,
                 env=env,
-                start_new_session=os.name != "nt",
-                stdin=asyncio.subprocess.PIPE if os.name == "nt" else asyncio.subprocess.DEVNULL,
+                start_new_session=sys.platform != "win32",
+                stdin=asyncio.subprocess.PIPE
+                if sys.platform == "win32"
+                else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -87,7 +89,7 @@ async def _run(skill: Skill, path: str, args: list[str], check_access: Callable[
 
 
 async def _stop(process: asyncio.subprocess.Process) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         # Closing the control pipe tells the launcher to terminate its entire job.
         if process.stdin is not None:
             process.stdin.close()

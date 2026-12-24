@@ -104,7 +104,6 @@ async def test_snapshots_have_one_catalog_and_no_implicit_tools(tmp_path: Path) 
         "../x",
         "/absolute",
         "D:/a",
-        "dir\\file",
         "./x",
         "x//y",
         "skill.md",
@@ -115,6 +114,13 @@ async def test_snapshots_have_one_catalog_and_no_implicit_tools(tmp_path: Path) 
 def test_unsafe_package_path(extra: str) -> None:
     with pytest.raises(UserError):
         Skill.from_zip(bundle({"SKILL.md": BODY, extra: "x"}))
+
+
+def test_zip_rejects_backslash_in_entry_name() -> None:
+    # Windows zipfile normalizes backslashes on write. Set the raw name in both ZIP headers.
+    data = bundle({"SKILL.md": BODY, "dir/file": "x"}).replace(b"dir/file", b"dir\\file")
+    with pytest.raises(UserError):
+        Skill.from_zip(data)
 
 
 def test_zip_paths_load_the_same_snapshot_as_bytes(tmp_path: Path) -> None:
@@ -797,7 +803,7 @@ async def test_manual_imports_and_package_roots(tmp_path: Path) -> None:
     directory = tmp_path / "status"
     directory.mkdir()
     path = directory / "SKILL.md"
-    path.write_text(BODY)
+    path.write_bytes(BODY.encode("utf-8"))
     data = bundle({"SKILL.md": BODY})
     package = bundle(FILES)
 

@@ -5,7 +5,6 @@ import importlib
 import json
 import os
 import sys
-from collections.abc import Iterator
 from types import MappingProxyType
 from typing import Any
 
@@ -36,22 +35,6 @@ print(json.dumps({"type": "turn.completed", "usage": {
     "input_tokens": 2, "cached_input_tokens": 0, "output_tokens": 3,
 }}))
 """
-
-
-@pytest.fixture
-def subprocess_loop() -> Iterator[asyncio.AbstractEventLoop]:
-    # Modal installs a selector policy on Windows, which cannot start subprocesses.
-    loop: asyncio.AbstractEventLoop
-    if sys.platform == "win32":
-        loop = asyncio.ProactorEventLoop()
-    else:
-        loop = asyncio.new_event_loop()
-    try:
-        yield loop
-    finally:
-        loop.run_until_complete(loop.shutdown_asyncgens())
-        loop.run_until_complete(loop.shutdown_default_executor())
-        loop.close()
 
 
 @pytest.fixture
