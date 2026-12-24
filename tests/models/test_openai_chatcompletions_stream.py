@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import httpx2
 import pytest
@@ -4529,71 +4529,84 @@ async def test_stream_span_is_recorded_for_a_consumer_that_stops_at_the_terminal
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-async def test_streamed_span_preserves_usage_on_length_truncation(monkeypatch) -> None:
-    """A stream terminated by finish_reason == "length" with no output raises
-    ModelBehaviorError, but the request and reported token usage must still be
-    preserved on the generation span before the error surfaces."""
-
-    def _length_stream_patch():
-        chunk = ChatCompletionChunk(
-            id="chunk-id",
-            created=1,
-            model="fake",
-            object="chat.completion.chunk",
-            choices=[Choice(index=0, delta=ChoiceDelta(), finish_reason="length")],
-            usage=CompletionUsage(
-                completion_tokens=0,
-                prompt_tokens=7,
-                total_tokens=7,
-                prompt_tokens_details=PromptTokensDetails(cached_tokens=2),
-            ),
+@pytest.mark.parametrize(
+    ("finish_reason", "reported_model", "tracing", "expected_model"),
+    [
+        pytest.param("length", "served-model", ModelTracing.ENABLED, "served-model", id="length"),
+        pytest.param(None, "served-model", ModelTracing.ENABLED, "served-model", id="early-eof"),
+        pytest.param("length", "  ", ModelTracing.ENABLED, "requested-alias", id="blank-model"),
+        pytest.param(None, "served-model", ModelTracing.ENABLED_WITHOUT_DATA, None, id="redacted"),
+    ],
+)
+async def test_streamed_span_preserves_model_and_usage_on_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+    finish_reason: Literal["length"] | None,
+    reported_model: str,
+    tracing: ModelTracing,
+    expected_model: str | None,
+) -> None:
+    # Stub only the provider so the adapter constructs the response from the request.
+    async def create(**kwargs: Any) -> AsyncIterator[ChatCompletionChunk]:
+        assert kwargs["model"] == "requested-alias"
+        role = _chunk_with(
+            [Choice(index=0, delta=ChoiceDelta(role="assistant"))], model=reported_model
         )
+        delta = ChoiceDelta(content="partial") if finish_reason is None else ChoiceDelta()
+        terminal = _chunk_with(
+            [Choice(index=0, delta=delta, finish_reason=finish_reason)],
+            model="later-model" if finish_reason is None else "",
+        )
+        usage = CompletionUsage(
+            completion_tokens=0,
+            prompt_tokens=7,
+            total_tokens=7,
+            prompt_tokens_details=PromptTokensDetails(cached_tokens=2),
+        )
+        return _completion_stream(role, terminal, _chunk_with([], usage, model=""))
 
-        async def fake_stream() -> AsyncIterator[ChatCompletionChunk]:
-            yield chunk
-
-        async def patched_fetch_response(self, *args, **kwargs):
-            resp = Response(
-                id="resp-id",
-                created_at=0,
-                model="fake-model",
-                object="response",
-                output=[],
-                tool_choice="none",
-                tools=[],
-                parallel_tool_calls=False,
-            )
-            return resp, fake_stream()
-
-        return patched_fetch_response
-
-    monkeypatch.setattr(OpenAIChatCompletionsModel, "_fetch_response", _length_stream_patch())
-    model = OpenAIProvider(use_responses=False).get_model("gpt-4")
-
-    with trace(workflow_name="stream-length-truncation"):
-        with pytest.raises(ModelBehaviorError, match="finish_reason='length'"):
-            async for _ in model.stream_response(
+    created = []
+    error = (
+        "before receiving a finish_reason" if finish_reason is None else "finish_reason='length'"
+    )
+    async with AsyncOpenAI(api_key="synthetic", base_url="https://api.openai.com/v1") as client:
+        monkeypatch.setattr(client.chat.completions, "create", create)
+        model = OpenAIChatCompletionsModel(
+            "requested-alias", client, buffer_streamed_tool_calls=True
+        )
+        with (
+            trace(workflow_name="stream-truncation"),
+            pytest.raises(ModelBehaviorError, match=error),
+        ):
+            async for event in model.stream_response(
                 system_instructions=None,
                 input="",
                 model_settings=ModelSettings(),
                 tools=[],
                 output_schema=None,
                 handoffs=[],
-                tracing=ModelTracing.ENABLED,
-                previous_response_id=None,
-                conversation_id=None,
-                prompt=None,
+                tracing=tracing,
             ):
-                pass
+                assert event.type != "response.completed"
+                if event.type == "response.created":
+                    created.append(event.response)
 
+    assert [response.model for response in created] == ["requested-alias"]
     generation = next(s for s in fetch_ordered_spans() if s.span_data.type == "generation")
     exported_span = generation.export()
     assert exported_span is not None
     assert exported_span["error"] is not None
+    assert generation.span_data.model == "requested-alias"
     assert generation.span_data.usage is not None
     assert generation.span_data.usage["requests"] == 1
     assert generation.span_data.usage["input_tokens"] == 7
     assert generation.span_data.usage["total_tokens"] == 7
+    assert generation.span_data.usage["input_tokens_details"]["cached_tokens"] == 2
+    if expected_model is None:
+        assert generation.span_data.output is None
+        assert reported_model not in str(exported_span)
+    else:
+        assert generation.span_data.output is not None
+        assert generation.span_data.output[0]["model"] == expected_model
 
 
 @pytest.mark.allow_call_model_methods
