@@ -268,11 +268,18 @@ async def test_compaction_waits_for_acknowledged_append(
 
 
 @pytest.mark.parametrize(
-    "budget", [None, 3, 2], ids=["fresh-rollback", "fresh-preflight", "overflow"]
+    ("budget", "stale_reads"),
+    [
+        pytest.param(None, [True, True], id="both-reads-stale"),
+        pytest.param(None, [True, False], id="fresh-rollback"),
+        pytest.param(3, [False, True], id="fresh-preflight"),
+        pytest.param(2, [True, True], id="overflow"),
+    ],
 )
 async def test_compaction_rechecks_the_original_window_before_replacing_history(
     fake_dapr_client: FakeDaprClient,
     budget: int | None,
+    stale_reads: list[bool],
 ) -> None:
     backend = DaprSession(
         session_id="recovering-read",
@@ -300,9 +307,9 @@ async def test_compaction_rechecks_the_original_window_before_replacing_history(
     assert decide.call_args.args[0]["session_items"] == [second]
     await session.add_items([first])
 
-    # Either the budget check or the rollback read sees B. The decision read predates it.
+    # The replica can return the first A on both reads, even on the first attempt.
     get_state = fake_dapr_client.get_state
-    lagging = iter({None: [True, False], 3: [False, True, True], 2: [True, True, False]}[budget])
+    lagging = iter(stale_reads)
 
     async def read_state(**kwargs: Any) -> Mock:
         if next(lagging, False):
@@ -310,19 +317,11 @@ async def test_compaction_rechecks_the_original_window_before_replacing_history(
         return await get_state(**kwargs)
 
     with patch.object(fake_dapr_client, "get_state", side_effect=read_state):
-        if budget == 2:
-            with pytest.raises(ValueError, match="max_rollback_items"):
-                await session.run_compaction({"force": True})
-        else:
-            await session.run_compaction({"force": True})
+        await session.run_compaction({"force": True})
     assert await session.get_items(limit=3) == [first, second, first]
-    if budget != 3:
-        client.responses.compact.assert_awaited_once_with(model=session.model, input=[first])
-    else:
-        client.responses.compact.assert_not_awaited()
+    client.responses.compact.assert_not_awaited()
 
-    client.responses.compact.reset_mock()
-    # A lagging replica cannot narrow the window again after a read has revealed B.
+    # A retry must also wait for the replica to catch up.
     lagging = iter([True, True, True])
     with patch.object(fake_dapr_client, "get_state", side_effect=read_state):
         await session.run_compaction({"force": True})
@@ -367,7 +366,7 @@ async def test_compaction_preserves_expected_prefix_across_another_append(
     await session.add_items([first])
     with patch.object(fake_dapr_client, "get_state", return_value=short):
         await session.run_compaction()
-    assert decide.call_args.args[0]["session_items"] == [first]
+    assert decide.call_count == 1
     await session.add_items([third])
 
     # An old aggregate ends in A, C but has X where the known prefix requires B.

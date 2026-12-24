@@ -1105,6 +1105,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 if not window.matches(observed):
                     return None
                 if not window.use_default_limit and len(items) < len(window.expected):
+                    if len(items) < getattr(self.underlying_session, "_saved_message_count", 0):
+                        return None
                     # Treat a shorter suffix as provisional until the replacement read.
                     self._compaction_window = _PendingCompactionWindow(
                         window.expected, use_default_limit=False, observed_count=len(items)
