@@ -3320,8 +3320,10 @@ async def test_modal_snapshot_filesystem_rejects_escaping_mount_paths_before_exe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("executable", [False, True])
 async def test_modal_write_chunks_large_payload_before_draining(
     monkeypatch: pytest.MonkeyPatch,
+    executable: bool,
 ) -> None:
     modal_module, _create_calls, _registry_tags = _load_modal_module(monkeypatch)
 
@@ -3407,12 +3409,26 @@ async def test_modal_write_chunks_large_payload_before_draining(
     monkeypatch.setattr(session, "_call_modal", _fake_call_modal)
 
     payload = b"abcdefghijklm"
-    await session.write(Path("nested/file.bin"), io.BytesIO(payload))
-
-    assert sandbox.commands[-2:] == [
-        ("mkdir", "-p", "--", "/workspace/nested"),
-        ("sh", "-lc", "cat > /workspace/nested/file.bin"),
-    ]
+    if executable:
+        await session._write_with_execute_bits(
+            Path("nested/file.bin"),
+            io.BytesIO(payload),
+            execute_bits=0o100,
+            checksum="unused",
+            user="sandbox-user",
+        )
+        # The process receiving stdin must also own the write and permission change.
+        command = sandbox.commands[-1]
+        assert command[:6] == ("sudo", "-u", "sandbox-user", "--", "sh", "-c")
+        assert command[-2:] == ("/workspace/nested/file.bin", "u+x")
+        assert payload.decode() not in repr(sandbox.commands)
+        assert ".agents-upload-" not in repr(sandbox.commands)
+    else:
+        await session.write(Path("nested/file.bin"), io.BytesIO(payload))
+        assert sandbox.commands[-2:] == [
+            ("mkdir", "-p", "--", "/workspace/nested"),
+            ("sh", "-lc", "cat > /workspace/nested/file.bin"),
+        ]
     assert len(sandbox.processes) == 1
     assert sandbox.processes[0].stdin.chunks == [b"abcde", b"fghij", b"klm", b""]
     assert sandbox.processes[0].stdin.write_eof_calls == 1

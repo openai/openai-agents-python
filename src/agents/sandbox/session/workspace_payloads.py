@@ -7,6 +7,17 @@ from pathlib import Path
 from ..errors import WorkspaceWriteTypeError
 from .utils import _best_effort_stream_len, _is_decoding_stream
 
+# Verify head -c first so an unsupported option cannot silently truncate the destination.
+_LENGTH_FRAMED_STDIN_SCRIPT = (
+    'n=$1; shift; [ "$(printf ab | head -c 1 2>/dev/null)" = a ] || exit 98; '
+    'if [ "$n" != 0 ]; then head -c "$n"; fi | "$@"'
+)
+
+
+def frame_stdin_command(command: list[str], length: int) -> list[str]:
+    """Limit stdin by byte count when the transport cannot reliably signal EOF."""
+    return ["sh", "-c", _LENGTH_FRAMED_STDIN_SCRIPT, "sh", str(length), *command]
+
 
 @dataclass(frozen=True)
 class WritePayload:

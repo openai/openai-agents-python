@@ -76,6 +76,7 @@ from agents.sandbox.sandboxes.docker import (
 from agents.sandbox.session import SandboxSession
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_COMMAND
+from agents.sandbox.session.workspace_payloads import _LENGTH_FRAMED_STDIN_SCRIPT
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
 from agents.sandbox.types import ExecResult, Permissions
 from agents.testing import ScriptedModel
@@ -1082,6 +1083,31 @@ def _make_streaming_session(api: _RecordingStreamAPI) -> DockerSandboxSession:
 
 
 @pytest.mark.asyncio
+async def test_executable_write_streams_to_docker_without_creating_a_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Capture Docker's framed stdin and user rather than simulating a workspace upload.
+    api = _RecordingStreamAPI()
+    session = _make_streaming_session(api)
+    dest = Path("/workspace/scripts/run")
+    payload = b"#!/bin/sh\nexit 0\n"
+
+    async def validate(path: Path, *, for_write: bool = False) -> Path:
+        assert for_write and path == dest
+        return path
+
+    monkeypatch.setattr(session, "_validate_path_access", validate)
+    monkeypatch.setattr(session, "_coerce_exec_user", DockerSandboxSession._coerce_exec_user)
+    await session._write_with_execute_bits(
+        dest, io.BytesIO(payload), execute_bits=0o100, checksum="unused", user="sandbox-user"
+    )
+    (call,) = api.exec_create_calls
+    assert call["user"] == "sandbox-user"
+    assert cast(list[str], call["cmd"])[-2:] == ["/workspace/scripts/run", "u+x"]
+    assert bytes(api.sock.sent) == payload
+
+
+@pytest.mark.asyncio
 async def test_stream_into_exec_length_frames_stdin_payload() -> None:
     """The in-container command is wrapped in ``head -c <n>`` so it terminates on
     a byte count rather than a stdin half-close (which is unreliable over a TLS
@@ -1101,7 +1127,7 @@ async def test_stream_into_exec_length_frames_stdin_payload() -> None:
     assert framed == [
         "sh",
         "-c",
-        docker_sandbox._LENGTH_FRAMED_STDIN_SCRIPT,
+        _LENGTH_FRAMED_STDIN_SCRIPT,
         "sh",
         str(len(payload)),
         "tar",
@@ -1334,7 +1360,7 @@ async def test_stream_into_exec_frames_non_seekable_stream() -> None:
     )
 
     framed = cast("list[str]", api.exec_create_calls[0]["cmd"])
-    assert framed[:4] == ["sh", "-c", docker_sandbox._LENGTH_FRAMED_STDIN_SCRIPT, "sh"]
+    assert framed[:4] == ["sh", "-c", _LENGTH_FRAMED_STDIN_SCRIPT, "sh"]
     assert framed[4] == str(len(payload))
     assert bytes(api.sock.sent) == payload
 

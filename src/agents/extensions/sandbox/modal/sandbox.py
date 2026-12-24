@@ -60,7 +60,11 @@ from ....sandbox.session import (
     SandboxSessionState,
     snapshot_lifecycle,
 )
-from ....sandbox.session.base_sandbox_session import BaseSandboxSession
+from ....sandbox.session.base_sandbox_session import (
+    BaseSandboxSession,
+    _executable_command,
+    _wait_for_executable_write,
+)
 from ....sandbox.session.dependencies import Dependencies
 from ....sandbox.session.manager import Instrumentation
 from ....sandbox.session.mount_lifecycle import (
@@ -1323,6 +1327,33 @@ class ModalSandboxSession(BaseSandboxSession):
             )
 
         return io.BytesIO(out.stdout)
+
+    async def _write_with_execute_bits(
+        self,
+        path: Path,
+        data: io.IOBase,
+        *,
+        execute_bits: int,
+        checksum: str,
+        user: str | User | None = None,
+    ) -> None:
+        path = await self._validate_path_access(path, for_write=True)
+        command = self._prepare_exec_command(
+            *_executable_command(path, execute_bits), shell=False, user=user
+        )
+        payload = data.read()
+
+        async def install() -> int:
+            assert self._sandbox is not None
+            proc = await self._sandbox.exec.aio(*command, text=False, timeout=30)
+            try:
+                await _write_process_stdin(proc, payload)
+            finally:
+                # The remote timeout bounds the writer even if stdin fails before EOF.
+                exit_code = await proc.wait.aio()
+            return exit_code
+
+        await _wait_for_executable_write(path, asyncio.wait_for(install(), timeout=35))
 
     async def write(
         self,

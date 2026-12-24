@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -31,6 +32,7 @@ from agents.sandbox import (
 )
 from agents.sandbox.apply_patch import WorkspaceEditor
 from agents.sandbox.capabilities import Shell
+from agents.sandbox.entries import LocalDir
 from agents.sandbox.errors import (
     ApplyPatchDiffError,
     ExecNonZeroError,
@@ -113,6 +115,37 @@ async def test_unix_local_start_cancellation_waits_for_workspace_creation(
         release.set()
         await asyncio.gather(task, return_exceptions=True)
         await session.shutdown()
+
+
+@pytest.mark.requires_native_macos_sandbox
+@pytest.mark.asyncio
+async def test_local_dir_stages_executable_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    scripts = tmp_path / "skills/report/scripts"
+    scripts.mkdir(parents=True)
+    helper = scripts / "run.sh"
+    helper.write_bytes(b"#!/bin/sh\necho report-ok\n")
+    helper.chmod(0o755)
+    private = scripts / "private"
+    private.write_bytes(b"#!/bin/sh\n")
+    private.chmod(0o700)
+    notes = scripts / "notes"
+    notes.touch(mode=0o644)
+
+    root = tmp_path / "workspace"
+    manifest = Manifest(root=str(root), entries={".agents": LocalDir(src=Path("skills"))})
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    async with await client.create(manifest=manifest) as session:
+        result = await session.exec("./.agents/report/scripts/run.sh")
+        assert result.exit_code == 0
+        assert result.stdout == b"report-ok\n"
+        copied = root / ".agents/report/scripts"
+        ordinary = stat.S_IMODE((copied / "notes").stat().st_mode)
+        assert ordinary & 0o111 == 0
+        assert stat.S_IMODE((copied / "run.sh").stat().st_mode) == ordinary | 0o111
+        assert stat.S_IMODE((copied / "private").stat().st_mode) == ordinary | 0o100
 
 
 @pytest.mark.asyncio

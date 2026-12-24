@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import io
+import os
+import subprocess
+import sys
 import uuid
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import cast
 
 import pytest
 
+from agents.run_internal.run_cancellation import _run_with_cancellation
 from agents.sandbox import Manifest, SandboxPathGrant
 from agents.sandbox.capabilities import (
     LazySkillSource,
@@ -19,9 +24,16 @@ from agents.sandbox.entries import Dir, File, LocalDir
 from agents.sandbox.errors import (
     SkillsConfigError,
     WorkspaceArchiveReadError,
+    WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
 )
 from agents.sandbox.files import EntryKind, FileEntry
+from agents.sandbox.session import (
+    CallbackSink,
+    Instrumentation,
+    SandboxSessionEvent,
+    SandboxSessionFinishEvent,
+)
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.sandbox_session import SandboxSession
 from agents.sandbox.snapshot import NoopSnapshot
@@ -1545,6 +1557,263 @@ class TestSkillsLazyLoading:
             "skill_name": "dynamic-skill",
             "path": ".agents/dynamic-skill",
         }
+
+    @pytest.mark.skipif(os.name == "nt", reason="Requires POSIX source modes.")
+    @pytest.mark.asyncio
+    async def test_lazy_skill_requires_user_bound_executable_upload(self, tmp_path: Path) -> None:
+        root = tmp_path / "workspace"
+        source = tmp_path / "skills"
+        skill = source / "report"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# report\n", encoding="utf-8")
+        (skill / "SKILL.md").chmod(0o755)
+        scripts = skill / "scripts"
+        scripts.mkdir()
+        script = scripts / "run report"
+        script.write_bytes(b"#!/bin/sh\n")
+        script.chmod(0o751)
+
+        copied = root / ".agents/report"
+        existing = copied / "scripts" / script.name
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"old")
+        existing.chmod(0o600)
+
+        # Model a path-only upload backend that can install as its default account.
+        class Provider(_SkillsSession):
+            fail_once = True
+            fail_cleanup = False
+
+            async def _exec_internal(
+                self, *command: str | Path, timeout: float | None = None
+            ) -> ExecResult:
+                assert command[0] != "sudo"
+                if command[0] == "rm":
+                    Path(command[-1]).unlink(missing_ok=True)
+                    if self.fail_cleanup:
+                        return ExecResult(stdout=b"cleanup-out", stderr=b"cleanup-err", exit_code=2)
+                    return ExecResult(stdout=b"", stderr=b"", exit_code=0)
+                if command[0] != "sh":
+                    return await super()._exec_internal(*command, timeout=timeout)
+                if len(command) == 5:
+                    candidate = Path(command[-1])
+                    # Only the skill root permits creating new files as this user.
+                    if candidate.parent == existing.parent:
+                        return ExecResult(stdout=b"", stderr=b"", exit_code=73)
+                    assert candidate.parent == copied
+                    candidate.touch(mode=0o600, exist_ok=False)
+                    return ExecResult(stdout=b"", stderr=b"", exit_code=0)
+                dest, upload = Path(command[-4]), Path(command[-2])
+                assert dest.name == script.name
+                assert upload != dest
+                assert command[-3] == "ugo+x"
+                if self.fail_once:
+                    self.fail_once = False
+                    return ExecResult(stdout=b"private-out", stderr=b"private-err", exit_code=1)
+                dest.write_bytes(upload.read_bytes())
+                dest.chmod(dest.stat().st_mode | 0o111)
+                return ExecResult(stdout=b"", stderr=b"", exit_code=0)
+
+        session = Provider(_source_granted_manifest(root, source=source))
+        events: list[SandboxSessionEvent] = []
+        instrumentation = Instrumentation(
+            sinks=[CallbackSink(lambda event, _: events.append(event), mode="sync")]
+        )
+        capability = Skills(lazy_from=LocalDirLazySkillSource(source=LocalDir(src=source)))
+        capability.bind(SandboxSession(session, instrumentation=instrumentation))
+        capability.bind_run_as(User(name="sandbox-user"))
+
+        with pytest.raises(WorkspaceArchiveWriteError) as unsupported:
+            await capability.load_skill("report")
+        assert unsupported.value.context["reason"] == "unsupported_executable_write_as_user"
+        assert not session.write_users
+        assert list(copied.iterdir()) == [existing.parent]
+        assert existing.read_bytes() == b"old"
+
+        capability.bind_run_as(None)
+        with pytest.raises(WorkspaceArchiveWriteError) as failed:
+            await capability.load_skill("report")
+        assert failed.value.context["exit_code"] == 1
+        assert list(copied.iterdir()) == [existing.parent]
+        assert existing.read_bytes() == b"old"
+        assert any(isinstance(e, SandboxSessionFinishEvent) and not e.ok for e in events)
+        assert "private-out" not in repr(events)
+        assert "private-err" not in repr(events)
+
+        session.fail_cleanup = True
+        with pytest.raises(WorkspaceArchiveWriteError) as cleanup:
+            await capability.load_skill("report")
+        assert cleanup.value.context["operation"] == "cleanup"
+        assert cleanup.value.context["exit_code"] == 2
+        assert cleanup.value.__context__ is None
+        assert "cleanup-out" not in repr(events)
+        assert "cleanup-err" not in repr(events)
+        assert not (copied / "SKILL.md").exists()
+
+        session.fail_cleanup = False
+        result = await capability.load_skill("report")
+        assert result["status"] == "loaded"
+        assert (copied / "SKILL.md").read_bytes() == (skill / "SKILL.md").read_bytes()
+        assert existing.read_bytes() == script.read_bytes()
+        assert existing.stat().st_mode & 0o777 == 0o711
+        assert set(copied.iterdir()) == {existing.parent, copied / "SKILL.md"}
+        assert (await capability.load_skill("report"))["status"] == "already_loaded"
+
+    @pytest.mark.skipif(os.name == "nt", reason="Requires POSIX source modes.")
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("acquired", [True, False])
+    async def test_cancel_during_lazy_upload_reservation(
+        self, tmp_path: Path, acquired: bool
+    ) -> None:
+        root = tmp_path / "workspace"
+        root.mkdir()
+        source = tmp_path / "skills"
+        skill = source / "report"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# report\n", encoding="utf-8")
+        helper = skill / "run"
+        helper.touch(mode=0o700)
+        started = asyncio.get_running_loop().create_future()
+        release = asyncio.Event()
+
+        # Control the gap between provider creation and delivery of its result.
+        class Provider(_SkillsSession):
+            async def _exec_internal(
+                self, *command: str | Path, timeout: float | None = None
+            ) -> ExecResult:
+                path = Path(command[-1])
+                if command[0] == "rm":
+                    path.unlink()
+                    return ExecResult(stdout=b"", stderr=b"", exit_code=0)
+                path.write_bytes(b"" if acquired else b"unrelated")
+                started.set_result(path)
+                await release.wait()
+                return ExecResult(stdout=b"", stderr=b"", exit_code=0 if acquired else 1)
+
+        session = Provider(_source_granted_manifest(root, source=source))
+        capability = Skills(lazy_from=LocalDirLazySkillSource(source=LocalDir(src=source)))
+        capability.bind(session)
+        task = asyncio.create_task(_run_with_cancellation(lambda: capability.load_skill("report")))
+        try:
+            upload = await asyncio.wait_for(started, timeout=5)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        assert not session.write_users
+        if acquired:
+            assert not upload.exists()
+        else:
+            assert upload.read_bytes() == b"unrelated"
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="Runs the Linux provider installer.")
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("existing", [False, True])
+    async def test_lazy_skill_install_does_not_chmod_a_replacement(
+        self, tmp_path: Path, existing: bool
+    ) -> None:
+        root = tmp_path / "workspace"
+        root.mkdir()
+        source = tmp_path / "skills"
+        skill = source / "report"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# report\n", encoding="utf-8")
+        helper = skill / "scripts" / "run report"
+        helper.parent.mkdir()
+        helper.write_bytes(b"#!/bin/sh\nexit 0\n")
+        helper.chmod(0o700)
+        other = root / "other"
+        other.write_bytes(helper.read_bytes())
+        other.chmod(0o600)
+        copied = root / ".agents/report"
+        dest = copied / "scripts" / helper.name
+
+        # Run the actual provider command after replacing the leaf at upload completion.
+        class Provider(_SkillsSession):
+            replace_once = True
+
+            async def write(self, path: Path, data: io.IOBase, *, user: object = None) -> None:
+                await super().write(path, data, user=user)
+                if self.replace_once:
+                    self.replace_once = False
+                    dest.unlink(missing_ok=True)
+                    dest.symlink_to(other)
+
+            async def _exec_internal(
+                self, *command: str | Path, timeout: float | None = None
+            ) -> ExecResult:
+                result = subprocess.run(command, capture_output=True, timeout=5, check=False)
+                return ExecResult(
+                    stdout=result.stdout, stderr=result.stderr, exit_code=result.returncode
+                )
+
+        capability = Skills(lazy_from=LocalDirLazySkillSource(source=LocalDir(src=source)))
+        capability.bind(Provider(_source_granted_manifest(root, source=source)))
+        with pytest.raises(WorkspaceArchiveWriteError):
+            await capability.load_skill("report")
+        assert other.stat().st_mode & 0o777 == 0o600
+        assert list(dest.parent.iterdir()) == [dest]
+        dest.unlink()
+        if existing:
+            dest.write_bytes(b"previous, longer helper contents")
+            dest.chmod(0o600)
+            previous = dest.stat()
+            dest.parent.chmod(0o555)
+        try:
+            assert (await capability.load_skill("report"))["status"] == "loaded"
+        finally:
+            dest.parent.chmod(0o755)
+        if existing:
+            assert dest.stat().st_mode & 0o777 == 0o700
+            assert os.path.samestat(previous, dest.stat())
+        assert dest.read_bytes() == helper.read_bytes()
+        assert dest.stat().st_mode & 0o111 == 0o100
+        assert list(dest.parent.iterdir()) == [dest]
+        assert set(copied.iterdir()) == {dest.parent, copied / "SKILL.md"}
+
+    @pytest.mark.asyncio
+    async def test_stopped_lazy_load_does_not_publish_instructions(self, tmp_path: Path) -> None:
+        root = tmp_path / "workspace"
+        # Drive-qualified paths are host paths only when the workspace already exists.
+        root.mkdir()
+        source = tmp_path / "skills"
+        skill = source / "report"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# report\n", encoding="utf-8")
+        started = asyncio.get_running_loop().create_future()
+
+        # Simulate a provider that finishes directory creation despite cancellation.
+        class SlowSession(_SkillsSession):
+            async def mkdir(
+                self, path: Path | str, *, parents: bool = False, user: object = None
+            ) -> None:
+                await super().mkdir(path, parents=parents, user=user)
+                if not started.done():
+                    started.set_result(None)
+                    try:
+                        await asyncio.Future[None]()
+                    except asyncio.CancelledError:
+                        return
+
+        session = SlowSession(_source_granted_manifest(root, source=source))
+        capability = Skills(lazy_from=LocalDirLazySkillSource(source=LocalDir(src=source)))
+        capability.bind(session)
+        task = asyncio.create_task(_run_with_cancellation(lambda: capability.load_skill("report")))
+        try:
+            await asyncio.wait((started, task), return_when=asyncio.FIRST_COMPLETED, timeout=5)
+            if task.done():
+                await task
+                pytest.fail("Skill loading completed before cancellation.")
+            assert started.done(), "Skill loading did not reach mkdir."
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        assert not session.write_users
+        assert not list((root / ".agents/report").iterdir())
 
     @pytest.mark.asyncio
     async def test_load_skill_materializes_with_bound_run_as_user(self, tmp_path: Path) -> None:

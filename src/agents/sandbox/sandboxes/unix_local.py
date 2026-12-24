@@ -1578,15 +1578,28 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         *,
         user: str | User | None = None,
     ) -> None:
+        await self._write_with_execute_bits(path, data, execute_bits=0, user=user)
+
+    async def _write_with_execute_bits(
+        self,
+        path: Path,
+        data: io.IOBase,
+        *,
+        execute_bits: int,
+        checksum: str | None = None,
+        user: str | User | None = None,
+    ) -> None:
         payload = coerce_write_payload(path=path, data=data)
 
         workspace_path = self.normalize_path(path, for_write=True)
         if user is not None:
-            await self._write_stream_with_exec(workspace_path, payload.stream, user=user)
+            await self._write_stream_with_exec(
+                workspace_path, payload.stream, user=user, execute_bits=execute_bits
+            )
             return
 
         try:
-            self._files.write(workspace_path, payload.stream)
+            self._files.write(workspace_path, payload.stream, execute_bits=execute_bits)
         except OSError as e:
             raise WorkspaceArchiveWriteError(path=workspace_path, cause=e) from e
 
@@ -1763,6 +1776,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         stream: io.IOBase,
         *,
         user: str | User,
+        execute_bits: int,
     ) -> None:
         payload = stream.read()
         if isinstance(payload, str):
@@ -1771,7 +1785,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             payload = bytes(payload)
         try:
             result = await self._run_file_operation_as_user(
-                "write", path, user=user, payload=payload
+                "write", path, user=user, payload=payload, execute_bits=execute_bits
             )
         except OSError as e:
             raise WorkspaceArchiveWriteError(path=path, cause=e) from e
@@ -1793,6 +1807,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         *more_paths: Path,
         user: str | User,
         payload: bytes = b"",
+        execute_bits: int = 0,
     ) -> subprocess.CompletedProcess[bytes]:
         # Authorization is synchronous and captured for this operation before dispatch.
         for_write = operation in ("write", "write_new", "write_new_private", "rename", "unlink")
@@ -1804,6 +1819,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             "-c",
             _USER_FILE_WORKER_SOURCE,
             operation,
+            *([str(execute_bits)] if operation == "write" else []),
             *(str(each) for each in paths),
             shell=False,
             user=user,

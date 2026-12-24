@@ -280,11 +280,14 @@ class LocalDirLazySkillSource(LazySkillSource):
             deep=True,
         )
         _raise_if_stopped()
-        await skill_source.apply(
+        # SKILL.md is the readiness signal. Write it last as data, even if the host
+        # marked the whole bundle executable, so it is never pre-created for chmod.
+        await skill_source._apply(
             session,
             skill_dest,
             base_dir=Path.cwd(),
             user=user,
+            completion_file=Path("SKILL.md"),
         )
         return {
             "status": "loaded",
