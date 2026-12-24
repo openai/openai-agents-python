@@ -4,10 +4,9 @@ from pathlib import Path
 
 import pytest
 
-from agents import Agent, RunContextWrapper, Runner, UserError
+from agents import Agent, Plugin, RunContextWrapper, Runner, Skill, UserError
 from agents.decorators import tool
-from agents.plugins import Plugin
-from agents.skills import Skill, SkillConfig
+from agents.skills import SkillConfig
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 
@@ -37,7 +36,8 @@ def test_skill_positional_arguments_are_limited_to_primary_inputs() -> None:
 
 
 def test_public_skill_imports() -> None:
-    import agents
+    from inspect import signature
+
     from agents import plugins, skills
 
     assert set(skills.__all__) == {
@@ -48,11 +48,10 @@ def test_public_skill_imports() -> None:
         "ScriptRuntime",
     }
     assert set(plugins.__all__) == {"Plugin", "GitSource"}
-    assert agents.Skill is skills.Skill and agents.Plugin is plugins.Plugin
+    assert Skill is skills.Skill
+    assert Plugin is plugins.Plugin
     assert plugins.GitSource is skills.GitSource
-    from inspect import signature
-
-    assert "store" not in signature(agents.Skill.from_openai).parameters
+    assert "store" not in signature(Skill.from_openai).parameters
 
 
 def test_agent_skill_fields_follow_released_fields() -> None:

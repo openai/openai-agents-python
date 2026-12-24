@@ -77,5 +77,6 @@ async def import_skill(
         if (skill.name, skill.description) == (metadata.name, metadata.description):
             return skill
     except Exception:
+        # Raise outside the handler to keep private response data out of UserError.__context__.
         pass
     raise UserError("Pinned skill content unavailable.")

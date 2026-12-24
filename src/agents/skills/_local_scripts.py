@@ -71,6 +71,7 @@ async def _stop(process: asyncio.subprocess.Process) -> None:
     try:
         process.kill()
     except ProcessLookupError:
+        # The child can exit after the returncode check. We still need to drain its output.
         pass
     await process.communicate()
 
