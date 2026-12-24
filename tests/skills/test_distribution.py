@@ -472,6 +472,8 @@ async def test_openai_version_pinning_and_permissions() -> None:
             return httpx2.Response(404, json={"error": {"message": "absent"}})
         if path.endswith("/4"):
             path = path[:-1] + "1"
+        if path.endswith("/6/content"):
+            return httpx2.Response(403, json={"error": {"message": "private package details"}})
         if path.endswith("content"):
             body = BODY.replace("status", "other") if path.endswith("/5/content") else BODY
             return httpx2.Response(
@@ -515,6 +517,14 @@ async def test_openai_version_pinning_and_permissions() -> None:
                 await Skill.from_openai("skill_test", client=client, version=version)
             assert all("/versions/" + version in path for path in paths)
             assert len(paths) == (2 if version == "5" else 1)
+
+        paths.clear()
+        with pytest.raises(UserError, match="Pinned skill content unavailable") as error:
+            await Skill.from_openai("skill_test", client=client, version="6")
+        assert paths[-1] == "/v1/skills/skill_test/versions/6/content"
+        assert error.value.__context__ is None
+        assert error.value.__cause__ is None
+        assert "private package details" not in str(error.value)
 
         @tool(needs_approval=True)
         def confirm() -> str:

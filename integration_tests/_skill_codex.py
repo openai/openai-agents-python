@@ -243,6 +243,7 @@ async def _execute(command: list[str], desk: Path, env: dict[str, str], prompt: 
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
+                # The entire process group may have exited before we could signal it.
                 pass
             await asyncio.gather(communication, return_exceptions=True)
             raise

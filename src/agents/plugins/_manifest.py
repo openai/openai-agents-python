@@ -41,6 +41,7 @@ def read_object(path: Path | bytes) -> dict[str, Any] | None:
             if isinstance(obj, dict):
                 return obj
     except _INVALID:
+        # Callers use None to reject an invalid plugin.json or skip an invalid mcp.json.
         pass
     return None
 
