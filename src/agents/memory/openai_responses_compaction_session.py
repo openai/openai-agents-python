@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from openai import AsyncOpenAI
@@ -98,6 +99,25 @@ def is_openai_model_name(model: str) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class _PendingCompactionWindow:
+    """Verify the visible suffix after an append before trusting a potentially stale read."""
+
+    expected: tuple[str | None, ...]
+    use_default_limit: bool
+    observed_count: int = 0
+
+    def matches(self, items: tuple[str | None, ...]) -> bool:
+        """Require the appended suffix and any longer history already observed."""
+        if not items or len(items) < self.observed_count or None in items:
+            return False
+        # A shorter read ending in a repeated item could predate the append,
+        # even if the old aggregate began before the visible window.
+        if len(items) < len(self.expected) and items[-1] in self.expected[:-1]:
+            return False
+        return items[-len(self.expected) :] == self.expected[-len(items) :]
+
+
 class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwareSession):
     """Session decorator that triggers responses.compact when stored history grows.
 
@@ -181,9 +201,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             else default_should_trigger_compaction
         )
 
-        # cache for incremental candidate tracking
-        self._compaction_candidate_items: list[TResponseInputItem] | None = None
-        self._session_items: list[TResponseInputItem] | None = None
+        # Retain only matching evidence while the store's post-append view is unconfirmed.
+        self._compaction_window: list[TResponseInputItem] | _PendingCompactionWindow | None = None
         self._response_id: str | None = None
         self._deferred_response_id: str | None = None
         self._last_unstored_response_id: str | None = None
@@ -241,6 +260,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
 
         When a run context is provided, the billed compaction request contributes to
         that run's usage totals.
+
+        If the store cannot confirm an acknowledged append, compaction skips the
+        request even with force=True. A later call retries the read.
 
         Manual calls replace the complete stored history, even when the underlying
         retrieval default exposes fewer items to the compaction request. A finite
@@ -366,11 +388,14 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             if not snapshot.complete:
                 raise ValueError("Cannot safely compact incomplete branch history")
         elif not is_automatic and self.max_rollback_items is not None:
-            await self._get_all_underlying_session_items()
+            await self._read_rollback_items(observe_tail=read_items is None)
 
-        compaction_candidate_items, session_items, _ = await self._ensure_compaction_candidates(
-            read_items
+        decision = await self._ensure_compaction_candidates(
+            read_items, budget=None if is_automatic else self.max_rollback_items
         )
+        if decision is None:
+            return
+        compaction_candidate_items, session_items, _ = decision
         # A policy veto can end the run before the snapshot ownership check.
         if (
             is_automatic
@@ -440,11 +465,12 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             else:
                 # Backends without atomic suffix replacement still require complete
                 # coverage, established by a finite read after the hook approves.
-                _, session_items, complete = await self._ensure_compaction_candidates(
+                coverage = await self._ensure_compaction_candidates(
                     read_items, limit=len(model_items) + 1
                 )
-                if _stop_requested():
+                if coverage is None or _stop_requested():
                     return
+                _, session_items, complete = coverage
             # Consume model occurrences in order, allowing additional model-only items
             # between stored items while rejecting reordered or missing occurrences.
             # Replay may omit an old reasoning ID, but new caller input and filters can
@@ -551,8 +577,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 del verified
 
         if is_automatic and snapshot is None and self.max_rollback_items is not None:
-            await self._get_all_underlying_session_items()
-            if _stop_requested():
+            _, matches = await self._read_rollback_items(observe_tail=read_items is None)
+            if not matches or _stop_requested():
                 return
 
         logger.debug(
@@ -619,8 +645,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                     # Continue from the committed row, never a later writer's current tail.
                     self._tail_id = committed_tail.row_id
                     wrapper._session_compaction_generation = self._mutation_generation  # type: ignore[attr-defined]
-                self._compaction_candidate_items = None
-                self._session_items = None
+                self._compaction_window = None
         else:
             # Manual calls and legacy complete snapshots retain whole-history
             # replacement with the existing rollback semantics.
@@ -629,7 +654,11 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             )
             # Refresh after the API request so rollback cannot revive items that
             # expired while awaiting compaction. This read still honors the budget.
-            previous_items = await self._get_all_underlying_session_items()
+            previous_items, matches = await self._read_rollback_items(
+                observe_tail=read_items is None
+            )
+            if not matches:
+                return
             try:
                 await self._replace_underlying_session_items(
                     output_items=stored_output_items, previous_items=previous_items, wrapper=wrapper
@@ -638,10 +667,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 self._mutation_generation += 1
                 raise
             self._mutation_generation += 1
-            self._compaction_candidate_items = (
-                None if read_items is not None else select_compaction_candidate_items(output_items)
+            self._compaction_window = (
+                None if read_items is not None else self._window_after_append([], output_items)
             )
-            self._session_items = None if read_items is not None else output_items
 
         # Clear the deferred marker only now that compaction has actually settled. Clearing it
         # before the fallible API call/replacement above would let a failed forced compaction
@@ -650,11 +678,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         self._deferred_response_id = None
 
         logger.debug(
-            "compact: done for %s (mode=%s, output=%s, candidates=%s)",
+            "compact: done for %s (mode=%s, output=%s)",
             self._response_id,
             resolved_mode,
             len(output_items),
-            len(self._compaction_candidate_items or []),
         )
 
     async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
@@ -701,16 +728,21 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 self._tail_id = tail.row_id
             return items, self._mutation_generation
 
-    async def _get_all_underlying_session_items(self) -> list[TResponseInputItem]:
+    async def _read_rollback_items(
+        self, *, observe_tail: bool
+    ) -> tuple[list[TResponseInputItem], bool]:
+        """Return rollback history and whether it still matches the compaction decision."""
         limit = (
             _ALL_SESSION_ITEMS_LIMIT
             if self.max_rollback_items is None
             else self.max_rollback_items + 1
         )
         items = await self.underlying_session.get_items(limit=limit)
+        # Even an overflowing read can reveal a retained item that a lagging retry misses.
+        matches = not observe_tail or self._observe_compaction_tail(items)
         if self.max_rollback_items is not None and len(items) > self.max_rollback_items:
             raise ValueError("Compaction history exceeds max_rollback_items; history was retained")
-        return items
+        return items, matches
 
     async def _replace_underlying_session_items(
         self,
@@ -739,8 +771,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                     return
             except (Exception, asyncio.CancelledError):
                 # The transaction may commit before cancellation is delivered.
-                self._compaction_candidate_items = None
-                self._session_items = None
+                self._compaction_window = None
                 raise
 
         # The session may clear the list returned by get_items in place.
@@ -813,7 +844,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         clear_error: BaseException,
     ) -> None:
         try:
-            current_items = await self._get_all_underlying_session_items()
+            current_items, _ = await self._read_rollback_items(observe_tail=False)
         except Exception as inspection_error:
             log_model_and_tool_action_warning(
                 logger,
@@ -884,11 +915,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 or _stop_requested()
             ):
                 return
-            compaction_candidate_items, session_items, _ = await self._ensure_compaction_candidates(
-                read_items
-            )
-            if _stop_requested():
+            decision = await self._ensure_compaction_candidates(read_items)
+            if decision is None or _stop_requested():
                 return
+            compaction_candidate_items, session_items, _ = decision
             resolved_mode = self._resolve_compaction_mode_for_response(
                 response_id=response_id,
                 store=store,
@@ -937,31 +967,56 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             return self._mutation_generation
         return None
 
+    @property
+    def _preserves_history_on_append(self) -> bool:
+        # A subclass may override add_items to enforce a retention policy.
+        return vars(type(self.underlying_session)).get("_preserves_history_on_append") is True
+
+    def _window_after_append(
+        self,
+        window: list[TResponseInputItem] | _PendingCompactionWindow | None,
+        items: list[TResponseInputItem],
+    ) -> list[TResponseInputItem] | _PendingCompactionWindow | None:
+        if not items:
+            return window
+        if self._preserves_history_on_append:
+            if isinstance(window, list):
+                return window + _normalize_compaction_session_items(items)
+            return None
+        if self._compaction_scope is not None or hasattr(
+            self.underlying_session, "_read_compaction_items"
+        ):
+            return None
+        if isinstance(window, _PendingCompactionWindow):
+            # A short read may be stale. Keep every known position across another append.
+            expected = window.expected
+            use_default_limit = window.use_default_limit
+        else:
+            expected = self._item_digests(window or [])
+            use_default_limit = window is None
+        return _PendingCompactionWindow(expected + self._item_digests(items), use_default_limit)
+
     async def _add_items_locked(self, items: list[TResponseInputItem]) -> None:
         tail = _compaction_tail.get()
         if tail is not None:
             tail.row_id = self._tail_id
-        # Snapshot nested content for the cache before the caller can reuse the batch.
-        cached_items = []
-        if self._session_items is not None:
-            cached_items = deepcopy(_normalize_compaction_session_items(items))
+        window = self._compaction_window
         if items:
+            # A store may retain references to nested caller-owned content.
+            items = deepcopy(items)
+            window = self._window_after_append(window, items)
             # An older response cannot cover this batch, even if the write commits before raising.
             self._response_id = None
         try:
             await self.underlying_session.add_items(items)
         except (Exception, asyncio.CancelledError):
-            # The backend may have committed before acknowledgement failed. Re-read its
-            # authoritative history before compaction instead of retaining a stale cache.
-            self._compaction_candidate_items = None
-            self._session_items = None
+            # An uncertain write must start a fresh window at the store's default.
+            self._compaction_window = None
             self._mutation_generation += 1
             raise
         self._tail_id = tail.row_id if tail is not None else None
         self._mutation_generation += 1
-        if self._session_items is not None and self._compaction_candidate_items is not None:
-            self._session_items.extend(cached_items)
-            self._compaction_candidate_items.extend(select_compaction_candidate_items(cached_items))
+        self._compaction_window = window
 
     async def pop_item(self) -> TResponseInputItem | None:
         async with self._mutation_lock:
@@ -969,16 +1024,14 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 popped = await self.underlying_session.pop_item()
             except (Exception, asyncio.CancelledError):
                 # The deletion may have committed before acknowledgement failed.
-                self._compaction_candidate_items = None
-                self._session_items = None
+                self._compaction_window = None
                 self._response_id = None
                 self._deferred_response_id = None
                 self._last_unstored_response_id = None
                 self._mutation_generation += 1
                 raise
             if popped:
-                self._compaction_candidate_items = None
-                self._session_items = None
+                self._compaction_window = None
                 self._response_id = None
                 self._deferred_response_id = None
                 self._last_unstored_response_id = None
@@ -991,19 +1044,42 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 await self.underlying_session.clear_session()
             except (Exception, asyncio.CancelledError):
                 # The deletion may have committed before acknowledgement failed.
-                self._compaction_candidate_items = None
-                self._session_items = None
+                self._compaction_window = None
                 self._response_id = None
                 self._deferred_response_id = None
                 self._last_unstored_response_id = None
                 self._mutation_generation += 1
                 raise
-            self._compaction_candidate_items = []
-            self._session_items = []
+            self._compaction_window = []
             self._response_id = None
             self._deferred_response_id = None
             self._last_unstored_response_id = None
             self._mutation_generation += 1
+
+    def _item_digests(self, items: list[TResponseInputItem]) -> tuple[str | None, ...]:
+        ignore_ids = self._ignore_ids_for_matching
+        return tuple(digest_input_item(item, ignore_ids_for_matching=ignore_ids) for item in items)
+
+    def _observe_compaction_tail(self, items: list[TResponseInputItem]) -> bool:
+        """Remember recovered items and report whether the read matches the decision."""
+        window = self._compaction_window
+        if isinstance(window, _PendingCompactionWindow):
+            if window.use_default_limit:
+                # Only the default policy read can establish a cold window.
+                return False
+            current = self._item_digests(items[-len(window.expected) :])
+            if not window.matches(current):
+                return False
+            if len(current) == window.observed_count:
+                return True
+            # A retry must include every recovered item within the original window.
+            self._compaction_window = _PendingCompactionWindow(
+                window.expected, use_default_limit=False, observed_count=len(current)
+            )
+            return False
+        if not window:
+            return True
+        return self._item_digests(items[-len(window) :]) == self._item_digests(window)
 
     async def _ensure_compaction_candidates(
         self,
@@ -1011,40 +1087,54 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         | None = None,
         *,
         limit: int | None = None,
-    ) -> tuple[list[TResponseInputItem], list[TResponseInputItem], bool]:
-        """Load policy-visible candidates, or a bounded automatic coverage snapshot."""
+        budget: int | None = None,
+    ) -> tuple[list[TResponseInputItem], list[TResponseInputItem], bool] | None:
+        """Return no decision until the store confirms the appended tail."""
         if read_items is None:
-            # Resolve the wrapped policy before consulting the cache: visibility can
-            # change without a wrapper mutation, for example when encrypted items expire.
             read_items = getattr(self.underlying_session, "_read_compaction_items", None)
-        # A direct branch switch bypasses this wrapper, including between tool turns.
-        cache_snapshot = read_items is None and limit is None and self._compaction_scope is None
-        if (
-            cache_snapshot
-            and self._compaction_candidate_items is not None
-            and self._session_items is not None
-        ):
-            return (self._compaction_candidate_items[:], self._session_items[:], False)
         if read_items is not None:
+            # Encrypted policy reads own their logical view, including expiry.
+            self._compaction_window = None
             items, complete = await read_items(limit)
-        else:
+        elif limit is not None or self._compaction_scope is not None:
             items = await self.underlying_session.get_items(limit=limit)
             complete = limit is not None and len(items) < limit
+            if not self._observe_compaction_tail(items) and complete:
+                return None
+        else:
+            window = self._compaction_window
+            # Only stores that guarantee retention may reuse input without a fresh read.
+            bound = None
+            if isinstance(window, list):
+                if not window or self._preserves_history_on_append:
+                    return select_compaction_candidate_items(window), window[:], False
+                bound = len(window)
+            elif window is not None and not window.use_default_limit:
+                # Preserve the previous decision window plus acknowledged batches.
+                bound = len(window.expected)
+            if bound is not None and budget is not None:
+                bound = min(bound, budget)
+            items = await self.underlying_session.get_items(limit=bound)
+            if isinstance(window, _PendingCompactionWindow):
+                observed = self._item_digests(items)
+                if not window.matches(observed):
+                    return None
+                if not window.use_default_limit and len(items) < len(window.expected):
+                    if len(items) < getattr(self.underlying_session, "_saved_message_count", 0):
+                        return None
+                    # Treat a shorter suffix as provisional until the replacement read.
+                    self._compaction_window = _PendingCompactionWindow(
+                        window.expected, use_default_limit=False, observed_count=len(items)
+                    )
+                    history = _normalize_compaction_session_items(items)
+                    return select_compaction_candidate_items(history), history, False
+            elif not self._observe_compaction_tail(items):
+                return None
+            history = _normalize_compaction_session_items(items)
+            self._compaction_window = history
+            return select_compaction_candidate_items(history), history[:], False
         history = _normalize_compaction_session_items(items)
-        candidates = select_compaction_candidate_items(history)
-        if not cache_snapshot:
-            # Explicit coverage limits and outer logical views bypass partial caches.
-            return candidates, history, complete
-
-        self._compaction_candidate_items = candidates
-        self._session_items = history
-
-        logger.debug(
-            "candidates: initialized (history=%s, candidates=%s)",
-            len(history),
-            len(candidates),
-        )
-        return (candidates[:], history[:], False)
+        return select_compaction_candidate_items(history), history, complete
 
 
 def _strip_orphaned_assistant_ids(

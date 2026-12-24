@@ -108,6 +108,7 @@ class DaprSession(SessionABC):
         self._dapr_client = dapr_client
         self._state_store_name = state_store_name
         self._ttl = ttl
+        self._saved_message_count = 0
         self._consistency = consistency
         self._lock = asyncio.Lock()
         self._owns_client = False  # Track if we own the Dapr client
@@ -397,6 +398,7 @@ class DaprSession(SessionABC):
                         state_metadata=self._get_metadata(),
                         options=self._get_state_options(concurrency=Concurrency.first_write),
                     )
+                    self._saved_message_count = len(updated_messages)
                     break
                 except Exception as error:
                     should_retry = await self._handle_concurrency_conflict(error, attempt)
