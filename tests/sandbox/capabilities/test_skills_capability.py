@@ -1249,6 +1249,34 @@ class TestSkillsInstructions:
         assert instructions is None
 
     @pytest.mark.asyncio
+    async def test_lazy_local_dir_skips_invalid_utf8_when_listing_and_loading(
+        self, tmp_path: Path
+    ) -> None:
+        src_root = tmp_path / "skills"
+        bad = src_root / "bad-skill"
+        good = src_root / "good-skill"
+        bad.mkdir(parents=True)
+        good.mkdir()
+        (bad / "SKILL.md").write_bytes(b"---\ndescription: Caf\xe9\n---\n")
+        (good / "SKILL.md").write_text("# Good skill\n", encoding="utf-8")
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        capability = Skills(lazy_from=LocalDirLazySkillSource(source=LocalDir(src=src_root)))
+        manifest = _source_granted_manifest(workspace, source=src_root)
+        # Use a filesystem-backed session to verify the staged file after loading.
+        capability.bind(_SkillsSession(manifest))
+
+        instructions = await capability.instructions(manifest)
+        assert instructions is not None
+        assert "good-skill" in instructions
+        assert "bad-skill" not in instructions
+
+        await capability.load_skill("good-skill")
+        staged = workspace / ".agents" / "good-skill" / "SKILL.md"
+        assert staged.read_text(encoding="utf-8") == "# Good skill\n"
+
+    @pytest.mark.asyncio
     async def test_lazy_local_dir_load_skill_tool_materializes_single_skill(
         self, tmp_path: Path
     ) -> None:

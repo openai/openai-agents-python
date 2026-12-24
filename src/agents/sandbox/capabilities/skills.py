@@ -201,7 +201,7 @@ class LocalDirLazySkillSource(LazySkillSource):
                 continue
             try:
                 markdown = skill_md_path.read_text(encoding="utf-8")
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 continue
             frontmatter = _parse_frontmatter(markdown)
             metadata.append(
