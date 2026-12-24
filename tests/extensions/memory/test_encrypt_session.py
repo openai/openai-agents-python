@@ -1110,29 +1110,39 @@ async def test_encrypted_pop_uses_selected_branch(tmp_path: Path) -> None:
         backend.close()
 
 
-@pytest.mark.parametrize("delete_returning", [True, False])
+@pytest.mark.parametrize("mode", ["returning", "fallback", "static_pool"])
 async def test_encrypted_sqlalchemy_pop_retries_lost_claim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delete_returning: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     pytest.importorskip("sqlalchemy")
     pytest.importorskip("aiosqlite")
+    from sqlalchemy.pool import StaticPool
+
     from agents.extensions.memory import SQLAlchemySession
 
-    # Driver autocommit releases SQLite's write reservation between statements.
-    writer = SQLAlchemySession.from_url(
-        "history",
-        url=f"sqlite+aiosqlite:///{tmp_path / 'history.db'}",
-        engine_kwargs={"isolation_level": "AUTOCOMMIT"},
-        create_tables=True,
-    )
-    monkeypatch.setattr(writer.engine.dialect, "delete_returning", delete_returning)
+    if mode == "static_pool":
+        writer = SQLAlchemySession.from_url(
+            "history", url="sqlite+aiosqlite:///:memory:", create_tables=True
+        )
+        assert isinstance(writer.engine.pool, StaticPool)
+    else:
+        # Driver autocommit releases SQLite's write reservation between statements.
+        writer = SQLAlchemySession.from_url(
+            "history",
+            url=f"sqlite+aiosqlite:///{tmp_path / 'history.db'}",
+            engine_kwargs={"isolation_level": "AUTOCOMMIT"},
+            create_tables=True,
+        )
+        monkeypatch.setattr(writer.engine.dialect, "delete_returning", mode == "returning")
     other = EncryptedSession("history", writer, "original-key")
     removed: list[TResponseInputItem | None] = []
 
     class CompetingReader(SQLAlchemySession):
         async def _deserialize_item(self, item: str) -> TResponseInputItem:
-            # Let another connection finish its pop while this caller holds a stale candidate.
             if not removed:
+                # A decoder can read through the same engine. Bound the read so a
+                # shared connection lock regression fails before the shielded pop.
+                assert await asyncio.wait_for(other.get_items(), timeout=2) == items
                 removed.append(await other.pop_item())
             return await super()._deserialize_item(item)
 

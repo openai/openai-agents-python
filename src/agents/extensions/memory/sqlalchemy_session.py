@@ -607,19 +607,35 @@ class SQLAlchemySession(SessionABC):
         Returns:
             The most recent item if it exists, None if the session is empty
         """
+        tail = (
+            select(self._messages.c.id, self._messages.c.message_data)
+            .where(self._messages.c.session_id == self.session_id)
+            .order_by(self._messages.c.id.desc())
+            .limit(1)
+        )
         while True:
             retry_claim = False
+            candidate = None
+            item = None
+            if validate is not None:
+                async with self._session() as sess:
+                    candidate = (await sess.execute(tail)).one_or_none()
+                if candidate is None:
+                    return None
+
+                # A custom decoder may use this engine. Release the connection and
+                # its StaticPool guard before calling it, then recheck the tail.
+                try:
+                    item = await self._deserialize_item(candidate[1])
+                except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                    retry_claim = True
+                else:
+                    validate(item)
+
             async with self._session() as sess:
                 async with sess.begin():
                     if not await self._lock_session(sess):
                         return None
-                    tail = (
-                        select(self._messages.c.id, self._messages.c.message_data)
-                        .where(self._messages.c.session_id == self.session_id)
-                        .order_by(self._messages.c.id.desc())
-                        .limit(1)
-                    )
-
                     if validate is None and self._engine.dialect.delete_returning:
                         # DELETE ... RETURNING is the claim: only the transaction that
                         # removes the current tail receives its payload. This avoids relying
@@ -644,22 +660,15 @@ class SQLAlchemySession(SessionABC):
                                 return None
                             retry_claim = True
                     else:
-                        # Authenticate before DELETE, even with driver-level autocommit.
+                        # Check both the row ID and its stored payload before removal.
                         result = await sess.execute(tail.with_for_update())
                         claimed = result.one_or_none()
                         if claimed is None:
                             return None
+                        if candidate is not None and claimed != candidate:
+                            continue
                         row_id, row = claimed
                         remove = delete(self._messages).where(self._messages.c.id == row_id)
-                        item = None
-                        if validate is not None:
-                            try:
-                                item = await self._deserialize_item(row)
-                            except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
-                                retry_claim = True
-                            else:
-                                validate(item)
-
                         if self._engine.dialect.delete_returning:
                             # Some dialects omit FOR UPDATE. Only return the validated
                             # candidate if this DELETE claimed it while it was still last.
