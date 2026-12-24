@@ -31,7 +31,7 @@
     
     
       
-        <title>REPL 实用工具 - OpenAI Agents SDK</title>
+        <title>REPL 工具 - OpenAI Agents SDK</title>
       
     
     
@@ -125,7 +125,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              REPL 实用工具
+              REPL 工具
             
           </span>
         </div>
@@ -839,7 +839,7 @@
   <span class="md-ellipsis">
     
   
-    流水线与工作流
+    管线与工作流
   
 
     
@@ -987,7 +987,7 @@
   <span class="md-ellipsis">
     
   
-    智能体运行
+    智能体的运行
   
 
     
@@ -1127,7 +1127,7 @@
   <span class="md-ellipsis">
     
   
-    人在回路
+    人工介入
   
 
     
@@ -1513,7 +1513,7 @@
   <span class="md-ellipsis">
     
   
-    通过 A2A 提供智能体服务
+    使用 A2A 提供智能体服务
   
 
     
@@ -1642,7 +1642,7 @@
   <span class="md-ellipsis">
     
   
-    REPL 实用工具
+    REPL 工具
   
 
     
@@ -1778,8 +1778,8 @@
   
 
 
-<h1 id="repl">REPL 实用工具</h1>
-<p>SDK 提供了 <code>run_demo_loop</code>，用于直接在终端中快速、交互式地测试智能体的行为。</p>
+<h1 id="repl">REPL 工具</h1>
+<p>SDK 提供了 <code>run_demo_loop</code>，让你可以直接在终端中快速交互式测试智能体的行为。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">run_demo_loop</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
@@ -1792,8 +1792,9 @@
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
-<p><code>run_demo_loop</code> 会循环提示用户输入，并在不同轮次之间保留对话历史记录。默认情况下，它会在模型生成输出时对其进行流式传输。运行上述代码示例时，run_demo_loop 会启动一个交互式聊天会话。它会持续请求你的输入，记住不同轮次之间的完整对话历史记录（使智能体了解已经讨论的内容），并在生成智能体回复时自动将其实时流式传输给你。</p>
-<p>要结束此聊天会话，只需输入 <code>quit</code> 或 <code>exit</code>（然后按 Enter 键），也可以使用 <code>Ctrl-D</code> 键盘快捷键。</p>
+<p><code>run_demo_loop</code> 会循环提示用户输入，并在各轮之间保留对话历史。默认情况下，模型输出会在生成时通过流式传输呈现。运行上面的示例时，run_demo_loop 会启动一个交互式聊天会话。它会不断提示你输入，保留各轮的完整对话历史（让智能体知道之前讨论过什么），并在智能体生成回复时自动实时呈现。</p>
+<p>要结束此聊天会话，只需输入 <code>quit</code> 或 <code>exit</code>（然后按 Enter 键），或使用 <code>Ctrl-D</code> 快捷键。</p>
+<p>演示会在模型检查点停止，不会保存本次运行。要<a href="../running_agents/#resume-in-another-process">在达到推理时限后恢复运行</a>，请直接使用 <code>Runner</code>。</p>
 
 
 

@@ -839,7 +839,7 @@
   <span class="md-ellipsis">
     
   
-    流水线与工作流
+    管线与工作流
   
 
     
@@ -1056,6 +1056,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#input-guardrails-for-live-messages" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        实时消息的输入安全防护措施
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1087,7 +1098,7 @@
   <a href="#tripwires" class="md-nav__link">
     <span class="md-ellipsis">
       
-        中止条件
+        熔断机制
       
     </span>
   </a>
@@ -1128,7 +1139,7 @@
   <span class="md-ellipsis">
     
   
-    智能体运行
+    智能体的运行
   
 
     
@@ -1268,7 +1279,7 @@
   <span class="md-ellipsis">
     
   
-    人在回路
+    人工介入
   
 
     
@@ -1654,7 +1665,7 @@
   <span class="md-ellipsis">
     
   
-    通过 A2A 提供智能体服务
+    使用 A2A 提供智能体服务
   
 
     
@@ -1774,7 +1785,7 @@
   <span class="md-ellipsis">
     
   
-    REPL 实用工具
+    REPL 工具
   
 
     
@@ -1894,6 +1905,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#input-guardrails-for-live-messages" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        实时消息的输入安全防护措施
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -1925,7 +1947,7 @@
   <a href="#tripwires" class="md-nav__link">
     <span class="md-ellipsis">
       
-        中止条件
+        熔断机制
       
     </span>
   </a>
@@ -2012,31 +2034,31 @@
 
 
 <h1 id="_1">安全防护措施</h1>
-<p>安全防护措施可用于检查和验证用户输入及智能体输出。例如，假设你有一个智能体，使用能力很强（因而速度较慢、成本较高）的模型来处理客户请求。你不希望恶意用户让该模型帮他们做数学作业，因此可以使用速度快、成本低的模型来执行安全防护措施。如果检测到恶意使用，安全防护措施可以立即抛出错误，从而节省时间和成本。阻塞执行可确保高成本模型不会启动；并行执行时，高成本模型可能在安全防护措施完成检查前就已启动。详情请参阅下文的“执行模式”。</p>
-<p>安全防护措施分为两类：</p>
+<p>安全防护措施可用于检查和验证用户输入和智能体输出。例如，假设你有一个智能体，使用能力很强（因此速度较慢、成本较高）的模型来处理客户请求。你不会希望恶意用户要求模型帮他们做数学作业。因此，你可以使用速度快、成本低的模型运行安全防护措施。如果安全防护措施检测到恶意使用，就可以立即引发错误，节省时间和成本。阻塞执行可确保高成本模型不会启动；并行执行时，高成本模型可能在安全防护措施完成检查前就已启动。详情请参阅下文的"执行模式"。</p>
+<p>安全防护措施有两种：</p>
 <ol>
-<li>输入安全防护措施检查用户的初始输入，也可以检查任务转移后的输入。</li>
-<li>输出安全防护措施检查智能体的最终输出。</li>
+<li>输入安全防护措施检查初始输入，以及你在恢复运行前暂存的任何新输入。你也可以启用任务转移后的检查。</li>
+<li>输出安全防护措施在运行器接受智能体给出的候选答案前对其进行检查。</li>
 </ol>
 <h2 id="workflow-boundaries">工作流边界</h2>
-<p>安全防护措施可以附加到智能体和工具，但它们在工作流中的执行时机各不相同：</p>
+<p>以下默认行为适用于仅包含一个用户请求的运行。<a href="#input-guardrails-for-live-messages">运行期间的后续消息</a>可能触发其他智能体的检查。</p>
 <ul>
-<li><strong>输入安全防护措施</strong>默认只对第一个智能体运行。你也可以<a href="#input-guardrails-after-a-handoff">在每次任务转移后检查目标智能体的输入</a>。</li>
-<li><strong>输出安全防护措施</strong>只对生成最终输出的智能体运行。</li>
-<li><strong>工具安全防护措施</strong>在每次调用受保护的函数工具时运行；如果本地MCP服务器配置了安全防护措施，其工具也适用。输入安全防护措施在工具执行前运行，输出安全防护措施在工具执行后运行。</li>
+<li><strong>输入安全防护措施</strong>：起始智能体的输入安全防护措施检查初始输入。当前智能体的安全防护措施检查<a href="../results/#add-input-before-resuming">恢复运行前添加的输入</a>。你也可以<a href="#input-guardrails-after-a-handoff">在每次任务转移后检查目标智能体的输入</a>。</li>
+<li><strong>输出安全防护措施</strong>：由生成候选答案的智能体检查该答案。</li>
+<li><strong>工具安全防护措施</strong>：每次调用受保护的函数工具时都会运行，包括已在服务器上配置安全防护措施的本地MCP工具。输入安全防护措施在工具执行前运行，输出安全防护措施在工具执行后运行。</li>
 </ul>
-<p>如果工作流包含管理智能体、任务转移或受委派的专用智能体，而你需要在每次调用自定义函数工具之前和/或之后进行检查，请使用工具安全防护措施，而不要仅依赖智能体级输入和输出安全防护措施。</p>
+<p>如果工作流涉及管理智能体、任务转移或受委派的专门智能体，且你需要在每次调用自定义函数工具之前和/或之后进行检查，请使用工具安全防护措施，而不要仅依赖智能体级的输入和输出安全防护措施。</p>
 <h2 id="input-guardrails">输入安全防护措施</h2>
-<p>安全防护措施可以直接调用外部分类器，无须运行另一个智能体。有关直接使用OpenAI Decisions客户端的示例，请参阅 <a href="../models/#decisions-api">Decisions API</a>。</p>
+<p>安全防护措施可以直接调用外部分类器，无需运行另一个智能体。有关使用原生OpenAI Decisions客户端的示例，请参阅<a href="../models/#decisions-api">Decisions API</a>。</p>
 <p>输入安全防护措施分 3 步运行：</p>
 <ol>
-<li>首先，安全防护措施接收与传给智能体相同的输入。</li>
-<li>然后，安全防护措施函数运行并生成 <a class="autorefs autorefs-internal" title="GuardrailFunctionOutput
+<li>安全防护措施接收初始输入、一批新输入，或任务转移后目标智能体的输入。</li>
+<li>接着，安全防护函数运行并生成一个 <a class="autorefs autorefs-internal" title="GuardrailFunctionOutput
 
 
   
       dataclass
-  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a>，随后将其封装在 <a class="autorefs autorefs-internal" title="InputGuardrailResult
+  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a>，随后将其包装在一个 <a class="autorefs autorefs-internal" title="InputGuardrailResult
 
 
   
@@ -2047,43 +2069,53 @@
 
   
       instance-attribute
-  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput.tripwire_triggered"><code>.tripwire_triggered</code></a> 是否为 true。如果为 true，则抛出 <a class="autorefs autorefs-internal" title="InputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.InputGuardrailTripwireTriggered"><code>InputGuardrailTripwireTriggered</code></a> 异常，以便你适当地回复用户或处理该异常。</li>
+  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput.tripwire_triggered"><code>.tripwire_triggered</code></a> 是否为真。如果为真，则引发 <a class="autorefs autorefs-internal" title="InputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.InputGuardrailTripwireTriggered"><code>InputGuardrailTripwireTriggered</code></a> 异常，以便你适当地回应用户或处理该异常。</li>
 </ol>
+<p>使用 <code>RunState.add_input()</code> 在恢复运行前暂存新输入。在下一次模型调用前，运行器会等待当前智能体和 <code>RunConfig</code> 上的输入安全防护措施完成检查。如果你只<a href="../running_agents/#resume-in-another-process">延长推理截止时间</a>，这些安全防护措施会收到一个仅含一项 <code>configuration_update</code> 的列表。要求提供用户消息的安全防护措施会阻止这次延期。</p>
 <h3 id="execution-modes">执行模式</h3>
 <p>对于初始输入，安全防护措施支持两种执行模式：</p>
 <ul>
 <li>
-<p><strong>并行执行</strong>（默认，<code>run_in_parallel=True</code>）：安全防护措施与智能体并发运行。由于两者同时启动，延迟最低。但如果安全防护措施触发了中止条件，智能体在被取消前可能已经消耗了 token 并执行了工具。</p>
+<p><strong>并行执行</strong>（默认，<code>run_in_parallel=True</code>）：安全防护措施与智能体同时运行。由于两者同时启动，这种模式的延迟最低。不过，如果安全防护措施触发熔断，智能体在被取消前可能已经消耗了 token 并执行了工具。</p>
 </li>
 <li>
-<p><strong>阻塞执行</strong>（<code>run_in_parallel=False</code>）：安全防护措施在智能体启动<em>之前</em>运行完毕。如果安全防护措施触发了中止条件，智能体不会执行，因此不会消耗 token 或执行工具。这种模式适合用来降低成本，或避免工具调用可能产生的副作用。</p>
+<p><strong>阻塞执行</strong>（<code>run_in_parallel=False</code>）：安全防护措施在智能体启动<strong>之前</strong>运行并完成检查。如果安全防护措施触发熔断，智能体便不会执行，从而避免消耗 token 或执行工具。这种模式适合优化成本，以及避免工具调用可能产生的副作用。</p>
 </li>
 </ul>
-<p>输入安全防护措施可能在返回判定结果之前就失败。例如，它调用的服务可能返回 HTTP 500。运行器可能会将客户端异常向上传播。只捕获 <code>InputGuardrailTripwireTriggered</code> 能处理拒绝，但捕获不到这类错误。</p>
-<p>对于<a href="../streaming/#choose-what-to-show-users">流式传输运行</a>，请在使用 <code>async for</code> 遍历 <code>result.stream_events()</code> 的循环外围处理错误。使用并行安全防护措施时，检查失败前可能已经收到文本。对于必须在主智能体启动前通过的检查，请设置 <code>run_in_parallel=False</code>。检查本身仍可能失败。</p>
-<p>如果向运行器传入<a href="../sessions/">会话</a>，即使输入安全防护措施拒绝了用户输入，默认也会保存该输入。无论采用哪种执行模式，也无论是否使用流式传输，均是如此。后续使用同一会话运行时，被拒绝的输入可能会发送给模型。要避免此类输入进入会话历史记录，请在应用中先进行检查，仅在检查通过后调用运行器。</p>
+<p>输入安全防护措施可能在返回判定结果前失败。例如，它调用的服务可能返回 HTTP 500。运行器可能会向上传播客户端的异常。仅捕获 <code>InputGuardrailTripwireTriggered</code> 可以处理输入被拒绝的情况，但无法捕获这类错误。</p>
+<p>对于<a href="../streaming/#choose-what-to-show-users">流式传输运行</a>，请在遍历 <code>result.stream_events()</code> 的 <code>async for</code> 循环外围处理错误。使用并行安全防护措施时，你可能会在检查失败前收到文本。如果某项检查必须在主智能体启动前通过，请为该检查设置 <code>run_in_parallel=False</code>。检查本身仍可能失败。</p>
+<p>如果向运行器传入一个<a href="../sessions/">会话</a>，即使输入安全防护措施拒绝了初始用户输入，运行器默认也会保存它。两种执行模式均如此，无论是否使用流式传输。后续使用同一会话运行时，仍可能将该输入发送给模型。若要避免将该输入写入会话历史记录，请在调用运行器前在应用中检查输入。</p>
+<p>对于在 <code>RunState</code> 上暂存的输入，运行器会先检查这批新输入，再将其保存到会话中。如果这些检查失败，请在重试前<a href="../results/#add-input-before-resuming">检查暂存的输入</a>。后续的任务转移检查可能在这批输入已保存到会话后阻止模型调用。</p>
 <h3 id="input-guardrails-after-a-handoff">任务转移后的输入安全防护措施</h3>
-<p>要检查每个目标智能体收到的输入，请为这些智能体附加 <code>input_guardrails</code>，并将 <code>RunConfig(run_handoff_input_guardrails=True)</code> 传给运行器。每次任务转移后，运行器都会等待目标智能体的检查通过，再发起该智能体的首次模型调用，即使安全防护措施配置了 <code>run_in_parallel=True</code> 也是如此。运行器不会重复执行 <code>RunConfig.input_guardrails</code>。</p>
-<p>触发中止条件会阻止目标智能体调用模型。但源智能体上的工具、任务转移回调和目标智能体的初始化步骤可能已经执行。</p>
-<p>使用本地历史记录时，检查会收到经过任务转移过滤器和模型输入过滤器处理后的输入项。使用新建的 <code>auto_previous_response_id=True</code> 链时，检查还会收到同一次运行中更早的条目，例如已发送到服务器的工具结果。运行器无法检查自定义模型提供的额外上下文。</p>
-<p>运行器不会获取服务器端历史记录。如果使用 <code>conversation_id</code>、提供初始 <code>previous_response_id</code>，或从服务器管理的历史记录恢复运行，启用了安全防护措施的任务转移会抛出 <code>UserError</code>。如果将此选项与服务器管理的历史记录及 <code>call_model_input_filter</code> 一起使用，则会在运行开始前抛出 <code>UserError</code>。有关输入和历史记录的其他限制，请参阅 <a class="autorefs autorefs-internal" title="run_handoff_input_guardrails
+<p>若要检查每个目标智能体收到的内容，请为这些智能体添加 <code>input_guardrails</code>，并向运行器传入 <code>RunConfig(run_handoff_input_guardrails=True)</code>。每次任务转移后，运行器都会等待目标智能体通过检查，再发起该智能体的首次模型调用，即使安全防护措施配置了 <code>run_in_parallel=True</code> 也是如此。此任务转移检查不会重复执行 <code>RunConfig.input_guardrails</code>。</p>
+<p>触发熔断会阻止目标智能体的模型调用。此时，源智能体上的工具、任务转移回调和目标智能体的初始化流程可能已经运行。</p>
+<p>使用本地历史记录时，检查接收的是经过任务转移过滤器和模型输入过滤器处理后的输入项。使用新的 <code>auto_previous_response_id=True</code> 链时，检查还会涵盖同一次运行中较早的项目，例如已经发送到服务器的工具结果。运行器无法检查自定义模型提供的额外上下文。</p>
+<p>运行器不会获取服务器历史记录。如果使用 <code>conversation_id</code>、提供初始 <code>previous_response_id</code>，或从服务器管理的历史记录恢复运行，启用检查的任务转移会引发 <code>UserError</code>。如果同时使用此选项、服务器管理的历史记录和 <code>call_model_input_filter</code>，则会在运行开始前引发 <code>UserError</code>。有关输入和历史记录的其他限制，请参阅 <a class="autorefs autorefs-internal" title="run_handoff_input_guardrails
 
 
   
       class-attribute
       instance-attribute
   " href="../../ref/run/#agents.run.RunConfig.run_handoff_input_guardrails"><code>RunConfig.run_handoff_input_guardrails</code></a>。</p>
-<p>对于因等待审批而暂停的运行，请使用本地历史记录，并从运行开始时启用该选项，在每次恢复时也保持启用。如果恢复时未启用该选项，运行器会抛出 <code>UserError</code>。请启用该选项，然后使用同一个 <code>RunState</code> 重试。如果在受安全防护措施保护的任务转移期间、目标智能体首次成功收到模型响应之前创建了检查点，则无法从该检查点恢复。</p>
+<p>对于因等待审批而暂停的运行，请使用本地历史记录，并在运行开始时和每次恢复时都启用此选项。如果恢复时未启用该选项，运行器会引发 <code>UserError</code>。请启用该选项后，使用同一个 <code>RunState</code> 重试。如果在启用检查的任务转移期间，目标智能体的模型尚未成功返回首次响应，则此时创建的检查点无法用于恢复运行。</p>
+<h3 id="input-guardrails-for-live-messages">实时消息的输入安全防护措施</h3>
+<p>当前智能体会检查<a href="../running_agents/#send-input-to-an-active-run">实时消息</a>。任务转移后，接收智能体可能会对同一条消息检查两次。</p>
+<ol>
+<li>运行器使用当前智能体和 <code>RunConfig</code> 上的输入安全防护措施检查这批新消息。即使在 <code>run_handoff_input_guardrails=False</code> 的情况下，这些检查也会运行。如果这批消息被拒绝，实时消息会留在队列中。</li>
+<li>如果启用<a href="#input-guardrails-after-a-handoff">任务转移检查</a>，接收智能体还会在首次调用模型前检查其完整输入。如果这项检查失败，队列可能已经清空，而会话中可能已有这些消息。</li>
+</ol>
+<p>发送替代消息前，请先<a href="../results/#add-input-before-resuming">确认消息所在的位置</a>。</p>
 <h2 id="output-guardrails">输出安全防护措施</h2>
+<p>使用<a href="../running_agents/#send-input-to-an-active-run">实时输入</a>时，后续消息可以在智能体给出答案后开启新的轮次。每个生成候选答案的智能体都会运行自己的输出安全防护措施。例如，如果后续消息引发任务转移，运行器可以先检查第一个智能体的答案，再检查接收智能体的答案。</p>
 <p>输出安全防护措施分 3 步运行：</p>
 <ol>
 <li>首先，安全防护措施接收智能体生成的输出。</li>
-<li>然后，安全防护措施函数运行并生成 <a class="autorefs autorefs-internal" title="GuardrailFunctionOutput
+<li>接着，安全防护函数运行并生成一个 <a class="autorefs autorefs-internal" title="GuardrailFunctionOutput
 
 
   
       dataclass
-  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a>，随后将其封装在 <a class="autorefs autorefs-internal" title="OutputGuardrailResult
+  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a>，随后将其包装在一个 <a class="autorefs autorefs-internal" title="OutputGuardrailResult
 
 
   
@@ -2094,43 +2126,43 @@
 
   
       instance-attribute
-  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput.tripwire_triggered"><code>.tripwire_triggered</code></a> 是否为 true。如果为 true，则抛出 <a class="autorefs autorefs-internal" title="OutputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.OutputGuardrailTripwireTriggered"><code>OutputGuardrailTripwireTriggered</code></a> 异常，以便你适当地回复用户或处理该异常。</li>
+  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput.tripwire_triggered"><code>.tripwire_triggered</code></a> 是否为真。如果为真，则引发 <a class="autorefs autorefs-internal" title="OutputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.OutputGuardrailTripwireTriggered"><code>OutputGuardrailTripwireTriggered</code></a> 异常，以便你适当地回应用户或处理该异常。</li>
 </ol>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>输出安全防护措施用于检查智能体的最终输出，因此只有当该智能体是<em>最后一个</em>智能体时，其输出安全防护措施才会运行。与输入安全防护措施类似，这样设计是因为安全防护措施通常与具体智能体相关：不同的智能体会运行不同的安全防护措施，因此将相关代码放在一起更便于阅读。</p>
-<p>输出安全防护措施始终在智能体执行完毕后运行，因此不支持 <code>run_in_parallel</code> 参数。</p>
+<p>结束钩子和输出安全防护措施可能运行多次。请等待 <code>Runner.run()</code> 返回，或在消费完 <code>result.stream_events()</code> 后，再发布<a href="../results/#final-output">最终输出</a>。</p>
+<p>输出安全防护措施始终在智能体执行完成后运行，因此不支持 <code>run_in_parallel</code> 参数。</p>
 </div>
-<p>输出安全防护措施触发中止条件与安全防护措施函数抛出异常时，会话的行为不同。触发中止条件会拒绝候选最终输出。触发时，运行器会要求配置的会话持久化已完成的工具调用项和工具输出项，以及重放这些调用所需的推理上下文，但不保存被拒绝的候选最终输出。流式传输运行和非流式传输运行均适用此规则。如果安全防护措施函数没有返回触发中止的结果，而是抛出异常，运行器会将判定视为未知，并在向上传播该异常之前，要求配置的会话持久化最后一轮中已完成的条目。如果会话写入也失败，则优先抛出会话写入错误。流式传输运行与非流式传输运行的持久化顺序相同，并从 <code>stream_events()</code> 抛出最终异常。如果在输出安全防护措施运行期间调用 <a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>RunResultStreaming.cancel()</code></a> 立即取消，则会取消正在执行的安全防护措施，且不会开始将最后一轮写入会话。</p>
-<p>作为最终输出的函数工具结果需要额外处理，因为在智能体级输出安全防护措施检查该值之前，工具已经执行完毕。当 <a class="autorefs autorefs-internal" title="tool_use_behavior
+<p>输出安全防护措施触发熔断与安全防护函数引发异常时，会话的行为不同。熔断会拒绝候选最终输出。触发熔断时，运行器会要求已配置的会话持久化已完成的工具调用项和工具输出项，以及重放这些调用所需的所有推理上下文，但不会保存被拒绝的候选最终输出。无论是否使用流式传输，运行器都会应用此熔断规则。如果安全防护函数引发异常，而不是返回熔断结果，运行器会将判定视为未知，并在抛出安全防护措施的异常前，要求已配置的会话持久化最终轮次中已完成的项目。如果此次会话写入也失败，则优先抛出会话写入错误。流式传输运行与非流式传输运行采用相同的持久化顺序，并从 <code>stream_events()</code> 抛出最终异常。如果在输出安全防护措施运行期间立即调用 <a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>RunResultStreaming.cancel()</code></a>，则会取消正在运行的安全防护措施，并且不会开始写入最终轮次的会话数据。</p>
+<p>用作最终输出的函数工具结果需要额外处理，因为智能体级输出安全防护措施检查该值时，工具已经执行完毕。当 <a class="autorefs autorefs-internal" title="tool_use_behavior
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/agent/#agents.agent.Agent.tool_use_behavior"><code>Agent.tool_use_behavior</code></a> 将该工具结果作为最终输出，而输出安全防护措施触发中止条件并拒绝该输出时，SDK 仅在可以使用已验证字段重建函数调用及其输出时，才会保留这对可重放的条目。保留的 <code>function_call_output</code> 负载会被替换为默认文本 <code>"Output withheld by an output guardrail."</code>；原始工具输出负载不会保留在会话、<code>RunState</code>、流式传输结果状态或沙盒内存输入中。SDK 仍会保留重放所需的、经过验证的函数调用元数据，包括函数参数，因此这些元数据可能包含也曾出现在被拒绝输出中的数据。当前响应中的 <a class="autorefs autorefs-internal" title="OutputGuardrailResult
+  " href="../../ref/agent/#agents.agent.Agent.tool_use_behavior"><code>Agent.tool_use_behavior</code></a> 将该工具结果用作最终输出，且输出安全防护措施触发熔断并拒绝该结果时，SDK 只有在能根据已验证的字段重建函数调用和输出对的情况下，才会保留这对可重放的数据。保留的 <code>function_call_output</code> 载荷会替换为默认文本 <code>"Output withheld by an output guardrail."</code>；原始工具输出载荷不会保留在会话、<code>RunState</code>、流式传输结果状态或沙盒内存输入中。SDK 仍会保留重放所需且已验证的函数调用元数据，包括函数参数，因此这些元数据可能包含也曾出现在被拒绝输出中的数据。当前响应中的 <a class="autorefs autorefs-internal" title="OutputGuardrailResult
 
 
   
       dataclass
-  " href="../../ref/guardrail/#agents.guardrail.OutputGuardrailResult"><code>OutputGuardrailResult</code></a> 对象也会用确定后的占位文本替换 <code>agent_output</code>，并清空 <code>output_info</code>。当前响应中的 <a class="autorefs autorefs-internal" title="ToolOutputGuardrailResult
+  " href="../../ref/guardrail/#agents.guardrail.OutputGuardrailResult"><code>OutputGuardrailResult</code></a> 对象也会使用最终确定的占位文本替换 <code>agent_output</code>，并清空 <code>output_info</code>。当前响应中的 <a class="autorefs autorefs-internal" title="ToolOutputGuardrailResult
 
 
   
       dataclass
-  " href="../../ref/tool_guardrails/#agents.tool_guardrails.ToolOutputGuardrailResult"><code>ToolOutputGuardrailResult</code></a> 对象会保留允许或拒绝的行为类型，但会用相同的占位文本替换承载数据的 <code>output_info</code> 和拒绝消息。先前已接受的轮次和安全防护措施结果保持不变。如果响应包含推理内容或采用 SDK 无法安全清理的其他结构，SDK 会丢弃当前响应的整个后缀，而不会保留被拒绝的输出负载。安全防护措施函数抛出异常时，并未返回拒绝判定，因此，以工具结果作为最终输出的完整轮次会遵循上文所述的异常持久化规则。</p>
-<p>如果应用需要使用其他不含数据的占位文本，请将 <a class="autorefs autorefs-internal" title="output_guardrail_blocked_message
+  " href="../../ref/tool_guardrails/#agents.tool_guardrails.ToolOutputGuardrailResult"><code>ToolOutputGuardrailResult</code></a> 对象会保留允许或拒绝的行为类型，但会使用相同的占位文本替换包含载荷的 <code>output_info</code> 和拒绝消息。此前已接受的轮次和安全防护结果保持不变。如果响应包含推理内容，或采用 SDK 无法安全清理的其他结构，SDK 会丢弃当前响应对应的整个后缀，而不是保留被拒绝的输出载荷。安全防护函数引发异常时，并未返回拒绝判定，因此以工具结果作为最终输出的已完成轮次会遵循上述异常持久化行为。</p>
+<p>如果应用需要其他不含数据的占位文本，请将 <a class="autorefs autorefs-internal" title="output_guardrail_blocked_message
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.output_guardrail_blocked_message"><code>RunConfig.output_guardrail_blocked_message</code></a> 设置为非空字符串或同步格式化函数。格式化函数会收到 <a class="autorefs autorefs-internal" title="OutputGuardrailBlockedMessageArgs
+  " href="../../ref/run/#agents.run.RunConfig.output_guardrail_blocked_message"><code>RunConfig.output_guardrail_blocked_message</code></a> 设置为非空字符串或同步格式化函数。格式化函数接收 <a class="autorefs autorefs-internal" title="OutputGuardrailBlockedMessageArgs
 
 
   
       dataclass
-  " href="../ref/run_config/#agents.run_config.OutputGuardrailBlockedMessageArgs"><code>OutputGuardrailBlockedMessageArgs</code></a>，其中包含 SDK 的默认文本、安全防护措施名称、智能体和当前运行上下文。它不会收到被拒绝的工具输出或安全防护措施的 <code>output_info</code>。凡是 SDK 保留经清理的、以工具结果作为最终输出的轮次，返回的文本都会随之持久化和重放。因此，请确保文本不含敏感数据，也不要从运行上下文中复制秘密信息。如果格式化函数抛出异常、返回 <code>None</code>、返回空值或非字符串值，或者返回可等待对象，SDK 会使用默认占位文本。构造 <code>RunConfig</code> 时，不接受异步格式化函数。</p>
+  " href="../ref/run_config/#agents.run_config.OutputGuardrailBlockedMessageArgs"><code>OutputGuardrailBlockedMessageArgs</code></a>，其中包含 SDK 默认文本、安全防护措施的名称、智能体和当前运行上下文。它不会收到被拒绝的工具输出或安全防护措施的 <code>output_info</code>。凡是 SDK 保留清理后的最终工具轮次的地方，都会持久化并重放返回的文本，因此请勿在其中包含敏感数据，也不要从运行上下文复制机密信息。如果格式化函数引发异常、返回 <code>None</code>、返回空值或非字符串值，或者返回可等待对象，SDK 会使用默认占位文本。构造 <code>RunConfig</code> 时，异步格式化函数会被拒绝。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">OutputGuardrailBlockedMessageArgs</span><span class="p">,</span> <span class="n">RunConfig</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
@@ -2141,11 +2173,11 @@
 </span><span id="__span-0-8"><a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="n">run_config</span> <span class="o">=</span> <span class="n">RunConfig</span><span class="p">(</span><span class="n">output_guardrail_blocked_message</span><span class="o">=</span><span class="n">blocked_message</span><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="tool-guardrails">工具安全防护措施</h2>
-<p>工具安全防护措施封装 <strong><code>FunctionTool</code> 实例</strong>，让你可以在工具执行前后验证或阻止相关调用。它们配置在工具本身上，每次调用该工具时都会运行。</p>
+<p>工具安全防护措施封装 <strong><code>FunctionTool</code> 实例</strong>，使你能够在执行前后验证或阻止对这些工具的调用。它们在工具本身上配置，并在每次调用该工具时运行。</p>
 <ul>
-<li>工具输入安全防护措施在工具执行前运行，可以跳过调用、用消息替换输出，或触发中止条件。</li>
-<li>工具输出安全防护措施在工具执行后运行，可以替换输出或触发中止条件。</li>
-<li>如果函数工具需要审批，工具输入安全防护措施通常会在审批通过后、工具执行前立即运行。如果希望在发出等待审批的中断信号之前运行这些输入检查，请将 <a class="autorefs autorefs-internal" title="tool_execution
+<li>工具输入安全防护措施在工具执行前运行，可以跳过调用、用消息替换输出，或触发熔断。</li>
+<li>工具输出安全防护措施在工具执行后运行，可以替换输出或触发熔断。</li>
+<li>如果函数工具需要审批，工具输入安全防护措施通常在获批后、即将执行前运行。如果希望在发出等待审批的中断之前运行这些输入检查，请将 <a class="autorefs autorefs-internal" title="tool_execution
 
 
   
@@ -2156,21 +2188,21 @@
 
   
       dataclass
-  " href="../ref/run_config/#agents.run_config.ToolExecutionConfig"><code>ToolExecutionConfig(pre_approval_tool_input_guardrails=True)</code></a>。通过审批前检查的调用，仍会在审批通过之后、工具执行之前再次接受检查。</li>
-<li>工具安全防护措施使用 <code>FunctionTool</code> 执行管道。你可以将其直接附加到使用 <code>tool</code> 或 <a class="autorefs autorefs-internal" title="function_tool" href="../../ref/tool/#agents.tool.function_tool"><code>function_tool</code></a> 创建的自定义工具上。你也可以在本地MCP服务器上设置 <code>tool_input_guardrails</code> 和 <code>tool_output_guardrails</code>，SDK 会将这两个列表附加到该服务器公开的每个工具上。任务转移通过 SDK 的任务转移管道运行，而不经过函数工具管道，因此工具安全防护措施不适用于任务转移调用本身。托管工具（<code>WebSearchTool</code>、<code>FileSearchTool</code>、<code>HostedMCPTool</code>、<code>CodeInterpreterTool</code>、<code>ImageGenerationTool</code>）和内置执行工具（<code>ComputerTool</code>、<code>ShellTool</code>、<code>ApplyPatchTool</code>、<code>LocalShellTool</code>）不使用此安全防护管道，而 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 目前也未直接提供工具安全防护措施的配置选项。有关本地MCP配置，请参阅 <a href="../mcp/#tool-guardrails">MCP服务器工具安全防护措施</a>。</li>
+  " href="../ref/run_config/#agents.run_config.ToolExecutionConfig"><code>ToolExecutionConfig(pre_approval_tool_input_guardrails=True)</code></a>。通过审批前检查的调用仍会在获批后、工具执行前再次接受检查。</li>
+<li>工具安全防护措施使用 <code>FunctionTool</code> 执行管道。你可以将它们直接添加到使用 <code>tool</code> 或 <a class="autorefs autorefs-internal" title="function_tool" href="../../ref/tool/#agents.tool.function_tool"><code>function_tool</code></a> 创建的自定义工具上。也可以在本地MCP服务器上设置 <code>tool_input_guardrails</code> 和 <code>tool_output_guardrails</code>；SDK 会将这两个列表附加到该服务器提供的每个工具上。任务转移通过 SDK 的任务转移管道而非函数工具管道运行，因此工具安全防护措施不适用于任务转移调用本身。托管工具（<code>WebSearchTool</code>、<code>FileSearchTool</code>、<code>HostedMCPTool</code>、<code>CodeInterpreterTool</code>、<code>ImageGenerationTool</code>）和内置执行工具（<code>ComputerTool</code>、<code>ShellTool</code>、<code>ApplyPatchTool</code>、<code>LocalShellTool</code>）不使用此安全防护管道，<a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 目前也不直接提供工具安全防护选项。有关本地MCP配置，请参阅<a href="../mcp/#tool-guardrails">MCP服务器的工具安全防护措施</a>。</li>
 </ul>
-<p>详情请参阅下面的代码片段。</p>
-<h2 id="tripwires">中止条件</h2>
-<p>如果智能体的输入或输出未通过安全防护检查，安全防护措施可以通过触发中止条件来发出信号。运行器会立即抛出 <code>InputGuardrailTripwireTriggered</code> 或 <code>OutputGuardrailTripwireTriggered</code> 异常，并停止智能体执行。工具安全防护措施使用对应的 <code>ToolInputGuardrailTripwireTriggered</code> 和 <code>ToolOutputGuardrailTripwireTriggered</code> 异常。</p>
-<p>对于智能体级中止条件，异常的 <code>guardrail_result</code> 标识触发中止的安全防护措施。对于运行器因输入检查触发中止条件而抛出的异常，<code>exception.run_data.input_guardrail_results</code> 包含运行停止前所有已完成的输入安全防护措施结果，包括触发中止的结果。输出检查触发中止条件时，可以通过 <code>exception.run_data.output_guardrail_results</code> 获取相应的累积结果。</p>
-<p>工具安全防护措施触发中止条件时，相应的异常会直接公开触发中止的 <code>guardrail</code> 和 <code>output</code>。这些异常的 <code>run_data.tool_input_guardrail_results</code> 和 <code>run_data.tool_output_guardrail_results</code> 列表保留了从失败前已完成的轮次中累积的结果；触发中止的结果可通过异常的 <code>output</code> 获取。对于由运行器管理的其他失败，例如 <code>MaxTurnsExceeded</code>，这些列表也会保留已完成的工具安全防护措施结果。<code>stream_events()</code> 抛出异常后，流式传输结果会公开相同的智能体和工具安全防护措施累积结果列表。如果异常是在运行器管理的执行路径之外抛出的，<code>run_data</code> 可能为 <code>None</code>。</p>
+<p>详情请参阅下方的代码片段。</p>
+<h2 id="tripwires">熔断机制</h2>
+<p>如果智能体的输入或输出未通过安全防护检查，安全防护措施可通过触发熔断来发出信号。运行器会立即引发 <code>InputGuardrailTripwireTriggered</code> 或 <code>OutputGuardrailTripwireTriggered</code> 异常，并停止智能体的执行。工具安全防护措施使用对应的 <code>ToolInputGuardrailTripwireTriggered</code> 和 <code>ToolOutputGuardrailTripwireTriggered</code> 异常。</p>
+<p>对于智能体级熔断，异常的 <code>guardrail_result</code> 标识触发熔断的安全防护措施。如果运行器因输入检查触发熔断而引发异常，<code>exception.run_data.input_guardrail_results</code> 会包含运行停止前已完成的所有输入安全防护检查结果，包括触发熔断的结果。输出熔断则通过 <code>exception.run_data.output_guardrail_results</code> 提供相应的累计结果。</p>
+<p>工具熔断异常则直接公开触发熔断的 <code>guardrail</code> 和 <code>output</code>。异常的 <code>run_data.tool_input_guardrail_results</code> 和 <code>run_data.tool_output_guardrail_results</code> 列表会保留故障发生前已完成轮次的累计结果；触发熔断的结果可通过异常的 <code>output</code> 获取。其他由运行器管理的故障（例如 <code>MaxTurnsExceeded</code>）也会在这些列表中保留已完成的工具安全防护检查结果。<code>stream_events()</code> 引发异常后，流式传输结果会公开相同的智能体和工具安全防护检查累计结果列表。如果异常是在运行器管理的执行路径之外引发的，<code>run_data</code> 可能为 <code>None</code>。</p>
 <h2 id="implementing-a-guardrail">安全防护措施的实现</h2>
-<p>你需要提供一个函数，用于接收输入并返回 <a class="autorefs autorefs-internal" title="GuardrailFunctionOutput
+<p>你需要提供一个接收输入并返回 <a class="autorefs autorefs-internal" title="GuardrailFunctionOutput
 
 
   
       dataclass
-  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a>。在本示例中，我们将在该函数内部运行一个智能体来完成检查。</p>
+  " href="../../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput"><code>GuardrailFunctionOutput</code></a> 的函数。在此示例中，我们将通过在函数内部运行一个智能体来实现。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>    <span class="n">Agent</span><span class="p">,</span>
@@ -2224,12 +2256,12 @@
 </span><span id="__span-1-51"><a id="__codelineno-1-51" name="__codelineno-1-51" href="#__codelineno-1-51"></a>        <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;Math homework guardrail tripped&quot;</span><span class="p">)</span>
 </span></code></pre></div>
 <ol>
-<li>我们将在安全防护措施函数中使用这个智能体。</li>
-<li>这是接收智能体输入和上下文并返回结果的安全防护措施函数。</li>
-<li>我们可以在安全防护措施结果中附加额外信息。</li>
-<li>这是定义工作流的实际智能体。</li>
+<li>我们会在安全防护函数中使用这个智能体。</li>
+<li>这是安全防护函数，负责接收智能体的输入和上下文，并返回结果。</li>
+<li>我们可以在安全防护检查结果中附加额外信息。</li>
+<li>这是实际定义工作流的智能体。</li>
 </ol>
-<p>输出安全防护措施的实现方式类似。</p>
+<p>输出安全防护措施的实现方式与此类似。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="n">Agent</span><span class="p">,</span>
@@ -2287,12 +2319,12 @@
 </span><span id="__span-2-55"><a id="__codelineno-2-55" name="__codelineno-2-55" href="#__codelineno-2-55"></a>        <span class="nb">print</span><span class="p">(</span><span class="s2">&quot;Math output guardrail tripped&quot;</span><span class="p">)</span>
 </span></code></pre></div>
 <ol>
-<li>这是实际智能体的输出类型。</li>
+<li>这是实际定义工作流的智能体的输出类型。</li>
 <li>这是安全防护措施的输出类型。</li>
-<li>这是接收智能体输出并返回结果的安全防护措施函数。</li>
-<li>这是定义工作流的实际智能体。</li>
+<li>这是安全防护函数，负责接收智能体的输出并返回结果。</li>
+<li>这是实际定义工作流的智能体。</li>
 </ol>
-<p>最后，下面是工具安全防护措施的代码示例。</p>
+<p>最后，下面是工具安全防护措施的示例。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>    <span class="n">Agent</span><span class="p">,</span>

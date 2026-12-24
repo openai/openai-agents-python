@@ -837,7 +837,7 @@
   <span class="md-ellipsis">
     
   
-    파이프라인 및 워크플로
+    파이프라인과 워크플로
   
 
     
@@ -1153,7 +1153,7 @@
   <a href="#choose-the-right-result-surface" class="md-nav__link">
     <span class="md-ellipsis">
       
-        용도에 맞는 결과 인터페이스 선택
+        용도에 맞는 결과 API 선택
       
     </span>
   </a>
@@ -1214,12 +1214,12 @@
   <a href="#continue-or-resume-the-conversation" class="md-nav__link">
     <span class="md-ellipsis">
       
-        대화 이어가기 또는 재개
+        대화 계속 및 재개
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="대화 이어가기 또는 재개">
+    <nav class="md-nav" aria-label="대화 계속 및 재개">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1237,12 +1237,12 @@
   <a href="#interruptions-and-run-state" class="md-nav__link">
     <span class="md-ellipsis">
       
-        인터럽션과 실행 상태
+        인터럽션(중단 처리) 및 실행 상태
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="인터럽션과 실행 상태">
+    <nav class="md-nav" aria-label="인터럽션(중단 처리) 및 실행 상태">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1315,7 +1315,7 @@
   <a href="#raw-responses" class="md-nav__link">
     <span class="md-ellipsis">
       
-        가공되지 않은 응답
+        원시 응답
       
     </span>
   </a>
@@ -1957,7 +1957,7 @@
   <a href="#choose-the-right-result-surface" class="md-nav__link">
     <span class="md-ellipsis">
       
-        용도에 맞는 결과 인터페이스 선택
+        용도에 맞는 결과 API 선택
       
     </span>
   </a>
@@ -2018,12 +2018,12 @@
   <a href="#continue-or-resume-the-conversation" class="md-nav__link">
     <span class="md-ellipsis">
       
-        대화 이어가기 또는 재개
+        대화 계속 및 재개
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="대화 이어가기 또는 재개">
+    <nav class="md-nav" aria-label="대화 계속 및 재개">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -2041,12 +2041,12 @@
   <a href="#interruptions-and-run-state" class="md-nav__link">
     <span class="md-ellipsis">
       
-        인터럽션과 실행 상태
+        인터럽션(중단 처리) 및 실행 상태
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="인터럽션과 실행 상태">
+    <nav class="md-nav" aria-label="인터럽션(중단 처리) 및 실행 상태">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -2119,7 +2119,7 @@
   <a href="#raw-responses" class="md-nav__link">
     <span class="md-ellipsis">
       
-        가공되지 않은 응답
+        원시 응답
       
     </span>
   </a>
@@ -2222,15 +2222,15 @@
 
 
 <h1 id="_1">결과</h1>
-<p><code>Runner.run</code> 메서드를 호출하면 다음 두 결과 유형 중 하나가 반환됩니다.</p>
+<p><code>Runner.run</code> 메서드를 호출하면 다음 두 결과 유형 중 하나를 받습니다.</p>
 <ul>
-<li><code>Runner.run(...)</code> 또는 <code>Runner.run_sync(...)</code>에서 반환하는 <a class="autorefs autorefs-internal" title="RunResult
+<li><code>Runner.run(...)</code> 또는 <code>Runner.run_sync(...)</code>의 결과: <a class="autorefs autorefs-internal" title="RunResult
 
 
   
       dataclass
   " href="../../ref/result/#agents.result.RunResult"><code>RunResult</code></a></li>
-<li><code>Runner.run_streamed(...)</code>에서 반환하는 <a class="autorefs autorefs-internal" title="RunResultStreaming
+<li><code>Runner.run_streamed(...)</code>의 결과: <a class="autorefs autorefs-internal" title="RunResultStreaming
 
 
   
@@ -2242,7 +2242,7 @@
 
   
       dataclass
-  " href="../../ref/result/#agents.result.RunResultBase"><code>RunResultBase</code></a>를 상속합니다. 이 기본 클래스는 <code>final_output</code>, <code>new_items</code>, <code>last_agent</code>, <code>raw_responses</code>, <code>to_state()</code> 등의 공통 결과 인터페이스를 제공합니다.</p>
+  " href="../../ref/result/#agents.result.RunResultBase"><code>RunResultBase</code></a>을 상속합니다. 이 기본 클래스는 <code>final_output</code>, <code>new_items</code>, <code>last_agent</code>, <code>raw_responses</code>, <code>to_state()</code> 등 공통 결과 API를 제공합니다.</p>
 <p><code>RunResultStreaming</code>는 <a class="autorefs autorefs-internal" title="stream_events
 
 
@@ -2259,23 +2259,23 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultStreaming.is_complete"><code>is_complete</code></a>, <a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>cancel(...)</code></a>과 같은 스트리밍 전용 기능을 추가로 제공합니다.</p>
-<h2 id="choose-the-right-result-surface">용도에 맞는 결과 인터페이스 선택</h2>
-<p>대부분의 애플리케이션에는 몇 가지 결과 속성이나 헬퍼만 있으면 됩니다.</p>
+  " href="../../ref/result/#agents.result.RunResultStreaming.is_complete"><code>is_complete</code></a>, <a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>cancel(...)</code></a> 등 스트리밍 전용 제어 기능을 추가로 제공합니다.</p>
+<h2 id="choose-the-right-result-surface">용도에 맞는 결과 API 선택</h2>
+<p>대부분의 애플리케이션에서는 다음 결과 속성이나 헬퍼 중 몇 가지만 있으면 됩니다.</p>
 <table>
 <thead>
 <tr>
-<th>필요한 정보 또는 기능</th>
-<th>사용 항목</th>
+<th>필요한 정보</th>
+<th>사용할 API</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>한 번의 실행에서 나온 최종 출력</td>
+<td>단일 실행의 최종 출력</td>
 <td><code>final_output</code></td>
 </tr>
 <tr>
-<td>전체 로컬 대화 기록을 포함하며 다음 턴에 그대로 다시 사용할 수 있는 입력 목록</td>
+<td>전체 로컬 대화 기록을 담은, 재사용 가능한 다음 턴 입력 목록</td>
 <td><code>to_input_list()</code></td>
 </tr>
 <tr>
@@ -2287,8 +2287,17 @@
 <td><code>last_agent</code></td>
 </tr>
 <tr>
-<td><code>previous_response_id</code>을 사용한 OpenAI Responses API 체인 연결</td>
+<td><code>previous_response_id</code>을 사용한 OpenAI Responses API 응답 연결</td>
 <td><code>last_response_id</code></td>
+</tr>
+<tr>
+<td>모델이 일시 중지된 이유와 실행을 재개하는 방법</td>
+<td><a class="autorefs autorefs-internal" title="checkpoint_reason
+
+
+  
+      property
+  " href="../../ref/result/#agents.result.RunResultBase.checkpoint_reason"><code>checkpoint_reason</code></a> 및 <code>to_state()</code></td>
 </tr>
 <tr>
 <td>대기 중인 승인과 재개 가능한 스냅샷</td>
@@ -2299,7 +2308,7 @@
 <td><code>agent_tool_invocation</code></td>
 </tr>
 <tr>
-<td>가공되지 않은 모델 호출 데이터 또는 가드레일 진단 정보</td>
+<td>원시 모델 호출 데이터 또는 가드레일 진단 정보</td>
 <td><code>raw_responses</code> 및 가드레일 결과 배열</td>
 </tr>
 </tbody>
@@ -2312,20 +2321,43 @@
       instance-attribute
   " href="../../ref/result/#agents.result.RunResultBase.final_output"><code>final_output</code></a> 속성에는 마지막으로 실행된 에이전트의 최종 출력이 들어 있습니다. 값은 다음 중 하나입니다.</p>
 <ul>
-<li>마지막 에이전트에 <code>output_type</code>이 정의되어 있지 않으면 <code>str</code></li>
-<li>모델이 최종 답변을 생성했고 마지막 에이전트에 출력 유형이 정의되어 있으면 <code>last_agent.output_type</code> 유형의 객체</li>
-<li>승인 인터럽션(중단 처리)으로 일시 중지되는 등 최종 출력이 생성되기 전에 실행이 멈췄으면 <code>None</code></li>
+<li>마지막 에이전트에 <code>output_type</code>가 정의되지 않은 경우: <code>str</code></li>
+<li>모델이 최종 답변을 생성했고 마지막 에이전트에 출력 타입이 정의된 경우: <code>last_agent.output_type</code> 타입의 객체</li>
+<li>체크포인트나 도구 승인 등으로 인해 최종 출력이 생성되기 전에 실행이 멈춘 경우: <code>None</code></li>
 </ul>
-<p><code>stop_on_first_tool</code>을 사용하는 경우처럼 <a href="../agents/#tool-use-behavior">도구 사용 동작</a>에 따라 도구 결과로 실행이 끝나면, SDK는 <code>output_type</code>를 사용해 답변을 파싱하는 모델 단계를 건너뜁니다. 사용자 정의 <code>output_type</code>를 사용하는 경우에는 <code>final_output</code>을 해당 유형으로 사용하기 전에 도구 결과를 직접 검증하세요.</p>
-<p>출력 가드레일은 실행이 끝나기 전에 동작합니다. 출력 가드레일에서 Pydantic 모델을 기대한다면 도구가 검증된 모델 인스턴스를 반환하도록 하세요. 도구 오류로 인해 문자열이 반환될 수 있으므로, 가드레일에서 모델 필드를 읽기 전에 출력 유형을 확인하세요. <code>final_output_as()</code>은 값을 파싱하거나 변환하지 않습니다.</p>
+<p><code>stop_on_first_tool</code>를 사용하는 경우처럼 <a href="../agents/#tool-use-behavior">도구 사용 동작</a>에 따라 도구 결과로 실행이 끝나면 SDK는 <code>output_type</code>을 사용해 답변을 파싱하는 모델 단계를 건너뜁니다. 사용자 지정 <code>output_type</code>을 사용한다면 <code>final_output</code>을 해당 타입으로 취급하기 전에 도구 결과를 직접 검증하세요.</p>
+<p>출력 가드레일은 실행이 끝나기 전에 동작합니다. 출력 가드레일이 Pydantic 모델을 기대한다면 도구가 검증된 모델 인스턴스를 반환하도록 하세요. 도구 오류 시에는 대신 문자열이 반환될 수 있으므로, 가드레일에서 모델 필드를 읽기 전에 출력 타입을 확인하세요. <code>final_output_as()</code>는 값을 파싱하거나 변환하지 않습니다.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p><code>final_output</code>의 타입은 <code>Any</code>입니다. 핸드오프에 따라 실행을 마무리하는 에이전트가 달라질 수 있으므로, SDK는 가능한 모든 출력 유형을 정적으로 알 수 없습니다.</p>
+<p><code>final_output</code>의 타입은 <code>Any</code>입니다. 핸드오프에 따라 실행을 마치는 에이전트가 달라질 수 있으므로, SDK는 가능한 모든 출력 타입을 정적으로 알 수 없습니다.</p>
 </div>
-<p>스트리밍 실행에서는 <code>stream_events()</code>을 끝까지 소비하고 대기 중인 승인이 있는지 확인한 다음 <code>final_output</code>을 읽으세요. <a href="../streaming/#choose-what-to-show-users">사용자에게 표시할 내용 선택</a>을 참조하세요.</p>
+<p>스트리밍 실행에서는 먼저 <a href="../streaming/#choose-what-to-show-users"><code>stream_events()</code></a>의 소비를 마치세요. 답변을 표시하기 전에 실행이 멈춘 이유를 확인하세요.</p>
+<table>
+<thead>
+<tr>
+<th>확인한 상태</th>
+<th>수행할 작업</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>result.checkpoint_reason == "reasoning_deadline_exceeded"</code></td>
+<td><code>result.to_state()</code>를 저장하세요. 모델이 일시 중지되었으며 <code>interruptions</code>는 비어 있습니다. 남은 턴이 있고 에이전트가 계속 진행하기를 원한다면 <a href="../running_agents/#resume-in-another-process">기한을 갱신하세요</a>.</td>
+</tr>
+<tr>
+<td><code>result.interruptions</code>에 도구 호출이 있음</td>
+<td><a href="#interruptions-and-run-state">호출을 검토하고</a> 저장된 상태에서 각 호출을 승인하거나 거부하세요.</td>
+</tr>
+<tr>
+<td>에이전트가 답변을 내고 실행을 마침</td>
+<td><code>result.final_output</code>을 사용하세요. 앞선 메시지에는 진행 중인 작업에 관한 설명이 들어 있을 수 있습니다.</td>
+</tr>
+</tbody>
+</table>
+<p>사용자 지정 모델은 다른 체크포인트 사유를 제공할 수 있습니다. 모델의 재개 지침을 따르세요. 취소한 후에는 다음 턴을 시작하기 전에 <a href="../streaming/#cancel-streaming-after-the-current-turn">실행이 어디에서 멈췄는지 확인하세요</a>.</p>
 <h2 id="choose-which-messages-to-show-in-chat">채팅에 표시할 메시지 선택</h2>
-<p>사용자 질문 하나로 여러 실행이 시작될 수 있습니다. 라우터는 튜터를 선택하기 위해 <code>math</code>를 반환할 수 있습니다. 튜터는 두 번째 실행에서 질문에 답합니다. 각 실행에는 고유한 <code>final_output</code>이 있습니다. <code>assistant</code> 역할이나 메시지의 <code>phase</code>만으로는 어떤 출력을 채팅에 표시해야 하는지 알 수 없습니다.</p>
-<p>사용자에게 표시할 채팅 기록은 앱에서 관리하세요. 이 예제에서는 두 실행이 <a href="../running_agents/#server-managed-conversations">서버 관리형 대화</a>를 공유합니다. 튜터의 대화 기록에 질문과 라우팅 결정이 이미 있으므로 두 번째 실행에서는 새 지시만 보냅니다.</p>
+<p>사용자 질문 하나로 여러 실행이 시작될 수 있습니다. 라우터는 튜터를 선택하기 위해 <code>math</code>을 반환할 수 있습니다. 튜터는 두 번째 실행에서 질문에 답합니다. 각 실행에는 자체 <code>final_output</code>가 있습니다. <code>assistant</code> 역할이나 메시지의 <code>phase</code>만으로는 어떤 출력을 채팅에 표시할지 알 수 없습니다.</p>
+<p>사용자에게 표시할 채팅 내역은 앱에서 관리하세요. 이 예제에서는 두 실행이 <a href="../running_agents/#server-managed-conversations">서버 관리형 대화</a>를 공유합니다. 튜터의 대화 기록에 질문과 라우팅 결정이 이미 있으므로, 두 번째 실행에서는 새 지시만 보냅니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai</span><span class="w"> </span><span class="kn">import</span> <span class="n">AsyncOpenAI</span>
@@ -2370,15 +2402,15 @@
 </span><span id="__span-0-42"><a id="__codelineno-0-42" name="__codelineno-0-42" href="#__codelineno-0-42"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
 </span><span id="__span-0-43"><a id="__codelineno-0-43" name="__codelineno-0-43" href="#__codelineno-0-43"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
-<p>질문과 <code>visible_chat</code>에서 얻은 튜터의 답변을 앱에 저장하세요. 사용자가 채팅을 다시 열면 저장한 메시지를 불러오세요. 다음 턴에는 대화 ID를 재사용하고 새 질문만 보내세요. <code>to_input_list()</code>을 보내면 서버에 이미 있는 항목을 중복 전송하게 됩니다.</p>
+<p>질문과 <code>visible_chat</code>에서 가져온 튜터의 답변을 앱에 저장하세요. 사용자가 채팅을 다시 열면 이 메시지를 불러오세요. 다음 턴에서는 대화 ID를 재사용하고 새 질문만 보내세요. <code>to_input_list()</code>을 보내면 서버에 이미 있는 항목을 다시 보내게 됩니다.</p>
 <h2 id="input-next-turn-history-and-new-items">입력, 다음 턴 기록, 새 항목</h2>
-<p>각 인터페이스는 서로 다른 정보를 제공합니다.</p>
+<p>각 속성과 헬퍼는 서로 다른 정보를 제공합니다.</p>
 <table>
 <thead>
 <tr>
 <th>속성 또는 헬퍼</th>
-<th>포함 내용</th>
-<th>주요 용도</th>
+<th>포함된 내용</th>
+<th>적합한 용도</th>
 </tr>
 </thead>
 <tbody>
@@ -2389,13 +2421,13 @@
   
       instance-attribute
   " href="../../ref/result/#agents.result.RunResultBase.input"><code>input</code></a></td>
-<td>이 실행 구간의 기본 입력입니다. 핸드오프 입력 필터가 기록을 재작성했다면, 이후 실행에 사용된 필터링된 입력이 반영됩니다.</td>
+<td>현재 실행 구간의 기본 입력입니다. 핸드오프 입력 필터가 기록을 재작성했다면, 이후 실행에 실제로 사용된 필터링된 입력을 반영합니다.</td>
 <td>실행에 실제로 사용된 입력 감사</td>
 </tr>
 <tr>
 <td><a class="autorefs autorefs-internal" title="to_input_list" href="../../ref/result/#agents.result.RunResultBase.to_input_list"><code>to_input_list()</code></a></td>
-<td>실행을 입력 항목으로 표현합니다. 기본 모드인 <code>mode="preserve_all"</code>은 <code>new_items</code>에서 변환한 기록을 유지하되, SDK의 기본 중첩 핸드오프 기록으로 이미 이동한 동일한 세션 항목 인스턴스는 다시 추가하지 않습니다. 핸드오프 필터링이 모델 기록을 재작성한 경우 <code>mode="normalized"</code>는 실행을 이어가는 데 사용할 표준 입력을 우선합니다.</td>
-<td>수동 채팅 루프, 클라이언트 관리형 대화 상태, 일반 입력 항목 기록 검사</td>
+<td>실행을 입력 항목 형식으로 보여 줍니다. 기본값인 <code>mode="preserve_all"</code>은 <code>new_items</code>에서 변환된 기록을 유지하되, SDK 기본 중첩 핸드오프 기록으로 이미 옮겨진 바로 그 세션 항목은 다시 추가하지 않습니다. 핸드오프 필터링으로 모델 기록이 재작성되면 <code>mode="normalized"</code>은 표준 후속 입력을 우선합니다.</td>
+<td>수동 채팅 루프, 클라이언트 관리형 대화 상태, 일반 항목 형식의 기록 검사</td>
 </tr>
 <tr>
 <td><a class="autorefs autorefs-internal" title="new_items
@@ -2404,7 +2436,7 @@
   
       instance-attribute
   " href="../../ref/result/#agents.result.RunResultBase.new_items"><code>new_items</code></a></td>
-<td>에이전트, 도구, 핸드오프, 승인 메타데이터를 포함하는 상세 <a class="autorefs autorefs-internal" title="RunItem
+<td>에이전트, 도구, 핸드오프, 승인 메타데이터가 포함된 상세 <a class="autorefs autorefs-internal" title="RunItem
 
 
   
@@ -2419,55 +2451,61 @@
   
       instance-attribute
   " href="../../ref/result/#agents.result.RunResultBase.raw_responses"><code>raw_responses</code></a></td>
-<td>실행 중 각 모델 호출에서 수집한 가공되지 않은 <a class="autorefs autorefs-internal" title="ModelResponse" href="../../ref/items/#agents.items.ModelResponse"><code>ModelResponse</code></a> 객체입니다.</td>
-<td>제공자 수준의 진단 또는 가공되지 않은 응답 검사</td>
+<td>실행 중 각 모델 호출에서 얻은 원시 <a class="autorefs autorefs-internal" title="ModelResponse" href="../../ref/items/#agents.items.ModelResponse"><code>ModelResponse</code></a> 객체입니다.</td>
+<td>제공업체 수준의 진단 또는 원시 응답 검사</td>
 </tr>
 </tbody>
 </table>
-<p>실제 사용 시에는 다음을 참고하세요.</p>
+<p>실제로는 다음과 같이 사용합니다.</p>
 <ul>
-<li>실행 내용을 일반 입력 항목으로 확인하려면 <code>to_input_list()</code>을 사용하세요.</li>
-<li>핸드오프 필터링이나 중첩 핸드오프 기록 재작성 후 다음 <code>Runner.run(..., input=...)</code> 호출에 사용할 표준 로컬 입력이 필요하면 <code>to_input_list(mode="normalized")</code>을 사용하세요.</li>
-<li>SDK가 기록을 불러오고 저장하도록 하려면 <a href="../sessions/"><code>session=...</code></a>을 사용하세요.</li>
-<li><code>conversation_id</code> 또는 <code>previous_response_id</code>로 OpenAI 서버 관리형 상태를 사용한다면, 일반적으로 <code>to_input_list()</code>을 다시 보내지 말고 저장된 ID를 재사용하면서 새 사용자 입력만 전달하세요.</li>
-<li>로그, UI 또는 감사에 변환된 전체 기록이 필요하면 기본 <code>to_input_list()</code> 모드 또는 <code>new_items</code>를 사용하세요.</li>
+<li>실행을 일반 입력 항목 형식으로 보려면 <code>to_input_list()</code>을 사용하세요.</li>
+<li>핸드오프 필터링이나 중첩 핸드오프 기록 재작성 후 다음 <code>Runner.run(..., input=...)</code> 호출에 사용할 표준 로컬 입력이 필요하면 <code>to_input_list(mode="normalized")</code>를 사용하세요.</li>
+<li>SDK에서 기록을 불러오고 저장하도록 하려면 <a href="../sessions/"><code>session=...</code></a>을 사용하세요.</li>
+<li><code>conversation_id</code> 또는 <code>previous_response_id</code>로 OpenAI 서버 관리형 상태를 사용하는 경우, 일반적으로 <code>to_input_list()</code>를 다시 보내는 대신 저장된 ID를 재사용하고 새 사용자 입력만 전달하세요.</li>
+<li>로그, UI 또는 감사에 변환된 전체 기록이 필요하면 기본 <code>to_input_list()</code> 모드 또는 <code>new_items</code>을 사용하세요.</li>
 </ul>
-<p>SDK의 기본 중첩 핸드오프 기록이 메시지 항목을 그대로 보존할 때, 세션, <code>RunState</code>, <code>to_input_list()</code>은 내용으로 중복을 제거하지 않고 이미 포함된 개별 항목 인스턴스를 추적합니다. 내용이 같더라도 별도로 발생한 메시지는 별개로 유지되며, 이미 포함된 동일한 인스턴스만 두 번 추가되지 않습니다.</p>
-<p>모델 출력을 다시 입력으로 사용할 수 있도록 변환할 때, <code>to_input_list()</code>, <a class="autorefs autorefs-internal" title="to_input_items" href="../../ref/items/#agents.items.ModelResponse.to_input_items"><code>ModelResponse.to_input_items()</code></a>, 각 <a class="autorefs autorefs-internal" title="to_input_item" href="../../ref/items/#agents.items.RunItemBase.to_input_item"><code>RunItemBase.to_input_item()</code></a> 호출은 제공자의 출력 전용 <code>created_by</code> 메타데이터를 제거합니다. 여기에는 중첩된 <code>shell_call_output</code> 청크의 <code>created_by</code>도 포함됩니다. 변환 시 영향을 받는 매핑을 새로 구성하며, 기존의 가공되지 않은 항목은 변경하지 않습니다.</p>
-<p>JavaScript SDK와 달리 Python은 실행 중 새로 생성된 모델 형식의 항목만 담는 별도의 <code>output</code> 속성을 제공하지 않습니다. SDK 메타데이터가 필요하면 <code>new_items</code>를 사용하고, 가공되지 않은 모델 페이로드가 필요하면 <code>raw_responses</code>을 확인하세요.</p>
-<p>컴퓨터 도구 항목을 대화 입력으로 다시 제출할 때는 Responses 페이로드의 가공되지 않은 구조를 사용합니다. 프리뷰 모델의 <code>computer_call</code> 항목은 단일 <code>action</code>을 보존하고, 정식 출시(GA) 모델의 <code>gpt-5.5</code> 컴퓨터 호출은 여러 <code>actions[]</code>을 묶어서 보존할 수 있습니다. <a class="autorefs autorefs-internal" title="to_input_list" href="../../ref/result/#agents.result.RunResultBase.to_input_list"><code>to_input_list()</code></a>과 <a class="autorefs autorefs-internal" title="RunState
+<p>SDK 기본 중첩 핸드오프 기록에 메시지 항목이 변경 없이 보존되면, 세션과 <code>RunState</code>, <code>to_input_list()</code>은 내용이 같은 항목을 중복 제거하는 대신 해당 기록에 속한 개별 항목을 정확히 추적합니다. 내용이 같아도 별도로 발생한 메시지는 각각 유지되며, 이미 해당 기록에 속한 바로 그 항목만 다시 추가되지 않습니다.</p>
+<p>모델 출력을 재사용 가능한 입력으로 변환할 때는 <code>to_input_list()</code>, <a class="autorefs autorefs-internal" title="to_input_items" href="../../ref/items/#agents.items.ModelResponse.to_input_items"><code>ModelResponse.to_input_items()</code></a>, 그리고 개별 <a class="autorefs autorefs-internal" title="to_input_item" href="../../ref/items/#agents.items.RunItemBase.to_input_item"><code>RunItemBase.to_input_item()</code></a> 호출이 제공업체의 출력 전용 <code>created_by</code> 메타데이터를 제거합니다. 여기에는 중첩 <code>shell_call_output</code> 청크의 <code>created_by</code>도 포함됩니다. 변환 과정에서는 해당 매핑을 새로 구성하며, 원래의 원시 항목은 변경하지 않습니다.</p>
+<p>JavaScript SDK와 달리 Python에서는 실행 중 새로 생성된 모델 형식의 항목만 담는 별도의 <code>output</code> 속성을 제공하지 않습니다. SDK 메타데이터가 필요하면 <code>new_items</code>을 사용하고, 원시 모델 페이로드가 필요하면 <code>raw_responses</code>를 확인하세요.</p>
+<p>컴퓨터 도구 항목을 대화 입력으로 다시 제출할 때는 원시 Responses 페이로드 형식이 사용됩니다. 프리뷰 모델의 <code>computer_call</code> 항목은 단일 <code>action</code>를 유지하고, <code>gpt-5.5</code> 컴퓨터 호출은 배치 형태의 <code>actions[]</code>을 유지할 수 있습니다. <a class="autorefs autorefs-internal" title="to_input_list" href="../../ref/result/#agents.result.RunResultBase.to_input_list"><code>to_input_list()</code></a>과 <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>는 모델이 생성한 구조를 그대로 유지합니다. 따라서 프리뷰와 정식 출시 모델의 컴퓨터 도구 호출 모두에서 항목을 대화 입력으로 수동 재제출하거나, 실행을 일시 중지했다가 재개하거나, 저장된 대화 기록을 사용할 수 있습니다. 로컬 실행 결과는 계속 <code>new_items</code>에 <code>computer_call_output</code> 항목으로 표시됩니다.</p>
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>은 모델이 생성한 형식을 그대로 유지합니다. 따라서 프리뷰와 정식 출시(GA) 컴퓨터 도구 호출 모두에서 항목을 대화 입력으로 수동 재제출하거나, 실행을 일시 중지하고 재개하거나, 저장된 대화 기록을 사용하는 흐름이 계속 동작합니다. 로컬 실행 결과는 여전히 <code>new_items</code>에서 <code>computer_call_output</code> 항목으로 표시됩니다.</p>
 <h3 id="new-items">새 항목</h3>
 <p><a class="autorefs autorefs-internal" title="new_items
 
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultBase.new_items"><code>new_items</code></a>에서 실행 중에 일어난 일을 가장 자세히 확인할 수 있습니다. 주요 항목 유형은 다음과 같습니다.</p>
+  " href="../../ref/result/#agents.result.RunResultBase.new_items"><code>new_items</code></a>은 실행 중 발생한 일을 가장 상세하게 보여 줍니다. 일반적인 항목 유형은 다음과 같습니다.</p>
 <ul>
-<li>재개 후 모델 호출 직전에 <code>RunState.pending_input</code>에서 받아들인 입력을 나타내는 <a class="autorefs autorefs-internal" title="InputItem
+<li><a href="../running_agents/#send-input-to-an-active-run">라이브 큐</a>에서 받거나 모델 호출 전에 <code>RunState.pending_input</code>에서 받아 러너가 수락한 입력: <a class="autorefs autorefs-internal" title="InputItem
 
 
   
       dataclass
   " href="../../ref/items/#agents.items.InputItem"><code>InputItem</code></a></li>
-<li>어시스턴트 메시지를 나타내는 <a class="autorefs autorefs-internal" title="MessageOutputItem
+<li>어시스턴트 메시지: <a class="autorefs autorefs-internal" title="MessageOutputItem
 
 
   
       dataclass
   " href="../../ref/items/#agents.items.MessageOutputItem"><code>MessageOutputItem</code></a></li>
-<li>추론 항목을 나타내는 <a class="autorefs autorefs-internal" title="ReasoningItem
+<li>추론 기한 및 호스티드 시계 호출 등 SDK가 재사용을 위해 보관하는 제공업체 출력: <a class="autorefs autorefs-internal" title="ProviderItem
+
+
+  
+      dataclass
+  " href="../../ref/items/#agents.items.ProviderItem"><code>ProviderItem</code></a></li>
+<li>추론 항목: <a class="autorefs autorefs-internal" title="ReasoningItem
 
 
   
       dataclass
   " href="../../ref/items/#agents.items.ReasoningItem"><code>ReasoningItem</code></a></li>
-<li>Responses 도구 검색 요청과 로드된 검색 결과를 나타내는 <a class="autorefs autorefs-internal" title="ToolSearchCallItem
+<li>Responses 도구 검색 요청 및 로드된 도구 검색 결과: <a class="autorefs autorefs-internal" title="ToolSearchCallItem
 
 
   
@@ -2478,7 +2516,7 @@
   
       dataclass
   " href="../../ref/items/#agents.items.ToolSearchOutputItem"><code>ToolSearchOutputItem</code></a></li>
-<li>도구 호출과 그 결과를 나타내는 <a class="autorefs autorefs-internal" title="ToolCallItem
+<li>도구 호출 및 호출 결과: <a class="autorefs autorefs-internal" title="ToolCallItem
 
 
   
@@ -2489,13 +2527,13 @@
   
       dataclass
   " href="../../ref/items/#agents.items.ToolCallOutputItem"><code>ToolCallOutputItem</code></a></li>
-<li>승인을 기다리며 일시 중지된 도구 호출을 나타내는 <a class="autorefs autorefs-internal" title="ToolApprovalItem
+<li>승인을 기다리며 일시 중지된 도구 호출: <a class="autorefs autorefs-internal" title="ToolApprovalItem
 
 
   
       dataclass
   " href="../../ref/items/#agents.items.ToolApprovalItem"><code>ToolApprovalItem</code></a></li>
-<li>호스티드 MCP 승인 및 도구 카탈로그를 나타내는 <a class="autorefs autorefs-internal" title="MCPApprovalRequestItem
+<li>호스티드 MCP 승인 및 도구 카탈로그: <a class="autorefs autorefs-internal" title="MCPApprovalRequestItem
 
 
   
@@ -2511,7 +2549,7 @@
   
       dataclass
   " href="../../ref/items/#agents.items.MCPListToolsItem"><code>MCPListToolsItem</code></a></li>
-<li>핸드오프 요청과 완료된 이관을 나타내는 <a class="autorefs autorefs-internal" title="HandoffCallItem
+<li>핸드오프 요청 및 완료된 이관: <a class="autorefs autorefs-internal" title="HandoffCallItem
 
 
   
@@ -2523,10 +2561,10 @@
       dataclass
   " href="../../ref/items/#agents.items.HandoffOutputItem"><code>HandoffOutputItem</code></a></li>
 </ul>
-<p>연결된 에이전트, 도구 출력, 핸드오프 경계 또는 승인 경계를 확인해야 한다면 <code>to_input_list()</code> 대신 <code>new_items</code>을 사용하세요.</p>
-<p>호스티드 도구 검색을 사용하는 경우, 모델이 생성한 검색 요청은 <code>ToolSearchCallItem.raw_item</code>에서 확인하고, 해당 턴에 로드된 네임스페이스, 함수 또는 호스티드 MCP 서버는 <code>ToolSearchOutputItem.raw_item</code>에서 확인하세요.</p>
-<p>프로그래밍 방식 도구 호출(Programmatic Tool Calling)에서 생성된 <code>program</code>는 <code>ToolCallItem</code>입니다. 해당 프로그램에 속하는 일반 하위 도구 호출도 <code>ToolCallItem</code> 항목으로 표시되며, 이에 대응하는 <code>program_output</code>은 <code>ToolCallOutputItem</code>입니다. 프로그램에 속하는 호스티드 MCP의 <code>mcp_approval_request</code> 및 <code>mcp_list_tools</code> 항목은 예외로, 각각 <code>MCPApprovalRequestItem</code> 및 <code>MCPListToolsItem</code> 항목이 됩니다.</p>
-<p>가공되지 않은 항목은 타입이 지정된 Responses 객체일 수도 있고 매핑일 수도 있습니다. 특히 프로그램에 속하는 셸 호출과 패치 적용 호출은 매핑을 사용합니다. 매핑도 안전하게 처리할 수 있는 다음 검사 패턴을 사용하세요.</p>
+<p>항목이 어느 에이전트에 속하는지, 도구 출력이 무엇인지, 또는 핸드오프나 승인이 어디에서 이루어졌는지 알아야 할 때는 <code>to_input_list()</code> 대신 <code>new_items</code>을 사용하세요.</p>
+<p>호스티드 도구 검색을 사용할 때는 모델이 생성한 검색 요청을 보려면 <code>ToolSearchCallItem.raw_item</code>을, 해당 턴에 로드된 네임스페이스, 함수 또는 호스티드 MCP 서버를 보려면 <code>ToolSearchOutputItem.raw_item</code>을 확인하세요.</p>
+<p>프로그래밍 방식 도구 호출(Programmatic Tool Calling)에서는 생성된 <code>program</code>이 <code>ToolCallItem</code>이며, 해당 프로그램에 속한 일반 하위 도구 호출도 <code>ToolCallItem</code> 항목으로 표시됩니다. 이에 대응하는 <code>program_output</code>는 <code>ToolCallOutputItem</code>입니다. 프로그램에 속한 호스티드 MCP <code>mcp_approval_request</code> 및 <code>mcp_list_tools</code> 항목은 예외로, 각각 <code>MCPApprovalRequestItem</code> 및 <code>MCPListToolsItem</code> 항목이 됩니다.</p>
+<p>원시 항목은 타입이 지정된 Responses 객체 또는 매핑일 수 있습니다. 특히 프로그램에 속한 셸 및 패치 적용 호출은 매핑을 사용합니다. 매핑도 안전하게 처리할 수 있는 검사 패턴을 사용하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Mapping</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
@@ -2543,8 +2581,8 @@
 </span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>    <span class="n">caller</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;caller_id&quot;</span><span class="p">)</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">caller</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">)</span> <span class="k">else</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">caller</span><span class="p">,</span> <span class="s2">&quot;caller_id&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 </span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>프로그램에 속하는 하위 호출에서는 <code>caller</code>의 <code>type</code> 필드 값이 <code>program</code>이고, <code>caller_id</code>은 상위 프로그램 호출을 식별합니다.</p>
-<h2 id="continue-or-resume-the-conversation">대화 이어가기 또는 재개</h2>
+<p>프로그램에 속한 하위 호출의 경우, <code>caller</code>의 <code>type</code> 필드 값은 <code>program</code>이며, <code>caller_id</code>은 상위 프로그램 호출을 식별합니다.</p>
+<h2 id="continue-or-resume-the-conversation">대화 계속 및 재개</h2>
 <h3 id="next-turn-agent">다음 턴의 에이전트</h3>
 <p><a class="autorefs autorefs-internal" title="last_agent
 
@@ -2552,15 +2590,15 @@
   
       abstractmethod
       property
-  " href="../../ref/result/#agents.result.RunResultBase.last_agent"><code>last_agent</code></a>에는 마지막으로 실행된 에이전트가 들어 있습니다. 핸드오프가 있었다면 보통 이 에이전트가 다음 사용자 턴을 처리하기에 가장 적합합니다.</p>
+  " href="../../ref/result/#agents.result.RunResultBase.last_agent"><code>last_agent</code></a>에는 마지막으로 실행된 에이전트가 들어 있습니다. 핸드오프가 있었다면 다음 사용자 턴에서 이 에이전트를 다시 사용하는 것이 적합한 경우가 많습니다.</p>
 <p>스트리밍 모드에서는 실행이 진행되면서 <a class="autorefs autorefs-internal" title="current_agent
 
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultStreaming.current_agent"><code>RunResultStreaming.current_agent</code></a>가 갱신되므로, 스트림이 끝나기 전에 핸드오프를 확인할 수 있습니다.</p>
-<h3 id="interruptions-and-run-state">인터럽션과 실행 상태</h3>
-<p>도구에 승인이 필요하면 대기 중인 승인 항목이 <a class="autorefs autorefs-internal" title="interruptions
+  " href="../../ref/result/#agents.result.RunResultStreaming.current_agent"><code>RunResultStreaming.current_agent</code></a>가 갱신되므로 스트림이 끝나기 전에도 핸드오프를 확인할 수 있습니다.</p>
+<h3 id="interruptions-and-run-state">인터럽션(중단 처리) 및 실행 상태</h3>
+<p>도구에 승인이 필요하면 대기 중인 승인이 <a class="autorefs autorefs-internal" title="interruptions
 
 
   
@@ -2572,19 +2610,19 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultStreaming.interruptions"><code>RunResultStreaming.interruptions</code></a>에 표시됩니다. 직접 호출한 도구, 핸드오프 이후 호출한 도구, 중첩된 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 실행에서 요청한 승인이 모두 포함될 수 있습니다.</p>
+  " href="../../ref/result/#agents.result.RunResultStreaming.interruptions"><code>RunResultStreaming.interruptions</code></a>에 표시됩니다. 여기에는 직접 호출되는 도구, 핸드오프 이후 사용되는 도구 또는 중첩 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 실행에서 요청된 승인이 포함될 수 있습니다.</p>
 <p><a class="autorefs autorefs-internal" title="to_state" href="../../ref/result/#agents.result.RunResult.to_state"><code>to_state()</code></a>를 호출해 재개 가능한 <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>를 캡처하세요. 대기 중인 항목을 승인하거나 거부한 다음 <code>Runner.run(...)</code> 또는 <code>Runner.run_streamed(...)</code>로 실행을 재개하세요.</p>
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>를 캡처하고, 대기 중인 항목을 승인하거나 거부한 후 <code>Runner.run(...)</code> 또는 <code>Runner.run_streamed(...)</code>로 재개하세요.</p>
 <p><a class="autorefs autorefs-internal" title="ToolCallOutputItem
 
 
   
       dataclass
-  " href="../../ref/items/#agents.items.ToolCallOutputItem"><code>ToolCallOutputItem</code></a>의 출력이 Pydantic 모델이나 데이터 클래스이면 <code>RunState</code>은 해당 출력을 구조화된 데이터로 직렬화합니다. <code>RunState</code>은 딕셔너리, 리스트, 튜플 내부도 순회하면서 그 안에 있는 Pydantic 모델이나 데이터 클래스를 변환합니다. 튜플은 JSON으로 변환했다가 복원하면 리스트가 됩니다. JSON과 호환되지 않는 다른 값은 문자열 표현으로 저장될 수 있으므로, 사용자 정의 유형을 정확히 보존해야 한다면 명시적으로 JSON과 호환되는 데이터를 반환하세요.</p>
+  " href="../../ref/items/#agents.items.ToolCallOutputItem"><code>ToolCallOutputItem</code></a>의 출력이 Pydantic 모델이나 데이터 클래스인 경우, <code>RunState</code>는 해당 출력을 구조화된 데이터로 직렬화합니다. <code>RunState</code>는 딕셔너리, 리스트, 튜플도 순회하면서 그 안의 Pydantic 모델이나 데이터 클래스를 변환합니다. 튜플은 JSON으로 직렬화한 뒤 역직렬화하면 리스트로 복원됩니다. JSON과 호환되지 않는 다른 값은 문자열 표현으로 대체될 수 있으므로, 직렬화 후에도 정확한 사용자 지정 타입을 유지해야 한다면 명시적으로 JSON 호환 데이터를 반환하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">,</span> <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use tools when needed.&quot;</span><span class="p">)</span>
@@ -2597,87 +2635,94 @@
 </span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="n">state</span><span class="p">)</span>
 </span></code></pre></div>
 <h4 id="recover-a-failed-resumed-session-write">재개된 실행의 세션 쓰기 실패 복구</h4>
-<p>재개된 실행은 승인된 도구 작업을 완료한 후에도 모델을 다시 호출해야 할 수 있습니다. 같은 모델 응답에 핸드오프가 포함된 경우도 이에 해당합니다. 이때 완료된 도구 호출과 출력을 클라이언트 관리형 <a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a>에 쓰는 과정에서 실패할 수 있습니다. 동일한 <a class="autorefs autorefs-internal" title="RunState
+<p>재개된 실행에서 승인된 도구 작업을 완료한 뒤에도 추가 모델 호출이 필요할 수 있습니다. 같은 모델 응답에 핸드오프가 포함된 경우도 여기에 해당합니다. 이때 완료된 도구 호출과 출력을 클라이언트 관리형 <a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a>에 쓰는 과정이 실패할 수 있습니다. 동일한 <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>를 유지하거나 이를 직렬화한 뒤 복원하고, 원래 세션 백엔드와 <code>session_id</code>을 사용해 <code>Runner.run(...)</code> 또는 <code>Runner.run_streamed(...)</code>를 다시 시도하세요. SDK는 후속 모델 호출을 하기 전에 대기 중인 배치를 세션 기록과 대조하여 정합성을 확인합니다. 세션에 전체 배치가 커밋되었으나 완료 응답을 받지 못한 경우, SDK는 세션 기록의 끝부분이 정확히 일치하는 것을 확인하고 배치를 다시 추가하지 않습니다. 쓰기가 커밋되지 않았다면 SDK가 추가를 다시 시도합니다. SDK는 이미 완료된 도구, 도구 가드레일, 훅 또는 핸드오프를 다시 실행하지 않습니다. 재개된 실행은 완료된 핸드오프에서 선택한 에이전트로 이어집니다.</p>
-<p>세션 기록이 정확히 일치하지 않으면 SDK는 안전을 위해 복구를 중단합니다. 원래 세션 백엔드와 <code>session_id</code>를 사용하고, 재개된 실행만 해당 기록에 접근할 수 있도록 하세요. 다른 쓰기 작업이 기록의 끝부분을 변경했거나, 대기 중인 배치의 일부만 기록에 있거나, 그 밖의 이유로 기록이 모호하면 SDK는 모델을 다시 호출하기 전에 <a class="autorefs autorefs-internal" title="UserError" href="../../ref/exceptions/#agents.exceptions.UserError"><code>UserError</code></a>를 발생시킵니다. 재개하기 전에 원래 세션 기록을 복구하고, 완료된 작업은 다시 실행하지 마세요. 대기 중인 배치, 선택된 에이전트, 누적된 도구 가드레일 결과는 <code>RunState</code>을 JSON과 문자열로 직렬화한 뒤 복원해도 유지됩니다. 복구가 끝나기 전에 후속 승인 인터럽션이 발생하더라도 마찬가지입니다. <a class="autorefs autorefs-internal" title="stream_events
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>를 그대로 보관하거나 직렬화한 뒤 복원하고, 기존 세션 백엔드와 <code>session_id</code>을 사용해 <code>Runner.run(...)</code> 또는 <code>Runner.run_streamed(...)</code>를 다시 시도하세요. 이후 모델을 호출하기 전에 SDK는 쓰기 대기 중인 배치를 세션 기록과 대조합니다. 세션이 전체 배치를 커밋했지만 완료 확인에 실패했다면, SDK는 기록 끝부분이 배치와 정확히 일치하는 것을 확인하고 배치를 다시 추가하지 않습니다. 쓰기가 커밋되지 않았다면 SDK는 추가를 다시 시도합니다. SDK는 완료된 도구, 도구 가드레일, 훅 또는 핸드오프를 다시 실행하지 않습니다. 재개된 실행은 완료된 핸드오프에서 선택된 에이전트로 계속 진행됩니다.</p>
+<p>세션 기록이 정확히 일치하지 않으면 안전을 위해 복구가 중단됩니다. 기존 세션 백엔드와 <code>session_id</code>을 사용하고, 재개된 실행에 해당 기록에 대한 독점 접근 권한을 부여하세요. 다른 작성자가 기록 끝부분을 변경했거나, 쓰기 대기 중인 배치의 일부만 존재하거나, 그 밖의 이유로 기록이 모호하다면 SDK는 다음 모델 호출 전에 <a class="autorefs autorefs-internal" title="UserError" href="../../ref/exceptions/#agents.exceptions.UserError"><code>UserError</code></a>를 발생시킵니다. 재개하기 전에 기존 세션 기록을 복구하고, 완료된 작업은 다시 실행하지 마세요. 쓰기 대기 중인 배치, 선택된 에이전트, 누적된 도구 가드레일 결과는 <code>RunState</code>을 JSON이나 문자열로 직렬화한 뒤 복원해도 유지됩니다. 복구가 끝나기 전에 이후 승인 인터럽션이 발생한 경우에도 마찬가지입니다. <a class="autorefs autorefs-internal" title="stream_events
 
 
   
       async
-  " href="../../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a>에서 세션 쓰기 오류가 발생한 후에도 <a class="autorefs autorefs-internal" title="to_state" href="../../ref/result/#agents.result.RunResultStreaming.to_state"><code>RunResultStreaming.to_state()</code></a>는 동일한 복구 데이터를 보존한 독립된 상태를 반환합니다.</p>
-<p>이 복구는 실행이 최종 출력을 수락하고 출력 가드레일과 종료 훅을 모두 완료한 뒤 최종 턴을 저장하는 데 실패한 경우에는 적용되지 않습니다. 해당 상태를 다시 실행하면 종료 단계의 수명 주기 동작이 반복될 수 있으므로, SDK는 <code>RunState</code>을 복구 불가능으로 표시합니다. 이후 이 상태로 <code>Runner.run(...)</code> 또는 <code>Runner.run_streamed(...)</code>을 시도할 때마다 세션 정합성 확인, 샌드박스 준비, 모델 호출, 도구, 가드레일 또는 훅을 실행하기 전에 <a class="autorefs autorefs-internal" title="UserError" href="../../ref/exceptions/#agents.exceptions.UserError"><code>UserError</code></a>가 발생합니다. 이 표시는 <code>RunState</code>을 직렬화해도 유지됩니다. 해당 상태를 재시도하는 대신 새 실행을 시작하세요. 이 제한은 실행을 종료하는 함수 도구의 출력과 대화 기록에 포함하도록 수락된 <code>max_turns</code> 핸들러의 출력에도 적용됩니다.</p>
+  " href="../../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a>가 세션 쓰기 오류를 발생시킨 후에도 <a class="autorefs autorefs-internal" title="to_state" href="../../ref/result/#agents.result.RunResultStreaming.to_state"><code>RunResultStreaming.to_state()</code></a>는 동일한 복구 데이터를 보존한 독립적인 상태를 반환합니다.</p>
+<p>실행이 최종 출력을 수락하고 출력 가드레일 및 종료 훅까지 완료한 뒤 마지막 턴을 저장하지 못한 경우에는 이 복구가 적용되지 않습니다. 해당 상태를 재실행하면 종료 단계의 부수 효과가 반복될 수 있으므로 SDK는 <code>RunState</code>을 복구 불가로 표시합니다. 이후 해당 상태로 <code>Runner.run(...)</code> 또는 <code>Runner.run_streamed(...)</code>을 시도할 때마다, 세션 기록 대조, 샌드박스 준비, 모델 호출, 도구, 가드레일 또는 훅이 실행되기 전에 <a class="autorefs autorefs-internal" title="UserError" href="../../ref/exceptions/#agents.exceptions.UserError"><code>UserError</code></a>가 발생합니다. 이 표시는 <code>RunState</code>을 직렬화해도 유지됩니다. 해당 상태로 재시도하지 말고 새 실행을 시작하세요. 이 제한은 실행을 종료하는 함수 도구의 출력과 기록에 포함하도록 수락된 <code>max_turns</code> 핸들러 출력에도 적용됩니다.</p>
 <h4 id="add-input-before-resuming">재개 전 입력 추가</h4>
-<p>실행이 일시 중지되거나 턴을 완료한 뒤 멈춘 상태에서, 아직 끝나지 않은 실행이 다음 모델을 호출하기 전에 새 사용자 입력이 도착하면 <a class="autorefs autorefs-internal" title="add_input" href="../../ref/run_state/#agents.run_state.RunState.add_input"><code>RunState.add_input()</code></a>을 사용하세요. 문자열은 사용자 메시지로 변환되며 여러 번 호출하면 추가 순서가 유지됩니다. 이렇게 준비한 입력은 직렬화된 <code>RunState</code>에 포함되므로 <code>to_json()</code> / <code>from_json()</code> 및 <code>to_string()</code> / <code>from_string()</code>으로 직렬화한 뒤 복원해도 유지됩니다.</p>
+<p>실행이 아직 활성 상태라면 <a href="../running_agents/#send-input-to-an-active-run"><code>RunInputQueue</code></a>를 사용하세요. <a href="../guardrails/#input-guardrails-for-live-messages">가드레일이 후속 입력을 차단한</a> 후에는 실행이 멈출 때까지 기다리세요. 다시 시도하기 전에 <code>updates.pending_input</code>과 세션 기록을 확인하고, 저장된 상태가 있다면 <code>state.pending_input</code>도 확인하세요.</p>
+<p>큐에 남아 있는 메시지를 교체하려면 <code>updates.take_pending_input()</code>를 호출하세요. 교체 메시지와 그 밖에 유지하려는 메시지를 큐에 추가하세요. <code>state.clear_pending_input()</code>은 상태에 있는 입력만 지웁니다.</p>
+<p><code>previous_response_id</code>을 사용하는 실행의 진행 방향을 조정하는 경우, <code>state.pending_input</code>에 최초 작업이 포함되어 있을 수 있습니다. 수정 메시지를 교체하더라도 최초 작업은 유지하세요. 요청 시간이 초과되면 작업을 다시 보내기 전에 제공업체가 이미 작업을 받았는지 확인하세요. SDK가 호스티드 도구의 승인을 복원할 수 없다면 승인하기 전에 작업을 다시 검토하세요.</p>
+<p>실행이 일시 중지되었거나 턴을 완료한 후 멈췄지만 아직 끝나지 않은 실행이 다음 모델 호출에 도달하기 전에 새 사용자 입력을 받았다면 <a class="autorefs autorefs-internal" title="add_input" href="../../ref/run_state/#agents.run_state.RunState.add_input"><code>RunState.add_input()</code></a>을 사용하세요. 문자열은 사용자 메시지로 변환되며 여러 번 호출하면 추가 순서가 유지됩니다. 미리 등록한 입력은 직렬화된 <code>RunState</code>의 일부이므로 <code>to_json()</code> / <code>from_json()</code>와 <code>to_string()</code> / <code>from_string()</code>를 사용한 직렬화 및 복원 후에도 유지됩니다.</p>
+<p>도구 호출에 승인이 필요하면 승인하기 전에 호출 인수를 검토하세요. 메시지를 미리 등록하더라도 해당 인수는 바뀌지 않습니다. 예를 들어 도구가 보고서를 생성하는 방식은 그대로 두고 더 짧은 요약을 요청할 수 있습니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">state</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">to_state</span><span class="p">()</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">state</span><span class="o">.</span><span class="n">add_input</span><span class="p">(</span><span class="s2">&quot;Also keep the generated report in the project folder.&quot;</span><span class="p">)</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">state</span><span class="o">.</span><span class="n">add_input</span><span class="p">(</span><span class="s2">&quot;Summarize the report in two sentences.&quot;</span><span class="p">)</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
 </span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="k">for</span> <span class="n">interruption</span> <span class="ow">in</span> <span class="n">state</span><span class="o">.</span><span class="n">get_interruptions</span><span class="p">():</span>
 </span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>    <span class="n">state</span><span class="o">.</span><span class="n">approve</span><span class="p">(</span><span class="n">interruption</span><span class="p">)</span>
 </span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>
 </span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="n">state</span><span class="p">)</span>
 </span></code></pre></div>
-<p>재개 시 러너는 현재 에이전트의 입력 가드레일과 <a class="autorefs autorefs-internal" title="RunConfig
+<p>러너는 도구 호출과 <a href="../handoffs/">핸드오프</a>가 처리된 후 활성 상태인 에이전트에 전달할 메시지를 준비합니다. 핸드오프가 성공하면 수신 에이전트가 이어서 처리합니다. 핸드오프의 <code>failure_error_function</code>가 호출 오류를 처리하면 핸드오프를 요청한 에이전트가 계속 활성 상태로 남습니다. 어느 에이전트에 전달해도 되는 입력만 미리 등록하세요.</p>
+<p>러너는 메시지를 활성 에이전트의 입력에 추가하기 전에 해당 에이전트의 입력 가드레일과 <a class="autorefs autorefs-internal" title="RunConfig
 
 
   
       dataclass
-  " href="../../ref/run/#agents.run.RunConfig"><code>RunConfig</code></a>의 입력 가드레일을 준비된 입력에만 적용합니다. 클라이언트 관리형 <a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a>을 구성한 경우, 러너는 수락된 입력을 지속적으로 보존되는 <a class="autorefs autorefs-internal" title="InputItem
+  " href="../../ref/run/#agents.run.RunConfig"><code>RunConfig</code></a>의 입력 가드레일로 미리 등록된 입력을 검사합니다. <a href="../running_agents/#call-model-input-filter">모델 입력 필터</a>는 여전히 메시지를 수정하거나 제거할 수 있습니다. 선택 사항인 <a href="../guardrails/#input-guardrails-after-a-handoff">핸드오프 후 입력 가드레일</a>도 모델 호출을 차단할 수 있습니다.</p>
+<p>동일한 모델 응답에서 함수 도구와 핸드오프를 모두 요청하면 러너는 <a href="../agents/#tool-use-behavior"><code>stop_on_first_tool</code></a>을 적용하기 전에 핸드오프를 시도합니다. v0.29.0에서는 핸드오프가 나중에 성공하더라도 도구가 승인을 기다리는 동안 <code>add_input()</code>이 <code>UserError</code>를 발생시킬 수 있습니다.</p>
+<p>클라이언트 관리형 <a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a>이 구성된 경우, 러너는 수락된 사전 등록 입력을 지속적으로 보존되는 <a class="autorefs autorefs-internal" title="InputItem
 
 
   
       dataclass
-  " href="../../ref/items/#agents.items.InputItem"><code>InputItem</code></a>으로 변환하고 세션 쓰기가 끝날 때까지 기다린 후 모델에 요청을 보냅니다. 클라이언트 관리형 세션도 서버 관리형 대화도 없으면, 러너는 모델 요청을 보내기 전에 수락된 입력을 <code>InputItem</code>로 변환합니다. 서버 관리형 대화에서는 서버가 요청을 수락할 때까지 입력이 대기 상태로 유지됩니다. SDK는 직렬화, 재개, 안전하게 다시 실행할 수 있는 재시도를 거치더라도 <code>InputItem</code> 항목이 한 번만 기록되도록 보장합니다. SDK가 항목을 한 번만 기록한다고 해서 제공자에게도 한 번만 전달됨을 보장하는 것은 아닙니다. 요청이 제공자에게 도달했을 수 있는 상황에서 재시도 정책이 <code>RetryDecision(approve_unsafe_replay=True)</code>을 반환하면 러너가 준비된 입력을 다시 보낼 수 있으며, 제공자 측 작업이 반복될 수 있습니다. 정상적으로 받아들인 입력은 <code>new_items</code>에 <code>InputItem</code>으로 표시됩니다. 준비된 입력의 독립된 복사본을 얻으려면 <a class="autorefs autorefs-internal" title="pending_input
+  " href="../../ref/items/#agents.items.InputItem"><code>InputItem</code></a>으로 변환하고 모델 요청을 보내기 전에 세션 쓰기가 끝날 때까지 기다립니다. 클라이언트 관리형 세션과 서버 관리형 대화가 모두 없으면, 러너는 모델 요청을 보내기 전에 수락된 사전 등록 입력을 <code>InputItem</code>로 변환합니다. 서버 관리형 대화에서는 서버가 요청을 수락할 때까지 입력이 대기 상태로 남습니다. SDK는 직렬화, 재개, 안전한 재실행이 가능한 재시도 과정에서도 <code>InputItem</code> 항목을 하나만 보존합니다. 이는 SDK 내 항목에 대한 보장이며 제공업체에 한 번만 전달된다는 보장은 아닙니다. 요청이 제공업체에 이미 도달했을 가능성이 있는 상황에서 재시도 정책이 <code>RetryDecision(approve_unsafe_replay=True)</code>를 반환하면, 러너가 사전 등록 입력을 다시 보내 제공업체 측 작업이 반복될 수 있습니다. 정상적으로 수락된 입력은 <code>new_items</code>에 <code>InputItem</code>으로 표시됩니다. 독립된 복사본을 가져오려면 <a class="autorefs autorefs-internal" title="pending_input
 
 
   
       property
-  " href="../../ref/run_state/#agents.run_state.RunState.pending_input"><code>RunState.pending_input</code></a>을 읽고, 재개 전에 준비된 입력을 모두 삭제하려면 <a class="autorefs autorefs-internal" title="clear_pending_input" href="../../ref/run_state/#agents.run_state.RunState.clear_pending_input"><code>RunState.clear_pending_input()</code></a>을 호출하세요.</p>
-<p><code>RunState.add_input()</code>은 이미 종료된 상태, 남은 모델 턴이 없는 상태, 수락된 모델 응답이 로컬 처리를 기다리는 상태, 대기 중인 도구 결과로 인해 다음 모델 호출 전에 실행이 끝날 수 있는 인터럽션 상태를 거부합니다. 이러한 경우에는 대신 현재 실행을 마친 뒤 새 사용자 턴을 시작하세요.</p>
+  " href="../../ref/run_state/#agents.run_state.RunState.pending_input"><code>RunState.pending_input</code></a>을 읽고, 재개 전에 미리 등록한 입력을 모두 버리려면 <a class="autorefs autorefs-internal" title="clear_pending_input" href="../../ref/run_state/#agents.run_state.RunState.clear_pending_input"><code>RunState.clear_pending_input()</code></a>을 호출하세요.</p>
+<p><code>RunState.add_input()</code>는 종료된 상태, 남은 모델 턴이 없는 상태, 수락된 모델 응답이 로컬 처리를 기다리는 상태, 그리고 대기 중인 도구 결과에 따라 다음 모델 호출 전에 실행이 끝날 수 있는 중단 상태를 거부합니다. 이러한 경우에는 현재 실행을 마치고 새 사용자 턴을 시작하세요.</p>
 <p>스트리밍 실행에서는 먼저 <a class="autorefs autorefs-internal" title="stream_events
 
 
   
       async
-  " href="../../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a>를 끝까지 소비한 다음 <code>result.interruptions</code>을 확인하고 <code>result.to_state()</code>에서 재개하세요. 전체 승인 흐름은 <a href="../human_in_the_loop/">휴먼인더루프 (HITL)</a>를 참조하세요.</p>
+  " href="../../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a>의 소비를 마치세요. <code>result.to_state()</code>에서 재개하기 전에 <a href="#final-output">실행이 멈춘 이유를 확인하세요</a>. 전체 승인 흐름은 <a href="../human_in_the_loop/">휴먼인더루프 (HITL)</a>를 참조하세요.</p>
 <h3 id="server-managed-continuation">서버 관리형 대화 이어가기</h3>
 <p><a class="autorefs autorefs-internal" title="last_response_id
 
 
   
       property
-  " href="../../ref/result/#agents.result.RunResultBase.last_response_id"><code>last_response_id</code></a>는 실행에서 가장 최근에 받은 모델 응답의 ID입니다. OpenAI Responses API 체인을 이어가려면 다음 턴에서 이 값을 <code>previous_response_id</code>으로 전달하세요.</p>
-<p>이미 <code>to_input_list()</code>, <code>session</code> 또는 <code>conversation_id</code>를 사용해 대화를 이어가고 있다면 일반적으로 <code>last_response_id</code>은 필요하지 않습니다. 여러 단계로 이루어진 실행의 모든 모델 응답이 필요하다면 대신 <code>raw_responses</code>을 확인하세요.</p>
+  " href="../../ref/result/#agents.result.RunResultBase.last_response_id"><code>last_response_id</code></a>는 실행의 가장 최근 모델 응답 ID입니다. OpenAI Responses API 응답 체인을 이어가려면 다음 턴에서 이 값을 <code>previous_response_id</code>으로 전달하세요.</p>
+<p>이미 <code>to_input_list()</code>, <code>session</code> 또는 <code>conversation_id</code>으로 대화를 이어가고 있다면 일반적으로 <code>last_response_id</code>은 필요하지 않습니다. 여러 단계로 이루어진 실행의 모든 모델 응답이 필요하다면 대신 <code>raw_responses</code>을 확인하세요.</p>
 <h2 id="agent-as-tool-metadata">도구로 사용되는 에이전트의 메타데이터</h2>
-<p>결과가 중첩된 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 실행에서 반환되면, <a class="autorefs autorefs-internal" title="agent_tool_invocation
+<p>중첩 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> 실행의 결과인 경우, <a class="autorefs autorefs-internal" title="agent_tool_invocation
 
 
   
       property
-  " href="../../ref/result/#agents.result.RunResultBase.agent_tool_invocation"><code>agent_tool_invocation</code></a>은 해당 실행을 감싸는 <code>Agent.as_tool()</code> 호출의 변경 불가능한 메타데이터를 제공합니다.</p>
+  " href="../../ref/result/#agents.result.RunResultBase.agent_tool_invocation"><code>agent_tool_invocation</code></a>은 해당 실행을 포함하는 <code>Agent.as_tool()</code> 호출의 변경 불가능한 메타데이터를 제공합니다.</p>
 <ul>
 <li><code>tool_name</code></li>
 <li><code>tool_call_id</code></li>
 <li><code>tool_arguments</code></li>
 </ul>
-<p>일반적인 최상위 실행에서는 <code>agent_tool_invocation</code>이 <code>None</code>입니다.</p>
-<p>이는 특히 <code>custom_output_extractor</code>에서 유용합니다. 중첩 실행의 결과를 후처리하는 동안 그 실행을 감싸는 <code>Agent.as_tool()</code> 호출의 도구 이름, 호출 ID 또는 가공되지 않은 인수가 필요할 수 있기 때문입니다. 관련 <code>Agent.as_tool()</code> 패턴은 <a href="../tools/">도구</a>를 참조하세요.</p>
-<p>중첩 실행의 파싱된 구조화 입력도 필요하다면 <code>context_wrapper.tool_input</code>을 읽으세요. 이 필드는 <a class="autorefs autorefs-internal" title="RunState
+<p>일반적인 최상위 실행에서는 <code>agent_tool_invocation</code>가 <code>None</code>입니다.</p>
+<p>이는 중첩 실행 결과를 후처리하면서 이를 포함하는 <code>Agent.as_tool()</code> 호출의 도구 이름, 호출 ID 또는 원시 인수가 필요할 수 있는 <code>custom_output_extractor</code> 내부에서 특히 유용합니다. 관련 <code>Agent.as_tool()</code> 패턴은 <a href="../tools/">도구</a>를 참조하세요.</p>
+<p>해당 중첩 실행의 파싱된 구조화 입력도 필요하면 <code>context_wrapper.tool_input</code>을 읽으세요. <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>가 중첩 도구 입력에 대해 공통으로 직렬화하는 필드입니다. 반면 <code>agent_tool_invocation</code>는 현재 중첩 호출의 메타데이터를 결과에서 바로 제공합니다.</p>
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a>은 중첩 도구 입력에 대해 이 필드를 공통 방식으로 직렬화하는 반면, <code>agent_tool_invocation</code>는 현재 중첩 호출의 메타데이터를 결과에 직접 노출합니다.</p>
 <h2 id="streaming-lifecycle-and-diagnostics">스트리밍 수명 주기 및 진단</h2>
 <p><a class="autorefs autorefs-internal" title="RunResultStreaming
 
 
   
       dataclass
-  " href="../../ref/result/#agents.result.RunResultStreaming"><code>RunResultStreaming</code></a>은 위와 동일한 결과 인터페이스를 상속하며, 다음과 같은 스트리밍 전용 기능을 추가로 제공합니다.</p>
+  " href="../../ref/result/#agents.result.RunResultStreaming"><code>RunResultStreaming</code></a>은 위와 동일한 결과 API를 상속하며 다음과 같은 스트리밍 전용 제어 기능을 추가로 제공합니다.</p>
 <ul>
 <li>의미 단위의 스트림 이벤트를 소비하는 <a class="autorefs autorefs-internal" title="stream_events
 
@@ -2691,32 +2736,32 @@
   
       instance-attribute
   " href="../../ref/result/#agents.result.RunResultStreaming.current_agent"><code>current_agent</code></a></li>
-<li>스트리밍 실행이 완전히 끝났는지 확인하는 <a class="autorefs autorefs-internal" title="is_complete
+<li>체크포인트나 승인 대기 상태에서 끝나는 경우를 포함해 스트림이 종료되었는지 확인하는 <a class="autorefs autorefs-internal" title="is_complete
 
 
   
       class-attribute
       instance-attribute
   " href="../../ref/result/#agents.result.RunResultStreaming.is_complete"><code>is_complete</code></a></li>
-<li>실행을 즉시 또는 현재 턴이 끝난 후 중지하는 <a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>cancel(...)</code></a></li>
+<li>실행을 즉시 또는 현재 턴이 끝난 뒤 중지하는 <a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>cancel(...)</code></a></li>
 </ul>
-<p>비동기 이터레이터가 끝날 때까지 <code>stream_events()</code>을 계속 소비하세요. 스트리밍 실행은 이터레이터가 종료되어야 완료됩니다. 마지막으로 표시되는 토큰이 도착한 후에도 <code>final_output</code>, <code>interruptions</code>, <code>raw_responses</code>와 같은 요약 속성의 갱신이나 세션 저장 등의 부수 효과 처리가 진행 중일 수 있습니다.</p>
-<p><code>cancel()</code>를 호출했다면 취소 및 정리 작업이 정상적으로 완료될 수 있도록 <code>stream_events()</code>을 계속 소비하세요.</p>
-<p>Python은 스트리밍용으로 별도의 <code>completed</code> 프로미스나 <code>error</code> 속성을 제공하지 않습니다. 실행을 종료시키는 스트리밍 오류는 <code>stream_events()</code>에서 발생하며, <code>is_complete</code>은 실행이 종료 상태에 도달했는지를 나타냅니다.</p>
-<h3 id="raw-responses">가공되지 않은 응답</h3>
+<p>비동기 이터레이터가 끝날 때까지 <code>stream_events()</code>의 소비를 계속하세요. 해당 이터레이터가 끝나기 전에는 스트리밍 실행이 완료된 것이 아닙니다. 사용자에게 표시되는 마지막 토큰이 도착한 후에도 <code>final_output</code>, <code>interruptions</code>, <code>raw_responses</code> 같은 요약 속성은 아직 확정되지 않았거나 세션 저장에 따른 처리가 진행 중일 수 있습니다.</p>
+<p><code>cancel()</code>를 호출했다면 취소 및 정리 작업이 올바르게 끝날 수 있도록 <code>stream_events()</code>의 소비를 계속하세요.</p>
+<p>Python에서는 스트리밍을 위한 별도의 <code>completed</code> 프로미스나 <code>error</code> 속성을 제공하지 않습니다. 실행을 종료시키는 오류는 <code>stream_events()</code>에서 발생합니다.</p>
+<h3 id="raw-responses">원시 응답</h3>
 <p><a class="autorefs autorefs-internal" title="raw_responses
 
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultBase.raw_responses"><code>raw_responses</code></a>에는 실행 중 수집된 가공되지 않은 모델 응답이 들어 있습니다. 여러 단계로 이루어진 실행에서는 핸드오프가 발생하거나 모델 호출과 도구 호출이 반복될 때 응답이 여러 개 생성될 수 있습니다.</p>
+  " href="../../ref/result/#agents.result.RunResultBase.raw_responses"><code>raw_responses</code></a>에는 실행 중 수집된 원시 모델 응답이 들어 있습니다. 여러 단계로 이루어진 실행에서는 핸드오프가 발생하거나 모델 호출과 도구 호출이 반복되는 등 여러 응답이 생성될 수 있습니다.</p>
 <p><a class="autorefs autorefs-internal" title="last_response_id
 
 
   
       property
-  " href="../../ref/result/#agents.result.RunResultBase.last_response_id"><code>last_response_id</code></a>는 <code>raw_responses</code>의 마지막 항목에서 가져온 ID입니다.</p>
-<p>각 <a class="autorefs autorefs-internal" title="ModelResponse" href="../../ref/items/#agents.items.ModelResponse"><code>ModelResponse</code></a>는 개별 모델 호출에 해당하는 두 가지 진단 정보도 제공합니다.</p>
+  " href="../../ref/result/#agents.result.RunResultBase.last_response_id"><code>last_response_id</code></a>는 <code>raw_responses</code>의 마지막 항목에 있는 ID입니다.</p>
+<p>각 <a class="autorefs autorefs-internal" title="ModelResponse" href="../../ref/items/#agents.items.ModelResponse"><code>ModelResponse</code></a>은 해당 모델 호출에 적용되는 두 가지 진단 정보도 제공합니다.</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="request_id
 
@@ -2724,49 +2769,49 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/items/#agents.items.ModelResponse.request_id"><code>request_id</code></a>는 모델 어댑터와 전송 계층이 전달하는 경우에 확인할 수 있는 전송 요청 ID입니다. 내장 <code>OpenAIResponsesModel</code>과 <code>OpenAIChatCompletionsModel</code>은 서버가 생성한 <code>x-request-id</code>이 있으면 HTTP 및 SSE 경로에서 이를 전달합니다. 구성된 엔드포인트가 OpenAI API라면 장애 발생 시 OpenAI 지원팀에서 해당 요청을 찾을 수 있도록, 프로덕션 환경에서 <code>None</code>이 아닌 값을 로그에 기록하세요. OpenAI 호환 제공자나 프록시를 사용한다면 해당 서비스의 지원 채널을 이용하세요. <code>OpenAIResponsesWSModel</code>은 현재 <code>request_id</code>을 <code>None</code>로 둡니다. 서드파티 어댑터는 요청 ID 전달을 보장하지 않습니다. AnyLLM Chat Completions 어댑터와 <code>LitellmModel</code>은 현재 <code>request_id</code>를 <code>None</code>로 둡니다. Agents SDK의 AnyLLM Responses 어댑터도 전송 요청 ID를 보존하지 않고 제공자 응답을 정규화할 때는 <code>request_id</code>을 <code>None</code>로 둘 수 있습니다.</li>
+  " href="../../ref/items/#agents.items.ModelResponse.request_id"><code>request_id</code></a>는 모델 어댑터와 전송 계층이 전파하는 경우에 제공되는 전송 계층의 요청 ID입니다. 기본 제공 <code>OpenAIResponsesModel</code> 및 <code>OpenAIChatCompletionsModel</code>은 서버에서 생성한 <code>x-request-id</code>가 있으면 HTTP 및 SSE 전송 경로를 통해 전파합니다. 구성된 엔드포인트가 OpenAI API인 경우, 운영 환경에서는 <code>None</code>가 아닌 값을 로그에 남겨 OpenAI 지원팀에서 관련 장애를 추적할 수 있도록 하세요. OpenAI 호환 제공업체나 프록시를 사용하는 경우에는 해당 서비스의 지원 채널을 이용하세요. 현재 <code>OpenAIResponsesWSModel</code>은 <code>request_id</code>을 <code>None</code>로 둡니다. 타사 어댑터는 요청 ID 전파를 보장하지 않습니다. AnyLLM Chat Completions 어댑터와 <code>LitellmModel</code>는 현재 <code>request_id</code>을 <code>None</code>로 둡니다. Agents SDK의 AnyLLM Responses 어댑터도 전송 계층의 요청 ID를 보존하지 않고 제공업체 응답을 정규화하면 <code>request_id</code>를 <code>None</code>으로 둘 수 있습니다.</li>
 <li><a class="autorefs autorefs-internal" title="raw_usage
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/items/#agents.items.ModelResponse.raw_usage"><code>raw_usage</code></a>는 Agents SDK가 정규화하기 전 제공자의 사용량 페이로드를 담은 JSON 호환 스냅샷이며, 별도로 활성화해야 합니다. <code>ModelSettings(preserve_raw_usage=True)</code>으로 <code>raw_usage</code>을 활성화하세요. <a href="../usage/#preserving-provider-usage-payloads">제공자의 사용량 페이로드 보존</a>을 참조하세요.</li>
+  " href="../../ref/items/#agents.items.ModelResponse.raw_usage"><code>raw_usage</code></a>는 Agents SDK가 정규화하기 전의 제공업체 사용량 페이로드를 보존하는 JSON 호환 스냅샷이며, 명시적으로 활성화해야 사용할 수 있습니다. <code>ModelSettings(preserve_raw_usage=True)</code>을 사용해 <code>raw_usage</code>를 활성화하세요. 자세한 내용은 <a href="../usage/#preserving-provider-usage-payloads">제공업체 사용량 페이로드 보존</a>을 참조하세요.</li>
 </ul>
-<p><code>ModelResponse.request_id</code>과 <code>ModelResponse.raw_usage</code>는 각각 <code>None</code>일 수 있으므로, 대화 상태가 아니라 선택적 진단 정보로 취급하세요.</p>
+<p><code>ModelResponse.request_id</code>과 <code>ModelResponse.raw_usage</code>은 각각 <code>None</code>일 수 있으므로, 대화 상태가 아닌 선택적 진단 정보로 처리하세요.</p>
 <h3 id="guardrail-results">가드레일 결과</h3>
 <p>에이전트 수준의 가드레일 결과는 <a class="autorefs autorefs-internal" title="input_guardrail_results
 
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultBase.input_guardrail_results"><code>input_guardrail_results</code></a>와 <a class="autorefs autorefs-internal" title="output_guardrail_results
+  " href="../../ref/result/#agents.result.RunResultBase.input_guardrail_results"><code>input_guardrail_results</code></a>과 <a class="autorefs autorefs-internal" title="output_guardrail_results
 
 
   
       instance-attribute
   " href="../../ref/result/#agents.result.RunResultBase.output_guardrail_results"><code>output_guardrail_results</code></a>에서 확인할 수 있습니다.</p>
-<p>도구 가드레일 결과는 별도로 <a class="autorefs autorefs-internal" title="tool_input_guardrail_results
+<p>도구 가드레일 결과는 <a class="autorefs autorefs-internal" title="tool_input_guardrail_results
 
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultBase.tool_input_guardrail_results"><code>tool_input_guardrail_results</code></a>과 <a class="autorefs autorefs-internal" title="tool_output_guardrail_results
+  " href="../../ref/result/#agents.result.RunResultBase.tool_input_guardrail_results"><code>tool_input_guardrail_results</code></a>와 <a class="autorefs autorefs-internal" title="tool_output_guardrail_results
 
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultBase.tool_output_guardrail_results"><code>tool_output_guardrail_results</code></a>에서 확인할 수 있습니다.</p>
-<p>이 배열에는 실행 전반의 결과가 누적되므로 가드레일 결정 로깅, 추가 메타데이터 저장, 실행이 차단된 원인 파악에 유용합니다.</p>
-<p>에이전트 수준의 출력 가드레일이 실행을 종료하는 함수 도구에서 직접 생성된 최종 출력을 차단하면, 한 가지 마스킹 규칙이 적용됩니다. 차단된 현재 응답에서 <code>output_guardrail_results</code>은 거부된 에이전트 출력을 대체하고 페이로드를 포함한 출력 메타데이터를 지웁니다. <code>tool_output_guardrail_results</code>는 페이로드를 포함한 도구 메타데이터를 대체합니다. 이전에 수락된 결과는 변경되지 않습니다. 민감한 내용이 제거된 출력 가드레일 결과는 <a class="autorefs autorefs-internal" title="OutputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.OutputGuardrailTripwireTriggered"><code>OutputGuardrailTripwireTriggered</code></a>의 <code>guardrail_result</code>으로 제공됩니다. 민감한 내용이 제거된 출력 가드레일 결과와 도구 출력 가드레일 결과는 스트리밍 결과 상태와 <code>RunState</code>에서도 확인할 수 있습니다. <a href="../guardrails/#output-guardrails">출력 가드레일</a>을 참조하세요.</p>
+  " href="../../ref/result/#agents.result.RunResultBase.tool_output_guardrail_results"><code>tool_output_guardrail_results</code></a>에서 별도로 확인할 수 있습니다.</p>
+<p>이 배열은 실행 전반에 걸쳐 누적되므로 가드레일의 결정을 기록하거나, 추가 가드레일 메타데이터를 저장하거나, 실행이 차단된 이유를 디버깅하는 데 유용합니다.</p>
+<p>실행을 종료하는 함수 도구가 최종 출력을 직접 생성하고 에이전트 수준의 출력 가드레일이 이를 차단하면 한 가지 마스킹 규칙이 적용됩니다. 차단된 현재 응답에서 <code>output_guardrail_results</code>는 거부된 에이전트 출력을 대체하고 페이로드가 포함된 출력 메타데이터를 지우며, <code>tool_output_guardrail_results</code>는 페이로드가 포함된 도구 메타데이터를 대체합니다. 앞서 수락된 결과는 변경되지 않습니다. 민감한 내용이 제거된 출력 가드레일 결과는 <a class="autorefs autorefs-internal" title="OutputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.OutputGuardrailTripwireTriggered"><code>OutputGuardrailTripwireTriggered</code></a>의 <code>guardrail_result</code>으로 제공됩니다. 민감한 내용이 제거된 출력 가드레일 및 도구 출력 가드레일 결과는 스트리밍 결과 상태와 <code>RunState</code>을 통해서도 제공됩니다. 자세한 내용은 <a href="../guardrails/#output-guardrails">출력 가드레일</a>을 참조하세요.</p>
 <h3 id="context-and-usage">컨텍스트 및 사용량</h3>
 <p><a class="autorefs autorefs-internal" title="context_wrapper
 
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultBase.context_wrapper"><code>context_wrapper</code></a>은 앱 컨텍스트와 함께 승인, 사용량, 중첩 <code>tool_input</code> 등 SDK가 관리하는 런타임 메타데이터를 제공합니다.</p>
-<p>사용량은 <code>context_wrapper.usage</code>에서 추적합니다. 스트리밍 실행에서는 스트림의 마지막 청크가 처리될 때까지 사용량 합계에 반영이 늦어질 수 있습니다. 래퍼의 전체 구조와 저장 시 유의 사항은 <a href="../context/">컨텍스트 관리</a>를 참조하세요.</p>
+  " href="../../ref/result/#agents.result.RunResultBase.context_wrapper"><code>context_wrapper</code></a>는 앱 컨텍스트와 함께 승인, 사용량, 중첩 <code>tool_input</code> 등 SDK에서 관리하는 런타임 메타데이터를 제공합니다.</p>
+<p>사용량은 <code>context_wrapper.usage</code>에서 추적합니다. 스트리밍 실행에서는 스트림의 마지막 청크가 처리될 때까지 사용량 합계가 실제 사용량보다 늦게 반영될 수 있습니다. 래퍼의 전체 구조와 저장 시 유의 사항은 <a href="../context/">컨텍스트 관리</a>를 참조하세요.</p>
 
 
 

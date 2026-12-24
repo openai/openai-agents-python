@@ -1247,7 +1247,7 @@
   <a href="#recover-a-failed-resumed-session-write" class="md-nav__link">
     <span class="md-ellipsis">
       
-        再開後のセッション書き込み失敗からの復旧
+        再開後に失敗したセッション書き込みの復旧
       
     </span>
   </a>
@@ -1258,7 +1258,7 @@
   <a href="#add-input-before-resuming" class="md-nav__link">
     <span class="md-ellipsis">
       
-        再開前の入力の追加
+        再開前の入力追加
       
     </span>
   </a>
@@ -1290,7 +1290,7 @@
   <a href="#agent-as-tool-metadata" class="md-nav__link">
     <span class="md-ellipsis">
       
-        ツールとしてのエージェントのメタデータ
+        ツールとして使用するエージェントのメタデータ
       
     </span>
   </a>
@@ -1313,7 +1313,7 @@
   <a href="#raw-responses" class="md-nav__link">
     <span class="md-ellipsis">
       
-        未加工のレスポンス
+        生のレスポンス
       
     </span>
   </a>
@@ -2051,7 +2051,7 @@
   <a href="#recover-a-failed-resumed-session-write" class="md-nav__link">
     <span class="md-ellipsis">
       
-        再開後のセッション書き込み失敗からの復旧
+        再開後に失敗したセッション書き込みの復旧
       
     </span>
   </a>
@@ -2062,7 +2062,7 @@
   <a href="#add-input-before-resuming" class="md-nav__link">
     <span class="md-ellipsis">
       
-        再開前の入力の追加
+        再開前の入力追加
       
     </span>
   </a>
@@ -2094,7 +2094,7 @@
   <a href="#agent-as-tool-metadata" class="md-nav__link">
     <span class="md-ellipsis">
       
-        ツールとしてのエージェントのメタデータ
+        ツールとして使用するエージェントのメタデータ
       
     </span>
   </a>
@@ -2117,7 +2117,7 @@
   <a href="#raw-responses" class="md-nav__link">
     <span class="md-ellipsis">
       
-        未加工のレスポンス
+        生のレスポンス
       
     </span>
   </a>
@@ -2220,27 +2220,27 @@
 
 
 <h1 id="_1">実行結果</h1>
-<p><code>Runner.run</code> のメソッドを呼び出すと、次の 2 種類の実行結果のいずれかが返されます。</p>
+<p><code>Runner.run</code> のメソッドを呼び出すと、次の 2 種類のいずれかの実行結果が返されます。</p>
 <ul>
-<li><a class="autorefs autorefs-internal" title="RunResult
+<li><code>Runner.run(...)</code> または <code>Runner.run_sync(...)</code> からは <a class="autorefs autorefs-internal" title="RunResult
 
 
   
       dataclass
-  " href="../../ref/result/#agents.result.RunResult"><code>RunResult</code></a> は <code>Runner.run(...)</code> または <code>Runner.run_sync(...)</code> から返されます</li>
-<li><a class="autorefs autorefs-internal" title="RunResultStreaming
+  " href="../../ref/result/#agents.result.RunResult"><code>RunResult</code></a></li>
+<li><code>Runner.run_streamed(...)</code> からは <a class="autorefs autorefs-internal" title="RunResultStreaming
 
 
   
       dataclass
-  " href="../../ref/result/#agents.result.RunResultStreaming"><code>RunResultStreaming</code></a> は <code>Runner.run_streamed(...)</code> から返されます</li>
+  " href="../../ref/result/#agents.result.RunResultStreaming"><code>RunResultStreaming</code></a></li>
 </ul>
 <p>どちらも <a class="autorefs autorefs-internal" title="RunResultBase
 
 
   
       dataclass
-  " href="../../ref/result/#agents.result.RunResultBase"><code>RunResultBase</code></a> を継承します。この基底クラスは、<code>final_output</code>、<code>new_items</code>、<code>last_agent</code>、<code>raw_responses</code>、<code>to_state()</code> など、実行結果にアクセスするための共通インターフェースを提供します。</p>
+  " href="../../ref/result/#agents.result.RunResultBase"><code>RunResultBase</code></a> を継承しています。この基底クラスは、<code>final_output</code>、<code>new_items</code>、<code>last_agent</code>、<code>raw_responses</code>、<code>to_state()</code> など、実行結果を扱うための共通インターフェースを提供します。</p>
 <p><code>RunResultStreaming</code> には、<a class="autorefs autorefs-internal" title="stream_events
 
 
@@ -2257,9 +2257,9 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultStreaming.is_complete"><code>is_complete</code></a>、<a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>cancel(...)</code></a> など、ストリーミング専用の機能が追加されています。</p>
+  " href="../../ref/result/#agents.result.RunResultStreaming.is_complete"><code>is_complete</code></a>、<a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>cancel(...)</code></a> など、ストリーミング固有の機能が追加されています。</p>
 <h2 id="choose-the-right-result-surface">用途に応じた実行結果の参照方法</h2>
-<p>ほとんどのアプリケーションでは、実行結果のプロパティやヘルパーのうち、ごく一部を使うだけで十分です。</p>
+<p>ほとんどのアプリケーションでは、実行結果のプロパティやヘルパーをいくつか使うだけで十分です。</p>
 <table>
 <thead>
 <tr>
@@ -2273,11 +2273,11 @@
 <td><code>final_output</code></td>
 </tr>
 <tr>
-<td>ローカルの会話記録全体を含み、そのまま次のターンに渡せる入力リスト</td>
+<td>ローカルの全履歴を含み、そのまま再送できる次のターンの入力リスト</td>
 <td><code>to_input_list()</code></td>
 </tr>
 <tr>
-<td>エージェント、ツール、ハンドオフ、承認のメタデータを含む詳細な実行項目</td>
+<td>エージェント、ツール、ハンドオフ、承認のメタデータを含む実行項目</td>
 <td><code>new_items</code></td>
 </tr>
 <tr>
@@ -2285,15 +2285,24 @@
 <td><code>last_agent</code></td>
 </tr>
 <tr>
-<td><code>previous_response_id</code> を使った OpenAI Responses API のチェーン</td>
+<td><code>previous_response_id</code> を使った OpenAI Responses API のチェーン継続</td>
 <td><code>last_response_id</code></td>
+</tr>
+<tr>
+<td>モデルが一時停止した理由と実行を再開する方法</td>
+<td><a class="autorefs autorefs-internal" title="checkpoint_reason
+
+
+  
+      property
+  " href="../../ref/result/#agents.result.RunResultBase.checkpoint_reason"><code>checkpoint_reason</code></a> と <code>to_state()</code></td>
 </tr>
 <tr>
 <td>保留中の承認と再開可能なスナップショット</td>
 <td><code>interruptions</code> と <code>to_state()</code></td>
 </tr>
 <tr>
-<td>現在のネストされた <code>Agent.as_tool()</code> 呼び出しに関するメタデータ</td>
+<td>現在のネストされた <code>Agent.as_tool()</code> 呼び出しのメタデータ</td>
 <td><code>agent_tool_invocation</code></td>
 </tr>
 <tr>
@@ -2308,22 +2317,45 @@
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultBase.final_output"><code>final_output</code></a> プロパティには、最後に実行されたエージェントの最終出力が格納されます。値は次のいずれかです。</p>
+  " href="../../ref/result/#agents.result.RunResultBase.final_output"><code>final_output</code></a> プロパティには、最後に実行されたエージェントの最終出力が入ります。値は次のいずれかです。</p>
 <ul>
-<li>最後のエージェントに <code>output_type</code> が定義されていない場合は、<code>str</code></li>
-<li>最後のエージェントに出力型が定義されており、モデルが最終回答を生成した場合は、<code>last_agent.output_type</code> 型のオブジェクト</li>
-<li>承認待ちで中断した場合など、最終出力が生成される前に実行が停止した場合は、<code>None</code></li>
+<li>最後のエージェントに <code>output_type</code> が定義されていなければ、<code>str</code> です。</li>
+<li>モデルが最終回答を生成し、最後のエージェントに出力型が定義されていれば、<code>last_agent.output_type</code> 型のオブジェクトです。</li>
+<li>チェックポイントやツールの承認待ちなどで最終出力を生成する前に実行が停止した場合は、<code>None</code> です。</li>
 </ul>
-<p><code>stop_on_first_tool</code> などの <a href="../agents/#tool-use-behavior">ツール使用時の動作</a> によってツールの結果を最終出力として実行が終了する場合、SDK は <code>output_type</code> を使って回答を解析するモデルステップをスキップします。カスタムの <code>output_type</code> を使う場合は、<code>final_output</code> をその型として扱う前に、ツールの結果を自分で検証してください。</p>
-<p>出力ガードレールは実行が終了する前に動作します。出力ガードレールが Pydantic モデルを想定している場合は、検証済みのモデルインスタンスをツールから返してください。ツールでエラーが発生すると文字列が返されることがあるため、ガードレールでモデルのフィールドを読み取る前に出力型を確認してください。<code>final_output_as()</code> は値を解析も変換もしません。</p>
+<p><code>stop_on_first_tool</code> などの<a href="../agents/#tool-use-behavior">ツール使用時の動作</a>によってツールの結果を最終出力として実行が終了する場合、SDK は <code>output_type</code> を使って回答を解析するモデルステップをスキップします。カスタム <code>output_type</code> を使用する場合は、<code>final_output</code> をその型として扱う前に、ツールの結果を自分で検証してください。</p>
+<p>出力ガードレールは、実行が終了する前に動作します。出力ガードレールが Pydantic モデルを想定している場合は、ツールから検証済みのモデルインスタンスを返してください。ツールエラーによって文字列が返されることがあるため、ガードレールではモデルのフィールドを読み取る前に出力の型を確認してください。<code>final_output_as()</code> は値の解析や変換を行いません。</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p><code>final_output</code> の型は <code>Any</code> です。ハンドオフによって実行を完了するエージェントが変わることがあるため、SDK は取り得る出力型のすべてを静的に特定できません。</p>
+<p><code>final_output</code> の型は <code>Any</code> です。ハンドオフによって実行を完了するエージェントが変わることがあるため、SDK は取り得る出力型のすべてを静的には特定できません。</p>
 </div>
-<p>ストリーミング実行では、<code>stream_events()</code> を最後まで消費し、保留中の承認がないか確認してから、<code>final_output</code> を読み取ってください。<a href="../streaming/#choose-what-to-show-users">ユーザーに表示する内容の選択</a> を参照してください。</p>
+<p>ストリーミング実行では、まず <a href="../streaming/#choose-what-to-show-users"><code>stream_events()</code></a> を最後まで消費してください。回答を表示する前に、実行が停止した理由を確認します。</p>
+<table>
+<thead>
+<tr>
+<th>確認できた状態</th>
+<th>対応</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>result.checkpoint_reason == "reasoning_deadline_exceeded"</code></td>
+<td><code>result.to_state()</code> を保存します。モデルは一時停止しており、<code>interruptions</code> は空です。ターンが残っていてエージェントに処理を続けさせたい場合は、<a href="../running_agents/#resume-in-another-process">期限を更新</a>します。</td>
+</tr>
+<tr>
+<td><code>result.interruptions</code> にツール呼び出しが含まれる</td>
+<td><a href="#interruptions-and-run-state">呼び出しを確認</a>し、保存された状態上でそれぞれを承認または拒否します。</td>
+</tr>
+<tr>
+<td>エージェントが回答を返して終了した</td>
+<td><code>result.final_output</code> を使います。それより前のメッセージには、作業途中の内容が含まれることがあります。</td>
+</tr>
+</tbody>
+</table>
+<p>カスタムモデルは、ほかのチェックポイント理由を返すことがあります。再開するには、モデルの指示に従ってください。キャンセルした場合は、次のターンを始める前に<a href="../streaming/#cancel-streaming-after-the-current-turn">実行がどこで停止したかを確認</a>してください。</p>
 <h2 id="choose-which-messages-to-show-in-chat">チャットに表示するメッセージの選択</h2>
-<p>ユーザーからの 1 つの質問で、複数の実行が始まることがあります。たとえば、ルーターが <code>math</code> を返してチューターを選択し、2 回目の実行でそのチューターが質問に答えます。各実行にはそれぞれの <code>final_output</code> があります。<code>assistant</code> ロールからも、メッセージの <code>phase</code> からも、どの出力をチャットに表示すべきかは判断できません。</p>
-<p>チャットに表示する内容は、アプリで管理してください。この例では、2 回の実行で <a href="../running_agents/#server-managed-conversations">サーバー管理の会話</a> を共有します。チューターの履歴には質問とルーティングの判断がすでに含まれているため、2 回目の実行では新しい指示だけを送信します。</p>
+<p>1 つのユーザーの質問から、複数の実行が始まることがあります。たとえば、ルーターがチューターを選択するために <code>math</code> を返し、チューターが 2 回目の実行で質問に答えます。各実行にはそれぞれの <code>final_output</code> があります。<code>assistant</code> ロールやメッセージの <code>phase</code> だけでは、どの出力をチャットに表示すべきかは分かりません。</p>
+<p>画面に表示するチャット履歴は、アプリで管理します。この例では、2 回の実行が同じ<a href="../running_agents/#server-managed-conversations">サーバー管理の会話</a>を共有します。チューターの履歴には質問とルーティングの結果がすでに含まれているため、2 回目の実行では新しい指示だけを送信します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">openai</span><span class="w"> </span><span class="kn">import</span> <span class="n">AsyncOpenAI</span>
@@ -2368,9 +2400,9 @@
 </span><span id="__span-0-42"><a id="__codelineno-0-42" name="__codelineno-0-42" href="#__codelineno-0-42"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
 </span><span id="__span-0-43"><a id="__codelineno-0-43" name="__codelineno-0-43" href="#__codelineno-0-43"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
-<p>質問と、<code>visible_chat</code> から取得したチューターの回答をアプリに保存してください。ユーザーがチャットを開き直したときに、それらのメッセージを読み込みます。次のターンでは会話 ID を再利用し、新しい質問だけを送信してください。<code>to_input_list()</code> を送ると、サーバーがすでに保持している項目を重複して送信することになります。</p>
+<p>質問と、<code>visible_chat</code> から取得したチューターの回答をアプリに保存します。ユーザーがチャットを開き直したときに、それらのメッセージを読み込みます。次のターンでは、会話 ID を再利用し、新しい質問だけを送信します。<code>to_input_list()</code> を送信すると、サーバーにすでにある項目が重複します。</p>
 <h2 id="input-next-turn-history-and-new-items">入力、次のターンの履歴、新規項目</h2>
-<p>これらのインターフェースは、それぞれ異なる目的に対応します。</p>
+<p>それぞれのプロパティやヘルパーは、異なる目的に対応します。</p>
 <table>
 <thead>
 <tr>
@@ -2392,8 +2424,8 @@
 </tr>
 <tr>
 <td><a class="autorefs autorefs-internal" title="to_input_list" href="../../ref/result/#agents.result.RunResultBase.to_input_list"><code>to_input_list()</code></a></td>
-<td>実行内容を入力項目として表したものです。デフォルトの <code>mode="preserve_all"</code> は <code>new_items</code> から変換された履歴を保持します。ただし、SDK のデフォルトのネストされたハンドオフ履歴にすでに移されたセッション項目そのものは、重ねて追加しません。<code>mode="normalized"</code> は、ハンドオフのフィルタリングでモデル履歴が書き換えられた場合に、継続用の正規の入力を優先します。</td>
-<td>手動のチャットループ、クライアント管理の会話状態、メタデータを含まない項目単位の履歴確認</td>
+<td>実行を入力項目の形式で表したものです。デフォルトの <code>mode="preserve_all"</code> では <code>new_items</code> から変換された履歴を保持しますが、SDK のデフォルトのネストされたハンドオフ履歴にすでに移されたセッション項目は、その同一の出現分を再度追加しません。<code>mode="normalized"</code> では、ハンドオフ時のフィルタリングでモデル履歴が書き換えられた場合、継続用の正規入力が優先されます。</td>
+<td>手動のチャットループ、クライアント管理の会話状態、プレーンな項目形式での履歴確認</td>
 </tr>
 <tr>
 <td><a class="autorefs autorefs-internal" title="new_items
@@ -2402,7 +2434,7 @@
   
       instance-attribute
   " href="../../ref/result/#agents.result.RunResultBase.new_items"><code>new_items</code></a></td>
-<td>エージェント、ツール、ハンドオフ、承認のメタデータを含む詳細な <a class="autorefs autorefs-internal" title="RunItem
+<td>エージェント、ツール、ハンドオフ、承認のメタデータを含む <a class="autorefs autorefs-internal" title="RunItem
 
 
   
@@ -2417,28 +2449,28 @@
   
       instance-attribute
   " href="../../ref/result/#agents.result.RunResultBase.raw_responses"><code>raw_responses</code></a></td>
-<td>実行中の各モデル呼び出しから得られた未加工の <a class="autorefs autorefs-internal" title="ModelResponse" href="../../ref/items/#agents.items.ModelResponse"><code>ModelResponse</code></a> オブジェクトです。</td>
-<td>プロバイダー側の診断や未加工のレスポンスの確認</td>
+<td>実行中の各モデル呼び出しから得られた生の <a class="autorefs autorefs-internal" title="ModelResponse" href="../../ref/items/#agents.items.ModelResponse"><code>ModelResponse</code></a> オブジェクトです。</td>
+<td>プロバイダー単位の診断や生のレスポンスの確認</td>
 </tr>
 </tbody>
 </table>
-<p>実際には、次のように使い分けます。</p>
+<p>具体的には、次のように使い分けます。</p>
 <ul>
-<li>実行内容をシンプルな入力項目として確認するには、<code>to_input_list()</code> を使用します。</li>
-<li>ハンドオフのフィルタリングやネストされたハンドオフ履歴の書き換え後に、次の <code>Runner.run(..., input=...)</code> 呼び出しで使う正規のローカル入力が必要な場合は、<code>to_input_list(mode="normalized")</code> を使用します。</li>
-<li>SDK に履歴を読み込ませたり保存させたりするには、<a href="../sessions/"><code>session=...</code></a> を使用します。</li>
-<li><code>conversation_id</code> または <code>previous_response_id</code> で OpenAI のサーバー管理状態を使用している場合は、通常、<code>to_input_list()</code> を再送せず、新しいユーザー入力だけを渡して保存済みの ID を再利用します。</li>
-<li>ログ、UI、監査のために変換済みの履歴全体が必要な場合は、デフォルトの <code>to_input_list()</code> モードまたは <code>new_items</code> を使用します。</li>
+<li>実行の内容をプレーンな入力項目として確認するには、<code>to_input_list()</code> を使います。</li>
+<li>ハンドオフ時のフィルタリングやネストされたハンドオフ履歴の書き換え後に、次の <code>Runner.run(..., input=...)</code> 呼び出しに渡す正規のローカル入力が必要なら、<code>to_input_list(mode="normalized")</code> を使います。</li>
+<li>SDK に履歴を読み込ませたり保存させたりするには、<a href="../sessions/"><code>session=...</code></a> を使います。</li>
+<li><code>conversation_id</code> または <code>previous_response_id</code> を使って OpenAI のサーバーで状態を管理する場合は、通常、<code>to_input_list()</code> を再送せず、新しいユーザー入力だけを渡して保存済みの ID を再利用します。</li>
+<li>ログ、UI、監査用に変換済みの全履歴が必要な場合は、デフォルトの <code>to_input_list()</code> モードまたは <code>new_items</code> を使います。</li>
 </ul>
-<p>SDK のデフォルトのネストされたハンドオフ履歴にメッセージ項目がそのまま保持される場合、セッション、<code>RunState</code>、<code>to_input_list()</code> は、内容で重複排除するのではなく、すでに取り込まれた項目そのものを追跡します。同じ内容でも別々に現れたメッセージは別項目のままで、すでに取り込まれた同一の項目だけが再追加されません。</p>
-<p>モデル出力を再送可能な入力に変換するとき、<code>to_input_list()</code>、<a class="autorefs autorefs-internal" title="to_input_items" href="../../ref/items/#agents.items.ModelResponse.to_input_items"><code>ModelResponse.to_input_items()</code></a>、および各 <a class="autorefs autorefs-internal" title="to_input_item" href="../../ref/items/#agents.items.RunItemBase.to_input_item"><code>RunItemBase.to_input_item()</code></a> 呼び出しは、プロバイダーの出力専用の <code>created_by</code> メタデータを取り除きます。これには、ネストされた <code>shell_call_output</code> チャンク内の <code>created_by</code> も含まれます。この変換は対象のマッピングを再構築し、元の未加工の項目は変更しません。</p>
-<p>JavaScript SDK とは異なり、Python では、実行中に新しく生成されたモデル形式の項目だけを含む独立した <code>output</code> プロパティは公開されていません。SDK のメタデータが必要なら <code>new_items</code> を使用し、未加工のモデルペイロードが必要なら <code>raw_responses</code> を確認してください。</p>
-<p>コンピュータ操作ツールの項目を会話の入力として再送するときは、Responses のペイロード形式をそのまま使います。プレビューモデルの <code>computer_call</code> 項目では単一の <code>action</code> が保持され、<code>gpt-5.5</code> のコンピュータ操作呼び出しではバッチ化された <code>actions[]</code> を保持できます。<a class="autorefs autorefs-internal" title="to_input_list" href="../../ref/result/#agents.result.RunResultBase.to_input_list"><code>to_input_list()</code></a> と <a class="autorefs autorefs-internal" title="RunState
+<p>SDK のデフォルトのネストされたハンドオフ履歴でメッセージ項目がそのまま保持される場合、セッション、<code>RunState</code>、<code>to_input_list()</code> は、内容で重複排除するのではなく、すでに取り込まれた項目の個々の出現を追跡します。同じ内容のメッセージでも、別々に現れたものは別項目のままです。再追加されないのは、すでに取り込まれたその出現分だけです。</p>
+<p>モデル出力を再送可能な入力に変換する際、<code>to_input_list()</code>、<a class="autorefs autorefs-internal" title="to_input_items" href="../../ref/items/#agents.items.ModelResponse.to_input_items"><code>ModelResponse.to_input_items()</code></a>、および各 <a class="autorefs autorefs-internal" title="to_input_item" href="../../ref/items/#agents.items.RunItemBase.to_input_item"><code>RunItemBase.to_input_item()</code></a> 呼び出しは、プロバイダーの出力専用の <code>created_by</code> メタデータを削除します。これには、ネストされた <code>shell_call_output</code> チャンク内の <code>created_by</code> も含まれます。この変換では、該当するマッピングを作り直し、元の生の項目は変更しません。</p>
+<p>JavaScript SDK とは異なり、Python には、実行中に新たに生成されたモデル形式の項目だけを含む <code>output</code> プロパティはありません。SDK のメタデータが必要な場合は <code>new_items</code> を使い、モデルの生のペイロードが必要な場合は <code>raw_responses</code> を確認します。</p>
+<p>コンピュータ操作ツールの項目を会話入力として再送する際は、Responses の生のペイロード形式が使われます。プレビューモデルの <code>computer_call</code> 項目は単一の <code>action</code> を保持し、<code>gpt-5.5</code> のコンピュータ操作呼び出しでは、バッチ化された <code>actions[]</code> を保持できます。<a class="autorefs autorefs-internal" title="to_input_list" href="../../ref/result/#agents.result.RunResultBase.to_input_list"><code>to_input_list()</code></a> と <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a> はモデルが生成した形式をそのまま保持します。そのため、プレビュー版と GA 版のどちらのコンピュータ操作呼び出しでも、会話入力としての手動再送、一時停止と再開、保存済みの会話記録を引き続き利用できます。ローカルでの実行結果は、引き続き <code>new_items</code> 内の <code>computer_call_output</code> 項目として表示されます。</p>
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a> は、モデルが生成した形式をそのまま保持します。そのため、プレビュー版と一般提供（GA）版のどちらのコンピュータ操作ツール呼び出しでも、会話入力への手動再送、一時停止と再開、保存済み履歴を引き続き利用できます。ローカルでの実行結果は、引き続き <code>new_items</code> に <code>computer_call_output</code> 項目として表示されます。</p>
 <h3 id="new-items">新規項目</h3>
 <p><a class="autorefs autorefs-internal" title="new_items
 
@@ -2452,13 +2484,19 @@
 
   
       dataclass
-  " href="../../ref/items/#agents.items.InputItem"><code>InputItem</code></a>：再開後のモデル呼び出しの直前に <code>RunState.pending_input</code> から受け入れられた入力</li>
+  " href="../../ref/items/#agents.items.InputItem"><code>InputItem</code></a>：モデル呼び出し前にランナーが<a href="../running_agents/#send-input-to-an-active-run">ライブキュー</a>または <code>RunState.pending_input</code> から受け入れた入力</li>
 <li><a class="autorefs autorefs-internal" title="MessageOutputItem
 
 
   
       dataclass
-  " href="../../ref/items/#agents.items.MessageOutputItem"><code>MessageOutputItem</code></a>：アシスタントメッセージ</li>
+  " href="../../ref/items/#agents.items.MessageOutputItem"><code>MessageOutputItem</code></a>：アシスタントのメッセージ</li>
+<li><a class="autorefs autorefs-internal" title="ProviderItem
+
+
+  
+      dataclass
+  " href="../../ref/items/#agents.items.ProviderItem"><code>ProviderItem</code></a>：推論期限やホスト型クロックの呼び出しなど、SDK が再送用に保持するプロバイダー出力</li>
 <li><a class="autorefs autorefs-internal" title="ReasoningItem
 
 
@@ -2508,7 +2546,7 @@
 
   
       dataclass
-  " href="../../ref/items/#agents.items.MCPListToolsItem"><code>MCPListToolsItem</code></a>：ホスト型MCPの承認とツールカタログ</li>
+  " href="../../ref/items/#agents.items.MCPListToolsItem"><code>MCPListToolsItem</code></a>：ホスト型 MCP の承認とツールカタログ</li>
 <li><a class="autorefs autorefs-internal" title="HandoffCallItem
 
 
@@ -2519,12 +2557,12 @@
 
   
       dataclass
-  " href="../../ref/items/#agents.items.HandoffOutputItem"><code>HandoffOutputItem</code></a>：ハンドオフのリクエストと完了した引き継ぎ</li>
+  " href="../../ref/items/#agents.items.HandoffOutputItem"><code>HandoffOutputItem</code></a>：ハンドオフ要求と完了した引き継ぎ</li>
 </ul>
-<p>どのエージェントに関連するか、ツールが何を出力したか、どこでハンドオフや承認が発生したかを確認するには、<code>to_input_list()</code> ではなく <code>new_items</code> を使用してください。</p>
-<p>ホスト型のツール検索を使用する場合は、<code>ToolSearchCallItem.raw_item</code> でモデルが生成した検索リクエストを、<code>ToolSearchOutputItem.raw_item</code> でそのターンに読み込まれた名前空間、関数、ホスト型MCPサーバーを確認できます。</p>
-<p>プログラムによるツール呼び出し（Programmatic Tool Calling）では、生成された <code>program</code> は <code>ToolCallItem</code> になります。そのプログラムに属する通常の子ツール呼び出しも <code>ToolCallItem</code> のエントリーになり、対応する <code>program_output</code> は <code>ToolCallOutputItem</code> になります。例外として、プログラムに属するホスト型MCPの <code>mcp_approval_request</code> と <code>mcp_list_tools</code> の項目は、それぞれ <code>MCPApprovalRequestItem</code> と <code>MCPListToolsItem</code> のエントリーになります。</p>
-<p>未加工の項目には、型付きの Responses オブジェクトとマッピングの両方があります。特に、プログラムに属するシェル呼び出しとパッチ適用呼び出しにはマッピングが使われます。マッピングでも安全に項目を確認できる、次のパターンを使用してください。</p>
+<p>項目とエージェントの対応関係、ツール出力、ハンドオフや承認の区切りを確認する必要がある場合は、<code>to_input_list()</code> ではなく <code>new_items</code> を使います。</p>
+<p>ホスト型ツール検索を使う場合、モデルが発行した検索リクエストは <code>ToolSearchCallItem.raw_item</code> で、そのターンに読み込まれた名前空間、関数、ホスト型 MCP サーバーは <code>ToolSearchOutputItem.raw_item</code> で確認できます。</p>
+<p>Programmatic Tool Calling では、生成された <code>program</code> は <code>ToolCallItem</code> です。そのプログラムに属する通常の子ツール呼び出しも <code>ToolCallItem</code> の項目であり、対応する <code>program_output</code> は <code>ToolCallOutputItem</code> です。ただし、プログラムに属するホスト型 MCP の <code>mcp_approval_request</code> 項目と <code>mcp_list_tools</code> 項目は例外で、それぞれ <code>MCPApprovalRequestItem</code> と <code>MCPListToolsItem</code> の項目になります。</p>
+<p>生の項目には、型付きの Responses オブジェクトとマッピングがあります。特に、プログラムに属するシェル呼び出しとパッチ適用呼び出しでは、マッピングが使われます。マッピングにも安全に対応できる確認方法を使ってください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Mapping</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
@@ -2541,7 +2579,7 @@
 </span><span id="__span-1-14"><a id="__codelineno-1-14" name="__codelineno-1-14" href="#__codelineno-1-14"></a>    <span class="n">caller</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;caller_id&quot;</span><span class="p">)</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">caller</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">)</span> <span class="k">else</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">caller</span><span class="p">,</span> <span class="s2">&quot;caller_id&quot;</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 </span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>プログラムに属する子呼び出しでは、<code>caller</code> の <code>type</code> フィールドは <code>program</code> になり、<code>caller_id</code> によって親のプログラム呼び出しを識別できます。</p>
+<p>プログラムに属する子呼び出しでは、<code>caller</code> の <code>type</code> フィールドは <code>program</code> で、<code>caller_id</code> が親のプログラム呼び出しを識別します。</p>
 <h2 id="continue-or-resume-the-conversation">会話の継続と再開</h2>
 <h3 id="next-turn-agent">次のターンのエージェント</h3>
 <p><a class="autorefs autorefs-internal" title="last_agent
@@ -2550,8 +2588,8 @@
   
       abstractmethod
       property
-  " href="../../ref/result/#agents.result.RunResultBase.last_agent"><code>last_agent</code></a> には、最後に実行されたエージェントが格納されます。ハンドオフ後の次のユーザーターンでは、多くの場合、このエージェントを再利用するのが適切です。</p>
-<p>ストリーミングモードでは、実行の進行に伴って <a class="autorefs autorefs-internal" title="current_agent
+  " href="../../ref/result/#agents.result.RunResultBase.last_agent"><code>last_agent</code></a> には、最後に実行されたエージェントが入ります。ハンドオフの後は、多くの場合、このエージェントを次のユーザーターンでも使うのが適切です。</p>
+<p>ストリーミングモードでは、実行の進行に合わせて <a class="autorefs autorefs-internal" title="current_agent
 
 
   
@@ -2570,19 +2608,19 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultStreaming.interruptions"><code>RunResultStreaming.interruptions</code></a> で確認できます。これには、直接呼び出されたツール、ハンドオフ後に呼び出されたツール、ネストされた <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> の実行で要求された承認が含まれることがあります。</p>
-<p><a class="autorefs autorefs-internal" title="to_state" href="../../ref/result/#agents.result.RunResult.to_state"><code>to_state()</code></a> を呼び出して再開可能な <a class="autorefs autorefs-internal" title="RunState
+  " href="../../ref/result/#agents.result.RunResultStreaming.interruptions"><code>RunResultStreaming.interruptions</code></a> で確認できます。これには、直接呼び出されたツール、ハンドオフ後に呼び出されたツール、ネストされた <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> の実行が要求した承認が含まれます。</p>
+<p><a class="autorefs autorefs-internal" title="to_state" href="../../ref/result/#agents.result.RunResult.to_state"><code>to_state()</code></a> を呼び出して、再開可能な <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a> を取得し、保留中の項目を承認または拒否した後、<code>Runner.run(...)</code> または <code>Runner.run_streamed(...)</code> で再開します。</p>
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a> を取得します。保留中の項目を承認または拒否してから、<code>Runner.run(...)</code> または <code>Runner.run_streamed(...)</code> で再開します。</p>
 <p><a class="autorefs autorefs-internal" title="ToolCallOutputItem
 
 
   
       dataclass
-  " href="../../ref/items/#agents.items.ToolCallOutputItem"><code>ToolCallOutputItem</code></a> の出力が Pydantic モデルまたはデータクラスの場合、<code>RunState</code> はその出力を構造化データとしてシリアライズします。<code>RunState</code> は辞書、リスト、タプルの中もたどり、コンテナー内で見つかった Pydantic モデルやデータクラスを変換します。タプルは JSON への変換と復元を経ると、リストとして復元されます。ほかの JSON 非互換の値は文字列表現に置き換えられる場合があるため、カスタム型を正確に復元する必要がある場合は、明示的に JSON 互換のデータを返してください。</p>
+  " href="../../ref/items/#agents.items.ToolCallOutputItem"><code>ToolCallOutputItem</code></a> の出力が Pydantic モデルまたはデータクラスの場合、<code>RunState</code> はその出力を構造化データとしてシリアル化します。<code>RunState</code> は辞書、リスト、タプルの中もたどり、これらのコンテナー内で見つかった Pydantic モデルやデータクラスを変換します。タプルは JSON を経由して復元するとリストになります。JSON と互換性のないほかの値は、代わりに文字列表現に変換される場合があります。カスタム型を正確に保持する必要がある場合は、明示的に JSON 互換のデータを返してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">,</span> <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Use tools when needed.&quot;</span><span class="p">)</span>
@@ -2594,127 +2632,134 @@
 </span><span id="__span-2-9"><a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>        <span class="n">state</span><span class="o">.</span><span class="n">approve</span><span class="p">(</span><span class="n">interruption</span><span class="p">)</span>
 </span><span id="__span-2-10"><a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="n">state</span><span class="p">)</span>
 </span></code></pre></div>
-<h4 id="recover-a-failed-resumed-session-write">再開後のセッション書き込み失敗からの復旧</h4>
-<p>再開した実行では、承認済みのツール処理が完了した後に、さらにモデル呼び出しが必要になることがあります。たとえば、同じモデルレスポンスにハンドオフが含まれる場合です。このとき、完了したツール呼び出しとその出力をクライアント管理の <a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a> に書き込む処理が失敗することがあります。同じ <a class="autorefs autorefs-internal" title="RunState
+<h4 id="recover-a-failed-resumed-session-write">再開後に失敗したセッション書き込みの復旧</h4>
+<p>再開した実行では、承認済みのツール処理が完了しても、さらにモデル呼び出しが必要になることがあります。同じモデルレスポンスにハンドオフが含まれる場合も、これに該当します。その後、完了済みのツール呼び出しとその出力をクライアント管理の <a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a> に書き込む際に失敗することがあります。同じ <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a> を保持するか、シリアライズして復元し、元のセッションバックエンドと <code>session_id</code> を使って <code>Runner.run(...)</code> または <code>Runner.run_streamed(...)</code> を再試行してください。SDK は次のモデル呼び出しの前に、保留中のバッチとセッション履歴を照合します。セッションでバッチ全体のコミットに成功したものの、成功の通知に失敗した場合、SDK は履歴の末尾が完全に一致することを確認し、バッチを再追加しません。書き込みがコミットされていなければ、SDK は追記を再試行します。SDK は、完了済みのツール、ツールガードレール、フック、ハンドオフを再実行しません。再開した実行は、完了済みのハンドオフで選ばれたエージェントで継続します。</p>
-<p>セッション履歴が完全に一致しない場合、復旧は安全のため中止されます。元のセッションバックエンドと <code>session_id</code> を使い、再開した実行がその履歴に排他的にアクセスできるようにしてください。別の書き込み処理が履歴の末尾を変更した場合、保留中のバッチの一部しか存在しない場合、またはその他の理由で履歴の状態を一意に判断できない場合、SDK は次のモデル呼び出しの前に <a class="autorefs autorefs-internal" title="UserError" href="../../ref/exceptions/#agents.exceptions.UserError"><code>UserError</code></a> を発生させます。元のセッション履歴を修復してから再開し、完了済みの処理は再実行しないでください。保留中のバッチ、選択されたエージェント、蓄積されたツールガードレールの結果は、<code>RunState</code> を JSON や文字列に変換して復元しても保持されます。復旧が完了する前に再び承認待ちで中断した場合も同様です。<a class="autorefs autorefs-internal" title="stream_events
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a> を保持するか、シリアル化して復元し、元のセッションバックエンドと <code>session_id</code> を使って <code>Runner.run(...)</code> または <code>Runner.run_streamed(...)</code> を再試行します。SDK は次のモデル呼び出しを行う前に、保留中のバッチとセッション履歴を照合します。セッションにバッチ全体がコミットされていて、書き込みの応答だけが失敗した場合、SDK は履歴の末尾が完全に一致することを認識し、バッチを再追加しません。書き込みがコミットされていなければ、追加を再試行します。SDK は、完了済みのツール、ツールガードレール、フック、ハンドオフを再実行しません。再開した実行は、完了済みのハンドオフで選ばれたエージェントで継続します。</p>
+<p>セッション履歴が完全に一致しない場合は、安全のため復旧を中止します。元のセッションバックエンドと <code>session_id</code> を使用し、再開した実行だけがその履歴にアクセスできるようにしてください。別の書き込み元が履歴の末尾を変更した場合、保留中のバッチの一部しか存在しない場合、または履歴の状態を確実に判定できない場合、SDK は次のモデル呼び出しの前に <a class="autorefs autorefs-internal" title="UserError" href="../../ref/exceptions/#agents.exceptions.UserError"><code>UserError</code></a> を送出します。再開前に元のセッション履歴を修復してください。完了済みの処理は再実行しないでください。保留中のバッチ、選択されたエージェント、蓄積されたツールガードレールの結果は、<code>RunState</code> を JSON や文字列に変換して復元しても保持されます。これは、復旧が完了する前に再度承認待ちで中断した場合も同様です。<a class="autorefs autorefs-internal" title="stream_events
 
 
   
       async
-  " href="../../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a> がセッション書き込みエラーを発生させた後は、<a class="autorefs autorefs-internal" title="to_state" href="../../ref/result/#agents.result.RunResultStreaming.to_state"><code>RunResultStreaming.to_state()</code></a> からも、同じ復旧データを保持した独立の状態を取得できます。</p>
-<p>この復旧は、実行が最終出力を受け入れ、出力ガードレールと終了時のフックを完了した後、その最終ターンの永続化に失敗した場合には適用されません。その状態を再実行すると終了時の処理の副作用が繰り返されるおそれがあるため、SDK は <code>RunState</code> に復旧不能のマークを付けます。その状態で <code>Runner.run(...)</code> または <code>Runner.run_streamed(...)</code> を再試行すると、セッションの照合、サンドボックスの準備、モデル呼び出し、ツール、ガードレール、フックのいずれよりも先に、必ず <a class="autorefs autorefs-internal" title="UserError" href="../../ref/exceptions/#agents.exceptions.UserError"><code>UserError</code></a> が発生します。このマークは <code>RunState</code> をシリアライズしても保持されます。その状態を再試行せず、新しい実行を開始してください。この制約は、実行を終了させる関数ツールの出力や、履歴への記録対象として受け入れられた <code>max_turns</code> ハンドラーの出力にも適用されます。</p>
-<h4 id="add-input-before-resuming">再開前の入力の追加</h4>
-<p>実行が一時停止した後、またはターンの完了後に停止した後で、未完了の実行が次のモデル呼び出しに進む前に新しいユーザー入力が届いた場合は、<a class="autorefs autorefs-internal" title="add_input" href="../../ref/run_state/#agents.run_state.RunState.add_input"><code>RunState.add_input()</code></a> を使用します。文字列はユーザーメッセージに変換され、複数回呼び出した場合は追加順が保持されます。追加して待機中の入力はシリアライズされる <code>RunState</code> に含まれるため、<code>to_json()</code> / <code>from_json()</code> や <code>to_string()</code> / <code>from_string()</code> で変換と復元を行っても保持されます。</p>
+  " href="../../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a> がセッション書き込みエラーを送出した後も、<a class="autorefs autorefs-internal" title="to_state" href="../../ref/result/#agents.result.RunResultStreaming.to_state"><code>RunResultStreaming.to_state()</code></a> は同じ復旧データを保持した独立の状態を返します。</p>
+<p>実行が最終出力を受け入れ、出力ガードレールと終了時のフックをすべて実行した後で、最終ターンの永続化に失敗した場合、この復旧は適用されません。その状態を再実行すると終了時の処理による副作用が繰り返される可能性があるため、SDK は <code>RunState</code> を復旧不能としてマークします。その状態を使って以降に <code>Runner.run(...)</code> または <code>Runner.run_streamed(...)</code> を試みると、セッション履歴の照合、サンドボックスの準備、モデル呼び出し、ツール、ガードレール、フックのいずれよりも前に、必ず <a class="autorefs autorefs-internal" title="UserError" href="../../ref/exceptions/#agents.exceptions.UserError"><code>UserError</code></a> が送出されます。このマーカーは <code>RunState</code> のシリアル化後も保持されます。その状態を再試行するのではなく、新しい実行を開始してください。この制約は、実行を終了させる関数ツールの出力と、履歴への追加が受け入れられた <code>max_turns</code> ハンドラーの出力にも適用されます。</p>
+<h4 id="add-input-before-resuming">再開前の入力追加</h4>
+<p>実行がまだ進行中であれば、<a href="../running_agents/#send-input-to-an-active-run"><code>RunInputQueue</code></a> を使います。<a href="../guardrails/#input-guardrails-for-live-messages">ガードレールが追加の入力をブロックした</a>場合は、実行が停止するまで待ってください。再試行の前に、<code>updates.pending_input</code> と、保存済みの状態がある場合は <code>state.pending_input</code> を確認し、セッション履歴があればそれも確認します。</p>
+<p>キューに残っているメッセージを置き換えるには、<code>updates.take_pending_input()</code> を呼び出します。置き換え後のメッセージと、残しておきたいほかのメッセージをキューに追加してください。<code>state.clear_pending_input()</code> が消去するのは、状態に保存されている入力だけです。</p>
+<p><code>previous_response_id</code> を使う実行を途中で調整する場合、<code>state.pending_input</code> に元のタスクが含まれることがあります。訂正メッセージを置き換えるときは、そのタスクを残してください。リクエストがタイムアウトした場合は、タスクを再送する前に、プロバイダーが受信したかどうかを確認します。SDK がホスト型ツールの承認を復元できない場合は、承認する前にその操作を再確認してください。</p>
+<p>実行が一時停止した後、またはターンを完了して停止した後で、未完了の実行が次のモデル呼び出しに進む前に新しいユーザー入力が届いた場合は、<a class="autorefs autorefs-internal" title="add_input" href="../../ref/run_state/#agents.run_state.RunState.add_input"><code>RunState.add_input()</code></a> を使います。文字列はユーザーメッセージに変換され、複数回呼び出しても追加順は保持されます。保留入力はシリアル化された <code>RunState</code> に含まれるため、<code>to_json()</code> / <code>from_json()</code> および <code>to_string()</code> / <code>from_string()</code> で変換と復元を行っても保持されます。</p>
+<p>ツール呼び出しに承認が必要な場合は、承認前に引数を確認してください。メッセージを保留入力として追加しても、ツール呼び出しの引数は変わりません。たとえば、ツールによるレポートの生成方法を変えずに、要約を短くするよう依頼できます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">state</span> <span class="o">=</span> <span class="n">result</span><span class="o">.</span><span class="n">to_state</span><span class="p">()</span>
-</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">state</span><span class="o">.</span><span class="n">add_input</span><span class="p">(</span><span class="s2">&quot;Also keep the generated report in the project folder.&quot;</span><span class="p">)</span>
+</span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="n">state</span><span class="o">.</span><span class="n">add_input</span><span class="p">(</span><span class="s2">&quot;Summarize the report in two sentences.&quot;</span><span class="p">)</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
 </span><span id="__span-3-4"><a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="k">for</span> <span class="n">interruption</span> <span class="ow">in</span> <span class="n">state</span><span class="o">.</span><span class="n">get_interruptions</span><span class="p">():</span>
 </span><span id="__span-3-5"><a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>    <span class="n">state</span><span class="o">.</span><span class="n">approve</span><span class="p">(</span><span class="n">interruption</span><span class="p">)</span>
 </span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>
 </span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="n">state</span><span class="p">)</span>
 </span></code></pre></div>
-<p>再開時に、ランナーは現在のエージェントの入力ガードレールと、<a class="autorefs autorefs-internal" title="RunConfig
+<p>ランナーは、ツール呼び出しと<a href="../handoffs/">ハンドオフ</a>があればその処理を終えた後、アクティブなエージェント向けにメッセージを準備します。ハンドオフが成功すると、受け取り側のエージェントが引き継ぎます。ハンドオフの <code>failure_error_function</code> が呼び出しエラーを処理した場合は、ハンドオフを要求したエージェントが引き続きアクティブです。どちらのエージェントにも共有できる入力だけを追加してください。</p>
+<p>ランナーは、保留入力をアクティブなエージェントの入力に追加する前に、そのエージェントの入力ガードレールと <a class="autorefs autorefs-internal" title="RunConfig
 
 
   
       dataclass
-  " href="../../ref/run/#agents.run.RunConfig"><code>RunConfig</code></a> の入力ガードレールの両方を、待機中の入力だけに適用します。クライアント管理の <a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a> が設定されている場合、ランナーは受け入れた入力を永続化可能な <a class="autorefs autorefs-internal" title="InputItem
+  " href="../../ref/run/#agents.run.RunConfig"><code>RunConfig</code></a> の入力ガードレールに照らして検査します。その後も、<a href="../running_agents/#call-model-input-filter">モデル入力フィルター</a>によってメッセージが変更または削除されることがあります。オプションの<a href="../guardrails/#input-guardrails-after-a-handoff">ハンドオフ後の入力ガードレール</a>も、モデル呼び出しをブロックすることがあります。</p>
+<p>同じモデルレスポンスが関数ツールの呼び出しとハンドオフの両方を要求した場合、ランナーは <a href="../agents/#tool-use-behavior"><code>stop_on_first_tool</code></a> を適用する前に、ハンドオフを試みます。v0.29.0 では、ハンドオフが後で成功する場合でも、ツールが承認待ちの間に <code>add_input()</code> が <code>UserError</code> を送出することがあります。</p>
+<p>クライアント管理の <a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a> が設定されている場合、ランナーは受け入れた保留入力を永続的な <a class="autorefs autorefs-internal" title="InputItem
 
 
   
       dataclass
-  " href="../../ref/items/#agents.items.InputItem"><code>InputItem</code></a> に変換し、セッションへの書き込みが完了してからモデルにリクエストを送ります。クライアント管理のセッションもサーバー管理の会話も使用していない場合、ランナーは受け入れた入力を <code>InputItem</code> に変換してからモデルにリクエストを送ります。サーバー管理の会話では、サーバーがリクエストを受け入れるまで入力は保留されたままになります。シリアライズ、再開、再実行が安全な再試行を経ても、SDK は同じ <code>InputItem</code> 項目を永続的に 1 件だけ保持します。SDK が保証するのは項目の件数であり、プロバイダーへの配信が 1 回だけになることではありません。リクエストがプロバイダーに到達した可能性がある状態で再試行ポリシーが <code>RetryDecision(approve_unsafe_replay=True)</code> を返すと、ランナーが待機中の入力を再送し、プロバイダー側で処理が繰り返されることがあります。正常に受け入れられた入力は <code>new_items</code> に <code>InputItem</code> として表示されます。独立したコピーを取得するには <a class="autorefs autorefs-internal" title="pending_input
+  " href="../../ref/items/#agents.items.InputItem"><code>InputItem</code></a> に変換し、セッションへの書き込みが完了してからモデルにリクエストを送信します。クライアント管理のセッションもサーバー管理の会話もない場合、ランナーはモデルへのリクエストを送信する前に、受け入れた保留入力を <code>InputItem</code> に変換します。サーバー管理の会話では、サーバーがリクエストを受け付けるまで入力は保留されます。シリアル化、再開、安全に再送できる再試行を経ても、SDK は <code>InputItem</code> を永続的な項目として 1 件だけ保持します。この保証は SDK 内での項目の記録に関するもので、プロバイダーへの配信を保証するものではありません。リクエストがプロバイダーに到達した可能性がある状態で再試行ポリシーが <code>RetryDecision(approve_unsafe_replay=True)</code> を返すと、ランナーは保留入力を再送でき、その結果、プロバイダー側の処理が繰り返されることがあります。正常に受け入れられた入力は、<code>new_items</code> に <code>InputItem</code> として表示されます。<a class="autorefs autorefs-internal" title="pending_input
 
 
   
       property
-  " href="../../ref/run_state/#agents.run_state.RunState.pending_input"><code>RunState.pending_input</code></a> を読み取り、再開前に待機中の入力をすべて破棄するには <a class="autorefs autorefs-internal" title="clear_pending_input" href="../../ref/run_state/#agents.run_state.RunState.clear_pending_input"><code>RunState.clear_pending_input()</code></a> を呼び出してください。</p>
-<p><code>RunState.add_input()</code> は、終了済みの状態、残りのモデルターンがない状態、受け入れ済みのモデルレスポンスがローカル処理を待っている状態、および保留中のツールの結果によって次のモデル呼び出し前に実行が終了する可能性がある中断状態では、入力の追加を拒否します。その場合は、現在の実行を完了してから、新しいユーザーターンを開始してください。</p>
+  " href="../../ref/run_state/#agents.run_state.RunState.pending_input"><code>RunState.pending_input</code></a> を読み取ると保留入力の独立したコピーを取得できます。再開前にすべての保留入力を破棄するには、<a class="autorefs autorefs-internal" title="clear_pending_input" href="../../ref/run_state/#agents.run_state.RunState.clear_pending_input"><code>RunState.clear_pending_input()</code></a> を呼び出します。</p>
+<p><code>RunState.add_input()</code> は、すでに終了した状態、モデルの残りターンがない状態、受理済みのモデルレスポンスがローカル処理を待っている状態、または保留中のツール結果によって次のモデル呼び出しの前に実行が終了する可能性がある中断状態への入力追加を拒否します。これらの場合は、現在の実行を完了してから、新しいユーザーターンを開始してください。</p>
 <p>ストリーミング実行では、まず <a class="autorefs autorefs-internal" title="stream_events
 
 
   
       async
-  " href="../../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a> を最後まで消費してから、<code>result.interruptions</code> を確認し、<code>result.to_state()</code> から再開してください。承認フローの全体については、<a href="../human_in_the_loop/">人間の介在</a> を参照してください。</p>
+  " href="../../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a> を最後まで消費してください。<code>result.to_state()</code> から再開する前に、<a href="#final-output">実行が停止した理由を確認</a>してください。承認フローの全体については、<a href="../human_in_the_loop/">ヒューマン・イン・ザ・ループ</a>を参照してください。</p>
 <h3 id="server-managed-continuation">サーバー管理の会話の継続</h3>
 <p><a class="autorefs autorefs-internal" title="last_response_id
 
 
   
       property
-  " href="../../ref/result/#agents.result.RunResultBase.last_response_id"><code>last_response_id</code></a> は、その実行で得られた最新のモデルレスポンス ID です。OpenAI Responses API のチェーンを継続するには、次のターンでこの値を <code>previous_response_id</code> として渡してください。</p>
-<p>すでに <code>to_input_list()</code>、<code>session</code>、または <code>conversation_id</code> を使って会話を継続している場合は、通常、<code>last_response_id</code> は不要です。複数ステップの実行で得られたすべてのモデルレスポンスが必要な場合は、代わりに <code>raw_responses</code> を確認してください。</p>
-<h2 id="agent-as-tool-metadata">ツールとしてのエージェントのメタデータ</h2>
-<p>実行結果がネストされた <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> の実行から得られた場合、<a class="autorefs autorefs-internal" title="agent_tool_invocation
+  " href="../../ref/result/#agents.result.RunResultBase.last_response_id"><code>last_response_id</code></a> は、その実行の最新のモデルレスポンス ID です。OpenAI Responses API のチェーンを継続するには、次のターンで <code>previous_response_id</code> として渡します。</p>
+<p>すでに <code>to_input_list()</code>、<code>session</code>、<code>conversation_id</code> のいずれかを使って会話を継続している場合、通常は <code>last_response_id</code> は必要ありません。複数ステップの実行ですべてのモデルレスポンスが必要な場合は、代わりに <code>raw_responses</code> を確認します。</p>
+<h2 id="agent-as-tool-metadata">ツールとして使用するエージェントのメタデータ</h2>
+<p>実行結果がネストされた <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool()</code></a> の実行から返された場合、<a class="autorefs autorefs-internal" title="agent_tool_invocation
 
 
   
       property
-  " href="../../ref/result/#agents.result.RunResultBase.agent_tool_invocation"><code>agent_tool_invocation</code></a> では、それを開始した <code>Agent.as_tool()</code> 呼び出しに関する不変のメタデータを参照できます。</p>
+  " href="../../ref/result/#agents.result.RunResultBase.agent_tool_invocation"><code>agent_tool_invocation</code></a> で、その実行を内包する <code>Agent.as_tool()</code> 呼び出しの変更不可のメタデータを参照できます。</p>
 <ul>
 <li><code>tool_name</code></li>
 <li><code>tool_call_id</code></li>
 <li><code>tool_arguments</code></li>
 </ul>
 <p>通常のトップレベルの実行では、<code>agent_tool_invocation</code> は <code>None</code> です。</p>
-<p>これは特に <code>custom_output_extractor</code> 内で、ネストされた実行結果を後処理するときに、呼び出し元の <code>Agent.as_tool()</code> 呼び出しのツール名、呼び出し ID、未加工の引数が必要な場合に役立ちます。関連する <code>Agent.as_tool()</code> のパターンについては、<a href="../tools/">ツール</a> を参照してください。</p>
-<p>そのネストされた実行について、解析済みの構造化入力も必要な場合は、<code>context_wrapper.tool_input</code> を読み取ってください。これは、ネストされたツールの入力として <a class="autorefs autorefs-internal" title="RunState
+<p>このメタデータは特に <code>custom_output_extractor</code> 内で役立ちます。ネストされた実行結果を後処理する際、その実行を内包する <code>Agent.as_tool()</code> 呼び出しのツール名、呼び出し ID、生の引数が必要になることがあるためです。関連する <code>Agent.as_tool()</code> のパターンについては、<a href="../tools/">ツール</a>を参照してください。</p>
+<p>そのネストされた実行について、解析済みの構造化入力も必要な場合は、<code>context_wrapper.tool_input</code> を読み取ります。これは、ネストされたツールの入力として <a class="autorefs autorefs-internal" title="RunState
 
 
   
       dataclass
-  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a> が汎用的な方法でシリアライズするフィールドです。一方、<code>agent_tool_invocation</code> では、現在のネストされた呼び出しのメタデータを実行結果から直接参照できます。</p>
+  " href="../../ref/run_state/#agents.run_state.RunState"><code>RunState</code></a> が汎用的にシリアル化するフィールドです。一方、<code>agent_tool_invocation</code> では、現在のネストされた呼び出しのメタデータを実行結果から直接参照できます。</p>
 <h2 id="streaming-lifecycle-and-diagnostics">ストリーミングのライフサイクルと診断</h2>
 <p><a class="autorefs autorefs-internal" title="RunResultStreaming
 
 
   
       dataclass
-  " href="../../ref/result/#agents.result.RunResultStreaming"><code>RunResultStreaming</code></a> は、上記と同じ実行結果のインターフェースを継承し、さらにストリーミング専用の機能を提供します。</p>
+  " href="../../ref/result/#agents.result.RunResultStreaming"><code>RunResultStreaming</code></a> は、上記と同じ実行結果のインターフェースを継承し、次のストリーミング固有の機能を追加します。</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="stream_events
 
 
   
       async
-  " href="../../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a>：セマンティックなストリームイベントの消費</li>
+  " href="../../ref/result/#agents.result.RunResultStreaming.stream_events"><code>stream_events()</code></a>：意味単位のストリームイベントを消費します。</li>
 <li><a class="autorefs autorefs-internal" title="current_agent
 
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultStreaming.current_agent"><code>current_agent</code></a>：実行中にアクティブなエージェントの追跡</li>
+  " href="../../ref/result/#agents.result.RunResultStreaming.current_agent"><code>current_agent</code></a>：実行中にアクティブなエージェントを追跡します。</li>
 <li><a class="autorefs autorefs-internal" title="is_complete
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultStreaming.is_complete"><code>is_complete</code></a>：ストリーミング実行が完全に終了したかどうかの確認</li>
-<li><a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>cancel(...)</code></a>：実行の即時停止、または現在のターン終了後の停止</li>
+  " href="../../ref/result/#agents.result.RunResultStreaming.is_complete"><code>is_complete</code></a>：チェックポイントや承認待ちで停止した場合も含め、ストリームが終了したかどうかを確認します。</li>
+<li><a class="autorefs autorefs-internal" title="cancel" href="../../ref/result/#agents.result.RunResultStreaming.cancel"><code>cancel(...)</code></a>：実行を直ちに、または現在のターンの終了後に停止します。</li>
 </ul>
-<p>非同期イテレーターが終了するまで <code>stream_events()</code> を消費し続けてください。イテレーターが終了するまで、ストリーミング実行は完了していません。画面に表示される最後のトークンが届いた後も、<code>final_output</code>、<code>interruptions</code>、<code>raw_responses</code> などの集約プロパティの確定や、セッションの永続化処理が続いていることがあります。</p>
-<p><code>cancel()</code> を呼び出した場合も、キャンセルと後処理が正常に完了するよう、<code>stream_events()</code> を消費し続けてください。</p>
-<p>Python では、ストリーミング専用の <code>completed</code> Promise や <code>error</code> プロパティは公開されていません。実行を終了させるストリーミングのエラーは <code>stream_events()</code> から送出され、<code>is_complete</code> は実行が終了状態に達したかどうかを示します。</p>
-<h3 id="raw-responses">未加工のレスポンス</h3>
+<p>非同期イテレーターが終了するまで、<code>stream_events()</code> を消費し続けてください。ストリーミング実行が完了するのは、そのイテレーターが終了した時点です。最後に表示されるトークンが届いた後も、<code>final_output</code>、<code>interruptions</code>、<code>raw_responses</code> などのサマリープロパティの値が確定していなかったり、セッションへの永続化処理が完了していなかったりすることがあります。</p>
+<p><code>cancel()</code> を呼び出した場合は、キャンセルと後処理が正常に完了するよう、<code>stream_events()</code> を消費し続けてください。</p>
+<p>Python には、ストリーミング専用の <code>completed</code> Promise や <code>error</code> プロパティはありません。実行を終了させるエラーは <code>stream_events()</code> が送出します。</p>
+<h3 id="raw-responses">生のレスポンス</h3>
 <p><a class="autorefs autorefs-internal" title="raw_responses
 
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultBase.raw_responses"><code>raw_responses</code></a> には、実行中に収集された未加工のモデルレスポンスが含まれます。複数ステップの実行では、たとえばハンドオフや、モデル、ツール、モデルという呼び出しの繰り返しによって、複数のレスポンスが生成されることがあります。</p>
+  " href="../../ref/result/#agents.result.RunResultBase.raw_responses"><code>raw_responses</code></a> には、実行中に収集された生のモデルレスポンスが含まれます。複数ステップの実行では、ハンドオフや、モデル、ツール、モデルという呼び出しの繰り返しによって、複数のレスポンスが生成されることがあります。</p>
 <p><a class="autorefs autorefs-internal" title="last_response_id
 
 
   
       property
-  " href="../../ref/result/#agents.result.RunResultBase.last_response_id"><code>last_response_id</code></a> は、<code>raw_responses</code> の最後のエントリーの ID です。</p>
-<p>各 <a class="autorefs autorefs-internal" title="ModelResponse" href="../../ref/items/#agents.items.ModelResponse"><code>ModelResponse</code></a> では、そのモデル呼び出しに固有の次の 2 つの診断情報も参照できます。</p>
+  " href="../../ref/result/#agents.result.RunResultBase.last_response_id"><code>last_response_id</code></a> は、<code>raw_responses</code> の最後の項目の ID にすぎません。</p>
+<p>各 <a class="autorefs autorefs-internal" title="ModelResponse" href="../../ref/items/#agents.items.ModelResponse"><code>ModelResponse</code></a> では、そのモデル呼び出しに対応する次の 2 つの診断情報も参照できます。</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="request_id
 
@@ -2722,16 +2767,16 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/items/#agents.items.ModelResponse.request_id"><code>request_id</code></a> は、モデルアダプターとトランスポートがリクエスト ID を伝搬する場合に得られる、トランスポートのリクエスト ID です。組み込みの <code>OpenAIResponsesModel</code> と <code>OpenAIChatCompletionsModel</code> は、サーバーが生成した <code>x-request-id</code> が利用可能な場合、HTTP および SSE のトランスポート経路でこれを伝搬します。設定したエンドポイントが OpenAI API の場合、本番環境では <code>None</code> 以外の値をログに記録し、障害の問い合わせ時にOpenAIのサポートが対象のリクエストを特定できるようにしてください。OpenAI互換のプロバイダーやプロキシを使用する場合は、そのサービスのサポート窓口を利用してください。<code>OpenAIResponsesWSModel</code> は現在、<code>request_id</code> を <code>None</code> のままにします。サードパーティーのアダプターでは、リクエスト ID の伝搬は保証されません。AnyLLM Chat Completions アダプターと <code>LitellmModel</code> は現在、<code>request_id</code> を <code>None</code> のままにします。Agents SDKの AnyLLM Responses アダプターも、トランスポートのリクエスト ID を保持せずにプロバイダーのレスポンスを正規化する場合、<code>request_id</code> を <code>None</code> のままにすることがあります。</li>
+  " href="../../ref/items/#agents.items.ModelResponse.request_id"><code>request_id</code></a> は、モデルアダプターとトランスポートが伝搬する場合に取得できる、トランスポートレベルのリクエスト ID です。組み込みの <code>OpenAIResponsesModel</code> と <code>OpenAIChatCompletionsModel</code> は、サーバーが生成した <code>x-request-id</code> が取得可能な場合、HTTP および SSE のトランスポート経由でその値を伝搬します。設定したエンドポイントが OpenAI API の場合は、障害発生時に OpenAI サポートと照合できるよう、本番環境で <code>None</code> 以外の値をログに記録してください。OpenAI 互換のプロバイダーやプロキシの場合は、そのサービスのサポート窓口を利用してください。現時点では、<code>OpenAIResponsesWSModel</code> は <code>request_id</code> を <code>None</code> のままにします。サードパーティ製アダプターでは、リクエスト ID の伝搬は保証されません。現時点では、AnyLLM Chat Completions アダプターと <code>LitellmModel</code> は、<code>request_id</code> を <code>None</code> のままにします。Agents SDK の AnyLLM Responses アダプターでも、プロバイダーのレスポンスを正規化する際にトランスポートレベルのリクエスト ID を保持しない場合は、<code>request_id</code> が <code>None</code> のままになることがあります。</li>
 <li><a class="autorefs autorefs-internal" title="raw_usage
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/items/#agents.items.ModelResponse.raw_usage"><code>raw_usage</code></a> は、Agents SDKが正規化する前のプロバイダーの使用量ペイロードを保持する、オプトインの JSON 互換スナップショットです。<code>raw_usage</code> を <code>ModelSettings(preserve_raw_usage=True)</code> で有効にしてください。<a href="../usage/#preserving-provider-usage-payloads">プロバイダーの使用量ペイロードの保持</a> を参照してください。</li>
+  " href="../../ref/items/#agents.items.ModelResponse.raw_usage"><code>raw_usage</code></a> は、Agents SDK による正規化前のプロバイダーの使用量ペイロードを記録する、オプトインの JSON 互換スナップショットです。<code>ModelSettings(preserve_raw_usage=True)</code> を使って <code>raw_usage</code> を有効にします。詳しくは、<a href="../usage/#preserving-provider-usage-payloads">プロバイダーの使用量ペイロードの保持</a>を参照してください。</li>
 </ul>
-<p><code>ModelResponse.request_id</code> と <code>ModelResponse.raw_usage</code> はどちらも <code>None</code> になることがあるため、会話状態ではなく、任意の診断情報として扱ってください。</p>
+<p><code>ModelResponse.request_id</code> と <code>ModelResponse.raw_usage</code> は、いずれも <code>None</code> になることがあります。会話状態ではなく、オプションの診断情報として扱ってください。</p>
 <h3 id="guardrail-results">ガードレールの結果</h3>
 <p>エージェントレベルのガードレールの結果は、<a class="autorefs autorefs-internal" title="input_guardrail_results
 
@@ -2744,7 +2789,7 @@
   
       instance-attribute
   " href="../../ref/result/#agents.result.RunResultBase.output_guardrail_results"><code>output_guardrail_results</code></a> で参照できます。</p>
-<p>ツールガードレールの結果は、<a class="autorefs autorefs-internal" title="tool_input_guardrail_results
+<p>ツールガードレールの結果は、それらとは別に <a class="autorefs autorefs-internal" title="tool_input_guardrail_results
 
 
   
@@ -2754,17 +2799,17 @@
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultBase.tool_output_guardrail_results"><code>tool_output_guardrail_results</code></a> で個別に参照できます。</p>
-<p>これらの配列には実行全体の結果が蓄積されるため、判断内容のログ記録、ガードレールの付加メタデータの保存、実行がブロックされた理由の調査に役立ちます。</p>
-<p>実行を終了させる関数ツールが直接生成した最終出力を、エージェントレベルの出力ガードレールがブロックした場合は、次のマスキング規則が適用されます。ブロックされた現在のレスポンスについて、<code>output_guardrail_results</code> は拒否されたエージェント出力を置き換え、ペイロードを含む出力メタデータを消去します。一方、<code>tool_output_guardrail_results</code> はペイロードを含むツールメタデータを置き換えます。それ以前に受け入れられた結果は変更されません。サニタイズ済みの出力ガードレールの結果は、<a class="autorefs autorefs-internal" title="OutputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.OutputGuardrailTripwireTriggered"><code>OutputGuardrailTripwireTriggered</code></a> の <code>guardrail_result</code> として参照できます。サニタイズ済みの出力ガードレールとツール出力ガードレールの結果は、ストリーミング実行結果の状態と <code>RunState</code> からも参照できます。<a href="../guardrails/#output-guardrails">出力ガードレール</a> を参照してください。</p>
+  " href="../../ref/result/#agents.result.RunResultBase.tool_output_guardrail_results"><code>tool_output_guardrail_results</code></a> で参照できます。</p>
+<p>これらの配列には、実行全体にわたって結果が蓄積されます。そのため、判定のログ記録、追加のガードレールメタデータの保存、実行がブロックされた理由のデバッグに役立ちます。</p>
+<p>実行を終了させる関数ツールが直接生成した最終出力をエージェントレベルの出力ガードレールがブロックすると、情報を伏せるルールが適用されます。ブロックされた現在のレスポンスについて、<code>output_guardrail_results</code> は拒否されたエージェント出力を置き換え、ペイロードを含む出力メタデータを消去します。一方、<code>tool_output_guardrail_results</code> は、ペイロードを含むツールメタデータを置き換えます。それ以前に受け入れられた結果は変更されません。サニタイズされた出力ガードレールの結果は、<a class="autorefs autorefs-internal" title="OutputGuardrailTripwireTriggered" href="../../ref/exceptions/#agents.exceptions.OutputGuardrailTripwireTriggered"><code>OutputGuardrailTripwireTriggered</code></a> の <code>guardrail_result</code> として参照できます。サニタイズされた出力ガードレールとツール出力ガードレールの結果は、ストリーミング実行の結果状態と <code>RunState</code> からも参照できます。詳しくは、<a href="../guardrails/#output-guardrails">出力ガードレール</a>を参照してください。</p>
 <h3 id="context-and-usage">コンテキストと使用量</h3>
 <p><a class="autorefs autorefs-internal" title="context_wrapper
 
 
   
       instance-attribute
-  " href="../../ref/result/#agents.result.RunResultBase.context_wrapper"><code>context_wrapper</code></a> では、アプリのコンテキストとともに、承認、使用量、ネストされた <code>tool_input</code> など、SDK が管理するランタイムメタデータを参照できます。</p>
-<p>使用量は <code>context_wrapper.usage</code> で追跡されます。ストリーミング実行では、ストリームの最後のチャンクが処理されるまで、使用量の合計への反映が遅れることがあります。ラッパーの全体構造と永続化に関する注意事項については、<a href="../context/">コンテキスト管理</a> を参照してください。</p>
+  " href="../../ref/result/#agents.result.RunResultBase.context_wrapper"><code>context_wrapper</code></a> では、アプリのコンテキストに加え、承認、使用量、ネストされた <code>tool_input</code> など、SDK が管理する実行時メタデータを参照できます。</p>
+<p>使用量は <code>context_wrapper.usage</code> で追跡されます。ストリーミング実行では、ストリームの最後のチャンクが処理されるまで、使用量の合計への反映が遅れることがあります。ラッパーの全体構造と永続化に関する注意事項については、<a href="../context/">コンテキスト管理</a>を参照してください。</p>
 
 
 

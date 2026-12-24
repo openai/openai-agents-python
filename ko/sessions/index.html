@@ -837,7 +837,7 @@
   <span class="md-ellipsis">
     
   
-    파이프라인 및 워크플로
+    파이프라인과 워크플로
   
 
     
@@ -1293,7 +1293,7 @@
   <a href="#control-how-history-and-new-input-merge" class="md-nav__link">
     <span class="md-ellipsis">
       
-        기록과 새 입력의 병합 제어
+        기록과 새 입력의 병합 방식 제어
       
     </span>
   </a>
@@ -1304,7 +1304,7 @@
   <a href="#limiting-retrieved-history" class="md-nav__link">
     <span class="md-ellipsis">
       
-        가져올 기록 제한
+        조회할 기록 제한
       
     </span>
   </a>
@@ -1354,19 +1354,19 @@
   <a href="#built-in-session-implementations" class="md-nav__link">
     <span class="md-ellipsis">
       
-        기본 제공 세션 구현
+        내장 세션 구현
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="기본 제공 세션 구현">
+    <nav class="md-nav" aria-label="내장 세션 구현">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
   <a href="#choose-a-built-in-session-implementation" class="md-nav__link">
     <span class="md-ellipsis">
       
-        기본 제공 세션 구현 선택
+        내장 세션 구현 선택
       
     </span>
   </a>
@@ -1400,7 +1400,7 @@
   <a href="#typical-usage-auto-compaction" class="md-nav__link">
     <span class="md-ellipsis">
       
-        일반적인 사용법(자동 압축)
+        일반적인 사용 방식(자동 압축)
       
     </span>
   </a>
@@ -1411,7 +1411,7 @@
   <a href="#auto-compaction-can-block-streaming" class="md-nav__link">
     <span class="md-ellipsis">
       
-        자동 압축에 따른 스트리밍 종료 지연
+        자동 압축으로 인한 스트리밍 지연
       
     </span>
   </a>
@@ -1565,7 +1565,7 @@
   <a href="#sqlite-storage-trust-boundary" class="md-nav__link">
     <span class="md-ellipsis">
       
-        SQLite 저장소의 신뢰 경계
+        SQLite 스토리지의 신뢰 경계
       
     </span>
   </a>
@@ -1626,7 +1626,7 @@
   <a href="#accessing-run-context-from-a-custom-session" class="md-nav__link">
     <span class="md-ellipsis">
       
-        사용자 정의 세션에서의 실행 컨텍스트 접근
+        사용자 정의 세션에서 실행 컨텍스트에 접근
       
     </span>
   </a>
@@ -2196,7 +2196,7 @@
   <a href="#control-how-history-and-new-input-merge" class="md-nav__link">
     <span class="md-ellipsis">
       
-        기록과 새 입력의 병합 제어
+        기록과 새 입력의 병합 방식 제어
       
     </span>
   </a>
@@ -2207,7 +2207,7 @@
   <a href="#limiting-retrieved-history" class="md-nav__link">
     <span class="md-ellipsis">
       
-        가져올 기록 제한
+        조회할 기록 제한
       
     </span>
   </a>
@@ -2257,19 +2257,19 @@
   <a href="#built-in-session-implementations" class="md-nav__link">
     <span class="md-ellipsis">
       
-        기본 제공 세션 구현
+        내장 세션 구현
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="기본 제공 세션 구현">
+    <nav class="md-nav" aria-label="내장 세션 구현">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
   <a href="#choose-a-built-in-session-implementation" class="md-nav__link">
     <span class="md-ellipsis">
       
-        기본 제공 세션 구현 선택
+        내장 세션 구현 선택
       
     </span>
   </a>
@@ -2303,7 +2303,7 @@
   <a href="#typical-usage-auto-compaction" class="md-nav__link">
     <span class="md-ellipsis">
       
-        일반적인 사용법(자동 압축)
+        일반적인 사용 방식(자동 압축)
       
     </span>
   </a>
@@ -2314,7 +2314,7 @@
   <a href="#auto-compaction-can-block-streaming" class="md-nav__link">
     <span class="md-ellipsis">
       
-        자동 압축에 따른 스트리밍 종료 지연
+        자동 압축으로 인한 스트리밍 지연
       
     </span>
   </a>
@@ -2468,7 +2468,7 @@
   <a href="#sqlite-storage-trust-boundary" class="md-nav__link">
     <span class="md-ellipsis">
       
-        SQLite 저장소의 신뢰 경계
+        SQLite 스토리지의 신뢰 경계
       
     </span>
   </a>
@@ -2529,7 +2529,7 @@
   <a href="#accessing-run-context-from-a-custom-session" class="md-nav__link">
     <span class="md-ellipsis">
       
-        사용자 정의 세션에서의 실행 컨텍스트 접근
+        사용자 정의 세션에서 실행 컨텍스트에 접근
       
     </span>
   </a>
@@ -2650,9 +2650,9 @@
 
 
 <h1 id="_1">세션</h1>
-<p>Agents SDK는 여러 에이전트 실행에 걸쳐 대화 기록을 자동으로 유지하는 내장 세션 메모리를 제공합니다. 따라서 턴 사이에 <code>.to_input_list()</code>을 수동으로 관리할 필요가 없습니다.</p>
-<p>세션은 특정 세션의 대화 기록을 저장하므로, 에이전트가 별도의 수동 메모리 관리 없이도 대화 맥락을 유지할 수 있습니다. 이는 에이전트가 이전 상호작용을 기억해야 하는 채팅 애플리케이션이나 멀티턴 대화를 구현할 때 특히 유용합니다.</p>
-<p>SDK가 클라이언트 측 메모리를 관리하도록 하려면 세션을 사용하세요. 같은 실행에서 세션을 실행 수준의 이어가기 옵션인 <code>conversation_id</code>, <code>previous_response_id</code> 또는 <code>auto_previous_response_id</code>과 함께 사용할 수 없습니다. 대신 OpenAI 서버에서 대화 이어가기를 관리하려면 세션을 함께 사용하지 말고 해당 방식 중 하나를 선택하세요.</p>
+<p>Agents SDK는 여러 에이전트 실행에 걸쳐 대화 기록을 자동으로 유지하는 내장 세션 메모리를 제공합니다. 따라서 턴이 바뀔 때마다 <code>.to_input_list()</code>을 직접 처리할 필요가 없습니다.</p>
+<p>세션은 특정 세션의 대화 기록을 저장하므로 메모리를 직접 관리하지 않아도 에이전트가 맥락을 유지할 수 있습니다. 에이전트가 이전 상호작용을 기억해야 하는 채팅 애플리케이션이나 멀티턴 대화를 구축할 때 특히 유용합니다.</p>
+<p>SDK가 클라이언트 측 메모리를 관리하도록 하려면 세션을 사용합니다. 같은 실행에서 세션을 실행 수준의 이어가기 옵션인 <code>conversation_id</code>, <code>previous_response_id</code>, <code>auto_previous_response_id</code>과 함께 사용할 수 없습니다. 대신 OpenAI 서버에서 이어가기를 관리하도록 하려면 세션을 함께 사용하지 말고 해당 방식 중 하나를 선택하세요.</p>
 <h2 id="quick-start">빠른 시작</h2>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SQLiteSession</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
@@ -2678,7 +2678,8 @@
 </span><span id="__span-0-22"><a id="__codelineno-0-22" name="__codelineno-0-22" href="#__codelineno-0-22"></a><span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>  <span class="c1"># &quot;Approximately 39 million&quot;</span>
 </span></code></pre></div>
 <h2 id="resuming-interrupted-runs-with-the-same-session">동일한 세션에서 중단된 실행 재개</h2>
-<p>승인을 기다리느라 실행이 일시 중지된 경우, 재개할 때 동일한 세션 인스턴스(또는 동일한 세션 ID와 동일한 기반 스토리지 백엔드로 구성된 다른 인스턴스)를 사용하세요. 그러면 재개된 턴에서 기존에 저장된 대화 기록을 이어서 사용할 수 있습니다.</p>
+<p>실행이 승인을 기다리며 일시 중지되거나 <a href="../running_agents/#persistent-reasoning">추론 기한</a>에 도달하면 <code>result.to_state()</code>를 저장하세요. 동일한 세션 인스턴스 또는 동일한 세션 ID와 스토리지 백엔드를 사용하는 새 인스턴스로 실행을 재개합니다. 세션은 대화 기록을 유지하고, 저장된 실행 상태는 러너에 재개할 위치를 알려줍니다.</p>
+<p>도구 승인을 기다리는 중이라면 보류 중인 호출을 처리한 후 실행을 재개하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>    <span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Delete temporary files that are no longer needed.&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="p">)</span>
@@ -2692,41 +2693,41 @@
 <div class="admonition warning">
 <p class="admonition-title">승인 대기 중 새 메시지</p>
 <p>동일한 세션에서 다른 실행을 시작하기 전에 중단된 실행이 끝날 때까지 기다리세요. 그렇지 않으면 두 번째 실행이 도구 호출과 그 결과 사이에 메시지를 저장할 수 있습니다. 이후 턴에서 Chat Completions가 해당 기록을 거부할 수 있습니다.</p>
-<p>일시 중지된 실행이 모델을 다시 호출할 예정이라면, 재개하기 전에 <a href="../results/#add-input-before-resuming"><code>RunState.add_input()</code></a>를 사용해 해당 호출에 전달할 새 메시지를 대기열에 추가하세요. 별개의 질문에 즉시 답하려면 다른 세션 ID를 사용하세요.</p>
+<p>일시 중지된 실행에서 모델을 다시 호출할 예정이라면, 재개하기 전에 <a href="../results/#add-input-before-resuming"><code>RunState.add_input()</code></a>를 사용해 다음 호출에 전달할 새 메시지를 대기열에 추가하세요. 별개의 질문에 즉시 답하려면 다른 세션 ID를 사용하세요.</p>
 </div>
 <h2 id="core-session-behavior">세션의 기본 동작</h2>
-<p>세션 메모리를 사용하면 다음과 같이 동작합니다.</p>
+<p>세션 메모리를 활성화하면 다음과 같이 동작합니다.</p>
 <ol>
-<li><strong>각 실행 전</strong>: 러너가 세션의 대화 기록을 자동으로 가져와 입력 항목 앞에 추가합니다.</li>
+<li><strong>각 실행 전</strong>: 러너가 해당 세션의 대화 기록을 자동으로 가져와 입력 항목 앞에 추가합니다.</li>
 <li><strong>새 항목 저장</strong>: 러너가 사용자 입력, 어시스턴트 응답, 도구 호출, 도구 출력을 세션에 자동으로 저장합니다.</li>
-<li><strong>맥락 유지</strong>: 기본적으로 같은 세션의 다음 실행에 저장된 기록이 포함됩니다.</li>
+<li><strong>맥락 유지</strong>: 기본적으로 동일한 세션의 다음 실행에 저장된 기록이 포함됩니다.</li>
 </ol>
-<p>따라서 <code>.to_input_list()</code>를 수동으로 호출하거나 실행 간에 대화 상태를 관리할 필요가 없습니다.</p>
+<p>따라서 실행 사이에 <code>.to_input_list()</code>을 직접 호출하거나 대화 상태를 관리할 필요가 없습니다.</p>
 <div class="admonition warning">
-<p class="admonition-title">취소 후 누락된 도구 결과</p>
-<p>도구가 실행되는 중에 취소 또는 시간 초과로 실행이 중단되면, 동일한 세션의 다음 실행에서 도구 호출과 그 출력이 누락될 수 있습니다. 다른 도구가 아직 실행 중인 동안 해당 도구가 완료된 경우에도 이런 일이 발생할 수 있습니다.</p>
-<p>예를 들어 환불을 재시도하기 전에 결제 서비스에서 기존 환불 상태를 확인하세요. 서비스에서 멱등성 키를 지원한다면 해당 환불에 사용한 원래 키를 재사용하세요. 새 도구 호출 ID로는 기존 환불을 식별할 수 없습니다. 서비스에서 중복 처리를 막을 수 없고 환불이 이미 완료되었거나 처리 중일 가능성을 배제할 수 없다면, 재시도하지 말고 <a href="../human_in_the_loop/#recovering-after-a-crash">수동 대사</a>를 진행하세요.</p>
+<p class="admonition-title">취소 후 도구 결과 누락</p>
+<p>도구가 실행되는 중에 취소되거나 시간 초과로 실행이 중단되면, 동일한 세션의 다음 실행에서 도구 호출과 그 출력이 누락될 수 있습니다. 다른 도구가 여전히 실행 중인 동안 해당 도구가 실행을 마쳤더라도 이런 일이 발생할 수 있습니다.</p>
+<p>예를 들어 환불을 재시도하기 전에 결제 서비스에서 환불 상태를 확인하세요. 서비스가 멱등성 키를 지원하면 해당 환불에 사용한 원래 키를 재사용하세요. 새 도구 호출 ID로는 원래 환불을 식별할 수 없습니다. 서비스에서 중복 처리를 방지할 수 없고 이미 완료되었거나 대기 중인 환불이 있을 가능성을 배제할 수 없다면, 작업을 중단하고 <a href="../human_in_the_loop/#recovering-after-a-crash">수동 대사</a>를 진행하세요.</p>
 </div>
-<h2 id="control-how-history-and-new-input-merge">기록과 새 입력의 병합 제어</h2>
-<p>세션을 전달하면 러너는 일반적으로 모델 입력을 다음 순서로 구성합니다.</p>
+<h2 id="control-how-history-and-new-input-merge">기록과 새 입력의 병합 방식 제어</h2>
+<p>세션을 전달하면 러너는 일반적으로 다음 순서로 모델 입력을 구성합니다.</p>
 <ol>
-<li>세션 기록(<code>session.get_items(...)</code>에서 가져옴)</li>
+<li>세션 기록(<code>session.get_items(...)</code>에서 조회)</li>
 <li>새 턴의 입력</li>
 </ol>
-<p>모델을 호출하기 전에 이 병합 방식을 맞춤 설정하려면 <a class="autorefs autorefs-internal" title="session_input_callback
+<p>모델 호출 전에 이 병합 단계를 맞춤 설정하려면 <a class="autorefs autorefs-internal" title="session_input_callback
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.session_input_callback"><code>RunConfig.session_input_callback</code></a>을 사용하세요. 콜백은 두 개의 목록을 받습니다.</p>
+  " href="../../ref/run/#agents.run.RunConfig.session_input_callback"><code>RunConfig.session_input_callback</code></a>을 사용합니다. 콜백은 두 개의 리스트를 받습니다.</p>
 <ul>
-<li><code>history</code>: 가져온 세션 기록(이미 입력 항목 형식으로 정규화됨)</li>
+<li><code>history</code>: 조회한 세션 기록(이미 입력 항목 형식으로 정규화됨)</li>
 <li><code>new_input</code>: 현재 턴의 새 입력 항목</li>
 </ul>
-<p>모델에 전송할 최종 입력 항목 목록을 반환하세요.</p>
-<p>콜백은 두 목록의 복사본을 받으므로 목록을 안전하게 수정할 수 있습니다. SDK는 반환된 목록으로 모델 입력을 구성하고, 세션에 추가할 항목은 별도로 식별합니다. 기록의 순서를 바꾸거나 일부를 필터링해도 기존 항목이 다시 저장되지는 않습니다.</p>
-<p>다음 두 콜백은 저장된 각 턴이 사용자 메시지와 그에 이은 어시스턴트 답변, 총 두 항목으로 이루어져 있다고 가정합니다. 추론이나 도구 호출이 포함된 턴은 <a href="#limiting-retrieved-history">가져올 기록 제한</a>을 참조하세요.</p>
+<p>모델에 보낼 최종 입력 항목 리스트를 반환합니다.</p>
+<p>콜백에는 두 리스트의 복사본이 전달되므로 안전하게 수정할 수 있습니다. SDK는 반환된 리스트로 모델 입력을 구성하고 세션에 추가할 항목은 별도로 식별합니다. 기록의 순서를 바꾸거나 항목을 필터링해도 기존 항목이 다시 저장되지는 않습니다.</p>
+<p>다음 두 콜백은 저장된 각 턴이 정확히 두 항목, 즉 사용자 메시지 하나와 그에 이은 어시스턴트 응답 하나로 구성된다고 가정합니다. 추론이나 도구 호출이 포함된 턴은 <a href="#limiting-retrieved-history">조회할 기록 제한</a>을 참조하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunConfig</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SQLiteSession</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
@@ -2745,34 +2746,34 @@
 </span><span id="__span-2-16"><a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a>    <span class="n">run_config</span><span class="o">=</span><span class="n">RunConfig</span><span class="p">(</span><span class="n">session_input_callback</span><span class="o">=</span><span class="n">keep_recent_history</span><span class="p">),</span>
 </span><span id="__span-2-17"><a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>현재 턴의 항목을 수정하려면 <code>new_input</code>에서 항목을 직접 편집하거나 새 객체로 교체한 다음, 그 객체를 그대로 반환하세요. 위의 <code>keep_recent_history</code>처럼 새 목록을 만들 수도 있습니다. 복사본을 <code>new_input</code>에 넣지 않고 반환하면, SDK는 필드와 값이 동일한 기록 항목과 그 복사본을 일치하는 항목으로 판단할 수 있습니다. 반환된 목록에서 해당 기록 항목을 제외했더라도 마찬가지입니다. 이 경우 수정된 항목은 모델에 전달되지만 SDK가 세션에 추가하지는 않습니다.</p>
-<p>다음 콜백은 직전 대화를 유지하고 새 메시지의 앞뒤 공백을 제거합니다. 이 콜백은 <code>new_input</code>의 각 항목이 문자열 <code>content</code>를 포함한 사용자 메시지 딕셔너리라고 가정합니다.</p>
+<p>현재 턴의 항목을 수정하려면 <code>new_input</code>의 항목을 직접 편집하거나 새 객체로 교체한 뒤, 바로 그 객체를 반환하세요. 위의 <code>keep_recent_history</code>처럼 새 리스트를 만들어도 됩니다. 복사본을 <code>new_input</code>에 넣지 않고 반환하면, SDK는 필드와 값이 동일한 기록 항목을 찾아 해당 복사본과 대응시킬 수 있습니다. 반환할 리스트에서 제외한 기록 항목도 이렇게 대응될 수 있습니다. 이 경우 모델에는 수정된 내용이 전달되지만 SDK는 이를 세션에 추가하지 않습니다.</p>
+<p>다음 콜백은 직전 대화를 유지하고 새 메시지의 앞뒤 공백을 제거합니다. 이 콜백은 <code>new_input</code>의 각 항목이 문자열 <code>content</code>를 포함하는 사용자 메시지 딕셔너리라고 가정합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">def</span><span class="w"> </span><span class="nf">trim_user_messages</span><span class="p">(</span><span class="n">history</span><span class="p">,</span> <span class="n">new_input</span><span class="p">):</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>    <span class="n">new_input</span><span class="p">[:]</span> <span class="o">=</span> <span class="p">[{</span><span class="o">**</span><span class="n">item</span><span class="p">,</span> <span class="s2">&quot;content&quot;</span><span class="p">:</span> <span class="n">item</span><span class="p">[</span><span class="s2">&quot;content&quot;</span><span class="p">]</span><span class="o">.</span><span class="n">strip</span><span class="p">()}</span> <span class="k">for</span> <span class="n">item</span> <span class="ow">in</span> <span class="n">new_input</span><span class="p">]</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>    <span class="k">return</span> <span class="n">history</span><span class="p">[</span><span class="o">-</span><span class="mi">2</span><span class="p">:]</span> <span class="o">+</span> <span class="n">new_input</span>
 </span></code></pre></div>
-<p>공백을 제거한 메시지가 이전 메시지와 같더라도 SDK는 새 턴의 일부로 저장합니다.</p>
-<p>모델을 호출하기 직전에 입력을 마지막으로 한 번 더 처리해야 한다면 <a href="../running_agents/">에이전트 실행 가이드</a>의 <a class="autorefs autorefs-internal" title="call_model_input_filter
+<p>공백을 제거한 메시지가 이전 메시지와 같아도 SDK는 이를 새 턴의 일부로 저장합니다.</p>
+<p>모델 호출 직전에 최종 처리가 한 번 더 필요하면 <a href="../running_agents/">에이전트 실행 가이드</a>의 <a class="autorefs autorefs-internal" title="call_model_input_filter
 
 
   
       class-attribute
       instance-attribute
   " href="../../ref/run/#agents.run.RunConfig.call_model_input_filter"><code>call_model_input_filter</code></a>를 사용하세요.</p>
-<h2 id="limiting-retrieved-history">가져올 기록 제한</h2>
-<p>러너가 가져올 기록의 양을 제어하려면 <a class="autorefs autorefs-internal" title="SessionSettings" href="../ref/memory/session_settings/#agents.memory.session_settings.SessionSettings"><code>SessionSettings</code></a>을 사용하세요. 한 번의 실행에 한해 세션의 제한을 재정의하려면 <a class="autorefs autorefs-internal" title="session_settings
+<h2 id="limiting-retrieved-history">조회할 기록 제한</h2>
+<p>러너가 조회하는 기록의 양을 제어하려면 <a class="autorefs autorefs-internal" title="SessionSettings" href="../ref/memory/session_settings/#agents.memory.session_settings.SessionSettings"><code>SessionSettings</code></a>을 사용합니다. 특정 실행에서만 세션의 제한을 재정의하려면 <a class="autorefs autorefs-internal" title="session_settings
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.session_settings"><code>RunConfig.session_settings</code></a>을 사용하세요.</p>
+  " href="../../ref/run/#agents.run.RunConfig.session_settings"><code>RunConfig.session_settings</code></a>을 사용합니다.</p>
 <ul>
-<li>실행에 <code>SessionSettings(limit=None)</code>을 지정하면 세션의 기본값을 사용합니다. 사용 가능한 기록을 모두 가져오려면 두 곳 모두에서 제한을 설정하지 마세요.</li>
-<li><code>N</code>이 양의 정수이면 <code>SessionSettings(limit=N)</code>는 최신 항목을 최대 <code>N</code>개 가져옵니다.</li>
+<li>실행에 <code>SessionSettings(limit=None)</code>을 지정하면 세션의 기본값을 사용합니다. 사용 가능한 기록을 모두 조회하려면 실행과 세션 모두에서 제한을 설정하지 마세요.</li>
+<li><code>SessionSettings(limit=N)</code>은 <code>N</code>가 양의 정수일 때 가장 최근 항목을 최대 <code>N</code>개까지 조회합니다.</li>
 </ul>
-<p>항목 수를 제한하면 한 턴의 일부만 가져올 수 있습니다. 함수 호출에 <a href="https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context">그 호출과 함께 생성된 추론 항목</a>이 빠져 있으면 Responses API가 요청을 거부할 수 있습니다.</p>
-<p>제한을 유지하면서 이 문제를 피하려면 가져온 기록의 맨 앞에 있는 불완전한 턴을 건너뛸 수 있습니다. 이 예제는 저장된 각 턴이 완전하며, 턴마다 사용자 메시지가 하나만 있고 그 메시지로 시작한다고 가정합니다. 러너가 항목을 가져왔지만 사용자 메시지가 하나도 없다면, 콜백은 모델에 요청을 보내기 전에 <code>ValueError</code>를 발생시킵니다. 가장 최근 턴 전체가 포함되도록 제한을 높이세요.</p>
+<p>항목 수를 제한하면 턴의 일부만 조회될 수 있습니다. 함수 호출에 <a href="https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context">해당 호출과 함께 제공된 추론 항목</a>이 빠져 있으면 Responses API가 요청을 거부할 수 있습니다.</p>
+<p>제한을 유지하면서 이 문제를 방지하려면 조회한 기록의 시작 부분에 있는 불완전한 턴을 건너뛰면 됩니다. 이 예제에서는 저장된 각 턴이 완전하며, 턴마다 사용자 메시지가 하나뿐이고 그 메시지가 첫 항목이라고 가정합니다. 러너가 항목을 조회했지만 사용자 메시지가 하나도 없으면 콜백은 모델에 요청을 보내기 전에 <code>ValueError</code>을 발생시킵니다. 가장 최근 턴이 포함되도록 제한을 늘리세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunConfig</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SessionSettings</span><span class="p">,</span> <span class="n">SQLiteSession</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>
@@ -2800,7 +2801,7 @@
 </span></code></pre></div>
 <h2 id="memory-operations">메모리 작업</h2>
 <h3 id="basic-operations">기본 작업</h3>
-<p>세션은 대화 기록을 관리하는 여러 작업을 지원합니다.</p>
+<p>세션은 대화 기록을 관리하기 위한 여러 작업을 지원합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">SQLiteSession</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="n">session</span> <span class="o">=</span> <span class="n">SQLiteSession</span><span class="p">(</span><span class="s2">&quot;user_123&quot;</span><span class="p">,</span> <span class="s2">&quot;conversations.db&quot;</span><span class="p">)</span>
@@ -2820,7 +2821,7 @@
 </span><span id="__span-5-17"><a id="__codelineno-5-17" name="__codelineno-5-17" href="#__codelineno-5-17"></a><span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">clear_session</span><span class="p">()</span>
 </span></code></pre></div>
 <h3 id="using-pop_item-for-corrections">pop_item을 사용한 수정</h3>
-<p><code>pop_item</code> 메서드는 대화의 마지막 항목을 제거하거나 수정할 때 특히 유용합니다.</p>
+<p><code>pop_item</code> 메서드는 대화의 마지막 항목을 취소하거나 수정하려는 경우에 특히 유용합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SQLiteSession</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
 </span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">)</span>
@@ -2838,10 +2839,10 @@
 </span><span id="__span-6-15"><a id="__codelineno-6-15" name="__codelineno-6-15" href="#__codelineno-6-15"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;What&#39;s 2 + 3?&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">)</span>
 </span><span id="__span-6-16"><a id="__codelineno-6-16" name="__codelineno-6-16" href="#__codelineno-6-16"></a><span class="nb">print</span><span class="p">(</span><span class="sa">f</span><span class="s2">&quot;Agent: </span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="si">}</span><span class="s2">&quot;</span><span class="p">)</span>
 </span></code></pre></div>
-<h2 id="built-in-session-implementations">기본 제공 세션 구현</h2>
+<h2 id="built-in-session-implementations">내장 세션 구현</h2>
 <p>SDK는 다양한 용도에 맞는 여러 세션 구현을 제공합니다.</p>
-<h3 id="choose-a-built-in-session-implementation">기본 제공 세션 구현 선택</h3>
-<p>아래 표를 참고해 적합한 구현을 선택한 뒤 이어지는 상세 예제를 확인하세요.</p>
+<h3 id="choose-a-built-in-session-implementation">내장 세션 구현 선택</h3>
+<p>아래의 상세 예제를 읽기 전에 이 표를 참고해 적합한 구현을 선택하세요.</p>
 <table>
 <thead>
 <tr>
@@ -2854,7 +2855,7 @@
 <tr>
 <td><code>SQLiteSession</code></td>
 <td>로컬 개발 및 간단한 앱</td>
-<td>기본 제공 경량 구현, 파일 기반 또는 인메모리</td>
+<td>가벼운 내장 구현으로, 파일 또는 메모리에 저장</td>
 </tr>
 <tr>
 <td><code>AsyncSQLiteSession</code></td>
@@ -2863,28 +2864,28 @@
 </tr>
 <tr>
 <td><code>RedisSession</code></td>
-<td>여러 워커 또는 서비스 간 메모리 공유</td>
+<td>여러 워커나 서비스 간 메모리 공유</td>
 <td>지연 시간이 짧아야 하는 분산 배포에 적합</td>
 </tr>
 <tr>
 <td><code>SQLAlchemySession</code></td>
 <td>기존 데이터베이스를 사용하는 프로덕션 앱</td>
-<td>SQLAlchemy가 지원하는 데이터베이스와 호환</td>
+<td>SQLAlchemy가 지원하는 데이터베이스에서 사용 가능</td>
 </tr>
 <tr>
 <td><code>MongoDBSession</code></td>
-<td>이미 MongoDB를 사용하거나 여러 프로세스에서 저장소를 사용해야 하는 앱</td>
-<td>비동기 pymongo 사용, 원자적 시퀀스 카운터로 순서 유지</td>
+<td>이미 MongoDB를 사용하거나 멀티프로세스 스토리지가 필요한 앱</td>
+<td>비동기 pymongo 사용, 원자적 시퀀스 카운터로 순서 관리</td>
 </tr>
 <tr>
 <td><code>DaprSession</code></td>
 <td>Dapr 사이드카를 사용하는 클라우드 네이티브 배포</td>
-<td>여러 상태 저장소와 TTL 및 일관성 제어 지원</td>
+<td>여러 상태 스토어와 TTL 및 일관성 제어 지원</td>
 </tr>
 <tr>
 <td><code>OpenAIConversationsSession</code></td>
-<td>OpenAI에서 서버 측으로 관리하는 저장소</td>
-<td>OpenAI Conversations API 기반 기록 저장</td>
+<td>OpenAI 서버에서 관리하는 스토리지</td>
+<td>OpenAI Conversations API 기반 기록</td>
 </tr>
 <tr>
 <td><code>OpenAIResponsesCompactionSession</code></td>
@@ -2893,20 +2894,20 @@
 </tr>
 <tr>
 <td><code>AdvancedSQLiteSession</code></td>
-<td>분기 및 분석 기능이 필요한 SQLite 사용 사례</td>
-<td>더 많은 기능을 제공하며, 자세한 내용은 전용 페이지 참조</td>
+<td>분기 및 분석 기능이 필요한 SQLite 사용 환경</td>
+<td>더 많은 기능 제공, 전용 페이지 참조</td>
 </tr>
 <tr>
 <td><code>EncryptedSession</code></td>
-<td>다른 세션에 암호화와 TTL 추가</td>
+<td>다른 세션에 암호화 및 TTL 추가</td>
 <td>래퍼이므로 기반 백엔드를 먼저 선택</td>
 </tr>
 </tbody>
 </table>
-<p>일부 구현은 자세한 내용을 설명하는 전용 페이지가 있으며, 해당 하위 섹션에 링크가 포함되어 있습니다.</p>
-<p>ChatKit용 Python 서버를 구현하는 경우, ChatKit의 스레드와 항목을 영구 저장하려면 <code>chatkit.store.Store</code> 구현을 사용하세요. <code>SQLAlchemySession</code>과 같은 Agents SDK 세션은 SDK 측 대화 기록을 관리하지만, ChatKit 저장소를 그대로 대체할 수는 없습니다. <a href="https://github.com/openai/chatkit-python/blob/main/docs/guides/respond-to-user-message.md#implement-your-chatkit-data-store">ChatKit 데이터 저장소 구현에 관한 <code>chatkit-python</code> 가이드</a>를 참조하세요.</p>
+<p>일부 구현은 자세한 내용을 설명하는 전용 페이지가 있으며, 해당 하위 섹션에서 링크를 제공합니다.</p>
+<p>ChatKit용 Python 서버를 구현하는 경우, ChatKit의 스레드와 항목을 영구 저장하려면 <code>chatkit.store.Store</code> 구현을 사용하세요. <code>SQLAlchemySession</code>과 같은 Agents SDK 세션은 SDK 측 대화 기록을 관리하지만, ChatKit 스토어를 그대로 대체할 수는 없습니다. <a href="https://github.com/openai/chatkit-python/blob/main/docs/guides/respond-to-user-message.md#implement-your-chatkit-data-store">ChatKit 데이터 스토어 구현에 관한 <code>chatkit-python</code> 가이드</a>를 참조하세요.</p>
 <h3 id="openai-conversations-api-sessions">OpenAI Conversations API 세션</h3>
-<p><code>OpenAIConversationsSession</code>을 통해 <a href="https://platform.openai.com/docs/api-reference/conversations">OpenAI의 Conversations API</a>를 사용하세요.</p>
+<p><code>OpenAIConversationsSession</code>를 통해 <a href="https://platform.openai.com/docs/api-reference/conversations">OpenAI Conversations API</a>를 사용합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">OpenAIConversationsSession</span>
 </span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
 </span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="c1"># Create agent</span>
@@ -2930,8 +2931,8 @@
 </span><span id="__span-7-21"><a id="__codelineno-7-21" name="__codelineno-7-21" href="#__codelineno-7-21"></a><span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>  <span class="c1"># &quot;California&quot;</span>
 </span></code></pre></div>
 <h3 id="openai-responses-compaction-sessions">OpenAI Responses 압축 세션</h3>
-<p><code>OpenAIResponsesCompactionSession</code>를 사용하면 Responses API(<code>responses.compact</code>)로 저장된 대화 기록을 압축할 수 있습니다. 이 구현은 기반 세션을 감싸며, <code>should_trigger_compaction</code>에 따라 각 턴이 끝난 후 자동으로 압축할 수 있습니다. 두 기능은 서로 다른 방식으로 기록을 관리하므로, 이 래퍼로 <code>OpenAIConversationsSession</code>를 감싸지 마세요.</p>
-<h4 id="typical-usage-auto-compaction">일반적인 사용법(자동 압축)</h4>
+<p><code>OpenAIResponsesCompactionSession</code>을 사용하면 Responses API(<code>responses.compact</code>)로 저장된 대화 기록을 압축할 수 있습니다. 이 래퍼는 기반 세션을 감싸며, <code>should_trigger_compaction</code>에 따라 각 턴이 끝날 때 자동으로 압축할 수 있습니다. <code>OpenAIConversationsSession</code>에는 이 래퍼를 적용하지 마세요. 두 기능은 서로 다른 방식으로 기록을 관리합니다.</p>
+<h4 id="typical-usage-auto-compaction">일반적인 사용 방식(자동 압축)</h4>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SQLiteSession</span>
 </span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.memory</span><span class="w"> </span><span class="kn">import</span> <span class="n">OpenAIResponsesCompactionSession</span>
 </span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
@@ -2945,15 +2946,16 @@
 </span><span id="__span-8-11"><a id="__codelineno-8-11" name="__codelineno-8-11" href="#__codelineno-8-11"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Hello&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">)</span>
 </span><span id="__span-8-12"><a id="__codelineno-8-12" name="__codelineno-8-12" href="#__codelineno-8-12"></a><span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
 </span></code></pre></div>
-<p>기본적으로 SDK는 각 턴이 끝날 때 압축 대상이 임계값을 충족하는지 확인하고, 충족하는 경우에만 압축합니다.</p>
-<p>도구 호출을 승인하기 위해 <code>RunState.from_json()</code>으로 실행을 복원하면, 러너는 도구 결과와 최종 답변을 저장하되 자동 압축을 건너뛸 수 있습니다. 저장된 상태만으로는 일시 중지된 동안 다른 쓰기 작업이 세션을 변경했는지 러너가 알 수 없기 때문입니다. 이후 새 입력이 들어오는 턴에서 기록을 다시 읽은 뒤 압축할 수 있습니다.</p>
-<p>자동 압축이 실행되면 SDK는 압축이 완료될 때까지 <code>Runner.run(...)</code>의 반환 또는 스트리밍 이벤트 반복자의 종료를 기다립니다. 압축 요청에서 보고된 사용량은 해당 실행의 <a href="../usage/"><code>Usage</code></a> 합계에 포함됩니다. 기본적으로 나중에 <code>run_compaction()</code>을 수동으로 호출하면 이를 감싸는 실행 컨텍스트가 없으므로, 완료된 실행의 사용량 객체는 업데이트되지 않습니다.</p>
-<p><code>compaction_mode="previous_response_id"</code>은 압축 세션이 보관한 Responses API 응답 ID를 사용하며, 해당 응답 체인을 계속 사용할 수 있을 때 가장 잘 작동합니다. 반면 <code>compaction_mode="input"</code>은 현재 세션 항목을 바탕으로 압축 요청을 다시 구성합니다. 이 방식은 응답 체인을 사용할 수 없거나 세션 내용을 기준 데이터로 삼으려는 경우에 유용합니다. 기본값인 <code>"auto"</code>는 사용 가능한 옵션 중 가장 안전한 것을 선택합니다.</p>
-<p>에이전트를 <code>ModelSettings(store=False)</code>으로 실행하면 Responses API가 나중에 조회할 수 있도록 마지막 응답을 보관하지 않습니다. 이처럼 상태를 저장하지 않는 구성에서는 기본 <code>"auto"</code> 모드가 <code>previous_response_id</code>에 의존하지 않고 입력 기반 압축으로 전환합니다. 전체 예제는 <a href="https://github.com/openai/openai-agents-python/tree/main/examples/memory/compaction_session_stateless_example.py"><code>examples/memory/compaction_session_stateless_example.py</code></a>을 참조하세요.</p>
-<h4 id="auto-compaction-can-block-streaming">자동 압축에 따른 스트리밍 종료 지연</h4>
-<p>압축은 세션 기록을 지우고 다시 쓰므로, SDK는 압축이 완료된 뒤에야 실행이 끝난 것으로 간주합니다. 따라서 스트리밍 모드에서 압축 작업이 오래 걸리면 마지막 출력 토큰이 전송된 후에도 <code>run.stream_events()</code>가 몇 초간 열린 상태로 남을 수 있습니다.</p>
-<p><code>OpenAIResponsesCompactionSession.run_compaction()</code>는 기록을 지우고 다시 쓰는 작업을 래퍼 수준에서 복구 가능한 교체 작업으로 처리합니다. 기반 기록이 변경된 후 교체 작업이 실패하거나 취소되면, 래퍼는 이전 기록의 복구를 시도합니다. 복구 시도가 끝날 때까지 기다린 뒤 원래의 예외나 취소를 호출자에게 전달합니다. 복구 중에 기반 백엔드에서도 오류가 발생하면 이전 기록이 복원되지 않을 수 있으며, SDK는 복구 실패를 로그에 남깁니다. 래퍼는 <code>add_items()</code>, <code>pop_item()</code>, <code>clear_session()</code> 작업이 원격 요청과 교체 또는 복구 단계를 포함한 전체 압축 작업과 동시에 실행되지 않도록 직렬화합니다. 래퍼를 통해 동시에 들어온 변경 작업은 압축이 끝날 때까지 기다린 뒤 압축 결과에 적용되므로 덮어써지지 않습니다. 또한 자동 압축은 실행에 해당하는 래퍼의 세대 번호를 기록합니다. 압축이 시작되기 전에 다른 실행이 기록을 변경했다면, SDK는 최신 기록을 덮어쓰지 않고 오래된 압축 작업을 건너뜁니다. 기반 세션을 직접 변경하면 래퍼가 제공하는 이러한 보장이 적용되지 않으므로, 압축 중에는 기반 세션을 직접 변경하지 마세요.</p>
-<p>스트리밍 지연을 줄이거나 턴을 빠르게 전환하려면 자동 압축을 비활성화하고 턴 사이 또는 유휴 시간에 <code>run_compaction()</code>를 직접 호출하세요. 자체 기준에 따라 압축을 강제로 실행할 시점을 정할 수 있습니다.</p>
+<p>기본적으로 SDK는 각 턴이 끝날 때 기록이 압축 기준값에 도달했는지 확인합니다. 최신 모델 입력이나 출력에 기한 갱신과 같은 <code>configuration_update</code>가 포함되어 있으면 러너는 별도의 자동 압축을 건너뜁니다. 입력에 <code>item_reference</code>가 포함된 경우처럼 기록을 검사할 수 없을 때도 이 단계를 건너뜁니다.</p>
+<p><code>ModelSettings.context_management</code>을 사용해 <a href="../models/#advanced-openai-responses-settings">서버 측 압축</a>을 별도로 구성할 수 있습니다. 압축해도 추론 기한은 갱신되지 않습니다.</p>
+<p>도구 호출을 승인하기 위해 <code>RunState.from_json()</code>로 실행을 복원하면, 러너는 도구 결과와 최종 답변을 저장하되 자동 압축은 건너뛸 수 있습니다. 저장된 상태만으로는 일시 중지 중에 다른 작성 주체가 세션을 변경했는지 알 수 없기 때문입니다. 새 입력이 있는 이후 턴에서 기록을 다시 읽은 다음 압축할 수 있습니다.</p>
+<p>자동 압축이 실행되면 SDK는 압축이 완료될 때까지 <code>Runner.run(...)</code>이 반환되거나 스트리밍 이벤트 반복자가 닫히지 않도록 기다립니다. 압축 요청에서 보고된 사용량은 해당 실행의 <a href="../usage/"><code>Usage</code></a> 합계에 포함됩니다. 기본적으로 나중에 <code>run_compaction()</code>을 수동으로 호출하면 해당 호출을 포함하는 실행 컨텍스트가 없으므로, 완료된 실행의 사용량 객체는 갱신되지 않습니다.</p>
+<p><code>compaction_mode="previous_response_id"</code>은 압축 세션이 보관한 Responses API 응답 ID를 사용하며, 해당 응답 체인을 계속 사용할 수 있을 때 가장 잘 동작합니다. 대신 <code>compaction_mode="input"</code>는 현재 세션의 항목으로 압축 요청을 다시 구성합니다. 응답 체인을 사용할 수 없거나 세션 내용을 기준으로 삼으려는 경우에 유용합니다. 기본값인 <code>"auto"</code>은 사용 가능한 옵션 중 가장 안전한 것을 선택합니다.</p>
+<p>에이전트를 <code>ModelSettings(store=False)</code>로 실행하면 Responses API는 나중에 조회할 수 있도록 마지막 응답을 보관하지 않습니다. 이처럼 상태를 저장하지 않는 구성에서는 기본 <code>"auto"</code> 모드가 <code>previous_response_id</code>에 의존하는 대신 입력 기반 압축으로 전환합니다. 전체 예제는 <a href="https://github.com/openai/openai-agents-python/tree/main/examples/memory/compaction_session_stateless_example.py"><code>examples/memory/compaction_session_stateless_example.py</code></a>을 참조하세요.</p>
+<h4 id="auto-compaction-can-block-streaming">자동 압축으로 인한 스트리밍 지연</h4>
+<p>압축은 세션 기록을 지운 뒤 다시 쓰는 작업이므로, SDK는 압축이 끝날 때까지 실행을 완료하지 않습니다. 따라서 스트리밍 모드에서 압축 작업량이 많으면 마지막 출력 토큰이 전달된 뒤에도 <code>run.stream_events()</code>이 몇 초 동안 열려 있을 수 있습니다.</p>
+<p><code>OpenAIResponsesCompactionSession.run_compaction()</code>는 기록을 지우고 다시 쓰는 작업을 래퍼 수준에서 복구 가능한 교체 작업으로 처리합니다. 기반 세션의 기록이 변경된 뒤 교체에 실패하거나 교체가 취소되면, 래퍼는 이전 기록을 복원하려고 시도합니다. 이 복구 시도가 끝난 후에야 원래의 예외나 취소가 호출자에게 전달됩니다. 복구 중에 기반 백엔드에서도 오류가 발생하면 이전 기록이 복원되지 않을 수 있으며, SDK는 복구 실패를 로그에 남깁니다. 래퍼는 <code>add_items()</code>, <code>pop_item()</code>, <code>clear_session()</code> 작업과 전체 압축 작업을 직렬화합니다. 전체 압축 작업에는 원격 요청과 교체 또는 복구 단계가 포함됩니다. 래퍼를 통해 동시에 변경을 요청하면 압축이 끝날 때까지 기다렸다가 압축 후 기록에 변경을 적용하므로 변경 내용이 덮어쓰이지 않습니다. 또한 자동 압축은 실행에 해당하는 래퍼의 세대 값을 기록합니다. 다른 실행이 압축 시작 전에 기록을 변경하면, SDK는 최신 기록을 덮어쓰는 대신 이전 세대에 대한 압축을 건너뜁니다. 기반 세션을 직접 변경하면 래퍼가 제공하는 이러한 보장이 적용되지 않으므로, 압축 중에는 기반 세션을 직접 변경하지 마세요.</p>
+<p>스트리밍 지연 시간을 줄이거나 빠르게 다음 턴으로 넘어가려면 자동 압축을 끄고 턴 사이 또는 유휴 시간에 <code>run_compaction()</code>을 직접 호출하세요. 자체 기준에 따라 언제 압축을 강제로 실행할지 결정할 수 있습니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SQLiteSession</span>
 </span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.memory</span><span class="w"> </span><span class="kn">import</span> <span class="n">OpenAIResponsesCompactionSession</span>
 </span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>
@@ -2972,7 +2974,7 @@
 </span><span id="__span-9-16"><a id="__codelineno-9-16" name="__codelineno-9-16" href="#__codelineno-9-16"></a><span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">run_compaction</span><span class="p">({</span><span class="s2">&quot;force&quot;</span><span class="p">:</span> <span class="kc">True</span><span class="p">})</span>
 </span></code></pre></div>
 <h3 id="sqlite-sessions">SQLite 세션</h3>
-<p>SQLite를 사용하는 기본 경량 세션 구현입니다.</p>
+<p>SQLite를 사용하는 가벼운 기본 세션 구현입니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">SQLiteSession</span>
 </span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>
 </span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="c1"># In-memory database (lost when process ends)</span>
@@ -2985,7 +2987,7 @@
 </span><span id="__span-10-10"><a id="__codelineno-10-10" name="__codelineno-10-10" href="#__codelineno-10-10"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Hello&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="async-sqlite-sessions">비동기 SQLite 세션</h3>
-<p><code>aiosqlite</code>을 기반으로 SQLite에 데이터를 영구 저장하려면 <code>AsyncSQLiteSession</code>을 사용하세요.</p>
+<p><code>aiosqlite</code> 기반의 SQLite 영구 저장소가 필요하면 <code>AsyncSQLiteSession</code>를 사용하세요.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>pip<span class="w"> </span>install<span class="w"> </span>aiosqlite
 </span></code></pre></div>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
@@ -2996,7 +2998,7 @@
 </span><span id="__span-12-6"><a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Hello&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="redis-sessions">Redis 세션</h3>
-<p>여러 워커 또는 서비스에서 세션 메모리를 공유하려면 <code>RedisSession</code>를 사용하세요.</p>
+<p>여러 워커나 서비스 간에 세션 메모리를 공유하려면 <code>RedisSession</code>을 사용하세요.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a>pip<span class="w"> </span>install<span class="w"> </span>openai-agents<span class="o">[</span>redis<span class="o">]</span>
 </span></code></pre></div>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-14-1"><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
@@ -3010,9 +3012,9 @@
 </span><span id="__span-14-9"><a id="__codelineno-14-9" name="__codelineno-14-9" href="#__codelineno-14-9"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Hello&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">)</span>
 </span><span id="__span-14-10"><a id="__codelineno-14-10" name="__codelineno-14-10" href="#__codelineno-14-10"></a><span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">close</span><span class="p">()</span>
 </span></code></pre></div>
-<p><code>from_url(...)</code>은 Redis 클라이언트를 생성하고 소유합니다. <code>close()</code>를 호출하면 세션이 종료되어 이후 세션 작업에서 <code>RuntimeError</code>가 발생합니다. <code>close()</code>을 반복해서 또는 동시에 호출해도 안전합니다. 애플리케이션에서 이미 Redis 클라이언트를 관리하고 있다면, <code>redis_client=...</code>을 전달해 <code>RedisSession(...)</code>을 직접 생성하세요. 이 경우 <code>close()</code>는 아무 작업도 하지 않으며, 호출자가 클라이언트를 계속 소유하고 세션도 계속 사용할 수 있습니다.</p>
+<p><code>from_url(...)</code>은 Redis 클라이언트를 생성하고 소유합니다. <code>close()</code>을 호출하면 세션이 종료 상태가 되며, 이후 세션 작업은 <code>RuntimeError</code>를 발생시킵니다. <code>close()</code>을 반복해서 또는 동시에 호출해도 안전합니다. 애플리케이션이 이미 Redis 클라이언트를 관리하는 경우 <code>redis_client=...</code>를 사용해 <code>RedisSession(...)</code>을 직접 생성하세요. 이 경우 <code>close()</code>은 아무 작업도 하지 않으므로 호출자가 클라이언트 소유권을 계속 가지며 세션도 계속 사용할 수 있습니다.</p>
 <h3 id="sqlalchemy-sessions">SQLAlchemy 세션</h3>
-<p>SQLAlchemy가 지원하는 모든 데이터베이스에 Agents SDK 세션을 영구 저장할 수 있는 프로덕션용 구현입니다.</p>
+<p>SQLAlchemy가 지원하는 모든 데이터베이스를 사용할 수 있는 프로덕션용 Agents SDK 세션 영구 저장 방식입니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-15-1"><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.extensions.memory</span><span class="w"> </span><span class="kn">import</span> <span class="n">SQLAlchemySession</span>
 </span><span id="__span-15-2"><a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a>
 </span><span id="__span-15-3"><a id="__codelineno-15-3" name="__codelineno-15-3" href="#__codelineno-15-3"></a><span class="c1"># Using database URL</span>
@@ -3026,9 +3028,9 @@
 </span><span id="__span-15-11"><a id="__codelineno-15-11" name="__codelineno-15-11" href="#__codelineno-15-11"></a><span class="n">engine</span> <span class="o">=</span> <span class="n">create_async_engine</span><span class="p">(</span><span class="s2">&quot;postgresql+asyncpg://user:pass@localhost/db&quot;</span><span class="p">)</span>
 </span><span id="__span-15-12"><a id="__codelineno-15-12" name="__codelineno-15-12" href="#__codelineno-15-12"></a><span class="n">session</span> <span class="o">=</span> <span class="n">SQLAlchemySession</span><span class="p">(</span><span class="s2">&quot;user_123&quot;</span><span class="p">,</span> <span class="n">engine</span><span class="o">=</span><span class="n">engine</span><span class="p">,</span> <span class="n">create_tables</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 </span></code></pre></div>
-<p>자세한 내용은 <a href="sqlalchemy_session/">SQLAlchemy 세션</a> 문서를 참조하세요.</p>
+<p>자세한 내용은 <a href="sqlalchemy_session/">SQLAlchemy 세션</a>을 참조하세요.</p>
 <h3 id="dapr-sessions">Dapr 세션</h3>
-<p>이미 Dapr 사이드카를 실행 중이거나 에이전트 코드를 변경하지 않고 구성된 상태 저장소 백엔드를 바꾸려면 <code>DaprSession</code>을 사용하세요.</p>
+<p>이미 Dapr 사이드카를 실행 중이거나 에이전트 코드를 변경하지 않고 구성된 상태 스토어 백엔드를 전환하려면 <code>DaprSession</code>를 사용하세요.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-16-1"><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a>pip<span class="w"> </span>install<span class="w"> </span>openai-agents<span class="o">[</span>dapr<span class="o">]</span>
 </span></code></pre></div>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-17-1"><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
@@ -3046,15 +3048,15 @@
 </span></code></pre></div>
 <p>참고 사항:</p>
 <ul>
-<li><code>from_address(...)</code>은 Dapr 클라이언트를 생성하고 소유합니다. 앱에서 이미 클라이언트를 관리하고 있다면, <code>dapr_client=...</code>을 전달해 <code>DaprSession(...)</code>를 직접 생성하세요.</li>
-<li>컨텍스트를 벗어나거나 <code>close()</code>를 호출하면 자체 소유 클라이언트를 사용하는 세션이 종료됩니다. 이후 세션 작업에서는 <code>RuntimeError</code>가 발생하지만, <code>close()</code>을 반복해서 또는 동시에 호출해도 안전합니다. 클라이언트를 주입한 경우 <code>close()</code>은 아무 작업도 하지 않으며 세션을 계속 사용할 수 있습니다.</li>
-<li>기반 상태 저장소가 TTL을 지원하는 경우 <code>ttl=...</code>을 전달하면 세션 데이터가 TTL에 따라 자동으로 만료됩니다.</li>
-<li>상태 쓰기 및 삭제에 강한 일관성을 요청하려면 <code>consistency=DAPR_CONSISTENCY_STRONG</code>를 전달하세요(저장소에 따라 지원 여부가 다름). 통신 프로토콜 수준의 읽기 일관성을 적용하려면 업스트림 Dapr Python 클라이언트에서 <code>get_state</code>의 일관성 설정을 지원해야 합니다.</li>
-<li>Dapr Python SDK는 HTTP 사이드카 엔드포인트도 확인합니다. 로컬 개발 환경에서 Dapr를 시작할 때는 <code>dapr_address</code>에서 사용하는 gRPC 포트 외에 <code>--dapr-http-port 3500</code>도 지정하세요.</li>
+<li><code>from_address(...)</code>는 Dapr 클라이언트를 생성하고 소유합니다. 앱이 이미 클라이언트를 관리하고 있다면 <code>dapr_client=...</code>을 사용해 <code>DaprSession(...)</code>을 직접 생성하세요.</li>
+<li>클라이언트를 소유하는 세션은 컨텍스트를 벗어나거나 <code>close()</code>을 호출하면 종료 상태가 됩니다. 이후 세션 작업은 <code>RuntimeError</code>를 발생시키지만, <code>close()</code>을 반복해서 또는 동시에 호출해도 안전합니다. 클라이언트를 주입한 경우 <code>close()</code>은 아무 작업도 하지 않으며 세션은 계속 사용할 수 있습니다.</li>
+<li>기반 상태 스토어가 TTL을 지원하면 <code>ttl=...</code>를 전달해 세션 데이터가 TTL에 따라 자동으로 만료되도록 하세요.</li>
+<li>상태 쓰기 및 삭제에 강한 일관성을 요청하려면 <code>consistency=DAPR_CONSISTENCY_STRONG</code>을 전달하세요. 지원 여부는 스토어에 따라 달라집니다. 통신 프로토콜 수준의 읽기 일관성을 적용하려면 기반 Dapr Python 클라이언트가 <code>get_state</code>에서 일관성을 설정하는 기능을 지원해야 합니다.</li>
+<li>Dapr Python SDK는 HTTP 사이드카 엔드포인트도 확인합니다. 로컬 개발에서는 <code>dapr_address</code>에서 사용하는 gRPC 포트뿐 아니라 <code>--dapr-http-port 3500</code>도 지정해 Dapr를 시작하세요.</li>
 <li>로컬 구성 요소와 문제 해결을 포함한 전체 설정 절차는 <a href="https://github.com/openai/openai-agents-python/tree/main/examples/memory/dapr_session_example.py"><code>examples/memory/dapr_session_example.py</code></a>을 참조하세요.</li>
 </ul>
 <h3 id="mongodb-sessions">MongoDB 세션</h3>
-<p>이미 MongoDB를 사용하는 애플리케이션이나 여러 프로세스에서 사용할 수 있고 수평 확장이 가능한 세션 저장소가 필요한 애플리케이션에는 <code>MongoDBSession</code>를 사용하세요.</p>
+<p>이미 MongoDB를 사용하거나 수평 확장이 가능한 멀티프로세스 세션 스토리지가 필요한 애플리케이션에는 <code>MongoDBSession</code>을 사용하세요.</p>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-18-1"><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a>pip<span class="w"> </span>install<span class="w"> </span>openai-agents<span class="o">[</span>mongodb<span class="o">]</span>
 </span></code></pre></div>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-19-1"><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span>
@@ -3074,10 +3076,10 @@
 </span></code></pre></div>
 <p>참고 사항:</p>
 <ul>
-<li><code>from_uri(...)</code>는 <code>AsyncMongoClient</code>을 생성하고 소유하며, <code>session.close()</code> 호출 시 이를 닫습니다. 자체 소유 클라이언트를 사용하는 세션은 <code>close()</code> 호출 후 종료되며, 이후 세션 작업에서는 <code>RuntimeError</code>가 발생합니다. 애플리케이션에서 이미 클라이언트를 관리하고 있다면, <code>client=...</code>을 전달해 <code>MongoDBSession(...)</code>을 직접 생성하세요. 이 경우 <code>session.close()</code>는 아무 작업도 하지 않고, 호출자가 클라이언트 수명 주기를 계속 관리하며, 세션도 계속 사용할 수 있습니다.</li>
-<li><a href="https://www.mongodb.com/products/platform">MongoDB Atlas</a>에 연결하려면 <code>mongodb+srv://user:password@cluster.example.mongodb.net</code> URI를 <code>from_uri(...)</code>에 전달하세요. 그 밖의 변경은 필요하지 않습니다.</li>
-<li>두 개의 컬렉션을 사용하며, 이름은 각각 <code>sessions_collection=</code>(기본값 <code>agent_sessions</code>)와 <code>messages_collection=</code>(기본값 <code>agent_messages</code>)로 설정할 수 있습니다. 인덱스는 처음 사용할 때 자동으로 생성됩니다. 빈 배치를 제외하고 <code>add_items()</code>를 호출할 때마다 논리적 배치 하나를 문서 하나에 기록합니다. 단조 증가하는 <code>seq</code>은 배치의 마지막 항목을 기준으로 배치의 순서를 정합니다. 이전 형식의 항목별 메시지 문서도 계속 읽을 수 있습니다. 논리적 배치 하나는 MongoDB의 단일 문서 크기 제한을 넘지 않아야 합니다. 제한을 초과하면 배치의 일부도 저장되지 않고 쓰기 작업 전체가 실패합니다.</li>
-<li>첫 실행 전에 <code>await session.ping()</code>로 연결을 확인하세요.</li>
+<li><code>from_uri(...)</code>는 <code>AsyncMongoClient</code>을 생성하고 소유하며, <code>session.close()</code> 호출 시 클라이언트를 닫습니다. 클라이언트를 소유하는 세션은 <code>close()</code> 이후 종료 상태가 되며, 이후 세션 작업은 <code>RuntimeError</code>을 발생시킵니다. 애플리케이션이 이미 클라이언트를 관리하고 있다면 <code>client=...</code>를 사용해 <code>MongoDBSession(...)</code>를 직접 생성하세요. 이 경우 <code>session.close()</code>은 아무 작업도 하지 않고, 호출자가 클라이언트의 수명 주기를 계속 관리하며, 세션도 계속 사용할 수 있습니다.</li>
+<li><code>from_uri(...)</code>에 <code>mongodb+srv://user:password@cluster.example.mongodb.net</code> URI를 전달하면 다른 변경 없이 <a href="https://www.mongodb.com/products/platform">MongoDB Atlas</a>에 연결할 수 있습니다.</li>
+<li>두 개의 컬렉션을 사용하며, 이름은 각각 <code>sessions_collection=</code>(기본값 <code>agent_sessions</code>)와 <code>messages_collection=</code>(기본값 <code>agent_messages</code>)로 설정할 수 있습니다. 인덱스는 처음 사용할 때 자동으로 생성됩니다. 비어 있지 않은 항목 목록으로 <code>add_items()</code>을 호출할 때마다 논리적 배치 문서 하나가 기록됩니다. 단조 증가하는 <code>seq</code>는 마지막 항목을 기준으로 배치의 순서를 정합니다. 이전 방식으로 항목마다 저장한 메시지 문서도 계속 읽을 수 있습니다. 논리적 배치는 MongoDB의 단일 문서 크기 제한을 넘을 수 없습니다. 이 제한을 초과하면 배치의 일부도 저장되지 않고 쓰기 전체가 실패합니다.</li>
+<li>첫 실행 전에 <code>await session.ping()</code>를 사용해 연결을 확인하세요.</li>
 </ul>
 <h3 id="advanced-sqlite-sessions">고급 SQLite 세션</h3>
 <p>대화 분기, 사용량 분석, 구조화된 쿼리를 지원하는 향상된 SQLite 세션입니다.</p>
@@ -3095,9 +3097,9 @@
 </span><span id="__span-20-12"><a id="__codelineno-20-12" name="__codelineno-20-12" href="#__codelineno-20-12"></a><span class="c1"># Conversation branching</span>
 </span><span id="__span-20-13"><a id="__codelineno-20-13" name="__codelineno-20-13" href="#__codelineno-20-13"></a><span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">create_branch_from_turn</span><span class="p">(</span><span class="mi">2</span><span class="p">)</span>  <span class="c1"># Branch from turn 2</span>
 </span></code></pre></div>
-<p>자세한 내용은 <a href="advanced_sqlite_session/">고급 SQLite 세션</a> 문서를 참조하세요.</p>
+<p>자세한 내용은 <a href="advanced_sqlite_session/">고급 SQLite 세션</a>을 참조하세요.</p>
 <h3 id="encrypted-sessions">암호화 세션</h3>
-<p>모든 세션 구현에 투명하게 암호화를 적용할 수 있는 래퍼입니다.</p>
+<p>모든 세션 구현에 투명하게 암호화를 적용하는 래퍼입니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-21-1"><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.extensions.memory</span><span class="w"> </span><span class="kn">import</span> <span class="n">EncryptedSession</span><span class="p">,</span> <span class="n">SQLAlchemySession</span>
 </span><span id="__span-21-2"><a id="__codelineno-21-2" name="__codelineno-21-2" href="#__codelineno-21-2"></a>
 </span><span id="__span-21-3"><a id="__codelineno-21-3" name="__codelineno-21-3" href="#__codelineno-21-3"></a><span class="c1"># Create underlying session</span>
@@ -3115,12 +3117,12 @@
 </span><span id="__span-21-15"><a id="__codelineno-21-15" name="__codelineno-21-15" href="#__codelineno-21-15"></a>
 </span><span id="__span-21-16"><a id="__codelineno-21-16" name="__codelineno-21-16" href="#__codelineno-21-16"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Hello&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">)</span>
 </span></code></pre></div>
-<p>자세한 내용은 <a href="encrypted_session/">암호화 세션</a> 문서를 참조하세요.</p>
+<p>자세한 내용은 <a href="encrypted_session/">암호화 세션</a>을 참조하세요.</p>
 <h3 id="other-session-types">기타 세션 유형</h3>
-<p>이 외에도 몇 가지 기본 제공 옵션이 있습니다. <code>examples/memory/</code>와 <code>extensions/memory/</code>의 소스 코드를 참조하세요.</p>
+<p>이 외에도 몇 가지 내장 옵션이 있습니다. <code>examples/memory/</code>과 <code>extensions/memory/</code> 아래의 소스 코드를 참조하세요.</p>
 <h2 id="operational-patterns">운영 패턴</h2>
 <h3 id="session-id-naming">세션 ID 명명</h3>
-<p>대화를 쉽게 정리할 수 있도록 의미 있는 세션 ID를 사용하세요.</p>
+<p>대화를 체계적으로 관리할 수 있도록 의미 있는 세션 ID를 사용하세요.</p>
 <ul>
 <li>사용자 기반: <code>"user_12345"</code></li>
 <li>스레드 기반: <code>"thread_abc123"</code></li>
@@ -3128,21 +3130,21 @@
 </ul>
 <h3 id="memory-persistence">메모리 영구 저장</h3>
 <ul>
-<li>임시 대화에는 인메모리 SQLite(<code>SQLiteSession("session_id")</code>) 사용</li>
-<li>대화를 영구 저장하려면 파일 기반 SQLite(<code>SQLiteSession("session_id", "path/to/db.sqlite")</code>) 사용</li>
-<li><code>aiosqlite</code> 기반 구현이 필요한 경우 비동기 SQLite(<code>AsyncSQLiteSession("session_id", db_path="...")</code>) 사용</li>
-<li>여러 곳에서 공유할 수 있고 지연 시간이 짧은 세션 메모리가 필요하면 Redis 기반 세션(<code>RedisSession.from_url("session_id", url="redis://...")</code>) 사용</li>
-<li>SQLAlchemy에서 지원하는 기존 데이터베이스를 사용하는 프로덕션 시스템에는 SQLAlchemy 기반 세션(<code>SQLAlchemySession("session_id", engine=engine, create_tables=True)</code>) 사용</li>
-<li>이미 MongoDB를 사용하거나 여러 프로세스에서 세션을 저장해야 하는 애플리케이션에는 MongoDB 세션(<code>MongoDBSession.from_uri("session_id", uri="mongodb://localhost:27017")</code>) 사용</li>
-<li>기본 제공 원격 측정, 트레이싱, 데이터 격리가 필요하거나 30개 이상의 데이터베이스 백엔드를 지원해야 하는 클라우드 네이티브 프로덕션 배포에는 Dapr 상태 저장소 세션(<code>DaprSession.from_address("session_id", state_store_name="statestore", dapr_address="localhost:50001")</code>) 사용</li>
-<li>OpenAI Conversations API에 기록을 저장하려면 OpenAI 호스티드 저장소(<code>OpenAIConversationsSession()</code>) 사용</li>
-<li>임의의 세션에 투명한 암호화와 TTL 기반 만료를 적용하려면 암호화 세션(<code>EncryptedSession(session_id, underlying_session, encryption_key)</code>)으로 래핑</li>
-<li>더 복잡한 사용 사례의 경우 Django와 같은 다른 프로덕션 시스템에 맞춘 사용자 정의 세션 백엔드 구현 고려</li>
+<li>임시 대화에는 인메모리 SQLite 사용(<code>SQLiteSession("session_id")</code>)</li>
+<li>대화를 영구 저장하려면 파일 기반 SQLite 사용(<code>SQLiteSession("session_id", "path/to/db.sqlite")</code>)</li>
+<li><code>aiosqlite</code> 기반 구현이 필요하면 비동기 SQLite 사용(<code>AsyncSQLiteSession("session_id", db_path="...")</code>)</li>
+<li>지연 시간이 짧은 공유 세션 메모리가 필요하면 Redis 기반 세션 사용(<code>RedisSession.from_url("session_id", url="redis://...")</code>)</li>
+<li>SQLAlchemy가 지원하는 기존 데이터베이스를 사용하는 프로덕션 시스템에는 SQLAlchemy 기반 세션 사용(<code>SQLAlchemySession("session_id", engine=engine, create_tables=True)</code>)</li>
+<li>이미 MongoDB를 사용하거나 수평 확장이 가능한 멀티프로세스 세션 스토리지가 필요한 애플리케이션에는 MongoDB 세션 사용(<code>MongoDBSession.from_uri("session_id", uri="mongodb://localhost:27017")</code>)</li>
+<li>내장 텔레메트리, 트레이싱, 데이터 격리와 30개 이상의 데이터베이스 백엔드 지원이 필요한 클라우드 네이티브 프로덕션 배포에는 Dapr 상태 스토어 세션 사용(<code>DaprSession.from_address("session_id", state_store_name="statestore", dapr_address="localhost:50001")</code>)</li>
+<li>OpenAI Conversations API에 기록을 저장하려면 OpenAI 호스티드 스토리지 사용(<code>OpenAIConversationsSession()</code>)</li>
+<li>기존 세션에 투명한 암호화와 TTL 기반 만료를 적용하려면 암호화 세션 사용(<code>EncryptedSession(session_id, underlying_session, encryption_key)</code>)</li>
+<li>더 복잡한 사용 사례에서는 다른 프로덕션 시스템(예: Django)을 위한 사용자 정의 세션 백엔드 구현 고려</li>
 </ul>
-<h3 id="sqlite-storage-trust-boundary">SQLite 저장소의 신뢰 경계</h3>
-<p><code>SQLiteSession</code>은 애플리케이션이 SQLite 데이터베이스와 그 저장소를 신뢰한다고 가정합니다. 백엔드는 저장된 행의 진위를 검증하지 않으며, 외부 편집, 삭제, 순서 변경 또는 재생을 감지하지 않습니다. 세션 ID는 대화 기록을 선택하는 데 사용되며, 사용자를 인증하거나 해당 기록에 대한 접근을 인가하지 않습니다.</p>
-<p><code>get_items()</code>이 기록을 읽을 때는 <code>session_id</code>를 기준으로 행을 선택하고, 삽입 ID 순으로 정렬한 뒤, 각 행의 <code>message_data</code>을 JSON으로 디코딩합니다. 따라서 데이터베이스에 직접 적용된 변경 사항이 애플리케이션에 반환되는 기록에 반영되어 다음 에이전트 실행에 사용될 수 있습니다. <code>message_data</code>을 JSON으로 디코딩할 수 없는 행은 무결성 오류 없이 건너뜁니다. 행의 <code>created_at</code> 값을 변경해도 반환되는 항목이나 그 순서는 바뀌지 않습니다.</p>
-<p>애플리케이션은 각 세션에 대한 접근 권한을 확인하고 데이터베이스 파일, 파일이 있는 저장소, 백업에 대한 접근을 제한해야 합니다. 공유 저장소 또는 신뢰할 수 없는 저장소에서 변조를 감지해야 하는 배포 환경에서는 저장소 제어 기능이나 필요한 무결성 보장을 적용하는 사용자 정의 <a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a> 구현을 사용하세요. <a href="encrypted_session/"><code>EncryptedSession</code></a> 래퍼는 암호화를 제공하지만, 대화 기록의 완전성이나 순서를 확인하지 않고 암호화되지 않은 항목도 허용합니다. 따라서 이 래퍼로 무결성 제어를 대체할 수는 없습니다.</p>
+<h3 id="sqlite-storage-trust-boundary">SQLite 스토리지의 신뢰 경계</h3>
+<p><code>SQLiteSession</code>은 애플리케이션이 SQLite 데이터베이스와 해당 스토리지를 신뢰한다고 가정합니다. 백엔드는 저장된 행의 진위를 확인하지 않으며 외부에서의 편집, 삭제, 순서 변경, 재생을 감지하지 않습니다. 세션 ID는 대화 기록을 선택하는 데 사용될 뿐, 사용자를 인증하거나 해당 기록에 대한 접근을 인가하지 않습니다.</p>
+<p><code>get_items()</code>가 기록을 읽을 때는 <code>session_id</code>을 기준으로 행을 선택하고, 삽입 ID 순으로 행을 정렬한 다음, 각 행의 <code>message_data</code>를 JSON으로 디코딩합니다. 따라서 데이터베이스를 직접 변경하면 그 변경 사항이 애플리케이션에 반환되는 기록에 반영되어 다음 에이전트 실행에 사용될 수 있습니다. <code>message_data</code>를 JSON으로 디코딩할 수 없는 행은 무결성 오류를 발생시키지 않고 건너뜁니다. 행의 <code>created_at</code> 값을 바꿔도 반환되는 항목이나 그 순서는 바뀌지 않습니다.</p>
+<p>애플리케이션은 각 세션에 대한 접근 권한을 확인하고 데이터베이스 파일, 해당 파일이 저장된 스토리지, 백업에 대한 접근을 제한해야 합니다. 공유하거나 신뢰할 수 없는 스토리지에서 변조를 감지해야 하는 배포 환경에서는 스토리지 제어를 적용하거나, 필요한 무결성을 보장하는 사용자 정의 <a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a> 구현을 사용하세요. <a href="encrypted_session/"><code>EncryptedSession</code></a> 래퍼는 암호화를 제공하지만 대화 기록의 완전성이나 순서를 검증하지 않으며, 암호화되지 않은 항목도 허용합니다. 따라서 이 래퍼는 그러한 무결성 제어를 대체하지 못합니다.</p>
 <h3 id="multiple-sessions">여러 세션</h3>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-22-1"><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SQLiteSession</span>
 </span><span id="__span-22-2"><a id="__codelineno-22-2" name="__codelineno-22-2" href="#__codelineno-22-2"></a>
@@ -3166,7 +3168,7 @@
 </span><span id="__span-23-8"><a id="__codelineno-23-8" name="__codelineno-23-8" href="#__codelineno-23-8"></a><span class="n">result2</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">billing_agent</span><span class="p">,</span> <span class="s2">&quot;What are my charges?&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="complete-example">전체 예제</h2>
-<p>다음 전체 예제는 세션 메모리가 어떻게 동작하는지 보여 줍니다.</p>
+<p>다음은 세션 메모리가 동작하는 방식을 보여주는 전체 예제입니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-24-1"><a id="__codelineno-24-1" name="__codelineno-24-1" href="#__codelineno-24-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-24-2"><a id="__codelineno-24-2" name="__codelineno-24-2" href="#__codelineno-24-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SQLiteSession</span>
 </span><span id="__span-24-3"><a id="__codelineno-24-3" name="__codelineno-24-3" href="#__codelineno-24-3"></a>
@@ -3214,7 +3216,7 @@
 </span><span id="__span-24-45"><a id="__codelineno-24-45" name="__codelineno-24-45" href="#__codelineno-24-45"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
 <h2 id="custom-session-implementations">사용자 정의 세션 구현</h2>
-<p><a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a> 프로토콜의 구조를 따르는 클래스를 만들어 자체 세션 메모리를 구현할 수 있습니다. <code>SessionABC</code>을 상속할 필요는 없습니다. <code>session_id</code>과 <code>session_settings</code>을 정의하고, 기록을 관리하는 네 개의 메서드를 직접 구현하세요.</p>
+<p><a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a> 프로토콜을 구조적으로 따르는 클래스를 만들어 세션 메모리를 직접 구현할 수 있습니다. <code>SessionABC</code>을 상속할 필요는 없습니다. <code>session_id</code>과 <code>session_settings</code>를 정의하고, 기록을 다루는 네 가지 메서드를 직접 구현하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-25-1"><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">Runner</span><span class="p">,</span> <span class="n">SessionSettings</span>
 </span><span id="__span-25-2"><a id="__codelineno-25-2" name="__codelineno-25-2" href="#__codelineno-25-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.items</span><span class="w"> </span><span class="kn">import</span> <span class="n">TResponseInputItem</span>
 </span><span id="__span-25-3"><a id="__codelineno-25-3" name="__codelineno-25-3" href="#__codelineno-25-3"></a>
@@ -3249,13 +3251,13 @@
 </span><span id="__span-25-32"><a id="__codelineno-25-32" name="__codelineno-25-32" href="#__codelineno-25-32"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="n">name</span><span class="o">=</span><span class="s2">&quot;Assistant&quot;</span><span class="p">)</span>
 </span><span id="__span-25-33"><a id="__codelineno-25-33" name="__codelineno-25-33" href="#__codelineno-25-33"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Hello&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">MyCustomSession</span><span class="p">(</span><span class="s2">&quot;my_session&quot;</span><span class="p">))</span>
 </span></code></pre></div>
-<h3 id="accessing-run-context-from-a-custom-session">사용자 정의 세션에서의 실행 컨텍스트 접근</h3>
-<p>Agents SDK는 테넌트 라우팅, 접근 인가 또는 기타 애플리케이션별 저장소 결정을 위해 활성 <a class="autorefs autorefs-internal" title="RunContextWrapper
+<h3 id="accessing-run-context-from-a-custom-session">사용자 정의 세션에서 실행 컨텍스트에 접근</h3>
+<p>Agents SDK는 테넌트 라우팅, 인가 또는 앱별 스토리지 결정에 사용할 수 있도록 현재 실행의 <a class="autorefs autorefs-internal" title="RunContextWrapper
 
 
   
       dataclass
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a>를 사용자 정의 세션에 전달할 수 있습니다. Agents SDK가 이 래퍼를 전달하도록 하려면, 기록을 관리하는 네 개의 메서드 모두에 이름이 명시되어 있고 키워드 인수로 전달할 수 있는 <code>wrapper</code> 매개변수를 추가하세요.</p>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a>를 사용자 정의 세션에 전달할 수 있습니다. Agents SDK가 이 래퍼를 전달하도록 하려면 기록을 다루는 네 가지 메서드 모두에 <code>wrapper</code>라는 이름을 명시하고, 키워드 인수로 전달할 수 있는 매개변수로 추가하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-26-1"><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Any</span>
 </span><span id="__span-26-2"><a id="__codelineno-26-2" name="__codelineno-26-2" href="#__codelineno-26-2"></a>
 </span><span id="__span-26-3"><a id="__codelineno-26-3" name="__codelineno-26-3" href="#__codelineno-26-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">RunContextWrapper</span>
@@ -3289,9 +3291,9 @@
 </span><span id="__span-26-31"><a id="__codelineno-26-31" name="__codelineno-26-31" href="#__codelineno-26-31"></a>        <span class="n">wrapper</span><span class="p">:</span> <span class="n">RunContextWrapper</span><span class="p">[</span><span class="n">Any</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 </span><span id="__span-26-32"><a id="__codelineno-26-32" name="__codelineno-26-32" href="#__codelineno-26-32"></a>    <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span> <span class="o">...</span>
 </span></code></pre></div>
-<p>Agents SDK는 <code>get_items</code>, <code>add_items</code>, <code>pop_item</code>, <code>clear_session</code>가 모두 <code>wrapper</code>를 선언한 경우에만 이 연동을 활성화합니다. 범용 <code>**kwargs</code> 매개변수는 이 시그니처 검사 조건을 충족하지 않습니다. <code>wrapper</code>을 선언하지 않는 기존 세션 구현은 기존 호출 형식을 유지하며 변경 없이 계속 작동합니다.</p>
+<p>Agents SDK는 <code>get_items</code>, <code>add_items</code>, <code>pop_item</code>, <code>clear_session</code>이 모두 <code>wrapper</code>를 선언할 때만 이 연동을 활성화합니다. 포괄적인 <code>**kwargs</code> 매개변수는 이 시그니처 검사를 통과하지 못합니다. <code>wrapper</code>을 선언하지 않는 기존 세션 구현은 릴리스된 호출 방식이 그대로 유지되며, 변경 없이 계속 동작합니다.</p>
 <h2 id="community-session-implementations">커뮤니티 세션 구현</h2>
-<p>커뮤니티에서도 세션 구현을 추가로 개발했습니다.</p>
+<p>커뮤니티에서는 다음과 같은 추가 세션 구현을 개발했습니다.</p>
 <table>
 <thead>
 <tr>
@@ -3302,13 +3304,13 @@
 <tbody>
 <tr>
 <td><a href="https://pypi.org/project/openai-django-sessions/">openai-django-sessions</a></td>
-<td>Django가 지원하는 모든 데이터베이스(PostgreSQL, MySQL, SQLite 등)에서 사용할 수 있는 Django ORM 기반 세션</td>
+<td>PostgreSQL, MySQL, SQLite 등 Django가 지원하는 모든 데이터베이스에서 사용할 수 있는 Django ORM 기반 세션</td>
 </tr>
 </tbody>
 </table>
-<p>직접 세션 구현을 개발했다면 이 문서에 추가할 수 있도록 PR을 제출해 주세요!</p>
+<p>세션 구현을 만들었다면 이 목록에 추가할 수 있도록 문서 PR을 제출해 주세요!</p>
 <h2 id="api-reference">API 레퍼런스</h2>
-<p>자세한 API 문서는 다음을 참조하세요.</p>
+<p>자세한 API 문서는 다음 항목을 참조하세요.</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="Session" href="../../ref/memory/session/#agents.memory.session.Session"><code>Session</code></a> - 프로토콜 인터페이스</li>
 <li><a class="autorefs autorefs-internal" title="OpenAIConversationsSession" href="../../ref/memory/#agents.memory.OpenAIConversationsSession"><code>OpenAIConversationsSession</code></a> - OpenAI Conversations API 구현</li>
@@ -3318,8 +3320,8 @@
 <li><a class="autorefs autorefs-internal" href="../../ref/extensions/memory/redis_session/#agents.extensions.memory.redis_session.RedisSession"><code>RedisSession</code></a> - Redis 기반 세션 구현</li>
 <li><a class="autorefs autorefs-internal" href="../../ref/extensions/memory/sqlalchemy_session/#agents.extensions.memory.sqlalchemy_session.SQLAlchemySession"><code>SQLAlchemySession</code></a> - SQLAlchemy 기반 구현</li>
 <li><a class="autorefs autorefs-internal" href="../../ref/extensions/memory/mongodb_session/#agents.extensions.memory.mongodb_session.MongoDBSession"><code>MongoDBSession</code></a> - MongoDB 기반 세션 구현</li>
-<li><a class="autorefs autorefs-internal" href="../../ref/extensions/memory/dapr_session/#agents.extensions.memory.dapr_session.DaprSession"><code>DaprSession</code></a> - Dapr 상태 저장소 구현</li>
-<li><a class="autorefs autorefs-internal" href="../../ref/extensions/memory/advanced_sqlite_session/#agents.extensions.memory.advanced_sqlite_session.AdvancedSQLiteSession"><code>AdvancedSQLiteSession</code></a> - 분기와 분석을 지원하는 고급 SQLite 구현</li>
+<li><a class="autorefs autorefs-internal" href="../../ref/extensions/memory/dapr_session/#agents.extensions.memory.dapr_session.DaprSession"><code>DaprSession</code></a> - Dapr 상태 스토어 구현</li>
+<li><a class="autorefs autorefs-internal" href="../../ref/extensions/memory/advanced_sqlite_session/#agents.extensions.memory.advanced_sqlite_session.AdvancedSQLiteSession"><code>AdvancedSQLiteSession</code></a> - 분기 및 분석을 지원하는 향상된 SQLite 구현</li>
 <li><a class="autorefs autorefs-internal" href="../../ref/extensions/memory/encrypt_session/#agents.extensions.memory.encrypt_session.EncryptedSession"><code>EncryptedSession</code></a> - 모든 세션에 적용할 수 있는 암호화 래퍼</li>
 </ul>
 

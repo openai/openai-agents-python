@@ -839,7 +839,7 @@
   <span class="md-ellipsis">
     
   
-    流水线与工作流
+    管线与工作流
   
 
     
@@ -987,7 +987,7 @@
   <span class="md-ellipsis">
     
   
-    智能体运行
+    智能体的运行
   
 
     
@@ -1150,7 +1150,7 @@
   <a href="#customizing-handoffs-via-the-handoff-function" class="md-nav__link">
     <span class="md-ellipsis">
       
-        通过 handoff() 函数自定义任务转移
+        使用 handoff() 函数自定义任务转移
       
     </span>
   </a>
@@ -1263,7 +1263,7 @@
   <span class="md-ellipsis">
     
   
-    人在回路
+    人工介入
   
 
     
@@ -1649,7 +1649,7 @@
   <span class="md-ellipsis">
     
   
-    通过 A2A 提供智能体服务
+    使用 A2A 提供智能体服务
   
 
     
@@ -1769,7 +1769,7 @@
   <span class="md-ellipsis">
     
   
-    REPL 实用工具
+    REPL 工具
   
 
     
@@ -1871,7 +1871,7 @@
   <a href="#customizing-handoffs-via-the-handoff-function" class="md-nav__link">
     <span class="md-ellipsis">
       
-        通过 handoff() 函数自定义任务转移
+        使用 handoff() 函数自定义任务转移
       
     </span>
   </a>
@@ -2002,8 +2002,8 @@
 
 
 <h1 id="_1">任务转移</h1>
-<p>任务转移允许一个智能体将任务委派给另一个智能体。这在不同智能体各自专注于不同领域的场景中特别有用。例如，一个客户支持应用可以包含多个智能体，分别专门处理订单状态、退款、常见问题等任务。</p>
-<p>任务转移以工具的形式呈现给LLM。因此，如果任务要转移给名为 <code>Refund Agent</code> 的智能体，该工具将命名为 <code>transfer_to_refund_agent</code>。</p>
+<p>任务转移允许一个智能体将任务委派给另一个智能体。这在不同智能体各有所长的场景中尤为有用。例如，客服应用可以让不同的智能体分别处理订单状态查询、退款、常见问题等。</p>
+<p>任务转移以工具的形式呈现给LLM。例如，如果可以将任务转移给名为 <code>Refund Agent</code> 的智能体，对应的工具就叫 <code>transfer_to_refund_agent</code>。</p>
 <h2 id="creating-a-handoff">任务转移的创建</h2>
 <p>所有智能体都有一个 <a class="autorefs autorefs-internal" title="handoffs
 
@@ -2011,15 +2011,15 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/agent/#agents.agent.Agent.handoffs"><code>handoffs</code></a> 参数，它既可以直接接收 <code>Agent</code>，也可以接收用于自定义任务转移的 <code>Handoff</code> 对象。</p>
-<p>如果传入普通的 <code>Agent</code> 实例，其 <a class="autorefs autorefs-internal" title="handoff_description
+  " href="../../ref/agent/#agents.agent.Agent.handoffs"><code>handoffs</code></a> 参数，可以直接接受 <code>Agent</code>，也可以接受用于自定义任务转移的 <code>Handoff</code> 对象。</p>
+<p>如果直接传入 <code>Agent</code> 实例，则其 <a class="autorefs autorefs-internal" title="handoff_description
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/agent/#agents.agent.Agent.handoff_description"><code>handoff_description</code></a>（如已设置）会附加到默认工具描述中。可以使用它来提示模型何时应选择该任务转移，而无需编写完整的 <code>handoff()</code> 对象。</p>
-<p>可以使用Agents SDK提供的 <a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 函数创建任务转移。此函数允许指定任务要转移到的智能体，以及可选的覆盖项和输入过滤器。</p>
+  " href="../../ref/agent/#agents.agent.Agent.handoff_description"><code>handoff_description</code></a>（如果已设置）会附加到默认工具描述末尾。这样，无需编写完整的 <code>handoff()</code> 对象，就能提示模型何时选择这项任务转移。</p>
+<p>可以使用Agents SDK提供的 <a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 函数创建任务转移。该函数允许你指定接收任务的智能体，还可以选择设置覆盖项和输入过滤器。</p>
 <h3 id="basic-usage">基本用法</h3>
 <p>以下是创建简单任务转移的方法：</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">handoff</span>
@@ -2033,19 +2033,19 @@
 <ol>
 <li>可以直接使用智能体（如 <code>billing_agent</code> 所示），也可以使用 <code>handoff()</code> 函数。</li>
 </ol>
-<h3 id="customizing-handoffs-via-the-handoff-function">通过 <code>handoff()</code> 函数自定义任务转移</h3>
-<p><a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 函数允许自定义以下内容。</p>
+<h3 id="customizing-handoffs-via-the-handoff-function">使用 <code>handoff()</code> 函数自定义任务转移</h3>
+<p><a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 函数支持以下自定义选项。</p>
 <ul>
-<li><code>agent</code>：任务将转移到的智能体。</li>
-<li><code>tool_name_override</code>：默认使用 <code>Handoff.default_tool_name()</code> 函数，其解析结果为 <code>transfer_to_&lt;agent_name&gt;</code>。可以覆盖此设置。</li>
-<li><code>tool_description_override</code>：覆盖来自 <code>Handoff.default_tool_description()</code> 的默认工具描述。</li>
-<li><code>on_handoff</code>：调用任务转移时执行的回调函数。这适用于在确定将调用任务转移后立即开始获取数据等场景。此函数接收智能体上下文，也可以选择接收由LLM生成的输入。输入数据由 <code>input_type</code> 参数控制。</li>
-<li><code>input_type</code>：任务转移工具调用参数的 schema。设置后，解析出的有效载荷将传递给 <code>on_handoff</code>。</li>
-<li><code>input_filter</code>：用于过滤下一个智能体接收的输入。更多信息见下文。</li>
-<li><code>is_enabled</code>：是否启用任务转移。它可以是布尔值，也可以是返回布尔值的函数，从而支持在运行时动态启用或禁用任务转移。</li>
-<li><code>nest_handoff_history</code>：针对单次任务转移的可选覆盖项，用于覆盖 RunConfig 级别的 <code>nest_handoff_history</code> 设置。如果为 <code>None</code>，则使用当前运行配置中定义的值。</li>
+<li><code>agent</code>：接收任务的智能体。</li>
+<li><code>tool_name_override</code>：默认使用 <code>Handoff.default_tool_name()</code> 函数，生成的名称为 <code>transfer_to_&lt;agent_name&gt;</code>。可以覆盖此名称。</li>
+<li><code>tool_description_override</code>：覆盖 <code>Handoff.default_tool_description()</code> 提供的默认工具描述。</li>
+<li><code>on_handoff</code>：调用任务转移时执行的回调函数。例如，在得知任务转移被调用时，可以立即开始获取数据。该函数接收智能体上下文，也可以接收LLM生成的输入。输入数据由 <code>input_type</code> 参数控制。</li>
+<li><code>input_type</code>：任务转移工具调用的参数架构。设置后，解析得到的数据会传给 <code>on_handoff</code>。</li>
+<li><code>input_filter</code>：用于过滤接收方智能体收到的输入。详见下文。</li>
+<li><code>is_enabled</code>：是否启用任务转移。可以是布尔值，也可以是返回布尔值的函数，以便在运行时动态启用或禁用任务转移。</li>
+<li><code>nest_handoff_history</code>：可选，用于针对单项任务转移覆盖 RunConfig 级别的 <code>nest_handoff_history</code> 设置。如果为 <code>None</code>，则使用当前运行配置中定义的值。</li>
 </ul>
-<p><a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 辅助函数始终将控制权转移给所传入的特定 <code>agent</code>。如果存在多个可能的目标，请为每个目标注册一次任务转移，并让模型从中选择。仅当自定义任务转移代码必须在调用时决定返回哪个智能体时，才应使用自定义 <a class="autorefs autorefs-internal" title="Handoff
+<p><a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 辅助函数始终将控制权移交给你传入的特定 <code>agent</code>。如果有多个可能的接收方，请为每个接收方分别注册一项任务转移，由模型从中选择。只有在你自己的任务转移代码必须在调用时决定返回哪个智能体的情况下，才使用自定义的 <a class="autorefs autorefs-internal" title="Handoff
 
 
   
@@ -2068,7 +2068,7 @@
 </span><span id="__span-1-15"><a id="__codelineno-1-15" name="__codelineno-1-15" href="#__codelineno-1-15"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="handoff-inputs">任务转移输入</h2>
-<p>在某些情况下，调用任务转移时需要LLM提供一些数据。例如，假设要将任务转移给“升级处理智能体”。你可能希望模型提供原因，以便记录该原因。</p>
+<p>在某些情况下，你希望LLM在调用任务转移时提供一些数据。例如，向"升级处理智能体"移交任务时，你可能希望模型提供升级原因，以便记录。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">handoff</span><span class="p">,</span> <span class="n">RunContextWrapper</span>
@@ -2090,23 +2090,23 @@
 </span><span id="__span-2-19"><a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>    <span class="n">input_type</span><span class="o">=</span><span class="n">EscalationData</span><span class="p">,</span>
 </span><span id="__span-2-20"><a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a><span class="p">)</span>
 </span></code></pre></div>
-<p><code>input_type</code> 描述任务转移工具调用本身的参数。SDK会将该 schema 作为任务转移工具的 <code>parameters</code> 提供给模型，在本地验证返回的 JSON，并将解析出的值传递给 <code>on_handoff</code>。</p>
-<p>SDK在准备可用的任务转移时、模型返回任务转移参数之前对 <code>is_enabled</code> 求值，因此它无法对带参数的任务转移中的值进行授权。当授权取决于解析后的字段时，请在 <code>on_handoff</code> 开始处、发生任何应用副作用之前执行检查。如果授权失败，请抛出异常而不是返回；<code>on_handoff</code> 成功返回后，SDK会继续执行任务转移。工具输入安全防护措施适用于函数工具，而不适用于任务转移。</p>
-<p>它不会替换下一个智能体的主要输入，也不会选择其他目标。<a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 辅助函数仍会将任务转移给所封装的特定智能体，并且接收方智能体仍能看到对话历史记录，除非使用 <a class="autorefs autorefs-internal" title="input_filter
+<p><code>input_type</code> 描述任务转移工具调用本身的参数。SDK 将该架构作为任务转移工具的 <code>parameters</code> 提供给模型，在本地验证返回的 JSON，并将解析后的值传给 <code>on_handoff</code>。</p>
+<p>SDK 在准备可用的任务转移时就会求值 <code>is_enabled</code>，此时模型还没有返回任务转移参数，因此无法用它对带参数的任务转移中的参数值进行授权检查。如果授权取决于解析后的字段，请在 <code>on_handoff</code> 开始时进行检查，确保此时应用尚未产生任何副作用。如果授权失败，请抛出异常，不要正常返回；<code>on_handoff</code> 正常返回后，SDK 会继续移交。工具输入安全防护措施适用于函数工具，不适用于任务转移。</p>
+<p>这些参数不会替代接收方智能体的主要输入，也不会改变接收方。<a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff()</code></a> 辅助函数仍会将任务转移给你包装的特定智能体；除非通过 <a class="autorefs autorefs-internal" title="input_filter
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/handoffs/#agents.handoffs.Handoff.input_filter"><code>input_filter</code></a> 或嵌套任务转移历史记录设置更改这些内容。</p>
-<p><code>input_type</code> 也不同于 <a class="autorefs autorefs-internal" title="context
+  " href="../../ref/handoffs/#agents.handoffs.Handoff.input_filter"><code>input_filter</code></a> 或嵌套任务转移历史记录设置进行调整，否则接收方智能体仍会看到对话历史记录。</p>
+<p><code>input_type</code> 也独立于 <a class="autorefs autorefs-internal" title="context
 
 
   
       instance-attribute
-  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a>。<code>input_type</code> 应用于模型在任务转移时决定的元数据，而不应存放本地已有的应用状态或依赖项。</p>
+  " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a>。使用 <code>input_type</code> 传递模型在任务转移时决定的元数据，而不是本地已有的应用状态或依赖项。</p>
 <h3 id="when-to-use-input_type"><code>input_type</code> 的适用场景</h3>
-<p>当任务转移需要一小段由模型生成的元数据（例如 <code>reason</code>、<code>language</code>、<code>priority</code> 或 <code>summary</code>）时，请使用 <code>input_type</code>。例如，分流智能体可以使用 <code>{ "reason": "duplicate_charge", "priority": "high" }</code> 将任务转移给退款智能体，而 <code>on_handoff</code> 可以在退款智能体接管之前记录或持久化该元数据。</p>
+<p>当任务转移需要少量由模型生成的元数据时，例如 <code>reason</code>、<code>language</code>、<code>priority</code> 或 <code>summary</code>，请使用 <code>input_type</code>。例如，分流智能体可以在向退款智能体移交任务时附带 <code>{ "reason": "duplicate_charge", "priority": "high" }</code>，而 <code>on_handoff</code> 可以在退款智能体接手之前记录或持久化这些元数据。</p>
 <p>如果目标不同，请选择其他机制：</p>
 <ul>
 <li>将现有应用状态和依赖项放入 <a class="autorefs autorefs-internal" title="context
@@ -2115,7 +2115,7 @@
   
       instance-attribute
   " href="../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a>。请参阅<a href="../context/">上下文指南</a>。</li>
-<li>如果要更改接收方智能体看到的历史记录，请使用 <a class="autorefs autorefs-internal" title="input_filter
+<li>如果要改变接收方智能体看到的历史记录，请使用 <a class="autorefs autorefs-internal" title="input_filter
 
 
   
@@ -2134,11 +2134,11 @@
       class-attribute
       instance-attribute
   " href="../../ref/run/#agents.run.RunConfig.handoff_history_mapper"><code>RunConfig.handoff_history_mapper</code></a>。</li>
-<li>如果存在多个可能的专业智能体，请为每个目标注册一次任务转移。<code>input_type</code> 可以向选定的任务转移添加元数据，但不会在不同目标之间进行分派。</li>
-<li>如果希望为嵌套的专业智能体提供结构化输入，但不转移对话，请优先使用 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool(parameters=...)</code></a>。请参阅<a href="../tools/#structured-input-for-tool-agents">工具</a>。</li>
+<li>如果有多个可能接收任务的专业智能体，请为每个接收方分别注册一项任务转移。<code>input_type</code> 可以为选中的任务转移添加元数据，但不能决定将任务分派给哪个接收方。</li>
+<li>如果要向嵌套调用的专业智能体提供结构化输入，但不想移交对话，请优先使用 <a class="autorefs autorefs-internal" title="as_tool" href="../../ref/agent/#agents.agent.Agent.as_tool"><code>Agent.as_tool(parameters=...)</code></a>。请参阅<a href="../tools/#structured-input-for-tool-agents">工具</a>。</li>
 </ul>
 <h2 id="input-filters">输入过滤器</h2>
-<p>发生任务转移时，就像由新智能体接管对话一样，它可以看到之前的完整对话历史记录。如果要更改这一行为，可以设置 <a class="autorefs autorefs-internal" title="input_filter
+<p>发生任务转移时，相当于新的智能体接管对话，并能看到此前的全部对话历史记录。如果要改变这一行为，可以设置 <a class="autorefs autorefs-internal" title="input_filter
 
 
   
@@ -2149,7 +2149,7 @@
 
   
       dataclass
-  " href="../../ref/handoffs/#agents.handoffs.HandoffInputData"><code>HandoffInputData</code></a> 接收现有输入，并且必须返回新的 <code>HandoffInputData</code>。</p>
+  " href="../../ref/handoffs/#agents.handoffs.HandoffInputData"><code>HandoffInputData</code></a> 接收现有输入，并且必须返回一个新的 <code>HandoffInputData</code>。</p>
 <p><a class="autorefs autorefs-internal" title="HandoffInputData
 
 
@@ -2157,10 +2157,10 @@
       dataclass
   " href="../../ref/handoffs/#agents.handoffs.HandoffInputData"><code>HandoffInputData</code></a> 包含：</p>
 <ul>
-<li><code>input_history</code>：<code>Runner.run(...)</code> 开始之前的输入历史记录。</li>
-<li><code>pre_handoff_items</code>：调用任务转移的智能体轮次之前生成的项。</li>
-<li><code>new_items</code>：当前轮次中生成的项，包括任务转移调用和任务转移输出项。</li>
-<li><code>input_items</code>：可选项，用于代替 <code>new_items</code> 转发给下一个智能体，从而可以过滤模型输入，同时保持 <code>new_items</code> 不变，以用于流式传输和会话历史记录。</li>
+<li><code>input_history</code>：<code>Runner.run(...)</code> 开始前的输入历史记录。</li>
+<li><code>pre_handoff_items</code>：调用任务转移的智能体轮次开始前生成的条目。</li>
+<li><code>new_items</code>：当前轮次中生成的条目，包括任务转移调用和任务转移输出条目。</li>
+<li><code>input_items</code>：可选，用这些条目代替 <code>new_items</code> 转发给接收方智能体，从而在过滤模型输入的同时，保留 <code>new_items</code> 原样供流式传输和会话历史记录使用。</li>
 <li><code>run_context</code>：调用任务转移时处于活动状态的 <a class="autorefs autorefs-internal" title="RunContextWrapper
 
 
@@ -2168,27 +2168,27 @@
       dataclass
   " href="../../ref/run_context/#agents.run_context.RunContextWrapper"><code>RunContextWrapper</code></a>。</li>
 </ul>
-<p>嵌套任务转移历史记录是一项可选择启用的 Beta 功能，在我们对其进行稳定化期间默认禁用。启用 <a class="autorefs autorefs-internal" title="nest_handoff_history
+<p>嵌套任务转移历史记录是一项需要主动启用的 Beta 功能，在功能稳定之前默认禁用。启用 <a class="autorefs autorefs-internal" title="nest_handoff_history
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.nest_handoff_history"><code>RunConfig.nest_handoff_history</code></a> 后，运行器会将可摘要的历史记录压缩为有序的助手摘要片段，同时将无损消息项保留在原始位置。生成的每个摘要片段都使用 <code>&lt;CONVERSATION HISTORY&gt;</code> 包装器，后续任务转移会先展平之前生成的片段，再重新构建有序记录。会话、<code>RunState</code> 和 <code>RunResult.to_input_list()</code> 会追踪已移入此 SDK 默认历史记录中的确切消息实例，避免再次追加这些实例；但内容相同的不同消息仍会保留。可以通过 <a class="autorefs autorefs-internal" title="handoff_history_mapper
+  " href="../../ref/run/#agents.run.RunConfig.nest_handoff_history"><code>RunConfig.nest_handoff_history</code></a> 后，运行器会将可摘要的历史记录压缩为按顺序排列的助手摘要片段，同时将需要无损保留的消息条目留在原位。每个生成的摘要片段都使用 <code>&lt;CONVERSATION HISTORY&gt;</code> 包装，后续任务转移会先将此前生成的片段展平，再重建按顺序排列的对话记录。会话、<code>RunState</code> 和 <code>RunResult.to_input_list()</code> 会精确追踪每条消息被移入 SDK 默认历史记录的具体实例，以免同一实例被重复追加；内容相同但分别出现的消息仍会保留。你可以通过 <a class="autorefs autorefs-internal" title="handoff_history_mapper
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.handoff_history_mapper"><code>RunConfig.handoff_history_mapper</code></a> 提供自定义映射函数，返回下一个智能体所需的确切输入项列表，而不使用内置分段。仅当任务转移的 <code>input_filter</code> 和当前运行的 <code>RunConfig.handoff_input_filter</code> 均未设置时，才会应用此选择启用功能，因此已自定义有效载荷的现有代码（包括此代码仓库中的代码示例）无需更改即可保持当前行为。可以向 <a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff(...)</code></a> 传入 <code>nest_handoff_history=True</code> 或 <code>False</code>，为单次任务转移覆盖嵌套行为，这会设置 <a class="autorefs autorefs-internal" title="nest_handoff_history
+  " href="../../ref/run/#agents.run.RunConfig.handoff_history_mapper"><code>RunConfig.handoff_history_mapper</code></a> 提供自己的映射函数，直接返回下一智能体应收到的输入条目列表，而不使用内置的分段逻辑。只有任务转移的 <code>input_filter</code> 和当前运行的 <code>RunConfig.handoff_input_filter</code> 均未设置时，主动启用此功能才会生效，因此已自定义传递内容的现有代码（包括本仓库中的代码示例）无需修改，行为也不会改变。要覆盖单项任务转移的嵌套行为，可以向 <a class="autorefs autorefs-internal" title="handoff" href="../../ref/handoffs/#agents.handoffs.handoff"><code>handoff(...)</code></a> 传入 <code>nest_handoff_history=True</code> 或 <code>False</code>，以设置 <a class="autorefs autorefs-internal" title="nest_handoff_history
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/handoffs/#agents.handoffs.Handoff.nest_handoff_history"><code>Handoff.nest_handoff_history</code></a>。如果只需更改生成摘要片段的包装文本，请在运行智能体之前调用 <a class="autorefs autorefs-internal" title="set_conversation_history_wrappers" href="../../ref/handoffs/#agents.handoffs.set_conversation_history_wrappers"><code>set_conversation_history_wrappers</code></a>。如果后续运行需要恢复默认包装器，请在运行前调用 <a class="autorefs autorefs-internal" title="reset_conversation_history_wrappers" href="../../ref/handoffs/#agents.handoffs.reset_conversation_history_wrappers"><code>reset_conversation_history_wrappers</code></a>。</p>
-<p>嵌套任务转移历史记录会改变对话记录的表示方式，但不会隐去敏感数据。即使不再单独转发相应的结构化工具项，工具调用参数和工具输出仍可能保留在生成的助手摘要中。应将接收方智能体及其模型提供商视为所转发历史记录的接收方。</p>
-<p>对于由客户端管理的历史记录，请使用显式的 <a class="autorefs autorefs-internal" title="input_filter
+  " href="../../ref/handoffs/#agents.handoffs.Handoff.nest_handoff_history"><code>Handoff.nest_handoff_history</code></a>。如果只想更改生成的摘要片段的包装文本，请在运行智能体之前调用 <a class="autorefs autorefs-internal" title="set_conversation_history_wrappers" href="../../ref/handoffs/#agents.handoffs.set_conversation_history_wrappers"><code>set_conversation_history_wrappers</code></a>。如果后续运行需要恢复默认包装文本，请在运行前调用 <a class="autorefs autorefs-internal" title="reset_conversation_history_wrappers" href="../../ref/handoffs/#agents.handoffs.reset_conversation_history_wrappers"><code>reset_conversation_history_wrappers</code></a>。</p>
+<p>嵌套任务转移历史记录只改变对话记录的呈现方式，并不会遮盖敏感数据。即使对应的结构化工具条目不再单独转发，工具调用参数和工具输出也可能仍包含在生成的助手摘要中。请将接收方智能体及其模型提供商都视为所转发历史记录的接收方。</p>
+<p>对于客户端管理的历史记录，请显式使用 <a class="autorefs autorefs-internal" title="input_filter
 
 
   
@@ -2200,27 +2200,27 @@
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.handoff_input_filter"><code>RunConfig.handoff_input_filter</code></a>，选择或隐去接收方智能体可以看到的内容。如果自定义过滤器还会调用 <code>nest_handoff_history</code>，请在调用前清理 <code>input_history</code>、<code>pre_handoff_items</code> 和 <code>new_items</code>。该辅助函数会根据这三个字段构建嵌套历史记录，并忽略任何现有的 <code>input_items</code> 覆盖项。因此，仅过滤 <code>input_items</code> 仍可能导致被排除的工具内容出现在生成的摘要中。</p>
-<p>如果过滤器必须为会话历史记录保留原始 <code>new_items</code>，则可以改为调用 <code>nest_handoff_history</code>，并在返回嵌套结果之前清理返回的 <code>input_history</code>。完成嵌套后，仅清除或替换 <code>input_items</code> 并不会移除已经包含在 <code>input_history</code> 中的内容。</p>
-<p>由服务器管理的对话（<code>conversation_id</code>、<code>previous_response_id</code> 或 <code>auto_previous_response_id</code>）不支持任务转移输入过滤器；如果接收方智能体不得继承由服务器管理的历史记录，请使用显式选择输入的独立运行。在该独立运行中，请勿复用原始的 <code>conversation_id</code> 或 <code>previous_response_id</code>。</p>
-<p>如果任务转移和当前 <a class="autorefs autorefs-internal" title="handoff_input_filter
+  " href="../../ref/run/#agents.run.RunConfig.handoff_input_filter"><code>RunConfig.handoff_input_filter</code></a> 来选择接收方智能体可以看到的内容，或遮盖其中的敏感信息。如果自定义过滤器也会调用 <code>nest_handoff_history</code>，请在调用前清理 <code>input_history</code>、<code>pre_handoff_items</code> 和 <code>new_items</code>。该辅助函数根据这三个字段构建嵌套历史记录，并忽略已有的 <code>input_items</code> 覆盖值。因此，仅过滤 <code>input_items</code> 仍可能使原本要排除的工具内容出现在生成的摘要中。</p>
+<p>如果过滤器必须保留原始的 <code>new_items</code> 供会话历史记录使用，也可以调用 <code>nest_handoff_history</code>，并在返回嵌套结果之前清理返回的 <code>input_history</code>。嵌套后仅清空或替换 <code>input_items</code>，不会移除已包含在 <code>input_history</code> 中的内容。</p>
+<p>服务端管理的对话（<code>conversation_id</code>、<code>previous_response_id</code> 或 <code>auto_previous_response_id</code>）不支持任务转移输入过滤器。如果接收方智能体不得继承服务端管理的历史记录，请显式选择输入并发起一次独立运行。不要在该独立运行中复用原来的 <code>conversation_id</code> 或 <code>previous_response_id</code>。</p>
+<p>如果任务转移和当前生效的 <a class="autorefs autorefs-internal" title="handoff_input_filter
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/run/#agents.run.RunConfig.handoff_input_filter"><code>RunConfig.handoff_input_filter</code></a> 都定义了过滤器，则对于该次特定任务转移，任务转移自身的 <a class="autorefs autorefs-internal" title="input_filter
+  " href="../../ref/run/#agents.run.RunConfig.handoff_input_filter"><code>RunConfig.handoff_input_filter</code></a> 均定义了过滤器，则对该项任务转移优先使用其自身的 <a class="autorefs autorefs-internal" title="input_filter
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/handoffs/#agents.handoffs.Handoff.input_filter"><code>input_filter</code></a> 优先。</p>
+  " href="../../ref/handoffs/#agents.handoffs.Handoff.input_filter"><code>input_filter</code></a>。</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>任务转移始终发生在单次运行之内。默认情况下，输入安全防护措施仅适用于第一个智能体。请设置 <code>RunConfig(run_handoff_input_guardrails=True)</code>，以便在每个目标智能体首次调用模型之前<a href="../guardrails/#input-guardrails-after-a-handoff">检查其输入</a>。输出安全防护措施仅适用于生成最终输出的智能体。如果需要围绕工作流中的每次自定义函数工具调用执行检查，请使用工具安全防护措施。</p>
+<p>任务转移在同一次运行内完成。起始智能体的输入安全防护措施会检查初始请求。如果在运行过程中添加输入，则由当前智能体的输入安全防护措施进行检查。设置 <code>RunConfig(run_handoff_input_guardrails=True)</code>，可以在每个接收方智能体首次调用模型之前<a href="../guardrails/#input-guardrails-after-a-handoff">检查其输入</a>。每个智能体的输出安全防护措施会检查该智能体拟给出的答案。使用工具安全防护措施检查每次自定义函数工具调用。</p>
 </div>
-<p>有一些常见模式（例如从历史记录中移除所有工具调用）已在 <a class="autorefs autorefs-internal" href="../../ref/extensions/handoff_filters/#agents.extensions.handoff_filters"><code>agents.extensions.handoff_filters</code></a> 中实现。</p>
+<p><a class="autorefs autorefs-internal" href="../../ref/extensions/handoff_filters/#agents.extensions.handoff_filters"><code>agents.extensions.handoff_filters</code></a> 已实现一些常用模式，例如从历史记录中移除所有工具调用。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">handoff</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.extensions</span><span class="w"> </span><span class="kn">import</span> <span class="n">handoff_filters</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>
@@ -2232,19 +2232,19 @@
 </span><span id="__span-3-9"><a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="p">)</span>
 </span></code></pre></div>
 <ol>
-<li>调用 <code>FAQ agent</code> 时，这将自动从历史记录中移除所有与工具相关的项。</li>
+<li>调用 <code>FAQ agent</code> 时，这会自动从历史记录中移除所有与工具相关的条目。</li>
 </ol>
-<p><code>remove_all_tools</code> 会移除结构化工具项。它不会隐去已复制到普通消息或嵌套历史摘要中的工具参数或结果。需要时，请使用自定义输入过滤器移除或隐去这些消息内容。</p>
-<p>如果模型在同一响应中调用函数并执行任务转移，<code>remove_all_tools</code> 可能会丢弃已完成的调用及其结果。如果运行随后暂停以等待批准，<code>RunState.from_json()</code> 可能无法恢复该调用及其结果。</p>
-<p>如果应用负责管理历史记录并且能够存储这两个项，请不要过滤任务转移，并保持关闭嵌套历史记录。对接收方智能体的每次请求（包括后续运行）使用 <a href="../running_agents/#call-model-input-filter"><code>call_model_input_filter</code></a>。省略具有匹配 <code>call_id</code> 的调用及结果，以及与该调用关联的所有推理项。已保存的运行、会话历史记录和流事件仍可能包含这些项。</p>
-<p>使用 <code>Runner.run_streamed</code> 时，运行器可以在 <code>remove_all_tools</code> 运行之前发出 <code>tool_called</code> 和 <code>handoff_requested</code>。过滤器会从 <code>new_items</code> 中移除输出项，因此可以看到这些调用，但看不到相应的 <code>tool_output</code> 和 <code>handoff_occured</code> 事件。要追踪当前活动的智能体，请读取 <code>agent_updated_stream_event</code> 上的 <code>new_agent</code>。</p>
+<p><code>remove_all_tools</code> 会移除结构化工具条目，但不会遮盖已复制到普通消息或嵌套历史记录摘要中的工具参数或结果。需要时，请使用自定义输入过滤器移除或遮盖这些消息中的相关内容。</p>
+<p>如果模型在同一响应中既调用函数又发起任务转移，<code>remove_all_tools</code> 可能会丢弃已完成的调用及其结果。如果运行随后暂停以等待审批，<code>RunState.from_json()</code> 可能无法恢复这些条目。</p>
+<p>如果应用自行管理历史记录且能够保存这两个条目，请不要为任务转移设置过滤器，并保持嵌套历史记录关闭。向接收方智能体发送每个请求时都使用 <a href="../running_agents/#call-model-input-filter"><code>call_model_input_filter</code></a>，后续运行中的请求也不例外。省略与 <code>call_id</code> 匹配的调用及其结果，以及与该调用关联的所有推理条目。保存的运行记录、会话历史记录和流式传输事件中仍可能包含这些条目。</p>
+<p>使用 <code>Runner.run_streamed</code> 时，运行器可能会在 <code>remove_all_tools</code> 执行之前发出 <code>tool_called</code> 和 <code>handoff_requested</code>。过滤器会从 <code>new_items</code> 中移除输出条目，因此你可能看到这些调用，却看不到对应的 <code>tool_output</code> 和 <code>handoff_occured</code> 事件。要追踪当前活跃的智能体，请读取 <code>agent_updated_stream_event</code> 上的 <code>new_agent</code>。</p>
 <h2 id="recommended-prompts">推荐提示词</h2>
-<p>为了确保LLM正确理解任务转移，建议在智能体中加入有关任务转移的信息。我们在 <a class="autorefs autorefs-internal" title="RECOMMENDED_PROMPT_PREFIX
+<p>为确保LLM正确理解任务转移，我们建议在智能体的提示词中加入有关任务转移的信息。可以使用 <a class="autorefs autorefs-internal" title="RECOMMENDED_PROMPT_PREFIX
 
 
   
       module-attribute
-  " href="../../ref/extensions/handoff_prompt/#agents.extensions.handoff_prompt.RECOMMENDED_PROMPT_PREFIX"><code>agents.extensions.handoff_prompt.RECOMMENDED_PROMPT_PREFIX</code></a> 中提供了建议的前缀，也可以调用 <a class="autorefs autorefs-internal" title="prompt_with_handoff_instructions" href="../../ref/extensions/handoff_prompt/#agents.extensions.handoff_prompt.prompt_with_handoff_instructions"><code>agents.extensions.handoff_prompt.prompt_with_handoff_instructions</code></a>，自动将推荐数据添加到提示词中。</p>
+  " href="../../ref/extensions/handoff_prompt/#agents.extensions.handoff_prompt.RECOMMENDED_PROMPT_PREFIX"><code>agents.extensions.handoff_prompt.RECOMMENDED_PROMPT_PREFIX</code></a> 中建议的前缀，也可以调用 <a class="autorefs autorefs-internal" title="prompt_with_handoff_instructions" href="../../ref/extensions/handoff_prompt/#agents.extensions.handoff_prompt.prompt_with_handoff_instructions"><code>agents.extensions.handoff_prompt.prompt_with_handoff_instructions</code></a>，自动将推荐内容添加到提示词中。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.extensions.handoff_prompt</span><span class="w"> </span><span class="kn">import</span> <span class="n">RECOMMENDED_PROMPT_PREFIX</span>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>

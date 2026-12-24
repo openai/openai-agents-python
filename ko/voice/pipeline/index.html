@@ -31,7 +31,7 @@
     
     
       
-        <title>파이프라인 및 워크플로 - OpenAI Agents SDK</title>
+        <title>파이프라인과 워크플로 - OpenAI Agents SDK</title>
       
     
     
@@ -123,7 +123,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              파이프라인 및 워크플로
+              파이프라인과 워크플로
             
           </span>
         </div>
@@ -848,7 +848,7 @@
   <span class="md-ellipsis">
     
   
-    파이프라인 및 워크플로
+    파이프라인과 워크플로
   
 
     
@@ -866,7 +866,7 @@
   <span class="md-ellipsis">
     
   
-    파이프라인 및 워크플로
+    파이프라인과 워크플로
   
 
     
@@ -2041,8 +2041,8 @@
   
 
 
-<h1 id="_1">파이프라인 및 워크플로</h1>
-<p><a class="autorefs autorefs-internal" title="VoicePipeline" href="../../../ref/voice/pipeline/#agents.voice.pipeline.VoicePipeline"><code>VoicePipeline</code></a>은 에이전트 워크플로를 손쉽게 음성 앱으로 만들 수 있는 클래스입니다. 실행할 워크플로를 넘기면 파이프라인이 입력 오디오를 텍스트로 변환하고, 오디오가 끝나는 시점을 감지해 적절한 때에 워크플로를 호출한 다음, 워크플로 출력을 다시 오디오로 변환합니다.</p>
+<h1 id="_1">파이프라인과 워크플로</h1>
+<p><a class="autorefs autorefs-internal" title="VoicePipeline" href="../../../ref/voice/pipeline/#agents.voice.pipeline.VoicePipeline"><code>VoicePipeline</code></a>은 에이전트 워크플로를 손쉽게 음성 앱으로 만들 수 있게 해 주는 클래스입니다. 실행할 워크플로를 전달하면 파이프라인이 입력 오디오를 전사하고, 오디오가 끝나는 시점을 감지하고, 적절한 시점에 워크플로를 호출한 다음, 워크플로의 출력을 다시 오디오로 변환합니다.</p>
 <pre class="mermaid"><code>graph LR
     %% Input
     A["🎤 Audio Input"]
@@ -2067,24 +2067,24 @@
     classDef highlight fill:#ffcc66,stroke:#333,stroke-width:1px,font-weight:700;
 </code></pre>
 <h2 id="configuring-a-pipeline">파이프라인 구성</h2>
-<p>파이프라인을 만들 때 다음 항목을 설정할 수 있습니다:</p>
+<p>파이프라인을 만들 때는 다음 항목을 설정할 수 있습니다.</p>
 <ol>
-<li>새 오디오가 텍스트로 변환될 때마다 실행되는 코드인 <a class="autorefs autorefs-internal" title="VoiceWorkflowBase" href="../../../ref/voice/workflow/#agents.voice.workflow.VoiceWorkflowBase"><code>workflow</code></a></li>
+<li>새 오디오가 전사될 때마다 실행되는 코드인 <a class="autorefs autorefs-internal" title="VoiceWorkflowBase" href="../../../ref/voice/workflow/#agents.voice.workflow.VoiceWorkflowBase"><code>workflow</code></a></li>
 <li>사용할 <a class="autorefs autorefs-internal" title="STTModel" href="../../../ref/voice/model/#agents.voice.model.STTModel"><code>speech-to-text</code></a> 및 <a class="autorefs autorefs-internal" title="TTSModel" href="../../../ref/voice/model/#agents.voice.model.TTSModel"><code>text-to-speech</code></a> 모델</li>
 <li>다음과 같은 항목을 구성할 수 있는 <a class="autorefs autorefs-internal" title="VoicePipelineConfig
 
 
   
       dataclass
-  " href="../../../ref/voice/pipeline_config/#agents.voice.pipeline_config.VoicePipelineConfig"><code>config</code></a>:<ul>
-<li>모델 이름을 모델에 매핑할 수 있는 모델 제공자</li>
+  " href="../../../ref/voice/pipeline_config/#agents.voice.pipeline_config.VoicePipelineConfig"><code>config</code></a><ul>
+<li>모델 이름을 모델에 매핑할 수 있는 모델 공급자</li>
 <li>트레이싱 비활성화 여부, 오디오 파일 업로드 여부, 워크플로 이름, 트레이스 ID 등의 트레이싱 설정</li>
 <li>프롬프트, 언어, 사용할 데이터 타입 등의 TTS 및 STT 모델 설정</li>
 </ul>
 </li>
 </ol>
 <h3 id="pass-application-context-to-a-single-agent-workflow">단일 에이전트 워크플로에 애플리케이션 컨텍스트 전달</h3>
-<p>음성 에이전트, 해당 도구 또는 수명 주기 훅에서 애플리케이션 상태나 종속성이 필요하면 <code>context</code>를 <a class="autorefs autorefs-internal" title="SingleAgentVoiceWorkflow" href="../../../ref/voice/workflow/#agents.voice.workflow.SingleAgentVoiceWorkflow"><code>SingleAgentVoiceWorkflow</code></a>에 전달합니다:</p>
+<p>음성 에이전트나 해당 에이전트의 도구 또는 수명 주기 훅에 애플리케이션 상태나 종속성이 필요한 경우, <a class="autorefs autorefs-internal" title="SingleAgentVoiceWorkflow" href="../../../ref/voice/workflow/#agents.voice.workflow.SingleAgentVoiceWorkflow"><code>SingleAgentVoiceWorkflow</code></a>에 <code>context</code>를 전달합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
@@ -2103,16 +2103,16 @@
 </span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="p">)</span>
 </span><span id="__span-0-17"><a id="__codelineno-0-17" name="__codelineno-0-17" href="#__codelineno-0-17"></a><span class="n">pipeline</span> <span class="o">=</span> <span class="n">VoicePipeline</span><span class="p">(</span><span class="n">workflow</span><span class="o">=</span><span class="n">workflow</span><span class="p">)</span>
 </span></code></pre></div>
-<p>워크플로는 이후 음성 인식 턴을 포함해 자신이 시작하는 모든 에이전트 실행에 동일한 컨텍스트 객체를 전달합니다. 도구와 수명 주기 훅은 <a class="autorefs autorefs-internal" title="context
+<p>워크플로는 이후의 전사 턴을 포함해 자신이 시작하는 모든 에이전트 실행에 동일한 컨텍스트 객체를 전달합니다. 도구와 수명 주기 훅은 <a class="autorefs autorefs-internal" title="context
 
 
   
       instance-attribute
-  " href="../../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a>를 통해 이 객체를 받습니다. 컨텍스트는 애플리케이션 내부에만 유지되며 모델로 전송되지 않습니다. 타입 지정 및 수명 주기에 관한 지침은 <a href="../../context/">컨텍스트 관리</a>를 참고하세요.</p>
+  " href="../../../ref/run_context/#agents.run_context.RunContextWrapper.context"><code>RunContextWrapper.context</code></a>를 통해 이 객체를 받습니다. 컨텍스트는 애플리케이션 내부에만 유지되며 모델로 전송되지 않습니다. 타입 지정과 수명 주기에 관한 지침은 <a href="../../context/">컨텍스트 관리</a>를 참조하세요.</p>
 <h3 id="speak-a-direct-tool-answer">도구 응답의 직접 음성 출력</h3>
-<p><a class="autorefs autorefs-internal" title="SingleAgentVoiceWorkflow" href="../../../ref/voice/workflow/#agents.voice.workflow.SingleAgentVoiceWorkflow"><code>SingleAgentVoiceWorkflow</code></a>는 모델이 스트리밍한 텍스트를 음성 모델에 전달합니다. <code>tool_use_behavior="stop_on_first_tool"</code>로 인해 도구 결과만 반환된 채 실행이 끝나면 워크플로는 음성을 출력하지 않습니다. 모델이 답변을 작성하도록 하려면 기본값인 <code>"run_llm_again"</code>을 유지하세요.</p>
-<p>두 번째 모델 호출을 건너뛰려면 <a class="autorefs autorefs-internal" title="VoiceWorkflowBase" href="../../../ref/voice/workflow/#agents.voice.workflow.VoiceWorkflowBase"><code>VoiceWorkflowBase</code></a>를 구현하고 사용자에게 들려줄 텍스트를 yield하세요. 도구 결과에는 내부 정보가 포함될 수 있으므로 어떤 결과를 읽어 줄지 선별하세요.</p>
-<p>이 워크플로는 헬프 데스크 운영 시간에 관한 질문에 답합니다. 실행이 끝날 때까지 기다린 후 대화 기록을 저장하고 운영 시간만 읽어 줍니다.</p>
+<p><a class="autorefs autorefs-internal" title="SingleAgentVoiceWorkflow" href="../../../ref/voice/workflow/#agents.voice.workflow.SingleAgentVoiceWorkflow"><code>SingleAgentVoiceWorkflow</code></a>는 모델이 스트리밍하는 텍스트를 음성 모델로 보냅니다. <code>tool_use_behavior="stop_on_first_tool"</code>에 의해 도구 결과만 남기고 실행이 종료되면 워크플로는 음성을 출력하지 않습니다. 모델이 답변을 작성하게 하려면 기본값인 <code>"run_llm_again"</code>을 유지하세요.</p>
+<p>두 번째 모델 호출을 건너뛰려면 <a class="autorefs autorefs-internal" title="VoiceWorkflowBase" href="../../../ref/voice/workflow/#agents.voice.workflow.VoiceWorkflowBase"><code>VoiceWorkflowBase</code></a>를 구현하고 사용자에게 들려줄 텍스트를 생성하도록 합니다. 도구 결과에는 내부 정보가 포함될 수 있으므로 어떤 결과를 읽어 줄지 선별하세요.</p>
+<p>이 워크플로는 헬프 데스크 운영 시간에 관한 질문에 답합니다. 실행이 끝날 때까지 기다린 뒤 대화 기록을 저장하고 운영 시간만 읽어 줍니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">AsyncIterator</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">ModelSettings</span><span class="p">,</span> <span class="n">Runner</span>
@@ -2149,9 +2149,9 @@
 </span><span id="__span-1-34"><a id="__codelineno-1-34" name="__codelineno-1-34" href="#__codelineno-1-34"></a><span class="n">pipeline</span> <span class="o">=</span> <span class="n">VoicePipeline</span><span class="p">(</span><span class="n">workflow</span><span class="o">=</span><span class="n">HoursWorkflow</span><span class="p">())</span>
 </span></code></pre></div>
 <h3 id="configure-openai-speech-models">OpenAI 음성 모델 구성</h3>
-<p><code>openai-agents</code> 버전 <code>0.28.0</code>부터 <code>VoicePipeline</code>의 기본 OpenAI 제공자는 텍스트 음성 변환에 <code>gpt-realtime-2.1-mini</code>를 사용합니다. Realtime API를 사용하려면 <code>tts_model</code>을 생략하거나 <code>"gpt-realtime-2.1-mini"</code>로 설정하세요. 제공자는 텍스트 구간마다 Realtime 연결을 엽니다. 실제로 발화되는 내용은 입력 텍스트와 다를 수 있습니다. 입력과 정확히 같은 문구를 발화해야 하는 애플리케이션이라면 이 요구 사항을 충족하는 사용자 정의 <a class="autorefs autorefs-internal" title="TTSModel" href="../../../ref/voice/model/#agents.voice.model.TTSModel"><code>TTSModel</code></a>을 전달하세요.</p>
-<p>이전 버전을 사용하거나 <code>tts_model="gpt-4o-mini-tts"</code>를 명시적으로 설정한 경우 <a href="https://developers.openai.com/api/docs/deprecations">2027년 1월 6일 서비스 종료</a> 전에 <code>0.28.0</code> 이상으로 업그레이드하고 기존 모델 재정의 설정을 제거하세요. 기본 제공자는 <code>gpt-realtime-2.1-mini</code>을 제외한 모든 모델 이름에 Speech API를 사용합니다.</p>
-<p>기본 OpenAI 음성 모델을 구성하려면 <a class="autorefs autorefs-internal" title="STTModelSettings
+<p><code>openai-agents</code>의 <code>0.28.0</code> 버전부터 <code>VoicePipeline</code>의 기본 OpenAI 공급자는 텍스트 음성 변환에 <code>gpt-realtime-2.1-mini</code>를 사용합니다. Realtime API를 사용하려면 <code>tts_model</code>을 생략하거나 <code>"gpt-realtime-2.1-mini"</code>로 설정하세요. 공급자는 텍스트 세그먼트마다 Realtime 연결을 엽니다. 실제로 발화되는 내용은 입력 텍스트와 다를 수 있습니다. 애플리케이션에서 문구가 정확히 일치해야 한다면 해당 요구 사항을 충족하는 커스텀 <a class="autorefs autorefs-internal" title="TTSModel" href="../../../ref/voice/model/#agents.voice.model.TTSModel"><code>TTSModel</code></a>을 전달하세요.</p>
+<p>이전 버전을 사용하거나 <code>tts_model="gpt-4o-mini-tts"</code>를 명시적으로 설정한 경우, <a href="https://developers.openai.com/api/docs/deprecations">2027년 1월 6일 서비스 종료</a> 전에 <code>0.28.0</code> 이상으로 업그레이드하고 기존 모델 재정의 설정을 제거하세요. 기본 제공 공급자는 <code>gpt-realtime-2.1-mini</code>을 제외한 모든 모델 이름에 Speech API를 사용합니다.</p>
+<p>기본 OpenAI 음성 모델을 구성하려면 <code>VoicePipelineConfig</code>를 통해 <a class="autorefs autorefs-internal" title="STTModelSettings
 
 
   
@@ -2161,7 +2161,7 @@
 
   
       dataclass
-  " href="../../../ref/voice/model/#agents.voice.model.TTSModelSettings"><code>TTSModelSettings</code></a>를 <code>VoicePipelineConfig</code>를 통해 전달하세요:</p>
+  " href="../../../ref/voice/model/#agents.voice.model.TTSModelSettings"><code>TTSModelSettings</code></a>를 전달하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.voice</span><span class="w"> </span><span class="kn">import</span> <span class="n">STTModelSettings</span><span class="p">,</span> <span class="n">TTSModelSettings</span><span class="p">,</span> <span class="n">VoicePipeline</span><span class="p">,</span> <span class="n">VoicePipelineConfig</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">config</span> <span class="o">=</span> <span class="n">VoicePipelineConfig</span><span class="p">(</span>
@@ -2175,8 +2175,8 @@
 </span><span id="__span-2-11"><a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="p">)</span>
 </span><span id="__span-2-12"><a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="n">pipeline</span> <span class="o">=</span> <span class="n">VoicePipeline</span><span class="p">(</span><span class="n">workflow</span><span class="o">=</span><span class="n">workflow</span><span class="p">,</span> <span class="n">config</span><span class="o">=</span><span class="n">config</span><span class="p">)</span>
 </span></code></pre></div>
-<p>전체 오디오를 한 번에 입력하면 <code>STTModelSettings.language</code>와 <code>prompt</code>이 음성 인식 요청에 전달됩니다. <a class="autorefs autorefs-internal" title="StreamedAudioInput" href="../../../ref/voice/input/#agents.voice.input.StreamedAudioInput"><code>StreamedAudioInput</code></a>을 사용하는 경우에는 WebSocket 세션을 구성할 때 <code>language</code>, <code>prompt</code>와 스트리밍 전용 설정인 <code>languages</code> 및 <code>keywords</code>도 OpenAI 음성 인식 세션에 전달됩니다. <code>gpt-transcribe</code>와 <code>gpt-live-transcribe</code>은 예상 입력 언어 목록인 <code>languages</code>와 오디오에 나올 수 있는 용어를 그대로 나열한 목록인 <code>keywords</code>를 사용합니다. <code>languages</code>이 설정되어 있으면 <code>language</code>보다 우선합니다. 그렇지 않으면 두 모델에는 SDK의 단일 <code>language</code> 값이 요소 하나로 이루어진 <code>languages</code> 목록으로 전달됩니다. 다른 음성 인식 모델에는 계속 단일 <code>language</code> 필드가 전달됩니다. API가 지원하는 언어 코드를 사용하고, <code>prompt</code>에는 음성 인식 작업을 다시 설명하는 대신 녹음 내용이나 녹음 환경을 설명하세요. 키워드는 음성 인식을 위한 힌트이며 출력에 반드시 포함되지는 않습니다. OpenAI의 <a href="https://developers.openai.com/api/docs/guides/transcription#improve-transcription-quality">음성 인식 컨텍스트 가이드</a>를 참고하세요.</p>
-<p>스트리밍 음성 인식 중에 예상 입력 언어 간에 전환할 수 있도록 하려면 스트리밍 전용 필드를 명시적으로 설정하세요:</p>
+<p>전체 오디오를 한 번에 입력하는 경우 <code>STTModelSettings.language</code> 및 <code>prompt</code>이 전사 요청에 전달됩니다. <a class="autorefs autorefs-internal" title="StreamedAudioInput" href="../../../ref/voice/input/#agents.voice.input.StreamedAudioInput"><code>StreamedAudioInput</code></a>의 경우 WebSocket 세션을 구성할 때 OpenAI 전사 세션에 <code>language</code>, <code>prompt</code>와 스트리밍 전용 설정인 <code>languages</code> 및 <code>keywords</code>도 전달됩니다. <code>gpt-transcribe</code> 및 <code>gpt-live-transcribe</code>은 입력에 나올 것으로 예상되는 언어 목록인 <code>languages</code>와 오디오에 나올 수 있는 용어를 그대로 나열한 목록인 <code>keywords</code>를 사용합니다. <code>languages</code>이 설정되어 있으면 <code>language</code>보다 우선합니다. 그렇지 않으면 이 두 모델에는 SDK의 단일 <code>language</code> 값이 원소 하나짜리 <code>languages</code> 목록으로 전달됩니다. 다른 전사 모델에는 계속해서 단일 값을 받는 <code>language</code> 필드가 전달됩니다. API가 지원하는 언어 코드를 사용하고, <code>prompt</code>에는 전사 작업을 다시 설명하는 대신 녹음 내용이나 녹음 환경을 설명하세요. 키워드는 전사를 위한 힌트이며 출력에 반드시 포함되지는 않습니다. OpenAI <a href="https://developers.openai.com/api/docs/guides/transcription#improve-transcription-quality">전사 컨텍스트 가이드</a>를 참조하세요.</p>
+<p>예상 입력 언어가 전사 도중 바뀔 수 있는 스트리밍 전사에서는 스트리밍 전용 필드를 명시적으로 구성하세요.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="n">config</span> <span class="o">=</span> <span class="n">VoicePipelineConfig</span><span class="p">(</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>    <span class="n">stt_settings</span><span class="o">=</span><span class="n">STTModelSettings</span><span class="p">(</span>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>        <span class="n">languages</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;en&quot;</span><span class="p">,</span> <span class="s2">&quot;es&quot;</span><span class="p">],</span>
@@ -2185,65 +2185,66 @@
 </span><span id="__span-3-6"><a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>    <span class="p">),</span>
 </span><span id="__span-3-7"><a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="p">)</span>
 </span></code></pre></div>
-<p><code>TTSModelSettings.dtype</code>는 네이티브 바이트 순서의 <code>int16</code> 또는 <code>float32</code>로 해석되는 NumPy dtype 표기를 허용합니다. 여기에는 <code>np.int16</code>, <code>np.float32</code>, <code>"int16"</code>, <code>"float32"</code> 및 <code>"f4"</code>와 같은 별칭이 포함됩니다. 다른 dtype이나 네이티브가 아닌 바이트 순서를 사용하면 파이프라인이 스트리밍 TTS 오디오를 변환할 때 <a class="autorefs autorefs-internal" title="UserError" href="../../../ref/exceptions/#agents.exceptions.UserError"><code>UserError</code></a>가 발생합니다.</p>
-<p>기본 Realtime 모델에는 <code>ash</code>(기본값), <code>marin</code>, <code>cedar</code>과 같은 음성을 사용하세요. <code>TTSModelSettings.speed</code>를 설정하는 경우 <code>0.25</code>부터 <code>1.5</code>까지의 범위에서 값을 선택하세요. 제공자는 이 모델에서 <code>fable</code>, <code>onyx</code>, <code>nova</code>를 허용하지 않습니다. 모델별로 사용할 수 있는 음성은 <a href="https://developers.openai.com/api/docs/guides/text-to-speech#voice-options">음성 옵션</a>을 참고하세요. OpenAI 사용자 지정 음성에 대한 액세스 권한이 있는 조직은 대신 사용자 지정 음성 ID를 전달할 수 있습니다:</p>
+<p><code>TTSModelSettings.dtype</code>는 네이티브 바이트 순서의 <code>int16</code> 또는 <code>float32</code>로 해석되는 NumPy dtype 표기를 허용합니다. 여기에는 <code>np.int16</code>, <code>np.float32</code>, <code>"int16"</code>, <code>"float32"</code>과 <code>"f4"</code> 같은 별칭이 포함됩니다. 다른 dtype이나 네이티브가 아닌 바이트 순서를 사용하면 파이프라인이 스트리밍 TTS 오디오를 변환할 때 <a class="autorefs autorefs-internal" title="UserError" href="../../../ref/exceptions/#agents.exceptions.UserError"><code>UserError</code></a>가 발생합니다.</p>
+<p>기본 Realtime 모델에는 <code>ash</code>(기본값), <code>marin</code>, <code>cedar</code>과 같은 음성을 사용하세요. <code>TTSModelSettings.speed</code>를 설정하는 경우 <code>0.25</code>부터 <code>1.5</code>까지의 범위에서 값을 선택하세요. 이 모델을 사용할 때 공급자는 <code>fable</code>, <code>onyx</code>, <code>nova</code>를 허용하지 않습니다. 모델별로 사용할 수 있는 음성은 <a href="https://developers.openai.com/api/docs/guides/text-to-speech#voice-options">음성 옵션</a>을 참조하세요. OpenAI 커스텀 음성에 액세스할 수 있는 조직은 대신 커스텀 음성 ID를 전달할 수 있습니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">config</span> <span class="o">=</span> <span class="n">VoicePipelineConfig</span><span class="p">(</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="n">tts_settings</span><span class="o">=</span><span class="n">TTSModelSettings</span><span class="p">(</span>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>        <span class="n">voice</span><span class="o">=</span><span class="p">{</span><span class="s2">&quot;id&quot;</span><span class="p">:</span> <span class="s2">&quot;voice_123abc&quot;</span><span class="p">},</span>
 </span><span id="__span-4-4"><a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>    <span class="p">),</span>
 </span><span id="__span-4-5"><a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>사용자 지정 음성은 자격 요건을 충족하는 고객만 이용할 수 있으며, 사용하기 전에 OpenAI API를 통해 생성해야 합니다. 액세스 권한, 동의 및 생성 요건은 OpenAI <a href="https://developers.openai.com/api/docs/guides/text-to-speech#custom-voices">사용자 지정 음성 가이드</a>를 참고하세요.</p>
-<p><a class="autorefs autorefs-internal" title="OpenAIVoiceModelProvider" href="../../../ref/voice/models/openai_model_provider/#agents.voice.models.openai_model_provider.OpenAIVoiceModelProvider"><code>OpenAIVoiceModelProvider</code></a>는 비스트리밍 음성 인식 요청, TTS 요청 및 스트리밍 STT 연결에 설정된 <code>AsyncOpenAI</code> 클라이언트를 사용합니다. 스트리밍 STT용 WebSocket 연결은 엔드포인트, 인증 정보, 기본 헤더 및 기본 쿼리 매개변수를 해당 클라이언트에서 가져옵니다. 제공자 소유권 및 우선순위 규칙은 <a href="../../config/#api-keys-and-clients">API 키 및 클라이언트</a>를 참고하세요.</p>
+<p>커스텀 음성은 자격을 갖춘 고객만 사용할 수 있으며, 사용하기 전에 OpenAI API를 통해 생성해야 합니다. 액세스, 동의 및 생성 요건은 OpenAI <a href="https://developers.openai.com/api/docs/guides/text-to-speech#custom-voices">커스텀 음성 가이드</a>를 참조하세요.</p>
+<p><a class="autorefs autorefs-internal" title="OpenAIVoiceModelProvider" href="../../../ref/voice/models/openai_model_provider/#agents.voice.models.openai_model_provider.OpenAIVoiceModelProvider"><code>OpenAIVoiceModelProvider</code></a>는 스트리밍하지 않는 전사 요청, TTS 요청, 스트리밍 STT 연결에 구성된 <code>AsyncOpenAI</code> 클라이언트를 사용합니다. 스트리밍 STT의 WebSocket 연결은 해당 클라이언트에서 엔드포인트, 인증 정보, 기본 헤더, 기본 쿼리 매개변수를 가져옵니다. 공급자의 소유권 및 우선순위 규칙은 <a href="../../config/#api-keys-and-clients">API 키와 클라이언트</a>를 참조하세요.</p>
 <h2 id="running-a-pipeline">파이프라인 실행</h2>
 <p><a class="autorefs autorefs-internal" title="run
 
 
   
       async
-  " href="../../../ref/voice/pipeline/#agents.voice.pipeline.VoicePipeline.run"><code>run()</code></a> 메서드로 파이프라인을 실행할 수 있으며, 오디오 입력은 두 가지 형식으로 전달할 수 있습니다:</p>
+  " href="../../../ref/voice/pipeline/#agents.voice.pipeline.VoicePipeline.run"><code>run()</code></a> 메서드로 파이프라인을 실행할 수 있으며, 오디오 입력은 다음 두 가지 형태로 전달할 수 있습니다.</p>
 <ol>
 <li><a class="autorefs autorefs-internal" title="AudioInput
 
 
   
       dataclass
-  " href="../../../ref/voice/input/#agents.voice.input.AudioInput"><code>AudioInput</code></a>은 전체 오디오 입력이 이미 준비되어 있고 그에 대한 결과만 필요할 때 사용합니다. 사전 녹음된 오디오나 발화 종료 시점이 명확한 푸시 투 토크 앱처럼 화자가 말을 마친 시점을 감지할 필요가 없는 경우에 유용합니다.</li>
-<li><a class="autorefs autorefs-internal" title="StreamedAudioInput" href="../../../ref/voice/input/#agents.voice.input.StreamedAudioInput"><code>StreamedAudioInput</code></a>은 사용자가 말을 마친 시점을 감지해야 할 수 있는 경우에 사용합니다. 오디오 청크가 감지될 때마다 전달할 수 있으며, 음성 파이프라인은 '활동 감지'라는 절차를 통해 적절한 시점에 에이전트 워크플로를 자동으로 실행합니다.</li>
+  " href="../../../ref/voice/input/#agents.voice.input.AudioInput"><code>AudioInput</code></a>은 전체 오디오 입력이 준비되어 있고 그에 대한 결과만 생성하면 될 때 사용합니다. 사전 녹음된 오디오나 발화가 끝나는 시점이 명확한 푸시 투 토크 앱처럼 화자가 말을 마쳤는지 감지할 필요가 없는 경우에 유용합니다.</li>
+<li><a class="autorefs autorefs-internal" title="StreamedAudioInput" href="../../../ref/voice/input/#agents.voice.input.StreamedAudioInput"><code>StreamedAudioInput</code></a>은 사용자가 말을 마친 시점을 감지해야 할 수 있는 경우에 사용합니다. 오디오 청크가 감지될 때마다 전달할 수 있으며, 음성 파이프라인은 '활동 감지'라는 과정을 통해 적절한 시점에 에이전트 워크플로를 자동으로 실행합니다.</li>
 </ol>
 <h2 id="results">결과</h2>
-<p>음성 파이프라인 실행 결과는 <a class="autorefs autorefs-internal" title="StreamedAudioResult" href="../../../ref/voice/result/#agents.voice.result.StreamedAudioResult"><code>StreamedAudioResult</code></a>입니다. 이 객체를 통해 이벤트가 발생하는 즉시 스트리밍으로 받을 수 있습니다. <a class="autorefs autorefs-internal" title="VoiceStreamEvent
+<p>음성 파이프라인을 실행하면 <a class="autorefs autorefs-internal" title="StreamedAudioResult" href="../../../ref/voice/result/#agents.voice.result.StreamedAudioResult"><code>StreamedAudioResult</code></a>가 반환됩니다. 이 객체를 사용하면 이벤트가 발생하는 즉시 스트리밍으로 받을 수 있습니다. <a class="autorefs autorefs-internal" title="VoiceStreamEvent
 
 
   
       module-attribute
-  " href="../../../ref/voice/events/#agents.voice.events.VoiceStreamEvent"><code>VoiceStreamEvent</code></a>에는 다음과 같은 유형이 있습니다:</p>
+  " href="../../../ref/voice/events/#agents.voice.events.VoiceStreamEvent"><code>VoiceStreamEvent</code></a>에는 다음과 같은 유형이 있습니다.</p>
 <ol>
 <li><a class="autorefs autorefs-internal" title="VoiceStreamEventAudio
 
 
   
       dataclass
-  " href="../../../ref/voice/events/#agents.voice.events.VoiceStreamEventAudio"><code>VoiceStreamEventAudio</code></a>: 오디오 청크를 포함하는 이벤트</li>
+  " href="../../../ref/voice/events/#agents.voice.events.VoiceStreamEventAudio"><code>VoiceStreamEventAudio</code></a>: 오디오 청크를 포함합니다.</li>
 <li><a class="autorefs autorefs-internal" title="VoiceStreamEventLifecycle
 
 
   
       dataclass
-  " href="../../../ref/voice/events/#agents.voice.events.VoiceStreamEventLifecycle"><code>VoiceStreamEventLifecycle</code></a>: 턴 시작이나 종료와 같은 수명 주기 이벤트를 알리는 이벤트</li>
+  " href="../../../ref/voice/events/#agents.voice.events.VoiceStreamEventLifecycle"><code>VoiceStreamEventLifecycle</code></a>: 턴의 시작이나 종료와 같은 수명 주기 이벤트를 알립니다.</li>
 <li><a class="autorefs autorefs-internal" title="VoiceStreamEventError
 
 
   
       dataclass
-  " href="../../../ref/voice/events/#agents.voice.events.VoiceStreamEventError"><code>VoiceStreamEventError</code></a>: 오류 이벤트</li>
+  " href="../../../ref/voice/events/#agents.voice.events.VoiceStreamEventError"><code>VoiceStreamEventError</code></a>: 오류 이벤트입니다.</li>
 </ol>
-<p>파이프라인 실행을 중단시키는 오류는 애플리케이션이 <a class="autorefs autorefs-internal" title="stream
+<p>모델이 체크포인트에서 일시 중지되면 <code>SingleAgentVoiceWorkflow</code>에서 <code>UserError</code>이 발생합니다. 사용자가 이미 응답의 일부를 들었을 수도 있습니다. <a href="../../running_agents/#resume-in-another-process">실행을 저장하고 재개</a>하려면 커스텀 <a class="autorefs autorefs-internal" title="VoiceWorkflowBase" href="../../../ref/voice/workflow/#agents.voice.workflow.VoiceWorkflowBase"><code>VoiceWorkflowBase</code></a>를 구현하세요.</p>
+<p>파이프라인 실행을 종료시키는 오류는 애플리케이션이 <a class="autorefs autorefs-internal" title="stream
 
 
   
       async
-  " href="../../../ref/voice/result/#agents.voice.result.StreamedAudioResult.stream"><code>StreamedAudioResult.stream()</code></a>을 소비하는 동안 발생합니다. 실행 자체는 정상적으로 끝났지만 STT 음성 인식 세션을 닫는 데 실패하면, 스트림은 무기한 대기하는 대신 세션 종료 오류를 발생시킵니다. 턴이 이미 실패한 상태에서 음성 인식 세션을 닫는 작업도 실패하면, 스트림은 턴에서 처음 발생한 오류를 주 오류로 유지합니다.</p>
+  " href="../../../ref/voice/result/#agents.voice.result.StreamedAudioResult.stream"><code>StreamedAudioResult.stream()</code></a>을 소비하는 동안 발생합니다. 그 외에는 실행이 정상적으로 끝났지만 음성 텍스트 변환 세션을 닫는 데 실패하면, 스트림은 무기한 대기하지 않고 세션을 닫을 때 발생한 오류를 발생시킵니다. 턴이 이미 실패한 상태에서 전사 세션을 닫는 작업도 실패하면, 스트림은 턴에서 발생한 원래 오류를 기본 오류로 유지합니다.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">pipeline</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="nb">input</span><span class="p">)</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="k">async</span> <span class="k">for</span> <span class="n">event</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">stream</span><span class="p">():</span>
@@ -2259,12 +2260,12 @@
 </span></code></pre></div>
 <h2 id="best-practices">모범 사례</h2>
 <h3 id="interruptions">인터럽션(중단 처리)</h3>
-<p>현재 Agents SDK는 <a class="autorefs autorefs-internal" title="StreamedAudioInput" href="../../../ref/voice/input/#agents.voice.input.StreamedAudioInput"><code>StreamedAudioInput</code></a>에 대한 인터럽션 처리 기능을 기본으로 제공하지 않습니다. 대신 턴이 감지될 때마다 워크플로가 별도로 실행됩니다. 애플리케이션에서 인터럽션을 처리하려면 <a class="autorefs autorefs-internal" title="VoiceStreamEventLifecycle
+<p>현재 Agents SDK는 <a class="autorefs autorefs-internal" title="StreamedAudioInput" href="../../../ref/voice/input/#agents.voice.input.StreamedAudioInput"><code>StreamedAudioInput</code></a>에 대한 내장 인터럽션 처리 기능을 제공하지 않습니다. 대신 턴이 감지될 때마다 워크플로가 별도로 실행됩니다. 애플리케이션에서 인터럽션을 처리하려면 <a class="autorefs autorefs-internal" title="VoiceStreamEventLifecycle
 
 
   
       dataclass
-  " href="../../../ref/voice/events/#agents.voice.events.VoiceStreamEventLifecycle"><code>VoiceStreamEventLifecycle</code></a> 이벤트를 수신하면 됩니다. <code>turn_started</code>은 새 턴의 오디오가 텍스트로 변환되었고 처리가 시작됨을 나타냅니다. <code>turn_ended</code>는 해당 턴의 모든 오디오가 전달된 후 발생합니다. 이 이벤트를 활용해 모델이 턴을 시작할 때 화자의 마이크를 음소거하고, 애플리케이션이 해당 턴의 오디오를 모두 재생한 후 음소거를 해제할 수 있습니다.</p>
+  " href="../../../ref/voice/events/#agents.voice.events.VoiceStreamEventLifecycle"><code>VoiceStreamEventLifecycle</code></a> 이벤트를 수신하면 됩니다. <code>turn_started</code>은 새 턴의 전사가 완료되어 처리가 시작됨을 나타냅니다. <code>turn_ended</code>은 해당 턴의 오디오가 모두 전달된 후에 발생합니다. 이러한 이벤트를 활용해 모델이 턴을 시작할 때 화자의 마이크를 음소거하고, 애플리케이션이 해당 턴의 오디오를 모두 재생한 뒤 음소거를 해제할 수 있습니다.</p>
 
 
 

@@ -1775,7 +1775,7 @@
 
 
 <h1 id="repl">REPL ユーティリティ</h1>
-<p>SDK は、ターミナルでエージェントの動作をすばやく対話形式でテストするための <code>run_demo_loop</code> を提供します。</p>
+<p>SDK には、ターミナルからエージェントの動作を手軽に対話形式でテストできる <code>run_demo_loop</code> が用意されています。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-0-1"><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">asyncio</span>
 </span><span id="__span-0-2"><a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">run_demo_loop</span>
 </span><span id="__span-0-3"><a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
@@ -1788,8 +1788,9 @@
 </span><span id="__span-0-10"><a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a><span class="k">if</span> <span class="vm">__name__</span> <span class="o">==</span> <span class="s2">&quot;__main__&quot;</span><span class="p">:</span>
 </span><span id="__span-0-11"><a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a>    <span class="n">asyncio</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">main</span><span class="p">())</span>
 </span></code></pre></div>
-<p><code>run_demo_loop</code> はループ内でユーザー入力を求め、ターン間の会話履歴を保持します。デフォルトでは、モデルの出力を生成と同時にストリーミングします。上記の例を実行すると、run_demo_loop が対話型のチャットセッションを開始します。継続的に入力を求め、ターン間の会話履歴全体を記憶し（そのため、エージェントはこれまでに話し合った内容を把握できます）、生成されるエージェントの応答をリアルタイムで自動的にストリーミングします。</p>
-<p>このチャットセッションを終了するには、<code>quit</code> または <code>exit</code> と入力して Enter キーを押すか、<code>Ctrl-D</code> キーボードショートカットを使用します。</p>
+<p><code>run_demo_loop</code> は、ターンをまたいで会話履歴を保持しながら、ユーザーに繰り返し入力を求めます。デフォルトでは、モデルの出力を生成されるそばからストリーミングします。上の例を実行すると、run_demo_loop が対話型のチャットセッションを開始します。このセッションでは、繰り返し入力を求め、ターンをまたいで会話履歴全体を保持することで、エージェントがそれまでのやり取りを把握できるようにします。また、エージェントの応答を生成されるそばからリアルタイムで自動的にストリーミングします。</p>
+<p>チャットセッションを終了するには、<code>quit</code> または <code>exit</code> と入力して Enter キーを押すか、キーボードショートカット <code>Ctrl-D</code> を使用します。</p>
+<p>このデモはモデルのチェックポイントで停止し、実行内容は保存しません。<a href="../running_agents/#resume-in-another-process">推論の期限に達した後に再開</a>するには、<code>Runner</code> を直接使用します。</p>
 
 
 

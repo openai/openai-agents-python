@@ -476,7 +476,7 @@
   <a href="#choose-the-next-guide" class="md-nav__link">
     <span class="md-ellipsis">
       
-        次に参照するガイド
+        目的別のガイド
       
     </span>
   </a>
@@ -585,6 +585,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="ライフサイクルイベント（フック）">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#count-function-executions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        関数の実行回数の計測
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1915,7 +1932,7 @@
   <a href="#choose-the-next-guide" class="md-nav__link">
     <span class="md-ellipsis">
       
-        次に参照するガイド
+        目的別のガイド
       
     </span>
   </a>
@@ -2024,6 +2041,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="ライフサイクルイベント（フック）">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#count-function-executions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        関数の実行回数の計測
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -2140,16 +2174,16 @@
 
 
 <h1 id="_1">エージェント</h1>
-<p>エージェントは、アプリの中核となる構成要素です。エージェントとは、指示やツールに加え、ハンドオフ、ガードレール、structured outputs などのオプションの実行時動作を設定した大規模言語モデル（LLM）です。</p>
-<p>このページは、<code>SandboxAgent</code> ではなく、単一のベース <code>Agent</code> を定義またはカスタマイズする場合に参照してください。複数のエージェントをどう連携させるかを検討している場合は、<a href="../multi_agent/">エージェントオーケストレーション</a>を参照してください。マニフェストで定義されたファイルとサンドボックス固有の機能を備えた隔離ワークスペース内でエージェントを実行する場合は、<a href="../sandbox/guide/">サンドボックスエージェントの概念</a>を参照してください。</p>
-<p>SDK は OpenAI モデルに対してデフォルトで Responses API を使用しますが、ここでの違いはオーケストレーションにあります。<code>Agent</code> と <code>Runner</code> を組み合わせると、SDK がターン、ツール、ガードレール、ハンドオフ、セッションを管理します。このループを自分で管理する場合は、代わりに Responses API を直接使用してください。</p>
-<h2 id="choose-the-next-guide">次に参照するガイド</h2>
-<p>このページは、エージェントの定義に関する起点です。次に決めたいことに応じて、関連ガイドを参照してください。</p>
+<p>エージェントは、アプリの基本構成要素です。エージェントとは、指示やツールに加え、必要に応じてハンドオフ、ガードレール、構造化出力などの実行時の動作を設定した大規模言語モデル（LLM）です。</p>
+<p><code>SandboxAgent</code> ではなく、単一の基本 <code>Agent</code> を定義またはカスタマイズする場合は、このページを参照してください。複数のエージェントをどのように連携させるかを決める場合は、<a href="../multi_agent/">エージェントオーケストレーション</a>を参照してください。マニフェストで定義されたファイルとサンドボックス固有の機能を備えた隔離ワークスペース内でエージェントを実行する場合は、<a href="../sandbox/guide/">サンドボックスエージェントの概念</a>を参照してください。</p>
+<p>SDK は、OpenAIのモデルにデフォルトで Responses API を使用します。ただし、ここでの違いはオーケストレーションにあります。<code>Agent</code> と <code>Runner</code> を組み合わせると、SDK がターン、ツール、ガードレール、ハンドオフ、セッションを管理します。このループを自分で管理したい場合は、代わりに Responses API を直接使用してください。</p>
+<h2 id="choose-the-next-guide">目的別のガイド</h2>
+<p>このページは、エージェントの定義に関する各ガイドの起点です。次に検討する内容に応じて、関連するガイドに進んでください。</p>
 <table>
 <thead>
 <tr>
 <th>目的</th>
-<th>次に参照するガイド</th>
+<th>次に読むガイド</th>
 </tr>
 </thead>
 <tbody>
@@ -2162,11 +2196,11 @@
 <td><a href="../tools/">ツール</a></td>
 </tr>
 <tr>
-<td>実際のリポジトリ、ドキュメント一式、または隔離ワークスペースを対象にエージェントを実行する</td>
+<td>実際のリポジトリ、文書のまとまり、または隔離ワークスペースを対象にエージェントを実行する</td>
 <td><a href="../sandbox_agents/">サンドボックスエージェントのクイックスタート</a></td>
 </tr>
 <tr>
-<td>マネージャー方式のオーケストレーションとハンドオフのどちらを使うか決める</td>
+<td>マネージャー型のオーケストレーションとハンドオフのどちらを使うか決める</td>
 <td><a href="../multi_agent/">エージェントオーケストレーション</a></td>
 </tr>
 <tr>
@@ -2174,7 +2208,7 @@
 <td><a href="../handoffs/">ハンドオフ</a></td>
 </tr>
 <tr>
-<td>ターンを実行する、イベントをストリーミングする、または会話状態を管理する</td>
+<td>ターンを実行する、イベントをストリーミングする、または会話の状態を管理する</td>
 <td><a href="../running_agents/">エージェントの実行</a></td>
 </tr>
 <tr>
@@ -2188,7 +2222,7 @@
 </tbody>
 </table>
 <h2 id="basic-configuration">基本設定</h2>
-<p>エージェントでよく使われるプロパティは次のとおりです。</p>
+<p>エージェントでよく使用するプロパティは次のとおりです。</p>
 <table>
 <thead>
 <tr>
@@ -2201,32 +2235,32 @@
 <tr>
 <td><code>name</code></td>
 <td>はい</td>
-<td>人が読みやすいエージェント名です。</td>
+<td>人が読んで識別できるエージェント名です。</td>
 </tr>
 <tr>
 <td><code>instructions</code></td>
 <td>いいえ</td>
-<td>システムプロンプト、または指示を動的に生成するコールバックです。設定を強く推奨します。<a href="#dynamic-instructions">動的な指示</a>を参照してください。</td>
+<td>システムプロンプト、または動的な指示を返すコールバックです。設定を強く推奨します。<a href="#dynamic-instructions">動的な指示</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>handoff_description</code></td>
 <td>いいえ</td>
-<td>このエージェントがハンドオフ先の候補として提示される際に表示される短い説明です。</td>
+<td>このエージェントがハンドオフ先の候補として提示されるときに表示される短い説明です。</td>
 </tr>
 <tr>
 <td><code>handoffs</code></td>
 <td>いいえ</td>
-<td>会話を専門エージェントに委譲します。<a href="../handoffs/">ハンドオフ</a>を参照してください。</td>
+<td>会話を専門のエージェントに引き継ぎます。<a href="../handoffs/">ハンドオフ</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>model</code></td>
 <td>いいえ</td>
-<td>使用する LLM です。<a href="../models/">モデル</a>を参照してください。</td>
+<td>使用するLLMです。<a href="../models/">モデル</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>model_settings</code></td>
 <td>いいえ</td>
-<td><code>temperature</code>、<code>top_p</code>、<code>tool_choice</code> など、モデルを調整するためのパラメーターです。</td>
+<td><code>temperature</code>、<code>top_p</code>、<code>tool_choice</code> など、モデルの動作を調整するパラメーターです。</td>
 </tr>
 <tr>
 <td><code>tools</code></td>
@@ -2236,27 +2270,27 @@
 <tr>
 <td><code>mcp_servers</code></td>
 <td>いいえ</td>
-<td>エージェントに MCP 経由でツールを提供する MCP サーバーです。<a href="../mcp/">MCP ガイド</a>を参照してください。</td>
+<td>エージェントにMCP経由のツールを提供するMCPサーバーです。<a href="../mcp/">MCPガイド</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>mcp_config</code></td>
 <td>いいえ</td>
-<td>MCP ツールのスキーマを厳格モードに変換したり、MCP のエラーを整形したりするなど、ツールの準備方法を細かく調整します。<a href="../mcp/#agent-level-mcp-configuration">MCP ガイド</a>を参照してください。</td>
+<td>スキーマの厳格モードへの変換や、MCPで発生したエラーの整形など、MCPツールの準備方法を細かく調整します。<a href="../mcp/#agent-level-mcp-configuration">MCPガイド</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>input_guardrails</code></td>
 <td>いいえ</td>
-<td>このエージェントが実行を開始するときに入力をチェックします。別のエージェントからハンドオフされた場合にも入力をチェックするには、<a href="../guardrails/#input-guardrails-after-a-handoff">ハンドオフ後の入力ガードレール</a>を有効にしてください。</td>
+<td>このエージェントが実行を開始する場合に、最初のリクエストをチェックします。また、このエージェントが新しい入力を受け取ったときにもチェックします。引き継ぎ先のエージェントへの入力全体をチェックするには、<a href="../guardrails/#input-guardrails-after-a-handoff">ハンドオフ後の入力ガードレール</a>を有効にしてください。</td>
 </tr>
 <tr>
 <td><code>output_guardrails</code></td>
 <td>いいえ</td>
-<td>このエージェントの最終出力に対して実行されるガードレールです。<a href="../guardrails/">ガードレール</a>を参照してください。</td>
+<td>このエージェントが提示する回答をその都度チェックします。<a href="../guardrails/">ガードレール</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>output_type</code></td>
 <td>いいえ</td>
-<td>プレーンテキストの代わりに使う構造化された出力型です。<a href="#output-types">出力型</a>を参照してください。</td>
+<td>プレーンテキストの代わりに使用する構造化出力の型です。<a href="#output-types">出力型</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>hooks</code></td>
@@ -2266,12 +2300,12 @@
 <tr>
 <td><code>tool_use_behavior</code></td>
 <td>いいえ</td>
-<td>ツールの結果をモデルに戻すか、実行を終了するかを制御します。<a href="#tool-use-behavior">ツール使用時の動作</a>を参照してください。</td>
+<td>ツールの結果をモデルに戻すか、その時点で実行を終了するかを制御します。<a href="#tool-use-behavior">ツール使用時の動作</a>を参照してください。</td>
 </tr>
 <tr>
 <td><code>reset_tool_choice</code></td>
 <td>いいえ</td>
-<td>ツール呼び出しのループを防ぐため、ツール呼び出し後に <code>tool_choice</code> をリセットします（デフォルト: <code>True</code>）。<a href="#forcing-tool-use">ツール使用の強制</a>を参照してください。</td>
+<td>ツール呼び出しのループを防ぐため、ツールの呼び出し後に <code>tool_choice</code> をリセットします（デフォルト: <code>True</code>）。<a href="#forcing-tool-use">ツール使用の強制</a>を参照してください。</td>
 </tr>
 </tbody>
 </table>
@@ -2292,18 +2326,18 @@
 </span><span id="__span-0-15"><a id="__codelineno-0-15" name="__codelineno-0-15" href="#__codelineno-0-15"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
 </span><span id="__span-0-16"><a id="__codelineno-0-16" name="__codelineno-0-16" href="#__codelineno-0-16"></a><span class="p">)</span>
 </span></code></pre></div>
-<p>このセクションの内容はすべて <code>Agent</code> に適用されます。<code>SandboxAgent</code> は同じ考え方をベースに、ワークスペース内での実行に必要な <code>default_manifest</code>、<code>base_instructions</code>、<code>capabilities</code>、<code>run_as</code> を追加します。<a href="../sandbox/guide/">サンドボックスエージェントの概念</a>を参照してください。</p>
+<p>このセクションの内容はすべて <code>Agent</code> に適用されます。<code>SandboxAgent</code> は同じ考え方をベースに、ワークスペース内での実行に用いる <code>default_manifest</code>、<code>base_instructions</code>、<code>capabilities</code>、<code>run_as</code> を追加したものです。<a href="../sandbox/guide/">サンドボックスエージェントの概念</a>を参照してください。</p>
 <h2 id="prompt-templates">保存済みプロンプトからの移行</h2>
-<p>OpenAI は 2026 年 11 月 30 日に保存済みプロンプトオブジェクトのサポートを終了しました。エージェント設定から <code>prompt</code> を削除し、指示と入力をアプリケーションコードで組み立ててください。</p>
+<p>OpenAIは 2026 年 11 月 30 日に、保存済みプロンプトオブジェクトのサポートを終了しました。エージェントの設定から <code>prompt</code> を削除し、アプリケーションコードで指示と入力を組み立ててください。</p>
 <ul>
 <li>信頼できる指示には <code>Agent.instructions</code> を使用します。文字列または<a href="#dynamic-instructions">指示を返す関数</a>を指定してください。</li>
-<li>入力は <code>Runner.run()</code> に渡します。ユーザーが指定した値はユーザーメッセージに含めたままにしてください。保存済みプロンプトに複数のメッセージが含まれていた場合は、入力リストでそれぞれのロールと順序を維持してください。</li>
-<li>保存済みプロンプトでモデル、モデル設定、ツールが指定されていた場合は、それぞれ <code>Agent.model</code>、<code>Agent.model_settings</code>、<code>Agent.tools</code> を使ってエージェントに設定してください。</li>
+<li>入力は <code>Runner.run()</code> に渡します。ユーザーが指定した値は、ユーザーメッセージに含めてください。保存済みプロンプトに複数のメッセージが含まれていた場合は、入力リストで各メッセージのロールと順序を維持してください。</li>
+<li>保存済みプロンプトでモデル、モデル設定、ツールを指定していた場合は、それぞれ <code>Agent.model</code>、<code>Agent.model_settings</code>、<code>Agent.tools</code> を使用してエージェントに設定してください。</li>
 </ul>
-<p>プロンプトの各バージョンを再作成してテストする手順については、<a href="https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object">OpenAI の移行ガイド</a>を参照してください。</p>
+<p>各プロンプトバージョンを再作成してテストする手順は、<a href="https://developers.openai.com/api/docs/guides/prompting/migrate-from-prompt-object">OpenAIの移行ガイド</a>を参照してください。</p>
 <h2 id="context">コンテキスト</h2>
-<p>エージェントは <code>context</code> 型を型パラメーターに取るジェネリック型です。コンテキストは依存性注入の仕組みです。作成したオブジェクトを <code>Runner.run()</code> に渡すと、各エージェント、ツール、ハンドオフなどに渡され、エージェントの実行に必要な依存関係や状態をまとめて保持できます。任意の Python オブジェクトをコンテキストとして指定できます。</p>
-<p><code>RunContextWrapper</code> の API 全体、使用量の共有追跡、ネストされた <code>tool_input</code>、シリアル化に関する注意事項については、<a href="../context/">コンテキストガイド</a>を参照してください。</p>
+<p>エージェントは <code>context</code> を型パラメーターとするジェネリック型です。コンテキストは依存性注入の仕組みです。作成したオブジェクトを <code>Runner.run()</code> に渡すと、各エージェント、ツール、ハンドオフなどに渡され、実行に必要な依存関係や状態をまとめて保持できます。コンテキストには任意の Python オブジェクトを指定できます。</p>
+<p><code>RunContextWrapper</code> のインターフェース全体、使用量の共有トラッキング、ネストされた <code>tool_input</code>、シリアル化に関する注意事項については、<a href="../context/">コンテキストガイド</a>を参照してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 </span><span id="__span-1-3"><a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>
@@ -2328,7 +2362,7 @@
 </span><span id="__span-1-22"><a id="__codelineno-1-22" name="__codelineno-1-22" href="#__codelineno-1-22"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="output-types">出力型</h2>
-<p>デフォルトでは、エージェントはプレーンテキスト（つまり <code>str</code>）を出力します。エージェントに特定の型で出力させたい場合は、<code>output_type</code> パラメーターを使用できます。一般的には <a href="https://docs.pydantic.dev/">Pydantic</a> オブジェクトを使いますが、データクラス、リスト、TypedDict など、Pydantic の <a href="https://docs.pydantic.dev/latest/api/type_adapter/">TypeAdapter</a> でラップできる型であれば、どれでも使用できます。</p>
+<p>デフォルトでは、エージェントはプレーンテキスト（つまり <code>str</code>）を出力します。特定の型で出力させたい場合は、<code>output_type</code> パラメーターを使用できます。よく使われるのは <a href="https://docs.pydantic.dev/">Pydantic</a> のオブジェクトですが、データクラス、リスト、TypedDict など、Pydantic の <a href="https://docs.pydantic.dev/latest/api/type_adapter/">TypeAdapter</a> でラップできる型なら何でも使用できます。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-2-1"><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">pydantic</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseModel</span>
 </span><span id="__span-2-2"><a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-2-3"><a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>
@@ -2347,17 +2381,17 @@
 </span></code></pre></div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p><code>output_type</code> を渡すと、モデルは通常のプレーンテキストの応答ではなく、<a href="https://platform.openai.com/docs/guides/structured-outputs">structured outputs</a> を使用します。</p>
+<p><code>output_type</code> を渡すと、モデルは通常のプレーンテキスト応答ではなく <a href="https://platform.openai.com/docs/guides/structured-outputs">structured outputs</a> を使用します。</p>
 </div>
 <h2 id="multi-agent-system-design-patterns">マルチエージェントシステムの設計パターン</h2>
-<p>マルチエージェントシステムにはさまざまな設計方法がありますが、幅広く適用できる代表的なパターンは次の 2 つです。</p>
+<p>マルチエージェントシステムの設計方法はさまざまですが、幅広い用途でよく使われるパターンは次の 2 つです。</p>
 <ol>
 <li>マネージャー（agents as tools）: 中央のマネージャー（オーケストレーター）が専門のサブエージェントをツールとして呼び出し、会話の制御を維持します。</li>
-<li>ハンドオフ: 対等なエージェント間で、会話を引き継ぐ専門エージェントに制御を渡します。これは分散型のパターンです。</li>
+<li>ハンドオフ: 対等な関係にあるエージェント同士で、専門のエージェントに会話の制御を引き継ぎます。こちらは分散型です。</li>
 </ol>
-<p>詳しくは、<a href="https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf">エージェント構築の実践ガイド</a>を参照してください。</p>
+<p>詳細は、<a href="https://cdn.openai.com/business-guides-and-resources/a-practical-guide-to-building-agents.pdf">エージェント構築の実践ガイド</a>を参照してください。</p>
 <h3 id="manager-agents-as-tools">マネージャー（agents as tools）</h3>
-<p><code>customer_facing_agent</code> はユーザーとのすべてのやり取りを担当し、ツールとして公開された専門のサブエージェントを呼び出します。詳しくは、<a href="../tools/#agents-as-tools">ツール</a>のドキュメントを参照してください。</p>
+<p><code>customer_facing_agent</code> はユーザーとのやり取りをすべて担当し、ツールとして公開された専門のサブエージェントを呼び出します。詳細は<a href="../tools/#agents-as-tools">ツール</a>のドキュメントを参照してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-3-2"><a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="n">booking_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="o">...</span><span class="p">)</span>
@@ -2382,7 +2416,7 @@
 </span><span id="__span-3-22"><a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="handoffs">ハンドオフ</h3>
-<p>ハンドオフ先として設定するのは、エージェントが処理を委譲できるサブエージェントです。ハンドオフが発生すると、委譲先のエージェントが会話履歴を受け取り、会話を引き継ぎます。このパターンにより、単一のタスクに特化したエージェントをモジュールとして組み合わせられます。詳しくは、<a href="../handoffs/">ハンドオフ</a>のドキュメントを参照してください。</p>
+<p>ハンドオフ先として設定するのは、エージェントが処理を委譲できるサブエージェントです。ハンドオフが発生すると、引き継ぎ先のエージェントが会話履歴を受け取り、その後の会話を担当します。このパターンでは、特定のタスクに特化したエージェントをモジュールとして組み合わせられます。詳細は<a href="../handoffs/">ハンドオフ</a>のドキュメントを参照してください。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-4-1"><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
 </span><span id="__span-4-2"><a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>
 </span><span id="__span-4-3"><a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">booking_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span><span class="o">...</span><span class="p">)</span>
@@ -2399,8 +2433,8 @@
 </span><span id="__span-4-14"><a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="dynamic-instructions">動的な指示</h2>
-<p>実行ごとに指示を変えるには、<code>Agent.instructions</code> に通常の関数または <code>async</code> 関数を設定します。SDK は実行コンテキストラッパーとエージェントをこの順序で関数に渡します。関数は指示のテキストを返します。</p>
-<p><a href="https://github.com/openai/openai-agents-python/blob/main/examples/basic/dynamic_system_prompt.py">動的な指示のコード例</a>では、実行コンテキストに応じて応答スタイルを選び、ユーザーのメッセージを別途 <code>Runner.run()</code> に渡します。</p>
+<p>実行ごとに指示を変えるには、<code>Agent.instructions</code> に通常の関数または <code>async</code> 関数を設定します。SDK は、実行コンテキストのラッパーとエージェントを、この順序で関数に渡します。関数は指示のテキストを返します。</p>
+<p><a href="https://github.com/openai/openai-agents-python/blob/main/examples/basic/dynamic_system_prompt.py">動的な指示の例</a>では、実行コンテキストに基づいて応答スタイルを選び、ユーザーのメッセージは別途 <code>Runner.run()</code> に渡しています。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-5-1"><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunContextWrapper</span>
 </span><span id="__span-5-2"><a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
 </span><span id="__span-5-3"><a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>
@@ -2414,31 +2448,31 @@
 </span><span id="__span-5-11"><a id="__codelineno-5-11" name="__codelineno-5-11" href="#__codelineno-5-11"></a><span class="p">)</span>
 </span></code></pre></div>
 <h2 id="lifecycle-events-hooks">ライフサイクルイベント（フック）</h2>
-<p>エージェントのライフサイクルを監視したい場合があります。たとえば、特定のイベントが発生したときに、イベントをログに記録したり、データを事前に取得したり、使用量を記録したりできます。</p>
-<p>フックの適用範囲は 2 種類です。</p>
+<p>エージェントのライフサイクルを監視したい場合があります。たとえば、特定のイベントに合わせて、イベントをログに記録したり、データを事前に取得したり、使用量を記録したりできます。</p>
+<p>フックには 2 つの適用範囲があります。</p>
 <ul>
 <li><a class="autorefs autorefs-internal" title="RunHooks
 
 
   
       module-attribute
-  " href="../../ref/lifecycle/#agents.lifecycle.RunHooks"><code>RunHooks</code></a> は、他のエージェントへのハンドオフを含め、<code>Runner.run(...)</code> の呼び出し全体を監視します。</li>
+  " href="../../ref/lifecycle/#agents.lifecycle.RunHooks"><code>RunHooks</code></a> は、他のエージェントへのハンドオフも含め、<code>Runner.run(...)</code> の呼び出し全体を監視します。</li>
 <li><a class="autorefs autorefs-internal" title="AgentHooks
 
 
   
       module-attribute
-  " href="../../ref/lifecycle/#agents.lifecycle.AgentHooks"><code>AgentHooks</code></a> は、<code>agent.hooks</code> を通じて特定のエージェントインスタンスにアタッチされます。</li>
+  " href="../../ref/lifecycle/#agents.lifecycle.AgentHooks"><code>AgentHooks</code></a> は、<code>agent.hooks</code> を使って特定のエージェントインスタンスに設定します。</li>
 </ul>
-<p>コールバックが受け取るコンテキストもイベントによって異なります。</p>
+<p>コールバックが受け取るコンテキストも、イベントによって異なります。</p>
 <ul>
-<li>エージェントの開始時と終了時のフックは、元のコンテキストをラップし、実行全体で共有される使用量の状態を保持する <a class="autorefs autorefs-internal" title="AgentHookContext
+<li>エージェントの開始時と終了時のフックは、<a class="autorefs autorefs-internal" title="AgentHookContext
 
 
   
       dataclass
-  " href="../../ref/run_context/#agents.run_context.AgentHookContext"><code>AgentHookContext</code></a> を受け取ります。</li>
-<li>LLM、ツール、ハンドオフのフックは、<a class="autorefs autorefs-internal" title="RunContextWrapper
+  " href="../../ref/run_context/#agents.run_context.AgentHookContext"><code>AgentHookContext</code></a> を受け取ります。これは元のコンテキストをラップし、実行全体で共有される使用量の状態を保持します。</li>
+<li>LLM、ツール、ハンドオフの各フックは、<a class="autorefs autorefs-internal" title="RunContextWrapper
 
 
   
@@ -2447,13 +2481,14 @@
 </ul>
 <p>主なフックの実行タイミングは次のとおりです。</p>
 <ul>
-<li><code>on_agent_start</code>: 特定のエージェントが実行を開始したとき。<code>on_agent_end</code>: そのエージェントが最終出力を生成し終えたとき。</li>
-<li><code>on_llm_start</code> / <code>on_llm_end</code>: 各モデル呼び出しの直前と直後。</li>
-<li><code>on_tool_start</code> / <code>on_tool_end</code>: 各ローカルツール呼び出しの前後。関数ツールの場合、フックの <code>context</code> は通常 <code>ToolContext</code> なので、<code>tool_call_id</code> などのツール呼び出しメタデータを確認できます。</li>
-<li><code>on_handoff</code>: あるエージェントから別のエージェントへ制御が移るとき。</li>
+<li><code>on_agent_start</code> は、エージェントの開始時に実行されます。</li>
+<li><code>on_agent_end</code> は、エージェントが回答を提示したときに実行されます。<a href="../running_agents/#send-input-to-an-active-run">ライブ入力</a>を使用する場合、このフックは複数回実行されることがあります。回答を公開する前に、<a href="../results/#final-output">最終出力</a>を待ってください。</li>
+<li><code>on_llm_start</code> / <code>on_llm_end</code>: 各モデル呼び出しの直前と直後に実行されます。</li>
+<li><code>on_tool_start</code> と <code>on_tool_end</code> は、ローカルツールの呼び出し試行を追跡します。関数ツールの場合、フックの <code>context</code> は通常 <code>ToolContext</code> なので、<code>tool_call_id</code> でイベントを照合できます。<a href="#count-function-executions">関数の実行回数の計測</a>を参照してください。</li>
+<li><code>on_handoff</code>: あるエージェントから別のエージェントに制御が移るときに実行されます。</li>
 </ul>
-<p><code>AgentHooks.on_handoff</code> は、制御を渡す側のエージェントで実行されます。<code>agent</code> パラメーターは受け取り側のエージェント、<code>source</code> はフックを所有する引き渡し側のエージェントです。たとえば、Triage から Billing にハンドオフする場合、SDK は <code>agent=Billing</code> と <code>source=Triage</code> を渡して Triage のフックを呼び出します。</p>
-<p>ワークフロー全体を 1 つのオブザーバーで監視するには <code>RunHooks</code> を使用し、特定のエージェントに限定したライフサイクルコールバックには <code>AgentHooks</code> を使用します。</p>
+<p><code>AgentHooks.on_handoff</code> は、制御を引き渡す側のエージェントで実行されます。<code>agent</code> パラメーターは引き継ぎ先のエージェント、<code>source</code> はフックを所有する引き渡し元のエージェントです。たとえば、Triage から Billing にハンドオフする場合、SDK は <code>agent=Billing</code> と <code>source=Triage</code> を渡して Triage のフックを呼び出します。</p>
+<p>ワークフロー全体を単一のオブザーバーで監視するには <code>RunHooks</code> を使用し、特定のエージェントに限定してライフサイクルコールバックを実行するには <code>AgentHooks</code> を使用します。</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-6-1"><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunHooks</span><span class="p">,</span> <span class="n">Runner</span>
 </span><span id="__span-6-2"><a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
 </span><span id="__span-6-3"><a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>
@@ -2472,25 +2507,59 @@
 </span><span id="__span-6-16"><a id="__codelineno-6-16" name="__codelineno-6-16" href="#__codelineno-6-16"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Explain quines&quot;</span><span class="p">,</span> <span class="n">hooks</span><span class="o">=</span><span class="n">LoggingHooks</span><span class="p">())</span>
 </span><span id="__span-6-17"><a id="__codelineno-6-17" name="__codelineno-6-17" href="#__codelineno-6-17"></a><span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">final_output</span><span class="p">)</span>
 </span></code></pre></div>
-<p>コールバックの全体像については、<a href="../ref/lifecycle/">ライフサイクル API リファレンス</a>を参照してください。</p>
+<p>すべてのコールバックについては、<a href="../ref/lifecycle/">ライフサイクル API リファレンス</a>を参照してください。</p>
+<h3 id="count-function-executions">関数の実行回数の計測</h3>
+<p><code>@tool</code> でデコレートされた関数の場合、SDK は引数を検証する前に <code>on_tool_start</code> を呼び出すことがあります。検証に失敗すると関数は実行されませんが、デフォルトのエラーハンドラーは <code>on_tool_end</code> に結果を返します。エラーメッセージは、関数が例外を送出した場合と同じです。</p>
+<p>関数の実行が実際に始まった回数を数えるには、関数の最初の行で <code>ctx.tool_call_id</code> を記録します。この例では、新しいリストを<a href="../context/">実行コンテキスト</a>として渡し、<a href="../testing/#test-a-tool-workflow">スクリプトで応答を定義したモデル</a>を使って、API キーなしで 3 回の呼び出しを行います。</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">RunConfig</span><span class="p">,</span> <span class="n">Runner</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.testing</span><span class="w"> </span><span class="kn">import</span> <span class="n">ScriptedModel</span><span class="p">,</span> <span class="n">assistant_message</span><span class="p">,</span> <span class="n">function_call</span>
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.tool_context</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolContext</span>
+</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a>
+</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>
+</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="nd">@tool</span>
+</span><span id="__span-7-8"><a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a><span class="k">async</span> <span class="k">def</span><span class="w"> </span><span class="nf">divide</span><span class="p">(</span><span class="n">ctx</span><span class="p">:</span> <span class="n">ToolContext</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]],</span> <span class="n">divisor</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
+</span><span id="__span-7-9"><a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>    <span class="n">ctx</span><span class="o">.</span><span class="n">context</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">ctx</span><span class="o">.</span><span class="n">tool_call_id</span><span class="p">)</span>
+</span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a>    <span class="k">return</span> <span class="mi">10</span> <span class="o">/</span> <span class="n">divisor</span>
+</span><span id="__span-7-11"><a id="__codelineno-7-11" name="__codelineno-7-11" href="#__codelineno-7-11"></a>
+</span><span id="__span-7-12"><a id="__codelineno-7-12" name="__codelineno-7-12" href="#__codelineno-7-12"></a>
+</span><span id="__span-7-13"><a id="__codelineno-7-13" name="__codelineno-7-13" href="#__codelineno-7-13"></a><span class="n">calls</span> <span class="o">=</span> <span class="p">[</span>
+</span><span id="__span-7-14"><a id="__codelineno-7-14" name="__codelineno-7-14" href="#__codelineno-7-14"></a>    <span class="n">function_call</span><span class="p">(</span><span class="s2">&quot;divide&quot;</span><span class="p">,</span> <span class="p">{</span><span class="s2">&quot;divisor&quot;</span><span class="p">:</span> <span class="mi">2</span><span class="p">},</span> <span class="n">call_id</span><span class="o">=</span><span class="s2">&quot;valid&quot;</span><span class="p">),</span>
+</span><span id="__span-7-15"><a id="__codelineno-7-15" name="__codelineno-7-15" href="#__codelineno-7-15"></a>    <span class="n">function_call</span><span class="p">(</span><span class="s2">&quot;divide&quot;</span><span class="p">,</span> <span class="p">{</span><span class="s2">&quot;divisor&quot;</span><span class="p">:</span> <span class="s2">&quot;abc&quot;</span><span class="p">},</span> <span class="n">call_id</span><span class="o">=</span><span class="s2">&quot;invalid&quot;</span><span class="p">),</span>
+</span><span id="__span-7-16"><a id="__codelineno-7-16" name="__codelineno-7-16" href="#__codelineno-7-16"></a>    <span class="n">function_call</span><span class="p">(</span><span class="s2">&quot;divide&quot;</span><span class="p">,</span> <span class="p">{</span><span class="s2">&quot;divisor&quot;</span><span class="p">:</span> <span class="mi">0</span><span class="p">},</span> <span class="n">call_id</span><span class="o">=</span><span class="s2">&quot;zero&quot;</span><span class="p">),</span>
+</span><span id="__span-7-17"><a id="__codelineno-7-17" name="__codelineno-7-17" href="#__codelineno-7-17"></a><span class="p">]</span>
+</span><span id="__span-7-18"><a id="__codelineno-7-18" name="__codelineno-7-18" href="#__codelineno-7-18"></a><span class="n">model</span> <span class="o">=</span> <span class="n">ScriptedModel</span><span class="p">([</span><span class="n">calls</span><span class="p">,</span> <span class="p">[</span><span class="n">assistant_message</span><span class="p">(</span><span class="s2">&quot;Done.&quot;</span><span class="p">)]])</span>
+</span><span id="__span-7-19"><a id="__codelineno-7-19" name="__codelineno-7-19" href="#__codelineno-7-19"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]](</span><span class="n">name</span><span class="o">=</span><span class="s2">&quot;Calculator&quot;</span><span class="p">,</span> <span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">,</span> <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">divide</span><span class="p">])</span>
+</span><span id="__span-7-20"><a id="__codelineno-7-20" name="__codelineno-7-20" href="#__codelineno-7-20"></a><span class="n">started</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
+</span><span id="__span-7-21"><a id="__codelineno-7-21" name="__codelineno-7-21" href="#__codelineno-7-21"></a><span class="n">Runner</span><span class="o">.</span><span class="n">run_sync</span><span class="p">(</span>
+</span><span id="__span-7-22"><a id="__codelineno-7-22" name="__codelineno-7-22" href="#__codelineno-7-22"></a>    <span class="n">agent</span><span class="p">,</span>
+</span><span id="__span-7-23"><a id="__codelineno-7-23" name="__codelineno-7-23" href="#__codelineno-7-23"></a>    <span class="s2">&quot;Divide 10 by each value.&quot;</span><span class="p">,</span>
+</span><span id="__span-7-24"><a id="__codelineno-7-24" name="__codelineno-7-24" href="#__codelineno-7-24"></a>    <span class="n">context</span><span class="o">=</span><span class="n">started</span><span class="p">,</span>
+</span><span id="__span-7-25"><a id="__codelineno-7-25" name="__codelineno-7-25" href="#__codelineno-7-25"></a>    <span class="n">run_config</span><span class="o">=</span><span class="n">RunConfig</span><span class="p">(</span><span class="n">tracing_disabled</span><span class="o">=</span><span class="kc">True</span><span class="p">),</span>
+</span><span id="__span-7-26"><a id="__codelineno-7-26" name="__codelineno-7-26" href="#__codelineno-7-26"></a><span class="p">)</span>
+</span><span id="__span-7-27"><a id="__codelineno-7-27" name="__codelineno-7-27" href="#__codelineno-7-27"></a><span class="n">model</span><span class="o">.</span><span class="n">assert_complete</span><span class="p">()</span>
+</span><span id="__span-7-28"><a id="__codelineno-7-28" name="__codelineno-7-28" href="#__codelineno-7-28"></a><span class="nb">print</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">started</span><span class="p">))</span>  <span class="c1"># 2</span>
+</span></code></pre></div>
+<p>両方のツールフックを設定すると、それぞれ 3 回実行されます。一方、関数の実行が始まるのは 2 回です。SDK は <code>divide</code> を呼び出す前に <code>"abc"</code> を拒否します。<code>0</code> を指定した呼び出しは、<code>divide</code> が <code>ZeroDivisionError</code> を送出する前に呼び出し ID を記録するため、回数に含まれます。</p>
+<p><a href="../tools/#handling-errors-in-function-tools">関数ツールのエラー処理をカスタマイズ</a>できます。<code>@tool(failure_error_function=None)</code> を指定すると、この例のどちらの失敗でもランナーがエラーを送出し、失敗した呼び出しの <code>on_tool_end</code> をスキップします。</p>
 <h2 id="guardrails">ガードレール</h2>
-<p>ガードレールを使うと、エージェントの実行と並行してユーザー入力をチェックまたは検証し、出力が生成された後はその出力もチェックまたは検証できます。たとえば、ユーザーの入力とエージェントの出力が用途に即しているかを確認できます。詳しくは、<a href="../guardrails/">ガードレール</a>のドキュメントを参照してください。</p>
+<p>入力ガードレールは、エージェントの実行中に最初のリクエストをチェックできます。出力ガードレールは、エージェントが提示する回答をチェックします。たとえば、ユーザーの入力やエージェントの出力が対象の話題に沿っているかを確認できます。詳細は<a href="../guardrails/">ガードレール</a>のドキュメントを参照してください。</p>
 <h2 id="cloningcopying-agents">エージェントの複製とコピー</h2>
 <p>エージェントの <code>clone()</code> メソッドを使うと、エージェントを複製し、必要に応じて任意のプロパティを変更できます。</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">pirate_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Pirate&quot;</span><span class="p">,</span>
-</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Write like a pirate&quot;</span><span class="p">,</span>
-</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span>
-</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a><span class="p">)</span>
-</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a>
-</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="n">robot_agent</span> <span class="o">=</span> <span class="n">pirate_agent</span><span class="o">.</span><span class="n">clone</span><span class="p">(</span>
-</span><span id="__span-7-8"><a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Robot&quot;</span><span class="p">,</span>
-</span><span id="__span-7-9"><a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Write like a robot&quot;</span><span class="p">,</span>
-</span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">pirate_agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Pirate&quot;</span><span class="p">,</span>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Write like a pirate&quot;</span><span class="p">,</span>
+</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>    <span class="n">model</span><span class="o">=</span><span class="s2">&quot;gpt-6.2-sol&quot;</span><span class="p">,</span>
+</span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="p">)</span>
+</span><span id="__span-8-6"><a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a>
+</span><span id="__span-8-7"><a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a><span class="n">robot_agent</span> <span class="o">=</span> <span class="n">pirate_agent</span><span class="o">.</span><span class="n">clone</span><span class="p">(</span>
+</span><span id="__span-8-8"><a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Robot&quot;</span><span class="p">,</span>
+</span><span id="__span-8-9"><a id="__codelineno-8-9" name="__codelineno-8-9" href="#__codelineno-8-9"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Write like a robot&quot;</span><span class="p">,</span>
+</span><span id="__span-8-10"><a id="__codelineno-8-10" name="__codelineno-8-10" href="#__codelineno-8-10"></a><span class="p">)</span>
 </span></code></pre></div>
-<p><code>clone()</code> は <code>dataclasses.replace</code> を使用するため、浅いコピーを作成します。<code>tools</code>、<code>handoffs</code>、<code>mcp_servers</code>、<code>input_guardrails</code>、<code>output_guardrails</code> などのリスト属性を上書きしない場合、元のエージェントが保持しているものと同じリストが使われます。そのため、どちらのエージェントからそのリストを変更しても、両方に影響します。複製先に独立したリストを持たせるには、たとえば <code>pirate_agent.clone(tools=[*pirate_agent.tools, extra_tool])</code> のように、新しいリストを渡してください。新しいリストにコピーされた要素は、その要素自体も置き換えない限り、元と同じツールオブジェクトまたはハンドオフオブジェクトを参照します。</p>
+<p><code>clone()</code> は <code>dataclasses.replace</code> を使用するため、シャローコピーを作成します。<code>tools</code>、<code>handoffs</code>、<code>mcp_servers</code>、<code>input_guardrails</code>、<code>output_guardrails</code> など、上書きしなかったリスト属性は、元のエージェントと同じリストを参照します。そのため、どちらかのエージェントを通じてそのリストを変更すると、両方に影響します。複製したエージェントに独立したリストを持たせるには、たとえば <code>pirate_agent.clone(tools=[*pirate_agent.tools, extra_tool])</code> のように新しいリストを渡してください。その新しいリストにコピーされた要素は、個別に置き換えない限り、元と同じツールオブジェクトまたはハンドオフオブジェクトを参照します。</p>
 <h2 id="forcing-tool-use">ツール使用の強制</h2>
-<p>ツールのリストを渡しても、LLM が必ずツールを使用するわけではありません。<a class="autorefs autorefs-internal" title="tool_choice
+<p>ツールのリストを指定しても、LLMが必ずツールを使うとは限りません。<a class="autorefs autorefs-internal" title="tool_choice
 
 
   
@@ -2498,42 +2567,19 @@
       instance-attribute
   " href="../../ref/model_settings/#agents.model_settings.ModelSettings.tool_choice"><code>ModelSettings.tool_choice</code></a> を設定すると、ツールの使用を強制できます。有効な値は次のとおりです。</p>
 <ol>
-<li><code>auto</code>: ツールを使用するかどうかを LLM が決定します。</li>
-<li><code>required</code>: LLM にツールの使用を必須とし、使用するツールは利用可能なものの中から LLM が選びます。</li>
-<li><code>none</code>: LLM にツールを使用_しない_よう求めます。</li>
-<li><code>my_tool</code> などの特定の文字列: LLM にそのツールの使用を必須とします。</li>
+<li><code>auto</code>: ツールを使用するかどうかをLLMが判断します。</li>
+<li><code>required</code>: LLMにツールの使用を必須とし、利用可能なツールの中から選ばせます。</li>
+<li><code>none</code>: LLMにツールを使用させません。</li>
+<li><code>my_tool</code> などの特定の文字列: LLMに指定したツールの使用を必須とします。</li>
 </ol>
-<p>読み取り専用のリクエストには、読み取り専用のツールだけを公開してください。たとえば、ユーザーがチケットのステータスを尋ねたとき、利用可能なツールがコメントの追加やチケットのクローズを行うものしかなければ、<code>required</code> によって最初のツール呼び出しでチケットが変更される可能性があります。<code>Agent.reset_tool_choice</code> が有効になるのは、エージェントがツールを使用した後です。モデルがツールを呼び出さずに回答できるようにするには、<code>auto</code> を使用してください。</p>
-<p>OpenAI Responses のツール検索を使用する場合は、名前で指定できるツールにさらに制約があります。<code>tool_choice</code> では名前空間名だけを指定したり、遅延ロード専用のツールを指定したりすることはできません。また、<code>tool_choice="tool_search"</code> では <a class="autorefs autorefs-internal" title="ToolSearchTool
+<p>読み取り専用のリクエストでは、読み取り専用のツールだけを公開してください。たとえば、ユーザーがチケットのステータスを尋ねたとき、利用可能なツールがコメントの追加やチケットのクローズしかできない場合、<code>required</code> を指定すると、最初のツール呼び出しでチケットが変更されるおそれがあります。<code>Agent.reset_tool_choice</code> が有効になるのは、エージェントがツールを使用した後です。モデルがツールを呼び出さずに回答できるようにする場合は、<code>auto</code> を使用してください。</p>
+<p>OpenAI Responsesのツール検索を使用する場合、ツール名による指定には追加の制約があります。<code>tool_choice</code> では、名前空間名だけを指定したり、遅延ロード専用のツールを指定したりすることはできません。また、<code>tool_choice="tool_search"</code> では <a class="autorefs autorefs-internal" title="ToolSearchTool
 
 
   
       dataclass
-  " href="../../ref/tool/#agents.tool.ToolSearchTool"><code>ToolSearchTool</code></a> を指定できません。このような場合は、<code>auto</code> または <code>required</code> を使用してください。Responses 固有の制約については、<a href="../tools/#hosted-tool-search">ホスト型ツール検索</a>を参照してください。</p>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">ModelSettings</span>
-</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
-</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
-</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a>
-</span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="nd">@tool</span>
-</span><span id="__span-8-6"><a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_weather</span><span class="p">(</span><span class="n">city</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-</span><span id="__span-8-7"><a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Returns weather info for the specified city.&quot;&quot;&quot;</span>
-</span><span id="__span-8-8"><a id="__codelineno-8-8" name="__codelineno-8-8" href="#__codelineno-8-8"></a>    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;The weather in </span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s2"> is sunny&quot;</span>
-</span><span id="__span-8-9"><a id="__codelineno-8-9" name="__codelineno-8-9" href="#__codelineno-8-9"></a>
-</span><span id="__span-8-10"><a id="__codelineno-8-10" name="__codelineno-8-10" href="#__codelineno-8-10"></a>
-</span><span id="__span-8-11"><a id="__codelineno-8-11" name="__codelineno-8-11" href="#__codelineno-8-11"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-8-12"><a id="__codelineno-8-12" name="__codelineno-8-12" href="#__codelineno-8-12"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Weather Agent&quot;</span><span class="p">,</span>
-</span><span id="__span-8-13"><a id="__codelineno-8-13" name="__codelineno-8-13" href="#__codelineno-8-13"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Retrieve weather details.&quot;</span><span class="p">,</span>
-</span><span id="__span-8-14"><a id="__codelineno-8-14" name="__codelineno-8-14" href="#__codelineno-8-14"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
-</span><span id="__span-8-15"><a id="__codelineno-8-15" name="__codelineno-8-15" href="#__codelineno-8-15"></a>    <span class="n">model_settings</span><span class="o">=</span><span class="n">ModelSettings</span><span class="p">(</span><span class="n">tool_choice</span><span class="o">=</span><span class="s2">&quot;get_weather&quot;</span><span class="p">),</span>
-</span><span id="__span-8-16"><a id="__codelineno-8-16" name="__codelineno-8-16" href="#__codelineno-8-16"></a><span class="p">)</span>
-</span></code></pre></div>
-<h2 id="tool-use-behavior">ツール使用時の動作</h2>
-<p><code>Agent</code> 設定の <code>tool_use_behavior</code> パラメーターは、ツールの出力をどう扱うかを制御します。</p>
-<ul>
-<li><code>"run_llm_again"</code>: デフォルトの動作です。ツールが実行され、LLM がその結果を処理して最終応答を生成します。</li>
-<li><code>"stop_on_first_tool"</code>: LLM による追加処理は行わず、最初のツール呼び出しの出力をそのまま最終応答として使用します。</li>
-</ul>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
+  " href="../../ref/tool/#agents.tool.ToolSearchTool"><code>ToolSearchTool</code></a> を対象にできません。このような場合は、<code>auto</code> または <code>required</code> を使用してください。Responses 固有の制約については、<a href="../tools/#hosted-tool-search">ホスト型ツール検索</a>を参照してください。</p>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">ModelSettings</span>
 </span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
 </span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a>
 </span><span id="__span-9-4"><a id="__codelineno-9-4" name="__codelineno-9-4" href="#__codelineno-9-4"></a>
@@ -2547,79 +2593,102 @@
 </span><span id="__span-9-12"><a id="__codelineno-9-12" name="__codelineno-9-12" href="#__codelineno-9-12"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Weather Agent&quot;</span><span class="p">,</span>
 </span><span id="__span-9-13"><a id="__codelineno-9-13" name="__codelineno-9-13" href="#__codelineno-9-13"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Retrieve weather details.&quot;</span><span class="p">,</span>
 </span><span id="__span-9-14"><a id="__codelineno-9-14" name="__codelineno-9-14" href="#__codelineno-9-14"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
-</span><span id="__span-9-15"><a id="__codelineno-9-15" name="__codelineno-9-15" href="#__codelineno-9-15"></a>    <span class="n">tool_use_behavior</span><span class="o">=</span><span class="s2">&quot;stop_on_first_tool&quot;</span><span class="p">,</span>
+</span><span id="__span-9-15"><a id="__codelineno-9-15" name="__codelineno-9-15" href="#__codelineno-9-15"></a>    <span class="n">model_settings</span><span class="o">=</span><span class="n">ModelSettings</span><span class="p">(</span><span class="n">tool_choice</span><span class="o">=</span><span class="s2">&quot;get_weather&quot;</span><span class="p">),</span>
 </span><span id="__span-9-16"><a id="__codelineno-9-16" name="__codelineno-9-16" href="#__codelineno-9-16"></a><span class="p">)</span>
 </span></code></pre></div>
+<h2 id="tool-use-behavior">ツール使用時の動作</h2>
+<p><code>Agent</code> の設定にある <code>tool_use_behavior</code> パラメーターは、ツールの出力の処理方法を制御します。</p>
 <ul>
-<li><code>StopAtTools(stop_at_tool_names=[...])</code>: 指定したツールのいずれかが呼び出された時点で実行を終了し、そのツールの出力を最終応答として使用します。</li>
+<li><code>"run_llm_again"</code>: デフォルトの動作です。ツールが実行され、LLMが結果を処理して最終応答を生成します。</li>
+<li><code>"stop_on_first_tool"</code>: ランナーは、最初の関数ツールの出力を最終応答として使用します。同じモデル応答で<a href="../handoffs/">ハンドオフ</a>もリクエストされた場合、ランナーはツールの実行後、実行を終了するかどうかを決める前にハンドオフを処理します。<a href="../results/#add-input-before-resuming">ツールの承認</a>のために一時停止した場合でも、ハンドオフが成功すれば、引き継ぎ先のエージェントが実行を継続できます。</li>
 </ul>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
-</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.agent</span><span class="w"> </span><span class="kn">import</span> <span class="n">StopAtTools</span>
-</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
+</span><span id="__span-10-2"><a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
+</span><span id="__span-10-3"><a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>
 </span><span id="__span-10-4"><a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a>
-</span><span id="__span-10-5"><a id="__codelineno-10-5" name="__codelineno-10-5" href="#__codelineno-10-5"></a>
-</span><span id="__span-10-6"><a id="__codelineno-10-6" name="__codelineno-10-6" href="#__codelineno-10-6"></a><span class="nd">@tool</span>
-</span><span id="__span-10-7"><a id="__codelineno-10-7" name="__codelineno-10-7" href="#__codelineno-10-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_weather</span><span class="p">(</span><span class="n">city</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-</span><span id="__span-10-8"><a id="__codelineno-10-8" name="__codelineno-10-8" href="#__codelineno-10-8"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Returns weather info for the specified city.&quot;&quot;&quot;</span>
-</span><span id="__span-10-9"><a id="__codelineno-10-9" name="__codelineno-10-9" href="#__codelineno-10-9"></a>    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;The weather in </span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s2"> is sunny&quot;</span>
+</span><span id="__span-10-5"><a id="__codelineno-10-5" name="__codelineno-10-5" href="#__codelineno-10-5"></a><span class="nd">@tool</span>
+</span><span id="__span-10-6"><a id="__codelineno-10-6" name="__codelineno-10-6" href="#__codelineno-10-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_weather</span><span class="p">(</span><span class="n">city</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+</span><span id="__span-10-7"><a id="__codelineno-10-7" name="__codelineno-10-7" href="#__codelineno-10-7"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Returns weather info for the specified city.&quot;&quot;&quot;</span>
+</span><span id="__span-10-8"><a id="__codelineno-10-8" name="__codelineno-10-8" href="#__codelineno-10-8"></a>    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;The weather in </span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s2"> is sunny&quot;</span>
+</span><span id="__span-10-9"><a id="__codelineno-10-9" name="__codelineno-10-9" href="#__codelineno-10-9"></a>
 </span><span id="__span-10-10"><a id="__codelineno-10-10" name="__codelineno-10-10" href="#__codelineno-10-10"></a>
-</span><span id="__span-10-11"><a id="__codelineno-10-11" name="__codelineno-10-11" href="#__codelineno-10-11"></a>
-</span><span id="__span-10-12"><a id="__codelineno-10-12" name="__codelineno-10-12" href="#__codelineno-10-12"></a><span class="nd">@tool</span>
-</span><span id="__span-10-13"><a id="__codelineno-10-13" name="__codelineno-10-13" href="#__codelineno-10-13"></a><span class="k">def</span><span class="w"> </span><span class="nf">sum_numbers</span><span class="p">(</span><span class="n">a</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-</span><span id="__span-10-14"><a id="__codelineno-10-14" name="__codelineno-10-14" href="#__codelineno-10-14"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Adds two numbers.&quot;&quot;&quot;</span>
-</span><span id="__span-10-15"><a id="__codelineno-10-15" name="__codelineno-10-15" href="#__codelineno-10-15"></a>    <span class="k">return</span> <span class="n">a</span> <span class="o">+</span> <span class="n">b</span>
-</span><span id="__span-10-16"><a id="__codelineno-10-16" name="__codelineno-10-16" href="#__codelineno-10-16"></a>
-</span><span id="__span-10-17"><a id="__codelineno-10-17" name="__codelineno-10-17" href="#__codelineno-10-17"></a>
-</span><span id="__span-10-18"><a id="__codelineno-10-18" name="__codelineno-10-18" href="#__codelineno-10-18"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-10-19"><a id="__codelineno-10-19" name="__codelineno-10-19" href="#__codelineno-10-19"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Stop At Stock Agent&quot;</span><span class="p">,</span>
-</span><span id="__span-10-20"><a id="__codelineno-10-20" name="__codelineno-10-20" href="#__codelineno-10-20"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Get weather or sum numbers.&quot;</span><span class="p">,</span>
-</span><span id="__span-10-21"><a id="__codelineno-10-21" name="__codelineno-10-21" href="#__codelineno-10-21"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">,</span> <span class="n">sum_numbers</span><span class="p">],</span>
-</span><span id="__span-10-22"><a id="__codelineno-10-22" name="__codelineno-10-22" href="#__codelineno-10-22"></a>    <span class="n">tool_use_behavior</span><span class="o">=</span><span class="n">StopAtTools</span><span class="p">(</span><span class="n">stop_at_tool_names</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;get_weather&quot;</span><span class="p">]),</span>
-</span><span id="__span-10-23"><a id="__codelineno-10-23" name="__codelineno-10-23" href="#__codelineno-10-23"></a><span class="p">)</span>
+</span><span id="__span-10-11"><a id="__codelineno-10-11" name="__codelineno-10-11" href="#__codelineno-10-11"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-10-12"><a id="__codelineno-10-12" name="__codelineno-10-12" href="#__codelineno-10-12"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Weather Agent&quot;</span><span class="p">,</span>
+</span><span id="__span-10-13"><a id="__codelineno-10-13" name="__codelineno-10-13" href="#__codelineno-10-13"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Retrieve weather details.&quot;</span><span class="p">,</span>
+</span><span id="__span-10-14"><a id="__codelineno-10-14" name="__codelineno-10-14" href="#__codelineno-10-14"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
+</span><span id="__span-10-15"><a id="__codelineno-10-15" name="__codelineno-10-15" href="#__codelineno-10-15"></a>    <span class="n">tool_use_behavior</span><span class="o">=</span><span class="s2">&quot;stop_on_first_tool&quot;</span><span class="p">,</span>
+</span><span id="__span-10-16"><a id="__codelineno-10-16" name="__codelineno-10-16" href="#__codelineno-10-16"></a><span class="p">)</span>
 </span></code></pre></div>
 <ul>
-<li><code>ToolsToFinalOutputFunction</code>: ツールの結果を処理し、最終出力を返して実行を終了するか、LLM による処理を続けるかを判断するカスタム関数です。</li>
+<li><code>StopAtTools(stop_at_tool_names=[...])</code>: 指定したツールのいずれかが呼び出されると実行を終了し、その出力を最終応答として使用します。</li>
 </ul>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">FunctionToolResult</span><span class="p">,</span> <span class="n">RunContextWrapper</span>
-</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.agent</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolsToFinalOutputResult</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span>
+</span><span id="__span-11-2"><a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.agent</span><span class="w"> </span><span class="kn">import</span> <span class="n">StopAtTools</span>
 </span><span id="__span-11-3"><a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
-</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">List</span><span class="p">,</span> <span class="n">Any</span>
+</span><span id="__span-11-4"><a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a>
 </span><span id="__span-11-5"><a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a>
-</span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a>
-</span><span id="__span-11-7"><a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a><span class="nd">@tool</span>
-</span><span id="__span-11-8"><a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_weather</span><span class="p">(</span><span class="n">city</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
-</span><span id="__span-11-9"><a id="__codelineno-11-9" name="__codelineno-11-9" href="#__codelineno-11-9"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Returns weather info for the specified city.&quot;&quot;&quot;</span>
-</span><span id="__span-11-10"><a id="__codelineno-11-10" name="__codelineno-11-10" href="#__codelineno-11-10"></a>    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;The weather in </span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s2"> is sunny&quot;</span>
+</span><span id="__span-11-6"><a id="__codelineno-11-6" name="__codelineno-11-6" href="#__codelineno-11-6"></a><span class="nd">@tool</span>
+</span><span id="__span-11-7"><a id="__codelineno-11-7" name="__codelineno-11-7" href="#__codelineno-11-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_weather</span><span class="p">(</span><span class="n">city</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+</span><span id="__span-11-8"><a id="__codelineno-11-8" name="__codelineno-11-8" href="#__codelineno-11-8"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Returns weather info for the specified city.&quot;&quot;&quot;</span>
+</span><span id="__span-11-9"><a id="__codelineno-11-9" name="__codelineno-11-9" href="#__codelineno-11-9"></a>    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;The weather in </span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s2"> is sunny&quot;</span>
+</span><span id="__span-11-10"><a id="__codelineno-11-10" name="__codelineno-11-10" href="#__codelineno-11-10"></a>
 </span><span id="__span-11-11"><a id="__codelineno-11-11" name="__codelineno-11-11" href="#__codelineno-11-11"></a>
-</span><span id="__span-11-12"><a id="__codelineno-11-12" name="__codelineno-11-12" href="#__codelineno-11-12"></a>
-</span><span id="__span-11-13"><a id="__codelineno-11-13" name="__codelineno-11-13" href="#__codelineno-11-13"></a><span class="k">def</span><span class="w"> </span><span class="nf">custom_tool_handler</span><span class="p">(</span>
-</span><span id="__span-11-14"><a id="__codelineno-11-14" name="__codelineno-11-14" href="#__codelineno-11-14"></a>    <span class="n">context</span><span class="p">:</span> <span class="n">RunContextWrapper</span><span class="p">[</span><span class="n">Any</span><span class="p">],</span> <span class="n">tool_results</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">FunctionToolResult</span><span class="p">]</span>
-</span><span id="__span-11-15"><a id="__codelineno-11-15" name="__codelineno-11-15" href="#__codelineno-11-15"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ToolsToFinalOutputResult</span><span class="p">:</span>
-</span><span id="__span-11-16"><a id="__codelineno-11-16" name="__codelineno-11-16" href="#__codelineno-11-16"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Processes tool results to decide final output.&quot;&quot;&quot;</span>
-</span><span id="__span-11-17"><a id="__codelineno-11-17" name="__codelineno-11-17" href="#__codelineno-11-17"></a>    <span class="k">for</span> <span class="n">result</span> <span class="ow">in</span> <span class="n">tool_results</span><span class="p">:</span>
-</span><span id="__span-11-18"><a id="__codelineno-11-18" name="__codelineno-11-18" href="#__codelineno-11-18"></a>        <span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">output</span> <span class="ow">and</span> <span class="s2">&quot;sunny&quot;</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">output</span><span class="p">:</span>
-</span><span id="__span-11-19"><a id="__codelineno-11-19" name="__codelineno-11-19" href="#__codelineno-11-19"></a>            <span class="k">return</span> <span class="n">ToolsToFinalOutputResult</span><span class="p">(</span>
-</span><span id="__span-11-20"><a id="__codelineno-11-20" name="__codelineno-11-20" href="#__codelineno-11-20"></a>                <span class="n">is_final_output</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">final_output</span><span class="o">=</span><span class="sa">f</span><span class="s2">&quot;Final weather: </span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">output</span><span class="si">}</span><span class="s2">&quot;</span>
-</span><span id="__span-11-21"><a id="__codelineno-11-21" name="__codelineno-11-21" href="#__codelineno-11-21"></a>            <span class="p">)</span>
-</span><span id="__span-11-22"><a id="__codelineno-11-22" name="__codelineno-11-22" href="#__codelineno-11-22"></a>    <span class="k">return</span> <span class="n">ToolsToFinalOutputResult</span><span class="p">(</span><span class="n">is_final_output</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">final_output</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
-</span><span id="__span-11-23"><a id="__codelineno-11-23" name="__codelineno-11-23" href="#__codelineno-11-23"></a>
-</span><span id="__span-11-24"><a id="__codelineno-11-24" name="__codelineno-11-24" href="#__codelineno-11-24"></a>
-</span><span id="__span-11-25"><a id="__codelineno-11-25" name="__codelineno-11-25" href="#__codelineno-11-25"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
-</span><span id="__span-11-26"><a id="__codelineno-11-26" name="__codelineno-11-26" href="#__codelineno-11-26"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Weather Agent&quot;</span><span class="p">,</span>
-</span><span id="__span-11-27"><a id="__codelineno-11-27" name="__codelineno-11-27" href="#__codelineno-11-27"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Retrieve weather details.&quot;</span><span class="p">,</span>
-</span><span id="__span-11-28"><a id="__codelineno-11-28" name="__codelineno-11-28" href="#__codelineno-11-28"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
-</span><span id="__span-11-29"><a id="__codelineno-11-29" name="__codelineno-11-29" href="#__codelineno-11-29"></a>    <span class="n">tool_use_behavior</span><span class="o">=</span><span class="n">custom_tool_handler</span><span class="p">,</span>
-</span><span id="__span-11-30"><a id="__codelineno-11-30" name="__codelineno-11-30" href="#__codelineno-11-30"></a><span class="p">)</span>
+</span><span id="__span-11-12"><a id="__codelineno-11-12" name="__codelineno-11-12" href="#__codelineno-11-12"></a><span class="nd">@tool</span>
+</span><span id="__span-11-13"><a id="__codelineno-11-13" name="__codelineno-11-13" href="#__codelineno-11-13"></a><span class="k">def</span><span class="w"> </span><span class="nf">sum_numbers</span><span class="p">(</span><span class="n">a</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+</span><span id="__span-11-14"><a id="__codelineno-11-14" name="__codelineno-11-14" href="#__codelineno-11-14"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Adds two numbers.&quot;&quot;&quot;</span>
+</span><span id="__span-11-15"><a id="__codelineno-11-15" name="__codelineno-11-15" href="#__codelineno-11-15"></a>    <span class="k">return</span> <span class="n">a</span> <span class="o">+</span> <span class="n">b</span>
+</span><span id="__span-11-16"><a id="__codelineno-11-16" name="__codelineno-11-16" href="#__codelineno-11-16"></a>
+</span><span id="__span-11-17"><a id="__codelineno-11-17" name="__codelineno-11-17" href="#__codelineno-11-17"></a>
+</span><span id="__span-11-18"><a id="__codelineno-11-18" name="__codelineno-11-18" href="#__codelineno-11-18"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-11-19"><a id="__codelineno-11-19" name="__codelineno-11-19" href="#__codelineno-11-19"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Stop At Stock Agent&quot;</span><span class="p">,</span>
+</span><span id="__span-11-20"><a id="__codelineno-11-20" name="__codelineno-11-20" href="#__codelineno-11-20"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Get weather or sum numbers.&quot;</span><span class="p">,</span>
+</span><span id="__span-11-21"><a id="__codelineno-11-21" name="__codelineno-11-21" href="#__codelineno-11-21"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">,</span> <span class="n">sum_numbers</span><span class="p">],</span>
+</span><span id="__span-11-22"><a id="__codelineno-11-22" name="__codelineno-11-22" href="#__codelineno-11-22"></a>    <span class="n">tool_use_behavior</span><span class="o">=</span><span class="n">StopAtTools</span><span class="p">(</span><span class="n">stop_at_tool_names</span><span class="o">=</span><span class="p">[</span><span class="s2">&quot;get_weather&quot;</span><span class="p">]),</span>
+</span><span id="__span-11-23"><a id="__codelineno-11-23" name="__codelineno-11-23" href="#__codelineno-11-23"></a><span class="p">)</span>
+</span></code></pre></div>
+<ul>
+<li><code>ToolsToFinalOutputFunction</code>: ツールの結果を処理し、最終出力を返して終了するか、LLMでの処理を続けるかを決めるカスタム関数です。</li>
+</ul>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">Agent</span><span class="p">,</span> <span class="n">FunctionToolResult</span><span class="p">,</span> <span class="n">RunContextWrapper</span>
+</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.agent</span><span class="w"> </span><span class="kn">import</span> <span class="n">ToolsToFinalOutputResult</span>
+</span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents.decorators</span><span class="w"> </span><span class="kn">import</span> <span class="n">tool</span>
+</span><span id="__span-12-4"><a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a><span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">List</span><span class="p">,</span> <span class="n">Any</span>
+</span><span id="__span-12-5"><a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a>
+</span><span id="__span-12-6"><a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a>
+</span><span id="__span-12-7"><a id="__codelineno-12-7" name="__codelineno-12-7" href="#__codelineno-12-7"></a><span class="nd">@tool</span>
+</span><span id="__span-12-8"><a id="__codelineno-12-8" name="__codelineno-12-8" href="#__codelineno-12-8"></a><span class="k">def</span><span class="w"> </span><span class="nf">get_weather</span><span class="p">(</span><span class="n">city</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
+</span><span id="__span-12-9"><a id="__codelineno-12-9" name="__codelineno-12-9" href="#__codelineno-12-9"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Returns weather info for the specified city.&quot;&quot;&quot;</span>
+</span><span id="__span-12-10"><a id="__codelineno-12-10" name="__codelineno-12-10" href="#__codelineno-12-10"></a>    <span class="k">return</span> <span class="sa">f</span><span class="s2">&quot;The weather in </span><span class="si">{</span><span class="n">city</span><span class="si">}</span><span class="s2"> is sunny&quot;</span>
+</span><span id="__span-12-11"><a id="__codelineno-12-11" name="__codelineno-12-11" href="#__codelineno-12-11"></a>
+</span><span id="__span-12-12"><a id="__codelineno-12-12" name="__codelineno-12-12" href="#__codelineno-12-12"></a>
+</span><span id="__span-12-13"><a id="__codelineno-12-13" name="__codelineno-12-13" href="#__codelineno-12-13"></a><span class="k">def</span><span class="w"> </span><span class="nf">custom_tool_handler</span><span class="p">(</span>
+</span><span id="__span-12-14"><a id="__codelineno-12-14" name="__codelineno-12-14" href="#__codelineno-12-14"></a>    <span class="n">context</span><span class="p">:</span> <span class="n">RunContextWrapper</span><span class="p">[</span><span class="n">Any</span><span class="p">],</span> <span class="n">tool_results</span><span class="p">:</span> <span class="n">List</span><span class="p">[</span><span class="n">FunctionToolResult</span><span class="p">]</span>
+</span><span id="__span-12-15"><a id="__codelineno-12-15" name="__codelineno-12-15" href="#__codelineno-12-15"></a><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">ToolsToFinalOutputResult</span><span class="p">:</span>
+</span><span id="__span-12-16"><a id="__codelineno-12-16" name="__codelineno-12-16" href="#__codelineno-12-16"></a><span class="w">    </span><span class="sd">&quot;&quot;&quot;Processes tool results to decide final output.&quot;&quot;&quot;</span>
+</span><span id="__span-12-17"><a id="__codelineno-12-17" name="__codelineno-12-17" href="#__codelineno-12-17"></a>    <span class="k">for</span> <span class="n">result</span> <span class="ow">in</span> <span class="n">tool_results</span><span class="p">:</span>
+</span><span id="__span-12-18"><a id="__codelineno-12-18" name="__codelineno-12-18" href="#__codelineno-12-18"></a>        <span class="k">if</span> <span class="n">result</span><span class="o">.</span><span class="n">output</span> <span class="ow">and</span> <span class="s2">&quot;sunny&quot;</span> <span class="ow">in</span> <span class="n">result</span><span class="o">.</span><span class="n">output</span><span class="p">:</span>
+</span><span id="__span-12-19"><a id="__codelineno-12-19" name="__codelineno-12-19" href="#__codelineno-12-19"></a>            <span class="k">return</span> <span class="n">ToolsToFinalOutputResult</span><span class="p">(</span>
+</span><span id="__span-12-20"><a id="__codelineno-12-20" name="__codelineno-12-20" href="#__codelineno-12-20"></a>                <span class="n">is_final_output</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">final_output</span><span class="o">=</span><span class="sa">f</span><span class="s2">&quot;Final weather: </span><span class="si">{</span><span class="n">result</span><span class="o">.</span><span class="n">output</span><span class="si">}</span><span class="s2">&quot;</span>
+</span><span id="__span-12-21"><a id="__codelineno-12-21" name="__codelineno-12-21" href="#__codelineno-12-21"></a>            <span class="p">)</span>
+</span><span id="__span-12-22"><a id="__codelineno-12-22" name="__codelineno-12-22" href="#__codelineno-12-22"></a>    <span class="k">return</span> <span class="n">ToolsToFinalOutputResult</span><span class="p">(</span><span class="n">is_final_output</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">final_output</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span>
+</span><span id="__span-12-23"><a id="__codelineno-12-23" name="__codelineno-12-23" href="#__codelineno-12-23"></a>
+</span><span id="__span-12-24"><a id="__codelineno-12-24" name="__codelineno-12-24" href="#__codelineno-12-24"></a>
+</span><span id="__span-12-25"><a id="__codelineno-12-25" name="__codelineno-12-25" href="#__codelineno-12-25"></a><span class="n">agent</span> <span class="o">=</span> <span class="n">Agent</span><span class="p">(</span>
+</span><span id="__span-12-26"><a id="__codelineno-12-26" name="__codelineno-12-26" href="#__codelineno-12-26"></a>    <span class="n">name</span><span class="o">=</span><span class="s2">&quot;Weather Agent&quot;</span><span class="p">,</span>
+</span><span id="__span-12-27"><a id="__codelineno-12-27" name="__codelineno-12-27" href="#__codelineno-12-27"></a>    <span class="n">instructions</span><span class="o">=</span><span class="s2">&quot;Retrieve weather details.&quot;</span><span class="p">,</span>
+</span><span id="__span-12-28"><a id="__codelineno-12-28" name="__codelineno-12-28" href="#__codelineno-12-28"></a>    <span class="n">tools</span><span class="o">=</span><span class="p">[</span><span class="n">get_weather</span><span class="p">],</span>
+</span><span id="__span-12-29"><a id="__codelineno-12-29" name="__codelineno-12-29" href="#__codelineno-12-29"></a>    <span class="n">tool_use_behavior</span><span class="o">=</span><span class="n">custom_tool_handler</span><span class="p">,</span>
+</span><span id="__span-12-30"><a id="__codelineno-12-30" name="__codelineno-12-30" href="#__codelineno-12-30"></a><span class="p">)</span>
 </span></code></pre></div>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>無限ループを防ぐため、フレームワークはツール呼び出し後に <code>tool_choice</code> を自動的に「auto」にリセットします。この動作は <a class="autorefs autorefs-internal" title="reset_tool_choice
+<p>無限ループを防ぐため、フレームワークはツールを呼び出した後に <code>tool_choice</code> を自動的に「auto」に戻します。この動作は <a class="autorefs autorefs-internal" title="reset_tool_choice
 
 
   
       class-attribute
       instance-attribute
-  " href="../../ref/agent/#agents.agent.Agent.reset_tool_choice"><code>agent.reset_tool_choice</code></a> で設定できます。無限ループが発生するのは、ツールの結果が LLM に送られるたびに、<code>tool_choice</code> によって LLM が再びツールを呼び出し、この処理が延々と繰り返されるためです。</p>
+  " href="../../ref/agent/#agents.agent.Agent.reset_tool_choice"><code>agent.reset_tool_choice</code></a> で設定できます。ツールの結果がLLMに渡されるたびに、<code>tool_choice</code> によってLLMが再びツール呼び出しを生成するため、この繰り返しを止めないと無限ループになります。</p>
 </div>
 
 
