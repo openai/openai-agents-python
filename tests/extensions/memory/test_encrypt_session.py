@@ -1242,6 +1242,30 @@ async def test_encrypted_redis_pop_cancellation_settles_read(
         await seed.aclose()
 
 
+async def test_encrypted_redis_pop_uses_client_encoding() -> None:
+    fakeredis = pytest.importorskip("fakeredis.aioredis")
+    from agents.extensions.memory import RedisSession
+
+    client = fakeredis.FakeRedis(encoding="utf-8-sig", decode_responses=True)
+    backend = RedisSession("history", redis_client=client)
+    session = EncryptedSession("history", backend, "original-key")
+    wrong_key = EncryptedSession("history", backend, "other-key")
+    items: list[TResponseInputItem] = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "second"},
+    ]
+    try:
+        await session.add_items(items)
+        assert await session.get_items() == items
+        with pytest.raises(InvalidToken):
+            await wrong_key.pop_item()
+        assert await session.get_items() == items
+        assert await session.pop_item() == items[-1]
+        assert await session.get_items() == items[:-1]
+    finally:
+        await client.aclose()
+
+
 async def test_encrypted_redis_pop_skips_invalid_bytes_with_decoded_client() -> None:
     fakeredis = pytest.importorskip("fakeredis.aioredis")
     from agents.extensions.memory import RedisSession

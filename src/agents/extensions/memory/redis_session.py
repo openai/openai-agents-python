@@ -801,11 +801,12 @@ class RedisSession(SessionABC):
     ) -> TResponseInputItem | None:
         """Claim one item while the caller retains the session lock."""
         while True:
+            use_watch = validate is not None and not self._pop_requires_script()
             if validate is None:
                 raw_msg = cast("bytes | str | None", await self._redis.rpop(self._messages_key))
             else:
                 # Settle the read and connection release before propagating cancellation.
-                if self._pop_requires_script():
+                if not use_watch:
                     read = self._redis.execute_command(
                         "EVAL", _POP_IF_UNCHANGED, 1, self._messages_key, NEVER_DECODE=True
                     )
@@ -818,7 +819,9 @@ class RedisSession(SessionABC):
                 return None
 
             try:
-                msg_str = raw_msg.decode("utf-8") if isinstance(raw_msg, bytes) else raw_msg
+                # Decode the watched row like a normal read but compare the original bytes.
+                message = self._redis.get_encoder().decode(raw_msg) if use_watch else raw_msg
+                msg_str = message.decode("utf-8") if isinstance(message, bytes) else message
                 item = await self._deserialize_item(msg_str)
             except (json.JSONDecodeError, UnicodeDecodeError):
                 # Discard a corrupt record only if it still occupies the tail.
