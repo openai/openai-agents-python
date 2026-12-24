@@ -5,6 +5,7 @@ import json
 import sqlite3
 import tempfile
 import threading
+from codecs import BOM_UTF8
 from contextlib import AsyncExitStack, closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -1242,11 +1243,34 @@ async def test_encrypted_redis_pop_cancellation_settles_read(
         await seed.aclose()
 
 
-async def test_encrypted_redis_pop_uses_client_encoding() -> None:
+@pytest.mark.parametrize("dedicated", [False, True], ids=["pooled", "dedicated"])
+@pytest.mark.parametrize("decode_responses", [False, True], ids=["bytes", "text"])
+async def test_encrypted_redis_pop_uses_client_encoding(
+    dedicated: bool, decode_responses: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     fakeredis = pytest.importorskip("fakeredis.aioredis")
     from agents.extensions.memory import RedisSession
 
-    client = fakeredis.FakeRedis(encoding="utf-8-sig", decode_responses=True)
+    client = fakeredis.FakeRedis(
+        encoding="utf-8-sig", decode_responses=decode_responses, single_connection_client=dedicated
+    )
+    if dedicated:
+        # Fakeredis lacks Lua without an optional extra. Check the encoded script and
+        # emulate its two operations against the same stored bytes as the public reads.
+        execute = client.execute_command
+
+        async def execute_with_eval(command: str, *args: Any, **kwargs: Any) -> Any:
+            if command != "EVAL":
+                return await execute(command, *args, **kwargs)
+            script, _, key, *expected = args
+            assert not client.get_encoder().encode(script).startswith(BOM_UTF8)
+            if not expected:
+                return await execute("LINDEX", key, -1, **kwargs)
+            assert expected == [await execute("LINDEX", key, -1, NEVER_DECODE=True)]
+            await execute("RPOP", key, NEVER_DECODE=True)
+            return 1
+
+        monkeypatch.setattr(client, "execute_command", execute_with_eval)
     backend = RedisSession("history", redis_client=client)
     session = EncryptedSession("history", backend, "original-key")
     wrong_key = EncryptedSession("history", backend, "other-key")
@@ -1262,6 +1286,8 @@ async def test_encrypted_redis_pop_uses_client_encoding() -> None:
         assert await session.get_items() == items
         assert await session.pop_item() == items[-1]
         assert await session.get_items() == items[:-1]
+        assert await backend.pop_item() is not None
+        assert await session.get_items() == []
     finally:
         await client.aclose()
 
