@@ -193,6 +193,29 @@ class TestSelectCompactionCandidateItems:
         assert result[0].get("role") == "assistant"
 
 
+class _RollingSession(SimpleListSession):
+    """Keep only the last two items after a write."""
+
+    async def add_items(self, items: list[TResponseInputItem]) -> None:
+        await super().add_items(items)
+        del self.saved_items[:-2]
+
+
+def _compaction_client(*output: TResponseInputItem) -> MagicMock:
+    client = MagicMock()
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=list(output)))
+    return client
+
+
+def _deferred_tool_agent() -> Agent[Any]:
+    return Agent(
+        name="test",
+        model=ScriptedModel([[get_function_tool_call("lookup")], [get_text_message("ok")]]),
+        tools=[get_function_tool(name="lookup", return_value="result")],
+        tool_use_behavior="stop_on_first_tool",
+    )
+
+
 class TestOpenAIResponsesCompactionSession:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("budget", [None, 2])
@@ -2531,6 +2554,60 @@ class TestOpenAIResponsesCompactionSession:
 
         assert observed["mode"] == "input"
         mock_client.responses.compact.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_automatic_snapshot_requires_approval_for_a_mode_only_change(self) -> None:
+        backend = SQLiteSession("test", session_settings={"limit": 2})
+        client = _compaction_client()
+        decide = MagicMock(side_effect=lambda ctx: ctx["compaction_mode"] == "previous_response_id")
+        session = OpenAIResponsesCompactionSession(
+            "test", backend, client=client, should_trigger_compaction=decide
+        )
+        try:
+            await session.add_items([{"role": "user", "content": "older"}])
+            model = ScriptedModel([ModelStep(output=[get_text_message("ok")], response_id="r")])
+            await Runner.run(
+                Agent(name="test", model=model),
+                "new",
+                session=session,
+                run_config=RunConfig(session_settings={"limit": 0}),
+            )
+            client.responses.compact.assert_not_awaited()
+            assert [call.args[0]["compaction_mode"] for call in decide.call_args_list] == [
+                "previous_response_id",
+                "input",
+            ]
+            assert len(await session.get_items(limit=3)) == 3
+        finally:
+            backend.close()
+
+    @pytest.mark.asyncio
+    async def test_deferred_approval_expires_when_the_store_evicts_the_tool_result(self) -> None:
+        def approve(context: dict[str, Any]) -> bool:
+            return any(
+                item.get("type") == "function_call_output" for item in context["session_items"]
+            )
+
+        client = _compaction_client()
+        decide = MagicMock(side_effect=approve)
+        session = OpenAIResponsesCompactionSession(
+            "test",
+            _RollingSession(),
+            client=client,
+            compaction_mode="input",
+            should_trigger_compaction=decide,
+        )
+        agent = _deferred_tool_agent()
+        await Runner.run(agent, "first", session=session)
+        pending = session._get_deferred_compaction_response_id()
+        assert pending is not None
+        await Runner.run(agent, "second", session=session)
+        client.responses.compact.assert_not_awaited()
+        retained = await session.get_items()
+        assert len(retained) == 2 and retained[0].get("content") == "second"
+        assert decide.call_count == 2
+        assert decide.call_args.args[0]["session_items"] == retained
+        assert session._get_deferred_compaction_response_id() == pending
 
     @pytest.mark.asyncio
     async def test_compaction_runs_after_deferred_tool_outputs_when_due(self) -> None:

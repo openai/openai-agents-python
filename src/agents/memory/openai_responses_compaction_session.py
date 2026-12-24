@@ -186,6 +186,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         self._session_items: list[TResponseInputItem] | None = None
         self._response_id: str | None = None
         self._deferred_response_id: str | None = None
+        self._deferred_approval: tuple[_ResolvedCompactionMode, tuple[str | None, ...]] | None = (
+            None
+        )
         self._last_unstored_response_id: str | None = None
         # Serialize wrapper mutations against compaction snapshot/replace/restore so a
         # cancellation rollback cannot rewrite past a newer concurrent write.
@@ -416,7 +419,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         suffix_start = 0
         if is_automatic:
             approved_session_items = session_items
-            approved_mode = resolved_mode
+            # Deferral allows later turns to extend the approved selection.
+            # A different mode or an evicted prefix requires fresh approval.
+            approval = self._deferred_approval if force and self._deferred_response_id else None
+            approved_mode, approved_prefix = approval or (resolved_mode, ())
             if read_snapshot is not None:
                 snapshot = await read_snapshot(len(model_items) + 1)
                 if _stop_requested():
@@ -528,6 +534,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 not should_compact
                 or session_items != approved_session_items
                 or resolved_mode != approved_mode
+                or (
+                    approved_prefix
+                    and self._item_digests(session_items[: len(approved_prefix)]) != approved_prefix
+                )
             ) and not self.should_trigger_compaction(
                 {
                     "response_id": self._response_id,
@@ -904,6 +914,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             )
             if should_compact and scope is self._compaction_scope:
                 self._deferred_response_id = response_id
+                self._deferred_approval = resolved_mode, self._item_digests(session_items)
 
     def _get_deferred_compaction_response_id(self) -> str | None:
         if self._generation_scope is not self._compaction_scope:
@@ -1004,6 +1015,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             self._deferred_response_id = None
             self._last_unstored_response_id = None
             self._mutation_generation += 1
+
+    def _item_digests(self, items: list[TResponseInputItem]) -> tuple[str | None, ...]:
+        ignore_ids = self._ignore_ids_for_matching
+        return tuple(digest_input_item(item, ignore_ids_for_matching=ignore_ids) for item in items)
 
     async def _ensure_compaction_candidates(
         self,
