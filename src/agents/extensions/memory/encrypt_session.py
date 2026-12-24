@@ -471,6 +471,26 @@ class EncryptedSession(SessionABC):
             wrapper=wrapper,
         )
 
+    async def _atomic_replace_items(
+        self,
+        items: list[TResponseInputItem],
+        *,
+        expected_digest: bytes | None = None,
+        on_commit: Callable[[], None] | None = None,
+    ) -> bool:
+        """Keep the store's approval bound to the encrypted aggregate."""
+        replace = getattr(type(self.underlying_session), "_atomic_replace_items", None)
+        if type(self) is not EncryptedSession or replace is None or expected_digest is None:
+            return False
+        return bool(
+            await replace(
+                self.underlying_session,
+                self._encrypt_items(items),
+                expected_digest=expected_digest,
+                on_commit=on_commit,
+            )
+        )
+
     async def pop_item(
         self,
         *,

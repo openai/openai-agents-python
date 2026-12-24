@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import traceback
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -14,7 +16,8 @@ from agents.extensions.memory import (
     DAPR_CONSISTENCY_STRONG,
     DaprSession,
 )
-from agents.testing import ScriptedModel
+from agents.memory import OpenAIResponsesCompactionSession
+from agents.testing import ModelStep, ScriptedModel
 from tests.test_responses import get_text_message
 
 # Mark all tests in this file as asyncio
@@ -43,6 +46,10 @@ class FakeDaprClient:
         # The Dapr SDK reports a missing etag as an empty string rather than None.
         response.etag = self._etags.get(key, "")
         return response
+
+    async def snapshot_messages(self, session: DaprSession) -> Mock:
+        """Capture the aggregate and ETag to replay a stale read."""
+        return await self.get_state("statestore", session._messages_key)
 
     async def save_state(
         self,
@@ -170,6 +177,28 @@ def agent() -> Agent:
     return Agent(name="test", model=ScriptedModel())
 
 
+def _open_session(
+    client: FakeDaprClient, session_id: str, *, limit: int | None = None
+) -> DaprSession:
+    """Open a session without clearing existing history or recording a clear."""
+    return DaprSession(
+        session_id=session_id,
+        state_store_name="statestore",
+        dapr_client=client,  # type: ignore[arg-type]
+        session_settings={"limit": limit} if limit is not None else None,
+    )
+
+
+def _user_items(*contents: str) -> list[TResponseInputItem]:
+    return [{"role": "user", "content": content} for content in contents]
+
+
+def _compaction_client(output: list[Any]) -> Mock:
+    client = Mock()
+    client.responses.compact = AsyncMock(return_value=Mock(output=output))
+    return client
+
+
 async def _create_test_session(
     fake_dapr_client: FakeDaprClient,
     session_id: str | None = None,
@@ -180,15 +209,8 @@ async def _create_test_session(
     if session_id is None:
         session_id = f"test_session_{uuid.uuid4().hex[:8]}"
 
-    session = DaprSession(
-        session_id=session_id,
-        state_store_name="statestore",
-        dapr_client=fake_dapr_client,  # type: ignore[arg-type]
-    )
-
-    # Clean up any existing data
+    session = _open_session(fake_dapr_client, session_id)
     await session.clear_session()
-
     return session
 
 
@@ -225,6 +247,929 @@ async def test_dapr_session_direct_ops(fake_dapr_client: FakeDaprClient):
 
     finally:
         await session.close()
+
+
+async def test_public_read_during_rejected_save_cannot_truncate_the_retry(
+    fake_dapr_client: FakeDaprClient,
+) -> None:
+    backend = _open_session(fake_dapr_client, "concurrent-read", limit=1)
+    client = _compaction_client([])
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, backend, client=client, should_trigger_compaction=lambda _: False
+    )
+    items = _user_items("A", "B")
+    await session.add_items(items[:1])
+    await session.run_compaction()
+    stale = await fake_dapr_client.snapshot_messages(backend)
+    await session.add_items(items[1:])
+    current = await fake_dapr_client.snapshot_messages(backend)
+    reads = iter([current, current])
+    queued: list[asyncio.Task[list[TResponseInputItem]]] = []
+
+    async def read_state(**kwargs: Any) -> Mock:
+        if fresh := next(reads, None):
+            return fresh
+        if not queued:
+            # Queue a public read behind the conditional replacement's lock.
+            queued.append(asyncio.create_task(session.get_items()))
+            await asyncio.sleep(0)
+            assert not queued[0].done()
+        return stale
+
+    with patch.object(fake_dapr_client, "get_state", side_effect=read_state):
+        await session.run_compaction({"force": True})
+        assert await queued[0] == items[:1]
+    assert await session.get_items(limit=2) == items
+    client.responses.compact.reset_mock()
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=items)
+    assert await session.get_items(limit=2) == []
+
+
+@pytest.mark.parametrize("mutation", ["replacement", "append", "pop"])
+async def test_conflict_after_a_client_retry_cannot_prove_a_rejected_write(
+    fake_dapr_client: FakeDaprClient, mutation: str
+) -> None:
+    from dapr.clients.retry import RetryPolicy
+
+    backend = await _create_test_session(fake_dapr_client)
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    client = _compaction_client([summary])
+    session = OpenAIResponsesCompactionSession(backend.session_id, backend, client=client)
+    items = _user_items("A", "B", "C")
+    await session.add_items(items[:2])
+    stale = await fake_dapr_client.snapshot_messages(backend)
+    save = fake_dapr_client.save_state
+
+    async def retry_after_lost_response(**kwargs: Any) -> None:
+        # The first RPC commits. Retrying with the original ETag conflicts.
+        await save(**kwargs)
+        await save(**kwargs)
+
+    with (
+        patch.object(fake_dapr_client, "retry_policy", RetryPolicy(max_attempts=2), create=True),
+        patch.object(fake_dapr_client, "save_state", side_effect=retry_after_lost_response),
+        patch.object(backend, "_calculate_retry_delay", return_value=0),
+        pytest.raises(RuntimeError, match="etag mismatch"),
+    ):
+        if mutation == "replacement":
+            await session.run_compaction({"force": True})
+        elif mutation == "append":
+            await session.add_items(items[2:])
+        else:
+            await session.pop_item()
+    assert (
+        await session.get_items()
+        == {"replacement": [summary], "append": items, "pop": items[:1]}[mutation]
+    )
+    client.responses.compact.reset_mock()
+    with patch.object(fake_dapr_client, "get_state", return_value=stale):
+        await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+
+
+async def test_nested_dapr_compaction_commits_only_after_catch_up(
+    fake_dapr_client: FakeDaprClient,
+) -> None:
+    backend = await _create_test_session(fake_dapr_client)
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    client = _compaction_client([summary])
+    inner = OpenAIResponsesCompactionSession(backend.session_id, backend, client=client)
+    outer = OpenAIResponsesCompactionSession(backend.session_id, inner, client=client)
+    items = _user_items("A", "B")
+    await outer.add_items(items[:1])
+    old = await fake_dapr_client.snapshot_messages(backend)
+    await outer.add_items(items[1:])
+    await inner.run_compaction({"response_id": "old"})
+    current = await fake_dapr_client.snapshot_messages(backend)
+    with patch.object(fake_dapr_client, "get_state", side_effect=[current, current, old]):
+        await outer.run_compaction({"force": True})
+    assert await outer.get_items() == items
+    await outer.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_with(model=outer.model, input=items)
+    assert await outer.get_items() == [summary]
+    await inner.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_with(model=inner.model, input=[summary])
+
+
+@pytest.mark.parametrize("clear", [True, False])
+async def test_fresh_response_replaces_empty_dapr_history_on_first_attempt(
+    fake_dapr_client: FakeDaprClient, clear: bool
+) -> None:
+    backend = await _create_test_session(fake_dapr_client)
+    client = _compaction_client([])
+    session = OpenAIResponsesCompactionSession(backend.session_id, backend, client=client)
+    await session.add_items([{"role": "user", "content": "previous"}])
+    if clear:
+        await session.clear_session()
+    else:
+        await session.run_compaction({"force": True})
+    # An intervening get_items would hide a stale digest from the previous write.
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    client.responses.compact.reset_mock()
+    client.responses.compact.return_value = Mock(output=[summary])
+    await session.run_compaction({"force": True, "response_id": "fresh"})
+    client.responses.compact.assert_awaited_once_with(
+        model=session.model, previous_response_id="fresh"
+    )
+    assert await session.get_items() == [summary]
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_interrupted_replacement_preserves_the_approved_window(
+    fake_dapr_client: FakeDaprClient, committed: bool
+) -> None:
+    backend = _open_session(fake_dapr_client, "timed-out", limit=1)
+    client = Mock()
+    items = _user_items("A", "B")
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    replacement = [items[0], summary]
+    client.responses.compact = AsyncMock(
+        side_effect=[Mock(output=replacement), Mock(output=[summary])]
+    )
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, backend, client=client, should_trigger_compaction=lambda _: False
+    )
+    await session.add_items(items[:1])
+    await session.run_compaction()
+    await session.add_items(items[1:])
+    current = await fake_dapr_client.snapshot_messages(backend)
+    if committed:
+        with (
+            patch.object(backend, "_read_created_at", side_effect=asyncio.CancelledError),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await session.run_compaction({"force": True})
+    else:
+        with (
+            patch.object(
+                fake_dapr_client, "get_state", side_effect=[current, current, TimeoutError()]
+            ),
+            pytest.raises(TimeoutError),
+        ):
+            await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=items)
+    expected = replacement if committed else items
+    assert await session.get_items(limit=3) == expected
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_with(model=session.model, input=expected)
+    assert await session.get_items(limit=3) == [summary]
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_batch_after_empty_dapr_replacement_keeps_all_acknowledged_items(
+    fake_dapr_client: FakeDaprClient, timeout: bool
+) -> None:
+    backend = _open_session(fake_dapr_client, "empty-replacement", limit=1)
+    client = _compaction_client([])
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, backend, client=client, should_trigger_compaction=lambda _: False
+    )
+    await session.run_compaction({"force": True, "response_id": "resp-1"})
+    client.responses.compact.assert_awaited_once()
+    client.responses.compact.reset_mock()
+    if timeout:
+        with (
+            patch.object(fake_dapr_client, "save_state", side_effect=TimeoutError),
+            pytest.raises(TimeoutError),
+        ):
+            await session.add_items([{"role": "user", "content": "failed"}])
+    await session.run_compaction()
+    items = _user_items("A", "B")
+    await session.add_items(items)
+    assert await session.get_items(limit=2) == items
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=items)
+    assert await session.get_items(limit=2) == []
+
+
+@pytest.mark.parametrize("mutation", ["replacement", "append", "pop", "clear"])
+async def test_confirmed_append_after_timeout_recovers_the_selected_window(
+    fake_dapr_client: FakeDaprClient, mutation: str
+) -> None:
+    backend = _open_session(fake_dapr_client, "retry-after-timeout", limit=1)
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    client = _compaction_client([summary])
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, backend, client=client, should_trigger_compaction=lambda _: False
+    )
+    items = _user_items("hidden", "A", "B", "D")
+    await session.add_items(items[:2])
+    await session.run_compaction()
+    await session.add_items(items[2:3])
+    operation = "delete_state" if mutation == "clear" else "save_state"
+    with (
+        patch.object(fake_dapr_client, operation, side_effect=TimeoutError),
+        pytest.raises(TimeoutError),
+    ):
+        if mutation == "replacement":
+            await session.run_compaction({"force": True})
+        elif mutation == "append":
+            await session.add_items([{"role": "user", "content": "failed"}])
+        elif mutation == "pop":
+            await session.pop_item()
+        else:
+            await session.clear_session()
+    client.responses.compact.reset_mock()
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    await session.add_items(items[3:])
+    assert await session.get_items(limit=4) == items
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=items[1:])
+    assert await session.get_items(limit=4) == [summary]
+
+
+async def test_compaction_rejects_stale_rollback_with_a_matching_suffix(
+    fake_dapr_client: FakeDaprClient,
+) -> None:
+    backend = _open_session(fake_dapr_client, "matching-suffix", limit=1)
+    client = _compaction_client([])
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, backend, client=client, should_trigger_compaction=lambda _: False
+    )
+    a, b = _user_items("A", "B")
+    await session.add_items([b, a])
+    stale = await fake_dapr_client.snapshot_messages(backend)
+    await session.add_items([b])
+    await session.run_compaction()
+    await session.add_items([a])
+
+    # The old aggregate matches the entire decision window but hides two rollback items.
+    current = await fake_dapr_client.snapshot_messages(backend)
+    with patch.object(fake_dapr_client, "get_state", side_effect=[current, stale]):
+        await session.run_compaction({"force": True})
+    assert await session.get_items(limit=4) == [b, a, b, a]
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=[b, a])
+    client.responses.compact.reset_mock()
+    session.max_rollback_items = 2
+    with pytest.raises(ValueError, match="max_rollback_items"):
+        await session.run_compaction({"force": True})
+    session.max_rollback_items = 4
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=[b, a])
+
+
+@pytest.mark.parametrize("limit", [None, 2])
+async def test_reopened_dapr_rechecks_budget_before_sending_a_newer_selection(
+    fake_dapr_client: FakeDaprClient,
+    limit: int | None,
+) -> None:
+    writer = await _create_test_session(fake_dapr_client)
+    backend = _open_session(fake_dapr_client, writer.session_id, limit=limit)
+    client = _compaction_client([])
+    decide = Mock(side_effect=[False, True])
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        backend,
+        client=client,
+        max_rollback_items=1,
+        should_trigger_compaction=decide,
+    )
+    items = _user_items("A", "B")
+    await writer.add_items(items[:1])
+    await session.run_compaction()
+    stale = await fake_dapr_client.snapshot_messages(backend)
+    await writer.add_items(items[1:])
+    current = await fake_dapr_client.snapshot_messages(backend)
+    with (
+        patch.object(fake_dapr_client, "get_state", side_effect=[stale, current, current]),
+        pytest.raises(ValueError, match="max_rollback_items"),
+    ):
+        await session.run_compaction()
+    client.responses.compact.assert_not_awaited()
+    assert decide.call_count == 1
+    assert await session.get_items(limit=2) == items
+
+
+async def test_stale_budget_read_does_not_truncate_a_compaction_retry(
+    fake_dapr_client: FakeDaprClient,
+) -> None:
+    backend = await _create_test_session(fake_dapr_client)
+    client = _compaction_client([])
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, backend, client=client, max_rollback_items=2
+    )
+    items = _user_items("A", "B", "C")
+    await session.add_items(items[:1])
+    await session.run_compaction()
+    stale = await fake_dapr_client.snapshot_messages(backend)
+    await session.add_items(items[1:])
+
+    current = await fake_dapr_client.snapshot_messages(backend)
+    with patch.object(fake_dapr_client, "get_state", side_effect=[stale, current, current]):
+        await session.run_compaction({"force": True})
+    with pytest.raises(ValueError, match="max_rollback_items"):
+        await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    session.max_rollback_items = 3
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=items)
+
+
+@pytest.mark.parametrize("outer", [False, True])
+async def test_encrypted_verification_must_cover_the_selected_dapr_revision(
+    fake_dapr_client: FakeDaprClient, outer: bool
+) -> None:
+    pytest.importorskip("cryptography")
+    from agents.extensions.memory import EncryptedSession
+
+    def reopen() -> DaprSession:
+        return _open_session(fake_dapr_client, "limited", limit=1)
+
+    backend = reopen()
+    writer = EncryptedSession("limited", backend, "test")
+    peer = EncryptedSession("limited", reopen(), "peer")
+    item: TResponseInputItem = {"role": "user", "content": "repeat"}
+    hidden: TResponseInputItem = {"role": "user", "content": "other key"}
+    await writer.add_items([item])
+    get_state = fake_dapr_client.get_state
+    old = await fake_dapr_client.snapshot_messages(backend)
+    await peer.add_items([hidden])
+    await writer.add_items([item])
+    client = _compaction_client([])
+    compact = OpenAIResponsesCompactionSession(
+        "limited",
+        reopen() if outer else EncryptedSession("limited", reopen(), "test"),
+        client=client,
+        max_rollback_items=3,
+    )
+    session = EncryptedSession("limited", compact, "test") if outer else compact
+    reads = 0
+
+    async def lag(*args: Any, **kwargs: Any) -> Any:
+        nonlocal reads
+        reads += 1
+        # Preflight and verification see the old history. Selection, the
+        # budget recheck and all subsequent reads see the current one.
+        return old if reads in (1, 4) else await get_state(*args, **kwargs)
+
+    with patch.object(fake_dapr_client, "get_state", side_effect=lag):
+        await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    assert await peer.get_items(limit=5) == [hidden]
+    assert await writer.get_items(limit=5) == [item, item]
+
+
+async def test_dapr_budget_recheck_keeps_hidden_plaintext_out_of_provider_errors(
+    fake_dapr_client: FakeDaprClient,
+) -> None:
+    pytest.importorskip("cryptography")
+    from agents.extensions.memory import EncryptedSession
+
+    backend = await _create_test_session(fake_dapr_client, "limited")
+    writer = EncryptedSession("limited", backend, "test")
+    await writer.add_items([{"role": "user", "content": "synthetic-hidden-history"}])
+    old = await fake_dapr_client.snapshot_messages(backend)
+    latest: TResponseInputItem = {"role": "user", "content": "latest"}
+    await writer.add_items([latest])
+    current = await fake_dapr_client.snapshot_messages(backend)
+    reader = _open_session(fake_dapr_client, "limited", limit=1)
+    client = Mock()
+    client.responses.compact = AsyncMock(side_effect=RuntimeError("provider unavailable"))
+    session = OpenAIResponsesCompactionSession(
+        "limited", EncryptedSession("limited", reader, "test"), client=client, max_rollback_items=3
+    )
+    with (
+        patch.object(fake_dapr_client, "get_state", side_effect=[old, current, current, current]),
+        pytest.raises(RuntimeError, match="provider unavailable") as exc,
+    ):
+        await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=[latest])
+    trace = traceback.TracebackException.from_exception(exc.value, capture_locals=True)
+    assert all("synthetic-hidden-history" not in str(frame.locals) for frame in trace.stack[1:])
+
+
+@pytest.mark.parametrize("encryption", ["inside", "outside", None])
+async def test_compaction_rejects_cleared_messages_of_the_same_length(
+    fake_dapr_client: FakeDaprClient, encryption: str | None
+) -> None:
+    if encryption is not None:
+        pytest.importorskip("cryptography")
+        from agents.extensions.memory import EncryptedSession
+
+    backend = await _create_test_session(fake_dapr_client)
+    client = _compaction_client([])
+    inner = (
+        EncryptedSession(backend.session_id, backend, "test") if encryption == "inside" else backend
+    )
+    compaction = OpenAIResponsesCompactionSession(backend.session_id, inner, client=client)
+    session = (
+        EncryptedSession(backend.session_id, compaction, "test")
+        if encryption == "outside"
+        else compaction
+    )
+    await session.add_items([{"role": "user", "content": "cleared"}])
+    stale = await fake_dapr_client.snapshot_messages(backend)
+    await session.clear_session()
+    kept: TResponseInputItem = {"role": "user", "content": "kept"}
+    await session.add_items([kept, {"role": "user", "content": "removed"}])
+    await session.pop_item()
+
+    with patch.object(fake_dapr_client, "get_state", return_value=stale):
+        await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    assert await session.get_items() == [kept]
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=compaction.model, input=[kept])
+
+
+@pytest.mark.parametrize(
+    ("error", "committed"),
+    [(TimeoutError, True), (asyncio.CancelledError, True), (TimeoutError, False)],
+)
+async def test_compaction_reconciles_an_unacknowledged_append(
+    fake_dapr_client: FakeDaprClient,
+    error: type[BaseException],
+    committed: bool,
+) -> None:
+    backend = await _create_test_session(fake_dapr_client)
+    client = _compaction_client([])
+    session = OpenAIResponsesCompactionSession(backend.session_id, backend, client=client)
+    items = _user_items("A", "B")
+    await session.add_items(items[:1])
+    stale = await fake_dapr_client.snapshot_messages(backend)
+    save = fake_dapr_client.save_state
+
+    async def lose_acknowledgement(**kwargs: Any) -> None:
+        if committed:
+            await save(**kwargs)
+        raise error()
+
+    with patch.object(fake_dapr_client, "save_state", side_effect=lose_acknowledgement):
+        with pytest.raises(error):
+            await session.add_items(items[1:])
+    with patch.object(fake_dapr_client, "get_state", return_value=stale):
+        await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    retained = items if committed else items[:1]
+    assert await session.get_items() == retained
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    next_item: TResponseInputItem = {"role": "user", "content": "C"}
+    await session.add_items([next_item])
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(
+        model=session.model, input=[*retained, next_item]
+    )
+
+
+@pytest.mark.parametrize("mutation", ["pop", "clear", "conflict", "missing"])
+async def test_failed_mutation_cannot_authorize_a_stale_read(
+    fake_dapr_client: FakeDaprClient, mutation: str
+) -> None:
+    backend = await _create_test_session(fake_dapr_client)
+    client = _compaction_client([])
+    session = OpenAIResponsesCompactionSession(backend.session_id, backend, client=client)
+    items = _user_items("A", "B")
+    empty = await fake_dapr_client.snapshot_messages(backend)
+    await session.add_items(items[:1])
+    old = await fake_dapr_client.snapshot_messages(backend)
+    await session.add_items(items[1:])
+    latest = await fake_dapr_client.snapshot_messages(backend)
+    stale = old
+    if mutation == "pop":
+        with patch.object(fake_dapr_client, "save_state", side_effect=TimeoutError):
+            with pytest.raises(TimeoutError):
+                await session.pop_item()
+    elif mutation == "clear":
+        delete = fake_dapr_client.delete_state
+
+        async def delete_then_fail(**kwargs: Any) -> None:
+            await delete(**kwargs)
+            raise asyncio.CancelledError
+
+        with patch.object(fake_dapr_client, "delete_state", side_effect=delete_then_fail):
+            with pytest.raises(asyncio.CancelledError):
+                await session.clear_session()
+        stale = latest
+        items = []
+    elif mutation == "conflict":
+        await session.add_items([{"role": "user", "content": "C"}])
+        with (
+            patch.object(fake_dapr_client, "get_state", return_value=old),
+            patch.object(backend, "_calculate_retry_delay", return_value=0),
+            pytest.raises(RuntimeError, match="etag mismatch"),
+        ):
+            await session.add_items(items[1:])
+        items.append({"role": "user", "content": "C"})
+        stale = latest
+    else:
+        with (
+            patch.object(fake_dapr_client, "get_state", return_value=empty),
+            pytest.raises(ValueError, match="unconfirmed Dapr session"),
+        ):
+            await session.add_items(items[1:])
+
+    with patch.object(fake_dapr_client, "get_state", return_value=stale):
+        await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    assert await session.get_items() == items
+    if mutation in ("conflict", "missing"):
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_awaited_once_with(model=session.model, input=items)
+
+
+@pytest.mark.parametrize("action", ["retry", "compact", "failed_pop", "cancelled_clear"])
+async def test_rejected_dapr_mutation_preserves_the_selected_window(
+    fake_dapr_client: FakeDaprClient, action: str
+) -> None:
+    backend = _open_session(fake_dapr_client, "rejected", limit=1)
+    missing = await fake_dapr_client.snapshot_messages(backend)
+    client = _compaction_client([])
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, backend, client=client, should_trigger_compaction=lambda _: False
+    )
+    items = _user_items("A", "B", "C")
+    await session.add_items(items[:1])
+    await session.run_compaction()
+    await session.add_items(items[1:2])
+    if action == "cancelled_clear":
+        started, release = asyncio.Event(), asyncio.Event()
+        read = fake_dapr_client.get_state
+
+        async def pause_read(**kwargs: Any) -> Mock:
+            started.set()
+            await release.wait()
+            return await read(**kwargs)
+
+        with patch.object(fake_dapr_client, "get_state", side_effect=pause_read):
+            reading = asyncio.create_task(session.get_items())
+            await started.wait()
+            clearing = asyncio.create_task(session.clear_session())
+            await asyncio.sleep(0)
+            clearing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await clearing
+            release.set()
+            assert await reading == items[1:2]
+    elif action == "failed_pop":
+        with (
+            patch.object(fake_dapr_client, "get_state", side_effect=TimeoutError),
+            pytest.raises(TimeoutError),
+        ):
+            await session.pop_item()
+    else:
+        with (
+            patch.object(fake_dapr_client, "get_state", return_value=missing),
+            pytest.raises(ValueError, match="unconfirmed Dapr session"),
+        ):
+            await session.add_items(items[-1:])
+    expected = items[:2]
+    if action in ("retry", "cancelled_clear"):
+        await session.add_items(items[-1:])
+        expected = items
+    assert await session.get_items(limit=3) == expected
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=expected)
+    assert await session.get_items(limit=3) == []
+
+
+@pytest.mark.parametrize("limit", [None, 1, 2])
+@pytest.mark.parametrize("action", ["retry", "append", "nested", "runner"])
+async def test_reopened_policy_read_does_not_impose_a_stale_limit(
+    fake_dapr_client: FakeDaprClient, limit: int | None, action: str
+) -> None:
+    writer = await _create_test_session(fake_dapr_client)
+    items = _user_items("A", "B")
+    await writer.add_items(items[:1])
+    stale = await fake_dapr_client.snapshot_messages(writer)
+    await writer.add_items(items[1:])
+
+    backend = _open_session(fake_dapr_client, writer.session_id, limit=limit)
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    client = _compaction_client([summary])
+    inner = (
+        OpenAIResponsesCompactionSession(backend.session_id, backend, client=client)
+        if action == "nested"
+        else backend
+    )
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, inner, client=client, should_trigger_compaction=lambda _: False
+    )
+    # A declined policy on a lagging replica must not turn one row into a read limit.
+    with patch.object(fake_dapr_client, "get_state", return_value=stale):
+        await session.run_compaction()
+    selected = items[-1:] if limit == 1 else items
+    if action == "runner":
+        model = ScriptedModel([ModelStep(output=[get_text_message("D")], response_id="r")])
+        await Runner.run(Agent(name="test", model=model), "C", session=session)
+        assert model.calls[0].input[: len(selected)] == selected
+    elif action in ("append", "nested"):
+        batch: list[TResponseInputItem] = [{"role": "user", "content": "C"}]
+        await session.add_items(batch)
+        selected = selected + batch
+
+    client.responses.compact.assert_not_awaited()
+    await session.run_compaction({"force": True})
+    if limit == 1 and action != "retry":
+        client.responses.compact.assert_not_awaited()
+        retained = await session.get_items(limit=10)
+        assert retained[:2] == items
+        assert retained[2].get("content") == "C"
+        backend.session_settings = None
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_awaited_once_with(model=session.model, input=retained)
+    elif action == "runner":
+        client.responses.compact.assert_awaited_once_with(
+            model=session.model, previous_response_id="r"
+        )
+    else:
+        client.responses.compact.assert_awaited_once_with(model=session.model, input=selected)
+    assert await session.get_items(limit=10) == [summary]
+
+
+class VersionedDaprSession(DaprSession):
+    async def _serialize_item(self, item: TResponseInputItem) -> str:
+        return "v1:" + await super()._serialize_item(item)
+
+    async def _deserialize_item(self, item: str) -> TResponseInputItem:
+        return await super()._deserialize_item(item.removeprefix("v1:"))
+
+
+async def test_skipped_peer_record_cannot_expand_compaction_into_hidden_history(
+    fake_dapr_client: FakeDaprClient,
+) -> None:
+    def wrap(cls: type[DaprSession]) -> OpenAIResponsesCompactionSession:
+        backend = cls(
+            "peer-codec",
+            state_store_name="statestore",
+            dapr_client=fake_dapr_client,  # type: ignore[arg-type]
+            session_settings={"limit": 1},
+        )
+        return OpenAIResponsesCompactionSession(
+            backend.session_id, backend, client=client, should_trigger_compaction=lambda _: False
+        )
+
+    client = _compaction_client([])
+    session, peer = wrap(DaprSession), wrap(VersionedDaprSession)
+    items = _user_items("hidden", "visible", "peer", "local")
+    await session.add_items(items[:2])
+    await session.run_compaction()
+    await peer.add_items(items[2:3])
+    await session.add_items(items[3:])
+    # Public retrieval still counts valid items. Compaction cannot backfill a gap.
+    assert await session.get_items(limit=3) == [items[0], items[1], items[3]]
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    assert await peer.get_items(limit=4) == items
+
+
+@pytest.mark.parametrize("lagging_reads", [1, 2, 3])
+async def test_reopened_compaction_cannot_replace_a_newer_dapr_revision(
+    fake_dapr_client: FakeDaprClient, lagging_reads: int
+) -> None:
+    def reopen() -> DaprSession:
+        return VersionedDaprSession(
+            "reopen",
+            state_store_name="statestore",
+            dapr_client=fake_dapr_client,  # type: ignore[arg-type]
+        )
+
+    writer = reopen()
+    items = _user_items("A", "B")
+    await writer.add_items(items[:1])
+    old = await fake_dapr_client.snapshot_messages(writer)
+    await writer.add_items(items[1:])
+    current = await fake_dapr_client.snapshot_messages(writer)
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    client = _compaction_client([summary])
+    session = OpenAIResponsesCompactionSession("reopen", reopen(), client=client)
+    with patch.object(fake_dapr_client, "get_state", side_effect=[old] * lagging_reads + [current]):
+        await session.run_compaction({"force": True})
+    assert await session.get_items() == items
+    client.responses.compact.reset_mock()
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=items)
+    assert await session.get_items() == [summary]
+    await session.add_items(items[:1])
+    assert await session.get_items() == [summary, items[0]]
+
+
+@pytest.mark.parametrize(
+    "action", ["append", "pop", "after_clear", "missing_with_ttl", "lost_clear"]
+)
+async def test_dapr_rejects_an_unguarded_update_from_an_old_replica(action: str) -> None:
+    class LastWriteWins(FakeDaprClient):
+        async def get_state(self, *args: Any, **kwargs: Any) -> Mock:
+            response = await super().get_state(*args, **kwargs)
+            response.etag = ""
+            return response
+
+        async def save_state(
+            self,
+            store_name: str,
+            key: str,
+            value: str | bytes,
+            state_metadata: dict[str, str] | None = None,
+            options: Any = None,
+            etag: str | None = None,
+        ) -> None:
+            await super().save_state(
+                store_name, key, value, state_metadata, options=None, etag=etag
+            )
+
+    store = LastWriteWins()
+    backend = DaprSession(
+        "unguarded",
+        state_store_name="statestore",
+        dapr_client=store,  # type: ignore[arg-type]
+        ttl=3600 if action == "missing_with_ttl" else None,
+    )
+    missing = await store.snapshot_messages(backend)
+    items = _user_items("A", "B", "C")
+    await backend.add_items(items[:1])
+    old = await store.snapshot_messages(backend)
+    await backend.add_items(items[1:2])
+    if action == "after_clear":
+        await backend.clear_session()
+    if action == "lost_clear":
+        old = await store.snapshot_messages(backend)
+        delete = store.delete_state
+
+        async def lose_acknowledgement(**kwargs: Any) -> None:
+            await delete(**kwargs)
+            raise TimeoutError
+
+        with (
+            patch.object(store, "delete_state", side_effect=lose_acknowledgement),
+            pytest.raises(TimeoutError),
+        ):
+            await backend.clear_session()
+        assert await backend.get_items() == []
+    if action == "missing_with_ttl":
+        old = missing
+    with (
+        patch.object(store, "get_state", return_value=old),
+        pytest.raises(ValueError, match="unconfirmed Dapr session"),
+    ):
+        if action == "pop":
+            await backend.pop_item()
+        else:
+            await backend.add_items(items[2:])
+    if action == "lost_clear":
+        assert await backend.get_items() == []
+        await backend.clear_session()
+        action = "after_clear"
+    assert await backend.get_items() == ([] if action == "after_clear" else items[:2])
+    await backend.add_items(items[2:])
+    assert await backend.get_items() == (items[2:] if action == "after_clear" else items)
+
+
+@pytest.mark.parametrize("committed", [False, True])
+async def test_compaction_replaces_dapr_history_in_one_save(
+    fake_dapr_client: FakeDaprClient, committed: bool
+) -> None:
+    backend = await _create_test_session(fake_dapr_client)
+    items = _user_items("A", "B")
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    replacement = [*items, summary]
+    client = _compaction_client(replacement)
+    session = OpenAIResponsesCompactionSession(backend.session_id, backend, client=client)
+    await session.add_items(items)
+    save = fake_dapr_client.save_state
+
+    async def interrupt_save(**kwargs: Any) -> None:
+        if committed:
+            await save(**kwargs)
+        raise asyncio.CancelledError
+
+    with (
+        patch.object(fake_dapr_client, "save_state", side_effect=interrupt_save),
+        patch.object(
+            fake_dapr_client, "delete_state", wraps=fake_dapr_client.delete_state
+        ) as delete,
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await session.run_compaction({"force": True})
+    delete.assert_not_awaited()
+    retained = replacement if committed else items
+    assert await session.get_items() == retained
+    client.responses.compact.reset_mock()
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    # Once an append confirms the state, the old selection may be too short.
+    new: TResponseInputItem = {"role": "user", "content": "C"}
+    await session.add_items([new])
+    client.responses.compact.return_value = Mock(output=[summary])
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=[*retained, new])
+    assert await session.get_items() == [summary]
+
+
+@pytest.mark.parametrize("cleared", [False, True])
+async def test_stale_runner_read_cannot_block_compaction_after_a_confirmed_append(
+    fake_dapr_client: FakeDaprClient,
+    cleared: bool,
+) -> None:
+    writer = await _create_test_session(fake_dapr_client)
+    items = _user_items("A", "B")
+    await writer.add_items(items[:1])
+    stale = await fake_dapr_client.snapshot_messages(writer)
+    if cleared:
+        await writer.clear_session()
+    await writer.add_items(items[1:])
+    backend = _open_session(fake_dapr_client, writer.session_id)
+    client = _compaction_client([])
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, backend, client=client, should_trigger_compaction=lambda _: True
+    )
+    read = fake_dapr_client.get_state
+    pending = [stale]
+
+    async def read_once(**kwargs: Any) -> Mock:
+        return pending.pop() if pending else await read(**kwargs)
+
+    model = ScriptedModel([ModelStep(output=[get_text_message("D")], response_id="r")])
+    with patch.object(fake_dapr_client, "get_state", side_effect=read_once):
+        await Runner.run(Agent(name="test", model=model), "C", session=session)
+    # The model missed B, so its response cannot replace the full history.
+    client.responses.compact.assert_not_awaited()
+    stored = await session.get_items()
+    retained = items[1:] if cleared else items
+    assert len(stored) == len(retained) + 2 and stored[:-2] == retained
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=stored)
+
+
+@pytest.mark.parametrize("outer", [False, True])
+async def test_auto_rechecks_expiry_before_reusing_a_runner_response(
+    fake_dapr_client: FakeDaprClient, outer: bool
+) -> None:
+    pytest.importorskip("cryptography")
+    from agents.extensions.memory import EncryptedSession
+
+    backend = await _create_test_session(fake_dapr_client)
+    client = _compaction_client([])
+    inner = backend if outer else EncryptedSession(backend.session_id, backend, "test", ttl=10)
+    compaction = OpenAIResponsesCompactionSession(
+        backend.session_id, inner, client=client, should_trigger_compaction=lambda _: False
+    )
+    session = (
+        EncryptedSession(backend.session_id, compaction, "test", ttl=10) if outer else compaction
+    )
+    with patch("cryptography.fernet.time.time", return_value=1000):
+        await session.add_items([{"role": "user", "content": "expired"}])
+    model = ScriptedModel([ModelStep(output=[get_text_message("D")], response_id="r")])
+    with patch("cryptography.fernet.time.time", return_value=1005):
+        await Runner.run(Agent(name="test", model=model), "C", session=session)
+    with patch("cryptography.fernet.time.time", return_value=1011):
+        retained = await session.get_items()
+        assert len(retained) == 2 and retained[0].get("content") == "C"
+        await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=compaction.model, input=retained)
+
+
+async def test_cancelled_dapr_metadata_write_settles_committed_replacement(
+    fake_dapr_client: FakeDaprClient,
+) -> None:
+    from types import SimpleNamespace
+
+    from agents.run_internal.session_persistence import (
+        digest_input_item,
+        resume_pending_session_write,
+    )
+
+    backend = await _create_test_session(fake_dapr_client)
+    client = Mock()
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[summary]))
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, backend, client=client, should_trigger_compaction=lambda _: True
+    )
+    items: list[TResponseInputItem] = [
+        {"role": "user", "content": "A"},
+        {"role": "assistant", "content": "B"},
+    ]
+    state: Any = SimpleNamespace(
+        _session_write_in_progress=False,
+        _pending_session_write={
+            "session_id": backend.session_id,
+            "items": items,
+            "before": None,
+            "persisted_count": 1,
+            "response_id": "r",
+        },
+    )
+    context: Any = SimpleNamespace(
+        _session_compaction_generation=0,
+        _session_compaction_model_exchange=(tuple(map(digest_input_item, items)), None),
+    )
+    save = fake_dapr_client.save_state
+
+    async def interrupt(**kwargs: Any) -> None:
+        if kwargs["key"] == backend._metadata_key and client.responses.compact.await_count:
+            raise asyncio.CancelledError
+        await save(**kwargs)
+
+    with (
+        patch.object(fake_dapr_client, "save_state", side_effect=interrupt),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await resume_pending_session_write(state, session, wrapper=context)
+    await resume_pending_session_write(state, session, wrapper=context)
+    assert await session.get_items() == [summary]
+    client.responses.compact.assert_awaited_once()
 
 
 async def test_runner_integration(agent: Agent, fake_dapr_client: FakeDaprClient):
@@ -298,6 +1243,135 @@ async def test_session_isolation(fake_dapr_client: FakeDaprClient):
             pass  # Ignore cleanup errors
         await session1.close()
         await session2.close()
+
+
+@pytest.mark.parametrize(("limit", "reopen"), [(None, False), (1, False), (1, True)])
+async def test_compaction_includes_history_adopted_on_conditional_append_retry(
+    conflict_dapr_client: ConflictFakeDaprClient, limit: int | None, reopen: bool
+) -> None:
+    backend = _open_session(conflict_dapr_client, "conflict", limit=limit)
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    client = _compaction_client([summary])
+    decide = Mock(side_effect=[False, True])
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id,
+        backend,
+        client=client,
+        should_trigger_compaction=decide,
+        max_rollback_items=4 if reopen else None,
+    )
+    initial = _user_items("old", "seed")
+    if reopen:
+        writer = await _create_test_session(conflict_dapr_client, backend.session_id)
+        await writer.add_items(initial * 2)
+        prior = await conflict_dapr_client.snapshot_messages(writer)
+        await writer.clear_session()
+        await writer.add_items(initial)
+        with patch.object(conflict_dapr_client, "get_state", return_value=prior):
+            await session.get_items()
+    else:
+        await session.add_items(initial)
+    await session.run_compaction()
+    latest: TResponseInputItem = {"role": "user", "content": "new"}
+    await session.add_items([latest])
+    peer: TResponseInputItem = {"role": "assistant", "content": "from-concurrent-writer"}
+    assert await session.get_items(limit=4) == [*initial, peer, latest]
+
+    await session.run_compaction()
+    if reopen:
+        # The same ETags could describe a replica catching up to older hidden items.
+        client.responses.compact.assert_not_awaited()
+        assert await session.get_items(limit=4) == [*initial, peer, latest]
+        backend.session_settings = None
+        await session.run_compaction()
+        limit = None
+    expected = (initial if limit is None else initial[-1:]) + [peer, latest]
+    assert decide.call_args.args[0]["session_items"] == expected
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=expected)
+    assert await session.get_items(limit=4) == [summary]
+
+
+@pytest.mark.parametrize("stale_policy", [False, True])
+async def test_stale_append_attempt_does_not_expand_a_reopened_selection(
+    fake_dapr_client: FakeDaprClient,
+    stale_policy: bool,
+) -> None:
+    writer = await _create_test_session(fake_dapr_client)
+    items = _user_items("A", "B", "C", "D")
+    await writer.add_items(items[:1])
+    stale = await fake_dapr_client.snapshot_messages(writer)
+    await writer.add_items(items[1:3])
+    backend = _open_session(fake_dapr_client, writer.session_id, limit=1)
+    client = _compaction_client([])
+    decide = Mock(side_effect=[False, True])
+    session = OpenAIResponsesCompactionSession(
+        backend.session_id, backend, client=client, should_trigger_compaction=decide
+    )
+    if stale_policy:
+        with patch.object(fake_dapr_client, "get_state", return_value=stale):
+            await session.run_compaction()
+        assert decide.call_args.args[0]["session_items"] == items[:1]
+    else:
+        await session.run_compaction()
+        assert decide.call_args.args[0]["session_items"] == items[2:3]
+    read = fake_dapr_client.get_state
+    lagging = iter([stale])
+
+    async def first_stale(**kwargs: Any) -> Mock:
+        return next(lagging, None) or await read(**kwargs)
+
+    with patch.object(fake_dapr_client, "get_state", side_effect=first_stale):
+        await session.add_items(items[3:])
+    assert await session.get_items(limit=4) == items
+    await session.run_compaction()
+    if stale_policy:
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_not_awaited()
+        assert await session.get_items(limit=4) == items
+        return
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=items[2:])
+    assert await session.get_items(limit=4) == []
+
+
+async def test_peer_pop_cannot_pull_a_hidden_item_into_the_selection(
+    fake_dapr_client: FakeDaprClient,
+) -> None:
+    client = _compaction_client([])
+
+    def reopen() -> OpenAIResponsesCompactionSession:
+        backend = _open_session(fake_dapr_client, "peer-pop", limit=1)
+        return OpenAIResponsesCompactionSession(
+            backend.session_id, backend, client=client, should_trigger_compaction=lambda _: False
+        )
+
+    session, peer = reopen(), reopen()
+    items = _user_items("hidden", "visible", "removed", "new")
+    await session.add_items(items[:2])
+    await session.run_compaction()
+    await session.add_items(items[2:3])
+    assert await peer.pop_item() == items[2]
+    await session.add_items(items[3:])
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    assert await session.get_items(limit=4) == [items[0], items[1], items[3]]
+
+
+async def test_first_summary_survives_an_immediate_conditional_append_retry(
+    conflict_dapr_client: ConflictFakeDaprClient,
+) -> None:
+    backend = _open_session(conflict_dapr_client, "first-summary", limit=1)
+    client = Mock()
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    client.responses.compact = AsyncMock(side_effect=[Mock(output=[summary]), Mock(output=[])])
+    session = OpenAIResponsesCompactionSession(backend.session_id, backend, client=client)
+    await session.run_compaction({"force": True, "response_id": "fresh"})
+    latest: TResponseInputItem = {"role": "user", "content": "next"}
+    await session.add_items([latest])
+    expected = [summary, {"role": "assistant", "content": "from-concurrent-writer"}, latest]
+    assert await session.get_items(limit=3) == expected
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_with(model=session.model, input=expected)
+    assert await session.get_items(limit=3) == []
 
 
 async def test_add_items_retries_on_concurrency(conflict_dapr_client: ConflictFakeDaprClient):
@@ -443,7 +1517,7 @@ async def test_get_items_limit_returns_fewer_when_history_exhausted(
 
 async def test_pop_item_skips_corrupt_most_recent(fake_dapr_client: FakeDaprClient):
     """pop_item skips corrupt newest entries and returns the next valid item."""
-    session = await _create_test_session(fake_dapr_client, "pop_corrupt")
+    session = _open_session(fake_dapr_client, "pop_corrupt")
 
     try:
         valid_item: TResponseInputItem = {"role": "user", "content": "valid"}
@@ -462,7 +1536,7 @@ async def test_pop_item_returns_none_after_dropping_only_corrupt_entries(
     fake_dapr_client: FakeDaprClient,
 ):
     """pop_item removes corrupt entries and returns None when no valid items remain."""
-    session = await _create_test_session(fake_dapr_client, "pop_only_corrupt")
+    session = _open_session(fake_dapr_client, "pop_only_corrupt")
 
     try:
         fake_dapr_client._state[session._messages_key] = json.dumps(

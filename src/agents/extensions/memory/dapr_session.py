@@ -24,9 +24,12 @@ Usage::
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import random
 import time
+from collections.abc import Callable
+from time import monotonic
 from typing import Any, Final, Literal
 
 from ._optional_imports import raise_optional_dependency_error
@@ -62,6 +65,9 @@ ConsistencyLevel = Literal["eventual", "strong"]
 DAPR_CONSISTENCY_EVENTUAL: ConsistencyLevel = "eventual"
 DAPR_CONSISTENCY_STRONG: ConsistencyLevel = "strong"
 
+_EMPTY_MESSAGES_DIGEST: Final[bytes] = hashlib.sha256(b"[]").digest()
+# After an uncertain mutation neither the old nor the intended aggregate proves success.
+_UNCONFIRMED_WRITE: Final[bytes] = b""
 _MAX_WRITE_ATTEMPTS: Final[int] = 5
 _RETRY_BASE_DELAY_SECONDS: Final[float] = 0.05
 _RETRY_MAX_DELAY_SECONDS: Final[float] = 1.0
@@ -110,6 +116,13 @@ class DaprSession(SessionABC):
         self._ttl = ttl
         self._consistency = consistency
         self._lock = asyncio.Lock()
+        # Keep only a digest so checking a replica never retains the session contents.
+        self._expected_messages_digest: bytes | None = None
+        self._prior_count = 0
+        # Predecessor digest, size and the growth beyond a confirmed prefix.
+        self._compaction_append: tuple[bytes, int, int | None] | None = None
+        self._earliest_expiry: float | None = None
+        self._compaction_read_digest: bytes | None = None
         self._owns_client = False  # Track if we own the Dapr client
         self._closed = False
         self._client_released = False
@@ -258,6 +271,12 @@ class DaprSession(SessionABC):
         return delay + random.uniform(0, 0.1 * delay)
 
     def _is_concurrency_conflict(self, error: Exception) -> bool:
+        # The client reports only its last RPC error. If it retries the same
+        # ETag after losing a successful response, a conflict can mean that
+        # the first attempt committed. Never replay that mutation ourselves.
+        retry_policy = getattr(self._dapr_client, "retry_policy", None)
+        if getattr(retry_policy, "max_attempts", 0) not in (0, 1):
+            return False
         code_attr = getattr(error, "code", None)
         if callable(code_attr):
             try:
@@ -324,6 +343,9 @@ class DaprSession(SessionABC):
             )
 
             messages = self._decode_messages(response.data)
+            # Public reads backfill skipped entries. Compaction must instead
+            # retain history if that would pull in older, unselected messages.
+            self._compaction_read_digest = self._messages_digest(messages)
             if not messages:
                 return []
             if session_limit is not None:
@@ -340,8 +362,9 @@ class DaprSession(SessionABC):
                         else:
                             item = msg
                     except (json.JSONDecodeError, TypeError):
-                        continue
+                        item = None
                     if item is None:
+                        self._compaction_read_digest = None
                         continue
                     latest_first.append(item)
                     if len(latest_first) == session_limit:
@@ -355,13 +378,93 @@ class DaprSession(SessionABC):
                         item = await self._deserialize_item(msg)
                     else:
                         item = msg
-                    if item is not None:
-                        items.append(item)
                 except (json.JSONDecodeError, TypeError):
+                    item = None
+                if item is None:
+                    self._compaction_read_digest = None
                     continue
+                items.append(item)
             return items
 
     _windowed_get_items = get_items
+
+    @staticmethod
+    def _messages_digest(messages: list[Any]) -> bytes:
+        return hashlib.sha256(json.dumps(messages, separators=(",", ":")).encode()).digest()
+
+    @property
+    def _compaction_write_token(self) -> object | None:
+        """Stable until a successful write, or None when a write may have committed."""
+        if self._expected_messages_digest is None:
+            return self
+        return self._expected_messages_digest or None
+
+    @property
+    def _compaction_read_current(self) -> bool | None:
+        if self._compaction_read_digest is None:
+            return False
+        if self._expected_messages_digest is None:
+            return None
+        return self._compaction_read_digest == self._expected_messages_digest
+
+    def _check_unguarded_update(self, messages: list[Any], etag: str | None) -> None:
+        # A write without an ETag is last-write-wins. Reject a stale read before
+        # it can erase an acknowledged append or resurrect a cleared message.
+        if etag or self._expected_messages_digest is None:
+            return
+        if self._expected_messages_digest == _UNCONFIRMED_WRITE:
+            # Only a guarded write or an acknowledged reset can resolve a
+            # lost acknowledgement. An unguarded read could predate a delete.
+            raise ValueError("Cannot update an unconfirmed Dapr session")
+        # An empty replica cannot indicate expiry before the last write's TTL.
+        if (
+            not messages
+            and self._earliest_expiry is not None
+            and monotonic() >= self._earliest_expiry
+        ):
+            return
+        if self._messages_digest(messages) != self._expected_messages_digest:
+            raise ValueError("Cannot update an unconfirmed Dapr session")
+
+    async def _save_messages(self, messages: list[Any], etag: str | None) -> None:
+        """Publish only acknowledged writes as evidence for compaction."""
+        data = json.dumps(messages, separators=(",", ":"))
+        earliest_expiry = monotonic() + self._ttl if self._ttl and self._ttl > 0 else None
+        try:
+            await self._dapr_client.save_state(
+                store_name=self._state_store_name,
+                key=self._messages_key,
+                value=data,
+                etag=etag,
+                state_metadata=self._get_metadata(),
+                options=self._get_state_options(concurrency=Concurrency.first_write),
+            )
+        except (Exception, asyncio.CancelledError) as error:
+            if isinstance(error, asyncio.CancelledError) or not self._is_concurrency_conflict(
+                error
+            ):
+                self._expected_messages_digest = _UNCONFIRMED_WRITE
+                self._prior_count = 0
+            raise
+        self._expected_messages_digest = hashlib.sha256(data.encode()).digest()
+        self._prior_count = len(messages)
+        self._earliest_expiry = earliest_expiry
+
+    async def _atomic_replace_items(
+        self,
+        items: list[TResponseInputItem],
+        *,
+        expected_digest: bytes,
+        on_commit: Callable[[], None],
+    ) -> bool:
+        """Keep serializer overrides, but never bypass custom storage or fall back to clearing."""
+        if (
+            type(self).add_items is not DaprSession.add_items
+            or type(self).clear_session is not DaprSession.clear_session
+            or type(self).get_items is not DaprSession.get_items
+        ):
+            return False
+        return await self._write_items(items, expected_digest=expected_digest, on_commit=on_commit)
 
     async def add_items(self, items: list[TResponseInputItem]) -> None:
         """Add new items to the conversation history.
@@ -373,6 +476,15 @@ class DaprSession(SessionABC):
         if not items:
             return
 
+        await self._write_items(items)
+
+    async def _write_items(
+        self,
+        items: list[TResponseInputItem],
+        *,
+        expected_digest: bytes | None = None,
+        on_commit: Callable[[], None] | None = None,
+    ) -> bool:
         async with self._lock:
             self._check_not_closed()
             serialized_items: list[str] = [await self._serialize_item(item) for item in items]
@@ -385,24 +497,45 @@ class DaprSession(SessionABC):
                     state_metadata=self._get_read_metadata(),
                 )
                 existing_messages = self._decode_messages_for_update(response.data)
-                updated_messages = existing_messages + serialized_items
-                messages_json = json.dumps(updated_messages, separators=(",", ":"))
-                etag = response.etag
+                if expected_digest is not None:
+                    # Bind the ETag to the aggregate approved by the decision, even on reopen.
+                    if self._messages_digest(existing_messages) != expected_digest:
+                        return False
+                    try:
+                        await self._save_messages(serialized_items, response.etag)
+                    except Exception as error:
+                        if self._is_concurrency_conflict(error):
+                            return False
+                        raise
+                    break
+                self._check_unguarded_update(existing_messages, response.etag)
+                # Count peer additions only when the accepted predecessor extends
+                # our last committed aggregate. A rejected attempt can be stale.
+                prior = self._expected_messages_digest
+                size = len(existing_messages)
+                digest = self._messages_digest(existing_messages)
+                growth = None
+                if prior == digest:
+                    growth = 0
+                elif (
+                    prior
+                    and size > self._prior_count
+                    and (self._messages_digest(existing_messages[: self._prior_count]) == prior)
+                ):
+                    growth = size - self._prior_count
                 try:
-                    await self._dapr_client.save_state(
-                        store_name=self._state_store_name,
-                        key=self._messages_key,
-                        value=messages_json,
-                        etag=etag,
-                        state_metadata=self._get_metadata(),
-                        options=self._get_state_options(concurrency=Concurrency.first_write),
-                    )
+                    await self._save_messages(existing_messages + serialized_items, response.etag)
+                    self._compaction_append = digest, size, growth
                     break
                 except Exception as error:
-                    should_retry = await self._handle_concurrency_conflict(error, attempt)
-                    if should_retry:
+                    if await self._handle_concurrency_conflict(error, attempt):
                         continue
                     raise
+
+            # A cancellation during derived metadata maintenance must not make
+            # Runner retry an append whose summary has already replaced it.
+            if on_commit is not None:
+                on_commit()
 
             # Update metadata, preserving created_at across subsequent writes. A plain write
             # would let a later append overwrite created_at with its own now, so the save is
@@ -453,6 +586,7 @@ class DaprSession(SessionABC):
                         diagnostic_extra=lambda: {"session_id": self.session_id},
                     )
                     break
+            return True
 
     async def pop_item(self) -> TResponseInputItem | None:
         """Remove and return the most recent item from the session.
@@ -474,18 +608,11 @@ class DaprSession(SessionABC):
                     messages = self._decode_messages(response.data)
                     if not messages:
                         return None
-                    last_item = messages.pop()
-                    messages_json = json.dumps(messages, separators=(",", ":"))
                     etag = getattr(response, "etag", None) or None
+                    self._check_unguarded_update(messages, etag)
+                    last_item = messages.pop()
                     try:
-                        await self._dapr_client.save_state(
-                            store_name=self._state_store_name,
-                            key=self._messages_key,
-                            value=messages_json,
-                            etag=etag,
-                            state_metadata=self._get_metadata(),
-                            options=self._get_state_options(concurrency=Concurrency.first_write),
-                        )
+                        await self._save_messages(messages, etag)
                         break
                     except Exception as error:
                         should_retry = await self._handle_concurrency_conflict(error, attempt)
@@ -503,12 +630,16 @@ class DaprSession(SessionABC):
         """Clear all items for this session."""
         async with self._lock:
             self._check_not_closed()
-            # Delete messages and metadata keys
+            # Revoke the old aggregate even if the delete commits but loses its acknowledgement.
+            self._expected_messages_digest = _UNCONFIRMED_WRITE
+            self._prior_count = 0
             await self._dapr_client.delete_state(
                 store_name=self._state_store_name,
                 key=self._messages_key,
                 options=self._get_state_options(),
             )
+            self._expected_messages_digest = _EMPTY_MESSAGES_DIGEST
+            self._prior_count = 0
 
             await self._dapr_client.delete_state(
                 store_name=self._state_store_name,

@@ -1746,8 +1746,7 @@ class TestOpenAIResponsesCompactionSession:
             client=mock_client,
             compaction_mode="input",
         )
-        # Warm wrapper caches so later add_items updates _session_items in place.
-        await session._ensure_compaction_candidates()
+        await session.run_compaction()
 
         compaction_task = asyncio.create_task(session.run_compaction({"force": True}))
         await underlying.restore_clear_started.wait()
@@ -1766,7 +1765,10 @@ class TestOpenAIResponsesCompactionSession:
 
         stored = await session.get_items()
         assert stored == [*history, newer_item]
-        assert session._session_items == [*history, newer_item]
+        decide = MagicMock(return_value=False)
+        session.should_trigger_compaction = decide
+        await session.run_compaction()
+        assert decide.call_args.args[0]["session_items"] == stored
         assert underlying.clear_calls == 2
         # 1) cancelled replacement add, 2) restore rewrite, 3) newer wrapper write.
         assert underlying.add_calls == 3
@@ -1833,8 +1835,7 @@ class TestOpenAIResponsesCompactionSession:
             client=mock_client,
             compaction_mode="input",
         )
-        await session._ensure_compaction_candidates()
-        warmed_items = list(session._session_items or [])
+        await session.run_compaction()
 
         compaction_task = asyncio.create_task(session.run_compaction({"force": True}))
         await underlying.restore_add_started.wait()
@@ -1852,7 +1853,10 @@ class TestOpenAIResponsesCompactionSession:
 
         stored = await session.get_items()
         assert stored == history
-        assert session._session_items == warmed_items
+        decide = MagicMock(return_value=False)
+        session.should_trigger_compaction = decide
+        await session.run_compaction()
+        assert decide.call_args.args[0]["session_items"] == history
         assert not session._mutation_lock.locked()
         assert underlying.clear_calls == 2
         assert underlying.add_calls == 2
