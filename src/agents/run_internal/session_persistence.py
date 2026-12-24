@@ -340,6 +340,7 @@ def commit_server_response(
     # A live message can arrive during the request or a filter can omit it.
     # Save any confirmed approval or patch result before running local hooks.
     delivered = bool(model_response._accepted_tool_result_digests)
+    hooks_started = False
     if not (
         accepted_ids
         or tracker.tracking_steered_task
@@ -362,7 +363,13 @@ def commit_server_response(
             )
             for response in chain((model_response,), reversed(run_state._model_responses))
         ):
-            return False
+            # A fully deferred turn stays open for add_input() until the tool batch settles.
+            # Only a failed batch calls back with a processed response on this path.
+            if not (
+                admission_items and processed_response is not None and processed_response.functions
+            ):
+                return False
+            hooks_started = True
 
     if not run_state._model_responses or run_state._model_responses[-1] is not model_response:
         run_state._model_responses.append(model_response)
@@ -372,7 +379,7 @@ def commit_server_response(
             list(processed_response.interruptions) if processed_response is not None else []
         ),
         response_accepted=True,
-        llm_end_hooks_started=False,
+        llm_end_hooks_started=hooks_started,
     )
     run_state._current_turn = current_turn
     run_state._conversation_id = tracker.conversation_id

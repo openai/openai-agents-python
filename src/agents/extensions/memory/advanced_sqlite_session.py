@@ -791,6 +791,13 @@ class AdvancedSQLiteSession(SQLiteSession):
         exists.
         """
 
+        return await self._pop_item_with_validation()
+
+    _validatable_pop = pop_item
+
+    async def _pop_item_with_validation(
+        self, validate: Callable[[TResponseInputItem], None] | None = None
+    ) -> TResponseInputItem | None:
         # Snapshot the current branch at call time so a concurrent
         # switch_to_branch() cannot redirect this pop to a different branch once
         # it has been dispatched to the worker thread.
@@ -829,6 +836,17 @@ class AdvancedSQLiteSession(SQLiteSession):
                             (message_id,),
                         )
                         message_row = cursor.fetchone()
+
+                        # Validate the claimed branch entry before cleaning up shared state.
+                        item = None
+                        if message_row is not None:
+                            try:
+                                item = json.loads(message_row[0])
+                            except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                                message_row = None
+                            else:
+                                if validate is not None:
+                                    validate(item)
 
                         # Drop the underlying message only if no other branch references it.
                         self._cleanup_orphaned_messages_sync(conn, message_id=message_id)
@@ -874,15 +892,9 @@ class AdvancedSQLiteSession(SQLiteSession):
                         )
                         conn.commit()
 
-                        if message_row is None:
-                            # Structure row pointed at a missing message; keep looking.
-                            continue
-
-                        try:
-                            return json.loads(message_row[0])
-                        except (json.JSONDecodeError, TypeError):
-                            # Drop corrupted JSON entries and keep looking for a valid item.
-                            continue
+                        # Keep looking after missing messages or corrupt JSON.
+                        if message_row is not None:
+                            return item
 
         return await _await_mutation(self._run_ordered_turn_operation(_pop_item_sync))
 

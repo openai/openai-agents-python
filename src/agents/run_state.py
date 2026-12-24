@@ -341,7 +341,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.26": "Preserves exact tool decisions independently of the default for undecided calls.",
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
     "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
-    "1.29": "Preserves provider items, effort updates, checkpoints and response turn decisions.",
+    "1.29": "Saves provider items, effort, checkpoints, turn decisions and unpublished approvals.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -922,8 +922,8 @@ class RunState(Generic[TContext, TAgent]):
     Strict MCP argument omissions, tool delivery records and pending compaction row IDs
     require at least 1.28. Without delivery records, older snapshots can resend hosted
     MCP approvals or status-only patch results. Provider items, saved effort updates,
-    checkpoints and turn decisions require 1.29. Use a worker that supports the highest
-    version needed by this run or any nested run.
+    checkpoints, turn decisions and approvals awaiting their first Session save require 1.29.
+    Use a worker that supports the highest version needed by this run or any nested run.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
     This SDK also reads schemas 1.0 through 1.22 and 1.25. It does not read the preview
@@ -1266,6 +1266,7 @@ class RunState(Generic[TContext, TAgent]):
     def get_interruptions(self) -> list[ToolApprovalItem]:
         """Return detached copies of pending interruptions for the current step."""
         # Import at runtime to avoid circular import
+        from .run_internal.approvals import approvals_from_step
         from .run_internal.run_steps import NextStepInterruption
 
         if self._current_step is None or not isinstance(self._current_step, NextStepInterruption):
@@ -1273,7 +1274,7 @@ class RunState(Generic[TContext, TAgent]):
         copy_error: UserError | None = None
         try:
             interruptions: list[ToolApprovalItem] = []
-            for item in self._current_step.interruptions:
+            for item in approvals_from_step(self._current_step):
                 copied_raw_item = _copy_tool_approval_raw_item(item.raw_item)
                 interruptions.append(
                     dataclasses.replace(
@@ -2355,8 +2356,8 @@ class RunState(Generic[TContext, TAgent]):
 
         Saves use 1.26 unless a feature needs a newer reader. Local MCP approval policies
         need 1.27. Strict MCP omissions, tool delivery records and pending compaction
-        row IDs need 1.28. Provider items, saved effort updates, checkpoints and turn
-        decisions need 1.29.
+        row IDs need 1.28. Provider items, saved effort updates, checkpoints, turn
+        decisions and approvals awaiting their first Session save need 1.29.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -2649,7 +2650,7 @@ class RunState(Generic[TContext, TAgent]):
             if isinstance(item, ToolApprovalItem)
         ]
 
-        return {
+        interruption_step: dict[str, Any] = {
             "type": "next_step_interruption",
             "data": {
                 "interruptions": interruptions_data,
@@ -2657,6 +2658,9 @@ class RunState(Generic[TContext, TAgent]):
                 "llm_end_hooks_started": self._current_step.llm_end_hooks_started,
             },
         }
+        if self._current_step.awaiting_session_write:
+            interruption_step["awaiting_session_write"] = True
+        return interruption_step
 
     def _serialize_item(
         self,
@@ -4795,7 +4799,9 @@ def _has_provider_items(saved: Mapping[str, Any]) -> bool:
     ):
         return True
     step = saved.get("current_step")
-    if isinstance(step, Mapping) and "checkpoint_reason" in step:
+    if isinstance(step, Mapping) and (
+        "checkpoint_reason" in step or "awaiting_session_write" in step
+    ):
         return True
     responses = saved.get("model_responses")
     if isinstance(responses, list):
@@ -5423,6 +5429,7 @@ async def _build_run_state_from_json(
             llm_end_hooks_started=bool(
                 current_step_data.get("data", {}).get("llm_end_hooks_started", True)
             ),
+            awaiting_session_write=current_step_data.get("awaiting_session_write") is True,
         )
         _restore_current_response_item_identities(
             state,

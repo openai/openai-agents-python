@@ -19,7 +19,14 @@ from .._tool_identity import MCPOmissions, MCPToolBinding, normalize_mcp_argumen
 from ..agent import Agent, ToolsToFinalOutputResult
 from ..guardrail import OutputGuardrailResult
 from ..handoffs import Handoff
-from ..items import HandoffOutputItem, ModelResponse, RunItem, ToolApprovalItem, TResponseInputItem
+from ..items import (
+    HandoffOutputItem,
+    ModelResponse,
+    RunItem,
+    ToolApprovalItem,
+    ToolCallOutputItem,
+    TResponseInputItem,
+)
 from ..tool import (
     ApplyPatchTool,
     ComputerTool,
@@ -293,6 +300,9 @@ class NextStepInterruption:
     llm_end_hooks_started: bool = True
     """Whether response-end hooks started before the interruption was persisted."""
 
+    awaiting_session_write: bool = False
+    """Whether these new approvals still await their first Session save."""
+
 
 @dataclass
 class SingleStepResult:
@@ -343,8 +353,18 @@ class SingleStepResult:
     has_recovered_items: bool = False
     """Whether this step delivers items checkpointed before a failed callback."""
 
-    def continuation_step(self, *, resuming: bool) -> NextStepRunAgain | None:
-        """Keep a checkpoint or advance a resumed run to its next model call."""
+    def continuation_step(
+        self, *, resuming: bool, with_session: bool
+    ) -> NextStepRunAgain | NextStepInterruption | None:
+        """Keep the step a caller must resume if saving this turn fails."""
+        if (
+            resuming
+            and with_session
+            and isinstance(self.next_step, NextStepInterruption)
+            and any(isinstance(item, ToolCallOutputItem) for item in self.new_step_items)
+        ):
+            # Keep the original pause for publication only after the save succeeds.
+            return dataclasses.replace(self.next_step, awaiting_session_write=True)
         if isinstance(self.next_step, NextStepRunAgain):
             return self.next_step if resuming or self.next_step.checkpoint_reason else None
         if resuming and isinstance(self.next_step, NextStepHandoff):

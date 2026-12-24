@@ -124,6 +124,8 @@ def _write_start_data(
     *,
     user: str | User | None = None,
     owner_only: bool = False,
+    execute_bits: int = 0,
+    checksum: str | None = None,
 ) -> dict[str, object]:
     user_value = user.name if isinstance(user, User) else user
     out: dict[str, object] = {"path": str(path), "user": user_value}
@@ -729,6 +731,20 @@ class SandboxSession(BaseSandboxSession):
         user: str | User | None = None,
     ) -> None:
         await self._inner.write(path, data, user=user)
+
+    @instrumented_op("write", data=_write_start_data)
+    async def _write_with_execute_bits(
+        self,
+        path: Path,
+        data: io.IOBase,
+        *,
+        execute_bits: int,
+        checksum: str,
+        user: str | User | None = None,
+    ) -> None:
+        await self._inner._write_with_execute_bits(
+            path, data, execute_bits=execute_bits, checksum=checksum, user=user
+        )
 
     @instrumented_op("write", data=_write_start_data)
     async def _write_new_file(

@@ -1330,6 +1330,87 @@ def _charge_pair(items: list[TResponseInputItem]) -> list[str]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True], ids=["run", "streamed"])
+@pytest.mark.parametrize("failure,round_trip", [("before", False), ("after", True)])
+async def test_resumed_mixed_turn_recovers_original_approval(
+    streamed: bool, failure: str, round_trip: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _FailingResumeSession()
+    effects: list[str] = []
+    failed_rollouts: list[list[ToolApprovalItem]] = []
+
+    # Capture the non-streamed failure record before sandbox memory generation.
+    async def capture_failure(_runtime: SandboxRuntime, **payload: Any) -> None:
+        failed_rollouts.append(payload["interruptions"])
+
+    monkeypatch.setattr(SandboxRuntime, "enqueue_memory_payload", capture_failure)
+
+    @tool(needs_approval=True)
+    async def notify() -> str:
+        effects.append("notify")
+        return "sent"
+
+    @tool
+    async def charge() -> str:
+        effects.append("charge")
+        session.failure = failure
+        return "receipt"
+
+    model = ScriptedModel(
+        [
+            [get_function_tool_call("notify", "{}", call_id="first")],
+            [
+                get_function_tool_call("charge", "{}", call_id="charge-1"),
+                get_function_tool_call("notify", "{}", call_id="notify-1"),
+            ],
+            [get_text_message("done")],
+        ]
+    )
+    agent = Agent(name="payment", model=model, tools=[charge, notify])
+    paused = await _run_session_resume(agent, "charge and notify", session, streamed)
+    state = paused.to_state()
+    state.reject(state.get_interruptions()[0])
+
+    if streamed and round_trip:
+        failed = Runner.run_streamed(
+            agent, state, session=session, run_config=RunConfig(tracing_disabled=True)
+        )
+        with pytest.raises(RuntimeError, match="session append failed"):
+            async for _ in failed.stream_events():
+                pass
+        assert not failed.interruptions
+        state = failed.to_state()
+    else:
+        with pytest.raises(RuntimeError, match="session append failed"):
+            await _run_session_resume(agent, state, session, streamed)
+    assert effects == ["charge"]
+    assert not state.get_interruptions()
+    if not streamed:
+        assert failed_rollouts == [[]]
+    if round_trip:
+        saved = state.to_json()
+        assert saved["$schemaVersion"] == "1.29"
+        state = await RunState.from_json(agent, saved)
+        assert not state.get_interruptions()
+
+    recovered = await _run_session_resume(agent, state, session, streamed)
+    assert len(model.calls) == 2
+    assert [item.raw_item.call_id for item in recovered.interruptions] == ["notify-1"]
+    pair = ["function_call", "function_call_output"]
+    assert _charge_pair(await session.get_items()) == pair
+
+    state = recovered.to_state()
+    state.approve(state.get_interruptions()[0])
+    result = await _run_session_resume(agent, state, session, streamed)
+    assert result.final_output == "done"
+    assert effects == ["charge", "notify"]
+    assert _charge_pair(model.calls[-1].input) == pair
+    stored = await session.get_items()
+    assert _charge_pair(stored) == pair
+    assert [item.get("type") for item in stored if item.get("call_id") == "notify-1"] == pair
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failing_streamed,retry_streamed", [(False, False), (False, True), (True, False), (True, True)]
 )

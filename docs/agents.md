@@ -36,8 +36,8 @@ The most common properties of an agent are:
 | `tools` | no | Tools the agent can call. See [Tools](tools.md). |
 | `mcp_servers` | no | MCP servers that provide MCP-backed tools to the agent. See the [MCP guide](mcp.md). |
 | `mcp_config` | no | Fine-tune how MCP tools are prepared, such as converting their schemas to strict mode and formatting MCP failures. See the [MCP guide](mcp.md#agent-level-mcp-configuration). |
-| `input_guardrails` | no | Check input when this agent starts the run. To also check input when another agent hands off to this agent, enable [input guardrails after a handoff](guardrails.md#input-guardrails-after-a-handoff). |
-| `output_guardrails` | no | Guardrails that run on the final output for this agent. See [Guardrails](guardrails.md). |
+| `input_guardrails` | no | Check the initial request if this agent starts the run. Also check new input when this agent receives it. To check the destination agent's full input, enable [input guardrails after a handoff](guardrails.md#input-guardrails-after-a-handoff). |
+| `output_guardrails` | no | Check each answer this agent proposes. See [Guardrails](guardrails.md). |
 | `output_type` | no | Structured output type instead of plain text. See [Output types](#output-types). |
 | `hooks` | no | Agent-scoped lifecycle callbacks. See [Lifecycle events (hooks)](#lifecycle-events-hooks). |
 | `tool_use_behavior` | no | Control whether tool results loop back to the model or end the run. See [Tool use behavior](#tool-use-behavior). |
@@ -226,9 +226,10 @@ The callback context also changes depending on the event:
 
 Typical hook timing:
 
--   `on_agent_start`: when a specific agent begins running; `on_agent_end`: when that agent finishes producing a final output.
+-   `on_agent_start` runs when an agent starts.
+-   `on_agent_end` runs when the agent proposes an answer. With [live input](running_agents.md#send-input-to-an-active-run), this hook can run more than once. Wait for the [final output](results.md#final-output) before publishing an answer.
 -   `on_llm_start` / `on_llm_end`: immediately around each model call.
-- `on_tool_start` / `on_tool_end`: around each local tool invocation. For function tools, the hook `context` is typically a `ToolContext`, so you can inspect tool-call metadata such as `tool_call_id`.
+-   `on_tool_start` and `on_tool_end` track attempts to invoke a local tool. For function tools, the hook `context` is typically a `ToolContext`, so you can match events by `tool_call_id`. See [Count function executions](#count-function-executions).
 -   `on_handoff`: when control moves from one agent to another.
 
 `AgentHooks.on_handoff` runs on the agent handing off control. Its `agent` parameter is the receiving agent, and `source` is the sending agent that owns the hooks. For example, when Triage hands off to Billing, the SDK calls Triage's hook with `agent=Billing` and `source=Triage`.
@@ -257,9 +258,50 @@ print(result.final_output)
 
 For the full callback surface, see the [Lifecycle API reference](ref/lifecycle.md).
 
+### Count function executions
+
+For a function decorated with `@tool`, the SDK can call `on_tool_start` before it validates the arguments. If validation fails, the function never starts, but the default error handler still returns a result to `on_tool_end`. The error message is the same as when the function raises an exception.
+
+To count how often the function starts, record `ctx.tool_call_id` on its first line. This example passes a fresh list as the [run context](context.md) and uses a [scripted model](testing.md#test-a-tool-workflow) to make three calls without an API key.
+
+```python
+from agents import Agent, RunConfig, Runner
+from agents.decorators import tool
+from agents.testing import ScriptedModel, assistant_message, function_call
+from agents.tool_context import ToolContext
+
+
+@tool
+async def divide(ctx: ToolContext[list[str]], divisor: int) -> float:
+    ctx.context.append(ctx.tool_call_id)
+    return 10 / divisor
+
+
+calls = [
+    function_call("divide", {"divisor": 2}, call_id="valid"),
+    function_call("divide", {"divisor": "abc"}, call_id="invalid"),
+    function_call("divide", {"divisor": 0}, call_id="zero"),
+]
+model = ScriptedModel([calls, [assistant_message("Done.")]])
+agent = Agent[list[str]](name="Calculator", model=model, tools=[divide])
+started: list[str] = []
+Runner.run_sync(
+    agent,
+    "Divide 10 by each value.",
+    context=started,
+    run_config=RunConfig(tracing_disabled=True),
+)
+model.assert_complete()
+print(len(started))  # 2
+```
+
+If you attach both tool hooks, each runs three times. The function starts twice. The SDK rejects `"abc"` before calling `divide`. The call with `0` counts because `divide` records the call ID before it raises `ZeroDivisionError`.
+
+You can [customize how function tools handle errors](tools.md#handling-errors-in-function-tools). With `@tool(failure_error_function=None)`, the runner raises an error for either failure in this example and skips `on_tool_end` for the failed call.
+
 ## Guardrails
 
-Guardrails allow you to run checks/validations on user input in parallel to the agent running, and on the agent's output once it is produced. For example, you could screen the user's input and agent's output for relevance. Read more in the [guardrails](guardrails.md) documentation.
+Input guardrails can check the initial request while the agent runs. Output guardrails check the answer the agent proposes. For example, you could screen the user's input and agent's output for relevance. Read more in the [guardrails](guardrails.md) documentation.
 
 ## Cloning/copying agents
 

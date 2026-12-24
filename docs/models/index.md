@@ -1,105 +1,53 @@
 # Models
 
-The Agents SDK comes with out-of-the-box support for OpenAI models in two flavors:
-
--   **Recommended**: the [`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel], which calls OpenAI APIs using the new [Responses API](https://platform.openai.com/docs/api-reference/responses).
--   The [`OpenAIChatCompletionsModel`][agents.models.openai_chatcompletions.OpenAIChatCompletionsModel], which calls OpenAI APIs using the [Chat Completions API](https://platform.openai.com/docs/api-reference/chat).
-
-## Decisions API
-
-Use the [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions) for classification alongside an agent run. Call `AsyncOpenAI.decisions.create()` directly, then use the answer in an existing Agents SDK guardrail, approval callback, or model-selection step. Decisions does not implement the Agents SDK `Model` interface.
-
-Install `openai>=3.26.0,<4` to use the native Decisions client. The Agents SDK's minimum dependency version alone does not guarantee that the Decisions resource is available. Configure the native client explicitly, including any custom credentials or base URL; Agents SDK defaults such as `set_default_openai_client()` do not configure a separately constructed `AsyncOpenAI` instance.
-
-The [runnable Decisions examples](https://github.com/openai/openai-agents-python/tree/main/examples/decisions) demonstrate three workflows:
-
-| Workflow | Existing SDK API | Application responsibility |
-| --- | --- | --- |
-| Check the initial request | `@input_guardrail(run_in_parallel=False)` | Choose a predicate and a threshold; handle refusals before the agent starts. |
-| Review function-tool content | `@tool_input_guardrail` or callable `needs_approval` | Define the content policy and choose whether to reject the call or request human approval. |
-| Select a model before a run | `agent.clone(model=...)` | Map a choice answer to an allowed model and choose a refusal fallback. |
-
-### Read answers by name
-
-A Decisions request can contain predicate, choice, and score questions. The native response contains an `answers` list. Index the answers by their question names, then inspect each answer's `type` before reading its type-specific fields:
+For most agents, start with the default OpenAI provider and the Responses API. Omit `model` to use the [default model](#default-model), or pass a model name to [`Agent`][agents.agent.Agent] to choose one for that agent.
 
 ```python
-from openai import AsyncOpenAI
+from agents import Agent
 
-
-async def is_support_request(client: AsyncOpenAI, text: str) -> bool:
-    decision = await client.decisions.create(
-        model="gpt-6-luna",
-        input=text,
-        questions=[
-            {
-                "type": "predicate",
-                "name": "in_scope",
-                "instructions": "Is this a request for help with a software product?",
-            }
-        ],
-    )
-    answers = {answer.name: answer for answer in decision.answers}
-    answer = answers.get("in_scope")
-    if answer is None or answer.type != "predicate":
-        return False
-    return answer.probability >= 0.8
+assistant = Agent(name="Assistant")
+researcher = Agent(name="Researcher", model="gpt-6.2-sol")
 ```
-
-The threshold above is illustrative. Select thresholds using labeled examples from your application. A refusal applies to one question; another question in the same response can still return an answer. Decide separately how each workflow handles a refusal, a missing answer, or an API error. The examples propagate API errors rather than treating an unavailable classifier as an affirmative answer.
-
-### Define the integration boundary
-
-The input-guardrail example accepts a single text request and blocks agent execution until the check finishes. The tool example evaluates announcement arguments and only simulates publication. Its classifier implements an editorial review policy; it does not determine user authorization. Enforce permissions separately in trusted application code.
-
-With callable `needs_approval`, decorated function tools require manual approval when argument validation needs conversion, defaults, or application-defined validation. The SDK does not call the conditional approval callback in those cases. After explicit approval, the SDK resumes the call without evaluating that callback again. Tool input guardrails are separate checks and can run again immediately before invocation. See [human-in-the-loop](../human_in_the_loop.md) and [tool guardrails](../guardrails.md#tool-guardrails).
-
-Pre-run routing selects the starting agent's model. It does not automatically select models for handoffs or re-route a resumed run. Supply the intended classification evidence yourself; these text-only recipes do not retrieve server-held history or convert arbitrary conversation items and attachments to Decisions inputs.
-
-Direct Decisions calls are outside the Runner's model adapter. Their usage is available on the native response and is not automatically included in `RunResult.context_wrapper.usage` or an Agents SDK generation span. Manage the native client's lifetime with `async with AsyncOpenAI() as client`, as the examples do.
 
 ## Choosing a model setup
 
-Start with the simplest path that fits your setup:
-
-| If you are trying to... | Recommended path | Read more |
-| --- | --- | --- |
-| Use OpenAI models only | Use the default OpenAI provider with the Responses model path | [OpenAI models](#openai-models) |
-| Use OpenAI Responses API over websocket transport | Keep the Responses model path and enable websocket transport | [Responses WebSocket transport](#responses-websocket-transport) |
-| Use OpenAI-hosted subagents | Use the experimental hosted multi-agent model | [Hosted multi-agent](#hosted-multi-agent-experimental) |
-| Use one non-OpenAI provider | Start with the built-in provider integration points | [Non-OpenAI models](#non-openai-models) |
-| Mix models or providers across agents | Select providers per run or per agent and review feature differences | [Mixing models in one workflow](#mixing-models-in-one-workflow) and [Mixing models across providers](#mixing-models-across-providers) |
-| Tune advanced OpenAI Responses request settings | Use `ModelSettings` on the OpenAI Responses path | [Advanced OpenAI Responses settings](#advanced-openai-responses-settings) |
-| Use a third-party adapter for non-OpenAI or mixed-provider routing | Compare the supported beta adapters and validate the provider path you plan to ship | [Third-party adapters](#third-party-adapters) |
+| Goal | Where to start |
+| --- | --- |
+| Set a model for one agent, a run, or your application | [OpenAI models](#openai-models) |
+| Connect to another provider | [Non-OpenAI models](#non-openai-models) and [third-party adapters](#third-party-adapters) |
+| Use different models for different agents | [Mixing models in one workflow](#mixing-models-in-one-workflow) |
+| Reuse a connection across Responses API calls | [Responses WebSocket transport](#responses-websocket-transport) |
+| Run subagents on OpenAI infrastructure | [Hosted multi-agent](#hosted-multi-agent-experimental) |
+| Tune reasoning or give the model more time to verify its work | [Advanced OpenAI Responses settings](#advanced-openai-responses-settings) and [persistent reasoning](../running_agents.md#persistent-reasoning) |
+| Limit how long a model call can take or retry failures | [Model-call timeouts](#model-call-timeouts) and [runner-managed retries](#runner-managed-retries) |
 
 ## OpenAI models
 
-For most OpenAI-only apps, the recommended path is to use string model names with the default OpenAI provider and stay on the Responses model path.
-
-When an [`Agent`][agents.agent.Agent] does not specify a model, the Agents SDK uses [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) with `reasoning.effort="none"` and `verbosity="low"` by default for cost-sensitive, high-volume agent workflows. Applications that need frontier capability can explicitly set `model="gpt-6.2-sol"` and choose `model_settings` that are appropriate for the workload.
-
-If you used a saved OpenAI prompt to select a model or configure its settings, set `Agent.model` and `Agent.model_settings` explicitly. Build the instructions and run input in your application code. See [Migrating from saved prompts](../agents.md#prompt-templates).
-
-If you want to switch to another model like `gpt-6.2-sol`, there are two ways to configure your agents.
+By default, the SDK resolves OpenAI model names to [`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel], which uses the [Responses API](https://platform.openai.com/docs/api-reference/responses). If your application requires the [Chat Completions API](https://platform.openai.com/docs/api-reference/chat), use [`OpenAIChatCompletionsModel`][agents.models.openai_chatcompletions.OpenAIChatCompletionsModel] or call [`set_default_openai_api("chat_completions")`][agents.set_default_openai_api].
 
 ### Default model
 
-First, if you want to consistently use a specific model for all agents that do not set a custom model, set the `OPENAI_DEFAULT_MODEL` environment variable before running your agents.
+With the default OpenAI provider, the SDK checks these settings in order and uses the first setting that has a value.
+
+1. **For the entire run**, `RunConfig.model` overrides the model on every agent in that run.
+2. **For one agent**, `Agent.model` sets the model for that agent.
+3. **For your application**, `OPENAI_DEFAULT_MODEL` sets the default when neither the run nor the agent specifies a model.
+
+If you leave all three unset, the SDK uses [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) with `reasoning.effort="none"` and `verbosity="low"`.
+
+To change the application default, set the environment variable before starting your application.
 
 ```bash
 export OPENAI_DEFAULT_MODEL=gpt-6.2-sol
 python3 my_awesome_agent.py
 ```
 
-Second, you can set a default model for a run via `RunConfig`. If you don't set a model for an agent, this run's model will be used.
+To override an agent's model for a single run, pass a `RunConfig` to `Runner.run()`. In this example, the run uses `gpt-6.2-sol` and the agent keeps its original model for later runs.
 
 ```python
 from agents import Agent, RunConfig, Runner
 
-agent = Agent(
-    name="Assistant",
-    instructions="You're a helpful agent.",
-)
+agent = Agent(name="Assistant", model="gpt-5.6-luna")
 
 result = await Runner.run(
     agent,
@@ -108,64 +56,41 @@ result = await Runner.run(
 )
 ```
 
-#### GPT-5 models
+If you previously used a saved OpenAI prompt to select a model or configure its settings, set `Agent.model` and `Agent.model_settings` explicitly. Build the instructions and run input in your application code. See [Migrating from saved prompts](../agents.md#prompt-templates).
 
-When you use any GPT-5 model such as `gpt-5.6-sol` in this way, the SDK applies default `ModelSettings`. It sets the ones that work the best for most use cases. To adjust the reasoning effort for the default model, pass your own `ModelSettings`:
+<a id="gpt-5-models"></a>
+<a id="non-gpt-5-models"></a>
 
-```python
-from openai.types.shared import Reasoning
-from agents import Agent, ModelSettings
+### Reasoning and verbosity
 
-my_agent = Agent(
-    name="My Agent",
-    instructions="You're a helpful agent.",
-    # If OPENAI_DEFAULT_MODEL=gpt-5.6-sol is set, passing only model_settings works.
-    # It's also fine to pass a GPT-5 model name explicitly:
-    model="gpt-5.6-sol",
-    model_settings=ModelSettings(reasoning=Reasoning(effort="high"), verbosity="low"),
-)
-```
+Start with the defaults for your chosen model. For example, the SDK sets low text verbosity for [GPT-6.2 Sol](https://developers.openai.com/api/docs/models/gpt-6.2-sol) and leaves reasoning effort to the API. GPT-6.2 Sol rejects `effort="none"`, even though the SDK uses that value for its built-in default model.
 
-For lower latency, using `reasoning.effort="none"` with GPT-5 models is recommended.
-
-GPT-5.6 also supports reasoning mode, reasoning context carried across conversation turns, and the `"max"` effort level through the existing `reasoning` setting. These controls are available on the Responses API path:
+To reduce reasoning time, try a lower effort supported by the model. Use [`ModelSettings`][agents.model_settings.ModelSettings] to adjust reasoning effort and text verbosity independently.
 
 ```python
 from openai.types.shared import Reasoning
 from agents import Agent, ModelSettings
 
 agent = Agent(
-    name="Deep research agent",
-    model="gpt-5.6-sol",
-    model_settings=ModelSettings(
-        reasoning=Reasoning(
-            mode="pro",
-            effort="max",
-            context="all_turns",
-        ),
-    ),
+    name="Assistant",
+    model="gpt-6.2-sol",
+    model_settings=ModelSettings(reasoning=Reasoning(effort="low"), verbosity="low"),
 )
 ```
 
-`reasoning.mode` and `reasoning.context` are Responses-only settings. Chat Completions uses only `reasoning.effort`, and the supported effort levels depend on the model and API surface. Use the Responses API for GPT-5.6 `"max"` effort. The Chat Completions adapter ignores mode and context with a warning; set `strict_feature_validation=True` on the OpenAI provider to turn that warning into an error.
+Check the [reasoning guide](https://developers.openai.com/api/docs/guides/reasoning) for the effort levels each model and API supports. For more control over how the model reasons across turns, see [reasoning mode and context](#reasoning-mode-and-context).
 
-When using `context="all_turns"`, preserve the conversation through `previous_response_id`, a server-side Responses API conversation, or by including prior reasoning items in the next request. For stateless `store=False` calls, request `reasoning.encrypted_content` in the response, then include those reasoning items as input in the next request.
-
-#### ComputerTool model selection
+### ComputerTool model selection
 
 For browser tasks, try [GPT-6.1 Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra) to interpret screenshots and choose actions. Set `model="gpt-6.1-terra"` on the agent and register [`ComputerTool`][agents.tool.ComputerTool].
 
-`RunConfig.model` overrides the agent's model. If neither the run nor the agent specifies a model, the SDK uses `OPENAI_DEFAULT_MODEL`. If you leave that variable unset, the built-in default [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna) also supports computer use.
+The [built-in default model](#default-model), [`gpt-5.6-luna`](https://developers.openai.com/api/docs/models/gpt-5.6-luna), also supports computer use.
 
 The model on the Responses request determines which payload the SDK sends. GPT-6.1 Terra and GPT-5.6 Luna use the built-in `computer` tool. Explicit `computer-use-preview` requests keep the older `computer_use_preview` payload.
 
 With a registered [`ComputerTool`][agents.tool.ComputerTool], `tool_choice="computer"`, `"computer_use"`, and `"computer_use_preview"` are normalized to the built-in selector that matches the effective request model. If no `ComputerTool` is registered, those strings continue to behave like ordinary function names.
 
 See [Tools](../tools.md#computertool-and-the-responses-computer-tool) for details on computer tool payloads and provider factories.
-
-#### Non-GPT-5 models
-
-For GPT-6.2 Sol, the SDK defaults to low text verbosity and lets the API choose the reasoning effort. Pass `ModelSettings(reasoning=Reasoning(effort="low"))` to set the effort explicitly. The SDK uses generic `ModelSettings` for models outside the GPT-5-and-newer reasoning family.
 
 ### Responses-only tool features
 
@@ -294,7 +219,7 @@ If you use a custom OpenAI-compatible endpoint or proxy, websocket transport als
 
 ### Hosted multi-agent (experimental)
 
-The OpenAI Responses API hosted multi-agent beta lets a GPT-5.6 root model create and coordinate server-hosted subagents. The Agents SDK can keep using its normal `Runner`: hosted orchestration stays on the service, while developer-defined function tools execute in your application.
+With the [Responses API multi-agent beta](https://developers.openai.com/api/docs/guides/responses-multi-agent), a supported model can create and coordinate subagents on OpenAI infrastructure. You still use `Runner` to run the agent, and your application executes the function tools you define.
 
 This integration is experimental and uses the Responses WebSocket transport so local function outputs can be returned to an active hosted agent with `response.inject`. It requires a build of `openai[realtime]` version 2.45.0 or later that exposes `client.beta.responses.connect`. The interface and beta item schemas may change before general availability.
 
@@ -380,6 +305,8 @@ You can integrate other LLM providers with these built-in paths:
 2. [`ModelProvider`][agents.models.interface.ModelProvider] is at the `Runner.run` level. This lets you say "use a custom model provider for all agents in this run". See a configurable example in [examples/model_providers/custom_example_provider.py](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/custom_example_provider.py).
 3. [`Agent.model`][agents.agent.Agent.model] lets you specify the model on a specific Agent instance. This enables you to mix and match different providers for different agents. See a configurable example in [examples/model_providers/custom_example_agent.py](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/custom_example_agent.py).
 
+If your provider accepts [live input](../running_agents.md#send-input-to-an-active-run), [`Model.get_live_input_mode()`][agents.models.interface.Model.get_live_input_mode] tells the runner when to deliver it. The default, `"steer"`, allows the runner to interrupt a request after it checks the tools and conversation settings. Return `"queue"` if canceling a request could leave remote work running. Return `"defer"` while the provider needs other input first, such as a tool result.
+
 In cases where you do not have an API key from `platform.openai.com`, we recommend disabling tracing via `set_tracing_disabled()`, or setting up a [different tracing processor](../tracing.md).
 
 ``` python
@@ -397,17 +324,55 @@ agent = Agent(name="Helping Agent", instructions="You are a Helping Agent", mode
 
     In these examples, we use the Chat Completions API/model, because many LLM providers still do not support the Responses API. If your LLM provider does support it, we recommend using Responses.
 
+### Report progress or pause a run
+
+If you implement a custom [`Model`][agents.models.interface.Model], set `end_turn=False` on [`ModelResponse`][agents.items.ModelResponse] to request another turn after a progress message. To pause before the next model call, set `checkpoint_reason` to a reason your app can handle. Only return a checkpoint when you can replay the output and no action awaits execution.
+
+For a stream, validate the terminal event and yield the copy returned by [`Model.with_turn_decision()`][agents.models.interface.Model.with_turn_decision]. The runner uses the adapter's decision. Fields with the same names in the raw event don't control the run.
+
+## Third-party adapters
+
+Reach for a third-party adapter only when the SDK's built-in provider integration points are not enough. If you are using OpenAI models only with this SDK, prefer the built-in [`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel] path instead of Any-LLM or LiteLLM. Third-party adapters are for cases where you need to combine OpenAI models with non-OpenAI providers, or need provider coverage or routing that only an adapter provides. Adapters add another compatibility layer between the SDK and the upstream model provider, so feature support and request semantics can vary by provider. The SDK currently includes Any-LLM and LiteLLM as best-effort, beta adapter integrations.
+
+### Any-LLM
+
+Any-LLM support is included on a best-effort, beta basis for cases where you need Any-LLM-managed provider coverage or routing.
+
+Depending on the upstream provider path, Any-LLM may use the Responses API, Chat Completions-compatible APIs, or provider-specific compatibility layers.
+
+The Any-LLM adapter requires Python 3.11 or later. On Python 3.10, pip installs the base SDK but skips the dependencies for the `any-llm` extra.
+
+If you need Any-LLM, install `openai-agents[any-llm]`, then start from [`examples/model_providers/any_llm_auto.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/any_llm_auto.py) or [`examples/model_providers/any_llm_provider.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/any_llm_provider.py). You can use `any-llm/...` model names with [`MultiProvider`][agents.MultiProvider], instantiate `AnyLLMModel` directly, or use `AnyLLMProvider` at run scope. If you need to pin the model surface explicitly, pass `api="responses"` or `api="chat_completions"` when constructing `AnyLLMModel`.
+
+On the Any-LLM Chat Completions path, [`ModelSettings.extra_body`][agents.model_settings.ModelSettings.extra_body] remains a nested `extra_body` argument. The Agents SDK does not merge that mapping into Any-LLM's top-level call arguments, so keep provider-specific request-body fields inside the `extra_body` mapping.
+
+Any-LLM remains a third-party adapter layer, so provider dependencies and capability gaps are defined upstream by Any-LLM rather than by the SDK. Usage metrics are propagated automatically when the upstream provider returns them, but streamed Chat Completions backends may require `ModelSettings(include_usage=True)` before they emit usage chunks. Validate the exact provider backend you plan to deploy if you depend on structured outputs, tool calling, usage reporting, or Responses-specific behavior.
+
+### LiteLLM
+
+LiteLLM support is included on a best-effort, beta basis for cases where you need LiteLLM-specific provider coverage or routing.
+
+If you need LiteLLM, install `openai-agents[litellm]`, then start from [`examples/model_providers/litellm_auto.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/litellm_auto.py) or [`examples/model_providers/litellm_provider.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/litellm_provider.py). You can use `litellm/...` model names or instantiate [`LitellmModel`][agents.extensions.models.litellm_model.LitellmModel] directly.
+
+Some providers accessed through the LiteLLM adapter do not populate SDK usage metrics by default. If you need usage reporting, pass `ModelSettings(include_usage=True)` and validate the exact provider backend you plan to deploy if you depend on structured outputs, tool calling, usage reporting, or adapter-specific routing behavior.
+
+If LiteLLM emits Pydantic serializer warnings for response objects, you can opt in to the SDK's compatibility patch before importing the LiteLLM adapter:
+
+```bash
+export OPENAI_AGENTS_ENABLE_LITELLM_SERIALIZER_PATCH=true
+```
+
+The patch is disabled by default and is enabled only for `1` or `true` values. It suppresses a specific class of LiteLLM response-serialization warnings by wrapping a private LiteLLM logging helper, so treat it as a targeted workaround rather than a general serialization setting. Because it depends on a private LiteLLM API, validate it again when upgrading LiteLLM and remove the environment variable when the upstream warning no longer occurs.
+
 ## Mixing models in one workflow
 
-Within a single workflow, you may want to use different models for each agent. For example, you could use a smaller, faster model for triage, while using a larger, more capable model for complex tasks. When configuring an [`Agent`][agents.Agent], you can select a specific model by either:
+A triage agent can use a fast model and hand off complex requests to an agent with a more capable model. Set `model` on each agent and leave `RunConfig.model` unset so the runner respects each agent's choice.
 
-1. Passing the name of a model.
-2. Passing any model name + a [`ModelProvider`][agents.models.interface.ModelProvider] that can map that name to a Model instance.
-3. Directly providing a [`Model`][agents.models.interface.Model] implementation.
+If you want to choose the starting model based on the request, see [optional classification with the Decisions API](#decisions-api).
 
-!!! note
+Pass a model name to use the default provider, or set `RunConfig.model_provider` to a [`ModelProvider`][agents.models.interface.ModelProvider] that resolves the names in your workflow. You can also pass a [`Model`][agents.models.interface.Model] instance directly to an agent.
 
-    While our SDK supports both the [`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel] and the [`OpenAIChatCompletionsModel`][agents.models.openai_chatcompletions.OpenAIChatCompletionsModel] shapes, we recommend using a single model shape for each workflow because the two shapes support a different set of features and tools. If your workflow requires mixing and matching model shapes, make sure that all the features you're using are available on both.
+The example below uses both Responses and Chat Completions to show the two ways to specify a model. For most workflows, use the same API across agents. If you mix APIs, check that both support the tools and features your workflow needs.
 
 ```python
 import asyncio
@@ -448,9 +413,7 @@ if __name__ == "__main__":
 1.  Sets the name of an OpenAI model directly.
 2.  Provides a [`Model`][agents.models.interface.Model] implementation.
 
-When you want to further configure the model used for an agent, you can pass [`ModelSettings`][agents.model_settings.ModelSettings], which provides optional model configuration parameters such as temperature.
-
-With `gpt-6-luna`, set reasoning effort to `"none"` to use a custom temperature.
+You can also tune each agent separately. For example, to use a custom temperature with `gpt-6-luna`, set reasoning effort to `"none"`.
 
 ```python
 from openai.types.shared import Reasoning
@@ -464,9 +427,46 @@ english_agent = Agent(
 )
 ```
 
+### Mixing models across providers
+
+Check what each provider supports before passing conversation history and tools between agents. Omit unsupported tools, filter out multimodal inputs for text-only models, and validate the output if a provider cannot enforce a structured output schema.
+
 ## Advanced OpenAI Responses settings
 
-When you are on the OpenAI Responses path and need more control, start with `ModelSettings`.
+### Reasoning mode and context
+
+For difficult tasks, `reasoning.mode="pro"` lets supported models spend more time on an answer. Use `reasoning.context` to control whether the model can use reasoning from earlier turns. Check support for each setting separately. For example, this combination works with GPT-5.6 Sol on the Responses API.
+
+```python
+from openai.types.shared import Reasoning
+from agents import Agent, ModelSettings
+
+agent = Agent(
+    name="Deep research agent",
+    model="gpt-5.6-sol",
+    model_settings=ModelSettings(
+        reasoning=Reasoning(
+            mode="pro",
+            effort="max",
+            context="all_turns",
+        ),
+    ),
+)
+```
+
+Of these three settings, the Chat Completions adapter forwards only `reasoning.effort`. It ignores `mode` and `context` with a warning. To turn that warning into an error, set `strict_feature_validation=True` on the OpenAI provider.
+
+When using `context="all_turns"`, preserve the conversation through `previous_response_id`, a server-side Responses API conversation, or by including prior reasoning items in the next request. For stateless `store=False` calls, request `reasoning.encrypted_content` in the response, then include those reasoning items as input in the next request.
+
+### Reasoning deadlines
+
+Use [persistent reasoning](../running_agents.md#persistent-reasoning) to give the model time to check its work across multiple calls. To control how much reasoning the model uses on a request, set `reasoning.effort` instead. You can't combine the two settings.
+
+Use the standard OpenAI Responses model with a top-level agent. A parent can't resume a checkpoint from an [agent used as a tool](../agents.md#manager-agents-as-tools). Run that agent separately or leave the deadline off the child. A top-level agent with a deadline can still call ordinary tools.
+
+Leave `truncation` unset. The SDK reserves the `clock` namespace for the hosted tool. Persistent reasoning doesn't support Chat Completions, `conversation_id`, `OpenAIConversationsSession`, or [hosted multi-agent](#hosted-multi-agent-experimental). You can use local history or [chain stored responses](../results.md#server-managed-continuation) with `previous_response_id`.
+
+Check the worker's deadline setting before resuming an approved tool. After a deadline checkpoint or with a staged renewal, an [`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel] instance lets the SDK check the setting before running the tool. With a model name or the default model, the tool can run first. If the SDK then reports a missing setting, correct it and resume from the updated `RunState` to keep the tool result.
 
 ### Common advanced `ModelSettings` options
 
@@ -653,7 +653,7 @@ The SDK exports ready-made helpers on `retry_policies`:
 
 When you compose policies, `provider_suggested()` is the safest first building block because it preserves provider vetoes and replay-safety approvals when the provider can distinguish them.
 
-##### Safety boundaries
+### Safety boundaries
 
 Some failures are never retried:
 
@@ -665,7 +665,7 @@ Provider-marked unsafe failures are also blocked by default. For a non-streaming
 
 Stateful follow-up requests using `previous_response_id` or `conversation_id` fail closed when replay safety is unknown. For those requests, non-provider predicates such as `network_error()` or `http_status([500])` are not enough by themselves. Include a replay-safe approval from the provider, typically via `retry_policies.provider_suggested()`, or explicitly approve a non-streaming failure that the provider marked unsafe as described above.
 
-##### Runner and agent merge behavior
+### Runner and agent merge behavior
 
 `retry` and `retry.backoff` merge field by field. Each non-`None` field in `RunConfig.model_settings` takes precedence over the same field in `Agent.model_settings`. Agent fields remain in effect when the corresponding run-level fields are unset.
 
@@ -758,44 +758,49 @@ BadRequestError: Error code: 400 - {'error': {'message': "'response_format.type'
 
 This is a shortcoming of some model providers - they support JSON outputs, but don't allow you to specify the `json_schema` to use for the output. We are working on a fix for this, but we suggest relying on providers that do have support for JSON schema output, because otherwise your app will often break because of malformed JSON.
 
-## Mixing models across providers
+## Decisions API (optional) {#decisions-api}
 
-You need to be aware of feature differences between model providers, or you may run into errors. For example, OpenAI supports structured outputs, multimodal input, and hosted file search and web search, but many other providers don't support these features. Be aware of these limitations:
+If your application needs to classify a request before choosing a model, you can call the [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions) separately. For example, the [model router](https://github.com/openai/openai-agents-python/blob/main/examples/decisions/model_router.py) maps a classification to an allowed model name, then passes `agent.clone(model=...)` to the runner. Your application chooses the fallback when the classifier declines to answer.
 
--   Don't send unsupported `tools` to providers that don't understand them
--   Filter out multimodal inputs before calling models that are text-only
--   Be aware that providers that don't support structured JSON outputs will occasionally produce invalid JSON.
+Decisions does not implement the SDK's `Model` interface. Call `AsyncOpenAI.decisions.create()` directly from your application. The [runnable examples](https://github.com/openai/openai-agents-python/tree/main/examples/decisions) also show how to use the result in two other places.
 
-## Third-party adapters
+- **Before the agent starts**, a [blocking input guardrail](https://github.com/openai/openai-agents-python/blob/main/examples/decisions/classify.py) uses `@input_guardrail(run_in_parallel=False)` to check whether a text request is in scope.
+- **Before a function tool runs**, a [content review check](https://github.com/openai/openai-agents-python/blob/main/examples/decisions/tool_risk_gate.py) uses `@tool_input_guardrail` to reject a call or a `needs_approval` callback to request human approval.
 
-Reach for a third-party adapter only when the SDK's built-in provider integration points are not enough. If you are using OpenAI models only with this SDK, prefer the built-in [`OpenAIResponsesModel`][agents.models.openai_responses.OpenAIResponsesModel] path instead of Any-LLM or LiteLLM. Third-party adapters are for cases where you need to combine OpenAI models with non-OpenAI providers, or need provider coverage or routing that only an adapter provides. Adapters add another compatibility layer between the SDK and the upstream model provider, so feature support and request semantics can vary by provider. The SDK currently includes Any-LLM and LiteLLM as best-effort, beta adapter integrations.
+Configure any custom credentials or base URL on the client you create. `set_default_openai_client()` does not configure a separate `AsyncOpenAI` instance. The examples use `async with AsyncOpenAI() as client` to close the client after use.
 
-### Any-LLM
+### Read answers by name
 
-Any-LLM support is included on a best-effort, beta basis for cases where you need Any-LLM-managed provider coverage or routing.
+A Decisions request can contain predicate, choice, and score questions. Look up each answer by question name and check its `type` before reading type-specific fields. For example, this check requires a predicate answer with a probability of at least `0.8`.
 
-Depending on the upstream provider path, Any-LLM may use the Responses API, Chat Completions-compatible APIs, or provider-specific compatibility layers.
+```python
+from openai import AsyncOpenAI
 
-The Any-LLM adapter requires Python 3.11 or later. On Python 3.10, pip installs the base SDK but skips the dependencies for the `any-llm` extra.
 
-If you need Any-LLM, install `openai-agents[any-llm]`, then start from [`examples/model_providers/any_llm_auto.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/any_llm_auto.py) or [`examples/model_providers/any_llm_provider.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/any_llm_provider.py). You can use `any-llm/...` model names with [`MultiProvider`][agents.MultiProvider], instantiate `AnyLLMModel` directly, or use `AnyLLMProvider` at run scope. If you need to pin the model surface explicitly, pass `api="responses"` or `api="chat_completions"` when constructing `AnyLLMModel`.
-
-On the Any-LLM Chat Completions path, [`ModelSettings.extra_body`][agents.model_settings.ModelSettings.extra_body] remains a nested `extra_body` argument. The Agents SDK does not merge that mapping into Any-LLM's top-level call arguments, so keep provider-specific request-body fields inside the `extra_body` mapping.
-
-Any-LLM remains a third-party adapter layer, so provider dependencies and capability gaps are defined upstream by Any-LLM rather than by the SDK. Usage metrics are propagated automatically when the upstream provider returns them, but streamed Chat Completions backends may require `ModelSettings(include_usage=True)` before they emit usage chunks. Validate the exact provider backend you plan to deploy if you depend on structured outputs, tool calling, usage reporting, or Responses-specific behavior.
-
-### LiteLLM
-
-LiteLLM support is included on a best-effort, beta basis for cases where you need LiteLLM-specific provider coverage or routing.
-
-If you need LiteLLM, install `openai-agents[litellm]`, then start from [`examples/model_providers/litellm_auto.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/litellm_auto.py) or [`examples/model_providers/litellm_provider.py`](https://github.com/openai/openai-agents-python/tree/main/examples/model_providers/litellm_provider.py). You can use `litellm/...` model names or instantiate [`LitellmModel`][agents.extensions.models.litellm_model.LitellmModel] directly.
-
-Some providers accessed through the LiteLLM adapter do not populate SDK usage metrics by default. If you need usage reporting, pass `ModelSettings(include_usage=True)` and validate the exact provider backend you plan to deploy if you depend on structured outputs, tool calling, usage reporting, or adapter-specific routing behavior.
-
-If LiteLLM emits Pydantic serializer warnings for response objects, you can opt in to the SDK's compatibility patch before importing the LiteLLM adapter:
-
-```bash
-export OPENAI_AGENTS_ENABLE_LITELLM_SERIALIZER_PATCH=true
+async def is_support_request(client: AsyncOpenAI, text: str) -> bool:
+    decision = await client.decisions.create(
+        model="gpt-6-luna",
+        input=text,
+        questions=[
+            {
+                "type": "predicate",
+                "name": "in_scope",
+                "instructions": "Is this a request for help with a software product?",
+            }
+        ],
+    )
+    answers = {answer.name: answer for answer in decision.answers}
+    answer = answers.get("in_scope")
+    if answer is None or answer.type != "predicate":
+        return False
+    return answer.probability >= 0.8
 ```
 
-The patch is disabled by default and is enabled only for `1` or `true` values. It suppresses a specific class of LiteLLM response-serialization warnings by wrapping a private LiteLLM logging helper, so treat it as a targeted workaround rather than a general serialization setting. Because it depends on a private LiteLLM API, validate it again when upgrading LiteLLM and remove the environment variable when the upstream warning no longer occurs.
+Choose a threshold using labeled examples from your application. A refusal applies to one question. Other questions in the same response can still return answers. This check returns `False` for a refusal or a missing answer and lets API errors propagate.
+
+### Define the integration boundary
+
+- **Routing** applies only to the starting agent. The example does not select models for handoffs or reroute a resumed run. The text-only examples use the input you supply. They do not retrieve server-held history or convert attachments.
+- **Content review** checks announcement arguments and simulates publication. Enforce user permissions separately in trusted application code.
+- **Conditional approval** uses a callable `needs_approval`. When a decorated function tool with this callback needs argument conversion, defaults, or application-defined validation, the SDK skips the callback and requires manual approval. After explicit approval, the SDK resumes the call without reevaluating the callback. Tool input guardrails can run again before invocation. See [human-in-the-loop](../human_in_the_loop.md) and [tool guardrails](../guardrails.md#tool-guardrails).
+- **Usage** for a direct Decisions call is available on the native response. The runner does not automatically include that usage in `RunResult.context_wrapper.usage` or an Agents SDK generation span.

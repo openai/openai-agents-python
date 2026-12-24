@@ -151,6 +151,8 @@ Await each update during the run. A successful call queues the event. Storage an
 
 ## Handle approvals and resume tasks
 
+The executor can resume tool approvals. If the model pauses at a [reasoning deadline](../running_agents.md#persistent-reasoning) or another checkpoint, the executor marks the task as failed. It doesn't send the checkpoint to the approval handler.
+
 For a tool that requires [human approval](../human_in_the_loop.md), supply `approvals=...` when constructing the executor. Without an approval handler, an interrupted run fails. Implement the two async methods of [`A2AApprovalHandler`](../ref/extensions/a2a/executor.md#agents.extensions.a2a.executor.A2AApprovalHandler).
 
 1. **Save the pause.** In `save(request, state)`, privately store the `RunState` with its authenticated owner, task, context, and approval generation. The executor reports `INPUT_REQUIRED` after saving succeeds.

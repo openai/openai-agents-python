@@ -116,7 +116,7 @@ class _FileOps:
         with stream:
             return stream.read(max_bytes)
 
-    def write(self, path: Path, stream: io.IOBase) -> None:
+    def write(self, path: Path, stream: io.IOBase, *, execute_bits: int = 0) -> None:
         fd = self._open_regular_file(path, for_write=True)
         try:
             out = os.fdopen(fd, "wb")
@@ -125,6 +125,10 @@ class _FileOps:
             raise
         with out:
             shutil.copyfileobj(stream, out)
+            if execute_bits:
+                # Apply permissions to the file we wrote, even if the path has since changed.
+                out.flush()
+                os.fchmod(fd, (os.fstat(fd).st_mode & 0o777) | execute_bits)
 
     def write_new(self, path: Path, stream: io.IOBase, *, owner_only: bool = False) -> None:
         """Create a file that must not already exist.
@@ -300,11 +304,14 @@ def _main() -> None:
     # The application supplies this code and an authorized path directly, never via the workspace.
     operation, *raw_paths = sys.argv[1:]
     files = _FileOps()
-    paths = [Path(raw_path) for raw_path in raw_paths]
     if operation == "write":
-        (path,) = paths
-        files.write(path, cast(io.IOBase, sys.stdin.buffer))
-    elif operation in ("write_new", "write_new_private"):
+        execute_bits, path_arg = raw_paths
+        files.write(
+            Path(path_arg), cast(io.IOBase, sys.stdin.buffer), execute_bits=int(execute_bits)
+        )
+        return
+    paths = [Path(raw_path) for raw_path in raw_paths]
+    if operation in ("write_new", "write_new_private"):
         (path,) = paths
         try:
             files.write_new(

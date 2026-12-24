@@ -55,7 +55,10 @@ from ..errors import (
 from ..files import FileEntry
 from ..manifest import Manifest
 from ..session import SandboxSession, SandboxSessionState, snapshot_lifecycle
-from ..session.base_sandbox_session import BaseSandboxSession
+from ..session.base_sandbox_session import (
+    BaseSandboxSession,
+    _executable_command,
+)
 from ..session.dependencies import Dependencies
 from ..session.manager import Instrumentation
 from ..session.pty_output import collect_pty_output
@@ -69,10 +72,14 @@ from ..session.pty_types import (
     resolve_pty_write_yield_time_ms,
 )
 from ..session.sandbox_client import BaseSandboxClient, BaseSandboxClientOptions
-from ..session.workspace_payloads import coerce_write_payload, is_seekable_decoding_payload
+from ..session.workspace_payloads import (
+    coerce_write_payload,
+    frame_stdin_command,
+    is_seekable_decoding_payload,
+)
 from ..snapshot import SnapshotBase, SnapshotSpec, resolve_snapshot
 from ..types import ExecResult, ExposedPortEndpoint, User
-from ..util.blocking_io import run_blocking_workspace_io
+from ..util.blocking_io import run_blocking_workspace_io, wait_for_workspace_io
 from ..util.iterator_io import IteratorIO
 from ..util.retry import (
     TRANSIENT_HTTP_STATUS_CODES,
@@ -175,23 +182,6 @@ def _measure_stream(stream: io.IOBase) -> tuple[int, io.IOBase, io.IOBase | None
             # file / buffer.
             spool.close()
             raise
-
-
-# POSIX sh that pipes exactly ``<n>`` bytes into the real command (``"$@"``).
-# ``head -c`` bounds the read so completion never depends on a stdin half-close
-# (unreliable over a TLS DOCKER_HOST). A bare ``head -c "$n" | "$@"`` pipeline
-# reports only the *consumer's* status, so if ``head`` can't produce the bytes —
-# missing entirely, or a POSIX-only ``head`` that rejects ``-c`` (POSIX specifies
-# only ``-n``) — the consumer (``cat``/``tar``) would see an empty pipe, exit 0,
-# and the write would "succeed" after creating/truncating an empty file. Preflight
-# ``head -c`` on known input and bail out (exit 98) unless it yields the expected
-# byte, so such writes surface as errors instead of silent data loss. The check
-# needs no writable path (avoiding a predictable /tmp status file that untrusted
-# container code could pre-seed as a symlink for the root exec to follow) and no
-# ``pipefail`` (not POSIX; dash lacks it).
-_LENGTH_FRAMED_STDIN_SCRIPT = (
-    'n=$1; shift; [ "$(printf ab | head -c 1 2>/dev/null)" = a ] || exit 98; head -c "$n" | "$@"'
-)
 
 
 _PREPARE_USER_PTY_PID_SCRIPT = (
@@ -1030,14 +1020,7 @@ class DockerSandboxSession(BaseSandboxSession):
             # Measure and validate the payload on this executor thread, off the event loop.
             payload_length, read_stream, spool = _measure_stream(stream)
             try:
-                framed_cmd = [
-                    "sh",
-                    "-c",
-                    _LENGTH_FRAMED_STDIN_SCRIPT,
-                    "sh",
-                    str(payload_length),
-                    *cmd,
-                ]
+                framed_cmd = frame_stdin_command(cmd, payload_length)
                 resp = api.exec_create(
                     self._container.id,
                     framed_cmd,
@@ -1193,6 +1176,26 @@ class DockerSandboxSession(BaseSandboxSession):
                 user=user,
             )
         return io.BytesIO(res.stdout)
+
+    async def _write_with_execute_bits(
+        self,
+        path: Path,
+        data: io.IOBase,
+        *,
+        execute_bits: int,
+        checksum: str,
+        user: str | User | None = None,
+    ) -> None:
+        # Docker can stream directly to the installer, even in a read-only parent directory.
+        path = await self._validate_path_access(path, for_write=True)
+        await wait_for_workspace_io(
+            self._stream_into_exec(
+                cmd=_executable_command(path, execute_bits),
+                stream=data,
+                error_path=path,
+                user=user,
+            )
+        )
 
     async def write(
         self,

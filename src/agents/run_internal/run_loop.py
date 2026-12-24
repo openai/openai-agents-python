@@ -6,6 +6,7 @@ approvals, and turn processing; all symbols here are internal and not part of th
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import dataclasses as _dc
 from collections import Counter
@@ -108,6 +109,11 @@ from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResul
 from ..tracing import Span, SpanError, agent_span, get_current_trace, task_span, turn_span
 from ..tracing.config import include_task_and_turn_spans
 from ..tracing.model_tracing import get_model_tracing_impl
+from ..tracing.provider import (
+    _notify_model_call_start,
+    _reset_runner_agent_span,
+    _start_runner_agent_span,
+)
 from ..tracing.span_data import AgentSpanData, TaskSpanData
 from ..usage import (
     Usage,
@@ -121,7 +127,7 @@ from .agent_bindings import AgentBindings, bind_public_agent
 from .agent_runner_helpers import (
     apply_resumed_conversation_settings,
     attach_usage_to_span,
-    get_unsent_tool_call_ids_for_interrupted_state,
+    hydrate_server_conversation_tracker,
     record_accepted_turn,
     record_cancelled_steer,
     reject_unrecoverable_terminal_state,
@@ -185,6 +191,7 @@ from .model_retry import (
     apply_retry_attempt_usage,
     get_response_with_retry,
     record_failed_attempt_usage_on_error,
+    record_model_usage,
     stream_response_with_retry,
 )
 from .oai_conversation import OpenAIServerConversationTracker
@@ -838,7 +845,7 @@ async def _wait_for_streamed_input_checks(streamed_result: RunResultStreaming) -
 def _record_streamed_turn(
     streamed_result: RunResultStreaming,
     processed_response: ProcessedResponse | None,
-    next_step: NextStepRunAgain | None = None,
+    next_step: NextStepRunAgain | NextStepInterruption | None = None,
 ) -> None:
     run_state = streamed_result._state
     if run_state is None:
@@ -1479,6 +1486,7 @@ async def start_streaming(
         )
 
         current_span: Span[AgentSpanData] | None = None
+        runner_span_token: contextvars.Token[Any] | None = None
         if run_state is not None and run_state._current_agent is not None:
             current_agent = run_state._current_agent
         else:
@@ -1568,12 +1576,8 @@ async def start_streaming(
                     )
                 except Exception:
                     session_items = None
-            server_conversation_tracker.hydrate_from_state(
-                original_input=run_state._original_input,
-                generated_items=run_state._generated_items,
-                model_responses=run_state._model_responses,
-                session_items=session_items,
-                unsent_tool_call_ids=get_unsent_tool_call_ids_for_interrupted_state(run_state),
+            hydrate_server_conversation_tracker(
+                server_conversation_tracker, run_state, session_items
             )
 
         streamed_result._event_queue.put_nowait(AgentUpdatedStreamEvent(new_agent=current_agent))
@@ -1868,6 +1872,9 @@ async def start_streaming(
                     output_type=output_type_name,
                 )
                 current_span.start(mark_as_current=True)
+                token = _start_runner_agent_span(current_span)
+                if runner_span_token is None:
+                    runner_span_token = token
 
             if is_resumed_state and run_state is not None and run_state._current_step is not None:
                 if isinstance(run_state._current_step, NextStepInterruption):
@@ -2612,7 +2619,8 @@ async def start_streaming(
                 # A cooperative agent tool still owns its approval and any unsettled outputs.
                 owner = _current_owner()
                 continuation = turn_result.continuation_step(
-                    resuming=resuming_continuation and (owner is None or owner.delegation is None)
+                    resuming=resuming_continuation and (owner is None or owner.delegation is None),
+                    with_session=session is not None and server_conversation_tracker is None,
                 )
                 publish_history = (
                     continuation is None
@@ -2800,9 +2808,7 @@ async def start_streaming(
                             turn_session_items,
                             turn_result.model_response.response_id,
                             store_setting,
-                            resumed_write_state=(
-                                run_state if turn_result.model_response.checkpoint_reason else None
-                            ),
+                            resumed_write_state=run_state if continuation is not None else None,
                         )
                     if run_state is not None and isinstance(pause_step, NextStepInterruption):
                         # An approval is actionable only after saving or holding its call.
@@ -2931,6 +2937,7 @@ async def start_streaming(
                     logger, "Failed to dispose computers after streamed run", error
                 )
             finally:
+                _reset_runner_agent_span(runner_span_token)
                 if current_span is not None:
                     current_span.finish(reset_current=True)
                 if current_task_span is not None:
@@ -3496,8 +3503,10 @@ async def run_single_turn_streamed(
 
     updated_effort: str | None = None
 
+    model_call_started = False
+
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
-        nonlocal updated_effort
+        nonlocal model_call_started, updated_effort
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
@@ -3512,6 +3521,9 @@ async def run_single_turn_streamed(
             stream=True,
         )
         updated_effort = _request_effort(items, settings, server_conversation_tracker)
+        if not model_call_started:
+            model_call_started = True
+            _notify_model_call_start()
         return model.stream_response(
             filtered.instructions,
             items,
@@ -3661,7 +3673,7 @@ async def run_single_turn_streamed(
                         reported_usage,
                     )
                     reported_usage.clear()
-                    context_wrapper.usage.add(usage)
+                    record_model_usage(context_wrapper.usage, usage)
                 streamed_result._record_run_loop_failure(terminal_error, "model")
                 raise terminal_error
             elif getattr(event, "type", None) in {"error", "response.error"}:
@@ -3722,7 +3734,7 @@ async def run_single_turn_streamed(
     record_compaction_model_response(
         session, context_wrapper, compaction_input_digests, final_response, reasoning_item_id_policy
     )
-    context_wrapper.usage.add(final_response.usage)
+    record_model_usage(context_wrapper.usage, final_response.usage)
 
     if server_conversation_tracker is not None:
         # Streaming uses the same rewind helper, so a successful retry must restore delivered
@@ -3779,6 +3791,11 @@ async def run_single_turn_streamed(
         tool_use_tracker=tool_use_tracker,
         server_manages_conversation=server_conversation_tracker is not None,
         after_invocation_validation=after_invocation_validation,
+        on_uncommitted_tool_error=(
+            on_response_accepted
+            if server_conversation_tracker is not None and not response_accepted
+            else None
+        ),
         before_side_effects=check_input_guardrails_before_side_effects,
         run_state=run_state,
         on_tool_execution_error=on_tool_execution_error,
@@ -3927,6 +3944,11 @@ async def run_single_turn(
         tool_use_tracker=tool_use_tracker,
         server_manages_conversation=server_conversation_tracker is not None,
         after_invocation_validation=after_invocation_validation,
+        on_uncommitted_tool_error=(
+            on_response_accepted
+            if server_conversation_tracker is not None and not response_accepted
+            else None
+        ),
         run_state=run_state,
         on_tool_execution_error=on_tool_execution_error,
         on_tool_error_selected=on_tool_error_selected,
@@ -4071,8 +4093,10 @@ async def get_new_response(
 
     updated_effort: str | None = None
 
+    model_call_started = False
+
     def get_model_response() -> Awaitable[ModelResponse]:
-        nonlocal updated_effort
+        nonlocal model_call_started, updated_effort
         items, settings = _prepare_model_attempt(
             model,
             filtered.input,
@@ -4084,6 +4108,9 @@ async def get_new_response(
             stream=False,
         )
         updated_effort = _request_effort(items, settings, server_conversation_tracker)
+        if not model_call_started:
+            model_call_started = True
+            _notify_model_call_start()
         return model.get_response(
             system_instructions=filtered.instructions,
             input=items,
@@ -4137,7 +4164,7 @@ async def get_new_response(
         new_response,
         reasoning_item_id_policy,
     )
-    context_wrapper.usage.add(new_response.usage)
+    record_model_usage(context_wrapper.usage, new_response.usage)
 
     if not defer_llm_end_hooks:
         await gather_with_cancel(

@@ -321,6 +321,8 @@ class _UnixPtyProcessEntry:
     process: subprocess.Popen[bytes]
     tty: bool
     primary_fd: int | None = None
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    write_ready: asyncio.Event = field(default_factory=asyncio.Event)
     last_used: float = field(default_factory=time.monotonic)
     output_chunks: deque[bytes] = field(default_factory=deque)
     output_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -724,8 +726,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
     ) -> _UnixPtyProcessEntry:
         # An asyncio child watcher can reap a fast shell before registration, freeing its
         # PID for reuse. Keep the session leader waitable until we decide who owns the group.
-        # Spawn directly as the Unix asyncio transport does. Interactive readers may
-        # occupy the default executor indefinitely while cleanup waits for this launch.
+        # Spawn directly as the Unix asyncio transport does.
         if tty:
             primary_fd, secondary_fd = os.openpty()
 
@@ -737,6 +738,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                 _restore_pty_child_signal_defaults()
 
             try:
+                os.set_blocking(primary_fd, False)
                 process = subprocess.Popen(  # noqa: ASYNC220
                     exec_command,
                     stdin=secondary_fd,
@@ -786,16 +788,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         if chars:
             if not entry.tty or entry.primary_fd is None:
                 raise RuntimeError("stdin is not available for this process")
-            try:
-                os.write(entry.primary_fd, chars.encode("utf-8"))
-            except OSError as e:
-                if e.errno not in {
-                    errno.EIO,
-                    errno.EBADF,
-                    errno.EPIPE,
-                    errno.ECONNRESET,
-                }:
-                    raise
+            await self._write_pty_input(session_id, entry, entry.primary_fd, chars)
             await asyncio.sleep(0.1)
 
         yield_time_ms = 250 if yield_time_s is None else int(yield_time_s * 1000)
@@ -814,6 +807,36 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             original_token_count=original_token_count,
             output_closed=output_closed,
         )
+
+    async def _write_pty_input(
+        self, session_id: int, entry: _UnixPtyProcessEntry, fd: int, chars: str
+    ) -> None:
+        # Serialize whole pastes, but leave polling and cleanup free to make progress.
+        async with entry.write_lock:
+            loop = asyncio.get_running_loop()
+            pending = memoryview(chars.encode("utf-8"))
+            while pending:
+                if self._pty_processes.get(session_id) is not entry:
+                    raise PtySessionNotFoundError(session_id=session_id)
+                if entry.output_closed.is_set():
+                    return
+                try:
+                    written = os.write(fd, pending)
+                except BlockingIOError:
+                    entry.write_ready.clear()
+                    loop.add_writer(fd, entry.write_ready.set)
+                    try:
+                        await entry.write_ready.wait()
+                    finally:
+                        loop.remove_writer(fd)
+                except OSError as e:
+                    if e.errno in {errno.EIO, errno.EBADF, errno.EPIPE, errno.ECONNRESET}:
+                        return
+                    raise
+                else:
+                    pending = pending[written:]
+                    if pending:
+                        await asyncio.sleep(0)
 
     async def pty_terminate_all(self) -> None:
         with self._pty_cleanup():
@@ -860,11 +883,18 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         env["HOME"] = str(workspace)
         return env, str(workspace)
 
-    async def _pump_process_stream(self, entry: _UnixPtyProcessEntry, stream: IO[bytes]) -> None:
+    async def _pump_process_stream(
+        self, entry: _UnixPtyProcessEntry, stream: IO[bytes] | None = None
+    ) -> None:
         loop = asyncio.get_running_loop()
-        fd = stream.fileno()
+        if stream is None:
+            fd = entry.primary_fd
+            if fd is None:
+                return
+        else:
+            fd = stream.fileno()
+            os.set_blocking(fd, False)
         ready = asyncio.Event()
-        os.set_blocking(fd, False)
         loop.add_reader(fd, ready.set)
         try:
             while True:
@@ -874,6 +904,10 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                     chunk = os.read(fd, _PTY_READ_CHUNK_BYTES)
                 except BlockingIOError:
                     continue
+                except OSError as e:
+                    if entry.tty and e.errno in {errno.EIO, errno.EBADF}:
+                        break
+                    raise
                 if not chunk:
                     break
                 async with entry.output_lock:
@@ -881,14 +915,15 @@ class UnixLocalSandboxSession(BaseSandboxSession):
                 entry.output_notify.set()
         finally:
             loop.remove_reader(fd)
-            stream.close()
+            if stream is not None:
+                stream.close()
 
     async def _watch_process_exit(
         self, entry: _UnixPtyProcessEntry, process_id: int, registered: asyncio.Future[None]
     ) -> None:
         process = entry.process
         if entry.tty:
-            await self._pump_pty_primary_fd(entry)
+            await self._pump_process_stream(entry)
         else:
             entry.pump_tasks = [
                 asyncio.create_task(self._pump_process_stream(entry, stream))
@@ -904,26 +939,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         await self._wait_pty_exit(process)
         entry.output_closed.set()
         entry.output_notify.set()
-
-    async def _pump_pty_primary_fd(self, entry: _UnixPtyProcessEntry) -> None:
-        primary_fd = entry.primary_fd
-        if primary_fd is None:
-            return
-
-        loop = asyncio.get_running_loop()
-        while True:
-            try:
-                chunk = await loop.run_in_executor(None, os.read, primary_fd, _PTY_READ_CHUNK_BYTES)
-            except OSError as e:
-                if e.errno in {errno.EIO, errno.EBADF}:
-                    break
-                raise
-
-            if chunk == b"":
-                break
-            async with entry.output_lock:
-                entry.output_chunks.append(chunk)
-            entry.output_notify.set()
+        entry.write_ready.set()
 
     async def _collect_pty_output(
         self,
@@ -991,6 +1007,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
     def _detach_pty_entry(self, process_id: int) -> _UnixPtyProcessEntry:
         entry = self._pty_processes.pop(process_id)
         self._reserved_pty_process_ids.discard(process_id)
+        entry.write_ready.set()
         # Stop polling before yielding to disposal. Only cleanup may reap a detached leader.
         if entry.wait_task is not None:
             entry.wait_task.cancel()
@@ -998,7 +1015,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
 
     @staticmethod
     async def _wait_pty_exit(process: subprocess.Popen[bytes]) -> None:
-        # Interactive terminal reads can occupy every default executor worker.
+        # Keep process cleanup independent of the default executor.
         while process.poll() is None:  # noqa: ASYNC110 - Popen has no exit event.
             await asyncio.sleep(0.05)
 
@@ -1029,8 +1046,9 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             if entry.wait_task is not None:
                 await asyncio.gather(entry.wait_task, return_exceptions=True)
             if primary_fd is not None:
-                # On macOS a reader thread inside os.read() can delay closing the PTY master.
-                self._schedule_fd_close(primary_fd)
+                # Let any pending writer unregister before the descriptor can be reused.
+                async with entry.write_lock:
+                    self._schedule_fd_close(primary_fd)
             else:
                 for stream in (process.stdout, process.stderr):
                     if stream is not None:
@@ -1560,15 +1578,28 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         *,
         user: str | User | None = None,
     ) -> None:
+        await self._write_with_execute_bits(path, data, execute_bits=0, user=user)
+
+    async def _write_with_execute_bits(
+        self,
+        path: Path,
+        data: io.IOBase,
+        *,
+        execute_bits: int,
+        checksum: str | None = None,
+        user: str | User | None = None,
+    ) -> None:
         payload = coerce_write_payload(path=path, data=data)
 
         workspace_path = self.normalize_path(path, for_write=True)
         if user is not None:
-            await self._write_stream_with_exec(workspace_path, payload.stream, user=user)
+            await self._write_stream_with_exec(
+                workspace_path, payload.stream, user=user, execute_bits=execute_bits
+            )
             return
 
         try:
-            self._files.write(workspace_path, payload.stream)
+            self._files.write(workspace_path, payload.stream, execute_bits=execute_bits)
         except OSError as e:
             raise WorkspaceArchiveWriteError(path=workspace_path, cause=e) from e
 
@@ -1745,6 +1776,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         stream: io.IOBase,
         *,
         user: str | User,
+        execute_bits: int,
     ) -> None:
         payload = stream.read()
         if isinstance(payload, str):
@@ -1753,7 +1785,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             payload = bytes(payload)
         try:
             result = await self._run_file_operation_as_user(
-                "write", path, user=user, payload=payload
+                "write", path, user=user, payload=payload, execute_bits=execute_bits
             )
         except OSError as e:
             raise WorkspaceArchiveWriteError(path=path, cause=e) from e
@@ -1775,6 +1807,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         *more_paths: Path,
         user: str | User,
         payload: bytes = b"",
+        execute_bits: int = 0,
     ) -> subprocess.CompletedProcess[bytes]:
         # Authorization is synchronous and captured for this operation before dispatch.
         for_write = operation in ("write", "write_new", "write_new_private", "rename", "unlink")
@@ -1786,6 +1819,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             "-c",
             _USER_FILE_WORKER_SOURCE,
             operation,
+            *([str(execute_bits)] if operation == "write" else []),
             *(str(each) for each in paths),
             shell=False,
             user=user,

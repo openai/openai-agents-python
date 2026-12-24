@@ -38,6 +38,7 @@ from ..retry import (
     _evaluate_policy,
     retry_policy_retries_safe_transport_errors,
 )
+from ..tracing.provider import _notify_model_call_end
 from ..usage import (
     RequestUsage,
     Usage,
@@ -515,6 +516,12 @@ def apply_retry_attempt_usage(
     return usage
 
 
+def record_model_usage(run_usage: Usage, usage: Usage) -> None:
+    """Report the same retry-inclusive counters that the runner records for this call."""
+    run_usage.add(usage)
+    _notify_model_call_end(usage)
+
+
 @contextmanager
 def record_failed_attempt_usage_on_error(
     run_usage: Usage, reported_usage: dict[int, Usage]
@@ -536,7 +543,7 @@ def record_failed_attempt_usage_on_error(
         if valid:
             # A report for attempt N confirms every earlier call.
             last = max(valid)
-            run_usage.add(apply_retry_attempt_usage(valid[last], last - 1, valid))
+            record_model_usage(run_usage, apply_retry_attempt_usage(valid[last], last - 1, valid))
         raise
 
 

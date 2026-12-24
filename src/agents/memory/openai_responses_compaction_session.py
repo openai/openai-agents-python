@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from openai import AsyncOpenAI
@@ -42,6 +43,10 @@ DEFAULT_COMPACTION_THRESHOLD = 10
 _ALL_SESSION_ITEMS_LIMIT = 2_147_483_647
 
 OpenAIResponsesCompactionMode = Literal["previous_response_id", "input", "auto"]
+
+
+def _is_automatic_compaction(wrapper: RunContextWrapper[Any] | None) -> bool:
+    return wrapper is not None and bool(getattr(wrapper, "_session_compaction_is_automatic", False))
 
 
 def _is_user_message(item: TResponseInputItem) -> bool:
@@ -241,6 +246,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         retrieval default exposes fewer items to the compaction request. A finite
         max_rollback_items budget checks the complete rollback history before loading
         candidates, including forced calls. Overflow leaves history unchanged.
+        With EncryptedSession, whole-history compaction skips the request if a
+        complete scan cannot verify that every stored row is readable or expired,
+        or if the selected input changes during verification.
         For AdvancedSQLiteSession, supply a response_id on each call that needs
         previous_response_id mode. A stored ID may belong to another branch.
         """
@@ -326,9 +334,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 "when using previous_response_id compaction."
             )
 
-        is_automatic = wrapper is not None and getattr(
-            wrapper, "_session_compaction_is_automatic", False
-        )
+        is_automatic = _is_automatic_compaction(wrapper)
         model_exchange: tuple[tuple[str, ...], ReasoningItemIdPolicy | None] = getattr(
             wrapper, "_session_compaction_model_exchange", ((), None)
         )
@@ -339,16 +345,16 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         snapshot: _CompactionSnapshot | None = None
         if read_snapshot is None:
             read_snapshot = getattr(self.underlying_session, "_get_compaction_snapshot", None)
+        rollback_limit = (
+            _ALL_SESSION_ITEMS_LIMIT
+            if self.max_rollback_items is None
+            else self.max_rollback_items + 1
+        )
         if not is_automatic and requires_snapshot:
             # Pin manual input and replacement to the same branch across the API await.
             if read_snapshot is None:
                 return
-            limit = (
-                _ALL_SESSION_ITEMS_LIMIT
-                if self.max_rollback_items is None
-                else self.max_rollback_items + 1
-            )
-            snapshot = await read_snapshot(limit)
+            snapshot = await read_snapshot(rollback_limit)
             if snapshot is None:
                 raise ValueError("Cannot safely compact incomplete branch history")
             if self.max_rollback_items is not None and (
@@ -377,9 +383,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         if snapshot is not None:
             if scope is not self._compaction_scope:
                 return
-            if session_items and session_items != _normalize_compaction_session_items(
-                snapshot.items[-len(session_items) :]
-            ):
+            if not _matches_manual_window(session_items, snapshot.items):
                 return
         if is_automatic and _stop_requested():
             return
@@ -533,6 +537,18 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 }
             ):
                 return
+        elif snapshot is None:
+            # A retrieval limit can hide rows that the encryption key cannot authenticate.
+            # Verify the full history only after the policy has approved the request.
+            check_history = read_items
+            if check_history is None:
+                check_history = getattr(self.underlying_session, "_read_compaction_items", None)
+            if check_history is not None:
+                verified, complete = await check_history(rollback_limit)
+                if not complete or not _matches_manual_window(session_items, verified):
+                    return
+                # Keep decrypted items outside the approved window out of provider tracebacks.
+                del verified
 
         if is_automatic and snapshot is None and self.max_rollback_items is not None:
             await self._get_all_underlying_session_items()
@@ -925,6 +941,13 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         tail = _compaction_tail.get()
         if tail is not None:
             tail.row_id = self._tail_id
+        # Snapshot nested content for the cache before the caller can reuse the batch.
+        cached_items = []
+        if self._session_items is not None:
+            cached_items = deepcopy(_normalize_compaction_session_items(items))
+        if items:
+            # An older response cannot cover this batch, even if the write commits before raising.
+            self._response_id = None
         try:
             await self.underlying_session.add_items(items)
         except (Exception, asyncio.CancelledError):
@@ -936,13 +959,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             raise
         self._tail_id = tail.row_id if tail is not None else None
         self._mutation_generation += 1
-        if self._compaction_candidate_items is not None:
-            new_items = _normalize_compaction_session_items(items)
-            new_candidates = select_compaction_candidate_items(new_items)
-            if new_candidates:
-                self._compaction_candidate_items.extend(new_candidates)
-        if self._session_items is not None:
-            self._session_items.extend(_normalize_compaction_session_items(items))
+        if self._session_items is not None and self._compaction_candidate_items is not None:
+            self._session_items.extend(cached_items)
+            self._compaction_candidate_items.extend(select_compaction_candidate_items(cached_items))
 
     async def pop_item(self) -> TResponseInputItem | None:
         async with self._mutation_lock:
@@ -1151,6 +1170,15 @@ def _normalize_compaction_input_file(content_item: dict[str, Any]) -> dict[str, 
         normalized["detail"] = detail
 
     return normalized
+
+
+def _matches_manual_window(
+    approved: list[TResponseInputItem], history: list[TResponseInputItem]
+) -> bool:
+    # A retrieval limit can select a shorter tail. Do not widen it or send expired items.
+    return not approved or approved == _normalize_compaction_session_items(
+        history[-len(approved) :]
+    )
 
 
 def _normalize_compaction_session_items(

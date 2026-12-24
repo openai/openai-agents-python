@@ -5,7 +5,7 @@ import json
 import sqlite3
 import tempfile
 import threading
-from contextlib import closing
+from contextlib import AsyncExitStack, closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -29,7 +29,7 @@ from agents import (
 )
 from agents.decorators import tool
 from agents.extensions.memory.encrypt_session import EncryptedSession
-from agents.memory import OpenAIResponsesCompactionSession
+from agents.memory import OpenAIResponsesCompactionSession, Session
 from agents.memory.openai_responses_compaction_session import OpenAIResponsesCompactionMode
 from agents.testing import ModelStep, ScriptedModel, assistant_message
 from tests.test_responses import get_function_tool_call, get_text_message
@@ -1019,6 +1019,307 @@ async def test_encrypted_session_pop_item(encryption_key: str, underlying_sessio
     assert remaining[0].get("content") == "First"
 
     underlying_session.close()
+
+
+@pytest.mark.parametrize("store", ["async_sqlite", "advanced_sqlite", "sqlalchemy", "redis"])
+async def test_encrypted_pop_authenticates_each_claim(
+    store: str, tmp_path: Path, set_fernet_time: Any
+) -> None:
+    async with AsyncExitStack() as stack:
+        backend: Session
+        if store == "async_sqlite":
+            pytest.importorskip("aiosqlite")
+            from agents.extensions.memory import AsyncSQLiteSession
+
+            backend = AsyncSQLiteSession("history", tmp_path / "history.db")
+            stack.push_async_callback(backend.close)
+        elif store == "advanced_sqlite":
+            from agents.extensions.memory import AdvancedSQLiteSession
+
+            backend = AdvancedSQLiteSession(
+                session_id="history", db_path=tmp_path / "history.db", create_tables=True
+            )
+            stack.callback(backend.close)
+        elif store == "sqlalchemy":
+            pytest.importorskip("sqlalchemy")
+            pytest.importorskip("aiosqlite")
+            from agents.extensions.memory import SQLAlchemySession
+
+            backend = SQLAlchemySession.from_url(
+                "history", url="sqlite+aiosqlite:///:memory:", create_tables=True
+            )
+            stack.push_async_callback(backend.engine.dispose)
+        elif store == "redis":
+            fakeredis = pytest.importorskip("fakeredis.aioredis")
+            from agents.extensions.memory import RedisSession
+
+            client = fakeredis.FakeRedis()
+            backend = RedisSession("history", redis_client=client)
+            stack.push_async_callback(client.aclose)
+        else:
+            pytest.fail(store)
+
+        original = EncryptedSession("history", backend, "original-key", ttl=60)
+        other = EncryptedSession("history", backend, "other-key", ttl=10)
+        items: list[TResponseInputItem] = [
+            {"role": "user", "content": "first"},
+            {"role": "assistant", "content": "second"},
+        ]
+        set_fernet_time(1000)
+        await original.add_items(items)
+        ciphertext = await backend.get_items()
+        with pytest.raises(InvalidToken):
+            await other.pop_item()
+        assert await backend.get_items() == ciphertext
+
+        # A readable but expired tail may drain before the first authentication failure.
+        await other.add_items([{"role": "user", "content": "temporary"}])
+        set_fernet_time(1020)
+        with pytest.raises(InvalidToken):
+            await other.pop_item()
+        assert await backend.get_items() == ciphertext
+        assert await original.get_items() == items
+        assert await original.pop_item() == items[-1]
+        assert await original.get_items() == items[:-1]
+
+
+async def test_encrypted_pop_uses_selected_branch(tmp_path: Path) -> None:
+    from agents.extensions.memory import AdvancedSQLiteSession
+
+    backend = AdvancedSQLiteSession(
+        session_id="history", db_path=tmp_path / "branches.db", create_tables=True
+    )
+    session = EncryptedSession("history", backend, "branch-key")
+    branch_item: TResponseInputItem = {"role": "user", "content": "branch"}
+    main_item: TResponseInputItem = {"role": "user", "content": "main"}
+    try:
+        # Establish a branch point before storing opaque envelopes.
+        await backend.add_items([{"role": "user", "content": "start"}])
+        await backend.create_branch_from_turn(1, "other")
+        await session.add_items([branch_item])
+        await backend.switch_to_branch("main")
+        await session.add_items([main_item])
+        await backend.switch_to_branch("other")
+        with pytest.raises(InvalidToken):
+            await EncryptedSession("history", backend, "other-key").pop_item()
+        assert await session.pop_item() == branch_item
+        assert await backend.get_items() == []
+        await backend.switch_to_branch("main")
+        assert await session.get_items() == [main_item]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("mode", ["returning", "fallback", "static_pool"])
+async def test_encrypted_sqlalchemy_pop_retries_lost_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    pytest.importorskip("sqlalchemy")
+    pytest.importorskip("aiosqlite")
+    from sqlalchemy.pool import StaticPool
+
+    from agents.extensions.memory import SQLAlchemySession
+
+    if mode == "static_pool":
+        writer = SQLAlchemySession.from_url(
+            "history", url="sqlite+aiosqlite:///:memory:", create_tables=True
+        )
+        assert isinstance(writer.engine.pool, StaticPool)
+    else:
+        # Driver autocommit releases SQLite's write reservation between statements.
+        writer = SQLAlchemySession.from_url(
+            "history",
+            url=f"sqlite+aiosqlite:///{tmp_path / 'history.db'}",
+            engine_kwargs={"isolation_level": "AUTOCOMMIT"},
+            create_tables=True,
+        )
+        monkeypatch.setattr(writer.engine.dialect, "delete_returning", mode == "returning")
+    other = EncryptedSession("history", writer, "original-key")
+    removed: list[TResponseInputItem | None] = []
+
+    class CompetingReader(SQLAlchemySession):
+        async def _deserialize_item(self, item: str) -> TResponseInputItem:
+            if not removed:
+                # A decoder can read through the same engine. Bound the read so a
+                # shared connection lock regression fails before the shielded pop.
+                assert await asyncio.wait_for(other.get_items(), timeout=2) == items
+                removed.append(await other.pop_item())
+            return await super()._deserialize_item(item)
+
+    reader = CompetingReader("history", engine=writer.engine)
+    session = EncryptedSession("history", reader, "original-key")
+    items: list[TResponseInputItem] = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "second"},
+    ]
+    try:
+        await other.add_items(items)
+        with pytest.raises(InvalidToken):
+            await EncryptedSession("history", writer, "wrong-key").pop_item()
+        assert await other.get_items() == items
+        assert await session.pop_item() == items[0]
+        assert removed == [items[1]]
+        assert await other.get_items() == []
+    finally:
+        await writer.engine.dispose()
+
+
+async def test_encrypted_sqlite_pop_skips_undecodable_storage(tmp_path: Path) -> None:
+    pytest.importorskip("aiosqlite")
+    from agents.extensions.memory import AsyncSQLiteSession
+
+    path = tmp_path / "history.db"
+    backend = AsyncSQLiteSession("history", path)
+    session = EncryptedSession("history", backend, "original-key")
+    item: TResponseInputItem = {"role": "user", "content": "readable"}
+    try:
+        await session.add_items([item, {"role": "assistant", "content": "damaged"}])
+        # A non-strict SQLite TEXT column can hold an undecodable blob.
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("UPDATE agent_messages SET message_data = X'FF' WHERE id = 2")
+            conn.commit()
+        assert await session.pop_item() == item
+        assert await session.pop_item() is None
+    finally:
+        await backend.close()
+
+
+async def test_encrypted_redis_pop_cancellation_settles_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fakeredis = pytest.importorskip("fakeredis.aioredis")
+    from redis.asyncio import BlockingConnectionPool
+
+    from agents.extensions.memory import RedisSession
+
+    seed = fakeredis.FakeRedis()
+    source = seed.connection_pool
+    pool = BlockingConnectionPool(
+        max_connections=1,
+        timeout=None,
+        connection_class=source.connection_class,
+        **source.connection_kwargs,
+    )
+    client = fakeredis.FakeRedis(connection_pool=pool)
+    session = EncryptedSession("history", RedisSession("history", redis_client=client), "key")
+    item: TResponseInputItem = {"role": "user", "content": "keep"}
+    releasing, resume, waiting = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    release = pool.release
+
+    # Pause the first read's connection release while a second caller waits for capacity.
+    async def release_after_pause(connection: Any) -> None:
+        releasing.set()
+        await resume.wait()
+        await release(connection)
+
+    async def ping() -> Any:
+        waiting.set()
+        return await client.ping()
+
+    tasks: list[asyncio.Task[Any]] = []
+    try:
+        await session.add_items([item])
+        monkeypatch.setattr(pool, "release", release_after_pause)
+        pop = asyncio.create_task(session.pop_item())
+        tasks.append(pop)
+        await asyncio.wait_for(releasing.wait(), 5)
+        waiter = asyncio.create_task(ping())
+        tasks.append(waiter)
+        await asyncio.wait_for(waiting.wait(), 5)
+        pop.cancel()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await pop
+        assert await asyncio.wait_for(waiter, 5)
+        assert await session.get_items() == [item]
+    finally:
+        resume.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await client.aclose()
+        await pool.disconnect()
+        await seed.aclose()
+
+
+async def test_encrypted_redis_pop_uses_client_encoding() -> None:
+    fakeredis = pytest.importorskip("fakeredis.aioredis")
+    from agents.extensions.memory import RedisSession
+
+    client = fakeredis.FakeRedis(encoding="utf-8-sig", decode_responses=True)
+    backend = RedisSession("history", redis_client=client)
+    session = EncryptedSession("history", backend, "original-key")
+    wrong_key = EncryptedSession("history", backend, "other-key")
+    items: list[TResponseInputItem] = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "second"},
+    ]
+    try:
+        await session.add_items(items)
+        assert await session.get_items() == items
+        with pytest.raises(InvalidToken):
+            await wrong_key.pop_item()
+        assert await session.get_items() == items
+        assert await session.pop_item() == items[-1]
+        assert await session.get_items() == items[:-1]
+    finally:
+        await client.aclose()
+
+
+async def test_encrypted_redis_pop_skips_invalid_bytes_with_decoded_client() -> None:
+    fakeredis = pytest.importorskip("fakeredis.aioredis")
+    from agents.extensions.memory import RedisSession
+
+    client = fakeredis.FakeRedis(decode_responses=True)
+    backend = RedisSession("history", redis_client=client)
+    session = EncryptedSession("history", backend, "original-key")
+    item: TResponseInputItem = {"role": "user", "content": "readable"}
+    try:
+        await session.add_items([item])
+        await client.rpush(backend._messages_key, b"\xff")
+        assert await session.pop_item() == item
+        assert await session.pop_item() is None
+    finally:
+        await client.aclose()
+
+
+async def test_encrypted_redis_pop_rechecks_replaced_tail(monkeypatch: pytest.MonkeyPatch) -> None:
+    fakeredis = pytest.importorskip("fakeredis.aioredis")
+    from agents.extensions.memory import RedisSession
+
+    client = fakeredis.FakeRedis()
+    backend = RedisSession("history", redis_client=client)
+    other_backend = RedisSession("history", redis_client=client)
+    first = EncryptedSession("history", backend, "first-key")
+    second = EncryptedSession("history", other_backend, "second-key")
+    original: TResponseInputItem = {"role": "user", "content": "first"}
+    appended: TResponseInputItem = {"role": "assistant", "content": "second"}
+
+    # Insert a different writer between the watched read and EXEC on the first attempt.
+    pipeline = client.pipeline
+
+    def racing_pipeline(*args: Any, **kwargs: Any) -> Any:
+        pipe = pipeline(*args, **kwargs)
+        execute = pipe.execute
+
+        async def race(*args: Any, **kwargs: Any) -> Any:
+            monkeypatch.setattr(client, "pipeline", pipeline)
+            await second.add_items([appended])
+            return await execute(*args, **kwargs)
+
+        pipe.execute = race
+        return pipe
+
+    try:
+        await first.add_items([original])
+        monkeypatch.setattr(client, "pipeline", racing_pipeline)
+        with pytest.raises(InvalidToken):
+            await asyncio.wait_for(first.pop_item(), 5)
+        assert await first.get_items() == [original]
+        assert await second.get_items() == [appended]
+        assert len(await backend.get_items()) == 2
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.parametrize("expired", [False, True])

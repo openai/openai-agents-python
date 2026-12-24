@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -90,6 +90,18 @@ class StreamingState:
     # Store provider data for all output items
     provider_data: dict[str, Any] = field(default_factory=dict)
     has_warned_unsupported_choice: bool = False
+    reported_model: str | None = None
+
+    async def track_response_model(
+        self, stream: AsyncIterator[ChatCompletionChunk]
+    ) -> AsyncIterator[ChatCompletionChunk]:
+        """Capture the first model ID before buffering can discard the chunk that carries it."""
+        async for chunk in stream:
+            if self.reported_model is None:
+                model = getattr(chunk, "model", None)
+                if isinstance(model, str) and model.strip():
+                    self.reported_model = model
+            yield chunk
 
     def accumulate_thinking_block(self, block: dict[str, Any]) -> bool:
         """Fold one streamed thinking delta into the ordered block sequence.
@@ -611,6 +623,9 @@ class ChatCmplStreamHandler:
         raise_on_length_truncation: bool = False,
         require_finish_reason: bool = False,
         recognize_extended_content_filter: bool = False,
+        buffer_streamed_tool_calls: bool = False,
+        *,
+        _on_truncated_model: Callable[[str], None] | None = None,
     ) -> AsyncIterator[TResponseStreamEvent]:
         """
         Handle a streaming chat completion response and yield response events.
@@ -630,10 +645,15 @@ class ChatCmplStreamHandler:
             require_finish_reason: Whether choice zero must have a provider finish reason
                 before completion. Enabled for the official OpenAI endpoint only.
             recognize_extended_content_filter: Also recognize colon-suffixed content-filter reasons.
+            buffer_streamed_tool_calls: Wait for complete tool calls before emitting them.
+            _on_truncated_model: Report the model for tracing after saving truncation usage.
         """
         usage: CompletionUsage | None = None
         raw_usage: dict[str, Any] | None = None
         state = StreamingState()
+        chunks = state.track_response_model(stream)
+        if buffer_streamed_tool_calls:
+            chunks = cls.buffer_tool_call_stream(chunks)
         output_layout = _StreamOutputLayout()
         sequence_number = SequenceNumber()
         # Some providers (e.g. Anthropic on Amazon Bedrock via LiteLLM) signal a
@@ -646,7 +666,7 @@ class ChatCmplStreamHandler:
         content_filter_refusal: str | None = None
         saw_length = False
         saw_finish_reason = False
-        async for chunk in stream:
+        async for chunk in chunks:
             if not state.started:
                 state.started = True
                 yield ResponseCreatedEvent(
@@ -1196,17 +1216,7 @@ class ChatCmplStreamHandler:
                 sequence_number=sequence_number.get_and_increment(),
             )
 
-        if require_finish_reason and not saw_finish_reason:
-            if usage is not None:
-                response.usage = cls._build_response_usage(usage)
-            else:
-                _mark_request_completed_without_usage(response)
-            if preserve_raw_usage and raw_usage is not None:
-                _attach_raw_usage_snapshot(response, raw_usage)
-            raise ModelBehaviorError(
-                "Chat Completions stream ended before receiving a finish_reason for choice 0."
-            )
-
+        missing_finish_reason = require_finish_reason and not saw_finish_reason
         # A completion truncated before any visible token (finish_reason ==
         # "length") is a token- or reasoning-budget exhaustion, not a policy
         # refusal. Surface it as a model behavior error rather than manufacturing
@@ -1214,13 +1224,14 @@ class ChatCmplStreamHandler:
         # internal behavior enabled only by OpenAIChatCompletionsModel: the
         # shared handler also serves LiteLLM and AnyLLM, whose streaming behavior
         # must remain unchanged.
-        if (
+        empty_length = (
             saw_length
             and raise_on_length_truncation
             and state.text_content_index_and_output is None
             and state.refusal_content_index_and_output is None
             and not state.function_calls
-        ):
+        )
+        if missing_finish_reason or empty_length:
             # Preserve the request and any reported token usage on the response
             # so the caller can attach it to the generation span before the
             # error propagates.
@@ -1230,6 +1241,12 @@ class ChatCmplStreamHandler:
                 _mark_request_completed_without_usage(response)
             if preserve_raw_usage and raw_usage is not None:
                 _attach_raw_usage_snapshot(response, raw_usage)
+            if _on_truncated_model is not None and state.reported_model is not None:
+                _on_truncated_model(state.reported_model)
+            if missing_finish_reason:
+                raise ModelBehaviorError(
+                    "Chat Completions stream ended before receiving a finish_reason for choice 0."
+                )
             error = ModelBehaviorError(
                 "Chat Completions stream terminated with finish_reason='length' "
                 "but produced no assistant text, tool call, or refusal."
@@ -1356,6 +1373,7 @@ class ChatCmplStreamHandler:
         outputs.extend(output_layout.function_calls_after_message(state))
 
         final_response = response.model_copy()
+        final_response.model = state.reported_model or response.model
         final_response.output = outputs
 
         final_response.usage = cls._build_response_usage(usage)

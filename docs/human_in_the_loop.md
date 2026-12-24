@@ -202,6 +202,34 @@ To use streaming in a run that may pause for approvals, call `Runner.run_streame
 - **Sessions and memory**: Pass a session to `Runner.run` to preserve conversation history across turns, and use `RunState` to preserve approval decisions when resuming a paused run. SQLite and OpenAI Conversations session variants are in `examples/memory/memory_session_hitl_example.py` and `examples/memory/openai_session_hitl_example.py`.
 - **Realtime agents**: The realtime demo exposes WebSocket messages that approve or reject tool calls via `approve_tool_call` / `reject_tool_call` on the `RealtimeSession` (see `examples/realtime/app/server.py` for the server-side handlers and [Realtime guide](realtime/guide.md#tool-approvals) for the API surface).
 
+## Resume a run on a timer
+
+For a reminder, your app can use a tool approval to pause the run until the reminder is due. The worker can exit while your app waits. This pattern works without [persistent reasoning](running_agents.md#persistent-reasoning).
+
+Run the [scheduled wait example](https://github.com/openai/openai-agents-python/blob/main/examples/agent_patterns/scheduled_wait.py) from the repository root. It uses a scripted model and a simulated clock, so you don't need an API key.
+
+```bash
+uv run python examples/agent_patterns/scheduled_wait.py
+```
+
+The agent requests a six-hour wait. Two hours later, a second worker reads the saved wake time and prints `4 hours left.` The user says they already checked the report, so the worker cancels the reminder.
+
+Keep `wait_for` as the only tool on this agent. It requires approval. After the run pauses, call `schedule_wait(result.to_state(), now=...)`. For a [streamed run](streaming.md#streaming-and-approvals), finish reading the stream first.
+
+The example checks for one pending `wait_for` call, a duration of 1 to 86,400 seconds, and a remaining model turn. Save the returned `ScheduledWait` on the server. It holds the serialized state, tool call ID, and `wake_at` in Unix seconds. Set a timer for `wake_at`.
+
+| What arrives | What the worker does |
+| --- | --- |
+| A timer fires early | Keep the record and set the timer for the original wake time. Skip the model call. |
+| A user message arrives before the wake time | Claim the record, reject the wait, and add the message to the state. |
+| A timer or message arrives at or after the wake time | Claim the record, approve the wait, and add any message to the state. |
+
+The example uses in-memory dictionaries. In production, check ownership and claim the record in one transaction so only one worker can resume it. Keep the record until you save the result.
+
+Pass the same time and message to `claim_wait()` and `prepare_resume()`. Only the worker that claims the record should call `prepare_resume()`. Pass the returned `RunState` to the runner with the original guardrails, hooks, and session.
+
+If a guardrail blocks an early message, the session may already contain the rejection of the wait. [Check the saved outcome](#recovering-after-a-crash) before retrying. Never approve a call that already has a result.
+
 ## Long-running approvals
 
 `RunState` is designed to be durable. Use `state.to_json()` or `state.to_string()` to store pending work in a database or queue and recreate it later with `RunState.from_json(...)` or `RunState.from_string(...)`.
@@ -246,5 +274,7 @@ Serialized run state includes your app context plus SDK-managed runtime metadata
 ## Versioning pending tasks
 
 If approvals may sit for a while, store a version marker for your agent definitions or SDK alongside the serialized state. You can then route deserialization to the matching code path to avoid incompatibilities when models, prompts, or tool definitions change.
+
+Snapshots with model checkpoints, turn decisions, provider timing records, or saved reasoning effort updates require a worker that can read `RunState` schema `1.29`. This also applies when a nested run needs that schema. Older workers reject the snapshot.
 
 During a rolling upgrade, update the workers that read checkpoints before enabling new writers, or route checkpoints to compatible workers. For example, SDK `0.26.2` can read schema `1.22` from `0.26.1`, but every save with `0.26.2` writes schema `1.26`, even when you load and save an older checkpoint without changing any approvals. If you roll back to `0.26.1`, those workers cannot resume the newly saved checkpoints.

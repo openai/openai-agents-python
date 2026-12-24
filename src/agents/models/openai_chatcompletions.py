@@ -526,13 +526,14 @@ class OpenAIChatCompletionsModel(Model):
 
             self._attach_stream_request_id(response, stream)
 
-            final_response: Response | None = None
-            stream_for_handler: AsyncIterator[ChatCompletionChunk]
-            if self._buffer_streamed_tool_calls:
-                stream_for_handler = ChatCmplStreamHandler.buffer_tool_call_stream(stream)
-            else:
-                stream_for_handler = stream
+            error_response = response
 
+            def record_truncated_model(model: str) -> None:
+                # Keep the requested model on the response already yielded by response.created.
+                nonlocal error_response
+                error_response = response.model_copy(update={"model": model})
+
+            final_response: Response | None = None
             raw_usage_options: dict[str, Any] = (
                 {"preserve_raw_usage": True} if model_settings.preserve_raw_usage is True else {}
             )
@@ -541,12 +542,14 @@ class OpenAIChatCompletionsModel(Model):
             try:
                 async for chunk in ChatCmplStreamHandler.handle_stream(
                     response,
-                    cast(AsyncStream[ChatCompletionChunk], stream_for_handler),
+                    stream,
                     model=self.model,
+                    buffer_streamed_tool_calls=self._buffer_streamed_tool_calls,
                     strict_feature_validation=self._strict_feature_validation,
                     raise_on_length_truncation=True,
                     recognize_extended_content_filter=self._recognize_extended_content_filter,
                     require_finish_reason=ChatCmplHelpers.is_openai(self._client),
+                    _on_truncated_model=record_truncated_model if tracing.include_data() else None,
                     **raw_usage_options,
                 ):
                     if chunk.type == "response.completed":
@@ -564,7 +567,7 @@ class OpenAIChatCompletionsModel(Model):
                 # The handler preserves the request and any reported token usage on the
                 # base response before raising (e.g. a token-budget-exhausted empty
                 # completion). Attach it to the span before the error surfaces.
-                self._populate_stream_generation_span(span_generation, response, tracing)
+                self._populate_stream_generation_span(span_generation, error_response, tracing)
                 raise
             except asyncio.CancelledError:
                 close_stream_in_background = True

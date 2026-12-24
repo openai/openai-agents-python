@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -31,6 +32,7 @@ from agents.sandbox import (
 )
 from agents.sandbox.apply_patch import WorkspaceEditor
 from agents.sandbox.capabilities import Shell
+from agents.sandbox.entries import LocalDir
 from agents.sandbox.errors import (
     ApplyPatchDiffError,
     ExecNonZeroError,
@@ -113,6 +115,37 @@ async def test_unix_local_start_cancellation_waits_for_workspace_creation(
         release.set()
         await asyncio.gather(task, return_exceptions=True)
         await session.shutdown()
+
+
+@pytest.mark.requires_native_macos_sandbox
+@pytest.mark.asyncio
+async def test_local_dir_stages_executable_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    scripts = tmp_path / "skills/report/scripts"
+    scripts.mkdir(parents=True)
+    helper = scripts / "run.sh"
+    helper.write_bytes(b"#!/bin/sh\necho report-ok\n")
+    helper.chmod(0o755)
+    private = scripts / "private"
+    private.write_bytes(b"#!/bin/sh\n")
+    private.chmod(0o700)
+    notes = scripts / "notes"
+    notes.touch(mode=0o644)
+
+    root = tmp_path / "workspace"
+    manifest = Manifest(root=str(root), entries={".agents": LocalDir(src=Path("skills"))})
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    async with await client.create(manifest=manifest) as session:
+        result = await session.exec("./.agents/report/scripts/run.sh")
+        assert result.exit_code == 0
+        assert result.stdout == b"report-ok\n"
+        copied = root / ".agents/report/scripts"
+        ordinary = stat.S_IMODE((copied / "notes").stat().st_mode)
+        assert ordinary & 0o111 == 0
+        assert stat.S_IMODE((copied / "run.sh").stat().st_mode) == ordinary | 0o111
+        assert stat.S_IMODE((copied / "private").stat().st_mode) == ordinary | 0o100
 
 
 @pytest.mark.asyncio
@@ -898,7 +931,7 @@ class TestUnixLocalPty:
                 await client.create(manifest=Manifest(root=str(workspace))) as pipe,
                 await client.create(manifest=Manifest(root=str(terminal))) as tty,
             ):
-                # Return the resolved workspace only after the TTY reader owns the worker.
+                # Resume the pipe launch with the other session still waiting for terminal input.
                 prepared = asyncio.Event()
                 release_launch = asyncio.Event()
                 to_thread = asyncio.to_thread
@@ -1468,6 +1501,108 @@ class TestUnixLocalPty:
                             os.kill(child, signal.SIGKILL)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["drain", "cancel", "terminate", "exit"])
+    async def test_tty_write_backpressure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+    ) -> None:
+        import tty
+
+        # Hold the child end of a real PTY so we control when it reads or exits.
+        peer: int | None = None
+
+        def hold_terminal(*args: Any, stdin: int, **kwargs: Any) -> SimpleNamespace:
+            nonlocal peer
+            tty.setraw(stdin)
+            peer = os.dup(stdin)
+            os.set_blocking(peer, False)
+            return SimpleNamespace(returncode=0, poll=lambda: 0)
+
+        loop = asyncio.get_running_loop()
+        blocked = asyncio.Event()
+        add_writer = loop.add_writer
+
+        def observe_backpressure(fd: int, callback: Any, *args: Any) -> None:
+            add_writer(fd, callback, *args)
+            blocked.set()
+
+        session = _RecordingUnixLocalSession(tmp_path)
+        writes = []
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(subprocess, "Popen", hold_terminal)
+                started = await session.pty_exec_start("cat", shell=False, tty=True, yield_time_s=0)
+            assert peer is not None
+            session_id = started.process_id
+            assert session_id is not None
+            entry = session._pty_processes[session_id]
+            fd = entry.primary_fd
+            # Fail before a blocking write can hang the test loop itself.
+            assert fd is not None and not os.get_blocking(fd)
+            monkeypatch.setattr(loop, "add_writer", observe_backpressure)
+            text = "pasted é\n" * 16384
+            first = asyncio.create_task(session.pty_write_stdin(session_id=session_id, chars=text))
+            writes.append(first)
+            await asyncio.wait_for(blocked.wait(), timeout=5)
+            assert not first.done()
+            if action == "terminate":
+                await asyncio.wait_for(session.pty_terminate_all(), timeout=5)
+                with pytest.raises(PtySessionNotFoundError):
+                    await asyncio.wait_for(first, timeout=5)
+                return
+            if action == "exit":
+                os.close(peer)
+                peer = None
+                result = await asyncio.wait_for(first, timeout=5)
+                assert result.exit_code == 0
+                assert result.process_id is None
+                return
+
+            second = asyncio.create_task(
+                session.pty_write_stdin(session_id=session_id, chars="end")
+            )
+            writes.append(second)
+            await asyncio.sleep(0)
+            if action == "cancel":
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            written = os.write(peer, b"response")
+            assert written == 8
+            await asyncio.wait_for(entry.output_notify.wait(), timeout=5)
+            received = bytearray()
+
+            async def drain(fd: int) -> None:
+                ready = asyncio.Event()
+                loop.add_reader(fd, ready.set)
+                try:
+                    while not received.endswith(b"end"):
+                        await ready.wait()
+                        ready.clear()
+                        with contextlib.suppress(BlockingIOError):
+                            received.extend(os.read(fd, 16384))
+                finally:
+                    loop.remove_reader(fd)
+
+            await asyncio.wait_for(drain(peer), timeout=5)
+            response = await asyncio.wait_for(second, timeout=5)
+            if action == "cancel":
+                assert 0 < len(received) - 3 < len(text.encode())
+                assert text.encode().startswith(received[:-3])
+                assert response.output == b"response"
+            else:
+                original = await asyncio.wait_for(first, timeout=5)
+                assert received == text.encode() + b"end"
+                assert original.output + response.output == b"response"
+        finally:
+            for task in writes:
+                task.cancel()
+            if peer is not None:
+                os.close(peer)
+            await asyncio.gather(*writes, return_exceptions=True)
+            await session.pty_terminate_all()
+            await session._after_stop()
+
+    @pytest.mark.asyncio
     async def test_tty_start_cancellation_closes_open_file_descriptors(
         self,
         tmp_path: Path,
@@ -1487,6 +1622,7 @@ class TestUnixLocalPty:
             raise asyncio.CancelledError()
 
         monkeypatch.setattr(unix_local_module.os, "openpty", openpty)
+        monkeypatch.setattr(unix_local_module.os, "set_blocking", lambda fd, blocking: None)
         monkeypatch.setattr(unix_local_module.os, "close", close_calls.append)
         monkeypatch.setattr(unix_local_module.subprocess, "Popen", create_subprocess)
 

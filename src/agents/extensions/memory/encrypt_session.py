@@ -36,6 +36,7 @@ from __future__ import annotations
 import base64
 import json
 import time
+from collections.abc import Callable
 from typing import Any, Literal, TypeGuard, cast
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -44,7 +45,11 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from typing_extensions import TypedDict
 
 from ...items import TResponseInputItem
-from ...memory.openai_responses_compaction_session import OpenAIResponsesCompactionSession
+from ...memory.openai_responses_compaction_session import (
+    _ALL_SESSION_ITEMS_LIMIT,
+    OpenAIResponsesCompactionSession,
+    _is_automatic_compaction,
+)
 from ...memory.session import (
     OpenAIResponsesCompactionArgs,
     Session,
@@ -54,7 +59,6 @@ from ...memory.session import (
     _get_session_wrapper,
 )
 from ...memory.session_settings import SessionSettings, resolve_session_limit
-from ...memory.sqlite_session import SQLiteSession
 from ...run_context import RunContextWrapper
 
 
@@ -213,7 +217,9 @@ class EncryptedSession(SessionABC):
         await session._run_compaction(
             args,
             wrapper=wrapper,
-            read_items=lambda limit: self._read_compaction_items(limit, wrapper=wrapper),
+            read_items=lambda limit: self._read_compaction_items(
+                limit, wrapper=wrapper, limit_is_raw=not _is_automatic_compaction(wrapper)
+            ),
             prepare_items=self._encrypt_items,
             read_snapshot=self._get_compaction_snapshot,
         )
@@ -234,13 +240,7 @@ class EncryptedSession(SessionABC):
             read_items=lambda limit: self._read_compaction_items(limit, wrapper=wrapper),
         )
 
-    async def _get_compaction_snapshot(self, limit: int) -> _CompactionSnapshot | None:
-        backend: Session = self.underlying_session
-        if isinstance(backend, OpenAIResponsesCompactionSession):
-            backend = backend.underlying_session
-        reader = getattr(backend, "_get_compaction_snapshot", None)
-        if reader is None:
-            return None
+    def _compaction_expiry_check(self) -> Callable[[TResponseInputItem], bool]:
         # Authenticate timestamps before authorizing deletion; InvalidToken alone
         # can also mean a wrong key, corruption or a future timestamp.
         expired_before = int(time.time()) - self.ttl
@@ -255,6 +255,16 @@ class EncryptedSession(SessionABC):
             except (InvalidToken, TypeError):
                 return False
 
+        return is_expired
+
+    async def _get_compaction_snapshot(self, limit: int) -> _CompactionSnapshot | None:
+        backend: Session = self.underlying_session
+        if isinstance(backend, OpenAIResponsesCompactionSession):
+            backend = backend.underlying_session
+        reader = getattr(backend, "_get_compaction_snapshot", None)
+        if reader is None:
+            return None
+        is_expired = self._compaction_expiry_check()
         if self.max_scan_items is not None and isinstance(
             getattr(backend, "_compaction_scope", None), tuple
         ):
@@ -288,7 +298,11 @@ class EncryptedSession(SessionABC):
         )
 
     async def _read_compaction_items(
-        self, limit: int | None, *, wrapper: RunContextWrapper[Any] | None = None
+        self,
+        limit: int | None,
+        *,
+        wrapper: RunContextWrapper[Any] | None = None,
+        limit_is_raw: bool = False,
     ) -> tuple[list[TResponseInputItem], bool]:
         if limit is None:
             # A default-limited policy read must not discard overhead already
@@ -299,11 +313,13 @@ class EncryptedSession(SessionABC):
             )
             self._compaction_read_overhead = max(overhead, self._compaction_read_overhead)
             return items, False
-        # Reuse only overhead already observed during ordinary history retrieval.
-        # Consume it before I/O; current raw completeness and plaintext visibility
-        # still decide whether compaction can replace the stored history.
-        raw_limit = limit + self._compaction_read_overhead
+        # Outer encryption already counts every stored envelope for manual rollback.
+        # Only logical limits need room for rows skipped by earlier history reads.
+        overhead = 0 if limit_is_raw else self._compaction_read_overhead
+        raw_limit = min(limit + overhead, _ALL_SESSION_ITEMS_LIMIT)
         self._compaction_read_overhead = 0
+        if self.max_scan_items is not None:
+            raw_limit = min(raw_limit, self.max_scan_items)
         items = cast(
             list[TResponseInputItem],
             await _call_session_method(
@@ -314,7 +330,17 @@ class EncryptedSession(SessionABC):
         )
         if len(items) >= raw_limit:
             return [], False
-        return self._unwrap_valid_items(items), True
+        # Whole-history replacement would also delete rows omitted from get_items().
+        # Only authenticated expiry permits dropping an unreadable row.
+        is_expired = self._compaction_expiry_check()
+        visible: list[TResponseInputItem] = []
+        for stored in items:
+            item = self._unwrap(stored)
+            if item is not None:
+                visible.append(item)
+            elif not is_expired(stored):
+                return [], False
+        return visible, True
 
     @property
     def session_settings(self) -> SessionSettings | None:
@@ -452,9 +478,14 @@ class EncryptedSession(SessionABC):
     ) -> TResponseInputItem | None:
         """Remove the latest readable item, skipping expired or non-envelope items.
 
-        With native ``SQLiteSession`` pops, authentication runs inside the SQLite
-        transaction. An ``InvalidToken`` failure leaves the unauthenticated item's
+        Native pops on ``SQLiteSession``, ``AsyncSQLiteSession``, ``AdvancedSQLiteSession``,
+        ``SQLAlchemySession``, and ``RedisSession`` authenticate each encrypted item
+        atomically with removal. An ``InvalidToken`` failure leaves that item's
         ciphertext and position unchanged, including when its TTL has expired.
+
+        Pooled Redis clients use ``WATCH``, ``LINDEX`` and ``LTRIM`` in a transaction.
+        Redis Cluster and dedicated single-connection clients require permission
+        to run a single-key ``EVAL`` using ``LINDEX`` and ``RPOP``.
 
         Other backends, wrappers, and subclasses overriding ``pop_item`` retain
         their existing delegation behavior. They do not provide this atomic
@@ -469,12 +500,15 @@ class EncryptedSession(SessionABC):
                 # Verify without TTL so authenticated expired items still drain.
                 self.cipher.extract_timestamp(_token_bytes(item["payload"]))
 
+        # Only the marked implementation can validate its own claim. Preserve custom pops.
+        native_pop = getattr(type(underlying), "_validatable_pop", None)
+        validated_pop = None
+        if native_pop is not None and type(underlying).pop_item is native_pop:
+            validated_pop = getattr(underlying, "_pop_item_with_validation", None)
+
         while True:
-            if (
-                isinstance(underlying, SQLiteSession)
-                and type(underlying).pop_item is SQLiteSession.pop_item
-            ):
-                enc = await underlying._pop_item_with_validation(authenticate)
+            if validated_pop is not None:
+                enc = await validated_pop(authenticate)
             else:
                 enc = await _call_session_method(underlying.pop_item, wrapper=wrapper)
             if not enc:

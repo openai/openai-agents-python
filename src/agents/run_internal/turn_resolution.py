@@ -1177,6 +1177,8 @@ async def execute_tools_and_side_effects(
     precomputed_skipped_raw_item_ids: set[int] | None = None,
     executions: _ToolExecutions | None = None,
     run_state: RunState[Any] | None = None,
+    on_uncommitted_tool_error: Callable[[ModelResponse, ProcessedResponse | None], bool]
+    | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
@@ -1316,6 +1318,14 @@ async def execute_tools_and_side_effects(
             if issubclass(type(error), asyncio.CancelledError)
             else issubclass(type(error), Exception)
         )
+        if (
+            save_partial_history
+            and on_uncommitted_tool_error is not None
+            and on_uncommitted_tool_error(new_response, processed_response)
+            and (accepted := _accepted_response_checkpoint()) is not None
+        ):
+            accepted._generated_items.extend(committed_outputs)
+            committer.checkpoint_checks(accepted, processed_response)
         if save_partial_history or _in_run_scope():
             committer.close(
                 _accepted_response_checkpoint(),
@@ -4673,6 +4683,8 @@ async def get_single_step_result_from_response(
     | None = None,
     before_side_effects: Callable[[], Awaitable[None]] | None = None,
     run_state: RunState[Any] | None = None,
+    on_uncommitted_tool_error: Callable[[ModelResponse, ProcessedResponse | None], bool]
+    | None = None,
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
@@ -4769,6 +4781,7 @@ async def get_single_step_result_from_response(
             server_manages_conversation=server_manages_conversation,
             precomputed_skipped_raw_item_ids=skipped_raw_item_ids,
             run_state=run_state,
+            on_uncommitted_tool_error=on_uncommitted_tool_error,
             on_tool_execution_error=on_tool_execution_error,
             on_tool_error_selected=on_tool_error_selected,
         )

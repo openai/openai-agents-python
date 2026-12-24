@@ -73,6 +73,7 @@ __all__ = [
     "ensure_context_wrapper",
     "finalize_conversation_tracking",
     "get_unsent_tool_call_ids_for_interrupted_state",
+    "hydrate_server_conversation_tracker",
     "input_guardrails_triggered",
     "record_accepted_turn",
     "record_cancelled_steer",
@@ -298,6 +299,28 @@ def get_unsent_tool_call_ids_for_interrupted_state(run_state: RunState[Any] | No
             if call_id is not None:
                 tool_call_ids.add(call_id)
     return tool_call_ids
+
+
+def hydrate_server_conversation_tracker(
+    tracker: OpenAIServerConversationTracker,
+    run_state: RunState[Any],
+    session_items: list[TResponseInputItem] | None,
+) -> None:
+    """Seed the server tracker before publishing a recovered response to local history."""
+    generated = run_state._generated_items
+    step = run_state._current_step
+    processed = run_state._last_processed_response
+    if isinstance(step, NextStepInterruption) and step.response_accepted and processed is not None:
+        # JSON restores the model output and its history copy separately. Track the exact
+        # items that resume will publish, including calls without a provider item ID.
+        generated = [*generated, *processed.new_items]
+    tracker.hydrate_from_state(
+        original_input=run_state._original_input,
+        generated_items=generated,
+        model_responses=run_state._model_responses,
+        session_items=session_items,
+        unsent_tool_call_ids=get_unsent_tool_call_ids_for_interrupted_state(run_state),
+    )
 
 
 def validate_session_conversation_settings(
@@ -615,7 +638,7 @@ def record_cancelled_steer(
 def record_accepted_turn(
     run_state: RunState[Any],
     *,
-    next_step: NextStepRunAgain | None,
+    next_step: NextStepRunAgain | NextStepInterruption | None,
     current_turn: int,
     model_responses: list[ModelResponse],
     processed_response: ProcessedResponse | None,
