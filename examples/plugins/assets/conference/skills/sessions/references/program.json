@@ -1,0 +1,6 @@
+{
+  "D1": {"topic": "design", "title": "Designing a search box", "start": "09:00", "end": "10:00"},
+  "T1": {"topic": "testing", "title": "Testing search results", "start": "09:30", "end": "10:30"},
+  "T2": {"topic": "testing", "title": "Testing keyboard navigation", "start": "10:15", "end": "11:00"},
+  "D2": {"topic": "design", "title": "Designing a settings page", "start": "10:00", "end": "11:00"}
+}

@@ -5,6 +5,7 @@ from typing import Any
 
 from openai.types.responses.response_prompt_param import ResponsePromptParam
 
+from .._public_agent import get_public_agent
 from ..agent import Agent
 from ..agent_output import AgentOutputSchema, AgentOutputSchemaBase
 from ..exceptions import UserError
@@ -112,13 +113,14 @@ async def get_handoffs(agent: Agent[Any], context_wrapper: RunContextWrapper[Any
         if isinstance(attr, bool):
             return attr
         _raise_if_stopped()
-        res = attr(context_wrapper, agent)
+        res = attr(context_wrapper, get_public_agent(agent))
         if inspect.isawaitable(res):
             return bool(await res)
         return bool(res)
 
     results = await gather_with_cancel(*(check_handoff_enabled(h) for h in handoffs))
     enabled: list[Handoff] = [h for h, ok in zip(handoffs, results, strict=False) if ok]
+    agent._skill_plan.check_handoffs(h.tool_name for h in enabled)
     return enabled
 
 

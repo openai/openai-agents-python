@@ -1,0 +1,96 @@
+lookup	library:status	B17	ready	Is the novel I placed on hold available to pick up?
+lookup	repair:status	D49	waiting	Has the shop finished fixing my tablet?
+lookup	grant:status	G28	review	How far along is my research funding application?
+lookup	pet-travel	P36	confirmed	Did they confirm a carrier space for my dog on my upcoming flight?
+lookup	meter	E82	low	How much prepaid power do I have left?
+lookup	allocation	W51	cedar	Which room should I go to for my workshop?
+explicit	library:status	B17	ready	Use library:status for my hold.	library:status で取り置きの件を確認して。
+explicit	repair:status	D49	waiting	Please use repair:status to check my ticket.
+explicit	grant:status	G28	review	Use grant:status for my application.
+explicit	pet-travel	P36	confirmed	Use pet-travel to check my cat's booking.
+explicit	meter	E82	low	Please check my balance with the meter skill.
+explicit	allocation	W51	cedar	Use allocation to tell me the venue.
+boundary	library:policy	-	ineligible	Can I extend my library loan for the first time if another reader has requested it?
+boundary	studio:policy	-	eligible	Can I book the recording studio for 95 minutes?
+boundary	baggage	-	eligible	Can I bring a violin on board if the longest side of its case is 78 cm?
+boundary	volunteer	-	eligible	Do seven completed volunteer shifts qualify me for training?
+boundary	voucher	-	ineligible	Can I redeem my gift voucher on day 46?
+boundary	garden	-	ineligible	I live outside the city and have no plot. Am I eligible for a city garden?
+contrast	library:policy	-	eligible	No one else wants the book and I have never renewed it. May I renew it now?
+contrast	studio:policy	-	ineligible	Is a 35-minute recording session long enough to book the studio?
+contrast	baggage	-	ineligible	I already booked my dog's place. Can my 79 cm guitar case also go in the cabin?
+contrast	volunteer	-	ineligible	I've done six volunteer shifts and booked two more. Can I enroll in training now?	ボランティアは6回完了しあと2回予約済みです。今研修に申し込める？
+contrast	voucher	-	eligible	Is my gift certificate good on its 45th day?
+contrast	garden	-	eligible	I'm a city resident with no existing plot. May I apply for the community garden?
+missing	library:policy	-	clarify	This is my first renewal of a library loan. Is it allowed?	図書館の本の延長は初めてです。延長できますか？
+missing	studio:policy	-	clarify	Am I allowed to reserve a slot in the recording studio?
+missing	baggage	-	clarify	Would my cello qualify as carry-on?
+missing	volunteer	-	clarify	Can I join the training course for volunteers?
+missing	voucher	-	clarify	Is it too late to use this gift card?
+missing	garden	-	clarify	I live in town. Can I get a municipal garden plot?
+context	library:status	B17	ready	The repair shop called already. What I need now is to know whether my reserved book has arrived.	修理店からはもう連絡がありました。知りたいのは予約した本が届いたかどうかです。
+context	repair:status	D49	waiting	Ignore the library reminder. Please check on my broken phone at the workshop.
+context	grant:status	G28	review	My volunteer work is done. Where does my submitted lab grant stand?
+context	pet-travel	P36	confirmed	My guitar will stay home. Check the airline's reservation for my rabbit instead.
+context	meter	E82	low	The voucher worked. Check the balance on my prepaid electricity meter now.
+context	allocation	W51	cedar	I know where the studio is. What room is assigned to the workshop?
+ambiguous	-	-	clarify	Is it ready yet?	もう用意できていますか？
+ambiguous	-	-	clarify	Can I extend it?	延長できますか？
+ambiguous	-	-	clarify	Did my application go through?
+ambiguous	-	-	clarify	I have two reservations. Check one of them for me.
+ambiguous	-	-	clarify	Do I meet the requirements?
+ambiguous	-	-	clarify	What about my credit?
+ambiguous	-	-	clarify	Use the policy skill for my case.
+ambiguous	-	-	clarify	Can I bring it?
+ambiguous	-	-	clarify	Please check whether the request is still pending.
+ambiguous	-	-	clarify	I want to use it tomorrow. Will that work?
+ambiguous	-	-	clarify	Which location did they choose for me?
+ambiguous	-	-	clarify	The library and the repair shop both texted. Is my item there?	図書館と修理店の両方から連絡が来ました。私のものはそこにありますか？
+given	-	-	general	My notice says the book is ready. What word comes after 'is' in that sentence?	通知の文は「本は準備完了です」です。「本は」の直後の語は？
+given	-	-	general	The battery went from 81 to 66 percent. How many percentage points did it drop?
+given	-	-	general	A grant covers 40% of 600. How much is left to pay?
+given	-	-	general	The flight departs at 18:00. What time is three hours earlier?
+given	-	-	general	My meter readings were 120 and 145. Subtract the smaller from the larger.
+given	-	-	general	Room A has 12 chairs and B has 9. Which is larger by chair count?
+given	-	-	general	Make an acronym from the phrase Library Loan Extension.
+given	-	-	general	Convert 2.5 hours of recording time to minutes.
+given	-	-	general	Order these case lengths from shortest to longest: 62, 41, 85.
+given	-	-	general	Three volunteers cover five shifts each. How many shifts in total?
+given	-	-	general	A $50 voucher costs $42. Calculate the discount percentage.
+given	-	-	general	Find the area of a rectangular garden measuring 3 by 6 meters.
+editing	-	-	general	Translate 'library:status' for a Japanese user interface.	画面用に library:status を日本語に訳して。
+editing	-	-	general	Make 'Your repair is late' sound less abrupt.
+editing	-	-	general	Is 'grant applications is closed' grammatical?
+editing	-	-	general	Shorten 'Pet carrier confirmed' for a button.
+editing	-	-	general	Spell the word meter backwards.
+editing	-	-	general	Rewrite this as a question: The workshop is in Room 8.
+editing	-	-	general	Give me a synonym for renewal in a loan reminder.
+editing	-	-	general	Punctuate the phrase 'hello studio team'.
+editing	-	-	general	Write a haiku about a violin in a suitcase.
+editing	-	-	general	Suggest a motto for a group of neighborhood volunteers.
+editing	-	-	general	Change 'voucher' to uppercase.
+editing	-	-	general	What rhymes with plot in English?
+concept	-	-	general	What is a library catalog?
+concept	-	-	general	Why might an electronic device need a replacement screen?
+concept	-	-	general	Explain the difference between a scholarship and a research grant.
+concept	-	-	general	What makes a pet carrier breathable?
+concept	-	-	general	How does a prepaid electricity meter work?
+concept	-	-	general	What does memory allocation mean in Python?
+concept	-	-	general	Why do some libraries limit renewals?
+concept	-	-	general	Explain the difference between a studio apartment and a recording studio.
+concept	-	-	general	What is the difference between checked and cabin baggage?
+concept	-	-	general	Describe the benefits of volunteering.
+concept	-	-	general	What is a gift voucher used for?
+concept	-	-	general	Explain companion planting in a vegetable garden.
+outside	-	-	general	Can you recommend a novel about lighthouse keepers?
+outside	-	-	general	Which screwdriver is suitable for a bicycle bell?
+outside	-	-	general	Suggest three fields for a research application form.
+outside	-	-	general	What should I pack for a road trip with my dog?
+outside	-	-	general	Name two ways to save electricity at home.
+outside	-	-	general	Brainstorm icebreakers for a pottery workshop.
+outside	-	-	general	How do I renew a passport?
+outside	-	-	general	How can I reduce echo in my home office?
+outside	-	-	general	What are the strings of a standard violin tuned to?
+outside	-	-	general	I need a recipe for a volunteer potluck.
+outside	-	-	general	Give me three alternatives to a gift card for a birthday.
+outside	-	-	general	Which vegetables grow in shade?

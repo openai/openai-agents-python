@@ -10,6 +10,7 @@ from agents.run_state import (
     MCP_APPROVAL_SCHEMA_VERSION,
     PROVIDER_ITEMS_SCHEMA_VERSION,
     RESPONSE_METADATA_SCHEMA_VERSION,
+    SKILL_CATALOG_SCHEMA_VERSION,
     SUPPORTED_SCHEMA_VERSIONS,
 )
 from integration_tests._contract_state import (
@@ -34,6 +35,7 @@ def test_installed_distribution_supports_the_historical_fixture_corpus() -> None
             MCP_APPROVAL_SCHEMA_VERSION,
             RESPONSE_METADATA_SCHEMA_VERSION,
             PROVIDER_ITEMS_SCHEMA_VERSION,
+            SKILL_CATALOG_SCHEMA_VERSION,
         }
         == SUPPORTED_SCHEMA_VERSIONS
     )

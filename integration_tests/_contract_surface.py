@@ -432,12 +432,15 @@ def _default_contract(value: object) -> dict[str, object]:
             "identity": "agents.voice.testing._START_NOT_CONFIGURED",
         }
     value_type = f"{type(value).__module__}.{type(value).__qualname__}"
+    from openai import NOT_GIVEN
+
     from agents.mcp.server import _UNSET as mcp_failure_error_unset
     from agents.retry import _UNSET as retry_unset
     from agents.tool import _UNSET_FAILURE_ERROR_FUNCTION as failure_error_function_unset
     from agents.tool_context import _MISSING as tool_context_missing
 
     sentinel_identities = (
+        (NOT_GIVEN, "openai.NOT_GIVEN"),
         (retry_unset, "agents.retry._UNSET"),
         (mcp_failure_error_unset, "agents.mcp.server._UNSET"),
         (failure_error_function_unset, "agents.tool._UNSET_FAILURE_ERROR_FUNCTION"),

@@ -1,0 +1,26 @@
+gh-fix-ci	Find out why the GitHub Actions checks failed on this pull request and fix them.
+gh-address-comments	Resolve the review comments on my GitHub pull request.
+figma-implement-design	Turn this Figma mockup into a React component matching the design.
+figma-code-connect-components	Connect our existing code components to their counterparts in Figma.
+figma-create-new-file	Create an empty new Figma design file for the marketing team.
+cloudflare-deploy	Deploy this site to Cloudflare Pages.
+vercel-deploy	Publish this frontend to Vercel and send me a preview link.
+netlify-deploy	Put this site online using Netlify.
+notion-meeting-intelligence	Prepare a meeting agenda from our Notion notes before the customer call.
+notion-knowledge-capture	Turn this conversation into a reusable FAQ page in Notion.
+notion-spec-to-implementation	Break our Notion product spec into implementation tasks and milestones.
+notion-research-documentation	Research across the Notion workspace and write a comparison with citations.
+transcribe	Convert the recorded interview into text with speaker labels.	録音したインタビューを話者別に文字起こしして
+speech	Read this script aloud and export the narration as an audio file.
+pdf	Check the page layout of this PDF after merging the documents.
+screenshot	Capture an image of my entire desktop.
+jupyter-notebook	Create a notebook for interactive data exploration in Jupyter.
+linear	Create a Linear issue for this regression.
+sentry	Check recent production errors in Sentry and summarize the failures.
+security-threat-model	Threat model the repository and identify abuse paths and trust boundaries.
+-	Explain what a GitHub pull request is in one sentence.	プルリクとは何か一言で説明して
+-	Translate the words Cloudflare deployment into French.
+-	Rewrite this sentence about a Notion meeting in a friendly tone.
+-	What does PDF stand for?
+-	Write a short speech thanking the team.	チームに感謝する短いスピーチを書いて
+-	What is a linear function in algebra?
