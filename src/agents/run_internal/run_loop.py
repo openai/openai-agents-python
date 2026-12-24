@@ -89,6 +89,7 @@ from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
 from ..run_state import RunState
 from ..sandbox.runtime import SandboxRuntime
+from ..skills._tracing import trace_skill_delivery
 from ..stream_events import (
     AgentUpdatedStreamEvent,
     RawResponsesStreamEvent,
@@ -1875,6 +1876,8 @@ async def start_streaming(
                 token = _start_runner_agent_span(current_span)
                 if runner_span_token is None:
                     runner_span_token = token
+                if not run_config.tracing_disabled:
+                    current_agent._skill_plan.trace_resolution()
 
             if is_resumed_state and run_state is not None and run_state._current_step is not None:
                 if isinstance(run_state._current_step, NextStepInterruption):
@@ -3540,6 +3543,9 @@ async def run_single_turn_streamed(
         updated_effort = _request_effort(items, settings, server_conversation_tracker)
         # Some adapters defer dispatch until they are ready to send.
         start_model_call()
+        trace_skill_delivery(
+            filtered, include_sensitive_data=run_config.trace_include_sensitive_data
+        )
         return model.stream_response(
             filtered.instructions,
             items,
@@ -4143,6 +4149,9 @@ async def get_new_response(
             stream=False,
         )
         updated_effort = _request_effort(items, settings, server_conversation_tracker)
+        trace_skill_delivery(
+            filtered, include_sensitive_data=run_config.trace_include_sensitive_data
+        )
         if not model_call_started:
             model_call_started = True
             _notify_model_call_start()

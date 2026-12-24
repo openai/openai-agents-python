@@ -1,0 +1,12 @@
+library:status	Check whether a reserved book is ready for pickup.	B17	ready
+repair:status	Find the current state of a device repair.	D49	waiting
+grant:status	Check progress on a submitted research grant.	G28	review
+pet-travel	Check the pet carrier reservation for a booked flight.	P36	confirmed
+meter	Get the remaining electricity credit on a prepaid meter.	E82	low
+allocation	Find the room currently assigned to a workshop.	W51	cedar
+library:policy	Decide whether a library loan may be renewed.	-	Allow at most one renewal. Items requested by another reader cannot be renewed. Ask about missing conditions.
+studio:policy	Decide eligibility for a recording studio booking.	-	A reservation must last at least 40 and at most 95 minutes. Duration is the only requirement. Ask if it is missing.
+baggage	Decide whether a musical instrument qualifies as cabin luggage.	-	An instrument case up to and including 78 cm is eligible. Only the longest side matters. Ask if it is unknown.
+volunteer	Determine eligibility for volunteer training.	-	At least 7 completed service shifts are required. Only completed shifts count. Ask if the count is unknown.
+voucher	Decide whether a gift voucher is still redeemable.	-	Vouchers are valid for the first 45 days including the purchase date as day 1. Ask for the age if missing.
+garden	Check eligibility for a municipal garden plot.	-	Residents without a current plot qualify. Nonresidents or existing plot holders do not. Ask about missing information.

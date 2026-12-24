@@ -4131,6 +4131,13 @@ def test_repository_release_policy_declares_public_state_surfaces() -> None:
         assert getattr(module, name) is getattr(canonical_module, canonical_name)
 
 
+def test_agent_clone_preserves_the_omitted_skill_config_default() -> None:
+    from agents import Agent
+
+    default = inspect.signature(Agent.clone).parameters["skill_config"].default
+    assert _default_contract(default) == {"kind": "sentinel", "identity": "openai.NOT_GIVEN"}
+
+
 def test_voice_testing_start_sentinel_has_stable_contract_identity() -> None:
     from agents.voice.testing import _START_NOT_CONFIGURED
 

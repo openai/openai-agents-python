@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from .._config_coercion import coerce_pydantic_config
 from .._public_agent import get_public_agent
-from ..agent import Agent
+from ..agent import Agent, _append_skill_fields
 from ..run_context import RunContextWrapper, TContext
 from .capabilities import Capability
 from .capabilities.capabilities import Capabilities
@@ -22,11 +22,14 @@ if TYPE_CHECKING:
     from ..mcp import MCPServer
     from ..model_settings import ModelSettings
     from ..models.interface import Model
+    from ..plugins import Plugin
     from ..prompts import DynamicPromptFunction, Prompt
+    from ..skills import Skill, SkillConfig, SkillConfigDict
     from ..tool import Tool
     from ..util._types import MaybeAwaitable
 
 
+@_append_skill_fields
 @dataclass
 class SandboxAgent(Agent[TContext]):
     """An `Agent` with sandbox-specific configuration.
@@ -58,7 +61,8 @@ class SandboxAgent(Agent[TContext]):
     """User identity used for model-facing sandbox tools such as shell, file reads, and patches."""
 
     _sandbox_concurrency_guard: object | None = field(default=None, init=False, repr=False)
-    _sandbox_capability_tools: list[Tool] | None = field(
+
+    _sandbox_capability_tools: tuple[Tool, ...] | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
@@ -104,6 +108,10 @@ class SandboxAgent(Agent[TContext]):
             ) = None,
             capabilities: Sequence[Capability] = ...,
             run_as: User | dict[str, Any] | str | None = None,
+            *,
+            skills: Sequence[Skill | dict[str, Any]] = (),
+            plugins: Sequence[Plugin | dict[str, Any]] = (),
+            skill_config: SkillConfig | SkillConfigDict | None = None,
         ) -> None: ...
 
     async def get_all_tools(self, run_context: RunContextWrapper[TContext]) -> list[Tool]:
@@ -112,6 +120,15 @@ class SandboxAgent(Agent[TContext]):
             public_agent = get_public_agent(self)
             self.tools = [*public_agent.tools, *self._sandbox_capability_tools]
         return await super().get_all_tools(run_context)
+
+    def _validate_skill_bindings(self) -> None:
+        super()._validate_skill_bindings()
+        if self._skill_plan.skills:
+            from .capabilities import Skills
+
+            for capability in self.capabilities:
+                if isinstance(capability, Skills):
+                    self._skill_plan.check_workspace_names(s.name for s in capability.skills)
 
     def __post_init__(self) -> None:
         super().__post_init__()

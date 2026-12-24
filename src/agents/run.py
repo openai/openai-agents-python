@@ -181,6 +181,7 @@ from .run_internal.run_steps import (
     ProcessedResponse,
     SingleStepResult,
 )
+from .run_internal.script_sessions import ScriptSessions
 from .run_internal.session_persistence import (
     _is_plain_function_batch,
     _session_get_items,
@@ -211,6 +212,8 @@ from .run_internal.tool_use_tracker import (
 from .run_state import RunState
 from .sandbox.memory.rollouts import terminal_metadata_for_exception
 from .sandbox.runtime import SandboxRuntime
+from .skills._selection import skill_selection_scope
+from .skills._tracing import track_skill_deliveries
 from .tool import _computer_run_scope, _dispose_run_computers
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import (
@@ -677,8 +680,6 @@ class AgentRunner:
             failed = False
             try:
                 try:
-                    if isinstance(input, RunState):
-                        input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
                     if run_config.tracing_disabled:
                         workflow_name, trace_id, group_id, metadata, tracing = (
                             resolve_trace_settings(
@@ -696,6 +697,8 @@ class AgentRunner:
                                 disabled=True,
                             )
                         )
+                    if isinstance(input, RunState):
+                        input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
                     configuration_agent = (
                         input._current_agent
                         if isinstance(input, RunState) and input._current_agent is not None
@@ -714,6 +717,7 @@ class AgentRunner:
                         _input_queue_scope(input_queue, recover=not isinstance(input, RunState))
                     )
 
+                    @ScriptSessions().track()
                     async def run_body() -> RunResult:
                         # The response owner can run this body in a separate task.
                         async with contextlib.AsyncExitStack() as resources:
@@ -954,6 +958,11 @@ class AgentRunner:
                 reattach_resumed_trace=is_resumed_state,
             ),
             track_span_usage(),
+            skill_selection_scope(),
+            track_skill_deliveries(
+                disabled=run_config.tracing_disabled
+                or not include_task_and_turn_spans(run_config.tracing)
+            ),
         ):
             if is_resumed_state and run_state is not None:
                 run_state.set_trace(get_current_trace())
@@ -1368,6 +1377,8 @@ class AgentRunner:
                         token = _start_runner_agent_span(current_span)
                         if runner_span_token is None:
                             runner_span_token = token
+                        if not run_config.tracing_disabled:
+                            current_agent._skill_plan.trace_resolution()
 
                     if run_state is not None and run_state._current_step is not None:
                         if isinstance(run_state._current_step, NextStepInterruption):
@@ -3041,9 +3052,6 @@ class AgentRunner:
         conversation_id = kwargs.get("conversation_id")
         session = kwargs.get("session")
 
-        if isinstance(input, RunState):
-            input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
-
         # Synchronous setup can invoke application providers before the task starts.
         # Restore caller context before creating the independently masked background task.
         with (
@@ -3059,6 +3067,9 @@ class AgentRunner:
             if run_config.tracing_disabled
             else contextlib.nullcontext(),
         ):
+            if isinstance(input, RunState):
+                input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
+
             # Handle RunState input
             is_resumed_state = isinstance(input, RunState)
             run_state: RunState[TContext] | None = None
@@ -3308,6 +3319,7 @@ class AgentRunner:
                 sandbox_runtime.apply_result_metadata(streamed_result)
 
         # Kick off the actual agent loop in the background and return the streamed result object.
+        @streamed_result._script_sessions.track()
         @_computer_run_scope(context_wrapper, stream=streamed_result)
         async def run_loop_impl() -> None:
             configuration_agent = (
@@ -3325,6 +3337,11 @@ class AgentRunner:
                     settings_check=settings_check, run_state=run_state, stream=streamed_result
                 ),
                 track_span_usage(),
+                skill_selection_scope(),
+                track_skill_deliveries(
+                    disabled=run_config.tracing_disabled
+                    or not include_task_and_turn_spans(run_config.tracing)
+                ),
             ):
                 await start_streaming(
                     starting_input=input_for_result,
