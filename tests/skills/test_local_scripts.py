@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
@@ -14,7 +15,7 @@ from agents import Agent, RunContextWrapper, Runner, RunState, UserError
 from agents.plugins import Plugin
 from agents.realtime import RealtimeAgent
 from agents.sandbox import ExecResult, SandboxAgent
-from agents.skills import ScriptRuntime, Skill, SkillConfig
+from agents.skills import ScriptRuntime, Skill, SkillConfig, _local_scripts
 from agents.testing import ScriptedModel, assistant_message, function_call, scripted_sandbox_session
 from tests.plugins.test_plugins import MANIFEST
 from tests.skills.test_distribution import BODY
@@ -53,6 +54,9 @@ async def test_trusted_directory_executes_the_saved_bytes_only_on_request(
     package: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("EXAMPLE_MARKER", "not for scripts")
+    if os.name == "nt":
+        with (package / ENTRY).open("a") as script:
+            script.write("\nassert os.environ['SystemRoot']\n")
     skill = Skill.from_directory(package, allow_scripts=True)
     agent = Agent(name="Desk", skills=[skill])
     (package / ENTRY).write_text("print('replacement')")
@@ -60,6 +64,61 @@ async def test_trusted_directory_executes_the_saved_bytes_only_on_request(
     model = ScriptedModel([[read(skill.name)], [request(skill.name)], [assistant_message("done")]])
     await Runner.run(agent.clone(model=model), "Render")
     assert "Admit ['two words', '--help'] None" in str(model.calls[-1].input)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["timeout", "cancel"])
+async def test_local_script_stops_helper_holding_stdout(
+    package: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    # The helper keeps stdout open until it exits. Its socket lets us observe both ends of its life.
+    connected: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = (
+        asyncio.get_running_loop().create_future()
+    )
+
+    def accept(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connected.set_result((reader, writer))
+
+    async with await asyncio.start_server(accept, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        helper = (
+            "import socket\n"
+            f"with socket.create_connection(('127.0.0.1', {port}), timeout=15) as sock:\n"
+            "    sock.recv(1)\n"
+        )
+        (package / ENTRY).write_text(
+            f"import subprocess, sys\nsubprocess.run([sys.executable, '-c', {helper!r}])\n"
+        )
+        skill = Skill.from_directory(package, allow_scripts=True)
+        model = ScriptedModel(
+            [[read(skill.name)], [request(skill.name)], [assistant_message("done")]]
+        )
+        agent = Agent(name="Desk", skills=[skill], model=model)
+        if stop == "timeout":
+            monkeypatch.setattr(_local_scripts, "_TIMEOUT_SECONDS", 2)
+        task = asyncio.create_task(Runner.run(agent, "Render"))
+        try:
+            reader, _ = await asyncio.wait_for(asyncio.shield(connected), 5)
+            if stop == "cancel":
+                task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=5)
+            assert task in done
+            if stop == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                assert (await task).final_output == "done"
+                assert "Skill script timed out." in str(model.calls[-1].input)
+            try:
+                assert await asyncio.wait_for(reader.read(1), 2) == b""
+            except ConnectionResetError:
+                # Forcefully terminating a helper can reset its socket on Windows.
+                pass
+        finally:
+            if connected.done():
+                connected.result()[1].close()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio

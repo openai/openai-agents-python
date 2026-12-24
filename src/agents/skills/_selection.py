@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 @dataclass(repr=False)
 class SkillSelections:
     names: dict[str, frozenset[str]] = field(default_factory=dict)
-    # Only the pending invocation may use a selection held across an approval.
+    # A missing selection stays missing for the turn. Only approved calls can restore a pin.
     calls: dict[str, str | None] = field(default_factory=dict)
 
 

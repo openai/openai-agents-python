@@ -495,7 +495,8 @@ async def test_bulk_rules_are_constraints_on_selected_skills(rule: Any, availabl
 
 
 @pytest.mark.parametrize("approve", [False, True])
-async def test_parallel_read_cannot_approve_an_earlier_script(approve: bool) -> None:
+@pytest.mark.parametrize("read_first", [False, True])
+async def test_same_turn_read_cannot_authorize_a_script(approve: bool, read_first: bool) -> None:
     calls = []
 
     async def run(skill: Skill, path: str, args: list[str], check: Callable[[], None]) -> str:
@@ -504,9 +505,10 @@ async def test_parallel_read_cannot_approve_an_earlier_script(approve: bool) -> 
         return "ok"
 
     target = ScriptRuntime(extensions=[".py"], runtime_id="test", runner=run, needs_approval=True)
+    read = function_call("read_skill", {"skill_name": "status"}, call_id="read")
     model = ScriptedModel(
         [
-            [call("status"), function_call("read_skill", {"skill_name": "status"}, call_id="read")],
+            [read, call("status")] if read_first else [call("status"), read],
             [call("status", call_id="next")],
             [assistant_message("done")],
         ]
@@ -514,7 +516,9 @@ async def test_parallel_read_cannot_approve_an_earlier_script(approve: bool) -> 
     agent = Agent(
         name="Desk", model=model, skills=[snapshot()], skill_config={"script_runtime": target}
     )
-    paused = await Runner.run(agent, "check")
+    config = RunConfig(tool_execution={"max_function_tool_concurrency": 1}) if read_first else None
+    paused = await Runner.run(agent, "check", run_config=config)
+    assert len(model.calls) == 2 and "unselected skill" in str(model.calls[1].input)
     state = await RunState.from_string(agent, paused.to_state().to_string())
     (pending,) = state.get_interruptions()
     assert pending.raw_item.call_id == "next" and not calls
