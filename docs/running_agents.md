@@ -312,6 +312,8 @@ docker pull python:3.14-slim
 
 Save the following helper as `export_tests.py`. It prints each version of the function and sends the test report to the agent. If the code keeps fetching the same page, the tool can report a timeout after 10 seconds. The agent can try another edit within the same reasoning deadline.
 
+The 10-second timeout does not limit how much output a test can produce. Inside the container, the helper runs the tests as the unprivileged `nobody` user and discards standard output. It sends the host the exit code and the last 16 KiB of standard error, where `unittest` writes its summary. If the helper omits earlier text, it adds a note. Check the summary to confirm that both tests ran.
+
 ??? example "Test helper and regression tests (export_tests.py)"
 
     ```python
@@ -346,6 +348,56 @@ Save the following helper as `export_tests.py`. It prints each version of the fu
             self.assertEqual(export_ids(lambda cursor=None: pages[cursor]), [101, 102])
     """
 
+    test_runner = """import array
+    import fcntl
+    import select
+    import signal
+    import subprocess
+    import sys
+    import termios
+
+    limit = 16 * 1024
+    report = b""
+    omitted = False
+    with subprocess.Popen(
+        [sys.executable, "-m", "unittest", "-v"],
+        user="nobody",
+        group="nogroup",
+        extra_groups=[],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    ) as tests:
+        remaining = None
+        while remaining != 0:
+            if remaining is None:
+                if tests.poll() is not None:
+                    # Drain only the queued bytes. A background process may keep writing.
+                    queued = array.array("i", [0])
+                    fcntl.ioctl(tests.stderr, termios.FIONREAD, queued)
+                    remaining = queued[0]
+                elif not select.select([tests.stderr], [], [], 0.1)[0]:
+                    continue
+            chunk = tests.stderr.read(limit if remaining is None else min(limit, remaining))
+            if not chunk:
+                break
+            if remaining is not None:
+                remaining -= len(chunk)
+            report += chunk
+            if len(report) > limit:
+                omitted = True
+                report = report[-limit:]
+
+    if omitted:
+        print("[Earlier test output omitted]", file=sys.stderr)
+    sys.stderr.buffer.write(report)
+    status = tests.returncode
+    if status < 0:
+        print(signal.strsignal(-status), file=sys.stderr)
+        sys.exit(128 - status)
+    sys.exit(status)
+    """
+
 
     async def run_tests(source: str) -> str:
         """Run both tests against the complete source of export.py."""
@@ -364,7 +416,7 @@ Save the following helper as `export_tests.py`. It prints each version of the fu
             try:
                 async with session:
                     try:
-                        result = await session.exec("python -m unittest -v", timeout=10)
+                        result = await session.exec("python", "-I", "-c", test_runner, timeout=10)
                     except ExecTimeoutError:
                         report = "Tests timed out after 10 seconds. Check that the cursor advances."
                     else:
