@@ -127,7 +127,7 @@ from .agent_bindings import AgentBindings, bind_public_agent
 from .agent_runner_helpers import (
     apply_resumed_conversation_settings,
     attach_usage_to_span,
-    get_unsent_tool_call_ids_for_interrupted_state,
+    hydrate_server_conversation_tracker,
     record_accepted_turn,
     record_cancelled_steer,
     reject_unrecoverable_terminal_state,
@@ -1576,12 +1576,8 @@ async def start_streaming(
                     )
                 except Exception:
                     session_items = None
-            server_conversation_tracker.hydrate_from_state(
-                original_input=run_state._original_input,
-                generated_items=run_state._generated_items,
-                model_responses=run_state._model_responses,
-                session_items=session_items,
-                unsent_tool_call_ids=get_unsent_tool_call_ids_for_interrupted_state(run_state),
+            hydrate_server_conversation_tracker(
+                server_conversation_tracker, run_state, session_items
             )
 
         streamed_result._event_queue.put_nowait(AgentUpdatedStreamEvent(new_agent=current_agent))
@@ -3788,6 +3784,11 @@ async def run_single_turn_streamed(
         tool_use_tracker=tool_use_tracker,
         server_manages_conversation=server_conversation_tracker is not None,
         after_invocation_validation=after_invocation_validation,
+        on_uncommitted_tool_error=(
+            on_response_accepted
+            if server_conversation_tracker is not None and not response_accepted
+            else None
+        ),
         before_side_effects=check_input_guardrails_before_side_effects,
         run_state=run_state,
         on_tool_execution_error=on_tool_execution_error,
@@ -3936,6 +3937,11 @@ async def run_single_turn(
         tool_use_tracker=tool_use_tracker,
         server_manages_conversation=server_conversation_tracker is not None,
         after_invocation_validation=after_invocation_validation,
+        on_uncommitted_tool_error=(
+            on_response_accepted
+            if server_conversation_tracker is not None and not response_accepted
+            else None
+        ),
         run_state=run_state,
         on_tool_execution_error=on_tool_execution_error,
         on_tool_error_selected=on_tool_error_selected,
