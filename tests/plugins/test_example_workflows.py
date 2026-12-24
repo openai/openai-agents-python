@@ -1,5 +1,6 @@
 """Run the skill and plugin workflows offline using their checked-in packages."""
 
+import asyncio
 import json
 from functools import partial
 
@@ -85,9 +86,10 @@ def test_itinerary_is_checked_against_the_packaged_program() -> None:
     assert "Needs review" in check("T2", "D1")
 
 
-@pytest.mark.asyncio
-async def test_return_quote_after_a_postage_lookup(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_return_quote_after_a_postage_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    subprocess_loop: asyncio.AbstractEventLoop,
 ) -> None:
     model = ScriptedModel(
         [
@@ -105,7 +107,7 @@ async def test_return_quote_after_a_postage_lookup(
     )
     # Keep the two real runs, history and local calculator while replacing only the default model.
     monkeypatch.setattr(return_quote, "Agent", partial(Agent, model=model))
-    await return_quote.main()
+    subprocess_loop.run_until_complete(return_quote.main())
     (trace,) = fetch_traces()
     assert trace.name == "Return shipping quote"
     spans = fetch_ordered_spans()

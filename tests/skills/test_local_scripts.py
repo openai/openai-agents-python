@@ -49,9 +49,8 @@ def read(name: str) -> Any:
     return function_call("read_skill", {"skill_name": name}, call_id="read")
 
 
-@pytest.mark.asyncio
-async def test_trusted_directory_executes_the_saved_bytes_only_on_request(
-    package: Path, monkeypatch: pytest.MonkeyPatch
+def test_trusted_directory_executes_the_saved_bytes_only_on_request(
+    package: Path, monkeypatch: pytest.MonkeyPatch, subprocess_loop: asyncio.AbstractEventLoop
 ) -> None:
     monkeypatch.setenv("EXAMPLE_MARKER", "not for scripts")
     if os.name == "nt":
@@ -62,15 +61,21 @@ async def test_trusted_directory_executes_the_saved_bytes_only_on_request(
     (package / ENTRY).write_text("print('replacement')")
     (package / "assets/card.txt").write_text("replacement")
     model = ScriptedModel([[read(skill.name)], [request(skill.name)], [assistant_message("done")]])
-    await Runner.run(agent.clone(model=model), "Render")
+    subprocess_loop.run_until_complete(Runner.run(agent.clone(model=model), "Render"))
     assert "Admit ['two words', '--help'] None" in str(model.calls[-1].input)
 
 
-@pytest.mark.asyncio
 @pytest.mark.parametrize("stop", ["timeout", "cancel"])
-async def test_local_script_stops_helper_holding_stdout(
-    package: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+def test_local_script_stops_helper_holding_stdout(
+    package: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop: str,
+    subprocess_loop: asyncio.AbstractEventLoop,
 ) -> None:
+    subprocess_loop.run_until_complete(_check_helper_shutdown(package, monkeypatch, stop))
+
+
+async def _check_helper_shutdown(package: Path, monkeypatch: pytest.MonkeyPatch, stop: str) -> None:
     # The helper keeps stdout open until it exits. Its socket lets us observe both ends of its life.
     connected: asyncio.Future[tuple[asyncio.StreamReader, asyncio.StreamWriter]] = (
         asyncio.get_running_loop().create_future()
@@ -182,10 +187,13 @@ async def test_explicit_environment_never_retries_on_the_host(
     spawn.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_bulk_directory_and_plugin_grants_are_scoped(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_bulk_directory_and_plugin_grants_are_scoped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subprocess_loop: asyncio.AbstractEventLoop
 ) -> None:
+    subprocess_loop.run_until_complete(_check_scoped_grants(tmp_path, monkeypatch))
+
+
+async def _check_scoped_grants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "skills"
     plugin = tmp_path / "plugin"
     for parent in (root, plugin / "skills"):
