@@ -67,8 +67,9 @@ from ..memory.session import (
 from ..model_settings import ModelSettings
 from ..models._persistent_reasoning import has_provider_history, is_replay_output
 from ..models.fake_id import FAKE_RESPONSES_ID
-from ..run_config import RunConfig, RunInputQueue
+from ..run_config import RunConfig
 from ..run_context import RunContextWrapper
+from ..run_input_queue._buffer import _RunInputBuffer
 from ..run_state import RunState, _PendingSessionWrite
 from .blocked_output import (
     _current_response_boundary,
@@ -100,6 +101,7 @@ from .items import (
     run_items_to_input_items,
     strip_internal_input_item_metadata,
 )
+from .live_input import RemoteConsumer
 from .oai_conversation import OpenAIServerConversationTracker
 from .run_cancellation import _raise_if_stopped
 from .run_steps import (
@@ -220,7 +222,7 @@ async def admit_pending_input(
     wrapper: RunContextWrapper[Any],
     generated_items: list[RunItem],
     session_items: list[RunItem],
-    input_queue: RunInputQueue | None,
+    input_queue: _RunInputBuffer | None,
 ) -> list[InputItem]:
     """Admit staged RunState input into the active conversation ownership boundary.
 
@@ -246,6 +248,7 @@ async def admit_pending_input(
     admission_items = [InputItem(agent=agent, raw_item=item) for item in pending_input]
     if input_queue is not None and server_conversation_tracker is not None:
         live = {id(raw) for _, raw in input_queue._in_flight}
+        server_conversation_tracker.distinct_live_receipts = isinstance(input_queue, RemoteConsumer)
         server_conversation_tracker.live_input_ids = {
             item.input_id
             for item, raw in zip(admission_items, checked_input, strict=True)
@@ -260,6 +263,8 @@ async def admit_pending_input(
             )
             if input_queue is not None:
                 input_queue._saved = len(input_queue._in_flight)
+                if isinstance(input_queue, RemoteConsumer):
+                    input_queue.session_saved()
         generated_items.extend(admission_items)
         session_items.extend(admission_items)
         if server_conversation_tracker is None:
@@ -302,7 +307,7 @@ def commit_server_response(
     *,
     run_state: RunState[Any],
     tracker: OpenAIServerConversationTracker | None,
-    input_queue: RunInputQueue | None,
+    input_queue: _RunInputBuffer | None,
     admission_items: list[InputItem],
     checked_input: list[TResponseInputItem],
     generated_items: list[RunItem],
