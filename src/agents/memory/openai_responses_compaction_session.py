@@ -22,7 +22,7 @@ from ..run_internal.items import (
     normalize_input_items_for_api,
 )
 from ..run_internal.run_cancellation import _stop_requested
-from ..usage import _response_usage_to_usage
+from ..usage import _derive_missing_response_total, _response_usage_to_usage
 from .openai_conversations_session import OpenAIConversationsSession
 from .session import (
     OpenAIResponsesCompactionArgs,
@@ -599,6 +599,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
 
         compacted_usage = getattr(compacted, "usage", None)
         if wrapper is not None and compacted_usage is not None:
+            _derive_missing_response_total(compacted)
             wrapper.usage.add(_response_usage_to_usage(compacted_usage))
 
         output_items = _strip_orphaned_assistant_ids(
