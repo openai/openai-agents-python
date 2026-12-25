@@ -2503,6 +2503,29 @@ class TestPersistWithMounts:
             await session.persist_workspace()
 
     @pytest.mark.asyncio
+    async def test_bucket_restore_interrupt_survives_other_restore_errors(
+        self, fake_sandbox: _FakeSandboxInstance
+    ) -> None:
+        state = _make_state()
+        strategy = _bl_strategy()
+        state.manifest = Manifest(
+            entries={
+                name: S3Mount(bucket=name, mount_strategy=strategy)
+                for name in ("one", "two", "three")
+            }
+        )
+        session = _make_session(fake_sandbox, state)
+        # Raise the interrupt directly in the mount callback, outside any background task.
+        with patch.object(
+            type(strategy),
+            "restore_after_snapshot",
+            side_effect=[RuntimeError(), KeyboardInterrupt(), None],
+        ) as restore:
+            with pytest.raises(KeyboardInterrupt):
+                await session.persist_workspace()
+        assert restore.await_count == 3
+
+    @pytest.mark.asyncio
     async def test_persist_snapshot_error_still_remounts(
         self, fake_sandbox: _FakeSandboxInstance
     ) -> None:
@@ -5312,6 +5335,109 @@ class TestDriveMounts:
         assert emit.await_args_list[-1].args[0].error_retryable is True
         await session.shutdown()
         assert attempts == ["/workspace/a", "/workspace/b", "/workspace/b", "/workspace/b"]
+        assert set(fake.drives.rows) == {"/workspace/a"}
+
+    @pytest.mark.asyncio
+    async def test_cleanup_cancellation_after_tar_failure_restores_drive(self) -> None:
+        session, fake = await self._owned()
+        await session.start()
+        # The provider cancels temporary file removal after reporting a failed archive.
+        with patch.object(
+            fake.process,
+            "exec",
+            side_effect=[_FakeExecResult(exit_code=1), asyncio.CancelledError()],
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await session.persist_workspace()
+        assert fake.drives.unmount_calls == ["/workspace/data"]
+        assert "/workspace/data" in fake.drives.rows
+        assert await session.running()
+
+    @pytest.mark.asyncio
+    async def test_cancel_recovery_check_after_failed_archive(self) -> None:
+        session, fake = await self._owned()
+        await session.start()
+        verifying = asyncio.Event()
+        get = _FakeSandboxInstance.get
+
+        async def lookup(name: str) -> _FakeSandboxInstance:
+            # Suspend the provider lookup after the detached Drive is visible again.
+            if fake.drives.unmount_calls and "/workspace/data" in fake.drives.rows:
+                verifying.set()
+                await asyncio.Future[None]()
+            return await get(name)
+
+        fake.process.next_result = _FakeExecResult(exit_code=1)
+        with patch.object(_FakeSandboxInstance, "get", side_effect=lookup):
+            capture = asyncio.create_task(session.persist_workspace())
+            await asyncio.wait_for(verifying.wait(), 5)
+            capture.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await capture
+        assert not await session.running()
+        await session.shutdown()
+        assert "/workspace/data" in fake.drives.rows
+        assert fake.drives.unmount_calls == ["/workspace/data"]
+
+    @pytest.mark.parametrize("source", ["bucket", "drive"])
+    def test_restore_interrupt_reaches_drive_snapshot_caller(self, source: str) -> None:
+        # An interrupt escaping a child task can stop the loop before the caller regains control.
+        async def capture() -> None:
+            strategy = _bl_strategy()
+            manifest = Manifest(
+                root="/workspace",
+                entries={
+                    "a": self._mount("a"),
+                    "b": self._mount("b"),
+                    "bucket": S3Mount(bucket="public", mount_strategy=strategy),
+                },
+            )
+            session, fake = await self._owned(manifest)
+            await session.start()
+            mount = fake.drives.mount
+
+            async def restore(name: str, path: str, drive_path: str) -> None:
+                if source == "drive" and name == "b":
+                    raise SystemExit(1)
+                await mount(name, path, drive_path)
+
+            fake.drives.mount = restore  # type: ignore[method-assign]
+            bucket_error = KeyboardInterrupt() if source == "bucket" else RuntimeError()
+            with patch.object(type(strategy), "restore_after_snapshot", side_effect=bucket_error):
+                with pytest.raises(KeyboardInterrupt if source == "bucket" else SystemExit):
+                    await session.persist_workspace()
+            assert not await session.running()
+            await session.shutdown()
+            assert "/workspace/a" in fake.drives.rows
+            assert ("/workspace/b" in fake.drives.rows) == (source == "bucket")
+
+        try:
+            asyncio.run(capture())
+        except (KeyboardInterrupt, SystemExit):
+            pytest.fail("A process interrupt escaped the snapshot caller")
+
+    @pytest.mark.asyncio
+    async def test_restore_cancellation_after_failures_still_restores_remaining_drive(self) -> None:
+        manifest = Manifest(
+            root="/workspace", entries={name: self._mount(name) for name in ("a", "b", "c")}
+        )
+        session, fake = await self._owned(manifest)
+        await session.start()
+        mount = fake.drives.mount
+
+        async def restore(name: str, path: str, source: str) -> None:
+            if name == "c":
+                raise RuntimeError("unavailable")
+            if name == "b":
+                raise asyncio.CancelledError
+            await mount(name, path, source)
+
+        fake.drives.mount = restore  # type: ignore[method-assign]
+        fake.process.next_result = _FakeExecResult(exit_code=1)
+        with pytest.raises(asyncio.CancelledError):
+            await session.persist_workspace()
+        assert not await session.running()
+        await session.shutdown()
         assert set(fake.drives.rows) == {"/workspace/a"}
 
     @pytest.mark.asyncio

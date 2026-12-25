@@ -21,7 +21,7 @@ import shlex
 import time
 import uuid
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -379,6 +379,20 @@ def _sandbox_not_found(error: Exception) -> bool:
     return error_type is not None and isinstance(error, error_type)
 
 
+def _supersedes_snapshot_error(error: BaseException, previous: BaseException | None) -> bool:
+    # Interrupts take precedence over cancellation, which takes precedence over ordinary failures.
+    if isinstance(error, Exception):
+        return False
+    return (
+        previous is None
+        or isinstance(previous, Exception)
+        or (
+            isinstance(previous, asyncio.CancelledError)
+            and not isinstance(error, asyncio.CancelledError)
+        )
+    )
+
+
 def _shutdown_error(message: str) -> MountConfigError:
     error = MountConfigError(message=message)
     error.retryable = True
@@ -692,12 +706,14 @@ class BlaxelSandboxSession(BaseSandboxSession):
                 if self._closing and not snapshot:
                     raise MountConfigError(message="Blaxel Drive session closed during setup.")
                 self._drives_ready = True
-            except BaseException:
+            except BaseException as primary:
                 if snapshot and not self._pending and not self._drive_failed:
                     try:
                         await self._verify_drives()
-                    except BaseException:
+                    except BaseException as error:
                         self._drive_failed = True
+                        if _supersedes_snapshot_error(error, primary):
+                            raise
                     else:
                         # A failed tar operation with fully restored mounts remains retryable.
                         raise
@@ -713,6 +729,25 @@ class BlaxelSandboxSession(BaseSandboxSession):
             finally:
                 _drive_operation.reset(token)
                 self._drive_scope = None
+
+    async def _run_drive_transition(self, operation: Awaitable[None]) -> None:
+        # asyncio rethrows these exceptions directly to the loop if they escape a child task.
+        interrupt: KeyboardInterrupt | SystemExit | None = None
+
+        async def run() -> None:
+            nonlocal interrupt
+            try:
+                await operation
+            except (KeyboardInterrupt, SystemExit) as error:
+                interrupt = error
+
+        error, cancelled = await _settle_mount_transition(self, run())
+        if interrupt is not None:
+            raise interrupt
+        if cancelled and (error is None or isinstance(error, Exception)):
+            raise asyncio.CancelledError
+        if error is not None:
+            raise error
 
     async def _activate_drive(self, config: BlaxelDriveMountConfig) -> None:
         async with self._drive_transition:
@@ -750,11 +785,7 @@ class BlaxelSandboxSession(BaseSandboxSession):
                     await self._cleanup_drives([expected])
                 raise
 
-        error, cancelled = await _settle_mount_transition(self, attach())
-        if cancelled:
-            raise asyncio.CancelledError
-        if error is not None:
-            raise error
+        await self._run_drive_transition(attach())
 
     async def _deactivate_drive(self, config: BlaxelDriveMountConfig) -> None:
         async with self._drive_transition:
@@ -1088,11 +1119,7 @@ class BlaxelSandboxSession(BaseSandboxSession):
             async def capture() -> None:
                 result.append(await self._persist_blaxel_workspace())
 
-            error, cancelled = await _settle_mount_transition(self, capture())
-            if cancelled:
-                raise asyncio.CancelledError
-            if error:
-                raise error
+            await self._run_drive_transition(capture())
             return result[0]
 
     async def _persist_blaxel_workspace(self) -> io.IOBase:
@@ -1104,7 +1131,8 @@ class BlaxelSandboxSession(BaseSandboxSession):
         ).strip()
 
         unmounted_mounts: list[tuple[Mount, Path] | BlaxelDriveMountConfig] = []
-        primary: BaseException | None = None
+        primary: Exception | None = None
+        interruption: BaseException | None = None
         raw: bytes | None = None
         archive_started = False
         try:
@@ -1141,9 +1169,11 @@ class BlaxelSandboxSession(BaseSandboxSession):
             if isinstance(raw_data, str):
                 raw_data = raw_data.encode("utf-8")
             raw = bytes(raw_data)
-        except BaseException as error:
-            # An environment resolver or provider may cancel the capture task itself.
+        except Exception as error:
             primary = error
+        except BaseException as error:
+            # Defer cancellation and interrupts until all mounts have had a restore attempt.
+            interruption = error
         if archive_started:
             try:
                 await self._exec_internal(
@@ -1152,10 +1182,10 @@ class BlaxelSandboxSession(BaseSandboxSession):
             except Exception as error:
                 log_tool_action_debug(logger, "Persist cleanup failed (non-fatal)", error)
             except BaseException as error:
-                if primary is None:
-                    primary = error
+                if _supersedes_snapshot_error(error, interruption):
+                    interruption = error
 
-        remount_error: BaseException | None = None
+        remount_error: Exception | None = None
         for detached in reversed(unmounted_mounts):
             try:
                 if isinstance(detached, BlaxelDriveMountConfig):
@@ -1179,15 +1209,18 @@ class BlaxelSandboxSession(BaseSandboxSession):
             except BaseException as error:
                 if self._drive_session:
                     self._drive_failed = True
-                if remount_error is None:
-                    remount_error = error
+                if isinstance(error, Exception):
+                    if remount_error is None:
+                        remount_error = error
+                elif _supersedes_snapshot_error(error, interruption):
+                    interruption = error
 
-        if remount_error is not None and (
-            primary is None or (not self._drive_session and isinstance(primary, Exception))
-        ):
+        if interruption is not None:
+            raise interruption
+        if remount_error is not None and (primary is None or not self._drive_session):
             primary = remount_error
         if primary is not None:
-            if isinstance(primary, WorkspaceArchiveReadError) or not isinstance(primary, Exception):
+            if isinstance(primary, WorkspaceArchiveReadError):
                 raise primary
             raise WorkspaceArchiveReadError(path=root, cause=primary)
 
