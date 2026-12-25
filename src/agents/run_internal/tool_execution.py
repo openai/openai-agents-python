@@ -126,6 +126,7 @@ from .guardrails import (
     cancel_tools_on_input_guardrail_rejection,
     input_guardrail_rejection,
     raise_if_input_guardrail_rejected,
+    raise_if_stream_cancelled,
     validate_run_settings,
 )
 from .items import (
@@ -1267,6 +1268,7 @@ async def run_tool_start_hooks(
     # Check before a native tool can convert a rejection into an execution error.
     _raise_if_stopped()
     _notify_local_tool_start()
+    raise_if_stream_cancelled()
 
 
 async def resolve_approval_status(

@@ -3321,7 +3321,9 @@ class AgentRunner:
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
                 agent_tool_configuration_run(configuration_agent),
-                input_guardrail_tool_gate_scope(settings_check=settings_check, run_state=run_state),
+                input_guardrail_tool_gate_scope(
+                    settings_check=settings_check, run_state=run_state, stream=streamed_result
+                ),
                 track_span_usage(),
             ):
                 await start_streaming(
