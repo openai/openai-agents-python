@@ -12,6 +12,7 @@ import httpx2
 import pytest
 from openai import AsyncOpenAI, BadRequestError, InternalServerError
 from openai.types.responses import (
+    Response,
     ResponseApplyPatchToolCall,
     ResponseCompletedEvent,
     ResponseCustomToolCall,
@@ -72,6 +73,7 @@ from agents import (
     tool_output_guardrail,
 )
 from agents.editor import ApplyPatchOperation, ApplyPatchResult
+from agents.extensions.handoff_filters import remove_all_tools
 from agents.models.interface import ModelTracing
 from agents.retry import ModelRetryAdviceRequest
 from agents.sandbox.memory.rollouts import terminal_metadata_for_result
@@ -4663,6 +4665,56 @@ async def test_compaction_echo_preserves_app_effort(transport: str, mode: str) -
         assert done.final_output == "Done"
         assert calls == 2
         assert done.raw_responses[1 if stored else 0].to_input_items()[:2] == [summary, echo]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+async def test_timing_handoff_replay_and_session(stream: bool, filtered: bool) -> None:
+    deadline, reminder, _, _, call, output = Response.model_validate(_expired()).output
+    transfer = get_function_tool_call("transfer_to_receiver", "{}", "transfer")
+    items = [deadline, reminder, call, output, transfer]
+    step = get_exact_output_stream_step(items) if stream else ModelStep(output=items)
+    source = ScriptedModel([step])
+    receiver = ScriptedModel([[get_text_message("Done")]])
+    target = Agent(name="Receiver", model=receiver)
+    agent = Agent(
+        name="Source",
+        model=source,
+        handoffs=[handoff(target, input_filter=remove_all_tools if filtered else None)],
+    )
+    session = SimpleListSession()
+
+    result = await _run(agent, "Check", stream, session=session)
+
+    assert result.final_output == "Done"
+    received = receiver.calls[0].input
+    assert received[0] == {"role": "user", "content": "Check"}
+    timing = ["reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output"]
+    for history in (received, await session.get_items()):
+        actual = [item.get("type") for item in history if item.get("type") in timing]
+        assert actual == ([] if filtered else timing)
+
+
+@pytest.mark.asyncio
+async def test_timing_handoff_filters_input_admitted_after_checkpoint() -> None:
+    transfer = get_function_tool_call("transfer_to_receiver", "{}", "transfer")
+    source = ScriptedModel([ModelStep(checkpoint_reason="pause"), [transfer]])
+    receiver = ScriptedModel([[get_text_message("Done")]])
+    target = Agent(name="Receiver", model=receiver)
+    agent = Agent(
+        name="Source", model=source, handoffs=[handoff(target, input_filter=remove_all_tools)]
+    )
+    paused = await Runner.run(agent, "Check")
+    state = paused.to_state()
+    reminder = _expired()["output"][1]
+    message: TResponseInputItem = {"role": "user", "content": "Continue"}
+    state.add_input([reminder, message])
+
+    await Runner.run(agent, state)
+
+    assert source.calls[-1].input[-2:] == [reminder, message]
+    assert receiver.calls[0].input == [{"role": "user", "content": "Check"}, message]
 
 
 @pytest.mark.allow_call_model_methods
