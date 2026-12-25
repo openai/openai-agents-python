@@ -59,6 +59,7 @@ class _InputGuardrailToolGate:
     enclosing: _InputGuardrailToolGate | None = None
     cancel_tools: set[Callable[[], None]] = field(default_factory=set)
     run_state: RunState[Any] | None = field(default=None, repr=False)
+    stream: RunResultStreaming | None = field(default=None, repr=False)
 
 
 _input_guardrail_tool_gate: ContextVar[_InputGuardrailToolGate | None] = ContextVar(
@@ -158,9 +159,10 @@ def input_guardrail_tool_gate_scope(
     checking: bool = False,
     settings_check: RunSettingsCheck | None = None,
     run_state: RunState[Any] | None = None,
+    stream: RunResultStreaming | None = None,
 ) -> Iterator[None]:
     """Own the current verdict and tool cancellations without losing an enclosing veto."""
-    gate = _InputGuardrailToolGate(should_cancel=should_cancel)
+    gate = _InputGuardrailToolGate(should_cancel=should_cancel, stream=stream)
     delegated = _agent_tool_parent.get()
     if delegated is not None:
         gate.awaited_parent, child_check = delegated
@@ -180,8 +182,16 @@ def input_guardrail_tool_gate_scope(
     try:
         yield
     finally:
+        gate.stream = None
         _input_guardrail_tool_gate.reset(token)
         _agent_tool_parent.reset(parent_token)
+
+
+def raise_if_stream_cancelled() -> None:
+    """Check the current stream even when tool execution has no cancellation owner."""
+    gate = _input_guardrail_tool_gate.get()
+    if gate is not None and gate.stream is not None and gate.stream._cancel_mode == "immediate":
+        raise asyncio.CancelledError
 
 
 def _reject_input_guardrail_tools(result: InputGuardrailResult) -> None:
