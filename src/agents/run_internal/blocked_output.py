@@ -23,6 +23,7 @@ from ..exceptions import (
 from ..guardrail import GuardrailFunctionOutput, OutputGuardrailResult
 from ..items import (
     HandoffOutputItem,
+    InputItem,
     MCPApprovalResponseItem,
     ModelResponse,
     RunItem,
@@ -451,6 +452,20 @@ def _current_response_boundary(
             if session_start is not None:
                 suffixes.extend(run_state._session_items[session_start:])
                 proven = True
+        # A failed end hook can leave a validated response wholly unpublished.
+        # Both histories still end at the admitted input, before any tool outputs.
+        if (
+            isinstance(run_state._current_step, NextStepInterruption)
+            and run_state._current_step.response_accepted
+            and run_state._last_processed_response is processed_response
+            and run_state._generated_items
+            and isinstance(run_state._generated_items[-1], InputItem)
+            and run_state._session_items
+            and isinstance(run_state._session_items[-1], InputItem)
+        ):
+            generated_start = len(run_state._generated_items)
+            session_start = len(run_state._session_items)
+            proven = True
         if generated_start is None and session_start is None and run_state._current_turn == 1:
             current_response_prefix = tuple(run_state._generated_items[: len(processed_items)])
             if len(current_response_prefix) == len(processed_items) and all(

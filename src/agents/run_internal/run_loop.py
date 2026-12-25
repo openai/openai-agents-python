@@ -227,7 +227,9 @@ from .run_steps import (
     ToolRunShellCall,
 )
 from .session_persistence import (
+    _DeadlineRenewal,
     _session_get_items,
+    _withhold_recovered_live_answer,
     admit_pending_input,
     commit_server_response,
     defer_interrupted_session_write,
@@ -407,10 +409,16 @@ def _prepare_turn_input_items(
     caller_input: str | list[TResponseInputItem],
     generated_items: list[RunItem],
     reasoning_item_id_policy: ReasoningItemIdPolicy | None,
+    renewal: _DeadlineRenewal | None = None,
 ) -> list[TResponseInputItem]:
+    if renewal is not None:
+        generated_items = [*generated_items, *renewal.pending]
     caller_items = ItemHelpers.input_to_new_input_list(caller_input)
     continuation_items = run_items_to_input_items(generated_items, reasoning_item_id_policy)
-    return prepare_model_input_items(caller_items, continuation_items)
+    items = prepare_model_input_items(caller_items, continuation_items)
+    if renewal is not None:
+        renewal.bind_local(items, generated_items)
+    return items
 
 
 def _complete_stream_interruption(
@@ -459,6 +467,8 @@ def _publish_resumed_stream_turn(
     turn_result: SingleStepResult,
     generated_items: list[RunItem],
     session_items: list[RunItem],
+    *,
+    withhold_answer: bool = False,
 ) -> None:
     input_before_turn_rewrite = streamed_result.input
     streamed_result.input = turn_result.original_input
@@ -476,6 +486,8 @@ def _publish_resumed_stream_turn(
         streamed_result._nested_history_owned_session_item_refs = owned_refs
         run_state._nested_history_owned_session_item_refs = list(owned_refs)
     streamed_result._replay_from_model_input_items = generated_items != streamed_result.new_items
+    if withhold_answer:
+        return
     update_run_state_after_resume(
         run_state,
         turn_result=turn_result,
@@ -644,6 +656,7 @@ class _PreparedTurn:
     prompt_config: ResponsePromptParam | None
     output_schema: AgentOutputSchemaBase | None
     model: Model | None = None
+    renewal: _DeadlineRenewal | None = None
 
 
 async def _prepare_turn(
@@ -776,7 +789,7 @@ async def check_pending_input(
             return None
         checked_input[:] = run_state._pending_input
         if not messages and not checked_input:
-            return turn
+            break
         if not require_live_input and run_state._current_step is None:
             run_state._current_step = NextStepRunAgain()
         pending = run_state.pending_input
@@ -813,6 +826,30 @@ async def check_pending_input(
         # The receiver changed while guardrails ran. Keep live text queued
         # and recheck any separately staged input on its own.
         messages = []
+    step = run_state._current_step
+    if (
+        isinstance(step, NextStepRunAgain)
+        and step.checkpoint_reason == "reasoning_deadline_exceeded"
+        and run_state.has_remaining_turns
+    ):
+        # Resolve the actual adapter after guardrails and start hooks, before admission.
+        if turn is None:
+            turn = await _prepare_turn(
+                bindings,
+                original_input,
+                hooks,
+                context_wrapper,
+                run_config,
+                should_run_agent_start_hooks,
+                current_span,
+                guardrail_sink if isinstance(guardrail_sink, RunResultStreaming) else None,
+            )
+            turn.model = get_model(bindings.execution_agent, run_config)
+            tool_use_tracker.record_model(turn.model)
+        if isinstance(turn.model, openai_responses.OpenAIResponsesModel):
+            turn.renewal = _DeadlineRenewal(step)
+        elif reject := getattr(type(turn.model), "_reject_persistent_reasoning", None):
+            reject(agent.model_settings.resolve(run_config.model_settings), checked_input)
     if queue is not None and messages:
         _raise_if_stopped()
         if require_live_input:
@@ -1876,6 +1913,7 @@ async def start_streaming(
                 if runner_span_token is None:
                     runner_span_token = token
 
+            turn_result: SingleStepResult | None
             if is_resumed_state and run_state is not None and run_state._current_step is not None:
                 if isinstance(run_state._current_step, NextStepInterruption):
                     if not run_state._model_responses:
@@ -1984,6 +2022,12 @@ async def start_streaming(
                     generated_items, resumed_session_items, turn_session_items = resumed_turn_items(
                         turn_result, base_session_items, run_state
                     )
+                    withhold_answer = (
+                        input_queue is not None
+                        and server_conversation_tracker is None
+                        and _has_output_guardrails(current_agent, run_config)
+                        and _withhold_recovered_live_answer(run_state, turn_result)
+                    )
                     retry_terminal_output = (
                         isinstance(turn_result.next_step, NextStepFinalOutput)
                         and turn_result.has_recovered_items
@@ -2002,6 +2046,7 @@ async def start_streaming(
                             turn_result,
                             generated_items,
                             resumed_session_items,
+                            withhold_answer=withhold_answer,
                         )
 
                     if not isinstance(turn_result.next_step, NextStepFinalOutput):
@@ -2104,6 +2149,7 @@ async def start_streaming(
                             store_setting=store_setting,
                             stream_items_after_guardrails=True,
                             retry_on_guardrail_error=retry_terminal_output,
+                            publish_history=withhold_answer,
                         )
                         if streamed_result._stored_exception is not None:
                             break
@@ -2159,21 +2205,24 @@ async def start_streaming(
                 if _stop_before_next_turn(streamed_result):
                     break
 
+            renewal = prepared_turn.renewal if prepared_turn else None
             if (
                 run_state is not None
+                and renewal is None
                 and run_state.checkpoint_reason
                 and (max_turns is None or current_turn < max_turns)
             ):
                 await resume_pending_session_write(
                     run_state, session, wrapper=context_wrapper, checked_input=checked_input
                 )
-            if run_state is not None and admit_input and checked_input:
+            if run_state is not None and admit_input and (checked_input or renewal is not None):
                 store_setting = current_agent.model_settings.resolve(
                     run_config.model_settings
                 ).store
                 pending_input_admission_items = await admit_pending_input(
                     run_state=run_state,
                     checked_input=checked_input,
+                    renewal=renewal,
                     agent=current_agent,
                     session=session,
                     server_conversation_tracker=server_conversation_tracker,
@@ -2377,12 +2426,22 @@ async def start_streaming(
 
                 if (resume := _resume_for(run_state)) is not None:
                     resume.start_turn()
+                # Keep input admitted before dispatch outside the blocked response.
+                deferred_inputs = (
+                    len(renewal.pending)
+                    if renewal is not None and server_conversation_tracker is None
+                    else 0
+                )
                 blocked_output_owner_starts = _BlockedOutputOwnerStarts(
                     run_state_generated_items=(
-                        len(run_state._generated_items) if run_state is not None else None
+                        len(run_state._generated_items) + deferred_inputs
+                        if run_state is not None
+                        else None
                     ),
                     run_state_session_items=(
-                        len(run_state._session_items) if run_state is not None else None
+                        len(run_state._session_items) + deferred_inputs
+                        if run_state is not None
+                        else None
                     ),
                     run_state_model_responses=(
                         len(run_state._model_responses) if run_state is not None else None
@@ -2392,8 +2451,9 @@ async def start_streaming(
                         if run_state is not None
                         else None
                     ),
-                    streamed_new_items=len(streamed_result.new_items),
-                    streamed_model_input_items=len(streamed_result._model_input_items),
+                    streamed_new_items=len(streamed_result.new_items) + deferred_inputs,
+                    streamed_model_input_items=len(streamed_result._model_input_items)
+                    + deferred_inputs,
                     streamed_raw_responses=len(streamed_result.raw_responses),
                     streamed_tool_output_guardrail_results=len(
                         streamed_result.tool_output_guardrail_results
@@ -2450,6 +2510,8 @@ async def start_streaming(
                         run_state=run_state,
                         on_tool_execution_error=partial_tool_results.append,
                     )
+                    if turn_result is None:
+                        break
                 except _ModelSteered as change:
                     if not change.dispatched:
                         current_turn -= 1
@@ -2465,15 +2527,25 @@ async def start_streaming(
                         )
                     pending_server_items = None
                     should_run_agent_start_hooks = False
-                    if run_state is not None:
+                    # Dispatch spends a turn. Only acceptance supersedes the expiry.
+                    if run_state is not None and renewal is None:
                         run_state._current_step = NextStepRunAgain()
                     continue
                 except (Exception, asyncio.CancelledError) as tool_error:
+                    if renewal is not None and run_state is not None:
+                        renewal.check_failed_turn(run_state, context_wrapper, partial_tool_results)
                     if isinstance(tool_error, asyncio.CancelledError):
                         record_cancelled_steer(
                             run_state, steer, current_turn, streamed_result.current_turn
                         )
                     if not partial_tool_results:
+                        if (
+                            renewal is not None
+                            and run_state is not None
+                            and isinstance(run_state._current_step, NextStepInterruption)
+                            and run_state._current_step.response_accepted
+                        ):
+                            streamed_result.raw_responses = run_state._model_responses
                         raise
                     input_task = streamed_result._input_guardrails_task
                     if partial_tool_results and input_task is not None and not input_task.done():
@@ -3083,17 +3155,19 @@ def _local_decisions(
     history: list[RunItem] | None,
     tracker: OpenAIServerConversationTracker | None,
     live: bool,
+    renewal: _DeadlineRenewal | None,
 ) -> Counter[str | None] | None:
     # A saved batch can reach another worker without the original queue.
-    pending = bool(history and isinstance(history[-1], InputItem))
+    pending = renewal is not None or bool(history and isinstance(history[-1], InputItem))
     if tracker is not None or not (live or pending):
         return None
     issued = _hosted_decisions(items)
     return issued if pending or issued else None
 
 
-def _prepare_delivery(
+async def _prepare_delivery(
     filtered: ModelInputData,
+    renewal: _DeadlineRenewal | None,
     tracker: OpenAIServerConversationTracker | None,
     *,
     defer_tracking: bool,
@@ -3102,18 +3176,28 @@ def _prepare_delivery(
     if tracker is None:
         if local_decisions is None:
             return filtered, False
+        key = renewal.select_local(filtered.input) if renewal else None
         # A filter may omit a decision, but cannot change or duplicate it.
         snapshot = ItemHelpers.input_to_new_input_list(filtered.input)
         if None in local_decisions or _hosted_decisions(snapshot) - local_decisions:
             raise UserError(
                 "Cannot match the hosted approval to its issued decision. Review it again."
             )
+        if renewal is not None:
+            if not key:
+                raise renewal.missing()
+            await renewal.confirm(key)
         return _dc.replace(filtered, input=snapshot), True
     # Marking input consumes its source mapping. Resolve post-hook copies first,
     # so dispatch, retry and acceptance all use the same delivery identities.
     items = tracker.snapshot_delivery(filtered.input)
     if items is not None:
         filtered = _dc.replace(filtered, input=items)
+    if renewal is not None:
+        key = renewal.select_server(filtered.input, tracker)
+        if not key:
+            raise renewal.missing()
+        await renewal.confirm(key)
     if not defer_tracking:
         tracker.mark_input_as_sent(filtered.input)
     return filtered, items is not None
@@ -3293,8 +3377,8 @@ async def run_single_turn_streamed(
     on_model_dispatch: Callable[[bool], None] | None = None,
     steer: asyncio.Future[None] | None = None,
     prepared_turn: _PreparedTurn | None = None,
-) -> SingleStepResult:
-    """Run a single streamed turn and emit events as results arrive."""
+) -> SingleStepResult | None:
+    """Run a streamed turn, or stop before dispatch if cancelled during admission."""
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
 
@@ -3373,11 +3457,17 @@ async def run_single_turn_streamed(
             streamed_result.input,
             streamed_result._model_input_items,
             reasoning_item_id_policy,
+            turn.renewal,
         )
 
+    renewal = turn.renewal
     live = steer is not None
     local_decisions = _local_decisions(
-        input, streamed_result._model_input_items, server_conversation_tracker, live
+        input,
+        streamed_result._model_input_items,
+        server_conversation_tracker,
+        live,
+        renewal,
     )
     filtered = await maybe_filter_model_input(
         agent=public_agent,
@@ -3479,12 +3569,19 @@ async def run_single_turn_streamed(
         else None
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
-    filtered, protected_input = _prepare_delivery(
+    filtered, protected_input = await _prepare_delivery(
         filtered,
+        renewal,
         server_conversation_tracker,
         defer_tracking=defer_tracking,
         local_decisions=local_decisions,
     )
+    if (
+        renewal is not None
+        and server_conversation_tracker is None
+        and _stop_before_next_turn(streamed_result)
+    ):
+        return None
 
     async def rewind_model_request() -> None:
         if server_conversation_tracker is not None and not defer_tracking:
@@ -3885,7 +3982,9 @@ async def run_single_turn(
             track_handoff_input=run_config.run_handoff_input_guardrails,
         )
     else:
-        input = _prepare_turn_input_items(original_input, generated_items, reasoning_item_id_policy)
+        input = _prepare_turn_input_items(
+            original_input, generated_items, reasoning_item_id_policy, turn.renewal
+        )
 
     try:
         new_response = await get_new_response(
@@ -3907,6 +4006,7 @@ async def run_single_turn(
             steer=steer,
             model=turn.model,
             input_history=generated_items,
+            renewal=turn.renewal,
             defer_llm_end_hooks=True,
             on_model_dispatch=on_model_dispatch,
             check_input=check_input,
@@ -3994,12 +4094,15 @@ async def get_new_response(
     steer: asyncio.Future[None] | None = None,
     model: Model | None = None,
     input_history: list[RunItem] | None = None,
+    renewal: _DeadlineRenewal | None = None,
 ) -> ModelResponse:
     """Call the model and return the raw response, handling retries and hooks."""
     public_agent = bindings.public_agent
     execution_agent = bindings.execution_agent
     live = steer is not None
-    local_decisions = _local_decisions(input, input_history, server_conversation_tracker, live)
+    local_decisions = _local_decisions(
+        input, input_history, server_conversation_tracker, live, renewal
+    )
     filtered = await maybe_filter_model_input(
         agent=public_agent,
         run_config=run_config,
@@ -4079,8 +4182,9 @@ async def get_new_response(
         else None
     )
     model_settings = model_settings_with_prompt_cache_key(model_settings, prompt_cache_key)
-    filtered, protected_input = _prepare_delivery(
+    filtered, protected_input = await _prepare_delivery(
         filtered,
+        renewal,
         server_conversation_tracker,
         defer_tracking=defer_tracking,
         local_decisions=local_decisions,

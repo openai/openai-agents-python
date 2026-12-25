@@ -543,7 +543,9 @@ class OpenAIResponsesModel(Model):
 
         After a reasoning deadline expires, stage the update with
         `state.add_input([OpenAIResponsesModel.persistent_reasoning_update()])` and
-        resume the state with the original turn budget. The runner checks the staged
+        resume the state with the original turn budget. Preserve the staged update
+        in model input filters and hooks. If earlier updates are identical, keep
+        the original item when selecting just one. The runner checks the staged
         input with the configured input guardrails before the next request. If you
         add only this update, the guardrails receive no user message.
         Set the deadline in `ModelSettings.reasoning` on each worker. An update

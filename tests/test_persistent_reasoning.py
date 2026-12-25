@@ -49,6 +49,7 @@ from agents import (
     OpenAIResponsesWSModel,
     OutputGuardrailTripwireTriggered,
     RawResponsesStreamEvent,
+    RetryDecision,
     RetryPolicyContext,
     RunConfig,
     RunContextWrapper,
@@ -63,6 +64,7 @@ from agents import (
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailData,
     ToolOutputGuardrailData,
+    ToolOutputGuardrailTripwireTriggered,
     TResponseInputItem,
     UserError,
     function_tool,
@@ -348,6 +350,11 @@ async def test_remaining_turns_after_checkpoint_restore(max_turns: int | None) -
         with pytest.raises(UserError, match="no remaining model turns"):
             state.add_input("Continue")
         assert not state.pending_input
+
+
+class _FailAgentEnd(RunHooks[Any]):
+    async def on_agent_end(self, context: Any, agent: Any, output: Any) -> None:
+        raise RuntimeError("end failed")
 
 
 class _FailAfterAcceptance(RunHooks[Any]):
@@ -4246,6 +4253,7 @@ async def test_tool_hook_failure_keeps_completed_clock_exchange(stream: bool) ->
         result = await _run(agent, restored, not stream)
 
     assert actions == ["record"] and result.final_output == "Done"
+    assert [r.response_id for r in result.raw_responses] == ["resp_pause", "resp_work", "resp_done"]
     replay = requests[2]["input"]
     assert replay[2:-1] == items
     assert replay[-1] == {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
@@ -4782,3 +4790,494 @@ async def test_direct_chat_rejects_deadlines_before_dispatch(stream: bool, stage
             else:
                 await model.get_response(*args)
         assert "private" not in str(error.value)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stored", [False, True])
+async def test_expiry_requires_a_fresh_filtered_renewal(stream: bool, stored: bool) -> None:
+    from agents.run import CallModelData, ModelInputData
+
+    # Inspect the serialized Responses delta as well as local Session admission.
+    requests: list[dict[str, Any]] = []
+    session = None if stored else SimpleListSession()
+    update = _update()
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return _reply(request, dict(_expired(), output=[]))
+        done = get_response_obj([get_text_message("Done")], "done").model_dump()
+        return _reply(request, dict(done, status="completed"))
+
+    def omit_last(data: CallModelData[Any]) -> ModelInputData:
+        return ModelInputData(input=data.model_data.input[:-1], instructions=None)
+
+    async with _mock_client(handler) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=_NATIVE, store=stored),
+        )
+        paused = await Runner.run(
+            agent, [update], max_turns=2, session=session, auto_previous_response_id=stored
+        )
+        state = paused.to_state()
+        with pytest.raises(UserError, match="renewal"):
+            await _run(agent, state, stream, session=session)
+        state.add_input([update])
+        with pytest.raises(UserError, match="renewal"):
+            await _run(
+                agent,
+                state,
+                stream,
+                session=session,
+                run_config=RunConfig(call_model_input_filter=omit_last),
+            )
+        assert len(requests) == 1
+        assert state.checkpoint_reason == _EXPIRY and state.has_remaining_turns
+        assert state.pending_input == [update]
+        if session:
+            assert await session.get_items() == [update]
+        restored = await RunState.from_string(agent, state.to_string())
+        done = await _run(agent, restored, stream, session=session)
+        assert done.final_output == "Done" and not done.to_state().has_remaining_turns
+        assert len(requests) == 2
+        if stored:
+            assert requests[-1]["previous_response_id"] == "resp_pause"
+            assert requests[-1]["input"] == [update]
+        else:
+            assert requests[-1]["input"] == [update, update]
+            assert session and (await session.get_items()).count(update) == 2
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_renewal_tracks_the_filtered_occurrence_across_empty_pauses(stream: bool) -> None:
+    from agents.run import CallModelData, ModelInputData
+
+    # Empty provider output leaves no item separating the two renewals in replay.
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) <= 2:
+            return _reply(request, dict(_expired(), id=f"pause_{len(requests)}", output=[]))
+        return _reply(
+            request,
+            dict(get_response_obj([get_text_message("Done")]).model_dump(), status="completed"),
+        )
+
+    class DropRenewal(RunHooks[Any]):
+        async def on_llm_start(
+            self,
+            context: RunContextWrapper[Any],
+            agent: Agent[Any],
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            input_items.pop()
+
+    def copy_last(data: CallModelData[Any]) -> ModelInputData:
+        return ModelInputData(input=[dict(data.model_data.input[-1])], instructions=None)
+
+    def keep_last(data: CallModelData[Any]) -> ModelInputData:
+        return ModelInputData(input=data.model_data.input[-1:], instructions=None)
+
+    async with _mock_client(handler) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=_NATIVE),
+            output_guardrails=[_allow_output],
+        )
+        state = (await Runner.run(agent, "Check", max_turns=3)).to_state()
+        state.add_input([_update()])
+        config = RunConfig(call_model_input_filter=copy_last)
+        with pytest.raises(RuntimeError, match="after response"):
+            await _run(agent, state, stream, run_config=config, hooks=_FailAfterAcceptance())
+        recovered = await RunState.from_string(agent, state.to_string())
+        again = await _run(agent, recovered, not stream)
+        assert again.checkpoint_reason == _EXPIRY and again.last_response_id == "pause_2"
+        assert len(requests) == 2
+        state = await RunState.from_string(agent, again.to_state().to_string())
+        with pytest.raises(UserError, match="renewal"):
+            await _run(agent, state, stream)
+        state.add_input([_update()])
+        with pytest.raises(UserError, match="renewal"):
+            await _run(agent, state, stream, run_config=config)
+        with pytest.raises(UserError, match="renewal"):
+            await _run(agent, state, stream, hooks=DropRenewal())
+        assert len(requests) == 2 and state.pending_input == [_update()]
+        with pytest.raises(RuntimeError, match="after response"):
+            await _run(
+                agent,
+                state,
+                stream,
+                run_config=RunConfig(call_model_input_filter=keep_last),
+                hooks=_FailAfterAcceptance(),
+            )
+        done = await _run(agent, await RunState.from_string(agent, state.to_string()), not stream)
+        assert done.final_output == "Done" and len(requests) == 3
+        assert len(done.output_guardrail_results) == 1
+        assert requests[-1]["input"] == [_update()]
+        assert done.to_input_list().count(_update()) == 2
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["rejected", "lost_ack", "ambiguous", "stop"])
+async def test_renewal_session_append_reconciles_across_workers(outcome: str) -> None:
+    # Only the adapter can report the actual dispatch boundary after the write.
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return _reply(request, dict(_expired(), output=[]))
+        return _reply(
+            request,
+            dict(get_response_obj([get_text_message("Done")]).model_dump(), status="completed"),
+        )
+
+    class Session(SimpleListSession):
+        armed = False
+
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            if self.armed and items == [_update()]:
+                self.armed = False
+                if outcome != "rejected":
+                    await super().add_items(items)
+                if outcome == "stop":
+                    failed.cancel(mode="after_turn")
+                    return
+                raise RuntimeError("lost acknowledgement")
+            await super().add_items(items)
+
+    async with _mock_client(handler) as client:
+        session = Session()
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=_NATIVE),
+        )
+        # Only a short read proves the length of the entire preceding history.
+        prior = [_update()] * (2 if outcome == "ambiguous" else 1)
+        state = (await Runner.run(agent, prior, session=session, max_turns=2)).to_state()
+        state.add_input([_update()])
+        session.armed = True
+        failed = Runner.run_streamed(agent, state, session=session)
+        if outcome == "stop":
+            async for _ in failed.stream_events():
+                pass
+        else:
+            with pytest.raises(RuntimeError, match="lost acknowledgement"):
+                async for _ in failed.stream_events():
+                    pass
+        assert len(requests) == 1
+        saved = failed.to_state().to_json()
+        assert saved["$schemaVersion"] == "1.30"
+        assert saved["current_turn"] == 1
+        with pytest.raises(UserError, match="1.30"):
+            await RunState.from_json(agent, {**saved, "$schemaVersion": "1.29"})
+        retry = await RunState.from_json(agent, saved)
+        assert retry.has_remaining_turns and not retry.pending_input
+        if outcome == "ambiguous":
+            with pytest.raises(UserError, match="ambiguous"):
+                await Runner.run(agent, retry, session=session)
+            assert len(requests) == 1 and await session.get_items() == [*prior, _update()]
+            return
+        result = await Runner.run(agent, retry, session=session)
+        assert result.final_output == "Done"
+        assert len(requests) == 2 and requests[-1]["input"] == [*prior, _update()]
+        assert (await session.get_items()).count(_update()) == 2
+        assert result.to_state().to_json()["$schemaVersion"] == "1.29"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_steered_renewal_still_requires_the_update(stream: bool) -> None:
+    from agents import RunInputQueue
+    from agents.run import CallModelData, ModelInputData
+
+    # Steer after a real adapter dispatch that did not advance the response chain.
+    queue = RunInputQueue()
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            return _reply(request, _expired())
+        if len(requests) == 2:
+            return httpx2.Response(400, json={"error": {"message": "Rejected"}})
+        return _reply(
+            request,
+            dict(get_response_obj([get_text_message("Done")]).model_dump(), status="completed"),
+        )
+
+    def steer(context: RetryPolicyContext) -> RetryDecision:
+        queue.steer("Correction")
+        return RetryDecision(retry=True, delay=0)
+
+    def correct(data: CallModelData[Any]) -> ModelInputData:
+        if len(requests) == 2:
+            return ModelInputData(input=data.model_data.input[-1:], instructions=None)
+        return data.model_data
+
+    async with _mock_client(handler) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=_NATIVE, store=False),
+        )
+        state = (await Runner.run(agent, "Check", max_turns=3)).to_state()
+        state.add_input([_update()])
+        config = RunConfig(
+            input_queue=queue,
+            call_model_input_filter=correct,
+            model_settings=ModelSettings(retry=ModelRetrySettings(max_retries=1, policy=steer)),
+        )
+        with pytest.raises(UserError, match="renewal"):
+            await _run(agent, state, stream, run_config=config)
+        retry = await RunState.from_string(agent, state.to_string())
+        assert len(requests) == 2 and retry.checkpoint_reason == _EXPIRY
+        assert retry.to_json()["current_turn"] == 2
+        result = await _run(agent, retry, not stream)
+        assert result.final_output == "Done" and not result.to_state().has_remaining_turns
+        assert requests[-1]["input"][-2:] == [_update(), {"role": "user", "content": "Correction"}]
+        assert requests[-1]["input"].count(_update()) == 1
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["tripwire", "cancel_output", "cancel_formatter"])
+async def test_unpublished_tool_work_closes_the_renewal(failure: str) -> None:
+    actions = []
+
+    @tool_output_guardrail
+    async def check(data: ToolOutputGuardrailData) -> ToolGuardrailFunctionOutput:
+        if failure == "tripwire":
+            return ToolGuardrailFunctionOutput.raise_exception()
+        if failure == "cancel_output":
+            raise asyncio.CancelledError()
+        return ToolGuardrailFunctionOutput.allow()
+
+    @function_tool(tool_output_guardrails=[check])
+    async def lookup() -> str:
+        actions.append("lookup")
+        return "withheld value"
+
+    async def cancel_formatter(args: Any) -> str:
+        assert actions == ["lookup"]
+        raise asyncio.CancelledError()
+
+    # A single Responses turn can request a known tool and a missing sibling.
+    calls = [get_function_tool_call("lookup", "{}", "lookup_1")]
+    if failure == "cancel_formatter":
+        calls.append(get_function_tool_call("missing", "{}", "missing_1"))
+    work = get_response_obj(calls, "work")
+    replies = iter([dict(_expired(), output=[]), dict(work.model_dump(), status="completed")])
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return _reply(request, next(replies))
+
+    async with _mock_client(handler) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=_NATIVE),
+            tools=[lookup],
+        )
+        state = (await Runner.run(agent, "Start", max_turns=3)).to_state()
+        state.add_input([_update()])
+        config = RunConfig(
+            tool_not_found_behavior="return_error_to_model", tool_error_formatter=cancel_formatter
+        )
+        if failure == "cancel_formatter":
+            result = await _run(agent, state, True, run_config=config)
+            with pytest.raises(UserError, match="unrecoverable"):
+                await Runner.run(agent, result.to_state())
+        else:
+            error = (
+                ToolOutputGuardrailTripwireTriggered
+                if failure == "tripwire"
+                else asyncio.CancelledError
+            )
+            with pytest.raises(error):
+                await Runner.run(agent, state, run_config=config)
+        assert actions == ["lookup"] and state.has_remaining_turns
+        assert "withheld value" not in state.to_string()
+        with pytest.raises(UserError, match="unrecoverable"):
+            await Runner.run(agent, state)
+        restored = await RunState.from_string(agent, state.to_string())
+        with pytest.raises(UserError, match="unrecoverable"):
+            await _run(agent, restored, True)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("failure", ["output", "before_tool", "after_tool", "cancel"])
+async def test_terminal_tool_failure_after_renewal(stream: bool, failure: str) -> None:
+    actions = []
+
+    class CancelEnd(RunHooks[Any]):
+        async def on_agent_end(self, context: Any, agent: Any, output: Any) -> None:
+            raise asyncio.CancelledError()
+
+    @function_tool
+    def lookup() -> str:
+        actions.append("lookup")
+        return "blocked value"
+
+    @output_guardrail
+    def block(
+        context: RunContextWrapper[Any], agent: Agent[Any], output: Any
+    ) -> GuardrailFunctionOutput:
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=True)
+
+    # Exercise native renewal admission followed by an actual terminal tool response.
+    call = get_response_obj([get_function_tool_call("lookup", "{}", "lookup_1")], "tool")
+    replies = iter([dict(_expired(), output=[]), dict(call.model_dump(), status="completed")])
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return _reply(request, next(replies))
+
+    async with _mock_client(handler) as client:
+        session = SimpleListSession()
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=_NATIVE),
+            tools=[lookup],
+            tool_use_behavior="stop_on_first_tool",
+            output_guardrails=[] if failure == "cancel" else [block],
+        )
+        state = (await Runner.run(agent, "Start", session=session, max_turns=3)).to_state()
+        state.add_input([_update()])
+        state.add_input("Continue")
+        if failure in ("after_tool", "cancel"):
+            if failure == "cancel" and stream:
+                result = await _run(agent, state, stream, session=session, hooks=CancelEnd())
+                with pytest.raises(UserError, match="unrecoverable"):
+                    await Runner.run(agent, result.to_state(), session=session)
+            elif failure == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    await _run(agent, state, stream, session=session, hooks=CancelEnd())
+            else:
+                with pytest.raises(RuntimeError, match="end failed"):
+                    await _run(agent, state, stream, session=session, hooks=_FailAgentEnd())
+            # The withheld result cannot be reconstructed from the Session.
+            assert state.has_remaining_turns and state.checkpoint_reason is None
+            assert "blocked value" not in state.to_string()
+            with pytest.raises(UserError, match="completed tool invocation"):
+                await RunState.from_string(agent, state.to_string())
+            with pytest.raises(UserError, match="unrecoverable"):
+                await _run(agent, state, not stream, session=session)
+            assert actions == ["lookup"] and "blocked value" not in str(await session.get_items())
+            return
+        if failure == "before_tool":
+            with pytest.raises(RuntimeError, match="after response"):
+                await _run(agent, state, stream, session=session, hooks=_FailAfterAcceptance())
+            assert actions == []
+            state = await RunState.from_string(agent, state.to_string())
+        with pytest.raises(OutputGuardrailTripwireTriggered):
+            await _run(agent, state, stream, session=session)
+        assert actions == ["lookup"]
+        history = await session.get_items()
+        assert history.count(_update()) == 1 and "Continue" in str(history)
+        saved = state.to_json()
+        for items in (saved["generated_items"], saved["session_items"]):
+            assert [i["raw_item"] for i in items if i["type"] == "input_item"] == [
+                _update(),
+                {"role": "user", "content": "Continue"},
+            ]
+            assert "blocked value" not in str(items)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_renewed_answer_with_timing_survives_agent_end_failure(stream: bool) -> None:
+    # Provider timing records can be retained independently of a final answer.
+    timing = dict(_expired()["output"][0], reason="updated")
+    done = get_response_obj([get_text_message("Done")], "resp_done").model_dump()
+    done["output"].insert(0, timing)
+    replies = iter([dict(_expired(), output=[]), dict(done, status="completed")])
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return _reply(request, next(replies))
+
+    async with _mock_client(handler) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=_NATIVE),
+            output_guardrails=[_allow_output],
+        )
+        state = (await Runner.run(agent, "Start", max_turns=2)).to_state()
+        state.add_input([_update()])
+        with pytest.raises(RuntimeError, match="end failed"):
+            await _run(agent, state, stream, hooks=_FailAgentEnd())
+        retry = await RunState.from_string(agent, state.to_string())
+        result = await _run(agent, retry, not stream)
+        assert result.final_output == "Done" and len(result.output_guardrail_results) == 1
+        assert len(result.raw_responses) == 2 and result.to_input_list().count(timing) == 1
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [False, True])
+async def test_unverified_live_renewal_answer_stays_out_of_replay(recover: bool) -> None:
+    from agents import RunInputQueue
+
+    # A local renewal must not publish its live candidate ahead of the verdict.
+    replies = iter(
+        [
+            dict(_expired(), output=[]),
+            *(
+                dict(get_response_obj([get_text_message(text)]).model_dump(), status="completed")
+                for text in ("Rejected", "Done")
+            ),
+        ]
+    )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert "Rejected" not in str(request.content)
+        return _reply(request, next(replies))
+
+    @output_guardrail
+    def check(
+        context: RunContextWrapper[Any], agent: Agent[Any], output: Any
+    ) -> GuardrailFunctionOutput:
+        if output == "Rejected":
+            assert "Rejected" not in result.to_state().to_string()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=output == "Rejected")
+
+    async with _mock_client(handler) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=_NATIVE, store=False),
+            output_guardrails=[check],
+        )
+        state = (await Runner.run(agent, "Start", max_turns=3)).to_state()
+        state.add_input([_update()])
+        if recover:
+            with pytest.raises(RuntimeError, match="after response"):
+                await Runner.run(agent, state, hooks=_FailAfterAcceptance())
+            state = await RunState.from_string(agent, state.to_string())
+        result = Runner.run_streamed(
+            agent, state, run_config=RunConfig(input_queue=RunInputQueue())
+        )
+        with pytest.raises(OutputGuardrailTripwireTriggered):
+            async for _ in result.stream_events():
+                pass
+        saved = result.to_state().to_string()
+        assert "Rejected" not in saved
+        restored = await RunState.from_string(agent, saved)
+        restored.add_input("Retry")
+        assert (await Runner.run(agent, restored)).final_output == "Done"

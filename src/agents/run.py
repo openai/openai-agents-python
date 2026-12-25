@@ -184,6 +184,7 @@ from .run_internal.run_steps import (
 from .run_internal.session_persistence import (
     _is_plain_function_batch,
     _session_get_items,
+    _withhold_recovered_live_answer,
     admit_pending_input,
     commit_server_response,
     defer_interrupted_session_write,
@@ -1441,6 +1442,12 @@ class AgentRunner:
                                 turn_result, session_items, run_state
                             )
                             pause_step = turn_result.pause_step
+                            withhold_answer = (
+                                input_queue is not None
+                                and server_conversation_tracker is None
+                                and _has_output_guardrails(current_agent, run_config)
+                                and _withhold_recovered_live_answer(run_state, turn_result)
+                            )
                             retry_terminal_output = (
                                 isinstance(turn_result.next_step, NextStepFinalOutput)
                                 and turn_result.has_recovered_items
@@ -1456,7 +1463,7 @@ class AgentRunner:
                                             turn_result.nested_history_owned_items,
                                         )
                                     )
-                                if not retry_terminal_output:
+                                if not retry_terminal_output and not withhold_answer:
                                     update_run_state_after_resume(
                                         run_state,
                                         turn_result=turn_result,
@@ -1726,6 +1733,8 @@ class AgentRunner:
                                 # so the turn is durable and the state is open again.
                                 if run_state is not None:
                                     run_state._terminal_unrecoverable = False
+                                if withhold_answer:
+                                    _record_turn(turn_result)
                                 if turn_result.next_step.accepts_followup:
                                     prepared_followup = await _prepare_next_input(after_answer=True)
                                     if prepared_followup is not None:
@@ -1779,6 +1788,7 @@ class AgentRunner:
 
                     prepared_turn = prepared_followup
                     prepared_followup = None
+                    renewal = None
                     admit_input = (
                         input_queue is None or max_turns is None or current_turn < max_turns
                     )
@@ -1787,8 +1797,11 @@ class AgentRunner:
                             run_state._current_step = NextStepRunAgain()
                         if prepared_turn is None:
                             prepared_turn = await _prepare_next_input(after_answer=False)
-                        if run_state.checkpoint_reason and (
-                            max_turns is None or current_turn < max_turns
+                        renewal = prepared_turn.renewal if prepared_turn else None
+                        if (
+                            renewal is None
+                            and run_state.checkpoint_reason
+                            and (max_turns is None or current_turn < max_turns)
                         ):
                             await resume_pending_session_write(
                                 run_state,
@@ -1796,10 +1809,11 @@ class AgentRunner:
                                 wrapper=context_wrapper,
                                 checked_input=checked_input,
                             )
-                        if checked_input:
+                        if checked_input or renewal is not None:
                             pending_input_admission_items = await admit_pending_input(
                                 run_state=run_state,
                                 checked_input=checked_input,
+                                renewal=renewal,
                                 agent=current_agent,
                                 session=session,
                                 server_conversation_tracker=server_conversation_tracker,
@@ -1953,13 +1967,23 @@ class AgentRunner:
 
                     if resume is not None:
                         resume.start_turn()
+                    # Keep input admitted before dispatch outside the blocked response.
+                    deferred_inputs = (
+                        len(renewal.pending)
+                        if renewal is not None and server_conversation_tracker is None
+                        else 0
+                    )
                     blocked_output_owner_starts = _BlockedOutputOwnerStarts(
-                        nonstreamed_session_items=len(session_items),
+                        nonstreamed_session_items=len(session_items) + deferred_inputs,
                         run_state_generated_items=(
-                            len(run_state._generated_items) if run_state is not None else None
+                            len(run_state._generated_items) + deferred_inputs
+                            if run_state is not None
+                            else None
                         ),
                         run_state_session_items=(
-                            len(run_state._session_items) if run_state is not None else None
+                            len(run_state._session_items) + deferred_inputs
+                            if run_state is not None
+                            else None
                         ),
                         run_state_model_responses=(
                             len(run_state._model_responses) if run_state is not None else None
@@ -2184,6 +2208,10 @@ class AgentRunner:
                                 on_tool_execution_error=partial_tool_results.append,
                             )
                     except (Exception, asyncio.CancelledError) as error:
+                        if renewal is not None and run_state is not None:
+                            renewal.check_failed_turn(
+                                run_state, context_wrapper, partial_tool_results
+                            )
                         if isinstance(
                             error, asyncio.CancelledError
                         ) and not _is_tool_local_cancellation(error):
@@ -2276,7 +2304,9 @@ class AgentRunner:
                         pending_server_items = None
                         if run_state is not None:
                             run_state._current_turn = current_turn
-                            run_state._current_step = NextStepRunAgain()
+                            # Dispatch spends a turn. Only acceptance supersedes the expiry.
+                            if renewal is None:
+                                run_state._current_step = NextStepRunAgain()
                         continue
                     model_responses.append(turn_result.model_response)
                     input_before_turn_rewrite = original_input
