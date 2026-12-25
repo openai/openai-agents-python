@@ -35,6 +35,7 @@ from agents import (
     ProgrammaticToolCallingTool,
     RunConfig,
     Runner,
+    RunState,
     ShellTool,
     Tool,
     ToolSearchTool,
@@ -71,7 +72,7 @@ from agents.retry import (
 from agents.testing import ScriptedModel
 from agents.usage import Usage
 from tests.model_test_helpers import get_response_obj
-from tests.test_responses import get_text_message
+from tests.test_responses import get_function_tool, get_function_tool_call, get_text_message
 from tests.testing_processor import fetch_ordered_spans
 
 
@@ -81,24 +82,43 @@ from tests.testing_processor import fetch_ordered_spans
 @pytest.mark.parametrize(
     ("counts", "expected"),
     [
-        ((None, 5, 12), (0, 5, 12)),
-        ((7, None, 12), (7, 0, 12)),
-        ((7, 5, None), (7, 5, 0)),
-        ((None, None, None), (0, 0, 0)),
-        ((0, 0, 0), (0, 0, 0)),
-        ((7, 5, 12), (7, 5, 12)),
+        ({"input_tokens": None, "output_tokens": 5, "total_tokens": 12}, (0, 5, 12)),
+        ({"input_tokens": 7, "output_tokens": None, "total_tokens": 12}, (7, 0, 12)),
+        ({"input_tokens": 7, "output_tokens": 5, "total_tokens": None}, (7, 5, 0)),
+        ({"input_tokens": None, "output_tokens": None, "total_tokens": None}, (0, 0, 0)),
+        ({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}, (0, 0, 0)),
+        ({"input_tokens": 7, "output_tokens": 5, "total_tokens": 12}, (7, 5, 12)),
+        ({"input_tokens": 7, "output_tokens": 5}, (7, 5, 12)),
+        ({"input_tokens": 7, "output_tokens": 5, "total_tokens": 0}, (7, 5, 0)),
+        ({"input_tokens": 7, "output_tokens": 5, "total_tokens": 15}, (7, 5, 15)),
+        ({"input_tokens": 0, "output_tokens": 5}, (0, 5, 5)),
+        ({"input_tokens": False, "output_tokens": 5}, (0, 5, 0)),
+        ({"input_tokens": 7}, (7, 0, 0)),
+        ({"input_tokens": None, "output_tokens": 5}, (0, 5, 0)),
     ],
-    ids=["null-input", "null-output", "null-total", "all-null", "zero", "valid"],
+    ids=[
+        "null-input",
+        "null-output",
+        "null-total",
+        "all-null",
+        "zero",
+        "valid",
+        "missing-total",
+        "explicit-zero",
+        "reported",
+        "zero-input",
+        "boolean-input",
+        "partial",
+        "null-partial",
+    ],
 )
 async def test_runner_normalizes_nullable_responses_usage(
     stream: bool,
-    counts: tuple[int | None, int | None, int | None],
+    counts: dict[str, int | None],
     expected: tuple[int, int, int],
 ) -> None:
     usage = {
-        "input_tokens": counts[0],
-        "output_tokens": counts[1],
-        "total_tokens": counts[2],
+        **counts,
         "input_tokens_details": {"cached_tokens": 3},
         "output_tokens_details": {"reasoning_tokens": 2},
     }
@@ -140,6 +160,11 @@ async def test_runner_normalizes_nullable_responses_usage(
     assert normalized.input_tokens_details.cached_tokens == 3
     assert normalized.output_tokens_details.reasoning_tokens == 2
     assert result.raw_responses[0].raw_usage == usage
+    assert result.raw_responses[0].usage.total_tokens == expected[2]
+    spans = fetch_ordered_spans()
+    for kind in ("response", "task"):
+        span = next(span for span in spans if span.span_data.type == kind)
+        assert span.span_data.usage["total_tokens"] == expected[2]
     if expected == (0, 0, 0):
         assert normalized.request_usage_entries == []
     else:
@@ -148,6 +173,45 @@ async def test_runner_normalizes_nullable_responses_usage(
         assert (entry.input_tokens, entry.output_tokens, entry.total_tokens) == expected
         assert entry.input_tokens_details.cached_tokens == 3
         assert entry.output_tokens_details.reasoning_tokens == 2
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_runner_preserves_mixed_response_totals() -> None:
+    # Exercise field presence through the client and keep each provider total across turns.
+    first = get_response_obj([get_function_tool_call("lookup", "{}")], "resp_1").model_dump()
+    first["usage"].update(input_tokens=11, output_tokens=7)
+    del first["usage"]["total_tokens"]
+    second = get_response_obj([get_text_message("Done")], "resp_2").model_dump()
+    second["usage"].update(input_tokens=3, output_tokens=4, total_tokens=10)
+    responses = iter([first, second])
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=next(responses))
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://provider.example/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        agent = Agent(
+            name="test",
+            model=OpenAIResponsesModel(model="fake", openai_client=client),
+            tools=[get_function_tool("lookup")],
+        )
+        result = await Runner.run(agent, "hi")
+        restored = await RunState.from_string(agent, result.to_state().to_string())
+
+    assert result.final_output == "Done"
+    assert [response.raw_usage for response in result.raw_responses] == [None, None]
+    assert restored._context is not None
+    for usage in (result.context_wrapper.usage, restored._context.usage):
+        assert usage.requests == 2
+        assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (14, 11, 28)
+        assert [entry.total_tokens for entry in usage.request_usage_entries] == [18, 10]
+    assert [response.usage.total_tokens for response in restored._model_responses] == [18, 10]
+    task = next(span for span in fetch_ordered_spans() if span.span_data.type == "task")
+    assert task.span_data.usage["total_tokens"] == 28
 
 
 async def _run_responses_model_with_custom_base_url(
@@ -3101,12 +3165,12 @@ async def test_runner_accounts_for_terminal_responses_usage(
     # Exercise the Responses transport parsers before the runner sees the terminal failure.
     payload = _response_with_terminal_status(status).model_dump()
     if has_usage:
+        # A terminal failure can still report both counts without a total.
         payload["usage"] = {
             "input_tokens": 12,
             "input_tokens_details": {"cached_tokens": 0},
             "output_tokens": 16,
             "output_tokens_details": {"reasoning_tokens": 16},
-            "total_tokens": 28,
         }
     terminal = f"response.{status}"
     frame = json.dumps({"type": terminal, "response": payload, "sequence_number": 0})
