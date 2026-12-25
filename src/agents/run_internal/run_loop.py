@@ -11,7 +11,7 @@ import copy
 import dataclasses as _dc
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, ExitStack, aclosing
+from contextlib import AsyncExitStack, ExitStack, aclosing, suppress
 from functools import partial
 from typing import Any, TypeVar, cast
 from uuid import uuid4
@@ -2888,6 +2888,14 @@ async def start_streaming(
             # tool failure observable instead of ending the stream successfully.
             streamed_result._stored_exception = error
             streamed_result._stored_failure_stage = None
+        if (
+            isinstance(error, asyncio.CancelledError)
+            and streamed_result._cancel_mode == "immediate"
+        ):
+            # A synchronous stop can raise before the task receives its own cancel request.
+            # Deliver it here so it cannot interrupt the first asynchronous disposer.
+            with suppress(asyncio.CancelledError):
+                await asyncio.sleep(0)
         raise
     else:
         streamed_result.is_complete = True
@@ -3491,8 +3499,26 @@ async def run_single_turn_streamed(
 
     stream_failed_retry_attempts: list[int] = [0]
     reported_usage: dict[int, Usage] = {}
+    model_call_started = False
+
+    def start_model_call() -> None:
+        nonlocal model_call_started
+        if not model_call_started:
+            if streamed_result._cancel_mode == "immediate":
+                raise asyncio.CancelledError
+            model_call_started = True
+            _notify_model_call_start()
+        if streamed_result._cancel_mode == "immediate":
+            raise asyncio.CancelledError
+
+    def dispatch(dispatched: bool) -> None:
+        # A processor can cancel synchronously before the runner charges this turn.
+        start_model_call()
+        if on_model_dispatch is not None:
+            on_model_dispatch(dispatched)
+
     turn_steering = (
-        _TurnSteering(get_steer if steer is not None else None, on_model_dispatch)
+        _TurnSteering(get_steer if steer is not None else None, dispatch)
         if live and (steer is not None or protected_input)
         else None
     )
@@ -3503,10 +3529,8 @@ async def run_single_turn_streamed(
 
     updated_effort: str | None = None
 
-    model_call_started = False
-
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
-        nonlocal model_call_started, updated_effort
+        nonlocal updated_effort
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
@@ -3514,16 +3538,15 @@ async def run_single_turn_streamed(
             model,
             filtered.input,
             model_settings,
-            on_model_dispatch,
+            dispatch,
             turn_steering,
             server_conversation_tracker,
             protected_input,
             stream=True,
         )
         updated_effort = _request_effort(items, settings, server_conversation_tracker)
-        if not model_call_started:
-            model_call_started = True
-            _notify_model_call_start()
+        # Some adapters defer dispatch until they are ready to send.
+        start_model_call()
         return model.stream_response(
             filtered.instructions,
             items,

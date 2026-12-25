@@ -139,8 +139,10 @@ async def test_directly_blocked_call_survives_both_writers(server: bool) -> None
         if not server:
             (question,) = checkpoint.get_interruptions()
             assert checkpoint.get_blocked_tool_approval_call_id(question) == "payment"
-        with pytest.raises(ModelBehaviorError, match="output was not committed"):
+        with pytest.raises(ModelBehaviorError, match="output was not committed") as exc:
             await Runner.run(agent, checkpoint)
+        assert "may have already executed" in str(exc.value)
+        assert "Check which actions took effect before starting a new run" in str(exc.value)
     assert len(model.calls) == requests
     assert charges == ["paid"]
 

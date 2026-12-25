@@ -226,7 +226,9 @@ The session automatically tracks message structure including:
 
 ## Database schema
 
-AdvancedSQLiteSession extends the basic SQLite schema with three additional tables:
+`AdvancedSQLiteSession` adds four tables to the basic SQLite schema. The SQL below shows the tables after initialization with the default table names.
+
+Use `create_tables=True` to initialize a new database. Do not use the SQL below as a migration script because it omits indexes and triggers.
 
 ### message_structure table
 
@@ -253,11 +255,27 @@ CREATE TABLE message_structure (
 CREATE TABLE branch_reservations (
     session_id TEXT NOT NULL,
     branch_id TEXT NOT NULL,
+    active_since TIMESTAMP,
+    clear_generation INTEGER NOT NULL DEFAULT 0,
+    is_empty INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (session_id, branch_id)
 );
 ```
 
-This table atomically reserves branch IDs, including branches whose copied prefix is empty. Reservation rows are retained both when a branch is deleted and when the session is cleared, so stale session instances cannot merge history into a later branch that reused the same ID.
+This table atomically reserves branch IDs, even when a new branch starts with no messages. The SDK keeps branch IDs reserved after you delete a branch or clear the session. This prevents a stale session instance from writing to a new branch with the same ID.
+
+`list_branches()` uses `active_since` as the branch creation time. A branch with no messages appears in the list only when `is_empty` is `1` and `clear_generation` matches the session's current generation.
+
+### session_clear_generations table
+
+```sql
+CREATE TABLE session_clear_generations (
+    session_id TEXT PRIMARY KEY,
+    generation INTEGER NOT NULL DEFAULT 0
+);
+```
+
+`clear_session()` increments `generation` for the session. Other instances of the same session use this counter to detect when the session has been cleared and reset a stale branch selection to `main`.
 
 ### turn_usage table
 

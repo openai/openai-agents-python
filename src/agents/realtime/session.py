@@ -2344,18 +2344,20 @@ class RealtimeSession(RealtimeModelListener):
             return
 
         if isinstance(exception, _PendingToolOutputSendError):
+            guidance = "Check what ran and whether the result arrived before starting over."
             if _debug.DONT_LOG_TOOL_DATA:
-                logger.warning("Realtime tool output send failed; cached output will be retried")
+                logger.warning("Realtime tool output delivery unconfirmed. %s", guidance)
             else:
                 logger.warning(
-                    "Realtime tool output send failed for call %s; cached output will be retried",
+                    "Realtime tool output delivery unconfirmed for call %s. %s",
                     exception.call_id,
+                    guidance,
                     exc_info=exception,
                 )
             self._put_event_nowait(
                 RealtimeError(
                     info=self._event_info,
-                    error={"message": "Tool output send failed; cached output will be retried"},
+                    error={"message": f"Could not confirm tool output delivery. {guidance}"},
                 )
             )
             return

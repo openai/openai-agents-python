@@ -538,8 +538,9 @@ def _dedupe_processed_response_invocations(
                 return False
             if binding_status is not None and binding_status[2] and not binding_status[1]:
                 raise ModelBehaviorError(
-                    "A tool call already executed, but its output was not committed. "
-                    "Start a new run instead of retrying the invocation."
+                    "A tool call may have already executed, but its output was not committed. "
+                    "Do not retry this invocation. "
+                    "Check which actions took effect before starting a new run."
                 )
         return True
 

@@ -57,7 +57,8 @@ from ...memory.sqlite_session import _await_mutation
 _redis_connection_api: Any = redis_connection
 
 # EVAL reads from the primary even when a cluster routes ordinary reads to replicas.
-_POP_IF_UNCHANGED = """
+# Send Lua as bytes so the client encoding cannot add a byte order mark.
+_POP_IF_UNCHANGED = b"""
 local tail = redis.call('LINDEX', KEYS[1], -1)
 if #ARGV == 0 then return tail end
 if tail == ARGV[1] then
@@ -458,6 +459,12 @@ class RedisSession(SessionABC):
         """Serialize an item to JSON string. Can be overridden by subclasses."""
         return json.dumps(item, separators=(",", ":"))
 
+    def _decode_message(self, message: bytes | str) -> str:
+        # Redis encodes writes with the client codec even when reads return bytes.
+        if isinstance(message, bytes):
+            return cast(str, self._redis.get_encoder().decode(message, force=True))
+        return message
+
     async def _deserialize_item(self, item: str) -> TResponseInputItem:
         """Deserialize a JSON string to an item. Can be overridden by subclasses."""
         return json.loads(item)  # type: ignore[no-any-return]  # json.loads returns Any but we know the structure
@@ -678,12 +685,7 @@ class RedisSession(SessionABC):
             items: list[TResponseInputItem] = []
             for raw_msg in raw_messages:
                 try:
-                    # Handle both bytes (default) and str (decode_responses=True) Redis clients
-                    if isinstance(raw_msg, bytes):
-                        msg_str = raw_msg.decode("utf-8")
-                    else:
-                        msg_str = raw_msg  # Already a string
-                    item = await self._deserialize_item(msg_str)
+                    item = await self._deserialize_item(self._decode_message(raw_msg))
                     if item is not None:
                         items.append(item)
                 except (json.JSONDecodeError, UnicodeDecodeError):
@@ -780,7 +782,9 @@ class RedisSession(SessionABC):
         """Remove only the exact tail that was decoded outside the connection lease."""
         if self._pop_requires_script():
             removed = await _await_mutation(
-                self._redis.eval(_POP_IF_UNCHANGED, 1, self._messages_key, expected)
+                self._redis.execute_command(
+                    "EVAL", _POP_IF_UNCHANGED, 1, self._messages_key, expected
+                )
             )
             return bool(removed)
 
@@ -801,12 +805,11 @@ class RedisSession(SessionABC):
     ) -> TResponseInputItem | None:
         """Claim one item while the caller retains the session lock."""
         while True:
-            use_watch = validate is not None and not self._pop_requires_script()
             if validate is None:
                 raw_msg = cast("bytes | str | None", await self._redis.rpop(self._messages_key))
             else:
                 # Settle the read and connection release before propagating cancellation.
-                if not use_watch:
+                if self._pop_requires_script():
                     read = self._redis.execute_command(
                         "EVAL", _POP_IF_UNCHANGED, 1, self._messages_key, NEVER_DECODE=True
                     )
@@ -819,10 +822,7 @@ class RedisSession(SessionABC):
                 return None
 
             try:
-                # Decode the watched row like a normal read but compare the original bytes.
-                message = self._redis.get_encoder().decode(raw_msg) if use_watch else raw_msg
-                msg_str = message.decode("utf-8") if isinstance(message, bytes) else message
-                item = await self._deserialize_item(msg_str)
+                item = await self._deserialize_item(self._decode_message(raw_msg))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 # Discard a corrupt record only if it still occupies the tail.
                 if validate is not None:
