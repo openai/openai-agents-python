@@ -69,8 +69,9 @@ from .run_error_handlers import RunErrorHandlers
 from .run_internal._asyncio_progress import wait_for_owned_tasks
 from .run_internal.agent_bindings import bind_public_agent
 from .run_internal.agent_runner_helpers import (
+    _RunSpanCleanup,
+    _UsageSpan,
     append_model_response_if_new,
-    attach_usage_to_span,
     build_interruption_result,
     build_resumed_stream_debug_extra,
     ensure_context_wrapper,
@@ -224,7 +225,7 @@ from .tracing import (
 )
 from .tracing.config import include_task_and_turn_spans
 from .tracing.context import TraceCtxManager, create_trace_for_run
-from .tracing.provider import _reset_runner_agent_span, _start_runner_agent_span
+from .tracing.provider import _start_runner_agent_span
 from .tracing.span_data import AgentSpanData, TaskSpanData
 from .util import _error_tracing
 from .util._asyncio_tasks import _consume_future_exception
@@ -1001,7 +1002,9 @@ class AgentRunner:
             )
             if current_task_span is not None:
                 current_task_span.start(mark_as_current=True)
-            task_usage_delta = start_span_usage(context_wrapper.usage)
+            task_scope = _UsageSpan(
+                current_task_span, context_wrapper, start_span_usage(context_wrapper.usage)
+            )
             resume = None
             if is_resumed_state and (owner := _current_owner()) is not None:
                 resume = owner.resume = _ResumeProgress(run_state)
@@ -1211,13 +1214,8 @@ class AgentRunner:
 
                 if not sandbox_runtime.enabled:
                     await save_initial_input()
-            except BaseException:
-                if current_task_span is not None:
-                    attach_usage_to_span(
-                        current_task_span,
-                        task_usage_delta(context_wrapper.usage),
-                    )
-                    current_task_span.finish(reset_current=True)
+            except BaseException as error:
+                task_scope.finish(type(error))
                 raise
 
             async def _prepare_next_input(*, after_answer: bool = True) -> _PreparedTurn | None:
@@ -1990,124 +1988,28 @@ class AgentRunner:
                         if use_task_and_turn_spans
                         else None
                     )
-                    if current_turn_span is not None:
-                        current_turn_span.start(mark_as_current=True)
-                    partial_tool_results: list[SingleStepResult] = []
-                    tool_error_selected = False
+                    with _UsageSpan(current_turn_span, context_wrapper, turn_usage_delta):
+                        partial_tool_results: list[SingleStepResult] = []
+                        tool_error_selected = False
 
-                    def on_tool_error_selected() -> None:
-                        nonlocal tool_error_selected
-                        tool_error_selected = True
+                        def on_tool_error_selected() -> None:
+                            nonlocal tool_error_selected
+                            tool_error_selected = True
 
-                    try:
-                        if current_turn <= 1:
-                            try:
-                                if sequential_guardrails:
-                                    await run_input_guardrails(
-                                        starting_agent,
-                                        sequential_guardrails,
-                                        prepare_initial_guardrail_input(
-                                            original_input, run_config, streamed=False
-                                        ),
-                                        context_wrapper,
-                                        input_guardrail_results,
-                                    )
-                            except InputGuardrailTripwireTriggered:
-                                session_input_items_for_persistence = (
-                                    await persist_session_items_for_guardrail_trip(
-                                        session,
-                                        server_conversation_tracker,
-                                        session_input_items_for_persistence,
-                                        original_user_input,
-                                        run_state,
-                                        store=store_setting,
-                                        wrapper=context_wrapper,
-                                    )
-                                )
-                                raise
-
-                            model_task = _create_callback_task(
-                                preserve_tool_task_cancellation(
-                                    run_single_turn(
-                                        bindings=current_bindings,
-                                        original_input=original_input,
-                                        generated_items=generated_items,
-                                        pending_server_items=pending_server_items,
-                                        steer=steer,
-                                        prepared_turn=prepared_turn,
-                                        hooks=hooks,
-                                        context_wrapper=context_wrapper,
-                                        run_config=run_config,
-                                        should_run_agent_start_hooks=should_run_agent_start_hooks,
-                                        check_input=check_input,
-                                        tool_use_tracker=tool_use_tracker,
-                                        server_conversation_tracker=server_conversation_tracker,
-                                        session=session,
-                                        session_items_to_rewind=(
-                                            last_saved_input_snapshot_for_rewind
-                                            if not is_resumed_state and session_persistence_enabled
-                                            else None
-                                        ),
-                                        reasoning_item_id_policy=resolved_reasoning_item_id_policy,
-                                        prompt_cache_key_resolver=prompt_cache_key_resolver,
-                                        error_handlers=error_handlers,
-                                        agent_span=current_span,
-                                        on_response_accepted=_commit_server_response,
-                                        on_model_dispatch=_commit_model_turn,
-                                        on_response_hooks_started=_mark_response_hooks_started,
-                                        run_state=run_state,
-                                        on_tool_execution_error=partial_tool_results.append,
-                                        on_tool_error_selected=on_tool_error_selected,
-                                    )
-                                )
-                            )
-
-                            if parallel_guardrails:
-                                guardrail_task = _create_callback_task(
-                                    run_input_guardrails(
-                                        starting_agent,
-                                        parallel_guardrails,
-                                        prepare_initial_guardrail_input(
-                                            original_input, run_config, streamed=False
-                                        ),
-                                        context_wrapper,
-                                        input_guardrail_results,
-                                    )
-                                )
-                                track_input_guardrail_task(guardrail_task)
-                                guardrail_model_future = asyncio.gather(guardrail_task, model_task)
-                                guardrail_model_future.add_done_callback(_consume_future_exception)
-                                parent_cancelled = False
+                        try:
+                            if current_turn <= 1:
                                 try:
-                                    try:
-                                        # Waiting on the future separates cancellation of this
-                                        # runner from a cancelled child reported by result().
-                                        await asyncio.wait((guardrail_model_future,))
-                                    except asyncio.CancelledError:
-                                        parent_cancelled = True
-                                        raise
-                                    _, turn_result = guardrail_model_future.result()
+                                    if sequential_guardrails:
+                                        await run_input_guardrails(
+                                            starting_agent,
+                                            sequential_guardrails,
+                                            prepare_initial_guardrail_input(
+                                                original_input, run_config, streamed=False
+                                            ),
+                                            context_wrapper,
+                                            input_guardrail_results,
+                                        )
                                 except InputGuardrailTripwireTriggered:
-                                    # A nested run can trip while this run's checks are pending.
-                                    if not guardrail_task.done() and not input_guardrails_triggered(
-                                        _attempt_input_guardrail_results()
-                                    ):
-                                        await _cancel_and_drain_turn_tasks(guardrail_task)
-                                        raise
-
-                                    # A stop can skip teardown if gathering a done task yields.
-                                    if not guardrail_task.done() or not _in_run_scope():
-                                        await asyncio.gather(guardrail_task, return_exceptions=True)
-                                    if tool_error_selected:
-                                        # Finish the selected tool failure's bounded cleanup.
-                                        # A late verdict still rejects admission, but cannot
-                                        # replace the error that initiated teardown.
-                                        try:
-                                            await model_task
-                                        finally:
-                                            await _cancel_and_drain_turn_tasks(model_task)
-                                    if should_cancel_parallel_model_task_on_input_guardrail_trip():
-                                        await _cancel_and_drain_turn_tasks(model_task)
                                     session_input_items_for_persistence = (
                                         await persist_session_items_for_guardrail_trip(
                                             session,
@@ -2120,143 +2022,252 @@ class AgentRunner:
                                         )
                                     )
                                     raise
-                                except BaseException as error:
-                                    try:
-                                        if tool_error_selected and not parent_cancelled:
-                                            # Finish the selected failure's cleanup first so
-                                            # publication has collected any completed outputs.
-                                            # Admission matters only when there is history to keep.
-                                            await asyncio.wait((model_task,))
-                                            if partial_tool_results:
-                                                await asyncio.wait((guardrail_task,))
-                                            await model_task
-                                        if partial_tool_results and (
-                                            not isinstance(error, asyncio.CancelledError)
-                                            or _is_tool_local_cancellation(error)
-                                        ):
-                                            # Settle admission without replacing the selected tool
-                                            # error. Only successful verdicts admit partial history.
-                                            await asyncio.wait((guardrail_task,))
-                                    finally:
-                                        # Parent cancellation still cancels and drains both tasks.
-                                        await _cancel_and_drain_turn_tasks(
-                                            guardrail_task, model_task
+
+                                model_task = _create_callback_task(
+                                    preserve_tool_task_cancellation(
+                                        run_single_turn(
+                                            bindings=current_bindings,
+                                            original_input=original_input,
+                                            generated_items=generated_items,
+                                            pending_server_items=pending_server_items,
+                                            steer=steer,
+                                            prepared_turn=prepared_turn,
+                                            hooks=hooks,
+                                            context_wrapper=context_wrapper,
+                                            run_config=run_config,
+                                            should_run_agent_start_hooks=should_run_agent_start_hooks,
+                                            check_input=check_input,
+                                            tool_use_tracker=tool_use_tracker,
+                                            server_conversation_tracker=server_conversation_tracker,
+                                            session=session,
+                                            session_items_to_rewind=(
+                                                last_saved_input_snapshot_for_rewind
+                                                if not is_resumed_state
+                                                and session_persistence_enabled
+                                                else None
+                                            ),
+                                            reasoning_item_id_policy=resolved_reasoning_item_id_policy,
+                                            prompt_cache_key_resolver=prompt_cache_key_resolver,
+                                            error_handlers=error_handlers,
+                                            agent_span=current_span,
+                                            on_response_accepted=_commit_server_response,
+                                            on_model_dispatch=_commit_model_turn,
+                                            on_response_hooks_started=_mark_response_hooks_started,
+                                            run_state=run_state,
+                                            on_tool_execution_error=partial_tool_results.append,
+                                            on_tool_error_selected=on_tool_error_selected,
                                         )
-                                    raise
-                            else:
-                                if _in_run_scope():
-                                    # Route the stop through the callback's release policy.
+                                    )
+                                )
+
+                                if parallel_guardrails:
+                                    guardrail_task = _create_callback_task(
+                                        run_input_guardrails(
+                                            starting_agent,
+                                            parallel_guardrails,
+                                            prepare_initial_guardrail_input(
+                                                original_input, run_config, streamed=False
+                                            ),
+                                            context_wrapper,
+                                            input_guardrail_results,
+                                        )
+                                    )
+                                    track_input_guardrail_task(guardrail_task)
+                                    guardrail_model_future = asyncio.gather(
+                                        guardrail_task, model_task
+                                    )
+                                    guardrail_model_future.add_done_callback(
+                                        _consume_future_exception
+                                    )
+                                    cancel_on_trip = (
+                                        should_cancel_parallel_model_task_on_input_guardrail_trip
+                                    )
+                                    parent_cancelled = False
                                     try:
-                                        await wait_for_owned_tasks((model_task,))
-                                    except asyncio.CancelledError:
-                                        await _cancel_and_drain_turn_tasks(model_task)
+                                        try:
+                                            # Waiting on the future separates cancellation of this
+                                            # runner from a cancelled child reported by result().
+                                            await asyncio.wait((guardrail_model_future,))
+                                        except asyncio.CancelledError:
+                                            parent_cancelled = True
+                                            raise
+                                        _, turn_result = guardrail_model_future.result()
+                                    except InputGuardrailTripwireTriggered:
+                                        # A nested run can trip while this run's checks are pending.
+                                        if (
+                                            not guardrail_task.done()
+                                            and not input_guardrails_triggered(
+                                                _attempt_input_guardrail_results()
+                                            )
+                                        ):
+                                            await _cancel_and_drain_turn_tasks(guardrail_task)
+                                            raise
+
+                                        # A stop can skip teardown if gathering a done task yields.
+                                        if not guardrail_task.done() or not _in_run_scope():
+                                            await asyncio.gather(
+                                                guardrail_task, return_exceptions=True
+                                            )
+                                        if tool_error_selected:
+                                            # Finish the selected tool failure's bounded cleanup.
+                                            # A late verdict still rejects admission, but cannot
+                                            # replace the error that initiated teardown.
+                                            try:
+                                                await model_task
+                                            finally:
+                                                await _cancel_and_drain_turn_tasks(model_task)
+                                        if cancel_on_trip():
+                                            await _cancel_and_drain_turn_tasks(model_task)
+                                        session_input_items_for_persistence = (
+                                            await persist_session_items_for_guardrail_trip(
+                                                session,
+                                                server_conversation_tracker,
+                                                session_input_items_for_persistence,
+                                                original_user_input,
+                                                run_state,
+                                                store=store_setting,
+                                                wrapper=context_wrapper,
+                                            )
+                                        )
                                         raise
-                                turn_result = await model_task
-                        else:
-                            turn_result = await run_single_turn(
-                                bindings=current_bindings,
-                                original_input=original_input,
-                                generated_items=generated_items,
-                                pending_server_items=pending_server_items,
-                                steer=steer,
-                                prepared_turn=prepared_turn,
-                                hooks=hooks,
-                                context_wrapper=context_wrapper,
-                                run_config=run_config,
-                                should_run_agent_start_hooks=should_run_agent_start_hooks,
-                                check_input=check_input,
-                                tool_use_tracker=tool_use_tracker,
-                                server_conversation_tracker=server_conversation_tracker,
-                                session=session,
-                                session_items_to_rewind=(
-                                    last_saved_input_snapshot_for_rewind
-                                    if not is_resumed_state and session_persistence_enabled
-                                    else None
-                                ),
-                                reasoning_item_id_policy=resolved_reasoning_item_id_policy,
-                                prompt_cache_key_resolver=prompt_cache_key_resolver,
-                                error_handlers=error_handlers,
-                                agent_span=current_span,
-                                on_response_accepted=_commit_server_response,
-                                on_model_dispatch=_commit_model_turn,
-                                on_response_hooks_started=_mark_response_hooks_started,
-                                run_state=run_state,
-                                on_tool_execution_error=partial_tool_results.append,
-                            )
-                    except (Exception, asyncio.CancelledError) as error:
-                        if isinstance(
-                            error, asyncio.CancelledError
-                        ) and not _is_tool_local_cancellation(error):
-                            record_cancelled_steer(run_state, steer, current_turn, dispatched_turn)
+                                    except BaseException as error:
+                                        try:
+                                            if tool_error_selected and not parent_cancelled:
+                                                # Finish the selected failure's cleanup first so
+                                                # publication has collected any completed outputs.
+                                                # Only saved history needs admission.
+                                                await asyncio.wait((model_task,))
+                                                if partial_tool_results:
+                                                    await asyncio.wait((guardrail_task,))
+                                                await model_task
+                                            if partial_tool_results and (
+                                                not isinstance(error, asyncio.CancelledError)
+                                                or _is_tool_local_cancellation(error)
+                                            ):
+                                                # Keep the selected tool error. Only a successful
+                                                # verdict admits partial history.
+                                                await asyncio.wait((guardrail_task,))
+                                        finally:
+                                            # A cancelled parent still drains both tasks.
+                                            await _cancel_and_drain_turn_tasks(
+                                                guardrail_task, model_task
+                                            )
+                                        raise
+                                else:
+                                    if _in_run_scope():
+                                        # Route the stop through the callback's release policy.
+                                        try:
+                                            await wait_for_owned_tasks((model_task,))
+                                        except asyncio.CancelledError:
+                                            await _cancel_and_drain_turn_tasks(model_task)
+                                            raise
+                                    turn_result = await model_task
+                            else:
+                                turn_result = await run_single_turn(
+                                    bindings=current_bindings,
+                                    original_input=original_input,
+                                    generated_items=generated_items,
+                                    pending_server_items=pending_server_items,
+                                    steer=steer,
+                                    prepared_turn=prepared_turn,
+                                    hooks=hooks,
+                                    context_wrapper=context_wrapper,
+                                    run_config=run_config,
+                                    should_run_agent_start_hooks=should_run_agent_start_hooks,
+                                    check_input=check_input,
+                                    tool_use_tracker=tool_use_tracker,
+                                    server_conversation_tracker=server_conversation_tracker,
+                                    session=session,
+                                    session_items_to_rewind=(
+                                        last_saved_input_snapshot_for_rewind
+                                        if not is_resumed_state and session_persistence_enabled
+                                        else None
+                                    ),
+                                    reasoning_item_id_policy=resolved_reasoning_item_id_policy,
+                                    prompt_cache_key_resolver=prompt_cache_key_resolver,
+                                    error_handlers=error_handlers,
+                                    agent_span=current_span,
+                                    on_response_accepted=_commit_server_response,
+                                    on_model_dispatch=_commit_model_turn,
+                                    on_response_hooks_started=_mark_response_hooks_started,
+                                    run_state=run_state,
+                                    on_tool_execution_error=partial_tool_results.append,
+                                )
+                        except (Exception, asyncio.CancelledError) as error:
+                            if isinstance(
+                                error, asyncio.CancelledError
+                            ) and not _is_tool_local_cancellation(error):
+                                record_cancelled_steer(
+                                    run_state, steer, current_turn, dispatched_turn
+                                )
+                                raise
+                            if (
+                                partial_tool_results
+                                and len(_attempt_input_guardrail_results())
+                                >= len(all_input_guardrails)
+                                and not input_guardrails_triggered(
+                                    _attempt_input_guardrail_results()
+                                )
+                            ):
+                                partial_result = partial_tool_results[0]
+                                if resume is not None:
+                                    resume.record_partial_history(partial_result.new_step_items)
+                                generated_items.extend(partial_result.new_step_items)
+                                session_items.extend(partial_result.new_step_items)
+                                model_responses.append(partial_result.model_response)
+                                tool_input_guardrail_results.extend(
+                                    partial_result.tool_input_guardrail_results
+                                )
+                                tool_output_guardrail_results.extend(
+                                    partial_result.tool_output_guardrail_results
+                                )
+                                if run_state is not None:
+                                    _synchronize_accepted_run_state(
+                                        run_state,
+                                        generated_items=generated_items,
+                                        session_items=session_items,
+                                        model_responses=model_responses,
+                                        tool_input_guardrail_results=tool_input_guardrail_results,
+                                        tool_output_guardrail_results=tool_output_guardrail_results,
+                                        current_turn=current_turn,
+                                    )
+                                    run_state._current_step = NextStepRunAgain()
+                                    run_state.set_tool_use_tracker_snapshot(
+                                        _tool_use_tracker_snapshot()
+                                    )
+                                try:
+                                    if session_persistence_enabled:
+                                        await save_result_to_session(
+                                            session,
+                                            [],
+                                            partial_result.new_step_items,
+                                            run_state,
+                                            response_id=partial_result.model_response.response_id,
+                                            store=store_setting,
+                                            wrapper=context_wrapper,
+                                            resumed_write_state=run_state,
+                                        )
+                                except Exception:
+                                    logger.warning(
+                                        "Failed to save completed tools after a tool error"
+                                    )
+                            if isinstance(error, _ToolTaskCancellation):
+                                # Re-raising here replaces the cancellation's original context.
+                                if _in_run_scope():
+                                    _reraise_redacted_task_cancellation(error.error)
+                                raise error.error from None
                             raise
-                        if (
-                            partial_tool_results
-                            and len(_attempt_input_guardrail_results()) >= len(all_input_guardrails)
-                            and not input_guardrails_triggered(_attempt_input_guardrail_results())
-                        ):
-                            partial_result = partial_tool_results[0]
-                            if resume is not None:
-                                resume.record_partial_history(partial_result.new_step_items)
-                            generated_items.extend(partial_result.new_step_items)
-                            session_items.extend(partial_result.new_step_items)
-                            model_responses.append(partial_result.model_response)
-                            tool_input_guardrail_results.extend(
-                                partial_result.tool_input_guardrail_results
-                            )
-                            tool_output_guardrail_results.extend(
-                                partial_result.tool_output_guardrail_results
-                            )
-                            if run_state is not None:
-                                _synchronize_accepted_run_state(
-                                    run_state,
+                        finally:
+                            if (
+                                pending_input_admission_items
+                                and server_conversation_tracker is not None
+                            ):
+                                discard_unaccepted_input(
+                                    tracker=server_conversation_tracker,
+                                    admission_items=pending_input_admission_items,
                                     generated_items=generated_items,
                                     session_items=session_items,
-                                    model_responses=model_responses,
-                                    tool_input_guardrail_results=tool_input_guardrail_results,
-                                    tool_output_guardrail_results=tool_output_guardrail_results,
-                                    current_turn=current_turn,
                                 )
-                                run_state._current_step = NextStepRunAgain()
-                                run_state.set_tool_use_tracker_snapshot(
-                                    _tool_use_tracker_snapshot()
-                                )
-                            try:
-                                if session_persistence_enabled:
-                                    await save_result_to_session(
-                                        session,
-                                        [],
-                                        partial_result.new_step_items,
-                                        run_state,
-                                        response_id=partial_result.model_response.response_id,
-                                        store=store_setting,
-                                        wrapper=context_wrapper,
-                                        resumed_write_state=run_state,
-                                    )
-                            except Exception:
-                                logger.warning("Failed to save completed tools after a tool error")
-                        if isinstance(error, _ToolTaskCancellation):
-                            # Raising the cancellation here replaces its original exception context.
-                            if _in_run_scope():
-                                _reraise_redacted_task_cancellation(error.error)
-                            raise error.error from None
-                        raise
-                    finally:
-                        if (
-                            pending_input_admission_items
-                            and server_conversation_tracker is not None
-                        ):
-                            discard_unaccepted_input(
-                                tracker=server_conversation_tracker,
-                                admission_items=pending_input_admission_items,
-                                generated_items=generated_items,
-                                session_items=session_items,
-                            )
-                        if current_turn_span is not None:
-                            attach_usage_to_span(
-                                current_turn_span,
-                                turn_usage_delta(context_wrapper.usage),
-                            )
-                            current_turn_span.finish(reset_current=True)
 
                     # Start hooks should only run on the first turn unless reset by a handoff.
                     last_saved_input_snapshot_for_rewind = None
@@ -2803,7 +2814,18 @@ class AgentRunner:
                         )
                 raise
             finally:
-                with _preserve_run_failure(run_exception is not None):
+                with (
+                    # Keep the primary failure if an existing end hook cancels.
+                    _preserve_run_failure(run_exception is not None),
+                    _RunSpanCleanup(
+                        agent_span=current_span,
+                        agent_token=runner_span_token,
+                        task=task_scope,
+                        error_type=type(run_exception) if run_exception is not None else None,
+                    ),
+                    # Select the same failure before the new callbacks observe it.
+                    _preserve_run_failure(run_exception is not None),
+                ):
                     try:
                         await _join_owned_work(completed_result, state=run_state)
                         await _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
@@ -2863,16 +2885,6 @@ class AgentRunner:
                                 log_tool_action_warning(
                                     logger, "Failed to dispose computers after run", error
                                 )
-                            finally:
-                                _reset_runner_agent_span(runner_span_token)
-                                if current_span is not None:
-                                    current_span.finish(reset_current=True)
-                                if current_task_span is not None:
-                                    attach_usage_to_span(
-                                        current_task_span,
-                                        task_usage_delta(context_wrapper.usage),
-                                    )
-                                    current_task_span.finish(reset_current=True)
 
     def run_sync(
         self,

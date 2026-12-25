@@ -13,6 +13,7 @@ from ..logger import (
     logger,
 )
 from ..tracing import Span, SpeechGroupSpanData, speech_group_span, speech_span
+from ..tracing.spans import _report_span_exception
 from ..tracing.util import time_iso
 from ..util._error_tracing import get_trace_error
 from .events import (
@@ -119,6 +120,7 @@ class StreamedAudioResult:
         self._terminal_event_enqueued = False
         self._stored_exception: BaseException | None = None
         self._tracing_span: Span[SpeechGroupSpanData] | None = None
+        self._turn_error_type: type[BaseException] | None = None
 
     async def _start_turn(self):
         if self._started_processing_turn:
@@ -146,14 +148,24 @@ class StreamedAudioResult:
     async def _add_error(self, error: Exception):
         await self._queue.put(VoiceStreamEventError(error))
 
-    def _finish_failed_turn(self) -> None:
-        # Stream cleanup cancels and joins any outstanding segments before finishing their group.
-        if self._tracing_span is not None and all(task.done() for task in self._tasks):
+    def _finish_failed_turn(self, error_type: type[BaseException]) -> None:
+        if self._tracing_span is not None:
+            if any(not task.done() for task in self._tasks):
+                # Keep the producer failure while stream cleanup cancels and joins siblings.
+                self._turn_error_type = error_type
+                return
             try:
-                self._finish_turn()
+                self._finish_turn(error_type)
             except (Exception, asyncio.CancelledError):
                 # A synchronous observer failure must not replace the producer error or be retried.
                 self._tracing_span = None
+
+    def _record_segment_cancellation(
+        self, group: Span[SpeechGroupSpanData] | None, error_type: type[asyncio.CancelledError]
+    ) -> None:
+        # A later segment can deliver turn_ended before _cancel runs.
+        if group is not None and group is self._tracing_span and self._turn_error_type is None:
+            self._turn_error_type = error_type
 
     def _enqueue_audio_segment(self, local_queue: asyncio.Queue[VoiceStreamEvent | None]) -> None:
         self._ordered_tasks.append(local_queue)
@@ -165,12 +177,15 @@ class StreamedAudioResult:
             await gate.acquire()
         local_queue: asyncio.Queue[VoiceStreamEvent | None] = asyncio.Queue()
         self._enqueue_audio_segment(local_queue)
+        group = self._tracing_span
         task = asyncio.create_task(self._stream_audio(text, local_queue, finish_turn))
         self._tasks.append(task)
 
         # A task cancelled before its coroutine starts cannot run _stream_audio's body. Complete
         # its queue from the done callback so the ordered dispatcher can always advance.
         def release_queue(completed: asyncio.Task[Any]) -> None:
+            if completed.cancelled():
+                self._record_segment_cancellation(group, asyncio.CancelledError)
             local_queue.put_nowait(None)
             if gate is not None:
                 gate.finished(completed)
@@ -218,6 +233,7 @@ class StreamedAudioResult:
         local_queue: asyncio.Queue[VoiceStreamEvent | None],
         finish_turn: bool = False,
     ):
+        group = self._tracing_span
         with speech_span(
             model=self.tts_model.model_name,
             input=text if self._voice_pipeline_config.trace_include_sensitive_data else "",
@@ -231,7 +247,7 @@ class StreamedAudioResult:
                 "speed": self.tts_settings.speed,
             },
             output_format="pcm",
-            parent=self._tracing_span,
+            parent=group,
         ) as tts_span:
             try:
                 first_byte_received = False
@@ -283,6 +299,7 @@ class StreamedAudioResult:
                 if self._synthesis_gate is not None and self._synthesis_gate.error is None:
                     self._synthesis_gate.error = e
                 if isinstance(e, asyncio.CancelledError):
+                    self._record_segment_cancellation(group, type(e))
                     raise
                 tts_span.set_error(
                     {
@@ -350,15 +367,19 @@ class StreamedAudioResult:
                 turn_closed.cancel()
                 await asyncio.gather(turn_closed, return_exceptions=True)
 
-    def _finish_turn(self):
+    def _finish_turn(self, error_type: type[BaseException] | None = None) -> None:
         if self._tracing_span is not None:
             if self._voice_pipeline_config.trace_include_sensitive_data:
                 self._tracing_span.span_data.input = self._turn_text_buffer
             else:
                 self._tracing_span.span_data.input = ""
 
+            if error_type is None:
+                error_type = self._turn_error_type
+            _report_span_exception(self._tracing_span, error_type)
             self._tracing_span.finish()
             self._tracing_span = None
+        self._turn_error_type = None
         self._turn_text_buffer = ""
         self._started_processing_turn = False
 
@@ -401,7 +422,7 @@ class StreamedAudioResult:
                 await self._await_cleanup(asyncio.gather(dispatcher, return_exceptions=True))
         finally:
             # The producer still owns the enclosing trace while cancellation cleanup runs.
-            self._finish_turn()
+            self._finish_turn(type(reason))
 
     async def _await_cleanup(self, awaitable: Awaitable[Any]) -> None:
         """Wait for one cleanup future through repeated cancellation."""
@@ -465,7 +486,9 @@ class StreamedAudioResult:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            self._finish_turn()
+            # An interrupted group can outlive its producer until sibling synthesis stops.
+            error = self._stored_exception
+            self._finish_turn(type(error) if error is not None else None)
 
     def _check_errors(self):
         if self._synthesis_gate is not None and self._synthesis_gate.error is not None:

@@ -111,10 +111,10 @@ from ..tracing.config import include_task_and_turn_spans
 from ..tracing.model_tracing import get_model_tracing_impl
 from ..tracing.provider import (
     _notify_model_call_start,
-    _reset_runner_agent_span,
     _start_runner_agent_span,
 )
 from ..tracing.span_data import AgentSpanData, TaskSpanData
+from ..tracing.traces import _report_trace_exception
 from ..usage import (
     Usage,
     _extract_raw_usage_snapshot,
@@ -125,8 +125,9 @@ from ..util import _coro, _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
 from .agent_bindings import AgentBindings, bind_public_agent
 from .agent_runner_helpers import (
+    _RunSpanCleanup,
+    _UsageSpan,
     apply_resumed_conversation_settings,
-    attach_usage_to_span,
     hydrate_server_conversation_tracker,
     record_accepted_turn,
     record_cancelled_steer,
@@ -1398,7 +1399,9 @@ async def start_streaming(
     )
     if current_task_span is not None:
         current_task_span.start(mark_as_current=True)
-    task_usage_delta = start_span_usage(context_wrapper.usage)
+    task_scope = _UsageSpan(
+        current_task_span, context_wrapper, start_span_usage(context_wrapper.usage)
+    )
 
     try:
         resolved_reasoning_item_id_policy: ReasoningItemIdPolicy | None = (
@@ -1728,14 +1731,10 @@ async def start_streaming(
                 wrapper=streamed_result.context_wrapper,
             )
             streamed_result._current_turn_persisted_item_count += saved_count
-    except BaseException:
-        if current_task_span is not None:
-            attach_usage_to_span(
-                current_task_span,
-                task_usage_delta(context_wrapper.usage),
-            )
-            current_task_span.finish(reset_current=True)
+    except BaseException as error:
+        task_scope.finish(type(error))
         if streamed_result.trace is not None:
+            _report_trace_exception(streamed_result.trace, type(error))
             streamed_result.trace.finish(reset_current=True)
         if not streamed_result.is_complete:
             streamed_result.is_complete = True
@@ -1772,6 +1771,7 @@ async def start_streaming(
     if is_resumed_state and run_state is not None and (owner := _current_owner()) is not None:
         owner.resume = _ResumeProgress(run_state)
     delivered = None
+    run_exception_type: type[BaseException] | None = None
     try:
         while True:
             await _begin_ordinary_turn(run_state)
@@ -2413,163 +2413,164 @@ async def start_streaming(
                     if use_task_and_turn_spans
                     else None
                 )
-                if current_turn_span is not None:
-                    current_turn_span.start(mark_as_current=True)
-                partial_tool_results: list[SingleStepResult] = []
-                try:
-                    if (
-                        session is not None
-                        and server_conversation_tracker is None
-                        and not streamed_result._stream_input_persisted
-                    ):
-                        streamed_result._original_input_for_persistence = (
-                            session_input_items_for_persistence
-                            if session_input_items_for_persistence is not None
-                            else []
-                        )
-                    turn_result = await run_single_turn_streamed(
-                        streamed_result,
-                        current_bindings,
-                        hooks,
-                        context_wrapper,
-                        run_config,
-                        should_run_agent_start_hooks,
-                        tool_use_tracker,
-                        server_conversation_tracker,
-                        pending_server_items=pending_server_items,
-                        steer=steer,
-                        prepared_turn=prepared_turn,
-                        session=session,
-                        reasoning_item_id_policy=resolved_reasoning_item_id_policy,
-                        prompt_cache_key_resolver=prompt_cache_key_resolver,
-                        error_handlers=error_handlers,
-                        agent_span=current_span,
-                        on_response_accepted=_commit_server_response,
-                        on_model_dispatch=_commit_model_turn,
-                        on_response_hooks_started=_mark_response_hooks_started,
-                        run_state=run_state,
-                        on_tool_execution_error=partial_tool_results.append,
-                    )
-                except _ModelSteered as change:
-                    if not change.dispatched:
-                        current_turn -= 1
-                        streamed_result.current_turn = current_turn
-                    if run_state is not None:
-                        run_state._current_turn = current_turn
-                    await _wait_for_streamed_input_checks(streamed_result)
-                    if server_conversation_tracker is not None:
-                        if not is_resumed_state and not streamed_result.raw_responses:
-                            server_conversation_tracker.remember_initial_steer()
-                        streamed_result._withheld_original = (
-                            server_conversation_tracker.withheld_original()
-                        )
-                    pending_server_items = None
-                    should_run_agent_start_hooks = False
-                    if run_state is not None:
-                        run_state._current_step = NextStepRunAgain()
-                    continue
-                except (Exception, asyncio.CancelledError) as tool_error:
-                    if isinstance(tool_error, asyncio.CancelledError):
-                        record_cancelled_steer(
-                            run_state, steer, current_turn, streamed_result.current_turn
-                        )
-                    if not partial_tool_results:
-                        raise
-                    input_task = streamed_result._input_guardrails_task
-                    if partial_tool_results and input_task is not None and not input_task.done():
-                        # The finalizer already waits for this verdict. Settle it before
-                        # publishing, without letting a late verdict replace the tool error.
-                        streamed_result._select_tool_error()
-                        try:
-                            await input_guardrail_tripwire_triggered_for_stream(
-                                streamed_result, ignore_cancelled=True
+                with _UsageSpan(current_turn_span, context_wrapper, turn_usage_delta):
+                    partial_tool_results: list[SingleStepResult] = []
+                    try:
+                        if (
+                            session is not None
+                            and server_conversation_tracker is None
+                            and not streamed_result._stream_input_persisted
+                        ):
+                            streamed_result._original_input_for_persistence = (
+                                session_input_items_for_persistence
+                                if session_input_items_for_persistence is not None
+                                else []
                             )
-                        except Exception:
-                            pass
-                    input_accepted = input_task is None or (
-                        input_task.done()
-                        and not input_task.cancelled()
-                        and input_task.exception() is None
-                    )
-                    if (
-                        partial_tool_results
-                        and input_accepted
-                        and streamed_result._triggered_input_guardrail_result is None
-                    ):
-                        partial_result = partial_tool_results[0]
-                        if resume is not None:
-                            resume.record_partial_history(partial_result.new_step_items)
-                        streamed_result._model_input_items.extend(partial_result.new_step_items)
-                        streamed_result.new_items.extend(partial_result.new_step_items)
-                        streamed_result.raw_responses.append(partial_result.model_response)
-                        _accumulate_tool_guardrail_results(
+                        turn_result = await run_single_turn_streamed(
                             streamed_result,
-                            partial_result,
-                            accepted_input_results=accepted_tool_input_guardrail_results,
-                            accepted_output_results=accepted_tool_output_guardrail_results,
-                        )
-                        streamed_result._tool_use_tracker_snapshot = serialize_tool_use_tracker(
+                            current_bindings,
+                            hooks,
+                            context_wrapper,
+                            run_config,
+                            should_run_agent_start_hooks,
                             tool_use_tracker,
-                            starting_agent=(
-                                run_state._starting_agent
-                                if run_state is not None and run_state._starting_agent is not None
-                                else starting_agent
-                            ),
+                            server_conversation_tracker,
+                            pending_server_items=pending_server_items,
+                            steer=steer,
+                            prepared_turn=prepared_turn,
+                            session=session,
+                            reasoning_item_id_policy=resolved_reasoning_item_id_policy,
+                            prompt_cache_key_resolver=prompt_cache_key_resolver,
+                            error_handlers=error_handlers,
+                            agent_span=current_span,
+                            on_response_accepted=_commit_server_response,
+                            on_model_dispatch=_commit_model_turn,
+                            on_response_hooks_started=_mark_response_hooks_started,
+                            run_state=run_state,
+                            on_tool_execution_error=partial_tool_results.append,
                         )
+                    except _ModelSteered as change:
+                        if not change.dispatched:
+                            current_turn -= 1
+                            streamed_result.current_turn = current_turn
                         if run_state is not None:
-                            _synchronize_accepted_run_state(
-                                run_state,
+                            run_state._current_turn = current_turn
+                        await _wait_for_streamed_input_checks(streamed_result)
+                        if server_conversation_tracker is not None:
+                            if not is_resumed_state and not streamed_result.raw_responses:
+                                server_conversation_tracker.remember_initial_steer()
+                            streamed_result._withheld_original = (
+                                server_conversation_tracker.withheld_original()
+                            )
+                        pending_server_items = None
+                        should_run_agent_start_hooks = False
+                        if run_state is not None:
+                            run_state._current_step = NextStepRunAgain()
+                        continue
+                    except (Exception, asyncio.CancelledError) as tool_error:
+                        if isinstance(tool_error, asyncio.CancelledError):
+                            record_cancelled_steer(
+                                run_state, steer, current_turn, streamed_result.current_turn
+                            )
+                        if not partial_tool_results:
+                            raise
+                        input_task = streamed_result._input_guardrails_task
+                        if (
+                            partial_tool_results
+                            and input_task is not None
+                            and not input_task.done()
+                        ):
+                            # The finalizer already waits for this verdict. Settle it before
+                            # publishing, without letting a late verdict replace the tool error.
+                            streamed_result._select_tool_error()
+                            try:
+                                await input_guardrail_tripwire_triggered_for_stream(
+                                    streamed_result, ignore_cancelled=True
+                                )
+                            except Exception:
+                                pass
+                        input_accepted = input_task is None or (
+                            input_task.done()
+                            and not input_task.cancelled()
+                            and input_task.exception() is None
+                        )
+                        if (
+                            partial_tool_results
+                            and input_accepted
+                            and streamed_result._triggered_input_guardrail_result is None
+                        ):
+                            partial_result = partial_tool_results[0]
+                            if resume is not None:
+                                resume.record_partial_history(partial_result.new_step_items)
+                            streamed_result._model_input_items.extend(partial_result.new_step_items)
+                            streamed_result.new_items.extend(partial_result.new_step_items)
+                            streamed_result.raw_responses.append(partial_result.model_response)
+                            _accumulate_tool_guardrail_results(
+                                streamed_result,
+                                partial_result,
+                                accepted_input_results=accepted_tool_input_guardrail_results,
+                                accepted_output_results=accepted_tool_output_guardrail_results,
+                            )
+                            streamed_result._tool_use_tracker_snapshot = serialize_tool_use_tracker(
+                                tool_use_tracker,
+                                starting_agent=(
+                                    run_state._starting_agent
+                                    if run_state is not None
+                                    and run_state._starting_agent is not None
+                                    else starting_agent
+                                ),
+                            )
+                            if run_state is not None:
+                                _synchronize_accepted_run_state(
+                                    run_state,
+                                    generated_items=streamed_result._model_input_items,
+                                    session_items=streamed_result.new_items,
+                                    model_responses=streamed_result.raw_responses,
+                                    tool_input_guardrail_results=(
+                                        streamed_result.tool_input_guardrail_results
+                                    ),
+                                    tool_output_guardrail_results=(
+                                        streamed_result.tool_output_guardrail_results
+                                    ),
+                                    current_turn=current_turn,
+                                )
+                                run_state._current_step = NextStepRunAgain()
+                                run_state.set_tool_use_tracker_snapshot(
+                                    streamed_result._tool_use_tracker_snapshot
+                                )
+                            stream_step_items_to_queue(
+                                [
+                                    item
+                                    for item in partial_result.new_step_items
+                                    if item.type == "tool_call_output_item"
+                                    # Model-provided outputs were already emitted before execution.
+                                    and _stream_event_item_occurrence_key(item) is None
+                                ],
+                                streamed_result._event_queue,
+                            )
+                            _mark_error_to_drain_stream_events(tool_error)
+                            try:
+                                await _save_stream_items_without_count(
+                                    partial_result.new_step_items,
+                                    partial_result.model_response.response_id,
+                                    current_agent.model_settings.resolve(
+                                        run_config.model_settings
+                                    ).store,
+                                )
+                            except Exception:
+                                logger.warning("Failed to save completed tools after a tool error")
+                        raise
+                    finally:
+                        if (
+                            pending_input_admission_items
+                            and server_conversation_tracker is not None
+                        ):
+                            discard_unaccepted_input(
+                                tracker=server_conversation_tracker,
+                                admission_items=pending_input_admission_items,
                                 generated_items=streamed_result._model_input_items,
                                 session_items=streamed_result.new_items,
-                                model_responses=streamed_result.raw_responses,
-                                tool_input_guardrail_results=(
-                                    streamed_result.tool_input_guardrail_results
-                                ),
-                                tool_output_guardrail_results=(
-                                    streamed_result.tool_output_guardrail_results
-                                ),
-                                current_turn=current_turn,
                             )
-                            run_state._current_step = NextStepRunAgain()
-                            run_state.set_tool_use_tracker_snapshot(
-                                streamed_result._tool_use_tracker_snapshot
-                            )
-                        stream_step_items_to_queue(
-                            [
-                                item
-                                for item in partial_result.new_step_items
-                                if item.type == "tool_call_output_item"
-                                # Model-provided outputs were already emitted before execution.
-                                and _stream_event_item_occurrence_key(item) is None
-                            ],
-                            streamed_result._event_queue,
-                        )
-                        _mark_error_to_drain_stream_events(tool_error)
-                        try:
-                            await _save_stream_items_without_count(
-                                partial_result.new_step_items,
-                                partial_result.model_response.response_id,
-                                current_agent.model_settings.resolve(
-                                    run_config.model_settings
-                                ).store,
-                            )
-                        except Exception:
-                            logger.warning("Failed to save completed tools after a tool error")
-                    raise
-                finally:
-                    if pending_input_admission_items and server_conversation_tracker is not None:
-                        discard_unaccepted_input(
-                            tracker=server_conversation_tracker,
-                            admission_items=pending_input_admission_items,
-                            generated_items=streamed_result._model_input_items,
-                            session_items=streamed_result.new_items,
-                        )
-                    if current_turn_span is not None:
-                        attach_usage_to_span(
-                            current_turn_span,
-                            turn_usage_delta(context_wrapper.usage),
-                        )
-                        current_turn_span.finish(reset_current=True)
                 logger.debug(
                     "Turn %s complete, next_step type=%s",
                     current_turn,
@@ -2842,6 +2843,7 @@ async def start_streaming(
         if _in_run_scope() and pending_checks is not None and not pending_checks.done():
             await asyncio.wait((pending_checks,))
     except AgentsException as exc:
+        run_exception_type = type(exc)
         streamed_result.is_complete = True
         streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
         if _is_error_data_redacted(exc):
@@ -2866,6 +2868,7 @@ async def start_streaming(
             )
         raise
     except Exception as e:
+        run_exception_type = type(e)
         if _is_error_data_redacted(e):
             _detach_data_redacted_error_traceback(e)
         else:
@@ -2878,6 +2881,7 @@ async def start_streaming(
         streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
         raise
     except BaseException as error:
+        run_exception_type = type(error)
         if _is_error_data_redacted(error):
             _detach_data_redacted_error_traceback(error)
         if _is_tool_local_cancellation(error) and streamed_result._tool_error_selected:
@@ -2892,59 +2896,57 @@ async def start_streaming(
             delivered = streamed_result
     finally:
         try:
-            await _join_owned_work(delivered, state=run_state)
-            await streamed_result._await_stream_release(
-                _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
-            )
-            _sync_conversation_tracking_from_tracker()
-            if streamed_result._input_guardrails_task:
+            with _RunSpanCleanup(
+                agent_span=current_span,
+                agent_token=runner_span_token,
+                task=task_scope,
+                error_type=run_exception_type,
+                stream=streamed_result,
+            ):
                 try:
-                    triggered = await input_guardrail_tripwire_triggered_for_stream(
-                        streamed_result, ignore_cancelled=True
+                    await _join_owned_work(delivered, state=run_state)
+                    await streamed_result._await_stream_release(
+                        _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
                     )
-                    if triggered:
-                        first_trigger = next(
-                            (
-                                result
-                                for result in streamed_result.input_guardrail_results
-                                if result.output.tripwire_triggered
-                            ),
-                            None,
+                    _sync_conversation_tracking_from_tracker()
+                    if streamed_result._input_guardrails_task:
+                        try:
+                            triggered = await input_guardrail_tripwire_triggered_for_stream(
+                                streamed_result, ignore_cancelled=True
+                            )
+                            if triggered:
+                                first_trigger = next(
+                                    (
+                                        result
+                                        for result in streamed_result.input_guardrail_results
+                                        if result.output.tripwire_triggered
+                                    ),
+                                    None,
+                                )
+                                if first_trigger is not None:
+                                    raise InputGuardrailTripwireTriggered(first_trigger)
+                        except Exception as e:
+                            log_model_and_tool_action_debug(
+                                logger,
+                                "Error finalizing streamed result",
+                                e,
+                                diagnostic_extra=partial(_agent_diagnostic_extra, current_agent),
+                            )
+                finally:
+                    try:
+                        await streamed_result._await_stream_release(
+                            _run_cleanup(
+                                "protected", _dispose_run_computers, run_context=context_wrapper
+                            )
                         )
-                        if first_trigger is not None:
-                            raise InputGuardrailTripwireTriggered(first_trigger)
-                except Exception as e:
-                    log_model_and_tool_action_debug(
-                        logger,
-                        "Error finalizing streamed result",
-                        e,
-                        diagnostic_extra=partial(_agent_diagnostic_extra, current_agent),
-                    )
+                    except Exception as error:
+                        log_tool_action_warning(
+                            logger, "Failed to dispose computers after streamed run", error
+                        )
         finally:
-            try:
-                await streamed_result._await_stream_release(
-                    _run_cleanup("protected", _dispose_run_computers, run_context=context_wrapper)
-                )
-            except Exception as error:
-                log_tool_action_warning(
-                    logger, "Failed to dispose computers after streamed run", error
-                )
-            finally:
-                _reset_runner_agent_span(runner_span_token)
-                if current_span is not None:
-                    current_span.finish(reset_current=True)
-                if current_task_span is not None:
-                    attach_usage_to_span(
-                        current_task_span,
-                        task_usage_delta(context_wrapper.usage),
-                    )
-                    current_task_span.finish(reset_current=True)
-                if streamed_result.trace is not None:
-                    streamed_result.trace.finish(reset_current=True)
-
-                if not streamed_result.is_complete:
-                    streamed_result.is_complete = True
-                    streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
+            if not streamed_result.is_complete:
+                streamed_result.is_complete = True
+                streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
 
 
 def _has_hosted_mcp(tools: list[Tool], items: list[TResponseInputItem]) -> bool:

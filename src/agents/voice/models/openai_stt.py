@@ -22,6 +22,7 @@ from ...models._openai_websocket import (
     refresh_openai_client_api_key_if_supported,
 )
 from ...tracing import Span, SpanError, TranscriptionSpanData, transcription_span
+from ...tracing.spans import _report_span_exception
 from ...util._error_tracing import get_trace_error
 from ..exceptions import STTWebsocketConnectionError
 from ..imports import np, npt, websockets
@@ -148,6 +149,7 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
         self._state_queue: asyncio.Queue[dict[str, Any] | ErrorSentinel] = asyncio.Queue()
         self._turn_audio_buffer: list[npt.NDArray[np.int16 | np.float32]] = []
         self._tracing_span: Span[TranscriptionSpanData] | None = None
+        self._turn_error_type: type[BaseException] | None = None
         self._transcription_config: dict[str, Any] | None = None
 
         # tasks
@@ -179,6 +181,7 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
         # A listener failure can surface a buffered transcript before session.update completes.
         # Once configured, every normal turn reuses the exact detached request snapshot.
         transcription_config = self._transcription_config or self._get_transcription_config()
+        self._turn_error_type = None
         self._tracing_span = transcription_span(
             model=self._model,
             model_config={
@@ -200,6 +203,14 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
         )
         self._tracing_span.start()
 
+    def _record_turn_failure(self, error: Exception, *, provider_event: bool = False) -> None:
+        # The handler can still process a queued provider event during close. Keep any
+        # failure the reader already selected and ignore errors caused only by shutdown.
+        if self._tracing_span is not None and (
+            not self._closing or (provider_event and self._turn_error_type is None)
+        ):
+            self._turn_error_type = type(error)
+
     def _end_turn(self, _transcript: str) -> None:
         if self._tracing_span is not None:
             # Only encode audio if tracing is enabled AND buffer is not empty
@@ -211,7 +222,10 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
             if self._trace_include_sensitive_data:
                 self._tracing_span.span_data.output = _transcript
 
+            if not _transcript:
+                _report_span_exception(self._tracing_span, self._turn_error_type)
             self._tracing_span.finish()
+            self._turn_error_type = None
             self._turn_audio_buffer = []
             self._tracing_span = None
 
@@ -322,6 +336,7 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
         pending_transcripts: set[str] = set()
         input_cleared = False
         while True:
+            provider_event = False
             try:
                 event = await asyncio.wait_for(
                     self._event_queue.get(), timeout=EVENT_INACTIVITY_TIMEOUT
@@ -350,6 +365,7 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
                         )
                     # processed all events and websocket is done
                     break
+                provider_event = True
                 if isinstance(event, ErrorSentinel):
                     raise STTWebsocketConnectionError("Error parsing events") from event.error
 
@@ -385,11 +401,13 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
             except asyncio.TimeoutError as e:
                 if self._final_commit_id is not None:
                     error = STTWebsocketConnectionError("Timeout waiting for final transcription")
+                    self._record_turn_failure(error)
                     await self._output_queue.put(ErrorSentinel(error))
                     raise error from e
                 # No new events for a while. Assume the session is done.
                 break
             except Exception as e:
+                self._record_turn_failure(e, provider_event=provider_event)
                 await self._output_queue.put(ErrorSentinel(e))
                 raise
         self._signal_completion()
@@ -426,6 +444,7 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
             except websockets.ConnectionClosed:
                 break
             except Exception as e:
+                self._record_turn_failure(e)
                 await self._output_queue.put(ErrorSentinel(e))
                 raise
 
@@ -456,6 +475,7 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
             await self._process_events_task
             raise STTWebsocketConnectionError("Error parsing events") from e.__cause__
         except Exception as e:
+            self._record_turn_failure(e)
             await self._output_queue.put(ErrorSentinel(e))
             raise
 
@@ -520,7 +540,12 @@ class OpenAISTTTranscriptionSession(StreamedTranscriptionSession):
         primary_exception: BaseException | None = None
         try:
             while True:
-                turn = await self._output_queue.get()
+                try:
+                    turn = await self._output_queue.get()
+                except asyncio.CancelledError as error:
+                    if self._tracing_span is not None:
+                        self._turn_error_type = type(error)
+                    raise
                 if (
                     turn is None
                     or isinstance(turn, ErrorSentinel)
