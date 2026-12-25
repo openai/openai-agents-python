@@ -153,7 +153,12 @@ from .error_handlers import (
     resolve_run_error_handler_result,
     validate_handler_final_output,
 )
-from .guardrails import input_guardrail_rejection, validate_provider_item, validate_provider_output
+from .guardrails import (
+    bind_renewal_worker,
+    input_guardrail_rejection,
+    validate_provider_item,
+    validate_provider_output,
+)
 from .items import (
     REJECTION_MESSAGE,
     NestedHistoryOwnedItem,
@@ -229,7 +234,8 @@ from .tool_planning import (
     _select_function_tool_runs_for_resume,
     _validate_unresolved_function_calls,
 )
-from .turn_preparation import get_all_tools, get_handoffs, get_output_schema
+from .tool_use_tracker import AgentToolUseTracker
+from .turn_preparation import RenewalWorker, get_all_tools, get_handoffs, get_output_schema
 
 _DEFAULT_NEST_HANDOFF_HISTORY = nest_handoff_history
 
@@ -1658,6 +1664,7 @@ class _ResponseHistory:
 
 async def resolve_interrupted_turn(
     *,
+    tool_use_tracker: AgentToolUseTracker | None = None,
     bindings: AgentBindings[TContext],
     original_input: str | list[TResponseInputItem],
     original_pre_step_items: list[RunItem],
@@ -2622,6 +2629,8 @@ async def resolve_interrupted_turn(
 
     # Approved work can run before the next model request. Check the current
     # settings before and after tool discovery, which can change them.
+    if tool_use_tracker is not None:
+        bind_renewal_worker(RenewalWorker(bindings, run_config, tool_use_tracker))
     validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
     available_handoffs = await get_handoffs(execution_agent, context_wrapper)
     with execution_agent._use_mcp_handoff_snapshot(available_handoffs):
