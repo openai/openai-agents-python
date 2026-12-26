@@ -1,4 +1,5 @@
 site_name: OpenAI Agents SDK
+site_url: https://openai.github.io/openai-agents-python/
 theme:
   name: material
   features:
@@ -19,6 +20,9 @@ theme:
 
 repo_name: openai-agents-python
 repo_url: https://github.com/openai/openai-agents-python
+
+hooks:
+  - docs/.hooks/check_sitemap.py
 
 plugins:
   - search
