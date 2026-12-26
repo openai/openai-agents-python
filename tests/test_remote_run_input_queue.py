@@ -84,6 +84,26 @@ async def test_message_id_uses_string_value_across_storage_round_trip() -> None:
 
 
 @pytest.mark.asyncio
+async def test_confirm_transfer_rejects_bare_string_matching_multiple_ids(tmp_path: Path) -> None:
+    path = tmp_path / "inputs.sqlite"
+    queue = SQLiteRunInputQueue("run", db_path=path)
+    for message_id in ("1", "2", "12"):
+        await queue.add_input("Same", message_id=message_id)
+
+    with pytest.raises(UserError, match="message_ids"):
+        await queue.confirm_transfer("12")
+
+    reopened = SQLiteRunInputQueue("run", db_path=path)
+    assert [m.id for m in await reopened.get_pending_input()] == ["1", "2", "12"]
+    with pytest.raises(UserError, match="changed"):
+        await reopened.confirm_transfer(["12"])
+    await reopened.confirm_transfer(("1", "2"))
+    assert [m.id for m in await queue.get_pending_input()] == ["12"]
+    await queue.confirm_transfer(["12"])
+    assert await reopened.get_pending_input() == []
+
+
+@pytest.mark.asyncio
 async def test_concurrent_producers_and_transfer() -> None:
     a = Store({})
     b = Store(a.records)

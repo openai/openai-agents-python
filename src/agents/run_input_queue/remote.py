@@ -618,12 +618,15 @@ class RemoteRunInputQueue(ABC):
         Exclude competing consumers for the whole transfer. Read the pending messages,
         stage their text with ``state.add_input()`` when the paused state allows it,
         then save the state and ordered message IDs together. Pass just those IDs here.
+        For a single ID, pass ``[message_id]``. A bare string raises ``UserError``.
         Messages appended after the prefix stay queued.
 
         An active owner, unresolved work or a changed prefix raises ``UserError``.
         If confirmation is uncertain, reconcile the saved IDs against the queue before
         resuming or transferring more messages.
         """
+        if isinstance(message_ids, str):
+            raise UserError("Pass [message_id] instead of a single string for message_ids.")
         prefix = list(message_ids)
 
         def confirm(state: _State) -> None:
