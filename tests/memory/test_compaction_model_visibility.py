@@ -341,10 +341,104 @@ async def test_resumed_tool_output_stays_local_when_filtered(streamed: bool) -> 
     assert LOCAL_OUTPUT in str(await session.get_items())
 
 
+async def _assert_manual_compaction_deferred(
+    session: OpenAIResponsesCompactionSession, client: MagicMock, response_id: str | None
+) -> None:
+    assert response_id is not None
+    pending = await session.get_items()
+    await session.run_compaction({"force": True, "compaction_mode": "input"})
+    await session.run_compaction(
+        {"force": True, "compaction_mode": "previous_response_id", "response_id": response_id}
+    )
+    client.responses.compact.assert_not_awaited()
+    assert await session.get_items() == pending
+
+
+async def test_manual_compaction_preserves_call_first_visible_during_rollback_refresh() -> None:
+    prompt: TResponseInputItem = {"role": "user", "content": "lookup"}
+    call: TResponseInputItem = {
+        "type": "function_call",
+        "name": "lookup",
+        "arguments": "{}",
+        "call_id": "pending",
+    }
+    backend = SimpleListSession(history=[call, prompt])
+    # The policy sees a limited tail and the store returns an older full read
+    # until the post-request rollback refresh.
+    backend.get_items = AsyncMock(side_effect=[[prompt], [prompt], [call, prompt]])  # type: ignore[method-assign]
+    client = MagicMock()
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+    session = OpenAIResponsesCompactionSession("refresh", backend, client=client)
+
+    await session.run_compaction({"force": True})
+
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=[prompt])
+    assert backend.saved_items == [call, prompt]
+
+
+async def test_manual_compaction_accepts_external_async_calls_and_filtered_outputs() -> None:
+    history: list[TResponseInputItem] = [
+        {"type": "function_call_output", "call_id": "filtered", "output": "ok"},
+        {"type": "mcp_approval_response", "approval_request_id": "filtered-mcp", "approve": True},
+        {
+            "type": "function_call",
+            "call_id": "job",
+            "name": "start",
+            "arguments": "{}",
+            "async": True,
+        },
+    ]
+    client = MagicMock()
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+    session = OpenAIResponsesCompactionSession(
+        "external", SimpleListSession(history=history), client=client, max_rollback_items=3
+    )
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=history)
+
+
+@pytest.mark.parametrize(("limit", "budget"), [(None, None), (2, None), (2, 4)])
+async def test_manual_compaction_waits_for_all_parallel_calls(
+    limit: int | None, budget: int | None
+) -> None:
+    backend = SQLiteSession("parallel", session_settings=SessionSettings(limit=limit))
+    client = MagicMock()
+    summary = {"type": "compaction", "id": "cmp-test", "encrypted_content": "synthetic-summary"}
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[summary]))
+    session = OpenAIResponsesCompactionSession(
+        "parallel",
+        backend,
+        client=client,
+        should_trigger_compaction=lambda _: True,
+        max_rollback_items=budget,
+    )
+    history: list[TResponseInputItem] = [
+        {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": "pending"},
+        {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": "done"},
+        {"type": "function_call_output", "call_id": "done", "output": "ok"},
+    ]
+    try:
+        await session.add_items(history)
+        await session.run_compaction()
+        client.responses.compact.assert_not_awaited()
+        assert await session.get_items(limit=10) == history
+
+        await session.add_items(
+            [{"type": "function_call_output", "call_id": "pending", "output": "ok"}]
+        )
+        await session.run_compaction({"force": True, "response_id": "resp-complete"})
+        client.responses.compact.assert_awaited_once_with(
+            model=session.model, previous_response_id="resp-complete"
+        )
+        assert await session.get_items(limit=10) == [summary]
+    finally:
+        backend.close()
+
+
 @pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize("approve", [False, True])
 @pytest.mark.parametrize("atomic_backend", [False, True])
-async def test_pending_approval_defers_automatic_compaction(
+async def test_pending_approval_defers_compaction(
     streamed: bool, approve: bool, atomic_backend: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
     client = MagicMock()
@@ -375,6 +469,7 @@ async def test_pending_approval_defers_automatic_compaction(
         assert len(interrupted.interruptions) == 1
         client.responses.compact.assert_not_awaited()
         assert any(item.get("call_id") == call.call_id for item in await session.get_items())
+        await _assert_manual_compaction_deferred(session, client, interrupted.last_response_id)
 
         state = await RunState.from_json(agent, interrupted.to_state().to_json())
         if approve:
@@ -410,9 +505,7 @@ async def test_pending_approval_defers_automatic_compaction(
 
 @pytest.mark.parametrize("streamed", [False, True])
 @pytest.mark.parametrize("approve", [False, True])
-async def test_pending_hosted_mcp_approval_defers_automatic_compaction(
-    streamed: bool, approve: bool
-) -> None:
+async def test_pending_hosted_mcp_approval_defers_compaction(streamed: bool, approve: bool) -> None:
     client = MagicMock()
     summary = {"type": "compaction", "id": "cmp-mcp", "encrypted_content": "synthetic-summary"}
     client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[summary]))
@@ -458,6 +551,7 @@ async def test_pending_hosted_mcp_approval_defers_automatic_compaction(
         assert len(interrupted.interruptions) == 1
         client.responses.compact.assert_not_awaited()
         assert request.model_dump(exclude_unset=True) in await session.get_items()
+        await _assert_manual_compaction_deferred(session, client, interrupted.last_response_id)
 
         state = await RunState.from_json(agent, interrupted.to_state().to_json())
         if approve:
@@ -856,8 +950,10 @@ async def test_manual_encrypted_compaction_respects_rollback_limit(
 
 
 @pytest.mark.parametrize("outer", [False, True])
-async def test_manual_compaction_provider_error_keeps_older_history_out_of_traceback(
+@pytest.mark.parametrize("failure", ["provider", "policy"])
+async def test_manual_compaction_error_keeps_older_history_out_of_traceback(
     outer: bool,
+    failure: str,
 ) -> None:
     pytest.importorskip("cryptography")
     from agents.extensions.memory.encrypt_session import EncryptedSession
@@ -871,6 +967,11 @@ async def test_manual_compaction_provider_error_keeps_older_history_out_of_trace
     else:
         encrypted = EncryptedSession("limited", backend, "synthetic-key")
         compact = OpenAIResponsesCompactionSession("limited", encrypted, client=client)
+    if failure == "policy":
+        compact.max_rollback_items = 2
+        compact.should_trigger_compaction = MagicMock(
+            side_effect=RuntimeError("policy unavailable")
+        )
     encrypted.session_settings = SessionSettings(limit=1)
     session = encrypted if outer else compact
     items: list[TResponseInputItem] = [
@@ -879,10 +980,13 @@ async def test_manual_compaction_provider_error_keeps_older_history_out_of_trace
     ]
     try:
         await session.add_items(items)
-        with pytest.raises(RuntimeError, match="provider unavailable") as exc:
-            await session.run_compaction({"force": True})
-        client.responses.compact.assert_awaited_once()
-        assert client.responses.compact.call_args.kwargs["input"] == items[-1:]
+        with pytest.raises(RuntimeError, match=f"{failure} unavailable") as exc:
+            await session.run_compaction({"force": failure == "provider"})
+        if failure == "provider":
+            client.responses.compact.assert_awaited_once()
+            assert client.responses.compact.call_args.kwargs["input"] == items[-1:]
+        else:
+            client.responses.compact.assert_not_awaited()
         # Skip this test's own frame, which deliberately retains the original items.
         trace = traceback.TracebackException.from_exception(exc.value, capture_locals=True)
         assert all("synthetic-hidden-history" not in str(frame.locals) for frame in trace.stack[1:])
