@@ -31,6 +31,7 @@ from agents.tool import (
 )
 from agents.tool_context import ToolContext
 from agents.tracing import SpanError, custom_span
+from agents.tracing.spans import _report_span_exception
 from agents.usage import Usage as AgentsUsage, _make_input_tokens_details
 from agents.util._asyncio_tasks import run_producer_consumer
 from agents.util._types import MaybeAwaitable
@@ -1179,14 +1180,19 @@ async def _consume_events(
             if event_queue is not None:
                 await event_queue.put(None)
 
+    error_type: type[BaseException] | None = None
     try:
         if on_stream is None:
             await _process_events()
         else:
             await run_producer_consumer(_process_events(), _dispatch())
+    except BaseException as error:
+        error_type = type(error)
+        raise
     finally:
-        # Ensure any open spans are closed even on failure.
+        # Completed commands have already left this collection.
         for span in active_spans.values():
+            _report_span_exception(span, error_type)
             span.finish()
         active_spans.clear()
 

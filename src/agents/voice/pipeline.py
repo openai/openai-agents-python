@@ -145,9 +145,9 @@ class VoicePipeline:
         ):
             try:
                 yield
-            except Exception:
+            except Exception as error:
                 # Sibling synthesis can finish while the producer closes the transcription session.
-                output._finish_failed_turn()
+                output._finish_failed_turn(type(error))
                 raise
 
     def _create_result(self) -> StreamedAudioResult:

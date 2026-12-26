@@ -19,7 +19,7 @@ from .. import _debug
 from ..logger import log_model_and_tool_action_error, logger
 from ..usage import Usage, _usage_for_processor
 from .config import TracingConfig
-from .processor_interface import TracingProcessor
+from .processor_interface import TracingProcessor, _notify_exception
 from .scope import Scope
 from .span_data import AgentSpanData, FunctionSpanData
 from .spans import NoOpSpan, Span, SpanImpl, TSpanData
@@ -151,6 +151,18 @@ class SynchronousMultiTracingProcessor(TracingProcessor):
                     e,
                     diagnostic_extra=partial(_processor_diagnostic_extra, processor),
                 )
+
+    def on_span_exception(self, span: Span[Any], exception_type: type[BaseException]) -> None:
+        for processor in self._processors:
+            if self._runner_callbacks_disabled:
+                return
+            _notify_exception(processor, "on_span_exception", span, exception_type)
+
+    def on_trace_exception(self, trace: Trace, exception_type: type[BaseException]) -> None:
+        for processor in self._processors:
+            if self._runner_callbacks_disabled:
+                return
+            _notify_exception(processor, "on_trace_exception", trace, exception_type)
 
     def on_trace_end(self, trace: Trace) -> None:
         """

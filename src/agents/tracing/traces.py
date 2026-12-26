@@ -11,7 +11,7 @@ from typing import Any
 
 from ..logger import logger
 from . import util
-from .processor_interface import TracingProcessor
+from .processor_interface import TracingProcessor, _notify_exception
 from .scope import Scope
 
 
@@ -387,6 +387,20 @@ class ReattachedTrace(Trace):
         }
 
 
+def _report_trace_exception(
+    trace: Trace | None, exception_type: type[BaseException] | None
+) -> None:
+    """Reattached and no-op traces have no matching end callback."""
+    if (
+        exception_type is not None
+        and not issubclass(exception_type, GeneratorExit)
+        and isinstance(trace, TraceImpl)
+        and trace._started
+        and not trace._finished
+    ):
+        _notify_exception(trace._processor, "on_trace_exception", trace, exception_type)
+
+
 def reattach_trace(trace_state: TraceState, *, tracing_api_key: str | None = None) -> Trace | None:
     """Build a live trace context from persisted state without notifying processors."""
     if trace_state.trace_id is None:
@@ -497,6 +511,7 @@ class TraceImpl(Trace):
         "_prev_context_token",
         "_processor",
         "_started",
+        "_finished",
     )
 
     def __init__(
@@ -516,6 +531,7 @@ class TraceImpl(Trace):
         self._prev_context_token: contextvars.Token[Trace | None] | None = None
         self._processor = processor
         self._started = False
+        self._finished = False
 
     @property
     def trace_id(self) -> str:
@@ -544,6 +560,7 @@ class TraceImpl(Trace):
         if not self._started:
             return
 
+        self._finished = True
         self._processor.on_trace_end(self)
 
         if reset_current and self._prev_context_token is not None:
@@ -563,7 +580,10 @@ class TraceImpl(Trace):
         if exc_type is GeneratorExit:
             _finish_on_generator_exit(self)
         else:
-            self.finish(reset_current=True)
+            try:
+                _report_trace_exception(self, exc_type)
+            finally:
+                self.finish(reset_current=True)
 
     def export(self) -> dict[str, Any] | None:
         return {

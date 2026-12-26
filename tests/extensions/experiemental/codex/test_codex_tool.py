@@ -36,9 +36,10 @@ from agents.run_internal.run_steps import ToolRunFunction
 from agents.run_internal.tool_execution import execute_function_tool_calls
 from agents.testing import ScriptedModel, function_call
 from agents.tool_context import ToolContext
-from agents.tracing import function_span, trace
+from agents.tracing import Span, function_span, trace
+from agents.tracing.setup import get_trace_provider
 from tests.test_responses import get_function_tool_call
-from tests.testing_processor import SPAN_PROCESSOR_TESTING
+from tests.testing_processor import SPAN_PROCESSOR_TESTING, SpanProcessorForTests
 
 codex_tool_module = importlib.import_module("agents.extensions.experimental.codex.codex_tool")
 
@@ -2630,3 +2631,48 @@ async def test_codex_command_tracing_disabled_with_caller_trace() -> None:
         span.span_data.type == "custom" and span.span_data.name == "Codex command execution"
         for span in SPAN_PROCESSOR_TESTING.get_ordered_spans()
     )
+
+
+@pytest.mark.asyncio
+async def test_cancelled_codex_turn_reports_only_the_open_command() -> None:
+    state = CodexMockState()
+    waiting = asyncio.Event()
+    command = {"type": "command_execution", "command": "synthetic command"}
+    state.events = [
+        {"type": "item.started", "item": dict(command, id="a", status="in_progress")},
+        {"type": "item.completed", "item": dict(command, id="a", status="failed", exit_code=1)},
+        {"type": "item.started", "item": dict(command, id="b", status="in_progress")},
+        {"type": "wait_for_cancel", "started_event": waiting},
+    ]
+    tool = codex_tool(codex=cast(Codex, FakeCodex(state)), failure_error_function=None)
+    call = function_call(tool.name, {"inputs": [{"type": "text", "text": "demo"}]}, call_id="c")
+    agent = Agent(name="agent", tools=[tool], model=ScriptedModel([[call]]))
+    failures: list[tuple[str, type[BaseException]]] = []
+
+    class Recorder(SpanProcessorForTests):
+        def on_span_exception(self, span: Span[Any], exception_type: type[BaseException]) -> None:
+            if span.span_data.type == "custom":
+                failures.append((span.span_id, exception_type))
+
+    recorder = Recorder()
+    provider = get_trace_provider()
+    provider.register_processor(recorder)
+    task = asyncio.create_task(
+        Runner.run(agent, "hi", run_config=RunConfig(trace_include_sensitive_data=False))
+    )
+    try:
+        await asyncio.wait_for(waiting.wait(), timeout=2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        provider.remove_processor(recorder)
+
+    completed, interrupted = [
+        s for s in recorder.get_ordered_spans() if s.span_data.type == "custom"
+    ]
+    assert completed.error is not None
+    assert failures == [(interrupted.span_id, asyncio.CancelledError)]
+    assert "synthetic command" not in repr(interrupted.export())

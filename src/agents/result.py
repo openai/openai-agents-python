@@ -1353,12 +1353,15 @@ class RunResultStreaming(RunResultBase):
             tool_output_guardrail_results=self.tool_output_guardrail_results,
         )
 
-    def _check_errors(self):
-        if (
+    def _pending_max_turns_error(self) -> bool:
+        return (
             self.max_turns is not None
             and self.current_turn > self.max_turns
             and not self._max_turns_handled
-        ):
+        )
+
+    def _check_errors(self):
+        if self._pending_max_turns_error():
             max_turns_exc = MaxTurnsExceeded(f"Max turns ({self.max_turns}) exceeded")
             max_turns_exc.run_data = self._create_error_details()
             self._stored_exception = max_turns_exc
@@ -1388,22 +1391,47 @@ class RunResultStreaming(RunResultBase):
                     self._stored_exception = run_impl_exc
                     self._stored_failure_stage = self._run_loop_failure_stage
 
+        in_guard_exc = self._input_guardrail_exception()
+        if in_guard_exc is not None:
+            if (
+                isinstance(in_guard_exc, AgentsException)
+                and in_guard_exc.run_data is None
+                and not _is_error_data_redacted(in_guard_exc)
+            ):
+                in_guard_exc.run_data = self._create_error_details()
+            self._stored_exception = in_guard_exc
+            self._stored_failure_stage = "input_guardrail"
+
+    def _input_guardrail_exception(self) -> Exception | None:
+        """Return the input failure that takes precedence over the run loop's cancellation."""
+        task = self._input_guardrails_task
+        if self._tool_error_selected or task is None or not task.done() or task.cancelled():
+            return None
+        error = task.exception()
+        return error if isinstance(error, Exception) else None
+
+    def _stream_failure_type(
+        self, loop_error: type[BaseException] | None
+    ) -> type[BaseException] | None:
+        """Read the terminal verdict before trace end, without draining the reader's queues."""
+        guardrail_error = self._input_guardrail_exception()
+        if guardrail_error is not None:
+            return type(guardrail_error)
+        if loop_error is not None and not issubclass(loop_error, asyncio.CancelledError):
+            return loop_error
+        # The tripwire is the last verdict queued. Reading or cancelling the
+        # stream drains the queue, but the guardrail history remains available.
         if (
-            not self._tool_error_selected
-            and self._input_guardrails_task
-            and self._input_guardrails_task.done()
+            self._triggered_input_guardrail_result is not None
+            and not self._input_guardrail_queue.empty()
+            and not self._tool_error_selected
         ):
-            if not self._input_guardrails_task.cancelled():
-                in_guard_exc = self._input_guardrails_task.exception()
-                if isinstance(in_guard_exc, Exception):
-                    if (
-                        isinstance(in_guard_exc, AgentsException)
-                        and in_guard_exc.run_data is None
-                        and not _is_error_data_redacted(in_guard_exc)
-                    ):
-                        in_guard_exc.run_data = self._create_error_details()
-                    self._stored_exception = in_guard_exc
-                    self._stored_failure_stage = "input_guardrail"
+            return InputGuardrailTripwireTriggered
+        if self._pending_max_turns_error():
+            return MaxTurnsExceeded
+        if self._stored_exception is not None:
+            return type(self._stored_exception)
+        return loop_error
 
     def _request_stop(self, task: asyncio.Task[Any] | None = None) -> None:
         if (work := self._settling) is not None:

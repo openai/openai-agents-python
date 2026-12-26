@@ -10,6 +10,7 @@ from .traces import (
     Trace,
     TraceState,
     _hash_tracing_api_key,
+    _report_trace_exception,
     _trace_id_was_started,
     reattach_trace,
 )
@@ -145,4 +146,9 @@ class TraceCtxManager:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self._exit_stack.__exit__(exc_type, exc_val, exc_tb)
+        # Only the trace this manager created reports the run's exception. A caller's
+        # `with trace(...)` reports it on its own exit if the exception reaches it.
+        try:
+            _report_trace_exception(self.trace, exc_type)
+        finally:
+            self._exit_stack.__exit__(exc_type, exc_val, exc_tb)

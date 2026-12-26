@@ -80,6 +80,7 @@ from ..retry import ModelRetryAdvice, ModelRetryAdviceRequest
 from ..tool import Tool
 from ..tracing import SpanError, generation_span
 from ..tracing.scope import Scope
+from ..tracing.spans import _report_span_exception
 from ..usage import (
     Usage,
     _attach_normalized_usage,
@@ -409,6 +410,7 @@ class ScriptedModel(Model):
         )
         span = generation_span(disabled=not self._emit_traces)
         span.start(mark_as_current=False)
+        error_type: type[BaseException] | None = None
         retry_advice_synced = False
         try:
             with _mark_span_current(span):
@@ -450,7 +452,8 @@ class ScriptedModel(Model):
                 )
             for event in events:
                 yield event
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as error:
+            error_type = type(error)
             record_current_task_model_timeout_on_span(
                 span,
                 message="Error",
@@ -458,11 +461,16 @@ class ScriptedModel(Model):
             )
             raise
         except Exception as error:
+            error_type = type(error)
             if not retry_advice_synced:
                 self._forget_retry_advice(error)
             self._set_span_error(span, error, call.tracing)
             raise
+        except BaseException as error:
+            error_type = type(error)
+            raise
         finally:
+            _report_span_exception(span, error_type)
             span.finish(reset_current=False)
 
     def _record_call(
