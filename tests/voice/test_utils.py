@@ -127,3 +127,9 @@ def test_quoted_sentence_boundaries_can_span_streamed_deltas() -> None:
     answer = "He shouted, 'This is a complete sentence!'"
 
     assert _stream(f"{question}\t{answer} Next", chunk_size=1) == [question, answer, "Next"]
+
+
+@pytest.mark.parametrize("ending", ["॥", "।।"], ids=["double_danda", "repeated_danda"])
+def test_streamed_danda_keeps_closing_marks_without_a_space(ending: str) -> None:
+    sentence = f"उसने कहा, “यह पूरा वाक्य है{ending}”"
+    assert _stream(sentence + "अगला", chunk_size=1) == [sentence, "अगला"]
