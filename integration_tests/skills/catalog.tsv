@@ -1,0 +1,39 @@
+gh-fix-ci	Diagnose and repair broken pull request checks.
+gh-address-comments	Respond to change requests in code review.
+figma-implement-design	Build a UI from a Figma design.
+figma-code-connect-components	Map existing UI components to Figma.
+figma-create-new-file	Start a blank Figma document.
+cloudflare-deploy	Publish a site on Cloudflare.
+vercel-deploy	Create preview or production deployments on Vercel.
+netlify-deploy	Release a site on Netlify.
+notion-meeting-intelligence	Prepare meeting materials from workspace notes.
+notion-knowledge-capture	Record discussions in a knowledge base.
+notion-spec-to-implementation	Convert requirements into a project plan.
+notion-research-documentation	Synthesize workspace evidence with citations.
+transcribe	Turn audio into a transcript.
+speech	Synthesize audio from supplied text.
+pdf	Build or inspect PDF documents.
+screenshot	Take a desktop screen capture.
+jupyter-notebook	Author interactive notebooks.
+linear	Manage issue tracker tickets.
+sentry	Investigate production incidents.
+security-threat-model	Document attack surfaces and mitigations.
+gh-release	Publish a tagged release.
+gh-review	Review a proposed code change.
+figma-export	Save design assets as images.
+figma-rename	Rename a design file.
+cloudflare-dns	Update DNS records.
+vercel-logs	Read deployment logs.
+netlify-rollback	Restore a previous deployment.
+notion-archive	Archive stale pages.
+notion-search	Locate a single page by title.
+audio-cleanup	Remove background noise from recordings.
+translation-localize	Localize application resource bundles.
+spreadsheet	Analyze tabular files.
+presentation	Assemble slides for a talk.
+calendar	Schedule a meeting.
+screen-record	Record a video of a workflow.
+issue-export	Download a ticket backlog.
+metrics	Build an operations dashboard.
+security-update	Upgrade dependencies for security patches.
+document-edit	Revise a word processing document.

@@ -636,7 +636,7 @@ async def resolve_enabled_function_tools(
             return bool(await result)
         return bool(result)
 
-    function_tools = [tool for tool in agent.tools if isinstance(tool, FunctionTool)]
+    function_tools = [tool for tool in agent._local_tools() if isinstance(tool, FunctionTool)]
     if not function_tools:
         return []
 
@@ -1773,7 +1773,9 @@ class _FunctionToolBatchExecutor:
         )
         enabled_function_tool_ids = {id(tool) for tool in self.available_function_tools}
         configured_function_tool_ids = {
-            id(tool) for tool in self.execution_agent.tools if isinstance(tool, FunctionTool)
+            id(tool)
+            for tool in self.execution_agent._local_tools()
+            if isinstance(tool, FunctionTool)
         }
         for tool_run in self.tool_runs:
             function_tool = tool_run.function_tool

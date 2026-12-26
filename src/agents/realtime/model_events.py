@@ -38,6 +38,9 @@ class RealtimeModelToolCallEvent:
 
     type: Literal["function_call"] = "function_call"
 
+    response_id: str | None = None
+    """The originating response, when provided by the transport."""
+
 
 @dataclass
 class RealtimeModelAudioEvent:

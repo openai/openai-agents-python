@@ -215,6 +215,8 @@ class ProcessedResponse:
     # Original invocation recipients, independent of the currently available callables.
     tool_output_guardrail_result_start: int | None = None
     # First checkpointed tool output guardrail result owned by this response.
+    skill_script_selections: dict[str, str] = dataclasses.field(default_factory=dict)
+    # Selection belongs to an invocation, independently of the approval decision.
 
     # A failed scoped plan may owe the public history an entire accepted
     # response or just its local outputs. The two histories show what is still due.

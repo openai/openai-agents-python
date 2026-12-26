@@ -540,7 +540,7 @@ def main() -> None:
             "packaging": "packaging",
             "prospective-contract": "packaging",
             "security": "security",
-            "core": "packaging or core",
+            "core": "packaging or (core and not manual)",
             "hosted": "packaging or hosted",
             "full": "packaging or ((core or hosted) and not nightly and not manual)",
             "release": (

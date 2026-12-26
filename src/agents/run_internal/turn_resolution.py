@@ -1211,6 +1211,14 @@ async def execute_tools_and_side_effects(
     if processed_response.has_tools_or_approvals_to_run():
         validate_tool_settings(public_agent, run_config, bindings.model_settings_overrides)
     _check_selected_handoff(processed_response.handoffs, run_config)
+    # A read earlier in this batch must not make an ineligible call eligible for approval.
+    if processed_response.functions and (skills := public_agent._skill_plan.skills):
+        for run in processed_response.functions:
+            if run.function_tool is skills.script_tool:
+                call_id = run.tool_call.call_id
+                skills.bind_script_selection(
+                    call_id, processed_response.skill_script_selections.get(call_id)
+                )
     plan = _build_plan_for_fresh_turn(
         processed_response=processed_response,
         agent=public_agent,
@@ -2695,7 +2703,7 @@ async def resolve_interrupted_turn(
         ]
     resolved_function_tools = [tool for tool in resolved_tools if isinstance(tool, FunctionTool)]
     local_function_tool_ids = {
-        id(tool) for tool in execution_agent.tools if isinstance(tool, FunctionTool)
+        id(tool) for tool in execution_agent._local_tools() if isinstance(tool, FunctionTool)
     }
     available_function_tools = [
         tool for tool in resolved_function_tools if id(tool) in local_function_tool_ids
@@ -2777,6 +2785,15 @@ async def resolve_interrupted_turn(
         run_config=replace(run_config, tool_not_found_behavior="return_error_to_model"),
         allow_apply_patch_function_fallback=False,
     )
+    # Completed reads were excluded above. A pending name has no durable source revision.
+    if skill_binding := execution_agent._skill_plan.skills:
+        if any(
+            run.function_tool is reader
+            for run in classified.functions
+            for reader in skill_binding.tools
+            if reader is not skill_binding.script_tool
+        ):
+            raise UserError("Cannot resume a pending direct skill request. Select the skill again.")
     current_functions = {run.tool_call.call_id: run for run in classified.functions}
     current_handoffs = {run.tool_call.call_id: run for run in classified.handoffs}
     current_missing = {run.tool_call.call_id: run for run in classified.function_tools_not_found}
@@ -2983,6 +3000,15 @@ async def resolve_interrupted_turn(
                     "Cannot resume a local MCP tool call with a missing or different recipient "
                     "binding. Restore the original MCP server configuration and tool listing, "
                     "or start a new run."
+                )
+            if (
+                skill_binding is not None
+                and current_function.function_tool is skill_binding.script_tool
+                and approval_record is not None
+                and approval_status is True
+            ):
+                skill_binding.bind_script_selection(
+                    call_id, processed_response.skill_script_selections.get(call_id), approved=True
                 )
             reconciled_functions.append(_rebind_function_run(stale_function, current_function))
             continue
@@ -4420,7 +4446,17 @@ def _classify_model_response(
             )
             functions.append(function_run)
 
+    # Snapshot eligible calls before parallel reads or deferred validation can intervene.
+    selections: dict[str, str] = {}
+    if functions and (skills := agent._skill_plan.skills) and skills.script_tool is not None:
+        for run in functions:
+            if run.function_tool is skills.script_tool:
+                pin = skills.selected_script(run.tool_call.arguments)
+                if pin is not None:
+                    selections[run.tool_call.call_id] = pin
+
     return ProcessedResponse(
+        skill_script_selections=selections,
         new_items=items,
         handoffs=run_handoffs,
         functions=functions,
