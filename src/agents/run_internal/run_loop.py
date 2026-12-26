@@ -84,9 +84,10 @@ from ..models.fake_id import normalize_response_id
 from ..models.interface import Model
 from ..result import RunResultStreaming, _BufferedModelEvent
 from ..retry import ModelRetryAdvice
-from ..run_config import ModelInputData, ReasoningItemIdPolicy, RunConfig, RunInputQueue
+from ..run_config import ModelInputData, ReasoningItemIdPolicy, RunConfig
 from ..run_context import AgentHookContext, RunContextWrapper, TContext
 from ..run_error_handlers import RunErrorHandlers
+from ..run_input_queue._buffer import _RunInputBuffer
 from ..run_state import RunState
 from ..sandbox.runtime import SandboxRuntime
 from ..stream_events import (
@@ -184,6 +185,7 @@ from .items import (
     reconcile_nested_history_owned_input_after_rewrite,
     run_items_to_input_items,
 )
+from .live_input import RemoteConsumer
 from .model_retry import (
     _ModelSteered,
     _StreamAttemptSkipped,
@@ -704,7 +706,7 @@ async def check_pending_input(
     run_state: RunState[TContext],
     context_wrapper: RunContextWrapper[TContext],
     guardrail_sink: list[InputGuardrailResult] | RunResultStreaming,
-    queue: RunInputQueue | None,
+    queue: _RunInputBuffer | None,
     tool_use_tracker: AgentToolUseTracker,
     current_span: Span[AgentSpanData] | None,
     *,
@@ -716,11 +718,20 @@ async def check_pending_input(
 ) -> _PreparedTurn | None:
     """Check pending input before a required turn or before reopening an answer."""
     require_live_input = completed_turn is not None
-    if completed_turn is not None:
-        current_turn, output_results = completed_turn
-        if queue is None or not queue._messages:
+    if (
+        completed_turn is not None
+        and run_state._max_turns is not None
+        and completed_turn[0] >= run_state._max_turns
+    ):
+        return None
+    if isinstance(queue, RemoteConsumer):
+        await queue.prepare(initial=False, after_answer=completed_turn is not None)
+        if isinstance(guardrail_sink, RunResultStreaming) and guardrail_sink._cancel_mode != "none":
             return None
-        if run_state._max_turns is not None and current_turn >= run_state._max_turns:
+        _raise_if_stopped()
+    if completed_turn is not None:
+        _, output_results = completed_turn
+        if queue is None or not queue._messages:
             return None
         if isinstance(guardrail_sink, RunResultStreaming):
             await _wait_for_streamed_input_checks(guardrail_sink)
@@ -808,10 +819,21 @@ async def check_pending_input(
                 if isinstance(guardrail_sink, list)
                 else guardrail_sink.input_guardrail_results
             )
-        if not messages or model is None or model.get_live_input_mode() != "defer":
+        if not messages or model is None:
             break
-        # The receiver changed while guardrails ran. Keep live text queued
-        # and recheck any separately staged input on its own.
+        eligible = model.get_live_input_mode() != "defer"
+        if eligible and isinstance(queue, RemoteConsumer):
+            _raise_if_stopped()
+            eligible = await queue.reserve_batch(model)
+            _raise_if_stopped()
+            if (
+                isinstance(guardrail_sink, RunResultStreaming)
+                and guardrail_sink._cancel_mode != "none"
+            ):
+                return None if require_live_input else turn
+        if eligible:
+            break
+        # Recheck staged input alone if the receiver changed during checks or storage I/O.
         messages = []
     if queue is not None and messages:
         _raise_if_stopped()
@@ -822,6 +844,8 @@ async def check_pending_input(
             raw = run_state._pending_input[-1]
             checked_input.append(raw)
             queue._in_flight.append((text, raw))
+        if isinstance(queue, RemoteConsumer):
+            queue.bind_batch()
         # Producers may have appended more messages during the checks.
         del queue._messages[: len(messages)]
     return turn
@@ -1362,7 +1386,7 @@ async def start_streaming(
     run_state: RunState[TContext] | None = None,
     *,
     trace_workflow_name: str,
-    input_queue: RunInputQueue | None = None,
+    input_queue: _RunInputBuffer | None = None,
     steer: asyncio.Future[None] | None = None,
     is_resumed_state: bool = False,
     sandbox_runtime: SandboxRuntime[TContext] | None = None,
@@ -1601,6 +1625,8 @@ async def start_streaming(
             streamed_result._original_input_for_persistence = []
             streamed_result._stream_input_persisted = True
         else:
+            if isinstance(input_queue, RemoteConsumer):
+                steer = await input_queue.prepare(initial=True)
             server_manages_conversation = server_conversation_tracker is not None
             prepared_input, session_items_snapshot = await prepare_input_with_session(
                 starting_input,
@@ -1746,10 +1772,10 @@ async def start_streaming(
         nonlocal steer
         if run_state is None:
             return None
-        # A steer during admission can still supersede this prepared turn.
+        # Capture the local signal before admission, which can supersede it.
         if after_answer and input_queue is not None:
             steer = input_queue._steering
-        return await check_pending_input(
+        prepared = await check_pending_input(
             current_bindings,
             run_config,
             run_state,
@@ -1766,6 +1792,9 @@ async def start_streaming(
             if after_answer
             else None,
         )
+        if isinstance(input_queue, RemoteConsumer):
+            steer = input_queue._steering
+        return prepared
 
     prepared_followup: _PreparedTurn | None = None
     initial_request = not is_resumed_state
@@ -2445,12 +2474,17 @@ async def start_streaming(
                         error_handlers=error_handlers,
                         agent_span=current_span,
                         on_response_accepted=_commit_server_response,
+                        remote_consumer=input_queue
+                        if isinstance(input_queue, RemoteConsumer)
+                        else None,
                         on_model_dispatch=_commit_model_turn,
                         on_response_hooks_started=_mark_response_hooks_started,
                         run_state=run_state,
                         on_tool_execution_error=partial_tool_results.append,
                     )
                 except _ModelSteered as change:
+                    if isinstance(input_queue, RemoteConsumer):
+                        await input_queue.stop_watcher()
                     if not change.dispatched:
                         current_turn -= 1
                         streamed_result.current_turn = current_turn
@@ -2570,6 +2604,10 @@ async def start_streaming(
                             turn_usage_delta(context_wrapper.usage),
                         )
                         current_turn_span.finish(reset_current=True)
+                    if isinstance(input_queue, RemoteConsumer):
+                        # Acceptance and steering already checked the watcher. On other exits
+                        # join it before returning control and preserve the turn's failure.
+                        await input_queue.stop_watcher(raise_on_failure=False)
                 logger.debug(
                     "Turn %s complete, next_step type=%s",
                     current_turn,
@@ -2987,19 +3025,14 @@ def _steering_signal(
     tracker: OpenAIServerConversationTracker | None,
     settings: ModelSettings,
     prompt: ResponsePromptParam | None,
+    remote_consumer: RemoteConsumer | None,
 ) -> asyncio.Future[None] | None:
     """Only abandon a request if the previous history can safely be reused."""
     if (
-        signal is None
-        or model.get_live_input_mode() != "steer"
-        or (
-            tracker is not None and (tracker.conversation_id is not None or settings.store is False)
-        )
-        or prompt is not None
-        or _has_hosted_mcp(tools, items)
-        or not all(_tool_waits_for_runner(tool) for tool in tools)
+        remote_consumer is not None
+        and (failure := remote_consumer.failed_watch_signal()) is not None
     ):
-        return None
+        return failure
     # Opaque overrides can change either the history or the tools executed remotely.
     protected = {
         "background",
@@ -3012,7 +3045,21 @@ def _steering_signal(
         "tools",
         "web_search_options",
     }
-    return None if _has_request_override(settings, protected) else signal
+    if (
+        signal is None
+        or model.get_live_input_mode() != "steer"
+        or (
+            tracker is not None and (tracker.conversation_id is not None or settings.store is False)
+        )
+        or prompt is not None
+        or _has_hosted_mcp(tools, items)
+        or not all(_tool_waits_for_runner(tool) for tool in tools)
+        or _has_request_override(settings, protected)
+    ):
+        if remote_consumer is not None:
+            remote_consumer.retire_watcher()
+        return None
+    return signal
 
 
 def _prepare_request_input(
@@ -3252,7 +3299,22 @@ async def _run_llm_start_hooks(
     public_agent: Agent[TContext],
     context_wrapper: RunContextWrapper[TContext],
     filtered: ModelInputData,
-) -> None:
+    *,
+    steer: asyncio.Future[None] | None,
+    remote_consumer: RemoteConsumer | None,
+    get_steer: Callable[[], asyncio.Future[None] | None],
+) -> bool:
+    """Return whether the plan went through its start hooks and can still be dispatched."""
+    if steer is not None:
+        # A guardrail or filter may have queued a correction before the watcher starts.
+        if remote_consumer is not None:
+            await remote_consumer.refresh_steering(enabled=True)
+            _raise_if_stopped()
+            # A model can revoke steering while the header read is suspended.
+            steer = get_steer()
+        if steer is not None and steer.done():
+            return False
+
     await gather_with_cancel(
         _start_if_active(
             hooks.on_llm_start, context_wrapper, public_agent, filtered.instructions, filtered.input
@@ -3269,6 +3331,7 @@ async def _run_llm_start_hooks(
             else _coro.noop_coroutine()
         ),
     )
+    return True
 
 
 async def run_single_turn_streamed(
@@ -3292,6 +3355,7 @@ async def run_single_turn_streamed(
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
     on_model_dispatch: Callable[[bool], None] | None = None,
     steer: asyncio.Future[None] | None = None,
+    remote_consumer: RemoteConsumer | None = None,
     prepared_turn: _PreparedTurn | None = None,
 ) -> SingleStepResult:
     """Run a single streamed turn and emit events as results arrive."""
@@ -3416,6 +3480,7 @@ async def run_single_turn_streamed(
             server_conversation_tracker,
             settings if settings is not None else model_settings,
             prompt_config,
+            remote_consumer,
         )
         return steer
 
@@ -3428,8 +3493,15 @@ async def run_single_turn_streamed(
             [id(i) for i in filtered.input],
         )
 
-    if steer is None or not steer.done():
-        await _run_llm_start_hooks(hooks, public_agent, context_wrapper, filtered)
+    hooks_started = await _run_llm_start_hooks(
+        hooks,
+        public_agent,
+        context_wrapper,
+        filtered,
+        steer=steer,
+        remote_consumer=remote_consumer,
+        get_steer=get_steer,
+    )
 
     await _persist_stream_input_if_needed(
         streamed_result=streamed_result,
@@ -3450,6 +3522,14 @@ async def run_single_turn_streamed(
         except Exception as error:
             streamed_result._record_run_loop_failure(error, "input_guardrail")
             raise
+
+    if remote_consumer is not None:
+        if not hooks_started:
+            # A superseded plan cannot be revived after skipping its start hooks.
+            _raise_if_stopped()
+            raise _ModelSteered()
+        await remote_consumer.watch(get_steer() is not None)
+        _raise_if_stopped()
 
     previous_response_id = (
         server_conversation_tracker.previous_response_id
@@ -3511,7 +3591,9 @@ async def run_single_turn_streamed(
             on_model_dispatch(dispatched)
 
     turn_steering = (
-        _TurnSteering(get_steer if steer is not None else None, dispatch)
+        _TurnSteering(
+            get_steer if steer is not None else None, dispatch, remote_consumer=remote_consumer
+        )
         if live and (steer is not None or protected_input)
         else None
     )
@@ -3766,6 +3848,9 @@ async def run_single_turn_streamed(
         response_accepted = on_response_accepted(final_response, None)
 
     has_function_calls = False
+    if remote_consumer is not None:
+        await remote_consumer.accepted()
+        _raise_if_stopped()
 
     async def after_invocation_validation(
         processed_response: ProcessedResponse | None,
@@ -3876,6 +3961,7 @@ async def run_single_turn(
     on_model_dispatch: Callable[[bool], None] | None = None,
     pending_server_items: list[RunItem] | None = None,
     steer: asyncio.Future[None] | None = None,
+    remote_consumer: RemoteConsumer | None = None,
     prepared_turn: _PreparedTurn | None = None,
 ) -> SingleStepResult | _ModelSteered:
     """Run a single non-streaming turn of the agent loop."""
@@ -3924,6 +4010,7 @@ async def run_single_turn(
             session_items_to_rewind=session_items_to_rewind,
             prompt_cache_key_resolver=prompt_cache_key_resolver,
             steer=steer,
+            remote_consumer=remote_consumer,
             model=turn.model,
             input_history=generated_items,
             defer_llm_end_hooks=True,
@@ -3932,6 +4019,8 @@ async def run_single_turn(
             reasoning_item_id_policy=reasoning_item_id_policy,
         )
     except _ModelSteered as change:
+        if remote_consumer is not None:
+            await remote_consumer.stop_watcher()
         # Allow the runner's parallel input guardrails to settle normally.
         return change
 
@@ -3940,6 +4029,10 @@ async def run_single_turn(
     response_accepted = False
     if on_response_accepted is not None:
         response_accepted = on_response_accepted(new_response, None)
+
+    if remote_consumer is not None:
+        await remote_consumer.accepted()
+        _raise_if_stopped()
 
     async def after_invocation_validation(
         _processed_response: ProcessedResponse | None,
@@ -4011,6 +4104,7 @@ async def get_new_response(
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
     on_model_dispatch: Callable[[bool], None] | None = None,
     steer: asyncio.Future[None] | None = None,
+    remote_consumer: RemoteConsumer | None = None,
     model: Model | None = None,
     input_history: list[RunItem] | None = None,
 ) -> ModelResponse:
@@ -4059,16 +4153,32 @@ async def get_new_response(
             server_conversation_tracker,
             settings if settings is not None else model_settings,
             prompt_config,
+            remote_consumer,
         )
         return steer
 
     # Keep steerable input available until the runner accepts a response.
     defer_tracking = get_steer() is not None
-    if steer is None or not steer.done():
-        await _run_llm_start_hooks(hooks, public_agent, context_wrapper, filtered)
+    hooks_started = await _run_llm_start_hooks(
+        hooks,
+        public_agent,
+        context_wrapper,
+        filtered,
+        steer=steer,
+        remote_consumer=remote_consumer,
+        get_steer=get_steer,
+    )
 
     if check_input is not None:
         await check_input(filtered.input)
+
+    if remote_consumer is not None:
+        if not hooks_started:
+            # A superseded plan cannot be revived after skipping its start hooks.
+            _raise_if_stopped()
+            raise _ModelSteered()
+        await remote_consumer.watch(get_steer() is not None)
+        _raise_if_stopped()
 
     previous_response_id = (
         server_conversation_tracker.previous_response_id
@@ -4121,7 +4231,11 @@ async def get_new_response(
     )
     reported_usage: dict[int, Usage] = {}
     turn_steering = (
-        _TurnSteering(get_steer if steer is not None else None, on_model_dispatch)
+        _TurnSteering(
+            get_steer if steer is not None else None,
+            on_model_dispatch,
+            remote_consumer=remote_consumer,
+        )
         if live and (steer is not None or protected_input)
         else None
     )
