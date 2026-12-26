@@ -1406,6 +1406,7 @@ class AgentRunner:
                             )
 
                             turn_result = await resolve_interrupted_turn(
+                                tool_use_tracker=tool_use_tracker,
                                 agent_span=current_span,
                                 bindings=current_bindings,
                                 original_input=original_input,

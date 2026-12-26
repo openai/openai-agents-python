@@ -166,6 +166,7 @@ from .guardrails import (
     run_output_guardrails,
     run_single_input_guardrail,
     run_single_output_guardrail,
+    take_renewal_worker,
     track_input_guardrail_task,
     validate_run_settings,
     wait_for_parent_input_guardrails,
@@ -698,6 +699,14 @@ async def _prepare_turn(
     return _PreparedTurn(all_tools, handoffs, system_prompt, prompt_config, output_schema)
 
 
+def _get_turn_model(agent: Agent[Any], config: RunConfig) -> Model:
+    worker = take_renewal_worker()
+    if worker is not None and worker.resolved is not None and worker.matches(agent, config):
+        _raise_if_stopped()
+        return worker.resolved[2]
+    return get_model(agent, config)
+
+
 async def check_pending_input(
     bindings: AgentBindings[TContext],
     run_config: RunConfig,
@@ -739,7 +748,7 @@ async def check_pending_input(
         # A finished answer needs no turn setup unless its receiver can take live text.
         probed_selection = get_model_selection(bindings.execution_agent, run_config)
         probed_provider = run_config.model_provider
-        model = get_model(bindings.execution_agent, run_config)
+        model = _get_turn_model(bindings.execution_agent, run_config)
         tool_use_tracker.record_model(model)
         if model.get_live_input_mode() == "defer":
             return None
@@ -766,7 +775,7 @@ async def check_pending_input(
             and selection == probed_selection
         )
         if model is None or not same_selection or run_config.model_provider is not probed_provider:
-            model = get_model(bindings.execution_agent, run_config)
+            model = _get_turn_model(bindings.execution_agent, run_config)
             tool_use_tracker.record_model(model)
         turn.model = model
         if model.get_live_input_mode() == "defer":
@@ -1923,6 +1932,7 @@ async def start_streaming(
                     base_session_items = list(run_state._session_items)
                     try:
                         turn_result = await resolve_interrupted_turn(
+                            tool_use_tracker=tool_use_tracker,
                             agent_span=current_span,
                             bindings=current_bindings,
                             original_input=run_state._original_input,
@@ -3335,7 +3345,7 @@ async def run_single_turn_streamed(
 
     model = turn.model
     if model is None:
-        model = get_model(execution_agent, run_config)
+        model = _get_turn_model(execution_agent, run_config)
         tool_use_tracker.record_model(model)
     model_settings = get_model_settings(
         public_agent,
@@ -4027,7 +4037,7 @@ async def get_new_response(
         system_instructions=system_prompt,
     )
     if model is None:
-        model = get_model(execution_agent, run_config)
+        model = _get_turn_model(execution_agent, run_config)
         tool_use_tracker.record_model(model)
     model_settings = get_model_settings(
         public_agent,

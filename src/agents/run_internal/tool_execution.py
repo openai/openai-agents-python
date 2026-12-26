@@ -1683,6 +1683,7 @@ def validate_tool_settings(
         prepared_overrides=prepared_overrides,
         overrides=config.model_settings,
         model=config.model if config.model is not None else agent.model,
+        tool_agent=agent,
     )
 
 
