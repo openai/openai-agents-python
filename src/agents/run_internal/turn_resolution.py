@@ -1159,6 +1159,25 @@ def _completed_tool_step_items(
     ]
 
 
+def _retain_renewal_response(
+    state: RunState[Any] | None, response: ModelResponse, processed: ProcessedResponse
+) -> bool:
+    """Recover a validated local renewal after an end hook fails before publication."""
+    if (
+        state is None
+        or not isinstance(state._current_step, NextStepRunAgain)
+        or not state._current_step.renewal_input_id
+    ):
+        return False
+    state._model_responses = [*state._model_responses, response]
+    state._last_processed_response = processed
+    state._current_step = NextStepInterruption(
+        interruptions=list(processed.interruptions), response_accepted=True
+    )
+    state._clear_generated_items_last_processed_marker()
+    return True
+
+
 async def execute_tools_and_side_effects(
     *,
     bindings: AgentBindings[TContext],
@@ -1381,6 +1400,7 @@ async def execute_tools_and_side_effects(
             processed_response=processed_response,
         )
 
+    finalizing_answer = False
     try:
         await _append_mcp_callback_results(
             agent=public_agent,
@@ -1472,6 +1492,7 @@ async def execute_tools_and_side_effects(
                     if handler_result.include_in_history:
                         output_text = format_final_output_text(public_agent, final_output)
                         new_step_items.append(create_message_output_item(public_agent, output_text))
+                    finalizing_answer = True
                     return await execute_final_output_call(
                         public_agent=public_agent,
                         original_input=original_input,
@@ -1556,6 +1577,7 @@ async def execute_tools_and_side_effects(
                 else:
                     final_output = potential_final_output_text or ""
                     accepts_followup = True
+                finalizing_answer = True
                 return await execute_final_output_call(
                     public_agent=public_agent,
                     original_input=original_input,
@@ -1570,8 +1592,16 @@ async def execute_tools_and_side_effects(
                     tool_output_guardrail_results=tool_output_guardrail_results,
                 )
 
-    except Exception:
-        _publish_completed_tools()
+    except (Exception, asyncio.CancelledError) as error:
+        # Preserve the complete answer if finalization failed before any local work.
+        if (
+            finalizing_answer
+            and not processed_response.has_tools_or_approvals_to_run()
+            and _retain_renewal_response(run_state, new_response, processed_response)
+        ):
+            raise
+        if not isinstance(error, asyncio.CancelledError):
+            _publish_completed_tools()
         raise
 
     return SingleStepResult(
@@ -4620,7 +4650,11 @@ async def get_single_step_result_from_response(
         else None
     )
     if after_invocation_validation is not None:
-        await after_invocation_validation(processed_response, skipped_raw_item_ids)
+        try:
+            await after_invocation_validation(processed_response, skipped_raw_item_ids)
+        except BaseException:
+            _retain_renewal_response(run_state, new_response, processed_response)
+            raise
 
     if before_side_effects is not None:
         await before_side_effects()

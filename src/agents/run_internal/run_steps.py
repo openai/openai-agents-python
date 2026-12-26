@@ -286,6 +286,9 @@ class NextStepRunAgain:
     checkpoint_reason: str | None = None
     """Why the provider paused before the next model call, if it did."""
 
+    renewal_input_id: str | None = None
+    """The local renewal admitted for this pause before a failed dispatch."""
+
 
 @dataclass
 class NextStepInterruption:

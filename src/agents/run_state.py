@@ -273,6 +273,7 @@ CURRENT_SCHEMA_VERSION = "1.26"
 MCP_APPROVAL_SCHEMA_VERSION = "1.27"
 RESPONSE_METADATA_SCHEMA_VERSION = "1.28"
 PROVIDER_ITEMS_SCHEMA_VERSION = "1.29"
+RENEWAL_SCHEMA_VERSION = "1.30"
 _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
@@ -341,6 +342,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.27": "Requires local MCP approval policies and binds calls to discovered tool definitions.",
     "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
     "1.29": "Saves provider items, effort, checkpoints, turn decisions and unpublished approvals.",
+    "1.30": "Binds an admitted deadline renewal to the checkpoint it can resume.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -922,6 +924,7 @@ class RunState(Generic[TContext, TAgent]):
     require at least 1.28. Without delivery records, older snapshots can resend hosted
     MCP approvals or status-only patch results. Provider items, saved effort updates,
     checkpoints, turn decisions and approvals awaiting their first Session save require 1.29.
+    A checkpoint with an admitted deadline renewal requires 1.30.
     Use a worker that supports the highest version needed by this run or any nested run.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
@@ -2355,6 +2358,7 @@ class RunState(Generic[TContext, TAgent]):
         need 1.27. Strict MCP omissions, tool delivery records and pending compaction
         row IDs need 1.28. Provider items, saved effort updates, checkpoints, turn
         decisions and approvals awaiting their first Session save need 1.29.
+        A checkpoint with an admitted deadline renewal needs 1.30.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -2531,6 +2535,8 @@ class RunState(Generic[TContext, TAgent]):
             result["$schemaVersion"] = (
                 PROVIDER_ITEMS_SCHEMA_VERSION if has_provider_items else MCP_APPROVAL_SCHEMA_VERSION
             )
+            if _has_renewal_binding(result):
+                result["$schemaVersion"] = RENEWAL_SCHEMA_VERSION
             result["mcp_approval_agents"] = policy_agents
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
@@ -2632,6 +2638,8 @@ class RunState(Generic[TContext, TAgent]):
             step = {"type": "next_step_run_again"}
             if self._current_step.checkpoint_reason is not None:
                 step["checkpoint_reason"] = self._current_step.checkpoint_reason
+            if self._current_step.renewal_input_id is not None:
+                step["renewal_input_id"] = self._current_step.renewal_input_id
             return step
 
         if self._current_step is None or not isinstance(self._current_step, NextStepInterruption):
@@ -4787,11 +4795,18 @@ def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
                 yield decision["default_decision"]
 
 
+def _has_renewal_binding(saved: Mapping[str, Any]) -> bool:
+    step = saved.get("current_step")
+    return (isinstance(step, Mapping) and "renewal_input_id" in step) or any(
+        child.get("$schemaVersion") == RENEWAL_SCHEMA_VERSION for child in _nested_run_states(saved)
+    )
+
+
 def _has_provider_items(saved: Mapping[str, Any]) -> bool:
     """Identify output and resume metadata that require a 1.29 reader."""
     # A reader must reject the parent before attempting best-effort child restoration.
     if any(
-        child.get("$schemaVersion") == PROVIDER_ITEMS_SCHEMA_VERSION
+        child.get("$schemaVersion") in (PROVIDER_ITEMS_SCHEMA_VERSION, RENEWAL_SCHEMA_VERSION)
         for child in _nested_run_states(saved)
     ):
         return True
@@ -4846,13 +4861,14 @@ def _validate_saved_run_state_versions(
         has_response_metadata = _has_response_metadata(saved)
         # Provider snapshots can also carry response metadata and always list approval agents.
         if (
-            version != PROVIDER_ITEMS_SCHEMA_VERSION
+            version not in (PROVIDER_ITEMS_SCHEMA_VERSION, RENEWAL_SCHEMA_VERSION)
             and (version == RESPONSE_METADATA_SCHEMA_VERSION) != has_response_metadata
         ):
             raise validation_error_factory("Invalid response metadata schema version.", UserError)
         requires_policy_list = version in (
             MCP_APPROVAL_SCHEMA_VERSION,
             PROVIDER_ITEMS_SCHEMA_VERSION,
+            RENEWAL_SCHEMA_VERSION,
         )
         if (
             version != RESPONSE_METADATA_SCHEMA_VERSION and requires_policy_list != has_mcp_policy
@@ -4889,6 +4905,10 @@ def _validate_saved_run_state_versions(
             raise validation_error_factory(
                 "Run state handoff input guardrail marker is invalid", UserError
             )
+        if _has_renewal_binding(saved) and schema < (1, 30):
+            raise validation_error_factory(
+                "Run state renewal bindings require schema 1.30 or later.", UserError
+            )
         if has_provider_items and schema < (1, 29):
             raise validation_error_factory(
                 "Run state provider items require schema 1.29 or later.", UserError
@@ -4918,7 +4938,7 @@ def _validate_run_state_schema_version(
         raise validation_error_factory(
             "Run state schema version is not supported. "
             f"Supported versions are: {supported_versions}. "
-            f"The latest supported version is {PROVIDER_ITEMS_SCHEMA_VERSION}.",
+            f"The latest supported version is {RENEWAL_SCHEMA_VERSION}.",
             UserError,
         )
     return schema_version
@@ -5399,7 +5419,8 @@ async def _build_run_state_from_json(
 
         # The last response can still describe a checkpoint the caller already resumed.
         state._current_step = NextStepRunAgain(
-            checkpoint_reason=current_step_data.get("checkpoint_reason")
+            checkpoint_reason=current_step_data.get("checkpoint_reason"),
+            renewal_input_id=current_step_data.get("renewal_input_id"),
         )
     elif current_step_data and current_step_data.get("type") == "next_step_interruption":
         interruptions: list[ToolApprovalItem] = []
@@ -6490,6 +6511,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         "Run state handoff input guardrail marker is invalid",
         "Run state approval default requires schema 1.26 or later.",
         "Run state provider items require schema 1.29 or later.",
+        "Run state renewal bindings require schema 1.30 or later.",
         "Run state approval default must be a boolean.",
         "Cannot restore a protected nested agent tool. Provide the matching "
         "tool on the parent when loading the state, or retry the original in-memory state.",
@@ -6497,7 +6519,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         (
             "Run state schema version is not supported. "
             f"Supported versions are: {', '.join(sorted(SUPPORTED_SCHEMA_VERSIONS))}. "
-            f"The latest supported version is {PROVIDER_ITEMS_SCHEMA_VERSION}."
+            f"The latest supported version is {RENEWAL_SCHEMA_VERSION}."
         ),
         "Run state agent not found in agent map",
         (

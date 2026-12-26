@@ -11,7 +11,7 @@ import hashlib
 import inspect
 import json
 from collections import Counter, deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from itertools import chain
 from typing import Any, cast
@@ -65,7 +65,11 @@ from ..memory.session import (
     _HistoryWindow,
 )
 from ..model_settings import ModelSettings
-from ..models._persistent_reasoning import has_provider_history, is_replay_output
+from ..models._persistent_reasoning import (
+    has_provider_history,
+    is_deadline_renewal,
+    is_replay_output,
+)
 from ..models.fake_id import FAKE_RESPONSES_ID
 from ..run_config import RunConfig, RunInputQueue
 from ..run_context import RunContextWrapper
@@ -103,6 +107,7 @@ from .items import (
 from .oai_conversation import OpenAIServerConversationTracker
 from .run_cancellation import _raise_if_stopped
 from .run_steps import (
+    NextStepFinalOutput,
     NextStepHandoff,
     NextStepInterruption,
     NextStepRunAgain,
@@ -209,6 +214,98 @@ def _checked_input_ids(
     return checked
 
 
+class _DeadlineRenewal:
+    """Bind a single expired Responses checkpoint to its checked input occurrences."""
+
+    def __init__(self, step: NextStepRunAgain) -> None:
+        self.step = step
+        self.pending: list[InputItem] = []
+        self.confirm: Callable[[str], Awaitable[None]]
+        self.sources: dict[int, tuple[TResponseInputItem, str | None, str | None]] = {}
+        self.prior_dispatches: set[str] | None = None
+
+    def check_failed_turn(
+        self,
+        state: RunState[Any],
+        wrapper: RunContextWrapper[Any],
+        partial: list[SingleStepResult],
+    ) -> None:
+        # A dispatch can finish before output validation or a sibling callback fails.
+        # The runner can safely resume only if it retained each dispatched call's output.
+        if self.prior_dispatches is None:
+            return
+        retained = {
+            tool_output_identity(item.raw_item)
+            for result in partial
+            for item in result.new_step_items
+            if isinstance(item, ToolCallOutputItem)
+        }
+        for call_id, record in wrapper._tool_invocations.items():
+            if (
+                record.executed
+                and call_id not in self.prior_dispatches
+                and (record.invocation_type, call_id) not in retained
+            ):
+                state._current_step = NextStepRunAgain()
+                state._terminal_unrecoverable = True
+                return
+
+    def bind_local(self, items: list[TResponseInputItem], history: list[RunItem]) -> None:
+        # Replay prepends caller history and prunes orphan calls, but never drops or
+        # reorders configuration updates. Match the generated suffix before filtering.
+        updates = (item for item in reversed(history) if is_deadline_renewal(item.raw_item))
+        eligible = {item.input_id for item in self.pending}
+        for raw in reversed(items):
+            if not is_deadline_renewal(raw):
+                self.sources[id(raw)] = (raw, None, None)
+                continue
+            source = next(updates, None)
+            key = source.input_id if isinstance(source, InputItem) else None
+            if key not in eligible and key != self.step.renewal_input_id:
+                key = None
+            self.sources[id(raw)] = (raw, key, digest_input_item(raw))
+
+    def select_local(self, items: list[TResponseInputItem]) -> str | None:
+        # Resolve retained objects first. A partial copy of identical old and new
+        # updates does not establish which one the filter kept.
+        retained = {id(item) for item in items}
+        copies = Counter(
+            digest_input_item(item)
+            for item in items
+            if id(item) not in self.sources and is_deadline_renewal(item)
+        )
+        omitted = Counter(
+            digest for identity, (_, _, digest) in self.sources.items() if identity not in retained
+        )
+        for identity, (raw, key, digest) in self.sources.items():
+            if key is None:
+                continue
+            if identity in retained:
+                if is_deadline_renewal(raw):
+                    return key
+            elif digest and copies[digest] == omitted[digest]:
+                return key
+        return None
+
+    def select_server(
+        self, items: list[TResponseInputItem], tracker: OpenAIServerConversationTracker
+    ) -> str | None:
+        eligible = {item.input_id for item in self.pending if is_deadline_renewal(item.raw_item)}
+        for item in items:
+            source = tracker.delivered_item_sources.get(id(item))
+            if source and source[2] in eligible and is_deadline_renewal(item):
+                return source[2]
+        return None
+
+    @staticmethod
+    def missing() -> UserError:
+        return UserError(
+            "Resuming an expired reasoning deadline requires a fresh 24h renewal. "
+            "Check previous attempts before staging an update with RunState.add_input() "
+            "and preserve it in filters and hooks."
+        )
+
+
 async def admit_pending_input(
     *,
     run_state: RunState[Any],
@@ -221,6 +318,7 @@ async def admit_pending_input(
     generated_items: list[RunItem],
     session_items: list[RunItem],
     input_queue: RunInputQueue | None,
+    renewal: _DeadlineRenewal | None = None,
 ) -> list[InputItem]:
     """Admit staged RunState input into the active conversation ownership boundary.
 
@@ -253,19 +351,64 @@ async def admit_pending_input(
         }
     local_session = session if server_conversation_tracker is None else None
 
-    async def admit() -> None:
-        if local_session is not None:
-            await save_result_to_session(
-                local_session, [], list(admission_items), None, store=store, wrapper=wrapper
-            )
-            if input_queue is not None:
-                input_queue._saved = len(input_queue._in_flight)
+    def publish(renewal_id: str | None) -> None:
         generated_items.extend(admission_items)
         session_items.extend(admission_items)
         if server_conversation_tracker is None:
             pending = run_state._pending_input
             pending[:] = [raw for raw in pending if id(raw) not in checked]
             run_state._retain_history(list(generated_items), session_items)
+            if renewal is not None:
+                run_state._current_step = replace(renewal.step, renewal_input_id=renewal_id)
+
+    async def admit(renewal_id: str | None = None) -> None:
+        if local_session is not None:
+            try:
+                await save_result_to_session(
+                    local_session,
+                    [],
+                    list(admission_items),
+                    None,
+                    store=store,
+                    wrapper=wrapper,
+                    resumed_write_state=run_state if renewal is not None else None,
+                )
+            except BaseException:
+                # A registered write owns this batch even if the Session lost the
+                # acknowledgement. Reconcile that write instead of staging it twice.
+                if renewal is not None and run_state._pending_session_write is not None:
+                    publish(renewal_id)
+                raise
+            if input_queue is not None:
+                input_queue._saved = len(input_queue._in_flight)
+        publish(renewal_id)
+
+    async def confirm(renewal_id: str) -> None:
+        _checked_input_ids(run_state, checked_input)
+        if server_conversation_tracker is not None:
+            # Only the response can acknowledge the staged server delta.
+            return
+        await resume_pending_session_write(
+            run_state, session, wrapper=wrapper, checked_input=checked_input
+        )
+        if admission_items:
+            _checked_input_ids(run_state, checked_input)
+            _raise_if_stopped()
+            if local_session is None:
+                await admit(renewal_id)
+            else:
+                await await_session_mutation(admit(renewal_id))
+        run_state._current_turn_persisted_item_count = 0
+        if renewal is not None:
+            renewal.prior_dispatches = {
+                key for key, record in wrapper._tool_invocations.items() if record.executed
+            }
+
+    if renewal is not None:
+        renewal.pending = admission_items
+        renewal.confirm = confirm
+        if server_conversation_tracker is None:
+            return admission_items
 
     if local_session is not None:
         # A Session can commit before propagating cancellation. Publish the same
@@ -1289,6 +1432,24 @@ def resumed_turn_items(
     return generated_items, session_items, turn_session_items
 
 
+def _withhold_recovered_live_answer(state: RunState[Any], turn: SingleStepResult) -> bool:
+    """Keep a recovered live answer out of replay until its guardrails allow publication."""
+    step = state._current_step
+    if not (
+        isinstance(step, NextStepInterruption)
+        and step.response_accepted
+        and isinstance(turn.next_step, NextStepFinalOutput)
+        and turn.next_step.accepts_followup
+        and not turn.has_recovered_items
+    ):
+        return False
+    turn.processed_response = state._last_processed_response
+    state._last_processed_response = None
+    state._model_responses = state._model_responses[:-1]
+    state._current_step = NextStepRunAgain()
+    return True
+
+
 def update_run_state_after_resume(
     run_state: RunState,
     *,
@@ -2195,21 +2356,20 @@ async def resume_pending_session_write(
             observed = digests(tail)
             committed = observed == expected
             unchanged = observed[-len(before) :] == before if before else not observed
-            # Only multi-request Conversations writes admit partially committed chunks.
-            # Other backends and single-request writes retain their atomic recovery contract.
-            partial = False
-            if (
+            # Only a short read proves the full prior count, including repeated items.
+            before_count = len(before or [])
+            complete_before = before_count < len(batch) + 1
+            multi_request = (
                 isinstance(session, OpenAIConversationsSession)
                 and not acknowledged
                 and len(batch) > _MAX_ITEMS_PER_REQUEST
-            ):
-                before_count = len(before or [])
-                complete_before = before_count < len(batch) + 1
-                # A short snapshot captured all prior history: count must agree with
-                # zero progress as well as each candidate chunk prefix. A full-size
-                # snapshot may omit older items, so repeated content remains ambiguous.
-                if complete_before:
-                    unchanged = unchanged and len(observed) == before_count
+            )
+            # Disambiguate an exact append or a possible chunk without rejecting an
+            # unrelated writer's matching suffix after a failed atomic append.
+            if complete_before and (committed or multi_request):
+                unchanged = unchanged and len(observed) == before_count
+            partial = False
+            if multi_request:
                 partial = any(
                     (not complete_before or len(observed) == before_count + count)
                     and observed[-(before_count + count) :] == (before or []) + batch[:count]
