@@ -14,11 +14,28 @@ from starlette.websockets import WebSocketState
 from agents.decorators import tool
 from agents.realtime import (
     RealtimeAgent,
+    RealtimeModelEvent,
+    RealtimeModelListener,
     RealtimePlaybackTracker,
     RealtimeRunner,
     RealtimeSession,
     RealtimeSessionEvent,
 )
+
+# Repeat one 1 kHz cycle from the TypeScript Twilio example for 150 ms at 8 kHz (mu-law).
+READY_TONE = base64.b64encode(bytes.fromhex("ff bd b5 bd ff 3d 35 3d") * 150).decode("ascii")
+
+
+def _has_phone_audio(session: object) -> bool:
+    match session:
+        case {
+            "audio": {
+                "input": {"format": {"type": "audio/pcmu"}},
+                "output": {"format": {"type": "audio/pcmu"}},
+            }
+        }:
+            return True
+    return False
 
 
 @tool
@@ -43,7 +60,7 @@ agent = RealtimeAgent(
 )
 
 
-class TwilioHandler:
+class TwilioHandler(RealtimeModelListener):
     # Example policy: bound each received message before JSON/base64 parsing.
     MAX_MESSAGE_BYTES = 64 * 1024
 
@@ -61,6 +78,8 @@ class TwilioHandler:
         self.BUFFER_SIZE_BYTES = int(self.SAMPLE_RATE * self.CHUNK_LENGTH_S)  # ~400 bytes per 50ms
 
         self._stream_sid: str | None = None
+        self._phone_audio_ready = False
+        self._waiting_for_cue = True
         self._audio_buffer: bytearray = bytearray()
         self._last_buffer_send_time = time.time()
 
@@ -112,6 +131,7 @@ class TwilioHandler:
             }
         )
 
+        self.session.model.add_listener(self)
         await self.session.enter()
 
         await self.twilio_websocket.accept()
@@ -146,6 +166,9 @@ class TwilioHandler:
 
     async def close(self) -> None:
         """Release this call's tasks, session, and WebSocket, including partial startup."""
+        self._waiting_for_cue = False
+        if self.session is not None:
+            self.session.model.remove_listener(self)
         tasks = self._background_tasks()
         for task in tasks:
             task.cancel()
@@ -181,6 +204,8 @@ class TwilioHandler:
                 await self._handle_realtime_event(event)
         except Exception as e:
             print(f"Error in realtime session loop: {e}")
+        finally:
+            self._waiting_for_cue = False
 
     async def _twilio_message_loop(self) -> None:
         """Listen for messages from Twilio WebSocket and handle them."""
@@ -201,6 +226,38 @@ class TwilioHandler:
             pass
         except Exception:
             print("Invalid or interrupted Twilio message stream")
+        finally:
+            self._waiting_for_cue = False
+
+    async def on_event(self, event: RealtimeModelEvent) -> None:
+        """Track readiness before session iteration can skip queued events on failure."""
+        if not self._waiting_for_cue:
+            return
+        if event.type in ("exception", "end_of_stream") or (
+            event.type == "connection_status" and event.status == "disconnected"
+        ):
+            self._waiting_for_cue = False
+        elif event.type == "raw_server_event":
+            raw = event.data
+            if isinstance(raw, dict) and raw.get("type") == "session.updated":
+                self._phone_audio_ready = _has_phone_audio(raw.get("session"))
+
+    async def _maybe_send_ready_tone(self) -> None:
+        if (
+            not self._waiting_for_cue
+            or not isinstance(self._stream_sid, str)
+            or not self._stream_sid
+            or not self._phone_audio_ready
+            or self.twilio_websocket.application_state != WebSocketState.CONNECTED
+            or self.twilio_websocket.client_state != WebSocketState.CONNECTED
+        ):
+            return
+
+        # Either loop can finish setup. Claim the cue before yielding to the other loop.
+        self._waiting_for_cue = False
+        await self.twilio_websocket.send_json(
+            {"event": "media", "streamSid": self._stream_sid, "media": {"payload": READY_TONE}}
+        )
 
     async def _handle_realtime_event(self, event: RealtimeSessionEvent) -> None:
         """Handle events from the realtime session."""
@@ -242,10 +299,9 @@ class TwilioHandler:
             )
         elif event.type == "audio_end":
             print("Audio end")
-        elif event.type == "raw_model_event":
-            pass
-        else:
-            pass
+        elif event.type == "raw_model_event" and self._waiting_for_cue:
+            # Keep WebSocket writes out of the model listener.
+            await self._maybe_send_ready_tone()
 
     async def _handle_twilio_message(self, message: dict[str, Any]) -> None:
         """Handle incoming messages from Twilio Media Stream."""
@@ -258,12 +314,15 @@ class TwilioHandler:
                 start_data = message.get("start", {})
                 self._stream_sid = start_data.get("streamSid")
                 print(f"Media stream started with SID: {self._stream_sid}")
+                await self._maybe_send_ready_tone()
             elif event == "media":
                 await self._handle_media_event(message)
             elif event == "mark":
                 await self._handle_mark_event(message)
             elif event == "stop":
                 print("Media stream stopped")
+        except WebSocketDisconnect:
+            raise
         except Exception as e:
             print(f"Error handling Twilio message: {e}")
 
