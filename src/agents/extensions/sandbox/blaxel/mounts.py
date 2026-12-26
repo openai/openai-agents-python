@@ -18,15 +18,15 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 import shlex
 import uuid
 import warnings
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from .... import _debug
-from ....logger import log_tool_action_warning
 from ....sandbox._mount_security import (
     _mark_mount_error_data_safe,
     redact_mount_error_data,
@@ -38,7 +38,14 @@ from ....sandbox.errors import MountConfigError
 from ....sandbox.materialization import MaterializedFile
 from ....sandbox.session.base_sandbox_session import BaseSandboxSession
 from ....sandbox.types import FileMode, Permissions
-from ....sandbox.workspace_paths import posix_path_as_path, sandbox_path_str
+from ....sandbox.workspace_paths import (
+    linux_mount_path_identity,
+    posix_path_as_path,
+    sandbox_path_str,
+)
+
+if TYPE_CHECKING:
+    from .sandbox import BlaxelSandboxSession
 
 logger = logging.getLogger(__name__)
 
@@ -582,7 +589,12 @@ class BlaxelDriveMount(Mount):
 
     Clients without read-only support reject the request; writable fallback is forbidden.
 
-    Unmarked Drive mounts remain writable.
+    Unmarked Drive mounts remain writable. Existing sandboxes must already have
+    the same Drive, subdirectory, target and access mode. Only a newly created
+    sandbox with verifiable identity can acquire new Drive mounts. If creation
+    encounters an existing name, reuse requires a manifest containing only
+    Drive entries, without account provisioning or workspace snapshots.
+    Use an unused name for other configurations.
 
     Usage::
 
@@ -606,7 +618,13 @@ class BlaxelDriveMount(Mount):
 
     def _resolve_mount_path_for_root(self, manifest_root: Path, dest: Path) -> Path:
         if self.drive_mount_path:
-            return posix_path_as_path(PurePosixPath(self.drive_mount_path))
+            target = PurePosixPath(self.drive_mount_path)
+            if "\\" in self.drive_mount_path or ".." in target.parts:
+                raise MountConfigError(
+                    message="Use a POSIX Blaxel drive_mount_path without traversal."
+                )
+            # Mirror Blaxel's leading slash before manifest bookkeeping and tar exclusions.
+            return posix_path_as_path(linux_mount_path_identity(PurePosixPath("/") / target))
         return super()._resolve_mount_path_for_root(manifest_root, dest)
 
     def model_post_init(self, context: object, /) -> None:
@@ -678,63 +696,32 @@ class BlaxelDriveMountStrategy(MountStrategyBase):
         dest: Path,
         base_dir: Path,
     ) -> list[MaterializedFile]:
-        _assert_blaxel_session(session)
-        _ = base_dir
-        config = self._resolve_config(mount, session, dest)
-        sandbox = getattr(session, "_sandbox", None)
-        if sandbox is None:
-            raise MountConfigError(
-                message="cannot access sandbox instance for drive mount",
-                context={"session_type": type(session).__name__},
+        inner = _drive_session(session)
+        async with inner._drive_update():
+            await inner._activate_drive(
+                _drive_config(mount, mount._resolve_mount_path(session, dest))
             )
-        await _attach_drive(sandbox, config)
         return []
 
     @redact_mount_error_data
     async def deactivate(
-        self,
-        mount: Mount,
-        session: BaseSandboxSession,
-        dest: Path,
-        base_dir: Path,
+        self, mount: Mount, session: BaseSandboxSession, dest: Path, base_dir: Path
     ) -> None:
-        _assert_blaxel_session(session)
-        _ = base_dir
-        config = self._resolve_config(mount, session, dest)
-        sandbox = getattr(session, "_sandbox", None)
-        if sandbox is not None:
-            await _detach_drive(sandbox, config.mount_path)
+        await _drive_session(session)._deactivate_drive(
+            _drive_config(mount, mount._resolve_mount_path(session, dest))
+        )
 
     @redact_mount_error_data
     async def teardown_for_snapshot(
-        self,
-        mount: Mount,
-        session: BaseSandboxSession,
-        path: Path,
+        self, mount: Mount, session: BaseSandboxSession, path: Path
     ) -> None:
-        _assert_blaxel_session(session)
-        effective_path = self._effective_mount_path(mount, path)
-        sandbox = getattr(session, "_sandbox", None)
-        if sandbox is not None:
-            await _detach_drive(sandbox, effective_path)
+        await self.deactivate(mount, session, path, path)
 
     @redact_mount_error_data
     async def restore_after_snapshot(
-        self,
-        mount: Mount,
-        session: BaseSandboxSession,
-        path: Path,
+        self, mount: Mount, session: BaseSandboxSession, path: Path
     ) -> None:
-        _assert_blaxel_session(session)
-        effective_path = self._effective_mount_path(mount, path)
-        config = self._resolve_config_from_source(mount, effective_path)
-        sandbox = getattr(session, "_sandbox", None)
-        if sandbox is None:
-            raise MountConfigError(
-                message="cannot access sandbox instance for drive remount",
-                context={"session_type": type(session).__name__},
-            )
-        await _attach_drive(sandbox, config)
+        await self.activate(mount, session, path, path)
 
     def build_docker_volume_driver_config(
         self,
@@ -743,96 +730,137 @@ class BlaxelDriveMountStrategy(MountStrategyBase):
         _ = mount
         return None
 
-    @staticmethod
-    def _resolve_config(
-        mount: Mount, session: BaseSandboxSession, dest: Path
-    ) -> BlaxelDriveMountConfig:
-        if not isinstance(mount, BlaxelDriveMount):
-            raise MountConfigError(
-                message="BlaxelDriveMountStrategy requires a BlaxelDriveMount entry",
-                context={"mount_type": mount.type},
-            )
-        mount_path = sandbox_path_str(mount._resolve_mount_path(session, dest))
-        return BlaxelDriveMountConfig(
-            drive_name=mount.drive_name,
-            mount_path=mount_path,
-            drive_path=mount.drive_path,
-            read_only=mount.drive_read_only,
-        )
 
-    @staticmethod
-    def _effective_mount_path(mount: Mount, fallback: Path) -> str:
-        """Return the actual mount path, preferring ``drive_mount_path`` over the manifest path."""
-        if isinstance(mount, BlaxelDriveMount) and mount.drive_mount_path:
-            return mount.drive_mount_path
-        return sandbox_path_str(fallback)
+def _drive_session(session: BaseSandboxSession) -> BlaxelSandboxSession:
+    from .sandbox import BlaxelSandboxSession
 
-    @staticmethod
-    def _resolve_config_from_source(mount: Mount, mount_path: str) -> BlaxelDriveMountConfig:
-        if not isinstance(mount, BlaxelDriveMount):
-            raise MountConfigError(
-                message="BlaxelDriveMountStrategy requires a BlaxelDriveMount entry",
-                context={"mount_type": mount.type},
-            )
-        return BlaxelDriveMountConfig(
-            drive_name=mount.drive_name,
-            mount_path=mount_path,
-            drive_path=mount.drive_path,
-            read_only=mount.drive_read_only,
-        )
+    if not isinstance(session, BlaxelSandboxSession):
+        raise MountConfigError(message="Blaxel Drives require a BlaxelSandboxSession.")
+    return session
 
 
-async def _attach_drive(sandbox: Any, config: BlaxelDriveMountConfig) -> None:
-    """Attach a Blaxel Drive to a sandbox via ``sandbox.drives.mount()``."""
-    drives = getattr(sandbox, "drives", None)
-    if drives is not None and hasattr(drives, "mount"):
-        try:
-            if config.read_only:
-                result = await drives.mount(
-                    config.drive_name, config.mount_path, config.drive_path, read_only=True
-                )
-            else:
-                result = await drives.mount(config.drive_name, config.mount_path, config.drive_path)
-            # Older Drive clients return the response dictionary directly.
-            if isinstance(result, dict):
-                success = result.get("success")
-                read_only = result.get("readOnly", result.get("read_only"))
-            else:
-                success = getattr(result, "success", None)
-                read_only = getattr(result, "read_only", None)
-            if success is False:
-                raise RuntimeError("drive mount API reported failure")
-            if config.read_only and read_only is False:
-                raise RuntimeError("drive mount API reported a writable mount")
-        except Exception as e:
-            raise MountConfigError(
-                message=f"drive mount failed for {config.drive_name}",
-                context={
-                    "drive_name": config.drive_name,
-                    "mount_path": config.mount_path,
-                    "detail": str(e),
-                },
-            ) from e
-        return
-    raise MountConfigError(
-        message="sandbox does not expose a drives API",
-        context={"sandbox_type": type(sandbox).__name__},
+def _drive_field(value: Any, name: str, wire: str) -> Any:
+    # Older clients return the wire dictionary. Newer clients use generated attributes.
+    if isinstance(value, dict):
+        return value.get(wire, value.get(name))
+    return getattr(value, name, None)
+
+
+def _mount_table_path(path: str) -> str:
+    # Blaxel reads the escaped fields of /proc/mounts without decoding them.
+    return re.sub(r"[ \t\n\\#]", lambda match: f"\\{ord(match[0]):03o}", path)
+
+
+def _drive_config(mount: Mount, path: Path) -> BlaxelDriveMountConfig:
+    if not isinstance(mount, BlaxelDriveMount):
+        raise MountConfigError(message="Expected a Blaxel Drive mount.")
+    target = linux_mount_path_identity(path).as_posix()
+    source = mount.drive_path or "/"
+    # The server splits the source at its last colon and the row on whitespace.
+    # The legacy unmount client interpolates the target into a URL verbatim.
+    if (
+        not target.startswith("/")
+        or ".." in target
+        or target == "/"
+        or any(char in target for char in "?#%")
+        or not source.startswith("/")
+        or ":" in source
+        or re.search(r"\s", _mount_table_path(source + target))
+    ):
+        raise MountConfigError(message="Blaxel cannot reliably identify this Drive path.")
+    return BlaxelDriveMountConfig(
+        mount.drive_name,
+        target,
+        source,
+        mount.drive_read_only,
     )
 
 
-async def _detach_drive(sandbox: Any, mount_path: str) -> None:
-    """Detach a Blaxel Drive from a sandbox (best-effort)."""
+_DriveRows = dict[str | None, list[Any]]
+
+
+async def _list_drives(sandbox: Any) -> _DriveRows:
+    try:
+        rows = await sandbox.drives.list()
+    except Exception:
+        rows = None
+    if not isinstance(rows, list):
+        raise MountConfigError(message="Cannot list Blaxel Drive mounts.")
+    by_target: _DriveRows = {}
+    for row in rows:
+        target = _drive_field(row, "mount_path", "mountPath")
+        # Keep unaddressable rows until all observable replacements have been retired.
+        key = None
+        if isinstance(target, str) and target.startswith("/"):
+            key = linux_mount_path_identity(PurePosixPath(target)).as_posix()
+        by_target.setdefault(key, []).append(row)
+    return by_target
+
+
+def _reject_drive_at(rows: _DriveRows, path: Path, *, subtree: bool = False) -> None:
+    target = _mount_table_path(linux_mount_path_identity(path).as_posix())
+    if target in rows or (
+        subtree
+        and any(child is not None and PurePosixPath(child).is_relative_to(target) for child in rows)
+    ):
+        raise MountConfigError(message="A Blaxel Drive occupies another mount target.")
+
+
+def _listed_drive(
+    rows: _DriveRows, config: BlaxelDriveMountConfig
+) -> Literal["match", "missing", "conflict", "unknown"]:
+    matches = rows.get(_mount_table_path(config.mount_path))
+    if not matches:
+        return "unknown" if None in rows else "missing"
+    if len(matches) != 1:
+        # A path shared by multiple mounts no longer identifies our attachment.
+        return "conflict"
+    row = matches[0]
+    name = _drive_field(row, "drive_name", "driveName")
+    path = _drive_field(row, "drive_path", "drivePath")
+    mode = _drive_field(row, "read_only", "readOnly")
+    # MountDrive and ListMounts each strip one trailing slash from the source.
+    expected = config.drive_path.removesuffix("/").removesuffix("/") or "/"
+    if (
+        (isinstance(name, str) and name != config.drive_name)
+        or (isinstance(path, str) and path != _mount_table_path(expected))
+        or (isinstance(mode, bool) and mode != config.read_only)
+    ):
+        return "conflict"
+    if not isinstance(name, str) or not isinstance(path, str) or not isinstance(mode, bool):
+        return "unknown"
+    return "match"
+
+
+async def _attach_drive(sandbox: Any, config: BlaxelDriveMountConfig) -> bool:
+    """Return whether the provider explicitly reported a writable read-only request."""
     drives = getattr(sandbox, "drives", None)
-    if drives is not None and hasattr(drives, "unmount"):
-        try:
-            await drives.unmount(mount_path)
-        except Exception as e:
-            log_tool_action_warning(
-                logger,
-                "Drive detach failed (non-fatal)",
-                e,
-                diagnostic_extra=lambda: {"mount_path": mount_path},
-            )
+    if drives is None or not hasattr(drives, "mount"):
+        raise MountConfigError(message="sandbox does not expose a drives API")
+    try:
+        args = (config.drive_name, config.mount_path, config.drive_path)
+        result = (
+            await drives.mount(*args, read_only=True)
+            if config.read_only
+            else await drives.mount(*args)
+        )
+    except Exception:
+        pass
+    else:
+        if _drive_field(result, "success", "success") is not False:
+            return config.read_only and _drive_field(result, "read_only", "readOnly") is False
+    raise MountConfigError(message="Blaxel drive mount failed.")
+
+
+async def _detach_drive(sandbox: Any, mount_path: str) -> None:
+    try:
+        result = await sandbox.drives.unmount(mount_path)
+    except Exception:
+        pass
+    else:
+        if _drive_field(result, "success", "success") is not False:
+            return
+    raise MountConfigError(message="Blaxel drive detach failed.")
 
 
 __all__ = [

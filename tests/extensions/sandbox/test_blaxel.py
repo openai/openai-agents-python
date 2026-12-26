@@ -200,6 +200,8 @@ class _FakeMetadata:
     def __init__(self, name: str = "test-sandbox", url: str = "https://test.bl.run") -> None:
         self.name = name
         self.url = url
+        self.workspace = "test"
+        self.created_at = str(uuid.uuid4())
 
 
 class _FakeSandboxModel:
@@ -211,20 +213,31 @@ class _FakeDrives:
     """Fake drives API for testing Blaxel Drive mounts."""
 
     def __init__(self) -> None:
+        self.rows: dict[str, Any] = {}
         self.mount_calls: list[tuple[str, str, str]] = []
         self.unmount_calls: list[str] = []
         self.mount_error: Exception | None = None
         self.unmount_error: Exception | None = None
 
+    async def list(self) -> list[Any]:
+        return list(self.rows.values())
+
     async def mount(self, drive_name: str, mount_path: str, drive_path: str) -> None:
         self.mount_calls.append((drive_name, mount_path, drive_path))
         if self.mount_error is not None:
             raise self.mount_error
+        self.rows[mount_path] = {
+            "driveName": drive_name,
+            "drivePath": drive_path,
+            "mountPath": mount_path,
+            "readOnly": False,
+        }
 
     async def unmount(self, mount_path: str) -> None:
         self.unmount_calls.append(mount_path)
         if self.unmount_error is not None:
             raise self.unmount_error
+        self.rows.pop(mount_path, None)
 
 
 class _FakeSandboxInstance:
@@ -244,6 +257,16 @@ class _FakeSandboxInstance:
     # Class-level stubs used by the client.
     _instances: dict[str, _FakeSandboxInstance] = {}
     _create_error: Exception | None = None
+
+    @classmethod
+    async def create(cls, config: dict[str, Any]) -> _FakeSandboxInstance:
+        if config["name"] in cls._instances:
+
+            class Conflict(Exception):
+                status_code = 409
+
+            raise Conflict
+        return await cls.create_if_not_exists(config)
 
     @classmethod
     async def create_if_not_exists(cls, config: dict[str, Any]) -> _FakeSandboxInstance:
@@ -4269,6 +4292,1096 @@ class TestCoerceExecTimeout:
 
 
 class TestDriveMounts:
+    @pytest.fixture(autouse=True)
+    def _provider(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agents.extensions.sandbox.blaxel import sandbox as mod
+
+        monkeypatch.setattr(mod, "_import_blaxel_sdk", lambda: _FakeSandboxInstance)
+
+    async def _owned(
+        self, manifest: Manifest | None = None, *, pause: bool = True
+    ) -> tuple[Any, _FakeSandboxInstance]:
+        from agents.extensions.sandbox.blaxel import (
+            BlaxelDriveMount,
+            BlaxelDriveMountStrategy,
+            BlaxelSandboxClient,
+            BlaxelSandboxClientOptions,
+        )
+
+        manifest = manifest or Manifest(
+            root="/workspace",
+            entries={
+                "data": BlaxelDriveMount(
+                    drive_name="test-drive", mount_strategy=BlaxelDriveMountStrategy()
+                )
+            },
+        )
+        session = await BlaxelSandboxClient(token="test").create(
+            manifest=manifest, options=BlaxelSandboxClientOptions(name="test", pause_on_exit=pause)
+        )
+        return session, _FakeSandboxInstance._instances["test"]
+
+    @staticmethod
+    def _mount(name: str = "test-drive", *, read_only: bool = False, path: str = "") -> Any:
+        from agents.extensions.sandbox.blaxel import BlaxelDriveMount, BlaxelDriveMountStrategy
+
+        return BlaxelDriveMount(
+            drive_name=name,
+            drive_mount_path=path,
+            drive_read_only=read_only,
+            mount_strategy=BlaxelDriveMountStrategy(),
+        )
+
+    @pytest.mark.asyncio
+    async def test_drive_target_matches_snapshot_exclusions(self) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient
+
+        session, fake = await self._owned(
+            Manifest(root="/workspace", entries={"data": self._mount(path="/workspace/private")})
+        )
+        await session.start()
+        await session.shutdown()
+        client = BlaxelSandboxClient(token="test")
+        resumed = await client.resume(session.state)
+        fake.fs.files[f"/tmp/bl-persist-{session.state.session_id.hex}.tar"] = _make_tar({})
+        await resumed.persist_workspace()
+        assert any("--exclude=./private" in cmd["command"] for cmd, _ in fake.process.exec_calls)
+        with pytest.raises(MountConfigError):
+            alias = Manifest(
+                root="/workspace", entries={"data": self._mount(path=r"/workspace\private")}
+            )
+            await client.resume(session.state.model_copy(update={"manifest": alias}))
+        assert not fake.drives.unmount_calls
+
+    @pytest.mark.asyncio
+    async def test_runner_waits_for_capture_without_replaying_files(self) -> None:
+        from agents import RunConfig, Runner
+        from agents.sandbox import SandboxAgent
+        from agents.sandbox.entries import File
+        from agents.testing import ScriptedModel
+        from tests.test_responses import get_final_output_message
+
+        manifest = Manifest(
+            root="/workspace", entries={"data": self._mount(), "note": File(content=b"original")}
+        )
+        session, fake = await self._owned(manifest)
+        await session.start()
+        await session.write("/workspace/note", io.BytesIO(b"edited"))
+        reading, finish = asyncio.Event(), asyncio.Event()
+
+        async def read_tar(path: str) -> bytes:
+            reading.set()
+            await finish.wait()
+            return _make_tar({})
+
+        fake.fs.read_binary = read_tar  # type: ignore[method-assign]
+        capture = asyncio.create_task(session.persist_workspace())
+        await asyncio.wait_for(reading.wait(), 5)
+        stream = io.BytesIO(b"retry")
+        with pytest.raises(MountConfigError):
+            await session.write("/workspace/retry", stream)
+        assert stream.tell() == 0
+        probe = session.running
+        entered = asyncio.Event()
+
+        async def health() -> bool:
+            entered.set()
+            return await probe()
+
+        session.running = health
+        agent = SandboxAgent(
+            name="test", model=ScriptedModel(steps=[[get_final_output_message("ok")]])
+        )
+        config = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(session=session))
+        run = asyncio.create_task(Runner.run(agent, "hello", run_config=config))
+        await asyncio.wait_for(entered.wait(), 5)
+        finish.set()
+        await capture
+        assert (await run).final_output == "ok"
+        assert fake.fs.files["/workspace/note"] == b"edited"
+        await session.write("/workspace/retry", stream)
+        assert fake.fs.files["/workspace/retry"] == b"retry"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("block", ["mkdir", "upload"])
+    async def test_pause_waits_for_hydration_cleanup(self, block: str) -> None:
+        session, fake = await self._owned()
+        await session.start()
+        tar_path = f"/tmp/bl-hydrate-{session.state.session_id.hex}.tar"
+        entered, finish = asyncio.Event(), asyncio.Event()
+        mkdir, write, execute = fake.fs.mkdir, fake.fs.write_binary, fake.process.exec
+
+        async def suspend() -> None:
+            entered.set()
+            await finish.wait()
+
+        async def mkdir_root(path: str) -> None:
+            if block == "mkdir":
+                await suspend()
+            await mkdir(path)
+
+        async def upload(path: str, data: bytes) -> None:
+            if block == "upload":
+                await suspend()
+            await write(path, data)
+
+        async def command(config: dict[str, Any], **kwargs: object) -> _FakeExecResult:
+            if "rm -f -- " + tar_path in config["command"]:
+                fake.fs.files.pop(tar_path, None)
+            return await execute(config, **kwargs)
+
+        fake.fs.mkdir = mkdir_root  # type: ignore[method-assign]
+        fake.fs.write_binary = upload  # type: ignore[method-assign]
+        fake.process.exec = command  # type: ignore[method-assign]
+        hydrate = asyncio.create_task(
+            session.hydrate_workspace(io.BytesIO(_make_tar({"file": b"ok"})))
+        )
+        await asyncio.wait_for(entered.wait(), 5)
+        close = asyncio.create_task(session.shutdown())
+        await asyncio.sleep(0)
+        assert not close.done()
+        finish.set()
+        await hydrate
+        await close
+        assert any(path == tar_path for path, _ in fake.fs.write_binary_calls)
+        assert tar_path not in fake.fs.files
+
+    @pytest.mark.asyncio
+    async def test_escaped_listing_is_not_a_slash_alias(self) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient
+
+        target = "/workspace/a b"
+        session, fake = await self._owned(
+            Manifest(root="/workspace", entries={"data": self._mount(path=target)})
+        )
+        mount = fake.drives.mount
+
+        async def escaped(name: str, path: str, source: str) -> None:
+            await mount(name, path, source)
+            fake.drives.rows[path]["mountPath"] = r"/workspace/a\040b"
+
+        fake.drives.mount = escaped  # type: ignore[method-assign]
+        await session.start()
+        await session.shutdown()
+        client = BlaxelSandboxClient(token="test")
+        state = session.state.model_copy(
+            update={
+                "manifest": Manifest(
+                    root="/workspace", entries={"data": self._mount(path="/workspace/a/040b")}
+                )
+            }
+        )
+        with pytest.raises(MountConfigError):
+            await client.resume(state)
+        assert not fake.drives.unmount_calls
+
+    @pytest.mark.asyncio
+    async def test_lost_claim_cannot_detach_identical_peer(self) -> None:
+        session, fake = await self._owned()
+        listing = fake.drives.list
+        seen = False
+
+        async def interrupted() -> list[Any]:
+            nonlocal seen
+            rows = await listing()
+            if rows and seen:
+                # The last check saw no attachment. A peer has since acquired the same one.
+                seen = False
+                return []
+            seen = bool(rows)
+            return rows
+
+        fake.drives.list = interrupted  # type: ignore[method-assign]
+        with pytest.raises(MountConfigError):
+            await session.start()
+        await session.shutdown()
+        assert not fake.drives.unmount_calls
+        assert "/workspace/data" in fake.drives.rows
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("replaced", [True, False])
+    async def test_incomplete_listing_does_not_mask_sibling_ownership(self, replaced: bool) -> None:
+        manifest = Manifest(
+            root="/workspace", entries={name: self._mount(name) for name in ("a", "b")}
+        )
+        session, fake = await self._owned(manifest)
+        listing = fake.drives.list
+        observed = False
+
+        async def incomplete() -> list[Any]:
+            nonlocal observed
+            rows = [dict(row) for row in await listing()]
+            if observed or len(rows) == 2:
+                for row in rows:
+                    if row["driveName"] == "a":
+                        del row["readOnly"]
+                    elif replaced and not observed:
+                        # A peer replaces B and later mounts the original source again.
+                        row["driveName"] = "peer"
+                observed = True
+            return rows
+
+        fake.drives.list = incomplete  # type: ignore[method-assign]
+        with pytest.raises(MountConfigError):
+            await session.start()
+        assert fake.drives.unmount_calls == ([] if replaced else ["/workspace/b"])
+        with pytest.raises(MountConfigError, match="cleanup failed"):
+            await session.shutdown()
+        assert "/workspace/a" in fake.drives.rows
+        fake.drives.list = listing  # type: ignore[method-assign]
+        await session.shutdown()
+        assert set(fake.drives.rows) == ({"/workspace/b"} if replaced else set())
+        assert fake.drives.unmount_calls.count("/workspace/a") == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stage", ["preview", "token", "healthy"])
+    async def test_private_preview_observes_drive_failure(self, stage: str) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient, BlaxelSandboxClientOptions
+
+        session = await BlaxelSandboxClient(token="test").create(
+            manifest=Manifest(root="/workspace", entries={"data": self._mount()}),
+            options=BlaxelSandboxClientOptions(name="test", exposed_port_public=False),
+        )
+        await session.start()
+        fake = _FakeSandboxInstance._instances["test"]
+        tokens = fake.previews.next_preview.tokens
+        entered, finish = asyncio.Event(), asyncio.Event()
+        # Suspend one provider response so the failed release completes before publication.
+        provider, method = (
+            (tokens, "create") if stage == "token" else (fake.previews, "create_if_not_exists")
+        )
+        request = getattr(provider, method)
+
+        async def gate(value: Any) -> Any:
+            entered.set()
+            await finish.wait()
+            return await request(value)
+
+        with patch.object(provider, method, side_effect=gate):
+            operation = asyncio.create_task(session.resolve_exposed_port(8080))
+            await asyncio.wait_for(entered.wait(), 5)
+            if stage != "healthy":
+                fake.drives.unmount_error = RuntimeError("unavailable")
+                with pytest.raises(WorkspaceArchiveReadError):
+                    await session.persist_workspace()
+            finish.set()
+            if stage == "healthy":
+                assert (await operation).query
+            else:
+                with pytest.raises(MountConfigError):
+                    await operation
+        assert len(tokens.create_calls) == (0 if stage == "preview" else 1)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("gone", ["get", "delete", "terminated", "pending"])
+    async def test_shutdown_retires_confirmed_absence(
+        self, monkeypatch: pytest.MonkeyPatch, gone: str
+    ) -> None:
+        from agents.extensions.sandbox.blaxel import sandbox as mod
+
+        class NotFound(Exception):
+            status_code = 404
+
+        monkeypatch.setattr(mod, "_import_sandbox_api_error", lambda: NotFound)
+        session, fake = await self._owned(pause=gone == "pending")
+        await session.start()
+        delete = AsyncMock(side_effect=NotFound() if gone == "delete" else TimeoutError())
+        monkeypatch.setattr(fake, "delete", delete)
+        if gone == "pending":
+            fake.drives.unmount_error = RuntimeError("unavailable")
+            with pytest.raises(WorkspaceArchiveReadError):
+                await session.persist_workspace()
+        elif gone != "delete":
+            # The delete request may finish remotely even when the response is lost.
+            with pytest.raises(MountConfigError) as exc:
+                await session.shutdown()
+            assert exc.value.retryable is True
+        if gone == "terminated":
+            monkeypatch.setattr(fake, "status", "TERMINATED", raising=False)
+        elif gone != "delete":
+            monkeypatch.setattr(_FakeSandboxInstance, "get", AsyncMock(side_effect=NotFound()))
+        await session.shutdown()
+        await session.shutdown()
+        assert not await session.running()
+        if gone == "pending":
+            delete.assert_not_awaited()
+            assert fake.drives.unmount_calls == ["/workspace/data"]
+        else:
+            delete.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["get", "delete"])
+    async def test_shutdown_delete_error_is_bounded_and_retryable(
+        self, monkeypatch: pytest.MonkeyPatch, failure: str
+    ) -> None:
+        session, fake = await self._owned(pause=False)
+        await session.start()
+        delete = AsyncMock(wraps=fake.delete)
+        monkeypatch.setattr(fake, "delete", delete)
+        if failure == "get":
+            lookup = AsyncMock(side_effect=[TimeoutError("SECRET_PROVIDER_MESSAGE"), fake])
+            monkeypatch.setattr(_FakeSandboxInstance, "get", lookup)
+        else:
+            delete.side_effect = RuntimeError("SECRET_PROVIDER_MESSAGE")
+        emit = AsyncMock()
+        session._instrumentation.emit = emit
+        with pytest.raises(MountConfigError, match="deletion failed") as exc:
+            await session.shutdown()
+        assert exc.value.__context__ is None and exc.value.__cause__ is None
+        event = emit.await_args_list[-1].args[0]
+        assert exc.value.retryable is True
+        assert event.error_retryable is True
+        assert "deletion failed" in event.error_message
+        assert "SECRET" not in str(exc.value) + event.error_message
+        assert not fake._deleted
+        if failure == "get":
+            delete.assert_not_awaited()
+        delete.reset_mock(side_effect=True)
+        await session.shutdown()
+        await session.shutdown()
+        delete.assert_awaited_once_with()
+        assert fake._deleted
+
+    @pytest.mark.asyncio
+    async def test_health_and_pause_during_snapshot_preserve_drive(self) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient
+
+        session, fake = await self._owned()
+        await session.start()
+        listing = fake.drives.list
+        checking, finish_check = asyncio.Event(), asyncio.Event()
+        reading, finish_read = asyncio.Event(), asyncio.Event()
+
+        async def suspended_listing() -> list[Any]:
+            if not checking.is_set():
+                checking.set()
+                await finish_check.wait()
+            return await listing()
+
+        async def read_tar(path: str) -> bytes:
+            assert not fake.drives.rows
+            reading.set()
+            await finish_read.wait()
+            return _make_tar({})
+
+        fake.drives.list = suspended_listing  # type: ignore[method-assign]
+        fake.fs.read_binary = read_tar  # type: ignore[method-assign]
+        health = asyncio.create_task(session.running())
+        await asyncio.wait_for(checking.wait(), 5)
+        capture = asyncio.create_task(session.persist_workspace())
+        await asyncio.sleep(0)
+        assert not fake.drives.unmount_calls
+        finish_check.set()
+        assert await health
+        await asyncio.wait_for(reading.wait(), 5)
+        closing = asyncio.create_task(session.shutdown())
+        await asyncio.sleep(0)
+        assert not closing.done()
+        finish_read.set()
+        await capture
+        await closing
+        assert "/workspace/data" in fake.drives.rows
+        resumed = await BlaxelSandboxClient(token="test").resume(session.state)
+        await resumed.start()
+        assert await resumed.running()
+
+    @pytest.mark.asyncio
+    async def test_injected_runner_checks_drive_before_model(self) -> None:
+        from agents import RunConfig, Runner
+        from agents.sandbox import SandboxAgent
+        from agents.testing import ScriptedModel
+        from tests.test_responses import get_final_output_message
+
+        session, fake = await self._owned()
+        await session.start()
+        model = ScriptedModel(steps=[[get_final_output_message("ok")]])
+        agent = SandboxAgent(name="test", model=model)
+        config = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(session=session))
+        result = await Runner.run(agent, "hello", run_config=config)
+        assert result.final_output == "ok"
+        fake.drives.rows.clear()
+        with pytest.raises(MountConfigError):
+            await Runner.run(agent, "hello", run_config=config)
+        assert not fake._deleted
+        assert len(fake.drives.mount_calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_new_drive_rechecked_on_snapshot_restore(self) -> None:
+        session, fake = await self._owned()
+        await session.start()
+        fake.fs.files[f"/tmp/bl-persist-{session.state.session_id.hex}.tar"] = _make_tar({})
+        await session.persist_workspace()
+        assert fake.drives.unmount_calls == ["/workspace/data"]
+        assert len(fake.drives.mount_calls) == 2
+        assert await session.running()
+        fake.drives.mount_error = RuntimeError("unavailable")
+        with pytest.raises(WorkspaceArchiveReadError):
+            await session.persist_workspace()
+        assert not await session.running()
+        assert not fake.drives.rows
+
+    @pytest.mark.asyncio
+    async def test_reused_sandbox_name_cannot_transfer_cleanup(self) -> None:
+        session, fake = await self._owned(pause=False)
+        await session.start()
+        other = await _FakeSandboxInstance.create_if_not_exists({"name": "test"})
+        with pytest.raises(MountConfigError) as exc:
+            await session.shutdown()
+        assert exc.value.retryable is False
+        assert not fake._deleted and not other._deleted
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_drive_needs_fresh_evidence_for_cleanup(self) -> None:
+        session, fake = await self._owned()
+        listing = fake.drives.list
+
+        async def fail_after_mount() -> list[Any]:
+            if fake.drives.mount_calls:
+                raise RuntimeError("unavailable")
+            return await listing()
+
+        fake.drives.list = fail_after_mount  # type: ignore[method-assign]
+        with pytest.raises(MountConfigError):
+            await session.start()
+        assert not fake.drives.unmount_calls
+        fake.drives.list = listing  # type: ignore[method-assign]
+        await session.shutdown()
+        assert fake.drives.unmount_calls == ["/workspace/data"]
+        assert not fake.drives.rows
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("existing", [None, True, False])
+    async def test_shared_drive_is_borrowed_only_when_matching(self, existing: bool | None) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient, BlaxelSandboxClientOptions
+
+        fake = await _FakeSandboxInstance.create({"name": "test"})
+        if existing is not None:
+            fake.drives.rows["/mnt/shared"] = {
+                "driveName": "test-drive",
+                "mountPath": "/mnt/shared",
+                "drivePath": "/",
+                "readOnly": existing,
+            }
+        manifest = Manifest(
+            root="/workspace", entries={"data": self._mount(read_only=True, path="/mnt/shared")}
+        )
+        client = BlaxelSandboxClient(token="test")
+        session = await client.create(
+            manifest=manifest, options=BlaxelSandboxClientOptions(name="test")
+        )
+        if existing is True:
+            await session.start()
+            assert await session.running()
+            fake.fs.files[f"/tmp/bl-persist-{session.state.session_id.hex}.tar"] = _make_tar({})
+            await session.persist_workspace()
+        else:
+            with pytest.raises(MountConfigError):
+                await session.start()
+            assert not fake.process.exec_calls
+        await session.shutdown()
+        await client.delete(session)
+        assert not fake._deleted
+        assert not fake.drives.mount_calls and not fake.drives.unmount_calls
+
+    @pytest.mark.asyncio
+    async def test_partial_start_rolls_back_only_the_new_mount(self) -> None:
+        manifest = Manifest(
+            root="/workspace",
+            entries={name: self._mount(name) for name in ("first", "second", "third")},
+        )
+        session, fake = await self._owned(manifest)
+        await fake.drives.mount("first", "/workspace/first", "/")
+        mount = fake.drives.mount
+
+        async def fail_third(name: str, target: str, source: str) -> Any:
+            if name == "third":
+                return {"success": False}
+            return await mount(name, target, source)
+
+        fake.drives.mount = AsyncMock(side_effect=fail_third)  # type: ignore[method-assign]
+        with pytest.raises(MountConfigError, match="mount failed"):
+            await session.start()
+        assert fake.drives.unmount_calls == ["/workspace/second"]
+        assert list(fake.drives.rows) == ["/workspace/first"]
+        await session.shutdown()
+        assert not fake._deleted
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("echo", [True, False])
+    async def test_mode_mismatch_and_failed_rollback(self, echo: bool) -> None:
+        from types import SimpleNamespace
+
+        target = "/mnt/actual"
+        session, fake = await self._owned(
+            Manifest(root="/workspace", entries={"data": self._mount(read_only=True, path=target)})
+        )
+
+        # Simulate a peer winning the race or a provider explicitly attaching the wrong mode.
+        async def writable(name: str, path: str, source: str, *, read_only: bool) -> Any:
+            assert read_only
+            fake.drives.rows[path] = SimpleNamespace(
+                drive_name=name, mount_path=path, drive_path=source, read_only=False
+            )
+            return {"success": True, "readOnly": echo, "mountPath": "/mnt/untrusted"}
+
+        fake.drives.mount = AsyncMock(side_effect=writable)  # type: ignore[method-assign]
+        unmount = fake.drives.unmount
+        failure = AsyncMock(return_value=SimpleNamespace(success=False))
+        fake.drives.unmount = failure  # type: ignore[method-assign]
+        with pytest.raises(MountConfigError, match="mount failed"):
+            await session.start()
+        assert not await session.running()
+        for action in (
+            session.exec("pwd"),
+            session.pty_write_stdin(session_id=1, chars="x"),
+            session.persist_workspace(),
+            session.apply_manifest(),
+        ):
+            with pytest.raises(MountConfigError):
+                await action
+        if echo:
+            failure.assert_not_awaited()
+        else:
+            failure.assert_awaited_once_with(target)
+        fake.drives.unmount = unmount  # type: ignore[method-assign]
+        await session.shutdown()
+        await session.shutdown()
+        assert fake.drives.unmount_calls == ([] if echo else [target])
+        assert (target in fake.drives.rows) is echo
+
+    @pytest.mark.asyncio
+    async def test_resume_checks_live_drive_without_replaying_workspace(self) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient
+
+        session, fake = await self._owned()
+        await session.start()
+        await session.shutdown()
+        client = BlaxelSandboxClient(token="test")
+        state = client.deserialize_session_state(session.state.model_dump(mode="json"))
+        fake.process.exec_calls.clear()
+        resumed = await client.resume(state)
+        await resumed.start()
+        assert not fake.process.exec_calls
+        fake.drives.rows["/workspace/data"]["readOnly"] = True
+        with pytest.raises(MountConfigError):
+            await resumed.start()
+        fake.drives.rows.clear()
+        with pytest.raises(MountConfigError):
+            await client.resume(state)
+        assert len(fake.drives.mount_calls) == 1
+        assert not fake.drives.unmount_calls
+
+    @pytest.mark.asyncio
+    async def test_injected_borrower_rejects_runner_workspace_changes(self) -> None:
+        from agents import RunConfig, Runner
+        from agents.sandbox import SandboxAgent
+        from agents.sandbox.capabilities import Capability
+        from agents.sandbox.entries import File
+        from agents.testing import ScriptedModel
+        from tests.test_responses import get_final_output_message
+
+        class AddFile(Capability):
+            type: str = "blaxel-add-test-file"
+
+            def process_manifest(self, manifest: Manifest) -> Manifest:
+                manifest.entries["note"] = File(content=b"replace")
+                return manifest
+
+        peer = await _FakeSandboxInstance.create({"name": "test"})
+        await peer.drives.mount("test-drive", "/workspace/data", "/")
+        peer.fs.files["/workspace/note"] = b"peer data"
+        session, _ = await self._owned()
+        config = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(session=session))
+        model = ScriptedModel(steps=[[get_final_output_message("ok")]])
+        user = SandboxAgent(name="user", model=model, run_as="sandbox-user")
+        with pytest.raises(MountConfigError, match="unused sandbox name"):
+            await Runner.run(user, "hello", run_config=config)
+        assert not peer.process.exec_calls and not session.state.manifest.users
+
+        plain = SandboxAgent(name="plain", model=model)
+        assert (await Runner.run(plain, "hello", run_config=config)).final_output == "ok"
+        peer.process.exec_calls.clear()
+        writer = SandboxAgent(name="writer", model=model, capabilities=[AddFile()])
+        with pytest.raises(MountConfigError, match="unused sandbox name"):
+            await Runner.run(writer, "hello", run_config=config)
+        assert not peer.process.exec_calls
+        assert peer.fs.files["/workspace/note"] == b"peer data"
+        assert "note" not in session.state.manifest.entries
+
+    @pytest.mark.asyncio
+    async def test_duplicate_drive_and_bucket_rejected_before_create(self) -> None:
+        bucket = S3Mount(
+            bucket="public", mount_path=Path("//workspace/data"), mount_strategy=_bl_strategy()
+        )
+        manifest = Manifest(root="/workspace", entries={"data": self._mount(), "other": bucket})
+        with pytest.raises(MountConfigError, match="Duplicate"):
+            await self._owned(manifest)
+        assert not _FakeSandboxInstance._instances
+
+    @pytest.mark.asyncio
+    async def test_cancelled_archive_environment_restores_detached_drive(self) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient
+        from agents.sandbox.manifest import Environment, EnvValue
+
+        class Lookup(EnvValue):
+            type: str = "blaxel-test-lookup"
+
+            async def resolve(self) -> str:
+                if cancel:
+                    raise asyncio.CancelledError
+                return "ok"
+
+        cancel = False
+        manifest = Manifest(
+            root="/workspace",
+            entries={"data": self._mount()},
+            environment=Environment(value={"LOOKUP": Lookup()}),
+        )
+        session, fake = await self._owned(manifest)
+        await session.start()
+        cancel = True
+        with pytest.raises(asyncio.CancelledError):
+            await session.persist_workspace()
+        assert fake.drives.unmount_calls == ["/workspace/data"]
+        assert "/workspace/data" in fake.drives.rows
+        cancel = False
+        await session.shutdown()
+        resumed = await BlaxelSandboxClient(token="test").resume(session.state)
+        assert await resumed.running()
+
+    @pytest.mark.asyncio
+    async def test_create_conflict_rejects_unverified_bucket_before_access(self) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient, BlaxelSandboxClientOptions
+
+        manifest = Manifest(
+            root="/workspace",
+            entries={
+                "data": self._mount(),
+                "bucket": S3Mount(bucket="public", mount_strategy=_bl_strategy()),
+            },
+        )
+        session, original = await self._owned(manifest, pause=False)
+        await session.start()
+        assert any(
+            "s3fs public " in command["command"] for command, _ in original.process.exec_calls
+        )
+        await session.shutdown()
+
+        # A missing bucket and a peer's FUSE bucket are indistinguishable in drives.list().
+        peer = await _FakeSandboxInstance.create_if_not_exists({"name": "test"})
+        await peer.drives.mount("test-drive", "/workspace/data", "/")
+        client = BlaxelSandboxClient(token="test")
+        with patch.object(_FakeSandboxInstance, "get", wraps=_FakeSandboxInstance.get) as lookup:
+            with pytest.raises(MountConfigError, match="unused sandbox name"):
+                await client.create(
+                    manifest=manifest, options=BlaxelSandboxClientOptions(name="test")
+                )
+            peer.fs.files["/workspace/bucket/peer.txt"] = b"peer data"
+            with pytest.raises(MountConfigError, match="unused sandbox name"):
+                await client.resume(session.state)
+            lookup.assert_not_awaited()
+        assert peer.fs.files == {"/workspace/bucket/peer.txt": b"peer data"}
+        assert not peer.process.exec_calls and not peer.drives.unmount_calls and not peer._deleted
+
+    @pytest.mark.asyncio
+    async def test_drive_only_resume_can_borrow_after_create_conflict(self) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient
+
+        session, _ = await self._owned(pause=False)
+        await session.start()
+        await session.shutdown()
+        peer = await _FakeSandboxInstance.create_if_not_exists({"name": "test"})
+        await peer.drives.mount("test-drive", "/workspace/data", "/")
+        resumed = await BlaxelSandboxClient(token="test").resume(session.state)
+        await resumed.start()
+        assert await resumed.running()
+        await resumed.aclose()
+        assert not peer.process.exec_calls and not peer.drives.unmount_calls and not peer._deleted
+
+    @pytest.mark.asyncio
+    async def test_bucket_teardown_protects_nested_borrowed_drive(self) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient
+
+        manifest = Manifest(
+            root="/workspace",
+            entries={
+                "bucket": S3Mount(bucket="public", mount_strategy=_bl_strategy()),
+                "data": self._mount(path="/workspace/bucket/data"),
+            },
+        )
+        session, fake = await self._owned(manifest)
+        await session.start()
+        await session.shutdown()
+        client = BlaxelSandboxClient(token="test")
+        resumed = await client.resume(session.state)
+        await resumed.start()
+        fake.process.exec_calls.clear()
+        with pytest.raises(WorkspaceArchiveReadError) as exc:
+            await resumed.persist_workspace()
+        assert isinstance(exc.value.cause, MountConfigError)
+        assert not fake.process.exec_calls and not fake.drives.unmount_calls
+        assert "/workspace/bucket/data" in fake.drives.rows
+        await resumed.shutdown()
+        assert await (await client.resume(session.state)).running()
+
+    @pytest.mark.asyncio
+    async def test_bucket_target_cannot_release_a_late_peer_drive(self) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient
+
+        bucket = S3Mount(
+            bucket="public",
+            mount_path=Path("/workspace/shared files"),
+            mount_strategy=_bl_strategy(),
+        )
+        manifest = Manifest(root="/workspace", entries={"data": self._mount(), "bucket": bucket})
+        session, fake = await self._owned(manifest)
+        await session.start()
+        await session.shutdown()
+        client = BlaxelSandboxClient(token="test")
+        resumed = await client.resume(session.state)
+        await resumed.start()
+        assert await resumed.running()
+        fake.process.exec_calls.clear()
+        target = r"/workspace/shared\040files"
+        await fake.drives.mount("peer", target, "/")
+        with pytest.raises(MountConfigError):
+            await resumed.persist_workspace()
+        with pytest.raises(MountConfigError):
+            await client.resume(session.state)
+        await resumed.shutdown()
+        assert not fake.process.exec_calls and not fake.drives.unmount_calls
+        assert fake.drives.rows[target]["driveName"] == "peer"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("recover", [False, True])
+    async def test_snapshot_timeout_retries_only_after_recovery(self, recover: bool) -> None:
+        session, fake = await self._owned()
+        await session.start()
+        fake.fs.files[f"/tmp/bl-persist-{session.state.session_id.hex}.tar"] = _make_tar({})
+        execute = fake.process.exec
+        attempts = 0
+
+        async def timeout_once(config: dict[str, Any], **kwargs: object) -> _FakeExecResult:
+            nonlocal attempts
+            if "bl-persist-" in config["command"] and "tar " in config["command"]:
+                attempts += 1
+                if attempts == 1:
+                    if not recover:
+                        fake.drives.mount_error = RuntimeError("unavailable")
+                    raise asyncio.TimeoutError
+            return await execute(config, **kwargs)
+
+        fake.process.exec = timeout_once  # type: ignore[method-assign]
+        with patch.object(asyncio, "sleep", new=AsyncMock()):
+            if recover:
+                await session.persist_workspace()
+                assert attempts == 2 and await session.running()
+            else:
+                with pytest.raises(WorkspaceArchiveReadError) as exc:
+                    await session.persist_workspace()
+                assert isinstance(exc.value.cause, ExecTimeoutError)
+                assert isinstance(exc.value.cause.cause, asyncio.TimeoutError)
+                assert attempts == 1 and not await session.running()
+
+    @pytest.mark.asyncio
+    async def test_unstarted_snapshot_session_can_close(self, tmp_path: Path) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient, BlaxelSandboxClientOptions
+        from agents.sandbox.snapshot import LocalSnapshotSpec
+
+        session = await BlaxelSandboxClient(token="test").create(
+            manifest=Manifest(root="/workspace", entries={"data": self._mount()}),
+            snapshot=LocalSnapshotSpec(base_path=tmp_path),
+            options=BlaxelSandboxClientOptions(name="test"),
+        )
+        fake = _FakeSandboxInstance._instances["test"]
+        with patch.object(fake, "delete", wraps=fake.delete) as delete:
+            await session.aclose()
+            await session.aclose()
+            delete.assert_awaited_once_with()
+        assert not fake.process.exec_calls and not fake.fs.read_binary_calls
+        assert not fake.drives.mount_calls and not fake.drives.unmount_calls
+        assert not await session.state.snapshot.restorable()
+
+    @pytest.mark.asyncio
+    async def test_snapshot_conflict_preserves_saved_and_peer_workspaces(
+        self, tmp_path: Path
+    ) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient, BlaxelSandboxClientOptions
+        from agents.sandbox.snapshot import LocalSnapshotSpec
+
+        client = BlaxelSandboxClient(token="test")
+        manifest = Manifest(root="/workspace", entries={"data": self._mount()})
+        options = BlaxelSandboxClientOptions(name="test")
+        session = await client.create(
+            manifest=manifest, options=options, snapshot=LocalSnapshotSpec(base_path=tmp_path)
+        )
+        await session.start()
+        saved = _make_tar({"note": b"original edit"})
+        fake = _FakeSandboxInstance._instances["test"]
+        fake.fs.files[f"/tmp/bl-persist-{session.state.session_id.hex}.tar"] = saved
+        await session.aclose()
+
+        peer = await _FakeSandboxInstance.create_if_not_exists({"name": "test"})
+        await peer.drives.mount("test-drive", "/workspace/data", "/")
+        peer.fs.files["/workspace/note"] = b"peer edit"
+        with pytest.raises(MountConfigError, match="unused sandbox name"):
+            await client.resume(session.state)
+        with pytest.raises(MountConfigError, match="unused sandbox name"):
+            await client.create(manifest=manifest, options=options, snapshot=session.state.snapshot)
+        assert peer.fs.files == {"/workspace/note": b"peer edit"}
+        assert not peer._deleted and not peer.process.exec_calls and not peer.drives.unmount_calls
+        with await session.state.snapshot.restore() as archive:
+            assert archive.read() == saved
+
+        # Once the name is free, a fresh backend receives the saved workspace and the Drive.
+        del _FakeSandboxInstance._instances["test"]
+        resumed = await client.resume(session.state)
+        await resumed.start()
+        fresh = _FakeSandboxInstance._instances["test"]
+        assert "/workspace/data" in fresh.drives.rows
+        payload = next(data for path, data in fresh.fs.write_binary_calls if "bl-hydrate-" in path)
+        with tarfile.open(fileobj=io.BytesIO(payload)) as tar:
+            note = tar.extractfile("note")
+            assert note is not None and note.read() == b"original edit"
+
+    @pytest.mark.asyncio
+    async def test_sink_probe_failure_cannot_silently_skip_snapshot(self, tmp_path: Path) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient, BlaxelSandboxClientOptions
+        from agents.sandbox.session import Instrumentation, WorkspaceJsonlSink
+        from agents.sandbox.snapshot import LocalSnapshotSpec
+
+        sink = WorkspaceJsonlSink(workspace_relpath=Path("out.jsonl"), mode="sync", flush_every=100)
+        client = BlaxelSandboxClient(token="test", instrumentation=Instrumentation(sinks=[sink]))
+        session = await client.create(
+            manifest=Manifest(root="/workspace", entries={"data": self._mount()}),
+            snapshot=LocalSnapshotSpec(base_path=tmp_path),
+            options=BlaxelSandboxClientOptions(name="test", pause_on_exit=False),
+        )
+        fake = _FakeSandboxInstance._instances["test"]
+        await session.start()
+        await session.write("/workspace/note", io.BytesIO(b"edited"))
+        # The synchronous stop event probes health before the backend tries to save.
+        list_drives = fake.drives.list
+
+        async def timeout_once() -> list[Any]:
+            fake.drives.list = list_drives  # type: ignore[method-assign]
+            raise TimeoutError
+
+        with patch.object(fake.drives, "list", timeout_once):
+            with pytest.raises(MountConfigError):
+                await session.aclose()
+        assert not fake._deleted
+        assert fake.fs.files["/workspace/note"] == b"edited"
+        assert not list(tmp_path.iterdir())
+        await session.shutdown()
+        assert fake._deleted
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("pause", [False, True])
+    async def test_snapshot_aclose_retries_only_shutdown(self, tmp_path: Path, pause: bool) -> None:
+        from agents.extensions.sandbox.blaxel import BlaxelSandboxClient, BlaxelSandboxClientOptions
+        from agents.sandbox.snapshot import LocalSnapshotSpec
+
+        session = await BlaxelSandboxClient(token="test").create(
+            manifest=Manifest(root="/workspace", entries={"data": self._mount()}),
+            snapshot=LocalSnapshotSpec(base_path=tmp_path),
+            options=BlaxelSandboxClientOptions(name="test", pause_on_exit=pause),
+        )
+        fake = _FakeSandboxInstance._instances["test"]
+        await session.start()
+        archive = _make_tar({"note": b"saved"})
+        target = f"/tmp/bl-persist-{session.state.session_id.hex}.tar"
+        fake.fs.files[target] = archive
+        if not pause:
+            with patch.object(fake, "delete", side_effect=TimeoutError):
+                with pytest.raises(MountConfigError) as exc:
+                    await session.aclose()
+                assert exc.value.retryable is True
+        await session.aclose()
+        await session.aclose()
+        assert fake.fs.read_binary_calls.count(target) == 1
+        with await session.state.snapshot.restore() as saved:
+            assert saved.read() == archive
+        assert fake._deleted is not pause
+
+    @pytest.mark.asyncio
+    async def test_bucket_restored_while_sibling_drive_is_pending(self) -> None:
+        from agents.sandbox.manifest import Environment, EnvValue
+
+        lookups = 0
+
+        class Lookup(EnvValue):
+            type: str = "blaxel-test-counting-lookup"
+
+            async def resolve(self) -> str:
+                nonlocal lookups
+                lookups += 1
+                return "ok"
+
+        manifest = Manifest(
+            environment=Environment(value={"LOOKUP": Lookup()}),
+            root="/workspace",
+            entries={
+                "bucket": S3Mount(bucket="public", mount_strategy=_bl_strategy()),
+                "data": self._mount(),
+            },
+        )
+        session, fake = await self._owned(manifest)
+        await session.start()
+        fake.process.exec_calls.clear()
+        fake.drives.unmount_error = RuntimeError("unavailable")
+        with pytest.raises(WorkspaceArchiveReadError) as exc:
+            await session.persist_workspace()
+        assert "detach failed" in str(exc.value.cause)
+        commands = [config["command"] for config, _ in fake.process.exec_calls]
+        assert any("fusermount" in command for command in commands)
+        assert any("s3fs public /workspace/bucket" in command for command in commands)
+        assert not any("tar " in command for command in commands)
+        assert lookups > 0
+        lookups = 0
+        with pytest.raises(MountConfigError):
+            await session.exec("pwd")
+        assert lookups == 0
+        fake.drives.unmount_error = None
+        await session.shutdown()
+        assert not fake.drives.rows
+
+    @pytest.mark.asyncio
+    async def test_protected_mount_preserves_replacement_during_pending_cleanup(self) -> None:
+        bucket = S3Mount(
+            bucket="test",
+            access_key_id="AKID",
+            secret_access_key="test-storage-secret",
+            mount_strategy=_bl_strategy(),
+        )
+        manifest = Manifest(
+            root="/workspace", entries={"data": self._mount(), "bucket": bucket}
+        ).with_in_container_mount_credential_exposure_acknowledged("bucket")
+        session, fake = await self._owned(manifest, pause=False)
+        await session.start()
+        fake.drives.unmount_error = RuntimeError("unavailable")
+        with pytest.raises(WorkspaceArchiveReadError):
+            await session.persist_workspace()
+        other = await _FakeSandboxInstance.create_if_not_exists({"name": "test"})
+        emit = AsyncMock()
+        session._instrumentation.emit = emit
+        with pytest.raises(MountConfigError) as exc:
+            await session.shutdown()
+        event = emit.await_args_list[-1].args[0]
+        assert event.error_code == exc.value.error_code
+        assert event.error_retryable is exc.value.retryable is False
+        assert "test-storage-secret" not in str(exc.value) + event.error_message
+        assert not fake._deleted and not other._deleted
+        assert fake.drives.unmount_calls == ["/workspace/data"]
+        assert not other.drives.unmount_calls
+
+    @pytest.mark.asyncio
+    async def test_partial_snapshot_detach_restores_sibling_before_retry(self) -> None:
+        # The provider can reject one release while earlier targets are already detached.
+        manifest = Manifest(
+            root="/workspace", entries={name: self._mount(name) for name in ("a", "b")}
+        )
+        session, fake = await self._owned(manifest)
+        await session.start()
+        fake.process.exec_calls.clear()
+        unmount = fake.drives.unmount
+        attempts: list[str] = []
+
+        async def fail_second(path: str) -> Any:
+            attempts.append(path)
+            if path == "/workspace/b" and len(attempts) <= 3:
+                return {"success": False}
+            return await unmount(path)
+
+        fake.drives.unmount = fail_second  # type: ignore[method-assign]
+        with pytest.raises(WorkspaceArchiveReadError) as capture:
+            await session.persist_workspace()
+        assert isinstance(capture.value.cause, MountConfigError)
+        assert "detach failed" in str(capture.value.cause)
+        assert not fake.process.exec_calls
+        assert set(fake.drives.rows) == {"/workspace/a", "/workspace/b"}
+        assert not await session.running()
+        with pytest.raises(MountConfigError):
+            await session.exec("pwd")
+
+        emit = AsyncMock()
+        session._instrumentation.emit = emit
+        with pytest.raises(MountConfigError, match="cleanup failed") as exc:
+            await session.shutdown()
+        assert exc.value.retryable is True
+        assert emit.await_args_list[-1].args[0].error_retryable is True
+        await session.shutdown()
+        assert attempts == ["/workspace/a", "/workspace/b", "/workspace/b", "/workspace/b"]
+        assert set(fake.drives.rows) == {"/workspace/a"}
+
+    @pytest.mark.asyncio
+    async def test_failed_snapshot_restore_preserves_other_drives_and_primary_error(self) -> None:
+        # Reverse restoration must preserve successes both before and after a failed mount.
+        manifest = Manifest(
+            root="/workspace", entries={name: self._mount(name) for name in ("a", "b", "c")}
+        )
+        session, fake = await self._owned(manifest)
+        await session.start()
+        mount = fake.drives.mount
+
+        async def restore(name: str, path: str, source: str) -> None:
+            if name == "b":
+                raise RuntimeError("unavailable")
+            await mount(name, path, source)
+
+        fake.drives.mount = restore  # type: ignore[method-assign]
+        fake.process.next_result = _FakeExecResult(exit_code=1, stderr="tar error")
+        with pytest.raises(WorkspaceArchiveReadError) as capture:
+            await session.persist_workspace()
+        assert capture.value.context["reason"] == "tar_failed"
+        assert not await session.running()
+        await session.shutdown()
+        assert set(fake.drives.rows) == {"/workspace/a", "/workspace/c"}
+        assert fake.drives.unmount_calls == ["/workspace/a", "/workspace/b", "/workspace/c"]
+
+    @pytest.mark.asyncio
+    async def test_snapshot_detach_failure_blocks_tar_and_protects_replacement(self) -> None:
+        session, fake = await self._owned()
+        await session.start()
+        fake.process.exec_calls.clear()
+        failure = AsyncMock(return_value={"success": False})
+        fake.drives.unmount = failure  # type: ignore[method-assign]
+        with pytest.raises(WorkspaceArchiveReadError):
+            await session.persist_workspace()
+        assert not fake.process.exec_calls
+        assert not await session.running()
+        fake.drives.rows["/workspace/data"]["driveName"] = "peer"
+        await session.shutdown()
+        fake.drives.rows["/workspace/data"]["driveName"] = "test-drive"
+        await session.shutdown()
+        failure.assert_awaited_once()
+        assert "/workspace/data" in fake.drives.rows
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [True, False])
+    async def test_late_drive_acquisition_is_settled(self, cancel: bool) -> None:
+        session, fake = await self._owned()
+        started, proceed = asyncio.Event(), asyncio.Event()
+        mount = fake.drives.mount
+
+        async def late(*args: str) -> None:
+            started.set()
+            await proceed.wait()
+            await mount(*args)
+
+        fake.drives.mount = AsyncMock(side_effect=late)  # type: ignore[method-assign]
+        task = asyncio.create_task(session.start())
+        await asyncio.wait_for(started.wait(), 5)
+        if cancel:
+            task.cancel()
+        closing = asyncio.create_task(session.shutdown())
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError if cancel else MountConfigError):
+            await task
+        await closing
+        assert not fake.drives.rows
+        assert fake.drives.unmount_calls == ["/workspace/data"]
+
     @pytest.mark.asyncio
     async def test_persist_keeps_drive_attached_for_reconnect(
         self, fake_sandbox: _FakeSandboxInstance
@@ -4290,6 +5403,12 @@ class TestDriveMounts:
                 ),
             },
         )
+        fake_sandbox.drives.rows["/workspace/actual"] = {
+            "driveName": "test-drive",
+            "drivePath": "/",
+            "mountPath": "/workspace/actual",
+            "readOnly": False,
+        }
         fake_sandbox.drives.mount_error = RuntimeError("cannot reattach")
         fake_sandbox.fs.files[f"/tmp/bl-persist-{session.state.session_id.hex}.tar"] = _make_tar({})
         await session.persist_workspace()
@@ -4341,9 +5460,18 @@ class TestDriveMounts:
         )
 
         # This double observes provider mount options, which scripted sessions do not expose.
-        fake = _FakeSandboxInstance()
-        provider_mount = AsyncMock(return_value=SimpleNamespace(success=True))
+        wrapped, fake = await self._owned()
+        session = wrapped._inner
+
+        async def record_mount(name: str, path: str, source: str, read_only: bool = False) -> Any:
+            fake.drives.rows[path] = SimpleNamespace(
+                drive_name=name, mount_path=path, drive_path=source, read_only=read_only
+            )
+            return SimpleNamespace(success=True)
+
+        provider_mount = AsyncMock(side_effect=record_mount)
         fake.drives.mount = provider_mount  # type: ignore[method-assign]
+        session.state.manifest = Manifest(root="/workspace")
         strategy = BlaxelDriveMountStrategy()
         mount = BlaxelDriveMount(
             drive_name="test-drive",
@@ -4354,7 +5482,6 @@ class TestDriveMounts:
         )
         manifest = Manifest(entries={"data": mount})
         restored = Manifest.model_validate_json(manifest.model_dump_json()).entries["data"]
-        session = _make_session(fake)
         if operation == "activate":
             await strategy.activate(restored, session, Path("/workspace/data"), Path("/workspace"))
         else:
@@ -4378,8 +5505,9 @@ class TestDriveMounts:
             BlaxelDriveMountStrategy,
         )
 
-        fake = _FakeSandboxInstance()
-        session = _make_session(fake)
+        wrapped, fake = await self._owned()
+        session = wrapped._inner
+        session.state.manifest = Manifest(root="/workspace")
         strategy = BlaxelDriveMountStrategy()
         options = {} if read_only is None else {"drive_read_only": read_only}
         mount = BlaxelDriveMount(drive_name="test-drive", mount_strategy=strategy, **options)
@@ -4412,11 +5540,12 @@ class TestDriveMounts:
             BlaxelDriveMountStrategy,
         )
 
-        fake = _FakeSandboxInstance()
+        wrapped, fake = await self._owned()
+        session = wrapped._inner
         result = {"success": False} if as_dict else SimpleNamespace(success=False)
         provider_mount = AsyncMock(return_value=result)
         fake.drives.mount = provider_mount  # type: ignore[method-assign]
-        session = _make_session(fake)
+        session.state.manifest = Manifest(root="/workspace")
         strategy = BlaxelDriveMountStrategy()
         mount = BlaxelDriveMount(
             drive_name="test-drive", drive_read_only=read_only, mount_strategy=strategy
@@ -4441,7 +5570,8 @@ class TestDriveMounts:
             BlaxelDriveMountStrategy,
         )
 
-        fake = _FakeSandboxInstance()
+        wrapped, fake = await self._owned()
+        session = wrapped._inner
         result = (
             {"success": True, response_key: False}
             if response_key
@@ -4449,7 +5579,7 @@ class TestDriveMounts:
         )
         provider_mount = AsyncMock(return_value=result)
         fake.drives.mount = provider_mount  # type: ignore[method-assign]
-        session = _make_session(fake)
+        session.state.manifest = Manifest(root="/workspace")
         strategy = BlaxelDriveMountStrategy()
         mount = BlaxelDriveMount(
             drive_name="test-drive", drive_read_only=True, mount_strategy=strategy
@@ -4509,54 +5639,25 @@ class TestDriveMounts:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("redacted", [True, False], ids=["redacted", "diagnostic"])
-    async def test_detach_drive_error_logged_not_raised(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
-        caplog: pytest.LogCaptureFixture,
-        redacted: bool,
+    async def test_detach_drive_error_is_safe(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, redacted: bool
     ) -> None:
         from agents.extensions.sandbox.blaxel.mounts import _detach_drive
 
-        mount_path = "/mnt/SECRET_DRIVE_PATH"
-        error = RuntimeError("SECRET_UNMOUNT_ERROR")
         sandbox = _FakeSandboxInstance()
-        sandbox.drives.unmount_error = error
+        sandbox.drives.unmount_error = RuntimeError("SECRET_UNMOUNT_ERROR")
         monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", redacted)
-        caplog.set_level(logging.WARNING)
-
-        # Should not raise; error is logged.
-        await _detach_drive(sandbox, mount_path)
-
-        record = next(
-            record
-            for record in caplog.records
-            if "Drive detach failed" in logging.Formatter().format(record)
-        )
-        if redacted:
-            assert record.msg == "%s"
-            assert record.args == ("Drive detach failed (non-fatal)",)
-            assert record.exc_info is None
-            assert record.exc_text is None
-            assert "openai_agents_diagnostic_context" not in record.__dict__
-            assert error not in record.__dict__.values()
-            rendered = logging.Formatter().format(record)
-            assert mount_path not in rendered
-            assert "SECRET_UNMOUNT_ERROR" not in rendered
-        else:
-            assert record.__dict__["openai_agents_diagnostic_context"] == {"mount_path": mount_path}
-            assert record.exc_info is not None
-            assert record.exc_info[1] is error
-            assert "SECRET_UNMOUNT_ERROR" in logging.Formatter().format(record)
+        with pytest.raises(MountConfigError, match="detach failed") as failure:
+            await _detach_drive(sandbox, "/mnt/SECRET_DRIVE_PATH")
+        assert failure.value.__context__ is None
+        assert "SECRET" not in str(failure.value) + caplog.text
 
     @pytest.mark.asyncio
     async def test_detach_drive_no_drives_api(self) -> None:
         from agents.extensions.sandbox.blaxel.mounts import _detach_drive
 
-        class _NoDrives:
-            pass
-
-        # Should not raise when drives API is missing.
-        await _detach_drive(_NoDrives(), "/mnt/data")
+        with pytest.raises(MountConfigError, match="detach failed"):
+            await _detach_drive(object(), "/mnt/data")
 
     @pytest.mark.asyncio
     async def test_drive_strategy_validate_wrong_mount_type(self) -> None:

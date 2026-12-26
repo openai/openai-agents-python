@@ -82,6 +82,7 @@ from ..tracing import SpanError, response_span
 from ..usage import (
     Usage,
     _attach_raw_usage_snapshot,
+    _derive_missing_response_total,
     _mark_request_completed_without_usage,
     _raw_usage_snapshot,
     _requests_for_response_without_usage,
@@ -337,6 +338,7 @@ class _ResponseStreamWithRequestId:
         event_type = getattr(event, "type", None)
         if event_type in self._TERMINAL_EVENT_TYPES:
             self._yielded_terminal_event = True
+            _derive_missing_response_total(getattr(event, "response", None))
         if event_type == "response.completed":
             _mark_transport_request_without_usage(getattr(event, "response", None))
         return event
@@ -1020,6 +1022,7 @@ class OpenAIResponsesModel(Model):
         if not stream:
             persistent = has_persistent_reasoning(model_settings)
             response = await client.responses.create(**create_kwargs)
+            _derive_missing_response_total(response)
             if persistent:
                 failed = not is_completion(response) and checkpoint_reason(response) is None
             elif any(
@@ -1656,6 +1659,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                         }
                         if is_terminal_event:
                             yielded_terminal_event = True
+                            _derive_missing_response_total(getattr(event, "response", None))
                         if event_type == "response.completed":
                             _mark_transport_request_without_usage(getattr(event, "response", None))
                         yield event

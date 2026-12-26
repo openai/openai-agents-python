@@ -126,6 +126,8 @@ def _session(provider: str, content: _Content, *, status: int = 200) -> Any:
             )
         )
     elif provider == "blaxel":
+        # This streaming fixture bypasses the constructor and has no Drive mounts.
+        session._drive_session = False
         session._sandbox = SimpleNamespace(
             fs=SimpleNamespace(
                 url="https://example.invalid",
