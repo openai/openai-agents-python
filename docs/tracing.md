@@ -272,6 +272,6 @@ The integration maintainers provide support for their integrations. Inclusion in
 -   [Datadog](https://docs.datadoghq.com/llm_observability/instrumentation/auto_instrumentation/?tab=python#openai-agents)
 -   [Latitude](https://docs.latitude.so/telemetry/frameworks/openai-agents)
 -   [DProvenanceKit](https://dprovenance.dev/openai-agents/)
--   [Tuning Engines](https://github.com/cerebrixos-org/tuning-engines-cli/tree/main/packages/tuning-agents#openai-agents-sdk)
+-   [Tuning Engines](https://pypi.org/project/tuning-engines/#description)
 -   [Laminar](https://laminar.sh/docs/tracing/integrations/openai-agents-sdk)
 -   [Noveum](https://github.com/Noveum/noveum-trace/blob/main/docs/OPENAI_AGENTS_INTEGRATION.md)
