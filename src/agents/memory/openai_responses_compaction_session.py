@@ -264,6 +264,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         If the store cannot confirm an acknowledged append, compaction skips the
         request even with force=True. A later call retries the read.
 
+        Manual calls skip compaction if a synchronous function call lacks its
+        output or a hosted MCP approval request lacks its response, even with
+        force=True. Call again after resolving the pending requests.
+
         Manual calls replace the complete stored history, even when the underlying
         retrieval default exposes fewer items to the compaction request. A finite
         max_rollback_items budget checks the complete rollback history before loading
@@ -388,7 +392,12 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             if not snapshot.complete:
                 raise ValueError("Cannot safely compact incomplete branch history")
         elif not is_automatic and self.max_rollback_items is not None:
-            await self._read_rollback_items(observe_tail=read_items is None)
+            # Check all rows that would be replaced without retaining hidden
+            # history across the policy callback. Outer encryption verifies below.
+            rollback, _ = await self._read_rollback_items(observe_tail=read_items is None)
+            if read_items is None and _has_incomplete_tool_groups(rollback, automatic=False):
+                return
+            del rollback
 
         decision = await self._ensure_compaction_candidates(
             read_items, budget=None if is_automatic else self.max_rollback_items
@@ -409,6 +418,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             if scope is not self._compaction_scope:
                 return
             if not _matches_manual_window(session_items, snapshot.items):
+                return
+            if _has_incomplete_tool_groups(snapshot.items, automatic=False):
                 return
         if is_automatic and _stop_requested():
             return
@@ -523,29 +534,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                     return
                 suffix_start += boundary
                 session_items = session_items[boundary:]
-            # Keep tool/program groups intact, including pending approval calls in
-            # complete history. Wait for their outputs rather than compacting the
-            # calls away or sending an incomplete group to the compaction API.
-            if (
-                drop_orphan_function_calls(
-                    session_items, output_pruning_indexes=set(range(len(session_items)))
-                )
-                != session_items
-            ):
-                return
-            # Hosted MCP approvals use request IDs rather than tool call IDs, so
-            # the tool-group check above does not cover their request/response pair.
-            mcp_request_ids = {
-                identity.request_id
-                for item in session_items
-                if (identity := get_hosted_mcp_approval_request_identity(item)) is not None
-            }
-            mcp_response_ids = {
-                item.get("approval_request_id")
-                for item in session_items
-                if item.get("type") == "mcp_approval_response"
-            }
-            if mcp_request_ids != mcp_response_ids:
+            if _has_incomplete_tool_groups(session_items, automatic=True):
                 return
             compaction_candidate_items = select_compaction_candidate_items(session_items)
             # A bounded reload may include history omitted from the hook's initial
@@ -573,8 +562,20 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 verified, complete = await check_history(rollback_limit)
                 if not complete or not _matches_manual_window(session_items, verified):
                     return
+                if _has_incomplete_tool_groups(verified, automatic=False):
+                    return
                 # Keep decrypted items outside the approved window out of provider tracebacks.
                 del verified
+            else:
+                # The selected input and rollback history can come from different
+                # reads. Neither may contain an unresolved call or approval.
+                if _has_incomplete_tool_groups(session_items, automatic=False):
+                    return
+                if self.max_rollback_items is None:
+                    history, _ = await self._read_rollback_items(observe_tail=False)
+                    if _has_incomplete_tool_groups(history, automatic=False):
+                        return
+                    del history
 
         if is_automatic and snapshot is None and self.max_rollback_items is not None:
             _, matches = await self._read_rollback_items(observe_tail=read_items is None)
@@ -659,6 +660,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 observe_tail=read_items is None
             )
             if not matches:
+                return
+            # A pending call may become visible only after the provider returns.
+            if not is_automatic and _has_incomplete_tool_groups(previous_items, automatic=False):
                 return
             try:
                 await self._replace_underlying_session_items(
@@ -1261,6 +1265,36 @@ def _normalize_compaction_input_file(content_item: dict[str, Any]) -> dict[str, 
         normalized["detail"] = detail
 
     return normalized
+
+
+def _has_incomplete_tool_groups(items: list[TResponseInputItem], *, automatic: bool) -> bool:
+    # Automatic suffixes must be self-contained. Manual history can omit calls
+    # through filtering and can include replayable external async calls.
+    if (
+        drop_orphan_function_calls(
+            items,
+            pruning_indexes=None
+            if automatic
+            else {index for index, item in enumerate(items) if item.get("type") == "function_call"},
+            output_pruning_indexes=set(range(len(items))) if automatic else None,
+            preserve_pending_async_calls=not automatic,
+        )
+        != items
+    ):
+        return True
+
+    # Hosted MCP approvals pair by request ID, independently of tool call IDs.
+    requests = {
+        identity.request_id
+        for item in items
+        if (identity := get_hosted_mcp_approval_request_identity(item)) is not None
+    }
+    responses = {
+        item.get("approval_request_id")
+        for item in items
+        if item.get("type") == "mcp_approval_response"
+    }
+    return requests != responses if automatic else not requests.issubset(responses)
 
 
 def _matches_manual_window(

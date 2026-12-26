@@ -1443,6 +1443,7 @@ class TestOpenAIResponsesCompactionSession:
                     TOOL_CALL_SESSION_DESCRIPTION_KEY: "Look up a record.",
                 },
             ),
+            {"type": "function_call_output", "call_id": "call_123", "output": "found"},
         ]
         error = asyncio.CancelledError() if failure == "cancel_add" else RuntimeError(failure)
 
@@ -1499,6 +1500,7 @@ class TestOpenAIResponsesCompactionSession:
                     TOOL_CALL_SESSION_DESCRIPTION_KEY: "Lookup private records.",
                 },
             ),
+            {"type": "function_call_output", "call_id": "call_123", "output": "found"},
         ]
         compacted_items: list[TResponseInputItem] = [
             cast(
@@ -1563,6 +1565,7 @@ class TestOpenAIResponsesCompactionSession:
                     TOOL_CALL_SESSION_DESCRIPTION_KEY: "Lookup private records.",
                 },
             ),
+            {"type": "function_call_output", "call_id": "call_123", "output": "found"},
         ]
         compacted_items: list[TResponseInputItem] = [
             cast(
