@@ -4,7 +4,9 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 from collections.abc import Iterator, Sequence
+from functools import partial
 from typing import cast
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import urlencode
@@ -13,9 +15,22 @@ from xml.etree import ElementTree
 import pytest
 from fastapi.testclient import TestClient
 from starlette.types import Message, Scope
-from starlette.websockets import WebSocketDisconnect, WebSocketState
+from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
-from agents.realtime import RealtimeSession
+from agents.realtime import (
+    RealtimeModelAudioEvent,
+    RealtimeModelAudioInterruptedEvent,
+    RealtimeModelSendAudio,
+    RealtimeRunner,
+    RealtimeSession,
+    RealtimeSessionEvent,
+)
+from agents.realtime.model_events import (
+    RealtimeModelEndOfStreamEvent,
+    RealtimeModelExceptionEvent,
+    RealtimeModelRawServerEvent,
+)
+from agents.realtime.testing import ScriptedRealtimeModel
 from examples.realtime.twilio import server, twilio_handler
 
 AUTH_TOKEN = "synthetic-twilio-auth-token"
@@ -32,6 +47,7 @@ def sign(url: str, params: Sequence[tuple[str, str]] = ()) -> str:
 
 class FakeSession:
     def __init__(self) -> None:
+        self.model = Mock()
         self.enter = AsyncMock()
         self.close = AsyncMock()
         self.audio_received = asyncio.Event()
@@ -110,7 +126,9 @@ def test_signed_webhook_uses_configured_origin(client: TestClient, method: str) 
     headers["X-Twilio-Signature"] = sign(PUBLIC_URL + path, signed_params)
     response = client.request(method, path, content=body, headers=headers)
     assert response.status_code == 200
-    stream = ElementTree.fromstring(response.text).find("Connect/Stream")
+    twiml = ElementTree.fromstring(response.text)
+    assert "Please speak after the beep." in (twiml.findtext("Say") or "")
+    stream = twiml.find("Connect/Stream")
     assert stream is not None
     assert stream.attrib["url"] == "wss://voice.example.test/media-stream"
     response = client.request(method, path + "&tampered=1", content=body, headers=headers)
@@ -248,6 +266,152 @@ def test_startup_failure_closes_partial_session(client: TestClient, session: Fak
         ):
             pass
     session.close.assert_awaited_once()
+    session.model.remove_listener.assert_called_once_with(
+        session.model.add_listener.call_args.args[0]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "order",
+    ["start_first", "settings_first", "changed", "stop", "disconnect", "model_end", "model_error"],
+)
+async def test_caller_ready_tone(monkeypatch: pytest.MonkeyPatch, order: str) -> None:
+    phone = {"format": {"type": "audio/pcmu"}}
+    ready = RealtimeModelRawServerEvent(
+        data={"type": "session.updated", "session": {"audio": {"input": phone, "output": phone}}}
+    )
+    initial_settings = order in ("settings_first", "changed", "model_end", "model_error")
+    model = ScriptedRealtimeModel(connect_events=[ready] if initial_settings else [], strict=False)
+    monkeypatch.setattr(twilio_handler, "RealtimeRunner", partial(RealtimeRunner, model=model))
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-openai-key")
+    monkeypatch.setenv("TWILIO_STARTUP_BUFFER_CHUNKS", "0")
+    monkeypatch.setenv("TWILIO_STARTUP_DELAY_S", "0")
+
+    # Observe each loop after it handles an event so negative checks cannot race queued work.
+    processed = asyncio.Event()
+    reading = asyncio.Event()
+    incoming: asyncio.Queue[Message] = asyncio.Queue()
+    incoming.put_nowait({"type": "websocket.connect"})
+    sent: list[dict] = []
+
+    class Handler(twilio_handler.TwilioHandler):
+        async def _handle_realtime_event(self, event: RealtimeSessionEvent) -> None:
+            await super()._handle_realtime_event(event)
+            if event.type == "raw_model_event" and event.data.type == "raw_server_event":
+                processed.set()
+
+    async def receive() -> Message:
+        reading.set()
+        return await incoming.get()
+
+    async def send(message: Message) -> None:
+        if message["type"] == "websocket.send":
+            sent.append(json.loads(message["text"]))
+            if order == "settings_first" and len(sent) == 1:
+                # Deliver a duplicate on the model loop while the Twilio send is suspended.
+                await update(ready)
+
+    async def deliver(message: dict) -> None:
+        reading.clear()
+        incoming.put_nowait({"type": "websocket.receive", "text": json.dumps(message)})
+        await asyncio.wait_for(reading.wait(), timeout=2)
+
+    async def update(event: RealtimeModelRawServerEvent) -> None:
+        processed.clear()
+        await model.emit(event)
+        await asyncio.wait_for(processed.wait(), timeout=2)
+
+    handler = Handler(WebSocket({"type": "websocket"}, receive, send))
+    start = {"event": "start", "start": {"streamSid": "MZtest"}}
+    try:
+        await handler.start()
+        if initial_settings:
+            await asyncio.wait_for(processed.wait(), timeout=2)
+        if order == "model_error":
+            # Session iteration closes the failed model before raising to the handler.
+            close_model = model.close
+
+            async def start_during_close() -> None:
+                await deliver(start)
+                await close_model()
+
+            monkeypatch.setattr(model, "close", start_during_close)
+            # A queued update can reach the iterator while the following exception does not.
+            await model.emit(
+                ready, RealtimeModelExceptionEvent(exception=ConnectionError("closed"))
+            )
+            await asyncio.wait_for(handler.wait_until_done(), timeout=2)
+            assert model.closed
+            assert sent == []
+            return
+        if order == "model_end":
+            await model.emit(RealtimeModelEndOfStreamEvent())
+            await asyncio.wait_for(handler.wait_until_done(), timeout=2)
+            await deliver(start)
+            assert sent == []
+            return
+        if order == "changed":
+            await update(RealtimeModelRawServerEvent(data={"type": "session.updated"}))
+        assert sent == []
+        await deliver(start)
+        if order in ("stop", "disconnect"):
+            if order == "stop":
+                incoming.put_nowait({"type": "websocket.receive", "text": '{"event":"stop"}'})
+            else:
+                incoming.put_nowait({"type": "websocket.disconnect", "code": 1006})
+            await asyncio.wait_for(handler.wait_until_done(), timeout=2)
+            await update(ready)
+            assert sent == []
+            return
+        if order != "settings_first":
+            assert sent == []
+            await update(
+                RealtimeModelRawServerEvent(data={**ready.data, "type": "session.created"})
+            )
+            for side in ("input", "output"):
+                audio = {"input": phone, "output": phone}
+                audio[side] = {"format": {"type": "audio/pcm"}}
+                await update(
+                    RealtimeModelRawServerEvent(
+                        data={"type": "session.updated", "session": {"audio": audio}}
+                    )
+                )
+            assert sent == []
+            await update(ready)
+        assert len(sent) == 1
+        cue = sent[0]
+        assert cue["event"] == "media" and cue["streamSid"] == "MZtest"
+        samples = base64.b64decode(cue["media"]["payload"], validate=True)
+        assert len(samples) == 1200 and len(set(samples)) > 1
+        await deliver(start)
+        await update(ready)
+        assert len(sent) == 1
+        assert model.sent_events == ()
+
+        audio_bytes = b"\x01" * 400
+        payload = base64.b64encode(audio_bytes).decode()
+        await deliver({"event": "media", "media": {"payload": payload}})
+        assert model.sent_events == (RealtimeModelSendAudio(audio=audio_bytes),)
+        await model.emit(
+            RealtimeModelAudioEvent(
+                data=audio_bytes, response_id="r", item_id="i", content_index=0
+            ),
+            RealtimeModelAudioInterruptedEvent(item_id="i", content_index=0),
+        )
+        await update(ready)
+        assert sent[1:] == [
+            {"event": "media", "streamSid": "MZtest", "media": {"payload": payload}},
+            {"event": "mark", "streamSid": "MZtest", "mark": {"name": "1"}},
+            {"event": "clear", "streamSid": "MZtest"},
+        ]
+        await deliver({"event": "mark", "mark": {"name": "1"}})
+        assert handler.playback_tracker.get_state()["current_item_id"] == "i"
+    finally:
+        await handler.close()
+        assert model.closed
+        assert model.listeners == ()
+        assert all(task.done() for task in handler._background_tasks())
 
 
 @pytest.mark.asyncio
