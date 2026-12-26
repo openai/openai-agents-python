@@ -186,6 +186,17 @@ To customize this default setup, to send traces to alternative or additional bac
 1. [`add_trace_processor()`][agents.tracing.add_trace_processor] lets you add an **additional** trace processor that will receive traces and spans as they are ready. This lets you do your own processing in addition to sending traces to OpenAI's backend.
 2. [`set_trace_processors()`][agents.tracing.set_trace_processors] lets you **replace** the default processors with your own trace processors. This means traces will not be sent to the OpenAI backend unless you include a `TracingProcessor` that does so.
 
+### Count model calls and tool attempts
+
+With tracing enabled, override these methods on a `TracingProcessor` subclass to track each agent's work.
+
+- `on_agent_run_start(span)` lets you initialize counters for the agent, even if it makes no calls.
+- `on_model_call_start(span)` runs once per model call. Retries do not trigger another start callback.
+- `on_model_call_end(span, usage)` receives the usage the runner records, even when a call fails. A failed call without recorded usage has no end callback.
+- `on_local_tool_start(span)` runs after the tool's start hooks succeed. Count this as an attempt. Argument validation can still prevent the function from running.
+
+To count successful actions, record each action when your application confirms it succeeded.
+
 ### Redaction before export
 
 Trace processors are independent observers. The default provider catches a processor's callback exceptions and continues calling the other registered processors. A redaction processor registered before an exporter therefore does not prevent that exporter from receiving data if redaction fails. Adding a processor with `add_trace_processor()` also leaves the default OpenAI exporter registered.

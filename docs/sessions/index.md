@@ -325,6 +325,17 @@ result = await Runner.run(agent, "Hello", session=session)
 await session.run_compaction({"force": True})
 ```
 
+#### Compact after adding messages
+
+For a nonempty list, `session.add_items()` clears the cached response ID before writing to the store. The ID stays cleared even if the write raises an exception. The store may already have saved the messages. Check the stored history before you retry a failed write.
+
+Manual compaction replaces the **entire stored history** with the output of the compaction request. For example, a [retrieval limit](#limiting-retrieved-history) of one item can restrict the request to the newest message. The session still replaces all older messages. Before you compact, check that the request covers the new messages and all earlier history you want to keep.
+
+- In `"previous_response_id"` mode, set `fresh_id` to the ID of a stored response whose chain covers that history. Call `await session.run_compaction({"response_id": fresh_id, "force": True})`.
+- In `"input"` mode, check the underlying session's retrieval limit. If the selected items cover that history, call `await session.run_compaction({"compaction_mode": "input", "force": True})`.
+
+Even with `"force": True`, the SDK skips compaction if it cannot confirm a write that the store acknowledged. For example, Dapr may return too few messages on the next read. Retry compaction once the store returns the new messages.
+
 ### SQLite sessions
 
 The default, lightweight session implementation using SQLite:
