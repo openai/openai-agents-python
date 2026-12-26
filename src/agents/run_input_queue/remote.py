@@ -326,6 +326,7 @@ class RemoteRunInputQueue(ABC):
             if all(isinstance(v, bytes) and len(v) <= 1024 * 1024 for v in fields.values()):
                 return fields
         except Exception:
+            # Raise outside the handler so __context__ cannot retain private adapter data.
             pass
         raise UserError("Cannot read the remote input queue. Check storage and record format.")
 

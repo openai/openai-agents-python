@@ -4561,15 +4561,15 @@ async def test_take_pending_input_replaces_rejected_live_input(stream: bool) -> 
 
 
 def test_queue_exports_preserve_released_imports() -> None:
-    import agents
-    import agents.run
-    import agents.run_config
+    from importlib import import_module
+
     from agents.run_input_queue import InMemoryRunInputQueue, RemoteRunInputQueue, RunInputQueue
 
+    agents = import_module("agents")
     for name in ("InMemoryRunInputQueue", "RedisRunInputQueue", "SQLiteRunInputQueue"):
         assert name not in agents.__all__ and not hasattr(agents, name)
 
-    for module in (agents, agents.run, agents.run_config):
+    for module in (agents, import_module("agents.run"), import_module("agents.run_config")):
         assert {"RunInputQueue", "RemoteRunInputQueue"} <= set(module.__all__)
         assert module.RunInputQueue is RunInputQueue is InMemoryRunInputQueue
         assert module.RemoteRunInputQueue is RemoteRunInputQueue

@@ -697,6 +697,8 @@ class AgentRunner:
         cast(dict[str, Any], kwargs)["run_config"] = run_config
         redacted_error: BaseException | None = None
         input_queue: _RunInputBuffer | None = None
+        configured_queue = None
+        result: RunResult | None = None
         # Mask caller tracing before any run-owned preparation or cleanup can execute.
         try:
             async with contextlib.AsyncExitStack() as trace_stack:
@@ -781,13 +783,15 @@ class AgentRunner:
                         input_queue.transferred()
 
         except BaseException as error:
+            # Marked cancellations and process-control exceptions also require redaction.
             if not _is_error_data_redacted(error):
                 raise
             _detach_data_redacted_error_traceback(error)
             redacted_error = error
-            configured_queue = input_queue = None
-            result = cast(Any, None)
 
+        # Cleanup can fail after a result is ready. Keep both objects out of this traceback.
+        del configured_queue, result
+        input_queue = None
         self = cast(Any, None)
         starting_agent = cast(Any, None)
         input = cast(Any, None)

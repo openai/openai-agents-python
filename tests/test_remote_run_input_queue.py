@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from pathlib import Path
@@ -22,6 +23,7 @@ from agents import (
     RunContextWrapper,
     RunHooks,
     Runner,
+    RunResult,
     RunState,
     TResponseInputItem,
     UserError,
@@ -819,16 +821,33 @@ async def test_cancelled_reader_keeps_owner_until_sandbox_cleanup() -> None:
         assert (await other.inspect_recovery()).active
 
 
-def assert_queue_error_redacted(error: BaseException, queue: Store) -> None:
+def redacted_error_frames(error: BaseException) -> list[FrameType]:
     import traceback
 
+    errors = [error]
+    # Python 3.10 can wrap a cancelled task's exception when another task awaits it.
+    if (
+        sys.version_info < (3, 11)
+        and isinstance(error, asyncio.CancelledError)
+        and error.__context__ is not None
+    ):
+        assert isinstance(error.__context__, asyncio.CancelledError)
+        errors.append(error.__context__)
+    assert errors[-1].__context__ is None
+    for current in errors:
+        assert current.__cause__ is None
+        if isinstance(current, asyncio.CancelledError):
+            assert not current.args
+    return [frame for current in errors for frame, _ in traceback.walk_tb(current.__traceback__)]
+
+
+def assert_queue_error_redacted(error: BaseException, queue: Store) -> None:
     from agents.run_internal.live_input import RemoteConsumer
 
-    assert error.__cause__ is None and error.__context__ is None
-    for frame, _ in traceback.walk_tb(error.__traceback__):
+    for frame in redacted_error_frames(error):
         if frame.f_globals.get("__name__", "").startswith("agents."):
             assert not any(
-                value is queue or isinstance(value, RemoteConsumer)
+                value is queue or isinstance(value, (RemoteConsumer, RunResult))
                 for value in frame.f_locals.values()
             )
 
@@ -916,11 +935,9 @@ async def test_missing_durable_fields_never_reset_to_defaults() -> None:
 
 
 def queue_error_frames(error: BaseException) -> list[FrameType]:
-    import traceback
-
     frames = [
         frame
-        for frame, _ in traceback.walk_tb(error.__traceback__)
+        for frame in redacted_error_frames(error)
         if frame.f_globals.get("__package__") == "agents.run_input_queue"
     ]
     assert frames, "Expected the traceback to include the queue error boundary"
@@ -1025,8 +1042,9 @@ async def test_steer_before_session_load_finishes(stream: bool) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("primary", [False, True])
-async def test_cleanup_does_not_replace_primary_error(primary: bool) -> None:
+@pytest.mark.parametrize("primary, direct", [(False, False), (True, False), (False, True)])
+async def test_cleanup_does_not_replace_primary_error(primary: bool, direct: bool) -> None:
+    from agents.run import AgentRunner
 
     class Failure(Store):
         failed = False
@@ -1048,15 +1066,20 @@ async def test_cleanup_does_not_replace_primary_error(primary: bool) -> None:
     owner = Failure({})
     model = ScriptedModel([[assistant_message("Done")]])
     with pytest.raises(UserError, match="Cannot read" if primary else "outcome unknown") as exc:
-        await run_queue(owner, Agent(name="A", model=model), False)
+        agent = Agent(name="A", model=model)
+        if direct:
+            # Inspect the release failure before Runner.run detaches the inner traceback.
+            await AgentRunner().run(
+                agent, "Start", run_config=RunConfig(input_queue=owner, tracing_disabled=True)
+            )
+        else:
+            await run_queue(owner, agent, False)
     assert len(model.calls) == (0 if primary else 1)
-    assert exc.value.__context__ is None and exc.value.__cause__ is None
+    assert_queue_error_redacted(exc.value, owner)
 
 
 @pytest.mark.asyncio
 async def test_cancelled_producer_drops_storage_traceback() -> None:
-    import traceback
-
     started = asyncio.Event()
 
     class Blocked(Store):
@@ -1075,8 +1098,7 @@ async def test_cancelled_producer_drops_storage_traceback() -> None:
     task.cancel()
     with pytest.raises(asyncio.CancelledError) as exc:
         await task
-    assert exc.value.__context__ is None and exc.value.__cause__ is None
-    for frame, _ in traceback.walk_tb(exc.value.__traceback__):
+    for frame in redacted_error_frames(exc.value):
         assert frame.f_code.co_name not in ("commit", "_update", "_enqueue")
     for frame in queue_error_frames(exc.value):
         assert "private-" not in repr(frame.f_locals)
