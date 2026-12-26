@@ -110,6 +110,19 @@ def test_cjk_split_waits_for_text_after_closing_punctuation() -> None:
     assert split("真的吗！？下一句") == ("真的吗！？", "下一句")
 
 
+@pytest.mark.parametrize(
+    ("sentence", "separator", "tail"),
+    [
+        ("आपका ऑर्डर आज भेज दिया गया है।", " ", "यह कल"),
+        ("আপনার অর্ডার আজ পাঠানো হয়েছে॥", "", "এটি কাল"),
+        ('"आपका ऑर्डर आज भेज दिया गया है।।"', " ", "यह कल"),
+    ],
+    ids=["hindi", "bengali-double-danda", "repeated-danda-with-quote"],
+)
+def test_streamed_danda_stays_with_its_sentence(sentence: str, separator: str, tail: str) -> None:
+    assert _stream(sentence + separator + tail, chunk_size=1) == [sentence, tail]
+
+
 def test_split_normalizes_only_present_sentence_separators() -> None:
     split = get_sentence_based_splitter(5)
 

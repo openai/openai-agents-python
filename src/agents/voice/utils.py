@@ -1,9 +1,9 @@
 import re
 from collections.abc import Callable
 
-# ASCII sentence endings require whitespace. CJK endings can run straight into the next sentence.
+# ASCII sentence endings require whitespace. CJK endings and dandas do not.
 _SENTENCE_BOUNDARY = re.compile(
-    r"""(?P<ending>[.!?]["'”’]?(?=\s)|[。！？][。！？」』”’"']*)(?P<space>\s*)"""
+    r"""(?P<ending>[.!?]["'”’]?(?=\s)|[。！？।॥][。！？।॥」』”’"']*)(?P<space>\s*)"""
 )
 
 
