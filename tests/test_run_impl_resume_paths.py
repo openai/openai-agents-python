@@ -18,7 +18,9 @@ from agents import (
     Runner,
     ShellTool,
     ToolExecutionConfig,
+    ToolExecutionRecord,
     function_tool,
+    get_tool_executions,
     handoff,
     output_guardrail,
 )
@@ -237,6 +239,7 @@ async def test_callback_retry_preserves_tool_output_in_result_history(
     state = paused.to_state()
     state.approve(state.get_interruptions()[0])
 
+    accepted = (ToolExecutionRecord("charge-1", "charge", "succeeded"),)
     events: list[Any] = []
     if streamed:
         failed = Runner.run_streamed(
@@ -245,6 +248,7 @@ async def test_callback_retry_preserves_tool_output_in_result_history(
         with pytest.raises(UserError, match="post-tool callback failed"):
             async for event in failed.stream_events():
                 events.append(event)
+        assert get_tool_executions(failed) == accepted
         state = failed.to_state()
     else:
         with pytest.raises(UserError, match="post-tool callback failed"):
@@ -266,6 +270,10 @@ async def test_callback_retry_preserves_tool_output_in_result_history(
 
     assert effects == ["charged"]
     assert callback_calls == [failure]
+    assert get_tool_executions(paused) == (
+        ToolExecutionRecord("charge-1", "charge", "awaiting_approval"),
+    )
+    assert get_tool_executions(result) == (() if round_trip else accepted)
     assert [result.output.output_info for result in result.tool_input_guardrail_results] == [
         "input checked"
     ]

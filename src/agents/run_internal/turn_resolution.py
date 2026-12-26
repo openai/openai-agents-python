@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from collections.abc import Awaitable, Callable, Container, Iterator, Mapping, Sequence
+from contextlib import ExitStack
 from copy import copy, deepcopy
 from dataclasses import replace
 from typing import Any, TypeVar, cast
@@ -229,6 +230,7 @@ from .tool_planning import (
     _select_function_tool_runs_for_resume,
     _validate_unresolved_function_calls,
 )
+from .tool_use_tracker import _child_still_waiting, _observed_approval_decision, _ToolExecutions
 from .turn_preparation import get_all_tools, get_handoffs, get_output_schema
 
 _DEFAULT_NEST_HANDOFF_HISTORY = nest_handoff_history
@@ -1173,6 +1175,7 @@ async def execute_tools_and_side_effects(
     error_handlers: RunErrorHandlers[TContext] | None = None,
     server_manages_conversation: bool = False,
     precomputed_skipped_raw_item_ids: set[int] | None = None,
+    executions: _ToolExecutions | None = None,
     run_state: RunState[Any] | None = None,
     on_uncommitted_tool_error: Callable[[ModelResponse, ProcessedResponse | None], bool]
     | None = None,
@@ -1180,6 +1183,8 @@ async def execute_tools_and_side_effects(
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     """Run one turn of the loop, coordinating tools, approvals, guardrails, and handoffs."""
+    if executions is None:
+        executions = _ToolExecutions()
     public_agent = bindings.public_agent
 
     execute_final_output_call = execute_final_output
@@ -1205,6 +1210,8 @@ async def execute_tools_and_side_effects(
         context_wrapper,
         processed_response.function_tools_not_found,
     )
+    for missing in processed_response.function_tools_not_found:
+        executions.record(missing.tool_call, "rejected", "unknown_tool")
     approval_items_by_call_id = index_approval_items_by_call_id(pre_step_items)
 
     # Response hooks can change a child's settings before approval policies run.
@@ -1295,6 +1302,7 @@ async def execute_tools_and_side_effects(
             local_shell_results,
         ) = await _execute_tool_plan(
             plan=plan,
+            executions=executions,
             bindings=bindings,
             hooks=hooks,
             context_wrapper=context_wrapper,
@@ -1671,9 +1679,14 @@ async def resolve_interrupted_turn(
     error_handlers: RunErrorHandlers[TContext] | None = None,
     nest_handoff_history_fn: Callable[..., HandoffInputData] | None = None,
     agent_span: Span[AgentSpanData] | None = None,
+    executions: _ToolExecutions | None = None,
+    interrupted_plan: ExitStack | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
 ) -> SingleStepResult:
     """Continue an approval or finish processing a response accepted by the server."""
+    if executions is None:
+        executions = _ToolExecutions()
+
     # A saved approval can resume without reclassifying the original response.
     for index, item in enumerate(processed_response.new_items):
         if isinstance(item, ProviderItem):
@@ -1801,6 +1814,7 @@ async def resolve_interrupted_turn(
     ):
         return await execute_tools_and_side_effects(
             bindings=bindings,
+            executions=executions,
             original_input=original_input,
             pre_step_items=original_pre_step_items,
             new_response=new_response,
@@ -1843,8 +1857,11 @@ async def resolve_interrupted_turn(
         tool_call: ResponseFunctionToolCall,
         function_tool: FunctionTool,
     ) -> None:
-        if isinstance(call_id, str) and call_id in rejected_function_call_ids:
-            return
+        if isinstance(call_id, str):
+            if call_id in rejected_function_call_ids:
+                return
+            rejected_function_call_ids.add(call_id)
+        executions.record(tool_call, "rejected", "approval")
         approval_record = (
             function_approval_items_by_call_id.get(call_id)
             or approval_items_by_call_id.get(call_id)
@@ -1888,8 +1905,6 @@ async def resolve_interrupted_turn(
                 )
             )
         )
-        if isinstance(call_id, str):
-            rejected_function_call_ids.add(call_id)
 
     async def _function_requires_approval(run: ToolRunFunction) -> FunctionToolApproval:
         call_id = run.tool_call.call_id
@@ -2171,6 +2186,7 @@ async def resolve_interrupted_turn(
             if _can_continue_child(pending_run_result):
                 rerun_function_call_ids.add(call_id)
                 return False
+            executions.record(run.tool_call, "awaiting_approval")
             return True
 
         binding_status = context_wrapper._approved_tool_invocation_status(
@@ -2231,13 +2247,92 @@ async def resolve_interrupted_turn(
             approval.tool_namespace,
         )
 
-    deferred_binding_validation_raw_item_ids = {
-        id(run.tool_call)
-        for run in processed_response.functions
-        if has_pending_agent_tool_run(
-            peek_agent_tool_run_result(run.tool_call, scope_id=tool_state_scope_id)
-        )
+    # Use the original function items, not the raw response, which also contains
+    # handoffs and replays. A disabled tool can lose its queued run on JSON restore.
+    planned_functions = {
+        item.raw_item.call_id: item.raw_item
+        for item in processed_response.new_items
+        if isinstance(item, ToolCallItem) and isinstance(item.raw_item, ResponseFunctionToolCall)
     }
+    planned_children: dict[str, Any] = {}
+    deferred_binding_validation_raw_item_ids: set[int] = set()
+    for run in processed_response.functions:
+        planned_functions[run.tool_call.call_id] = run.tool_call
+        nested = peek_agent_tool_run_result(run.tool_call, scope_id=tool_state_scope_id)
+        if nested is not None:
+            planned_children[run.tool_call.call_id] = nested
+        if has_pending_agent_tool_run(nested):
+            deferred_binding_validation_raw_item_ids.add(id(run.tool_call))
+
+    # Invocation validation can fail before discovery supplies the current tools.
+    function_approval_items_by_call_id = approval_items_by_call_id
+    current_missing: dict[str, ToolRunFunctionNotFound] | None = None
+    duplicate_queued_call_ids: set[str] = set()
+
+    def _unsettled_function(call_id: str) -> bool:
+        # A handoff filter can remove a completed output from the visible history.
+        receipt = context_wrapper._tool_invocations.get(call_id)
+        if receipt is not None:
+            if receipt.completed:
+                return False
+            # A blocked retry cannot replace the outcome of a call that already ran.
+            if receipt.executed and not has_pending_agent_tool_run(planned_children.get(call_id)):
+                return False
+        return (
+            call_id in planned_functions
+            and call_id not in duplicate_queued_call_ids
+            and not _has_output_item(call_id, "function_call_output")
+        )
+
+    def _record_abandoned_functions(error_type: type[BaseException] | None, *_: object) -> None:
+        # Planning can fail or be cancelled before dispatch. Inspect each decision
+        # on its owning run without changing the checkpoint.
+        if error_type is None:
+            return
+        owners: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]] = {}
+        # A failed attempt can refresh the inventory without updating the checkpoint.
+        # Keep that observation until discovery and classification finish again.
+        if current_missing is None:
+            missing_ids = {
+                run.tool_call.call_id
+                for run in processed_response.function_tools_not_found
+                if run.tool_call.call_id not in executions.records
+            }
+            missing_ids.update(
+                call_id
+                for call_id in planned_functions
+                if (prior := executions.records.get(call_id)) is not None
+                and prior.rejection_reason == "unknown_tool"
+            )
+        else:
+            missing_ids = set(current_missing)
+        for call_id, call in planned_functions.items():
+            if call_id in rejected_function_call_ids or not _unsettled_function(call_id):
+                continue
+            approval = function_approval_items_by_call_id.get(call_id)
+            if approval is None and retained_plan is not None:
+                # A sibling policy may have stopped planning after a new request was issued.
+                approval = retained_plan.local_requests.get(call_id)
+            if approval is not None:
+                decision = _observed_approval_decision(context_wrapper, approval)
+                if decision is None:
+                    executions.record(call, "awaiting_approval")
+                    continue
+                if decision is False:
+                    executions.record(call, "rejected", "approval")
+                    continue
+            if call_id in missing_ids:
+                executions.record(call, "rejected", "unknown_tool")
+            elif _child_still_waiting(run_state, planned_children.get(call_id), owners):
+                executions.record(call, "awaiting_approval")
+            elif approval is None:
+                executions.record_unstarted(context_wrapper, public_agent, call)
+            else:
+                executions.record(call, "cancelled")
+
+    if interrupted_plan is not None:
+        interrupted_plan.push(_record_abandoned_functions)
+
     for function_run in processed_response.functions:
         if id(function_run.tool_call) not in deferred_binding_validation_raw_item_ids:
             continue
@@ -2520,6 +2615,11 @@ async def resolve_interrupted_turn(
         for approval in function_approval_items
     }
 
+    for call_id, function_approval in function_approval_items_by_call_id.items():
+        planned_functions.setdefault(
+            call_id, cast(ResponseFunctionToolCall, function_approval.raw_item)
+        )
+
     classifier_context_items = [
         deepcopy(output)
         for output in new_response._ordered_output()
@@ -2780,6 +2880,7 @@ async def resolve_interrupted_turn(
     current_functions = {run.tool_call.call_id: run for run in classified.functions}
     current_handoffs = {run.tool_call.call_id: run for run in classified.handoffs}
     current_missing = {run.tool_call.call_id: run for run in classified.function_tools_not_found}
+
     call_positions = dict(response_call_positions)
     next_call_position = len(new_response._ordered_output())
     for call in calls_to_reconcile:
@@ -3014,6 +3115,8 @@ async def resolve_interrupted_turn(
 
         missing = current_missing.get(call_id)
         if missing is not None and approval_status is True:
+            if _unsettled_function(call_id):
+                executions.record(missing.tool_call, "rejected", "unknown_tool")
             if run_config.tool_not_found_behavior != "return_error_to_model":
                 qualified_name = (
                     get_tool_call_qualified_name(missing.tool_call) or missing.tool_name
@@ -3043,12 +3146,15 @@ async def resolve_interrupted_turn(
             reconciled_functions.append(stale_function)
         elif approval_record is not None:
             if approval_status is None:
+                executions.record(call, "awaiting_approval")
                 _add_pending_interruption(approval_record)
             elif approval_status is False:
                 rejection_call = cast(
                     ResponseFunctionToolCall,
                     approval_record.raw_item,
                 )
+                rejected_function_call_ids.add(call_id)
+                executions.record(rejection_call, "rejected", "approval")
                 rejection_message = await resolve_approval_rejection_message(
                     context_wrapper=context_wrapper,
                     run_config=run_config,
@@ -3072,7 +3178,6 @@ async def resolve_interrupted_turn(
                         )
                     )
                 )
-                rejected_function_call_ids.add(call_id)
 
     collector_owned_call_ids = {
         *(_shell_call_id_from_run(run) for run in processed_response.shell_calls),
@@ -3198,6 +3303,7 @@ async def resolve_interrupted_turn(
 
     function_tool_runs = await _select_function_tool_runs_for_resume(
         selectable_function_runs,
+        executions=executions,
         approval_items_by_call_id=function_approval_items_by_call_id,
         context_wrapper=context_wrapper,
         needs_approval_checker=_function_requires_approval,
@@ -3330,6 +3436,10 @@ async def resolve_interrupted_turn(
     for native_run in approved_native_calls:
         native_run._validate_binding = _validate_native_bindings
 
+    # Once dispatch begins the batch owns its observations, including cancellation.
+    if interrupted_plan is not None:
+        interrupted_plan.pop_all()
+
     try:
         (
             function_results,
@@ -3342,6 +3452,7 @@ async def resolve_interrupted_turn(
             _local_shell_results,
         ) = await _execute_tool_plan(
             plan=plan,
+            executions=executions,
             bindings=bindings,
             hooks=hooks,
             context_wrapper=context_wrapper,
@@ -4447,6 +4558,8 @@ def _preflight_response_invocations_after_processing_error(
     all_tools: Sequence[Tool],
     handoffs: Sequence[Handoff],
     context_wrapper: RunContextWrapper[Any],
+    executions: _ToolExecutions,
+    output_schema: AgentOutputSchemaBase | None,
 ) -> None:
     """Reject call-ID reuse before reporting an unrelated response-processing error."""
     handoff_map = {handoff.tool_name: handoff for handoff in handoffs}
@@ -4466,6 +4579,7 @@ def _preflight_response_invocations_after_processing_error(
         tool_lookup_key: FunctionToolLookupKey | None = None
         tool_name: str | None = None
         invocation_role: str | None = None
+        function_call: ResponseFunctionToolCall | None = None
 
         if isinstance(output, ResponseFunctionToolCall):
             tool_lookup_key = get_function_tool_lookup_key_for_call(output)
@@ -4477,6 +4591,8 @@ def _preflight_response_invocations_after_processing_error(
             ):
                 raw_item = normalize_apply_patch_fallback_call(output) or output
                 tool_name = apply_patch_tool.name if apply_patch_tool is not None else None
+            else:
+                function_call = output
         elif isinstance(output, ResponseCustomToolCall):
             custom_tool = custom_tool_map.get(output.name)
             if custom_tool is not None:
@@ -4519,6 +4635,15 @@ def _preflight_response_invocations_after_processing_error(
 
         record = context_wrapper._tool_invocations.get(call_id)
         if record is None:
+            # Discovery stopped before dispatch. Reuse its validation pass so a
+            # conflicting ID cannot replace an earlier call's real outcome.
+            if function_call is not None:
+                if tool_lookup_key in function_map or (
+                    output_schema is not None and function_call.name == "json_tool_call"
+                ):
+                    executions.record(function_call, "cancelled")
+                else:
+                    executions.record(function_call, "rejected", "unknown_tool")
             continue
         if identity is None:
             if not isinstance(output, McpApprovalRequest):
@@ -4588,6 +4713,8 @@ async def get_single_step_result_from_response(
             all_tools=all_tools,
             handoffs=handoffs,
             context_wrapper=context_wrapper,
+            executions=tool_use_tracker.executions,
+            output_schema=output_schema,
         )
         if after_invocation_validation is not None:
             await after_invocation_validation(None, set())
@@ -4614,37 +4741,56 @@ async def get_single_step_result_from_response(
             pass
         raise
 
-    checkpoint = (
-        _checkpoint_step(original_input, pre_step_items, new_response, processed_response)
-        if new_response.checkpoint_reason
-        else None
-    )
-    if after_invocation_validation is not None:
-        await after_invocation_validation(processed_response, skipped_raw_item_ids)
+    # A stream can publish a tool call before the model-end hooks finish.
+    # Capture the validated identities before callbacks can mutate the response.
+    executions = tool_use_tracker.executions
+    calls = [copy(run.tool_call) for run in processed_response.functions]
+    missing_calls = [
+        (run.tool_call.call_id, get_tool_call_trace_name(run.tool_call))
+        for run in processed_response.function_tools_not_found
+    ]
+    try:
+        checkpoint = (
+            _checkpoint_step(original_input, pre_step_items, new_response, processed_response)
+            if new_response.checkpoint_reason
+            else None
+        )
+        if after_invocation_validation is not None:
+            await after_invocation_validation(processed_response, skipped_raw_item_ids)
 
-    if before_side_effects is not None:
-        await before_side_effects()
+        if before_side_effects is not None:
+            await before_side_effects()
 
-    tool_use_tracker.record_processed_response(item_agent, processed_response)
+        tool_use_tracker.record_processed_response(item_agent, processed_response)
 
-    if checkpoint is not None:
-        return checkpoint
+        if checkpoint is not None:
+            return checkpoint
 
-    return await execute_tools_and_side_effects(
-        bindings=bindings,
-        original_input=original_input,
-        pre_step_items=pre_step_items,
-        new_response=new_response,
-        processed_response=processed_response,
-        output_schema=output_schema,
-        hooks=hooks,
-        context_wrapper=context_wrapper,
-        run_config=run_config,
-        error_handlers=error_handlers,
-        server_manages_conversation=server_manages_conversation,
-        precomputed_skipped_raw_item_ids=skipped_raw_item_ids,
-        run_state=run_state,
-        on_uncommitted_tool_error=on_uncommitted_tool_error,
-        on_tool_execution_error=on_tool_execution_error,
-        on_tool_error_selected=on_tool_error_selected,
-    )
+        return await execute_tools_and_side_effects(
+            bindings=bindings,
+            executions=executions,
+            original_input=original_input,
+            pre_step_items=pre_step_items,
+            new_response=new_response,
+            processed_response=processed_response,
+            output_schema=output_schema,
+            hooks=hooks,
+            context_wrapper=context_wrapper,
+            run_config=run_config,
+            error_handlers=error_handlers,
+            server_manages_conversation=server_manages_conversation,
+            precomputed_skipped_raw_item_ids=skipped_raw_item_ids,
+            run_state=run_state,
+            on_uncommitted_tool_error=on_uncommitted_tool_error,
+            on_tool_execution_error=on_tool_execution_error,
+            on_tool_error_selected=on_tool_error_selected,
+        )
+    except (Exception, asyncio.CancelledError):
+        # A validated call can be abandoned before the batch even starts.
+        for call in calls:
+            if call.call_id not in executions.records:
+                executions.record_unstarted(context_wrapper, item_agent, call)
+        for call_id, name in missing_calls:
+            if call_id not in executions.records:
+                executions.record_outcome(call_id, name, "rejected", "unknown_tool")
+        raise

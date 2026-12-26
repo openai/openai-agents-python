@@ -60,12 +60,14 @@ from agents import (
     RunState,
     ShellTool,
     SQLiteSession,
+    ToolExecutionRecord,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailData,
     ToolOutputGuardrailData,
     TResponseInputItem,
     UserError,
     function_tool,
+    get_tool_executions,
     handoff,
     input_guardrail,
     output_guardrail,
@@ -4504,6 +4506,10 @@ async def test_retry_after_continued_tool_turn_keeps_its_output(
     assert done.final_output == "Done" and len(model.calls) == 5
     assert done.last_agent.name == ("Delegate" if delegate else "Worker")
     assert actions == ["lookup"]
+    assert get_tool_executions(paused) == ()
+    assert get_tool_executions(done) == (
+        () if serialize else (ToolExecutionRecord("call_1", "lookup", "succeeded"),)
+    )
     retry = model.calls[-1]
     assert retry.previous_response_id == ("resp_tool" if stored else None)
     items = cast(list[dict[str, Any]], retry.input)

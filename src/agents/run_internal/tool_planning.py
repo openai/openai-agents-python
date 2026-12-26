@@ -68,6 +68,7 @@ from .tool_execution import (
     get_mapping_or_attr,
     log_tool_action_error,
 )
+from .tool_use_tracker import _ToolExecutions
 
 T = TypeVar("T")
 
@@ -950,6 +951,7 @@ async def _select_function_tool_runs_for_resume(
     ],
     pending_interruption_adder: Callable[[ToolApprovalItem], None],
     pending_item_builder: Callable[[ToolRunFunction], ToolApprovalItem],
+    executions: _ToolExecutions | None = None,
 ) -> list[ToolRunFunction]:
     """Filter function tool runs during resume, honoring approvals and outputs."""
     selected: list[ToolRunFunction] = []
@@ -1004,6 +1006,8 @@ async def _select_function_tool_runs_for_resume(
 
         run._approval_evaluation = None
         pending_item = existing_pending if existing_pending is not None else current_item
+        if executions is not None:
+            executions.record(run.tool_call, "awaiting_approval")
         pending_interruption_adder(_issued_approval(context_wrapper, pending_item))
 
     return selected
@@ -1017,6 +1021,7 @@ async def _execute_tool_plan(
     context_wrapper: RunContextWrapper[Any],
     run_config,
     parallel: bool = True,
+    executions: _ToolExecutions | None = None,
     tool_output_committer: Callable[[RunItem], None] | None = None,
     on_tool_error_selected: Callable[[], None] | None = None,
     tool_input_guardrail_results: list[ToolInputGuardrailResult] | None = None,
@@ -1108,6 +1113,7 @@ async def _execute_tool_plan(
         ) = await gather_with_cancel(
             execute_function_tool_calls(
                 bindings=bindings,
+                executions=executions,
                 tool_runs=plan.function_runs,
                 hooks=hooks,
                 context_wrapper=context_wrapper,
@@ -1191,6 +1197,7 @@ async def _execute_tool_plan(
             tool_output_guardrail_results,
         ) = await execute_function_tool_calls(
             bindings=bindings,
+            executions=executions,
             tool_runs=plan.function_runs,
             hooks=hooks,
             context_wrapper=context_wrapper,

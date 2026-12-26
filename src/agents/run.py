@@ -205,6 +205,7 @@ from .run_internal.session_persistence import (
 )
 from .run_internal.tool_use_tracker import (
     AgentToolUseTracker,
+    _ToolExecutions,
     hydrate_tool_use_tracker,
     serialize_tool_use_tracker,
 )
@@ -926,7 +927,9 @@ class AgentRunner:
                 server_conversation_tracker, run_state, session_input_items
             )
 
-        tool_use_tracker = AgentToolUseTracker()
+        tool_use_tracker = AgentToolUseTracker(
+            executions=_ToolExecutions(getattr(run_state, "_tool_executions", None))
+        )
         if is_resumed_state and run_state is not None:
             hydrate_tool_use_tracker(tool_use_tracker, run_state, starting_agent)
 
@@ -1041,6 +1044,7 @@ class AgentRunner:
 
                 def _finalize_result(result: RunResult) -> RunResult:
                     nonlocal completed_result
+                    result._set_tool_executions(tool_use_tracker.executions)
                     result._starting_agent_for_state = (
                         run_state._starting_agent
                         if run_state is not None and run_state._starting_agent is not None
@@ -1405,22 +1409,25 @@ class AgentRunner:
                                 ),
                             )
 
-                            turn_result = await resolve_interrupted_turn(
-                                agent_span=current_span,
-                                bindings=current_bindings,
-                                original_input=original_input,
-                                original_pre_step_items=generated_items,
-                                new_response=run_state._model_responses[-1],
-                                processed_response=run_state._last_processed_response,
-                                hooks=hooks,
-                                context_wrapper=context_wrapper,
-                                run_config=run_config,
-                                server_manages_conversation=(
-                                    server_conversation_tracker is not None
-                                ),
-                                run_state=run_state,
-                                error_handlers=error_handlers,
-                            )
+                            with contextlib.ExitStack() as interrupted_plan:
+                                turn_result = await resolve_interrupted_turn(
+                                    interrupted_plan=interrupted_plan,
+                                    executions=tool_use_tracker.executions,
+                                    agent_span=current_span,
+                                    bindings=current_bindings,
+                                    original_input=original_input,
+                                    original_pre_step_items=generated_items,
+                                    new_response=run_state._model_responses[-1],
+                                    processed_response=run_state._last_processed_response,
+                                    hooks=hooks,
+                                    context_wrapper=context_wrapper,
+                                    run_config=run_config,
+                                    server_manages_conversation=(
+                                        server_conversation_tracker is not None
+                                    ),
+                                    run_state=run_state,
+                                    error_handlers=error_handlers,
+                                )
 
                             store_setting = resumed_response_store(
                                 run_state, turn_result.model_response.response_id, store_setting
@@ -2805,7 +2812,15 @@ class AgentRunner:
             finally:
                 with _preserve_run_failure(run_exception is not None):
                     try:
-                        await _join_owned_work(completed_result, state=run_state)
+                        try:
+                            await _join_owned_work(completed_result, state=run_state)
+                        finally:
+                            # Joining can recover a new question after the resumed turn ends.
+                            # The caller's live checkpoint still owns the earlier outcomes.
+                            if isinstance(input, RunState):
+                                input._tool_executions = _ToolExecutions(
+                                    tool_use_tracker.executions
+                                )
                         await _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
 
                         async def enqueue_memory() -> None:
@@ -3280,6 +3295,9 @@ class AgentRunner:
                 ),
             )
             # A stream can be cancelled before its background task starts.
+            streamed_result._set_tool_executions(
+                _ToolExecutions(getattr(run_state, "_tool_executions", None))
+            )
             streamed_result._initial_input_guardrails_pending = not is_resumed_state and bool(
                 starting_agent.input_guardrails or run_config.input_guardrails
             )

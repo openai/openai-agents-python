@@ -11,7 +11,7 @@ import copy
 import dataclasses as _dc
 from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, aclosing, suppress
+from contextlib import AsyncExitStack, ExitStack, aclosing, suppress
 from functools import partial
 from typing import Any, TypeVar, cast
 from uuid import uuid4
@@ -1512,7 +1512,7 @@ async def start_streaming(
             list(run_state._tool_output_guardrail_results) if run_state is not None else []
         )
         should_run_agent_start_hooks = True
-        tool_use_tracker = AgentToolUseTracker()
+        tool_use_tracker = AgentToolUseTracker(executions=streamed_result._tool_executions)
         if run_state is not None:
             hydrate_tool_use_tracker(tool_use_tracker, run_state, starting_agent)
 
@@ -1922,23 +1922,26 @@ async def start_streaming(
                     # Append this attempt's new items to its starting history only.
                     base_session_items = list(run_state._session_items)
                     try:
-                        turn_result = await resolve_interrupted_turn(
-                            agent_span=current_span,
-                            bindings=current_bindings,
-                            original_input=run_state._original_input,
-                            original_pre_step_items=run_state._generated_items,
-                            new_response=last_model_response,
-                            processed_response=run_state._last_processed_response,
-                            hooks=hooks,
-                            context_wrapper=context_wrapper,
-                            run_config=run_config,
-                            server_manages_conversation=server_conversation_tracker is not None,
-                            run_state=run_state,
-                            error_handlers=error_handlers,
-                            on_tool_error_selected=streamed_result._select_tool_error
-                            if streamed_result._settling is not None
-                            else None,
-                        )
+                        with ExitStack() as interrupted_plan:
+                            turn_result = await resolve_interrupted_turn(
+                                interrupted_plan=interrupted_plan,
+                                executions=tool_use_tracker.executions,
+                                agent_span=current_span,
+                                bindings=current_bindings,
+                                original_input=run_state._original_input,
+                                original_pre_step_items=run_state._generated_items,
+                                new_response=last_model_response,
+                                processed_response=run_state._last_processed_response,
+                                hooks=hooks,
+                                context_wrapper=context_wrapper,
+                                run_config=run_config,
+                                server_manages_conversation=server_conversation_tracker is not None,
+                                run_state=run_state,
+                                error_handlers=error_handlers,
+                                on_tool_error_selected=streamed_result._select_tool_error
+                                if streamed_result._settling is not None
+                                else None,
+                            )
                     except (Exception, asyncio.CancelledError) as exc:
                         # Private resumable state follows the source checkpoint even when
                         # a callback propagates a redacted error from a nested run.
@@ -2900,7 +2903,11 @@ async def start_streaming(
             delivered = streamed_result
     finally:
         try:
-            await _join_owned_work(delivered, state=run_state)
+            try:
+                await _join_owned_work(delivered, state=run_state)
+            finally:
+                if is_resumed_state and run_state is not None:
+                    run_state._tool_executions = copy.copy(streamed_result._tool_executions)
             await streamed_result._await_stream_release(
                 _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
             )

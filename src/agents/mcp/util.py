@@ -40,6 +40,7 @@ from ..tool import (
     ToolOutputTextDict,
     _build_handled_function_tool_error_handler,
     _build_wrapped_function_tool,
+    _claim_tool_invocation,
     default_tool_error_function,
 )
 from ..tool_context import ToolContext
@@ -234,6 +235,7 @@ class _MCPPolicyInvoker:
         return _MCPPolicyInvoker(bind(tool), self._source, self._digest)
 
     async def __call__(self, context: ToolContext[Any], input_json: str) -> Any:
+        _claim_tool_invocation(self, self._invoke)
         server, tool = self._source.resolve()
         token = _mcp_invocation_tool.set(_MCPInvocationTool(server, tool, self._digest))
         try:
@@ -818,6 +820,7 @@ class MCPUtil:
         source.clean_arguments = None
 
         async def invoke_func_impl(context: ToolContext[Any], input_json: str) -> ToolOutput:
+            _claim_tool_invocation(invoke_func_impl, tool)
             # Direct FunctionTool calls also support strict MCP omission.
             input_json = source.normalize_arguments(input_json)
             token = (
@@ -1015,6 +1018,7 @@ class MCPUtil:
     ) -> ToolOutput:
         """Invoke an MCP tool and return the result as ToolOutput."""
         from ._compat import (
+            MCP_V2,
             MCPError,
             image_mime_type,
             mcp_error_message,
@@ -1022,6 +1026,7 @@ class MCPUtil:
             result_structured_content,
         )
 
+        observation = _claim_tool_invocation(tool)
         tool_name_for_display = tool_display_name or tool.name
         json_decode_error: Exception | None = None
         try:
@@ -1141,6 +1146,11 @@ class MCPUtil:
         # the structured payload being invalid for a failed call.
         tool_output: ToolOutput
         structured_content = result_structured_content(result)
+        if observation is not None:
+            # Text-only servers may omit this field. Don't invoke a custom property.
+            flag = "is_error" if MCP_V2 else "isError"
+            if inspect.getattr_static(result, flag, None) is True:
+                observation.status = "failed"
         if (
             server.use_structured_content
             and (structured_content or isinstance(structured_content, bool | int | float))

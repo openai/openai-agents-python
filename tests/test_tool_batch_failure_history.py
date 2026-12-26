@@ -23,12 +23,14 @@ from agents import (
     Session,
     SQLiteSession,
     Tool,
+    ToolExecutionRecord,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailTripwireTriggered,
     ToolOutputGuardrailTripwireTriggered,
     ToolOutputText,
     ToolsToFinalOutputResult,
     UserError,
+    get_tool_executions,
     input_guardrail,
     tool_input_guardrail,
     tool_output_guardrail,
@@ -779,6 +781,19 @@ async def test_completed_sibling_survives_tool_batch_failure(failure: str, strea
         expected += ["function_call_output:ticket"]
         assert isinstance(caught.value, AgentsException)
         assert caught.value.run_data is not None
+        if result is not None:
+            expected_email = {
+                "input": ToolExecutionRecord("email", "send_email", "rejected", "input_guardrail"),
+                "output": ToolExecutionRecord(
+                    "email", "send_email", "rejected", "output_guardrail"
+                ),
+                "handler": ToolExecutionRecord("email", "send_email", "failed"),
+                "hook": ToolExecutionRecord("email", "send_email", "succeeded"),
+            }[failure]
+            assert get_tool_executions(result) == (
+                expected_email,
+                ToolExecutionRecord("ticket", "create_ticket", "succeeded"),
+            )
         assert any(
             decision.output.output_info == "input accepted"
             for decision in caught.value.run_data.tool_input_guardrail_results
@@ -1327,6 +1342,11 @@ async def test_partial_history_freezes_accepted_output_before_metadata(streaming
                 state = result.to_state()
         serialized = state.to_json() if state is not None else None
         if kind == "function":
+            if result is not None:
+                assert get_tool_executions(result) == (
+                    ToolExecutionRecord("ticket", "create_ticket", "succeeded"),
+                    ToolExecutionRecord("fail", "fail", "failed"),
+                )
             guardrail_results = (
                 state._tool_output_guardrail_results
                 if state is not None

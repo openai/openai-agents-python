@@ -99,7 +99,7 @@ from .models.openai_responses import (
 from .prompts import DynamicPromptFunction, GenerateDynamicPromptData, Prompt
 from .repl import run_demo_loop
 from .responses_websocket_session import ResponsesWebSocketSession, responses_websocket_session
-from .result import AgentToolInvocation, RunResult, RunResultStreaming
+from .result import AgentToolInvocation, RunResult, RunResultStreaming, get_tool_executions
 from .retry import (
     ModelRetryAdvice,
     ModelRetryAdviceRequest,
@@ -207,6 +207,7 @@ from .tool import (
     resolve_computer,
     tool_namespace,
 )
+from .tool_execution_record import ToolExecutionRecord
 from .tool_guardrails import (
     ToolGuardrailFunctionOutput,
     ToolInputGuardrail,
@@ -488,6 +489,7 @@ __all__ = [
     "AgentToolInvocation",
     "RunResult",
     "RunResultStreaming",
+    "get_tool_executions",
     "ResponsesWebSocketSession",
     "RunConfig",
     "RunInputQueue",
@@ -496,6 +498,7 @@ __all__ = [
     "ToolNameCollisionPolicy",
     "ReasoningItemIdPolicy",
     "ToolExecutionConfig",
+    "ToolExecutionRecord",
     "ToolErrorFormatter",
     "ToolErrorFormatterArgs",
     "ToolNotFoundBehavior",
