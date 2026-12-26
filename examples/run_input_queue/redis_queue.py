@@ -34,6 +34,8 @@ async def main() -> None:
             await check_storage(probe, RedisRunInputQueue(uuid4().hex, redis_client=client))
         finally:
             await client.delete(probe.key)
+        delivery = "Pub/Sub" if mode == "pubsub" else "polling"
+        print(f"RedisRunInputQueue | separate sender processes | {delivery}")
         for streamed in (False, True):
             run_id = uuid4().hex
             queue = RedisRunInputQueue(run_id, redis_client=client, notification_mode=mode)

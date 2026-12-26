@@ -8,6 +8,7 @@ from ._scenario import demo
 
 
 async def main() -> None:
+    print("InMemoryRunInputQueue | same event loop | no polling")
     for streamed in (False, True):
         await asyncio.wait_for(demo(InMemoryRunInputQueue(), streamed), 10)
 

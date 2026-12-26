@@ -42,6 +42,13 @@ async def demo(
     streamed: bool,
     sender: tuple[str, ...] = (),
 ) -> None:
+    prompt = "Announce the meeting."
+    draft = "Meeting at 6 PM."
+    print("\nRunner.run_streamed" if streamed else "\nRunner.run")
+
+    def show(label: str, text: str) -> None:
+        print(f"  {label:<12} {text}", flush=True)
+
     started = asyncio.Event()
     interrupted = asyncio.Event()
 
@@ -62,11 +69,15 @@ async def demo(
                 await child.wait()
 
     async def first(call: ModelCall) -> ModelStep:
+        show("Request 1", prompt)
+        show("add_input()", ROOM)
         await submit("add")
-        return ModelStep(output=[assistant_message("Meeting at 6 PM.", item_id="first")])
+        return ModelStep(output=[assistant_message(draft, item_id="first")])
 
     async def second(call: ModelCall) -> ModelStep:
         assert call.input[-1] == {"role": "user", "content": ROOM}
+        show("Draft", draft)
+        show("Request 2", "Revising the draft with the room number...")
         started.set()
         try:
             await asyncio.Event().wait()
@@ -83,15 +94,16 @@ async def demo(
 
     async def run() -> str:
         if not streamed:
-            result = await Runner.run(agent, "Announce the meeting.", run_config=config)
+            result = await Runner.run(agent, prompt, run_config=config)
             return str(result.final_output)
-        stream = Runner.run_streamed(agent, "Announce the meeting.", run_config=config)
+        stream = Runner.run_streamed(agent, prompt, run_config=config)
         async for _ in stream.stream_events():
             pass
         return str(stream.final_output)
 
     async def correct() -> None:
         await started.wait()
+        show("steer()", TIME)
         await submit("steer")
 
     async def exercise() -> str:
@@ -120,4 +132,6 @@ async def demo(
         assert queue.take_pending_input() == []
     assert output == answer and interrupted.is_set() and len(model.calls) == 3
     assert model.calls[-1].input[-2:] == [{"role": "user", "content": s} for s in (ROOM, TIME)]
-    print("streamed" if streamed else "regular", output)
+    show("Request 2", "Interrupted by steer().")
+    show("Request 3", f"{ROOM} {TIME}")
+    show("Final", output)

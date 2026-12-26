@@ -22,6 +22,7 @@ async def main() -> None:
         await check_storage(
             SQLiteRunInputQueue("probe", db_path=path), SQLiteRunInputQueue("other", db_path=path)
         )
+        print("SQLiteRunInputQueue | separate sender processes | polling")
         for streamed in (False, True):
             run_id = uuid4().hex
             queue = SQLiteRunInputQueue(run_id, db_path=path)

@@ -11,7 +11,23 @@ uv run --extra redis python -m examples.run_input_queue.redis_queue --polling
 
 The Redis example needs a disposable, writable Redis server that supports Lua. Set `QUEUE_REDIS_URL` to override the default `redis://127.0.0.1:6379`. The demo creates unique keys and removes them after use. SQLite uses a temporary file on one host. Keep that file off network filesystems.
 
-Each example runs both `Runner.run` and `Runner.run_streamed`. A follow-up adds Room 2 without interrupting the first answer. A correction interrupts the second request. Both messages reach the replacement request in order, and the program prints `Meeting at 7 PM in Room 2.` twice. SQLite and Redis also check conditional writes and use a separate sender process for each update.
+Each example runs both `Runner.run` and `Runner.run_streamed`. SQLite and Redis also check conditional writes and use a separate sender process for each update.
+
+The in-memory example shows how `add_input()` lets the first request finish while `steer()` interrupts the second one. The third request receives both updates. The same sequence follows under `Runner.run_streamed`.
+
+```text
+InMemoryRunInputQueue | same event loop | no polling
+
+Runner.run
+  Request 1    Announce the meeting.
+  add_input()  Include Room 2.
+  Draft        Meeting at 6 PM.
+  Request 2    Revising the draft with the room number...
+  steer()      Start at 7 PM.
+  Request 2    Interrupted by steer().
+  Request 3    Include Room 2. Start at 7 PM.
+  Final        Meeting at 7 PM in Room 2.
+```
 
 ## Choose a queue
 
