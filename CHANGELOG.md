@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.30.1](https://github.com/openai/openai-agents-python/compare/v0.30.0...v0.30.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* defer manual compaction for pending tool calls and MCP approvals ([#7023](https://github.com/openai/openai-agents-python/issues/7023)) ([a5c9c90](https://github.com/openai/openai-agents-python/commit/a5c9c90380becbdc8f5a882e08f911b6a845918f))
+* derive missing token totals in Responses usage ([#7021](https://github.com/openai/openai-agents-python/issues/7021)) ([fa042d9](https://github.com/openai/openai-agents-python/commit/fa042d96fbb2aac9211b34fe4e1d1c3f4d92ad2f))
+* **examples:** cue Twilio callers when phone audio is ready ([#7027](https://github.com/openai/openai-agents-python/issues/7027)) ([9df8233](https://github.com/openai/openai-agents-python/commit/9df823344a055f074ff9758cf97e3887b0f0c586))
+* honor immediate stream cancellation from tracing processors ([#7014](https://github.com/openai/openai-agents-python/issues/7014)) ([e5a888c](https://github.com/openai/openai-agents-python/commit/e5a888ceded8764b2186fd73dd65f072955cc588))
+* reject unsafe resume after cancelling server-managed function calls ([#7020](https://github.com/openai/openai-agents-python/issues/7020)) ([28adcea](https://github.com/openai/openai-agents-python/commit/28adceafc3f9c15b35b9bc66da69467b89221c22))
+* remove persistent reasoning timing records in remove_all_tools ([#7013](https://github.com/openai/openai-agents-python/issues/7013)) ([e14fbf8](https://github.com/openai/openai-agents-python/commit/e14fbf837d8b86edc937b1650b3555c23162f6cb))
+* verify Blaxel Drive mounts and protect shared attachments ([#7019](https://github.com/openai/openai-agents-python/issues/7019)) ([11479bb](https://github.com/openai/openai-agents-python/commit/11479bb96864f9e4ff8595a1d7dace59710e6d81))
+
 ## [0.30.0](https://github.com/openai/openai-agents-python/compare/v0.29.0...v0.30.0) (2026-12-24)
 
 
