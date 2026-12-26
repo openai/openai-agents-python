@@ -1442,6 +1442,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#compact-after-adding-messages" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compact after adding messages
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -5745,6 +5756,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#compact-after-adding-messages" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compact after adding messages
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -6397,6 +6419,14 @@
 </span><span id="__span-9-15"><a id="__codelineno-9-15" name="__codelineno-9-15" href="#__codelineno-9-15"></a><span class="c1"># Decide when to compact (e.g., on idle, every N turns, or size thresholds).</span>
 </span><span id="__span-9-16"><a id="__codelineno-9-16" name="__codelineno-9-16" href="#__codelineno-9-16"></a><span class="k">await</span> <span class="n">session</span><span class="o">.</span><span class="n">run_compaction</span><span class="p">({</span><span class="s2">&quot;force&quot;</span><span class="p">:</span> <span class="kc">True</span><span class="p">})</span>
 </span></code></pre></div>
+<h4 id="compact-after-adding-messages">Compact after adding messages</h4>
+<p>For a nonempty list, <code>session.add_items()</code> clears the cached response ID before writing to the store. The ID stays cleared even if the write raises an exception. The store may already have saved the messages. Check the stored history before you retry a failed write.</p>
+<p>Manual compaction replaces the <strong>entire stored history</strong> with the output of the compaction request. For example, a <a href="#limiting-retrieved-history">retrieval limit</a> of one item can restrict the request to the newest message. The session still replaces all older messages. Before you compact, check that the request covers the new messages and all earlier history you want to keep.</p>
+<ul>
+<li>In <code>"previous_response_id"</code> mode, set <code>fresh_id</code> to the ID of a stored response whose chain covers that history. Call <code>await session.run_compaction({"response_id": fresh_id, "force": True})</code>.</li>
+<li>In <code>"input"</code> mode, check the underlying session's retrieval limit. If the selected items cover that history, call <code>await session.run_compaction({"compaction_mode": "input", "force": True})</code>.</li>
+</ul>
+<p>Even with <code>"force": True</code>, the SDK skips compaction if it cannot confirm a write that the store acknowledged. For example, Dapr may return too few messages on the next read. Retry compaction once the store returns the new messages.</p>
 <h3 id="sqlite-sessions">SQLite sessions</h3>
 <p>The default, lightweight session implementation using SQLite:</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">agents</span><span class="w"> </span><span class="kn">import</span> <span class="n">SQLiteSession</span>

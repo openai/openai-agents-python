@@ -1713,6 +1713,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#count-model-calls-and-tool-attempts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Count model calls and tool attempts
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#redaction-before-export" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5422,6 +5433,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#count-model-calls-and-tool-attempts" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Count model calls and tool attempts
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#redaction-before-export" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -5741,6 +5763,15 @@
 <li><a class="autorefs autorefs-internal" title="add_trace_processor" href="../ref/tracing/#agents.tracing.add_trace_processor"><code>add_trace_processor()</code></a> lets you add an <strong>additional</strong> trace processor that will receive traces and spans as they are ready. This lets you do your own processing in addition to sending traces to OpenAI's backend.</li>
 <li><a class="autorefs autorefs-internal" title="set_trace_processors" href="../ref/tracing/#agents.tracing.set_trace_processors"><code>set_trace_processors()</code></a> lets you <strong>replace</strong> the default processors with your own trace processors. This means traces will not be sent to the OpenAI backend unless you include a <code>TracingProcessor</code> that does so.</li>
 </ol>
+<h3 id="count-model-calls-and-tool-attempts">Count model calls and tool attempts</h3>
+<p>With tracing enabled, override these methods on a <code>TracingProcessor</code> subclass to track each agent's work.</p>
+<ul>
+<li><code>on_agent_run_start(span)</code> lets you initialize counters for the agent, even if it makes no calls.</li>
+<li><code>on_model_call_start(span)</code> runs once per model call. Retries do not trigger another start callback.</li>
+<li><code>on_model_call_end(span, usage)</code> receives the usage the runner records, even when a call fails. A failed call without recorded usage has no end callback.</li>
+<li><code>on_local_tool_start(span)</code> runs after the tool's start hooks succeed. Count this as an attempt. Argument validation can still prevent the function from running.</li>
+</ul>
+<p>To count successful actions, record each action when your application confirms it succeeded.</p>
 <h3 id="redaction-before-export">Redaction before export</h3>
 <p>Trace processors are independent observers. The default provider catches a processor's callback exceptions and continues calling the other registered processors. A redaction processor registered before an exporter therefore does not prevent that exporter from receiving data if redaction fails. Adding a processor with <code>add_trace_processor()</code> also leaves the default OpenAI exporter registered.</p>
 <p>When export depends on successful redaction, keep redaction and delivery inside the same application-owned exporter. Use <code>set_trace_processors()</code> to replace the default processors with a <code>BatchTraceProcessor</code> configured with that exporter. The exporter should copy the serialized payloads, redact the copies, and pass only the redacted results to the destination. If serialization, copying, or redaction fails, discard the batch before invoking the destination. Log a fixed failure message without the payload, exception text, or traceback.</p>

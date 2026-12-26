@@ -5493,6 +5493,34 @@
       instance-attribute
   " href="../ref/guardrail/#agents.guardrail.GuardrailFunctionOutput.tripwire_triggered"><code>.tripwire_triggered</code></a> is true. If true, an <a class="autorefs autorefs-internal" title="InputGuardrailTripwireTriggered" href="../ref/exceptions/#agents.exceptions.InputGuardrailTripwireTriggered"><code>InputGuardrailTripwireTriggered</code></a> exception is raised, so you can appropriately respond to the user or handle the exception.</li>
 </ol>
+<p>Use <code>RunConfig.input_guardrail_input_format</code> to choose how the starting agent's guardrails and run-level guardrails receive an initial string. For example, the runner can pass <code>"Hello"</code> directly or wrap it in a list as <code>[{"role": "user", "content": "Hello"}]</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th><code>Runner.run()</code> and <code>Runner.run_sync()</code></th>
+<th><code>Runner.run_streamed()</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>None</code> (default)</td>
+<td>String</td>
+<td>List</td>
+</tr>
+<tr>
+<td><code>"preserve"</code></td>
+<td>String</td>
+<td>String</td>
+</tr>
+<tr>
+<td><code>"input_items"</code></td>
+<td>List</td>
+<td>List</td>
+</tr>
+</tbody>
+</table>
+<p>All three settings preserve lists, including input the runner has combined with session history. This option affects only the initial guardrail checks. It leaves the model input and checks on resume or after a handoff unchanged.</p>
 <p>Use <code>RunState.add_input()</code> to stage new input before resuming. Before the next model call, the runner waits for the input guardrails on the active agent and on <code>RunConfig</code>. If you only <a href="../running_agents/#resume-in-another-process">renew a reasoning deadline</a>, the guardrails receive a list with one <code>configuration_update</code>. A guardrail that requires a user message will block that renewal.</p>
 <h3 id="execution-modes">Execution modes</h3>
 <p>For the initial input, guardrails support two execution modes:</p>
