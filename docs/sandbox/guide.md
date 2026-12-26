@@ -681,7 +681,11 @@ Use this when sandbox state lives in your own storage or job system and you want
 
 Session-state serialization omits native `host_path` values. To resume host-backed grants, provide the current trusted manifest through `SandboxRunConfig.manifest` or `agent.default_manifest`; otherwise resume fails before the sandbox starts. Never derive host paths from serialized or other untrusted input.
 
-Session-state and `RunState` serialization also remove cloud mount credentials, credential-bearing helper configuration, and in-container credential-exposure acknowledgements. For a backend that supports resuming mounted sessions, provide the current trusted manifest through `SandboxRunConfig.manifest` or `agent.default_manifest` when the state contains redacted mount authority. When the mount entry named `"data"` needs mount-scoped acknowledgement, retain the copied manifest with `trusted_manifest = trusted_manifest.with_in_container_mount_credential_exposure_acknowledged("data")` before resuming. Use `trusted_manifest = trusted_manifest.with_in_container_mount_broad_credential_exposure_acknowledged("data")` for broad authority, and call both methods when the mount uses both authority classes. Pass every exact mount path that needs an acknowledgement. The Agents SDK restores credentials only when the current trusted manifest has exactly the same credential-free mount topology as the persisted state. Missing or mismatched trusted configuration causes resume to fail before the sandbox starts; serialized state never grants authority by itself. `VercelSandboxClient` cannot resume a mounted session, so start a new sandbox with the trusted manifest instead.
+The SDK omits cloud mount credentials and any helper settings that contain them from saved session state and `RunState`. It also omits acknowledgements for exposing credentials inside the sandbox. Saved state alone cannot grant access. To restore those credentials, pass the current trusted manifest through `SandboxRunConfig.manifest` or `agent.default_manifest`. The mount configuration must match the saved configuration exactly after the SDK removes credentials. If the manifest is missing or the mounts differ, the SDK stops before the sandbox starts.
+
+For each mount that requires an acknowledgement, pass its exact path. Keep the copy of the manifest that each method returns. For a mount at `"data"`, use `trusted_manifest = trusted_manifest.with_in_container_mount_credential_exposure_acknowledged("data")` for credentials scoped to that mount. For broader access, use `trusted_manifest = trusted_manifest.with_in_container_mount_broad_credential_exposure_acknowledged("data")`. Call both methods if the mount needs both acknowledgements.
+
+To remove a mount or change its path or source, start a new session with the trusted manifest. Some providers cannot reuse a persistent mount after the SDK restores credentials from the trusted manifest. If the provider rejects the mount, start a new session even if the credentials have not changed. `VercelSandboxClient` always requires a new session for mounted sandboxes.
 
 ### Start from a snapshot
 
@@ -703,6 +707,8 @@ run_config = RunConfig(
 ```
 
 Use this when a run that creates a fresh sandbox session should start from saved workspace contents rather than only `agent.default_manifest`. See [examples/sandbox/memory.py](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/memory.py) for a local snapshot flow and [examples/sandbox/sandbox_agent_with_remote_snapshot.py](https://github.com/openai/openai-agents-python/blob/main/examples/sandbox/sandbox_agent_with_remote_snapshot.py) for a remote snapshot client.
+
+The SDK excludes mount paths from workspace tar archives, even for mounts with `ephemeral=False`. If an older archive contains a mount path or files under it, the SDK can reject the restore. Rebuild the archive from workspace files only and configure the mounts in the trusted manifest.
 
 ### Load skills from Git
 
