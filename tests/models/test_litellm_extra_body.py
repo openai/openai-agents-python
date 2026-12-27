@@ -1,5 +1,6 @@
 import json
 import logging
+from copy import deepcopy
 
 import httpx
 import litellm
@@ -11,6 +12,8 @@ from agents import Agent, RunConfig, Runner, function_tool
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.model_settings import ModelSettings
 from agents.models.interface import ModelTracing
+from tests.model_test_helpers import get_response_obj
+from tests.test_responses import get_function_tool, get_text_message
 
 
 def test_falsy_reasoning_effort_is_preserved() -> None:
@@ -27,35 +30,58 @@ def test_falsy_reasoning_effort_is_preserved() -> None:
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("handoff", "force_responses", "settings", "expected_path", "expected_effort"),
+    ("tool", "force_responses", "settings", "expected_path", "expected_effort"),
     [
-        (True, False, None, "/v1/chat/completions", "none"),
-        (False, False, None, "/v1/chat/completions", None),
-        (True, True, None, "/v1/responses", None),
+        ("handoff", False, None, "/v1/chat/completions", "none"),
+        (None, False, None, "/v1/chat/completions", None),
+        ("handoff", True, None, "/v1/responses", None),
         (
-            True,
+            "handoff",
             False,
             ModelSettings(extra_args={"reasoning_effort": "medium"}),
             "/v1/responses",
             "medium",
         ),
         (
-            True,
+            "handoff",
             False,
             ModelSettings(extra_args={"reasoning_summary": "auto"}),
             "/v1/chat/completions",
+            "none",
+        ),
+        (
+            "function",
+            False,
+            ModelSettings(extra_args={"extra_body": {"reasoningSummary": "auto", "store": True}}),
+            "/v1/chat/completions",
+            "none",
+        ),
+        (
+            "function",
+            True,
+            ModelSettings(extra_args={"reasoning_summary": "auto"}),
+            "/v1/responses",
             None,
         ),
-        (False, False, ModelSettings(temperature=0.2), "/v1/chat/completions", "none"),
         (
+            "handoff",
             False,
+            ModelSettings(
+                extra_args={"reasoning_summary": "auto", "extra_body": {"reasoning_effort": "none"}}
+            ),
+            "/v1/responses",
+            "none",
+        ),
+        (None, False, ModelSettings(temperature=0.2), "/v1/chat/completions", "none"),
+        (
+            None,
             False,
             ModelSettings(temperature=0.2, extra_args={"extra_body": {"reasoning_effort": "none"}}),
             "/v1/chat/completions",
             "none",
         ),
         (
-            False,
+            None,
             False,
             ModelSettings(
                 extra_args={"extra_body": {"temperature": 0.2, "reasoning_effort": "high"}}
@@ -67,7 +93,7 @@ def test_falsy_reasoning_effort_is_preserved() -> None:
 )
 async def test_litellm_default_tool_effort_follows_endpoint(
     monkeypatch: pytest.MonkeyPatch,
-    handoff: bool,
+    tool: str | None,
     force_responses: bool,
     settings: ModelSettings | None,
     expected_path: str,
@@ -81,33 +107,54 @@ async def test_litellm_default_tool_effort_follows_endpoint(
     requests: list[httpx.Request] = []
 
     # Inspect the HTTP request because the effort can change LiteLLM routing.
-    class RequestCaptured(BaseException):
-        pass
-
-    async def capture(client: httpx.AsyncClient, request: httpx.Request, **kwargs: object) -> None:
+    async def capture(
+        client: httpx.AsyncClient, request: httpx.Request, **kwargs: object
+    ) -> httpx.Response:
         requests.append(request)
-        raise RequestCaptured
-
-    monkeypatch.setattr(httpx.AsyncClient, "send", capture)
-    with pytest.raises(RequestCaptured):
-        await Runner.run(
-            Agent(name="test", handoffs=[Agent(name="other")] if handoff else []),
-            "Hello",
-            run_config=RunConfig(
-                model_provider=LitellmProvider(), model_settings=settings, tracing_disabled=True
-            ),
+        if request.url.path == "/v1/responses":
+            payload = get_response_obj([get_text_message("ok")]).model_dump_json()
+        else:
+            choice = Choices(index=0, message=Message(role="assistant", content="ok"))
+            payload = ModelResponse(model="gpt-6-luna", choices=[choice]).model_dump_json()
+        return httpx.Response(
+            200, request=request, content=payload, headers={"content-type": "application/json"}
         )
 
+    monkeypatch.setattr(httpx.AsyncClient, "send", capture)
+    original = deepcopy(settings)
+    result = await Runner.run(
+        Agent(
+            name="test",
+            handoffs=[Agent(name="other")] if tool == "handoff" else [],
+            tools=[get_function_tool()] if tool == "function" else [],
+        ),
+        "Hello",
+        run_config=RunConfig(
+            model_provider=LitellmProvider(), model_settings=settings, tracing_disabled=True
+        ),
+    )
+
+    assert result.final_output == "ok"
+    assert settings == original
     (request,) = requests
     body = json.loads(request.content)
     assert request.url.path == expected_path
     assert body["model"] == "gpt-6-luna"
-    assert bool(body.get("tools")) is handoff
+    assert bool(body.get("tools")) is bool(tool)
     if settings is not None and settings.temperature is not None:
         assert body["temperature"] == settings.temperature
+    assert "reasoning_summary" not in body
+    assert "reasoningSummary" not in body
+    extra_args = settings.extra_args if settings and settings.extra_args else {}
+    if "store" in extra_args.get("extra_body", {}):
+        assert body["store"] is True
+    if expected_path == "/v1/responses" and "reasoning_summary" in extra_args:
+        assert body["reasoning"]["summary"] == "auto"
+    else:
+        assert "summary" not in body.get("reasoning", {})
     if expected_effort is None:
         assert "reasoning_effort" not in body
-        assert "reasoning" not in body
+        assert "effort" not in body.get("reasoning", {})
     elif expected_path == "/v1/responses":
         assert body["reasoning"]["effort"] == expected_effort
     else:

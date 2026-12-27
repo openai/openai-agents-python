@@ -197,18 +197,14 @@ class LitellmModel(Model):
         if read_summary is not None:
             options["reasoning_summary"] = read_summary(kwargs)
 
-        # A summary can make the candidate effort itself trigger a second bridge check.
-        for effort in (None, "none"):
-            info, _ = litellm_main.responses_api_bridge_check(
-                model=self.model.removeprefix("openai/"),
-                custom_llm_provider="openai",
-                tools=tools,
-                reasoning_effort=effort,
-                **{key: value for key, value in options.items() if key in params},
-            )
-            if info.get("mode") == "responses":
-                return False
-        return True
+        info, _ = litellm_main.responses_api_bridge_check(
+            model=self.model.removeprefix("openai/"),
+            custom_llm_provider="openai",
+            tools=tools,
+            reasoning_effort=None,
+            **{key: value for key, value in options.items() if key in params},
+        )
+        return info.get("mode") != "responses"
 
     def _get_request_settings(
         self,
@@ -700,10 +696,14 @@ class LitellmModel(Model):
             and ChatCmplHelpers.tools_require_non_reasoning_mode(model, bool(converted_tools))
             and self._can_default_tool_effort(converted_tools, extra_kwargs)
         ):
-            extra_kwargs["extra_body"] = {
-                "reasoning_effort": "none",
-                **(extra_kwargs.get("extra_body") or {}),
-            }
+            body = dict(extra_kwargs.get("extra_body") or {})
+            if body.get("reasoning_effort") is None:
+                # Drop Chat-ignored summaries before the effort can reroute to Responses.
+                for alias in ("reasoning_summary", "reasoningSummary"):
+                    extra_kwargs.pop(alias, None)
+                    body.pop(alias, None)
+                body["reasoning_effort"] = "none"
+            extra_kwargs["extra_body"] = body
 
         if converted_tools:
             # SDK tools are already converted to ordinary function tools, so LiteLLM's proxy-only
