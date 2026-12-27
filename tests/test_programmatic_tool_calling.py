@@ -2361,6 +2361,64 @@ async def test_typed_programmatic_tool_preserves_pre_approval_guardrail_rejectio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume", ["in_memory", "round_trip", "without_ownership"])
+async def test_resume_approval_after_another_program_completes(resume: str) -> None:
+    second_program = _program().model_copy(
+        update={"id": "program_2", "call_id": "p2", "code": 'lookup_inventory(sku="B-2")'}
+    )
+    second_call = _function_call().model_copy(
+        update={
+            "id": "function_2",
+            "call_id": "lookup_2",
+            "arguments": '{"sku":"B-2"}',
+            "caller": CallerProgram(type="program", caller_id="p2"),
+        }
+    )
+    second_output = _program_output().model_copy(
+        update={"id": "output_2", "call_id": "p2", "result": '{"sku":"B-2","available_units":42}'}
+    )
+    model = ScriptedModel(
+        [
+            [_program(), _function_call()],
+            [_program_output(), second_program, second_call],
+            [second_output, get_text_message("done")],
+        ]
+    )
+    calls: list[str] = []
+
+    @function_tool(allowed_callers=["programmatic"], needs_approval=True)
+    def lookup_inventory(sku: str) -> InventoryOutput:
+        calls.append(sku)
+        return InventoryOutput(sku=sku, available_units=42)
+
+    agent = Agent(
+        name="inventory", model=model, tools=[ProgrammaticToolCallingTool(), lookup_inventory]
+    )
+    result = await Runner.run(agent, "Check two SKUs")
+    for expected_calls in ([], ["A-1"]):
+        assert calls == expected_calls
+        (approval,) = result.interruptions
+        state = result.to_state()
+        state.approve(approval)
+        if resume == "round_trip":
+            state = await RunState.from_string(agent, state.to_string())
+        elif resume == "without_ownership":
+            # Checkpoints before schema 1.17 did not record response ownership.
+            payload = json.loads(state.to_string())
+            payload.pop("current_response_generated_item_ownership", None)
+            state = await RunState.from_json(agent, payload)
+        result = await Runner.run(agent, state)
+
+    assert calls == ["A-1", "B-2"]
+    assert result.final_output == "done"
+    assert [
+        item["call_id"]
+        for item in model.calls[-1].input
+        if isinstance(item, dict) and item.get("type") == "program_output"
+    ] == [PROGRAM_CALL_ID]
+
+
+@pytest.mark.asyncio
 async def test_runner_handles_multiple_pauses_from_one_program() -> None:
     model = ScriptedModel()
     second_call = ResponseFunctionToolCall(

@@ -1646,6 +1646,37 @@ def _checkpoint_step(
     )
 
 
+def _history_before_replayed_completions(
+    items: list[RunItem], replayed: Sequence[Any]
+) -> list[RunItem]:
+    """Exclude one retained copy of each program completion being classified again."""
+
+    # Provider item IDs survive serialization even in checkpoints without response ownership.
+    def completion_key(raw: Any) -> tuple[str, str] | None:
+        if (
+            get_mapping_or_attr(raw, "type") == "program_output"
+            and get_mapping_or_attr(raw, "status") == "completed"
+        ):
+            item_id = get_mapping_or_attr(raw, "id")
+            call_id = get_mapping_or_attr(raw, "call_id")
+            if isinstance(item_id, str) and isinstance(call_id, str):
+                return item_id, call_id
+        return None
+
+    pending = {key for output in replayed if (key := completion_key(output)) is not None}
+    if not pending:
+        return items
+
+    history = []
+    for item in items:
+        key = completion_key(item.raw_item)
+        if key is not None and key in pending:
+            pending.remove(key)
+        else:
+            history.append(item)
+    return history
+
+
 class _ResponseHistory:
     """The facts from preceding items needed to classify one response."""
 
@@ -2535,7 +2566,7 @@ async def resolve_interrupted_turn(
     # Capture parent IDs and MCP metadata before discovery can change the history.
     # Reconstructing every previous output could invoke application constructors.
     classifier_history = _ResponseHistory(
-        original_pre_step_items,
+        _history_before_replayed_completions(original_pre_step_items, classifier_context_items),
         ItemHelpers.input_to_new_input_list(original_input) if server_manages_conversation else (),
         server_manages_conversation=server_manages_conversation,
     )
