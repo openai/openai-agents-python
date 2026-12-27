@@ -21,6 +21,7 @@ from agents import (
     AgentToolInvocation,
     AgentToolStreamEvent,
     FunctionTool,
+    FunctionToolResult,
     MessageOutputItem,
     ModelBehaviorError,
     ModelResponse,
@@ -36,6 +37,7 @@ from agents import (
     Tool,
     ToolApprovalItem,
     ToolCallOutputItem,
+    ToolsToFinalOutputResult,
     TResponseInputItem,
     Usage,
     UserError,
@@ -1098,6 +1100,43 @@ async def test_agent_tool_extractor_keeps_invocation_after_json_resume(
     assert result.final_output == ("Reserved" if approve else "Denied")
     assert calls == (["Cedar"] if approve else [])
     assert invocations == [AgentToolInvocation("reservations", "outer", arguments)]
+
+
+@pytest.mark.parametrize("needs_approval", [False, True], ids=["direct", "resumed"])
+@pytest.mark.asyncio
+async def test_completed_agent_tool_result_hides_resume_checkpoint(needs_approval: bool) -> None:
+    @function_tool(needs_approval=needs_approval)
+    async def acknowledge() -> str:
+        return "Acknowledged"
+
+    def summarize(
+        _ctx: RunContextWrapper[Any], results: list[FunctionToolResult]
+    ) -> ToolsToFinalOutputResult:
+        (item,) = results
+        assert item.interruptions == []
+        assert item.agent_run_result is None
+        return ToolsToFinalOutputResult(is_final_output=True, final_output=f"Worker: {item.output}")
+
+    worker = Agent(
+        name="Worker",
+        model=ScriptedModel([[get_function_tool_call("acknowledge", "{}", "inner")]]),
+        tools=[acknowledge],
+        tool_use_behavior="stop_on_first_tool",
+    )
+    manager = Agent(
+        name="Manager",
+        model=ScriptedModel([[get_function_tool_call("consult", '{"input":"Check"}', "outer")]]),
+        tools=[worker.as_tool("consult", "Check the build")],
+        tool_use_behavior=summarize,
+    )
+    result = await Runner.run(manager, "Check the build")
+    if needs_approval:
+        (approval,) = result.interruptions
+        state = result.to_state()
+        state.approve(approval)
+        result = await Runner.run(manager, state)
+
+    assert result.final_output == "Worker: Acknowledged"
 
 
 @pytest.mark.asyncio

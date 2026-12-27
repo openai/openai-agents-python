@@ -894,7 +894,14 @@ async def check_for_final_output_from_tools(
         return ToolsToFinalOutputResult(is_final_output=False, final_output=None)
     elif callable(agent.tool_use_behavior):
         _raise_if_stopped()
-        result = agent.tool_use_behavior(context_wrapper, tool_results)
+        # Resume checkpoints belong to approval handling, even after the child finishes.
+        callback_results = [
+            replace(item, agent_run_result=None)
+            if get_agent_tool_resume_state(item.agent_run_result) is not None
+            else item
+            for item in tool_results
+        ]
+        result = agent.tool_use_behavior(context_wrapper, callback_results)
         if inspect.isawaitable(result):
             result = await result
         if not isinstance(result, ToolsToFinalOutputResult):
