@@ -438,6 +438,7 @@ async def test_routed_any_llm_chat_preserves_explicit_reasoning_effort(
     [
         (True, False, None, "none"),
         (False, False, None, None),
+        (False, False, ModelSettings(extra_args={"logprobs": False}), None),
         (False, True, ModelSettings(top_p=0.85), "none"),
         (True, True, None, "none"),
         (True, True, ModelSettings(reasoning=Reasoning(effort="medium")), "medium"),

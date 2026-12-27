@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Literal
 
+from openai import NotGiven, Omit
 from openai.types.shared.reasoning import Reasoning
 
 from agents.model_settings import ModelSettings
@@ -84,30 +85,66 @@ def get_default_model_settings(model: str | None = None) -> ModelSettings:
     )
 
 
+def _has_sampling(fields: Mapping[str, object], *, responses: bool | None = None) -> bool:
+    for name in ("temperature", "top_p", "top_logprobs"):
+        value = fields.get(name)
+        if value is not None and not isinstance(value, (NotGiven, Omit)):
+            return True
+    if responses is not True and fields.get("logprobs") is True:
+        return True
+    include = fields.get("include")
+    return (
+        responses is not False
+        and isinstance(include, (list, tuple))
+        and "message.output_text.logprobs" in include
+    )
+
+
 def _sampling_requires_non_reasoning_mode(
-    model: str | None, settings: ModelSettings, *, responses: bool = False
+    model: str | None,
+    settings: ModelSettings,
+    *,
+    responses: bool = False,
+    openai_transport: Literal["http", "websocket"] | None = None,
 ) -> bool:
     if model != "gpt-6-luna":
         return False
 
-    if responses and "message.output_text.logprobs" in (settings.response_include or ()):
-        return True
-
-    fields = ("temperature", "top_p", "top_logprobs")
-    if any(getattr(settings, name) is not None for name in fields):
-        return True
-
-    # The same sampling fields can reach the request through provider kwargs or the HTTP body.
     args = settings.extra_args or {}
-    for extra in (args, settings.extra_body, args.get("extra_body")):
-        if not isinstance(extra, Mapping):
-            continue
-        if any(extra.get(name) is not None for name in fields) or extra.get("logprobs") is not None:
-            return True
-        include = extra.get("include")
-        if isinstance(include, (list, tuple)) and "message.output_text.logprobs" in include:
-            return True
-    return False
+    fields: dict[str, object] = {
+        "temperature": settings.temperature,
+        "top_p": settings.top_p,
+        "top_logprobs": settings.top_logprobs,
+    }
+    if responses:
+        fields["include"] = settings.response_include
+
+    if openai_transport is None:
+        # Third-party adapters pass separate arguments to their providers, which own the merge.
+        return _has_sampling(fields) or any(
+            _has_sampling(extra)
+            for extra in (args, settings.extra_body, args.get("extra_body"))
+            if isinstance(extra, Mapping)
+        )
+
+    fields.update(args)
+    # A typed top_logprobs also requests logprobs even if the body clears the count.
+    if settings.top_logprobs is not None:
+        if responses:
+            fields["top_logprobs"] = settings.top_logprobs
+            fields["include"] = ["message.output_text.logprobs"]
+        else:
+            fields.setdefault("logprobs", True)
+
+    # Both transports ignore NotGiven. Only HTTP deletes existing keys for Omit.
+    if isinstance(settings.extra_body, Mapping):
+        for name, value in settings.extra_body.items():
+            if isinstance(value, NotGiven) or (
+                openai_transport == "websocket" and isinstance(value, Omit)
+            ):
+                continue
+            fields[name] = value
+    return fields.get("model", model) == model and _has_sampling(fields, responses=responses)
 
 
 def _resolve_model_defaults(
@@ -116,6 +153,7 @@ def _resolve_model_defaults(
     *,
     model: str | None = None,
     responses: bool = False,
+    openai_transport: Literal["http", "websocket"] | None = None,
     omit_reasoning: bool = False,
     omit_verbosity: bool = False,
 ) -> ModelSettings:
@@ -123,7 +161,9 @@ def _resolve_model_defaults(
     if "reasoning" in implicit_fields:
         if omit_reasoning:
             reasoning = None
-        elif _sampling_requires_non_reasoning_mode(model, settings, responses=responses):
+        elif _sampling_requires_non_reasoning_mode(
+            model, settings, responses=responses, openai_transport=openai_transport
+        ):
             reasoning = Reasoning(effort="none")
     level = None if omit_verbosity and "verbosity" in implicit_fields else settings.verbosity
     if reasoning is settings.reasoning and level == settings.verbosity:

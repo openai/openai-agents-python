@@ -1817,6 +1817,72 @@ async def recording_responses_provider() -> AsyncIterator[
     [
         (None, {}, None),
         (ModelSettings(temperature=0.2), {"temperature": 0.2}, "none"),
+        pytest.param(
+            ModelSettings(
+                response_include=["message.output_text.logprobs"], extra_body={"include": NOT_GIVEN}
+            ),
+            {"include": ["message.output_text.logprobs"]},
+            "none",
+            id="ignored-include-override",
+        ),
+        pytest.param(
+            ModelSettings(extra_args={"temperature": NOT_GIVEN}),
+            {"temperature": omit},
+            None,
+            id="absent-temperature",
+        ),
+        pytest.param(
+            ModelSettings(temperature=0, extra_body={"temperature": omit}),
+            {"temperature": omit},
+            None,
+            id="omitted-temperature",
+        ),
+        pytest.param(
+            ModelSettings(temperature=0, extra_body={"model": "gpt-6-luna"}),
+            {"model": "gpt-6-luna", "temperature": 0},
+            "none",
+            id="repeated-default-model",
+        ),
+        pytest.param(
+            ModelSettings(temperature=0, extra_body={"model": "gpt-6-sol"}),
+            {"model": "gpt-6-sol", "temperature": 0},
+            None,
+            id="explicit-body-model",
+        ),
+        pytest.param(
+            ModelSettings(temperature=0, extra_body={"temperature": None}),
+            {"temperature": None},
+            None,
+            id="cleared-temperature",
+        ),
+        pytest.param(
+            ModelSettings(
+                extra_args={"temperature": 0}, extra_body={"temperature": None, "top_p": 0.85}
+            ),
+            {"temperature": None, "top_p": 0.85},
+            "none",
+            id="remaining-top-p",
+        ),
+        pytest.param(
+            ModelSettings(
+                response_include=["message.output_text.logprobs"], extra_body={"include": []}
+            ),
+            {"include": []},
+            None,
+            id="cleared-logprobs-include",
+        ),
+        pytest.param(
+            ModelSettings(top_logprobs=3, extra_body={"top_logprobs": None}),
+            {"top_logprobs": None, "include": ["message.output_text.logprobs"]},
+            "none",
+            id="generated-logprobs-include",
+        ),
+        pytest.param(
+            ModelSettings(extra_args={"top_p": 0.85}, extra_body={"top_p": None}),
+            {"top_p": None},
+            None,
+            id="cleared-extra-arg",
+        ),
         (ModelSettings(top_p=0.85), {"top_p": 0.85}, "none"),
         (ModelSettings(top_logprobs=3), {"top_logprobs": 3}, "none"),
         (ModelSettings(extra_args={"temperature": 0.2}), {"temperature": 0.2}, "none"),
@@ -1851,14 +1917,51 @@ async def test_runner_default_luna_reasoning(
     )
 
     (body,) = bodies
-    assert body["model"] == "gpt-6-luna"
+    assert body["model"] == expected_fields.get("model", "gpt-6-luna")
     assert body["text"]["verbosity"] == "low"
     if expected_effort is None:
         assert "reasoning" not in body
     else:
         assert body["reasoning"] == {"effort": expected_effort}
     for field, value in expected_fields.items():
-        assert body[field] == value
+        if value is omit:
+            assert field not in body
+        else:
+            assert body[field] == value
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_default_luna_websocket_sampling_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    # Capture serialized frames because websocket transport skips omitted body overrides.
+    ws = DummyWSConnection(
+        [_response_completed_frame("resp-1", 1), _response_completed_frame("resp-2", 2)]
+    )
+    provider = OpenAIProvider(
+        openai_client=cast(AsyncOpenAI, DummyWSClient()), use_responses_websocket=True
+    )
+    model = provider.get_model(None)
+    monkeypatch.setattr(model, "_open_websocket_connection", AsyncMock(return_value=ws))
+    try:
+        for value in (None, omit):
+            await Runner.run(
+                Agent(name="test"),
+                "Hi",
+                run_config=RunConfig(
+                    model_provider=provider,
+                    model_settings=ModelSettings(temperature=0, extra_body={"temperature": value}),
+                    tracing_disabled=True,
+                ),
+            )
+    finally:
+        await provider.aclose()
+
+    cleared, retained = ws.sent_messages
+    assert cleared["temperature"] is None
+    assert "reasoning" not in cleared
+    assert retained["temperature"] == 0
+    assert retained["reasoning"] == {"effort": "none"}
 
 
 @pytest.mark.allow_call_model_methods
