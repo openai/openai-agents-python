@@ -45,7 +45,7 @@ from ._trace import model_config_for_trace, populate_generation_span, record_gen
 from .chatcmpl_converter import Converter
 from .chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
 from .chatcmpl_stream_handler import ChatCmplStreamHandler
-from .default_models import _omit_model_defaults
+from .default_models import _resolve_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
 from .reasoning_content_replay import ShouldReplayReasoningContent
@@ -107,12 +107,13 @@ class OpenAIChatCompletionsModel(Model):
         implicit_fields: set[str],
     ) -> ModelSettings:
         extra_args = settings.extra_args or {}
-        return _omit_model_defaults(
+        return _resolve_model_defaults(
             settings,
             implicit_fields,
-            reasoning=ChatCmplHelpers.tools_require_non_reasoning_mode(self.model, has_tools)
+            model=self.model,
+            omit_reasoning=ChatCmplHelpers.tools_require_non_reasoning_mode(self.model, has_tools)
             or "reasoning_effort" in extra_args,
-            verbosity="verbosity" in extra_args,
+            omit_verbosity="verbosity" in extra_args,
         )
 
     def _handle_unsupported_prompt(self, prompt: ResponsePromptParam | None) -> None:

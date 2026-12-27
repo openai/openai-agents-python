@@ -1812,7 +1812,31 @@ async def recording_responses_provider() -> AsyncIterator[
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-async def test_runner_leaves_default_luna_reasoning_to_the_api(
+@pytest.mark.parametrize(
+    ("settings", "expected_fields", "expected_effort"),
+    [
+        (None, {}, None),
+        (ModelSettings(temperature=0.2), {"temperature": 0.2}, "none"),
+        (ModelSettings(top_p=0.85), {"top_p": 0.85}, "none"),
+        (ModelSettings(top_logprobs=3), {"top_logprobs": 3}, "none"),
+        (ModelSettings(extra_args={"temperature": 0.2}), {"temperature": 0.2}, "none"),
+        (ModelSettings(extra_body={"top_p": 0.85}), {"top_p": 0.85}, "none"),
+        (
+            ModelSettings(response_include=["message.output_text.logprobs"]),
+            {"include": ["message.output_text.logprobs"]},
+            "none",
+        ),
+        (
+            ModelSettings(temperature=0, reasoning=Reasoning(effort="high")),
+            {"temperature": 0},
+            "high",
+        ),
+    ],
+)
+async def test_runner_default_luna_reasoning(
+    settings: ModelSettings | None,
+    expected_fields: dict[str, Any],
+    expected_effort: str | None,
     monkeypatch: pytest.MonkeyPatch,
     recording_responses_provider: tuple[OpenAIProvider, list[dict[str, Any]]],
 ) -> None:
@@ -1821,13 +1845,20 @@ async def test_runner_leaves_default_luna_reasoning_to_the_api(
     await Runner.run(
         Agent(name="test"),
         "Hi",
-        run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+        run_config=RunConfig(
+            model_provider=provider, model_settings=settings, tracing_disabled=True
+        ),
     )
 
     (body,) = bodies
     assert body["model"] == "gpt-6-luna"
     assert body["text"]["verbosity"] == "low"
-    assert "reasoning" not in body
+    if expected_effort is None:
+        assert "reasoning" not in body
+    else:
+        assert body["reasoning"] == {"effort": expected_effort}
+    for field, value in expected_fields.items():
+        assert body[field] == value
 
 
 @pytest.mark.allow_call_model_methods

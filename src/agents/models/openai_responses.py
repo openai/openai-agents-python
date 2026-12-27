@@ -120,7 +120,7 @@ from ._retry_runtime import (
     should_disable_websocket_pre_event_retries,
 )
 from ._run_context import defer_model_dispatch, take_model_dispatch
-from .default_models import _omit_model_defaults
+from .default_models import _resolve_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
 from .openai_client_utils import is_official_openai_base_url, is_official_openai_client
@@ -605,11 +605,13 @@ class OpenAIResponsesModel(Model):
     ) -> ModelSettings:
         extra_args = settings.extra_args or {}
         prompt_owns_model = self._prompt_owns_model(prompt)
-        return _omit_model_defaults(
+        return _resolve_model_defaults(
             settings,
             implicit_fields,
-            reasoning=prompt_owns_model or "reasoning" in extra_args,
-            verbosity=prompt_owns_model or "text" in extra_args,
+            model=self.model,
+            responses=True,
+            omit_reasoning=prompt_owns_model or "reasoning" in extra_args,
+            omit_verbosity=prompt_owns_model or "text" in extra_args,
         )
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:

@@ -45,7 +45,7 @@ from ...models._trace import (
 from ...models.chatcmpl_converter import Converter
 from ...models.chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
 from ...models.chatcmpl_stream_handler import ChatCmplStreamHandler
-from ...models.default_models import _omit_model_defaults, get_default_model_settings
+from ...models.default_models import _resolve_model_defaults, get_default_model_settings
 from ...models.fake_id import FAKE_RESPONSES_ID
 from ...models.interface import Model, ModelTracing
 from ...models.openai_responses import (
@@ -300,10 +300,12 @@ class AnyLLMModel(Model):
         has_tools: bool,
         implicit_fields: set[str],
     ) -> ModelSettings:
-        return _omit_model_defaults(
+        return _resolve_model_defaults(
             settings,
             implicit_fields,
-            reasoning="reasoning" in implicit_fields
+            model=self._provider_model if self._provider_name == "openai" else None,
+            responses=bool(settings.response_include) and self._selected_api() == "responses",
+            omit_reasoning="reasoning" in implicit_fields
             and (
                 self._tools_require_non_reasoning_mode(has_tools)
                 or "reasoning_effort" in (settings.extra_args or {})

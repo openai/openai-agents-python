@@ -27,19 +27,33 @@ def test_falsy_reasoning_effort_is_preserved() -> None:
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("handoff", "force_responses", "effort", "expected_path", "expected_effort"),
+    ("handoff", "force_responses", "settings", "expected_path", "expected_effort"),
     [
         (True, False, None, "/v1/chat/completions", "none"),
         (False, False, None, "/v1/chat/completions", None),
         (True, True, None, "/v1/responses", None),
-        (True, False, "medium", "/v1/responses", "medium"),
+        (
+            True,
+            False,
+            ModelSettings(extra_args={"reasoning_effort": "medium"}),
+            "/v1/responses",
+            "medium",
+        ),
+        (
+            True,
+            False,
+            ModelSettings(extra_args={"reasoning_summary": "auto"}),
+            "/v1/chat/completions",
+            None,
+        ),
+        (False, False, ModelSettings(temperature=0.2), "/v1/chat/completions", "none"),
     ],
 )
 async def test_litellm_default_tool_effort_follows_endpoint(
     monkeypatch: pytest.MonkeyPatch,
     handoff: bool,
     force_responses: bool,
-    effort: str | None,
+    settings: ModelSettings | None,
     expected_path: str,
     expected_effort: str | None,
 ) -> None:
@@ -59,7 +73,6 @@ async def test_litellm_default_tool_effort_follows_endpoint(
         raise RequestCaptured
 
     monkeypatch.setattr(httpx.AsyncClient, "send", capture)
-    settings = ModelSettings(extra_args={"reasoning_effort": effort}) if effort else None
     with pytest.raises(RequestCaptured):
         await Runner.run(
             Agent(name="test", handoffs=[Agent(name="other")] if handoff else []),
@@ -74,6 +87,8 @@ async def test_litellm_default_tool_effort_follows_endpoint(
     assert request.url.path == expected_path
     assert body["model"] == "gpt-6-luna"
     assert bool(body.get("tools")) is handoff
+    if settings is not None and settings.temperature is not None:
+        assert body["temperature"] == settings.temperature
     if expected_effort is None:
         assert "reasoning_effort" not in body
         assert "reasoning" not in body

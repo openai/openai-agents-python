@@ -233,3 +233,34 @@ async def test_routed_chat_tool_defaults(
     )
     assert body["reasoning_effort"] == expected_effort
     assert body["verbosity"] == expected_verbosity
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_default_chat_sampling_without_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/chat/completions"
+        bodies.append(json.loads(request.content))
+        return _chat_completion("gpt-6-luna")
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://example.invalid/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        provider = OpenAIProvider(openai_client=client, use_responses=False)
+        agent = Agent(name="test")
+        for override in (ModelSettings(temperature=0, verbosity="high"), None):
+            config = RunConfig(
+                model_provider=provider, model_settings=override, tracing_disabled=True
+            )
+            await Runner.run(agent, "Hi", run_config=config)
+
+    sampled, ordinary = bodies
+    assert sampled["model"] == "gpt-6-luna"
+    assert sampled["temperature"] == 0
+    assert sampled["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in ordinary

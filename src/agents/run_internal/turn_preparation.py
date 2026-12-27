@@ -188,7 +188,9 @@ def get_model_settings(
         if override is not None:
             settings = settings.resolve(override)
             implicit_fields = {name for name in implicit_fields if getattr(override, name) is None}
-    implicit_fields = {name for name in implicit_fields if getattr(settings, name) is not None}
+    # The default model may need an effort only after run-level sampling settings are merged.
+    if get_model_selection(agent, run_config) is not None:
+        implicit_fields = {name for name in implicit_fields if getattr(settings, name) is not None}
     if not implicit_fields:
         return settings
     return model._get_request_settings(
