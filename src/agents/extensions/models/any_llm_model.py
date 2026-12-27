@@ -287,6 +287,11 @@ class AnyLLMModel(Model):
             return get_default_model_settings(self._provider_model.removeprefix("openai/"))
         return ModelSettings()
 
+    def _tools_require_non_reasoning_mode(self, has_tools: bool) -> bool:
+        return self._provider_name == "openai" and ChatCmplHelpers.tools_require_non_reasoning_mode(
+            self._provider_model, has_tools
+        )
+
     def _get_request_settings(
         self,
         settings: ModelSettings,
@@ -299,7 +304,10 @@ class AnyLLMModel(Model):
             settings,
             implicit_fields,
             reasoning="reasoning" in implicit_fields
-            and "reasoning_effort" in (settings.extra_args or {})
+            and (
+                self._tools_require_non_reasoning_mode(has_tools)
+                or "reasoning_effort" in (settings.extra_args or {})
+            )
             and self._selected_api() == "chat_completions",
         )
 
@@ -934,8 +942,11 @@ class AnyLLMModel(Model):
         reasoning_effort = (
             model_settings.reasoning.effort if model_settings.reasoning is not None else None
         )
-        if reasoning_effort is None and model_settings.extra_args:
-            reasoning_effort = cast(Any, model_settings.extra_args.get("reasoning_effort"))
+        if reasoning_effort is None:
+            if model_settings.extra_args and "reasoning_effort" in model_settings.extra_args:
+                reasoning_effort = cast(Any, model_settings.extra_args["reasoning_effort"])
+            elif self._tools_require_non_reasoning_mode(bool(converted_tools)):
+                reasoning_effort = "none"
 
         stream_options = None
         if stream and model_settings.include_usage is not None:

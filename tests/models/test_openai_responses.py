@@ -1812,6 +1812,26 @@ async def recording_responses_provider() -> AsyncIterator[
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+async def test_runner_leaves_default_luna_reasoning_to_the_api(
+    monkeypatch: pytest.MonkeyPatch,
+    recording_responses_provider: tuple[OpenAIProvider, list[dict[str, Any]]],
+) -> None:
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    provider, bodies = recording_responses_provider
+    await Runner.run(
+        Agent(name="test"),
+        "Hi",
+        run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+    )
+
+    (body,) = bodies
+    assert body["model"] == "gpt-6-luna"
+    assert body["text"]["verbosity"] == "low"
+    assert "reasoning" not in body
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_runner_preserves_explicit_responses_fields_over_model_defaults(
     recording_responses_provider: tuple[OpenAIProvider, list[dict[str, Any]]],
 ) -> None:
