@@ -34,6 +34,15 @@ def test_falsy_reasoning_effort_is_preserved() -> None:
     [
         ("handoff", False, None, "/v1/chat/completions", "none"),
         (None, False, None, "/v1/chat/completions", None),
+        (None, False, ModelSettings(extra_args={"logprobs": False}), "/v1/chat/completions", None),
+        (
+            "handoff",
+            False,
+            ModelSettings(extra_args={"logprobs": False}),
+            "/v1/chat/completions",
+            "none",
+        ),
+        (None, True, ModelSettings(extra_args={"logprobs": False}), "/v1/responses", None),
         ("handoff", True, None, "/v1/responses", None),
         (
             "handoff",
@@ -146,6 +155,8 @@ async def test_litellm_default_tool_effort_follows_endpoint(
     assert "reasoning_summary" not in body
     assert "reasoningSummary" not in body
     extra_args = settings.extra_args if settings and settings.extra_args else {}
+    if "logprobs" in extra_args and expected_path == "/v1/chat/completions":
+        assert body["logprobs"] is extra_args["logprobs"]
     if "store" in extra_args.get("extra_body", {}):
         assert body["store"] is True
     if expected_path == "/v1/responses" and "reasoning_summary" in extra_args:

@@ -609,6 +609,7 @@ class OpenAIResponsesModel(Model):
             settings,
             implicit_fields,
             model=self.model,
+            openai_transport="websocket" if isinstance(self, OpenAIResponsesWSModel) else "http",
             responses=True,
             omit_reasoning=prompt_owns_model or "reasoning" in extra_args,
             omit_verbosity=prompt_owns_model or "text" in extra_args,

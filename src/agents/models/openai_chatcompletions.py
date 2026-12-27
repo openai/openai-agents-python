@@ -111,6 +111,7 @@ class OpenAIChatCompletionsModel(Model):
             settings,
             implicit_fields,
             model=self.model,
+            openai_transport="http",
             omit_reasoning=ChatCmplHelpers.tools_require_non_reasoning_mode(self.model, has_tools)
             or "reasoning_effort" in extra_args,
             omit_verbosity="verbosity" in extra_args,

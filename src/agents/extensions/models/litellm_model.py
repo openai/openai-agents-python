@@ -724,6 +724,16 @@ class LitellmModel(Model):
         # duplicate-key collision.
         if model_settings.top_logprobs is not None and "logprobs" not in extra_kwargs:
             extra_kwargs["logprobs"] = True
+        elif (
+            model == "gpt-6-luna"
+            and reasoning_effort is None
+            and extra_kwargs.get("logprobs") is False
+        ):
+            # LiteLLM treats even a disabled top-level logprobs flag as sampling.
+            extra_kwargs["extra_body"] = {
+                "logprobs": extra_kwargs.pop("logprobs"),
+                **(extra_kwargs.get("extra_body") or {}),
+            }
 
         ret = await litellm.acompletion(
             model=self.model,
