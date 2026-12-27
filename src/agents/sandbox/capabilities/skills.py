@@ -471,7 +471,7 @@ def _parse_frontmatter(markdown: str) -> dict[str, str]:
     YAML loader is needed.
     """
 
-    lines = markdown.splitlines()
+    lines = markdown.removeprefix("\ufeff").splitlines()
     if not lines or lines[0].strip() != "---":
         return {}
 
