@@ -10,9 +10,11 @@ from ..handoffs import (
 from ..items import (
     HandoffCallItem,
     HandoffOutputItem,
+    InputItem,
     MCPApprovalRequestItem,
     MCPApprovalResponseItem,
     MCPListToolsItem,
+    ProviderItem,
     ReasoningItem,
     RunItem,
     ToolApprovalItem,
@@ -22,6 +24,7 @@ from ..items import (
     ToolSearchOutputItem,
     TResponseInputItem,
 )
+from ..models._persistent_reasoning import is_timing_record
 
 __all__ = [
     "remove_all_tools",
@@ -31,7 +34,7 @@ __all__ = [
 
 
 def remove_all_tools(handoff_input_data: HandoffInputData) -> HandoffInputData:
-    """Filters out all tool items: file search, web search and function calls+output."""
+    """Remove tool calls and outputs, reasoning items, and persistent reasoning timing records."""
 
     history = handoff_input_data.input_history
     new_items = handoff_input_data.new_items
@@ -67,6 +70,7 @@ def _remove_tools_from_items(items: tuple[RunItem, ...]) -> tuple[RunItem, ...]:
             or isinstance(item, ToolCallItem)
             or isinstance(item, ToolCallOutputItem)
             or isinstance(item, ReasoningItem)
+            or (isinstance(item, (ProviderItem, InputItem)) and is_timing_record(item.raw_item))
             or isinstance(item, MCPListToolsItem)
             or isinstance(item, MCPApprovalRequestItem)
             or isinstance(item, MCPApprovalResponseItem)
@@ -112,7 +116,7 @@ def _remove_tool_types_from_input(
     filtered_items: list[TResponseInputItem] = []
     for item in items:
         itype = item.get("type")
-        if itype in tool_types:
+        if itype in tool_types or is_timing_record(item):
             continue
         filtered_items.append(item)
     return tuple(filtered_items)

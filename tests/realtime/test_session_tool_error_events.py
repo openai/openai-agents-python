@@ -107,7 +107,8 @@ async def test_async_tool_failure_events_are_safe(
             await asyncio.wait_for(error_received.wait(), timeout=2)
             errors = [event for event in events if isinstance(event, RealtimeError)]
             expected = (
-                "Tool output send failed; cached output will be retried"
+                "Could not confirm tool output delivery. Check what ran and whether the result "
+                "arrived before starting over."
                 if send_failure
                 else "Tool call task failed"
             )
@@ -121,13 +122,15 @@ async def test_async_tool_failure_events_are_safe(
                 record
                 for record in caplog.records
                 if record.getMessage().startswith(
-                    "Realtime tool output send failed"
+                    "Realtime tool output delivery unconfirmed"
                     if send_failure
                     else "Realtime tool call task failed"
                 )
             ]
             assert len(records) == 1
             record = records[0]
+            if send_failure:
+                assert "Check what ran and whether the result arrived" in record.getMessage()
             if redact_tool:
                 assert record.exc_info is None
                 assert record.exc_text is None

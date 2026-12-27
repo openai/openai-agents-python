@@ -969,6 +969,42 @@ async def test_voicepipeline_run_single_turn() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("आपका ऑर्डर आज भेज दिया गया है।", "यह कल पहुँचेगा।"),
+        ("আপনার অর্ডার আজ পাঠানো হয়েছে।", "এটি কাল পৌঁছাবে।"),
+    ],
+    ids=["hindi", "bengali"],
+)
+async def test_voicepipeline_streams_audio_before_a_danda_turn_finishes(
+    first: str, second: str
+) -> None:
+    audio_received = asyncio.Event()
+
+    class Workflow(ScriptedVoiceWorkflow):
+        async def run(self, transcription: str) -> AsyncIterator[str]:
+            # Hold back the rest of the reply until the consumer receives the first audio.
+            yield f"{first} {second[0]}"
+            await asyncio.wait_for(audio_received.wait(), timeout=5)
+            yield second[1:]
+
+    tts = ScriptedTTSModel([[b"\x01\x00"], [b"\x02\x00"]])
+    pipeline = VoicePipeline(
+        workflow=Workflow(), stt_model=ScriptedSTTModel("order status"), tts_model=tts
+    )
+    result = await pipeline.run(AudioInput(buffer=np.zeros(2, dtype=np.int16)))
+    audio = []
+    async for event in result.stream():
+        if isinstance(event, VoiceStreamEventAudio) and event.data is not None:
+            audio.append(event.data.tobytes())
+            audio_received.set()
+
+    assert audio == [b"\x01\x00", b"\x02\x00"]
+    assert [call.text for call in tts.calls] == [first, second]
+
+
+@pytest.mark.asyncio
 async def test_voicepipeline_streamed_audio_input() -> None:
     # Multi turn. Should produce 2 audio outputs, which are the TTS outputs of "out_1" and "out_2"
 

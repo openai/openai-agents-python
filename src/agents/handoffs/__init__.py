@@ -3,7 +3,7 @@ from __future__ import annotations
 import inspect
 import json
 import weakref
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace as dataclasses_replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Generic, TypeAlias, cast, overload
@@ -224,6 +224,15 @@ class Handoff(Generic[TContext, TAgent]):
     does not roll back callback side effects. Cancellation and formatter errors propagate.
     Transfer hooks and input filters run only after a successful invocation and are not
     covered by this handler.
+    """
+
+    target_agents: Sequence[TAgent] = field(default=(), kw_only=True, repr=False)
+    """Possible destinations for a custom handoff when saving and restoring `RunState`.
+
+    Include the agents that `on_invoke_handoff` can return, for example
+    `target_agents=[billing, support]`. Supply the same agent graph when restoring.
+    The callback still selects the destination. This list does not restrict routing or
+    expose additional handoff tools to the model.
     """
 
     def get_transfer_message(self, agent: AgentBase[Any]) -> str:

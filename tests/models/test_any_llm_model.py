@@ -433,6 +433,58 @@ async def test_routed_any_llm_chat_preserves_explicit_reasoning_effort(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("with_tools", "clone", "settings", "expected"),
+    [
+        (True, False, None, "none"),
+        (False, False, None, None),
+        (False, False, ModelSettings(extra_args={"logprobs": False}), None),
+        (False, True, ModelSettings(top_p=0.85), "none"),
+        (True, True, None, "none"),
+        (True, True, ModelSettings(reasoning=Reasoning(effort="medium")), "medium"),
+    ],
+)
+async def test_any_llm_openai_chat_default_model_tool_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    with_tools: bool,
+    clone: bool,
+    settings: ModelSettings | None,
+    expected: str | None,
+) -> None:
+    any_llm = pytest.importorskip("any_llm")
+    from agents.extensions.models.any_llm_provider import AnyLLMProvider
+
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    # Capture the converted tools and effort sent to AnyLLM by the real Chat adapter.
+    provider = FakeAnyLLMProvider(supports_responses=True, chat_response=_chat_completion("Hello"))
+    monkeypatch.setattr(any_llm.AnyLLM, "create", lambda *args, **kwargs: provider)
+
+    agent = Agent(name="test", model="gpt-5.2-pro" if clone else None)
+    if clone:
+        # Customizing another field keeps the original model's implicit effort on the clone.
+        agent.model_settings.max_tokens = 300
+        agent = agent.clone(model=None)
+    if with_tools:
+        agent.handoffs = [Agent(name="other")]
+
+    await Runner.run(
+        agent,
+        "hi",
+        run_config=RunConfig(
+            model_provider=AnyLLMProvider(api="chat_completions"),
+            model_settings=settings,
+            tracing_disabled=True,
+        ),
+    )
+
+    (call,) = provider.chat_calls
+    assert call["model"] == "gpt-6-luna"
+    assert bool(call["tools"]) is with_tools
+    assert call["reasoning_effort"] == expected
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 @pytest.mark.parametrize("override_ua", [None, "test_user_agent"])
 async def test_user_agent_header_any_llm_chat(override_ua: str | None, monkeypatch) -> None:
     provider = FakeAnyLLMProvider(supports_responses=False, chat_response=_chat_completion("Hello"))

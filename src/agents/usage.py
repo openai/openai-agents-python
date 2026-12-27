@@ -13,6 +13,7 @@ from openai.types.responses.response_usage import (
     InputTokensDetails,
     InputTokensDetailsCacheWriteTokensDetails,
     OutputTokensDetails,
+    ResponseUsage,
 )
 from pydantic import BeforeValidator, JsonValue, TypeAdapter, ValidationError
 from pydantic.dataclasses import dataclass
@@ -515,6 +516,21 @@ def _response_usage_to_usage(response_usage: Any) -> Usage:
 def _attach_normalized_usage(target: Any, usage: Usage) -> None:
     """Attach a detached normalized usage snapshot for lossless internal conversion."""
     object.__setattr__(target, _NORMALIZED_USAGE_ATTRIBUTE, copy.deepcopy(usage))
+
+
+def _derive_missing_response_total(response: object) -> None:
+    """Share an omitted OpenAI total with all consumers without changing the wire fields."""
+    usage = getattr(response, "usage", None)
+    if (
+        isinstance(usage, ResponseUsage)
+        and "total_tokens" not in usage.model_fields_set
+        and usage.total_tokens is None
+        and type(usage.input_tokens) is int
+        and type(usage.output_tokens) is int
+    ):
+        normalized = _response_usage_to_usage(usage)
+        normalized.total_tokens = usage.input_tokens + usage.output_tokens
+        _attach_normalized_usage(usage, normalized)
 
 
 def _serialize_usage_details(details: Any, default: dict[str, int]) -> dict[str, Any]:

@@ -500,8 +500,11 @@ class TestSkillsInstructions:
 
         assert instructions is None
 
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
     @pytest.mark.asyncio
-    async def test_instructions_resolve_from_runtime_frontmatter(self, tmp_path: Path) -> None:
+    async def test_instructions_resolve_from_runtime_frontmatter(
+        self, tmp_path: Path, encoding: str
+    ) -> None:
         workspace_root = tmp_path / "workspace"
         workspace_root.mkdir()
         capability = Skills(
@@ -511,12 +514,12 @@ class TestSkillsInstructions:
                         children={
                             "SKILL.md": File(
                                 content=(
-                                    b"---\n"
-                                    b"name: discovered-skill\n"
-                                    b"description: loaded from runtime frontmatter\n"
-                                    b"---\n\n"
-                                    b"# Skill\n"
-                                )
+                                    "---\n"
+                                    "name: discovered-skill\n"
+                                    "description: loaded from runtime frontmatter\n"
+                                    "---\n\n"
+                                    "# Skill\n"
+                                ).encode(encoding)
                             )
                         }
                     )
@@ -686,16 +689,17 @@ class TestSkillsInstructions:
         assert await capability.instructions(manifest) is None
         assert len(session.read_users) == reads
 
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
     @pytest.mark.asyncio
     async def test_instructions_resolve_opt_in_lazy_local_dir_metadata(
-        self, tmp_path: Path
+        self, tmp_path: Path, encoding: str
     ) -> None:
         src_root = tmp_path / "skills"
         skill_dir = src_root / "dynamic-skill"
         skill_dir.mkdir(parents=True)
         (skill_dir / "SKILL.md").write_text(
             "---\nname: discovered-skill\ndescription: local dir metadata\n---\n# Skill\n",
-            encoding="utf-8",
+            encoding=encoding,
         )
 
         capability = Skills(

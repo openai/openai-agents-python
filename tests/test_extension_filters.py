@@ -12,6 +12,7 @@ from openai.types.responses.response_reasoning_item import ResponseReasoningItem
 from agents import (
     Agent,
     HandoffInputData,
+    OpenAIResponsesModel,
     RunContextWrapper,
     get_conversation_history_wrappers,
     reset_conversation_history_wrappers,
@@ -24,6 +25,7 @@ from agents.items import (
     MCPApprovalResponseItem,
     MCPListToolsItem,
     MessageOutputItem,
+    ProviderItem,
     ReasoningItem,
     ToolApprovalItem,
     ToolCallItem,
@@ -348,6 +350,37 @@ def test_removes_tool_search_from_history_and_items() -> None:
     assert len(filtered_data.input_history) == 2
     assert len(filtered_data.pre_handoff_items) == 1
     assert len(filtered_data.new_items) == 1
+
+
+def test_remove_all_tools_filters_timing_records_and_preserves_updates() -> None:
+    when = "2026-12-15T00:00:00Z"
+    records: list[dict[str, Any]] = [
+        {"type": "reasoning_deadline", "id": "rd", "deadline": when, "reason": "activated"},
+        {"type": "current_time_reminder", "id": "ctr", "current_time": when},
+        {"type": "clock_call", "id": "cc", "call_id": "clock_1"},
+        {"type": "clock_call_output", "id": "co", "call_id": "clock_1", "output": when},
+    ]
+    message = _get_user_input_item("Explain clock_call")
+    update = OpenAIResponsesModel.persistent_reasoning_update()
+    agent = fake_agent()
+    timing = tuple(ProviderItem(agent=agent, raw_item=item) for item in records)
+    echo = ProviderItem(
+        agent=agent,
+        raw_item={"type": "configuration_update", "id": "cu", "text": {"format": {"type": "text"}}},
+    )
+    answer = _get_message_output_run_item("Done")
+    data = handoff_data(
+        input_history=(message, *cast(list[TResponseInputItem], records), update),
+        pre_handoff_items=(echo, *timing),
+        new_items=(*timing, answer),
+    )
+
+    filtered = remove_all_tools(data)
+    assert filtered.input_history == (message, update)
+    assert filtered.pre_handoff_items == (echo,)
+    assert filtered.new_items == (answer,)
+    assert filtered.input_items is None
+    assert remove_all_tools(data.clone(input_items=timing)).input_items == ()
 
 
 def test_removes_handoffs_from_history():

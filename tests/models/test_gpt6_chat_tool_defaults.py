@@ -45,6 +45,73 @@ def _chat_completion(model: str) -> httpx2.Response:
     [
         ("gpt-6-sol", "string", "function", ModelSettings(), False, "none"),
         ("gpt-6-luna", "direct", "function", ModelSettings(), False, "none"),
+        (
+            "gpt-6-luna",
+            "default",
+            "none",
+            ModelSettings(extra_args={"logprobs": False}),
+            False,
+            None,
+        ),
+        (
+            "gpt-6-luna",
+            "default",
+            "none",
+            ModelSettings(extra_args={"logprobs": True}),
+            False,
+            "none",
+        ),
+        (
+            "gpt-6-luna",
+            "default",
+            "none",
+            ModelSettings(temperature=0, extra_args={"logprobs": False}),
+            False,
+            "none",
+        ),
+        (
+            "gpt-6-luna",
+            "default",
+            "function",
+            ModelSettings(extra_args={"logprobs": False}),
+            False,
+            "none",
+        ),
+        (
+            "gpt-6-luna",
+            "default",
+            "none",
+            ModelSettings(extra_args={"logprobs": True}, extra_body={"logprobs": False}),
+            False,
+            None,
+        ),
+        (
+            "gpt-6-luna",
+            "default",
+            "none",
+            ModelSettings(temperature=0, reasoning=Reasoning(effort="high")),
+            False,
+            "high",
+        ),
+        pytest.param(
+            "gpt-6-luna",
+            "default",
+            "none",
+            ModelSettings(temperature=0, extra_body={"model": "gpt-6-luna"}),
+            False,
+            "none",
+            id="repeated-default-model",
+        ),
+        pytest.param(
+            "gpt-6-sol",
+            "default",
+            "none",
+            ModelSettings(temperature=0, extra_body={"model": "gpt-6-sol"}),
+            False,
+            None,
+            id="different-body-model",
+        ),
+        ("gpt-6-luna", "string", "none", ModelSettings(temperature=0), False, None),
         ("gpt-6-sol", "override", "handoff", ModelSettings(), False, "none"),
         (
             "gpt-6-sol",
@@ -86,7 +153,9 @@ async def test_gpt6_tool_request_defaults(
     responses: bool,
     expected: str | None,
     stream: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
     if responses and stream:
         pytest.skip("Responses preservation is covered by the non-streaming request.")
     before = settings.to_json_dict()
@@ -154,7 +223,7 @@ async def test_gpt6_tool_request_defaults(
         )
         agent = Agent(
             name="test",
-            model=model,
+            model=None if entry == "default" else model,
             model_settings=settings,
             tools=[weather] if tools == "function" else [],
             handoffs=[Agent(name="other", model=name)] if tools == "handoff" else [],
@@ -178,6 +247,13 @@ async def test_gpt6_tool_request_defaults(
         assert "reasoning_effort" not in body
     else:
         assert body["reasoning_effort"] == expected
+    assert body["model"] == name
+    if settings.temperature is not None:
+        assert body["temperature"] == settings.temperature
+    if isinstance(settings.extra_body, dict) and "logprobs" in settings.extra_body:
+        assert body["logprobs"] is settings.extra_body["logprobs"]
+    elif settings.extra_args and "logprobs" in settings.extra_args:
+        assert body["logprobs"] is settings.extra_args["logprobs"]
     assert bool(body.get("tools")) == (tools != "none")
     assert settings.to_json_dict() == before
 
@@ -233,3 +309,42 @@ async def test_routed_chat_tool_defaults(
     )
     assert body["reasoning_effort"] == expected_effort
     assert body["verbosity"] == expected_verbosity
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_default_chat_sampling_without_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/chat/completions"
+        bodies.append(json.loads(request.content))
+        return _chat_completion("gpt-6-luna")
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://example.invalid/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        provider = OpenAIProvider(openai_client=client, use_responses=False)
+        agent = Agent(name="test")
+        for override in (ModelSettings(temperature=0, verbosity="high"), None):
+            config = RunConfig(
+                model_provider=provider, model_settings=override, tracing_disabled=True
+            )
+            await Runner.run(agent, "Hi", run_config=config)
+
+        await Runner.run(
+            Agent(name="test", model_settings=ModelSettings(temperature=0.2)),
+            "Hi",
+            run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+        )
+
+    sampled, ordinary, agent_sampled = bodies
+    assert agent_sampled["temperature"] == 0.2
+    assert agent_sampled["reasoning_effort"] == "none"
+    assert sampled["model"] == "gpt-6-luna"
+    assert sampled["temperature"] == 0
+    assert sampled["reasoning_effort"] == "none"
+    assert "reasoning_effort" not in ordinary

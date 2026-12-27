@@ -17,11 +17,6 @@ import httpx2
 import pytest
 from openai import AsyncOpenAI
 from openai.types.responses import ResponseInputTextParam
-from openai.types.responses.response_usage import (
-    InputTokensDetails,
-    OutputTokensDetails,
-    ResponseUsage,
-)
 
 import agents._debug as _debug
 from agents import Agent, OpenAIResponsesModel, RunConfig, Runner
@@ -1448,6 +1443,7 @@ class TestOpenAIResponsesCompactionSession:
                     TOOL_CALL_SESSION_DESCRIPTION_KEY: "Look up a record.",
                 },
             ),
+            {"type": "function_call_output", "call_id": "call_123", "output": "found"},
         ]
         error = asyncio.CancelledError() if failure == "cancel_add" else RuntimeError(failure)
 
@@ -1504,6 +1500,7 @@ class TestOpenAIResponsesCompactionSession:
                     TOOL_CALL_SESSION_DESCRIPTION_KEY: "Lookup private records.",
                 },
             ),
+            {"type": "function_call_output", "call_id": "call_123", "output": "found"},
         ]
         compacted_items: list[TResponseInputItem] = [
             cast(
@@ -1568,6 +1565,7 @@ class TestOpenAIResponsesCompactionSession:
                     TOOL_CALL_SESSION_DESCRIPTION_KEY: "Lookup private records.",
                 },
             ),
+            {"type": "function_call_output", "call_id": "call_123", "output": "found"},
         ]
         compacted_items: list[TResponseInputItem] = [
             cast(
@@ -2522,35 +2520,43 @@ class TestOpenAIResponsesCompactionSession:
     async def test_compaction_runs_during_runner_flow(self) -> None:
         """Ensure Runner triggers compaction when using a compaction-aware session."""
         underlying = SimpleListSession()
-        compacted = SimpleNamespace(
-            output=[{"type": "compaction", "encrypted_content": "enc"}],
-            usage=ResponseUsage(
-                input_tokens=150_000,
-                input_tokens_details=InputTokensDetails(
-                    cached_tokens=50_000,
-                    cache_write_tokens=0,
-                ),
-                output_tokens=42_000,
-                output_tokens_details=OutputTokensDetails(reasoning_tokens=10_000),
-                total_tokens=192_000,
-            ),
-        )
-        mock_client = MagicMock()
-        mock_client.responses.compact = AsyncMock(return_value=compacted)
+        requests: list[str] = []
 
-        session = OpenAIResponsesCompactionSession(
-            session_id="demo",
-            underlying_session=underlying,
-            client=mock_client,
-            should_trigger_compaction=lambda ctx: True,
-        )
+        # Use the real compact response parser to distinguish omitted fields from nulls.
+        async def handler(request: httpx2.Request) -> httpx2.Response:
+            requests.append(request.url.path)
+            return httpx2.Response(
+                200,
+                json={
+                    "id": "cmp_response",
+                    "object": "response.compaction",
+                    "created_at": 1,
+                    "output": [{"type": "compaction", "encrypted_content": "enc"}],
+                    "usage": {
+                        "input_tokens": 150_000,
+                        "input_tokens_details": {"cached_tokens": 50_000, "cache_write_tokens": 0},
+                        "output_tokens": 42_000,
+                        "output_tokens_details": {"reasoning_tokens": 10_000},
+                    },
+                },
+            )
 
-        model = ScriptedModel(steps=[[get_text_message("ok")]])
-        agent = Agent(name="assistant", model=model)
+        async with AsyncOpenAI(
+            api_key="test-key",
+            base_url="https://provider.example/v1",
+            http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        ) as client:
+            session = OpenAIResponsesCompactionSession(
+                session_id="demo",
+                underlying_session=underlying,
+                client=client,
+                should_trigger_compaction=lambda ctx: True,
+            )
+            model = ScriptedModel(steps=[[get_text_message("ok")]])
+            agent = Agent(name="assistant", model=model)
+            result = await Runner.run(agent, "hello", session=session)
 
-        result = await Runner.run(agent, "hello", session=session)
-
-        mock_client.responses.compact.assert_awaited_once()
+        assert requests == ["/v1/responses/compact"]
         assert result.context_wrapper.usage.requests == 2
         assert result.context_wrapper.usage.input_tokens == 150_000
         assert result.context_wrapper.usage.output_tokens == 42_000
@@ -2884,27 +2890,30 @@ class TestCompactionMutationSerialization:
                 session=session,
             )
         )
-        await asyncio.wait_for(model_entered.wait(), timeout=1)
-        await asyncio.wait_for(
-            Runner.run(
-                Agent(
-                    name="worker-b",
-                    model=ScriptedModel(
-                        steps=[
-                            ModelStep(
-                                output=[get_text_message("run-B")],
-                                response_id="resp-b",
-                            )
-                        ]
+        try:
+            # Events enforce the ordering. Allow for worker startup under parallel CI load.
+            await asyncio.wait_for(model_entered.wait(), timeout=5)
+            await asyncio.wait_for(
+                Runner.run(
+                    Agent(
+                        name="worker-b",
+                        model=ScriptedModel(
+                            steps=[
+                                ModelStep(
+                                    output=[get_text_message("run-B")],
+                                    response_id="resp-b",
+                                )
+                            ]
+                        ),
                     ),
+                    "input-B",
+                    session=session,
                 ),
-                "input-B",
-                session=session,
-            ),
-            timeout=1,
-        )
-        release_model.set()
-        await run_a
+                timeout=5,
+            )
+        finally:
+            release_model.set()
+            await asyncio.wait_for(run_a, timeout=5)
 
         client.responses.compact.assert_not_awaited()
         stored = str(await underlying.get_items())

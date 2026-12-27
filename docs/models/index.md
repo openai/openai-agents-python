@@ -665,6 +665,10 @@ Provider-marked unsafe failures are also blocked by default. For a non-streaming
 
 Stateful follow-up requests using `previous_response_id` or `conversation_id` fail closed when replay safety is unknown. For those requests, non-provider predicates such as `network_error()` or `http_status([500])` are not enough by themselves. Include a replay-safe approval from the provider, typically via `retry_policies.provider_suggested()`, or explicitly approve a non-streaming failure that the provider marked unsafe as described above.
 
+A request can trigger remote work if it offers a hosted MCP tool or forwards an MCP approval response. The runner blocks retries for these requests when replay safety is unknown. If a Responses WebSocket request times out after the runner sends it, the tool may already have run. A missing result can mean the service is still processing the action or the lookup is out of date.
+
+If the service prevents duplicates with an idempotency key, reuse the same key and action parameters while that guarantee remains valid. Otherwise, retry only after the service confirms that earlier attempts did not perform the action and can no longer do so. See [Recovering after a crash](../human_in_the_loop.md#recovering-after-a-crash).
+
 ### Runner and agent merge behavior
 
 `retry` and `retry.backoff` merge field by field. Each non-`None` field in `RunConfig.model_settings` takes precedence over the same field in `Agent.model_settings`. Agent fields remain in effect when the corresponding run-level fields are unset.

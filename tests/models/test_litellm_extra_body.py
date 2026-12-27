@@ -1,5 +1,8 @@
+import json
 import logging
+from copy import deepcopy
 
+import httpx
 import litellm
 import pytest
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
@@ -9,6 +12,8 @@ from agents import Agent, RunConfig, Runner, function_tool
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.model_settings import ModelSettings
 from agents.models.interface import ModelTracing
+from tests.model_test_helpers import get_response_obj
+from tests.test_responses import get_function_tool, get_text_message
 
 
 def test_falsy_reasoning_effort_is_preserved() -> None:
@@ -20,6 +25,151 @@ def test_falsy_reasoning_effort_is_preserved() -> None:
     settings = ModelSettings(reasoning=FalsyReasoning(effort="low"))
 
     assert model._get_reasoning_effort(settings) == "low"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "force_responses", "settings", "expected_path", "expected_effort"),
+    [
+        ("handoff", False, None, "/v1/chat/completions", "none"),
+        (None, False, None, "/v1/chat/completions", None),
+        (None, False, ModelSettings(extra_args={"logprobs": False}), "/v1/chat/completions", None),
+        (
+            "handoff",
+            False,
+            ModelSettings(extra_args={"logprobs": False}),
+            "/v1/chat/completions",
+            "none",
+        ),
+        (None, True, ModelSettings(extra_args={"logprobs": False}), "/v1/responses", None),
+        ("handoff", True, None, "/v1/responses", None),
+        (
+            "handoff",
+            False,
+            ModelSettings(extra_args={"reasoning_effort": "medium"}),
+            "/v1/responses",
+            "medium",
+        ),
+        (
+            "handoff",
+            False,
+            ModelSettings(extra_args={"reasoning_summary": "auto"}),
+            "/v1/chat/completions",
+            "none",
+        ),
+        (
+            "function",
+            False,
+            ModelSettings(extra_args={"extra_body": {"reasoningSummary": "auto", "store": True}}),
+            "/v1/chat/completions",
+            "none",
+        ),
+        (
+            "function",
+            True,
+            ModelSettings(extra_args={"reasoning_summary": "auto"}),
+            "/v1/responses",
+            None,
+        ),
+        (
+            "handoff",
+            False,
+            ModelSettings(
+                extra_args={"reasoning_summary": "auto", "extra_body": {"reasoning_effort": "none"}}
+            ),
+            "/v1/responses",
+            "none",
+        ),
+        (None, False, ModelSettings(temperature=0.2), "/v1/chat/completions", "none"),
+        (
+            None,
+            False,
+            ModelSettings(temperature=0.2, extra_args={"extra_body": {"reasoning_effort": "none"}}),
+            "/v1/chat/completions",
+            "none",
+        ),
+        (
+            None,
+            False,
+            ModelSettings(
+                extra_args={"extra_body": {"temperature": 0.2, "reasoning_effort": "high"}}
+            ),
+            "/v1/chat/completions",
+            "high",
+        ),
+    ],
+)
+async def test_litellm_default_tool_effort_follows_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str | None,
+    force_responses: bool,
+    settings: ModelSettings | None,
+    expected_path: str,
+    expected_effort: str | None,
+) -> None:
+    from agents.extensions.models.litellm_provider import LitellmProvider
+
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    monkeypatch.setattr(litellm, "api_base", "https://example.invalid/v1")
+    monkeypatch.setattr(litellm, "route_all_chat_openai_to_responses", force_responses)
+    requests: list[httpx.Request] = []
+
+    # Inspect the HTTP request because the effort can change LiteLLM routing.
+    async def capture(
+        client: httpx.AsyncClient, request: httpx.Request, **kwargs: object
+    ) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/v1/responses":
+            payload = get_response_obj([get_text_message("ok")]).model_dump_json()
+        else:
+            choice = Choices(index=0, message=Message(role="assistant", content="ok"))
+            payload = ModelResponse(model="gpt-6-luna", choices=[choice]).model_dump_json()
+        return httpx.Response(
+            200, request=request, content=payload, headers={"content-type": "application/json"}
+        )
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", capture)
+    original = deepcopy(settings)
+    result = await Runner.run(
+        Agent(
+            name="test",
+            handoffs=[Agent(name="other")] if tool == "handoff" else [],
+            tools=[get_function_tool()] if tool == "function" else [],
+        ),
+        "Hello",
+        run_config=RunConfig(
+            model_provider=LitellmProvider(), model_settings=settings, tracing_disabled=True
+        ),
+    )
+
+    assert result.final_output == "ok"
+    assert settings == original
+    (request,) = requests
+    body = json.loads(request.content)
+    assert request.url.path == expected_path
+    assert body["model"] == "gpt-6-luna"
+    assert bool(body.get("tools")) is bool(tool)
+    if settings is not None and settings.temperature is not None:
+        assert body["temperature"] == settings.temperature
+    assert "reasoning_summary" not in body
+    assert "reasoningSummary" not in body
+    extra_args = settings.extra_args if settings and settings.extra_args else {}
+    if "logprobs" in extra_args and expected_path == "/v1/chat/completions":
+        assert body["logprobs"] is extra_args["logprobs"]
+    if "store" in extra_args.get("extra_body", {}):
+        assert body["store"] is True
+    if expected_path == "/v1/responses" and "reasoning_summary" in extra_args:
+        assert body["reasoning"]["summary"] == "auto"
+    else:
+        assert "summary" not in body.get("reasoning", {})
+    if expected_effort is None:
+        assert "reasoning_effort" not in body
+        assert "effort" not in body.get("reasoning", {})
+    elif expected_path == "/v1/responses":
+        assert body["reasoning"]["effort"] == expected_effort
+    else:
+        assert body["reasoning_effort"] == expected_effort
 
 
 @pytest.mark.allow_call_model_methods

@@ -7,7 +7,15 @@ from typing import Literal
 import pytest
 from openai.types.responses import ResponseCompletedEvent
 
-from agents import Agent, ComputerProvider, ComputerTool, GuardrailFunctionOutput, Runner
+from agents import (
+    Agent,
+    ComputerProvider,
+    ComputerTool,
+    GuardrailFunctionOutput,
+    Runner,
+    RunState,
+    UserError,
+)
 from agents.decorators import tool
 from agents.guardrail import input_guardrail
 from agents.models.multi_provider import MultiProvider
@@ -20,6 +28,95 @@ from .test_computer_tool_lifecycle import FakeComputer
 from .test_responses import get_function_tool, get_function_tool_call, get_text_message
 from .testing_processor import fetch_events
 from .utils.simple_session import SimpleListSession
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation_id", [None, "conv_test"], ids=["chain", "conversation"])
+@pytest.mark.parametrize(
+    "mode, prior_turn",
+    [("immediate", False), ("immediate", True), ("after_turn", True)],
+    ids=["first-turn", "later-turn", "after-turn"],
+)
+async def test_cancel_during_server_tool_batch(
+    conversation_id: str | None, mode: Literal["immediate", "after_turn"], prior_turn: bool
+) -> None:
+    recorded = asyncio.Event()
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    @tool
+    async def record() -> str:
+        calls.append("record")
+        recorded.set()
+        return "saved"
+
+    @tool
+    async def lookup() -> str:
+        calls.append("lookup")
+        waiting.set()
+        await release.wait()
+        return "found"
+
+    model = ScriptedModel()
+    if prior_turn:
+        model.enqueue([get_function_tool_call("prepare", "{}", call_id="prep")])
+    model.extend(
+        [
+            [
+                get_function_tool_call("record", "{}", call_id="a"),
+                get_function_tool_call("lookup", "{}", call_id="b"),
+            ],
+            [get_text_message("done")],
+        ]
+    )
+    agent = Agent(name="Worker", model=model, tools=[get_function_tool("prepare"), record, lookup])
+    result = Runner.run_streamed(
+        agent,
+        "start",
+        conversation_id=conversation_id,
+        auto_previous_response_id=conversation_id is None,
+    )
+
+    async def drain() -> None:
+        async for _ in result.stream_events():
+            pass
+
+    reader = asyncio.create_task(drain())
+    try:
+        await asyncio.wait_for(asyncio.gather(recorded.wait(), waiting.wait()), timeout=5)
+        result.cancel(mode=mode)
+        if mode == "after_turn":
+            release.set()
+        await asyncio.wait_for(reader, timeout=5)
+    finally:
+        if not reader.done():
+            result.cancel()
+        release.set()
+        await asyncio.gather(reader, return_exceptions=True)
+
+    state = result.to_state()
+    restored = await RunState.from_string(agent, state.to_string())
+    if mode == "immediate":
+        with pytest.raises(UserError, match="terminal RunState"):
+            restored.add_input("follow up")
+        assert restored.pending_input == []
+        with pytest.raises(UserError, match="cannot be resumed"):
+            await Runner.run(agent, state)
+        with pytest.raises(UserError, match="cannot be resumed"):
+            async for _ in Runner.run_streamed(agent, restored).stream_events():
+                pass
+        assert len(model.calls) == (2 if prior_turn else 1)
+    else:
+        restored.add_input("follow up")
+        assert (await Runner.run(agent, restored)).final_output == "done"
+        assert len(model.calls) == 3
+        sent = model.calls[-1].input
+        assert isinstance(sent, list)
+        assert [
+            item.get("call_id") for item in sent if item.get("type") == "function_call_output"
+        ] == ["a", "b"]
+    assert sorted(calls) == ["lookup", "record"]
 
 
 class SlowCompleteScriptedModel(ScriptedModel):

@@ -27,6 +27,16 @@ Input guardrails run in 3 steps:
 2. Next, the guardrail function runs to produce a [`GuardrailFunctionOutput`][agents.guardrail.GuardrailFunctionOutput], which is then wrapped in an [`InputGuardrailResult`][agents.guardrail.InputGuardrailResult]
 3. Finally, we check if [`.tripwire_triggered`][agents.guardrail.GuardrailFunctionOutput.tripwire_triggered] is true. If true, an [`InputGuardrailTripwireTriggered`][agents.exceptions.InputGuardrailTripwireTriggered] exception is raised, so you can appropriately respond to the user or handle the exception.
 
+Use `RunConfig.input_guardrail_input_format` to choose how the starting agent's guardrails and run-level guardrails receive an initial string. For example, the runner can pass `"Hello"` directly or wrap it in a list as `[{"role": "user", "content": "Hello"}]`.
+
+| Setting | `Runner.run()` and `Runner.run_sync()` | `Runner.run_streamed()` |
+| --- | --- | --- |
+| `None` (default) | String | List |
+| `"preserve"` | String | String |
+| `"input_items"` | List | List |
+
+All three settings preserve lists, including input the runner has combined with session history. This option affects only the initial guardrail checks. It leaves the model input and checks on resume or after a handoff unchanged.
+
 Use `RunState.add_input()` to stage new input before resuming. Before the next model call, the runner waits for the input guardrails on the active agent and on `RunConfig`. If you only [renew a reasoning deadline](running_agents.md#resume-in-another-process), the guardrails receive a list with one `configuration_update`. A guardrail that requires a user message will block that renewal.
 
 ### Execution modes

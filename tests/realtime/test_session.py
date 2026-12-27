@@ -834,7 +834,8 @@ def test_put_event_nowait_skips_events_during_cleanup(state_name: str):
         (RuntimeError("tool failed"), "Tool call task failed"),
         (
             _PendingToolOutputSendError("call-1", RuntimeError("send failed")),
-            "Tool output send failed; cached output will be retried",
+            "Could not confirm tool output delivery. Check what ran and whether the result "
+            "arrived before starting over.",
         ),
     ],
 )

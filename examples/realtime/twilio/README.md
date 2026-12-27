@@ -39,8 +39,8 @@ This example demonstrates how to connect the OpenAI Realtime API to a phone call
 ## Usage
 
 1. Call your Twilio phone number
-2. You'll hear: "Hello! You're now connected to an AI assistant. You can start talking!"
-3. Start speaking - the AI will respond in real-time
+2. You'll hear "Hello! You're calling an AI assistant. Please speak after the beep."
+3. Wait for the beep before speaking. Words spoken during setup can be lost. If setup stalls, you won't hear a beep.
 4. The assistant has access to tools like weather information and current time
 
 ## How It Works
@@ -55,6 +55,7 @@ This example demonstrates how to connect the OpenAI Realtime API to a phone call
     - Runs its own message loop to process all Twilio messages
     - Handles protocol differences between Twilio and OpenAI
     - Automatically sets G.711 μ-law audio format for Twilio compatibility
+    - Sends one beep to the caller once Twilio starts the stream and Realtime confirms G.711 μ-law for both input and output
     - Manages audio chunk tracking for interruption support
     - Closes the Realtime session and cancels and awaits call-owned tasks when the call ends
 5. **Audio Processing**:

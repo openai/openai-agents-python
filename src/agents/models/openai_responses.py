@@ -82,6 +82,7 @@ from ..tracing import SpanError, response_span
 from ..usage import (
     Usage,
     _attach_raw_usage_snapshot,
+    _derive_missing_response_total,
     _mark_request_completed_without_usage,
     _raw_usage_snapshot,
     _requests_for_response_without_usage,
@@ -119,7 +120,7 @@ from ._retry_runtime import (
     should_disable_websocket_pre_event_retries,
 )
 from ._run_context import defer_model_dispatch, take_model_dispatch
-from .default_models import _omit_model_defaults
+from .default_models import _resolve_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
 from .openai_client_utils import is_official_openai_base_url, is_official_openai_client
@@ -337,6 +338,7 @@ class _ResponseStreamWithRequestId:
         event_type = getattr(event, "type", None)
         if event_type in self._TERMINAL_EVENT_TYPES:
             self._yielded_terminal_event = True
+            _derive_missing_response_total(getattr(event, "response", None))
         if event_type == "response.completed":
             _mark_transport_request_without_usage(getattr(event, "response", None))
         return event
@@ -603,11 +605,14 @@ class OpenAIResponsesModel(Model):
     ) -> ModelSettings:
         extra_args = settings.extra_args or {}
         prompt_owns_model = self._prompt_owns_model(prompt)
-        return _omit_model_defaults(
+        return _resolve_model_defaults(
             settings,
             implicit_fields,
-            reasoning=prompt_owns_model or "reasoning" in extra_args,
-            verbosity=prompt_owns_model or "text" in extra_args,
+            model=self.model,
+            openai_transport="websocket" if isinstance(self, OpenAIResponsesWSModel) else "http",
+            responses=True,
+            omit_reasoning=prompt_owns_model or "reasoning" in extra_args,
+            omit_verbosity=prompt_owns_model or "text" in extra_args,
         )
 
     def get_retry_advice(self, request: ModelRetryAdviceRequest) -> ModelRetryAdvice | None:
@@ -1018,6 +1023,7 @@ class OpenAIResponsesModel(Model):
         if not stream:
             persistent = has_persistent_reasoning(model_settings)
             response = await client.responses.create(**create_kwargs)
+            _derive_missing_response_total(response)
             if persistent:
                 failed = not is_completion(response) and checkpoint_reason(response) is None
             elif any(
@@ -1654,6 +1660,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                         }
                         if is_terminal_event:
                             yielded_terminal_event = True
+                            _derive_missing_response_total(getattr(event, "response", None))
                         if event_type == "response.completed":
                             _mark_transport_request_without_usage(getattr(event, "response", None))
                         yield event

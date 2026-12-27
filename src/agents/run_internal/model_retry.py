@@ -5,7 +5,7 @@ import random
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 from inspect import isawaitable
-from typing import Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import httpx2
 from openai import APIConnectionError, APITimeoutError, BadRequestError
@@ -55,6 +55,9 @@ from .run_cancellation import (
     _stop_task,
 )
 
+if TYPE_CHECKING:
+    from .live_input import RemoteConsumer
+
 GetResponseCallable = Callable[[], Awaitable[ModelResponse]]
 GetStreamCallable = Callable[[], AsyncIterator[TResponseStreamEvent]]
 RewindCallable = Callable[[], Awaitable[None]]
@@ -95,14 +98,26 @@ class _TurnSteering:
     """Count requests at the runner's dispatch boundary across retries of one turn."""
 
     def __init__(
-        self, get_signal: _GetSteer | None, on_dispatch: Callable[[bool], None] | None
+        self,
+        get_signal: _GetSteer | None,
+        on_dispatch: Callable[[bool], None] | None,
+        *,
+        remote_consumer: RemoteConsumer | None = None,
     ) -> None:
+        self._remote_consumer = remote_consumer
         self.get_signal = get_signal
         self._on_dispatch = on_dispatch
         self._attempt: _AttemptSteering | None = None
         self.requests = 0
 
-    def attempt(self) -> _AttemptSteering | None:
+    async def attempt(self, *, retry: bool) -> _AttemptSteering | None:
+        # A retry policy can commit a correction before a watcher receives a wakeup.
+        # Refresh after backoff and outside the provider error handler in both modes.
+        if retry and self._remote_consumer is not None:
+            _raise_if_stopped()
+            signal = self.get_signal(None) if self.get_signal is not None else None
+            await self._remote_consumer.watch(enabled=signal is not None)
+            _raise_if_stopped()
         # When interruption is unsafe, count sends without starting a steering task.
         self._attempt = _AttemptSteering(self.get_signal) if self.get_signal is not None else None
         return self._attempt
@@ -790,7 +805,9 @@ async def get_response_with_retry(
     while True:
         attempt = policy_attempt + compatibility_retries_taken
         request_attempt = turn_steering.requests + 1 if turn_steering is not None else attempt
-        steering = turn_steering.attempt() if turn_steering is not None else None
+        steering = (
+            await turn_steering.attempt(retry=attempt > 1) if turn_steering is not None else None
+        )
         try:
             with (
                 provider_managed_retries_disabled(
@@ -968,6 +985,9 @@ async def stream_response_with_retry(
         stream_owner: asyncio.Task[None] | None = None
         stream_requests: asyncio.Queue[_StreamPull | None] | None = None
         pull: _StreamPull | None = None
+        steering = (
+            await turn_steering.attempt(retry=attempt > 1) if turn_steering is not None else None
+        )
         deadline = asyncio.get_running_loop().time() + timeout if timeout is not None else None
         try:
             disable_provider_managed_retries = _should_disable_provider_managed_retries(
@@ -976,7 +996,6 @@ async def stream_response_with_retry(
                 stateful_request=stateful_request,
                 requires_explicit_retry=requires_explicit_retry,
             )
-            steering = turn_steering.attempt() if turn_steering is not None else None
             if timeout is None and steering is None:
                 # Pull stream events under the retry-disable context, but yield them outside it
                 # so unrelated model calls made by the consumer do not inherit this setting.

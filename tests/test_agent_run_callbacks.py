@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Literal
 
 import pytest
-from openai.types.responses import Response, ResponseCompletedEvent, ResponseFailedEvent
+from openai.types.responses import (
+    Response,
+    ResponseApplyPatchToolCall,
+    ResponseCompletedEvent,
+    ResponseFailedEvent,
+)
 from openai.types.responses.response_output_item import LocalShellCall
 from openai.types.responses.response_usage import (
     InputTokensDetails,
@@ -16,6 +21,9 @@ from openai.types.responses.response_usage import (
 
 from agents import (
     Agent,
+    ApplyPatchTool,
+    ComputerProvider,
+    ComputerTool,
     LocalShellTool,
     ModelBehaviorError,
     ModelResponse,
@@ -26,9 +34,14 @@ from agents import (
     RunContextWrapper,
     RunHooks,
     Runner,
+    RunResultStreaming,
     RunState,
+    ShellTool,
+    add_trace_processor,
     agent_span,
     function_tool,
+    get_trace_processors,
+    set_trace_processors,
     set_tracing_disabled,
     trace,
 )
@@ -41,9 +54,12 @@ from agents.tracing.provider import DefaultTraceProvider
 from agents.tracing.span_data import AgentSpanData
 from agents.usage import Usage
 
-from .model_test_helpers import get_response_obj
+from .model_test_helpers import get_exact_output_stream_step, get_response_obj
+from .test_apply_patch_tool import RecordingEditor
+from .test_computer_tool_lifecycle import FakeComputer
 from .test_responses import get_handoff_tool_call
 from .testing_processor import SpanProcessorForTests
+from .utils.hitl import make_shell_call
 
 MODES = ["run", "run_sync", "run_streamed"]
 
@@ -126,6 +142,144 @@ def _run(mode: str, agent: Agent[Any], input: str | RunState[Any], **kwargs: Any
         return await Runner.run(agent, input, **kwargs)
 
     return asyncio.run(go())
+
+
+async def _cancel_at_model_start(
+    agent: Agent[Any], input: str | RunState[Any]
+) -> RunResultStreaming:
+    class Cancel(SpanProcessorForTests):
+        def on_model_call_start(self, span: Span[AgentSpanData]) -> None:
+            result.cancel()
+
+    original = get_trace_processors()
+    add_trace_processor(Cancel())
+    try:
+        result = Runner.run_streamed(agent, input)
+        async for _ in result.stream_events():
+            pass
+        return result
+    finally:
+        set_trace_processors(list(original))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [None, 10.0])
+async def test_cancel_at_model_start_skips_dispatch(
+    processors: tuple[CountingProcessor, SpanProcessorForTests], timeout: float | None
+) -> None:
+    device = FakeComputer()
+    disposed: list[FakeComputer] = []
+
+    async def dispose(*, run_context: RunContextWrapper[Any], computer: FakeComputer) -> None:
+        # A pending task cancellation can interrupt the first suspension during cleanup.
+        await asyncio.sleep(0)
+        disposed.append(computer)
+
+    provider = ComputerProvider(create=lambda **_: device, dispose=dispose)
+    model = ScriptedModel([[assistant_message("unexpected")]])
+    agent = Agent(
+        name="worker",
+        model=model,
+        model_settings=ModelSettings(timeout=timeout),
+        tools=[ComputerTool(computer=provider)],
+    )
+    result = await _cancel_at_model_start(agent, "start")
+
+    assert not model.calls
+    assert disposed == [device]
+    assert result.current_turn == result.context_wrapper.usage.requests == 0
+    assert processors[0].events == [("agent_run_start", "worker"), ("model_call_start", "worker")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation_id", [None, "conv_test"])
+async def test_cancel_at_model_start_preserves_approved_output_and_input(
+    processors: tuple[CountingProcessor, SpanProcessorForTests], conversation_id: str | None
+) -> None:
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def lookup() -> str:
+        calls.append("lookup")
+        return "ok"
+
+    model = ScriptedModel(
+        [[function_call("lookup", {}, call_id="c1")], [assistant_message("done")]]
+    )
+    agent = Agent(name="worker", model=model, tools=[lookup])
+    first = await Runner.run(agent, "start", max_turns=2, conversation_id=conversation_id)
+    state = first.to_state()
+    state.approve(first.interruptions[0])
+    state.add_input("deliver once")
+    pending = state.pending_input
+
+    result = await _cancel_at_model_start(agent, state)
+
+    assert calls == ["lookup"]
+    assert len(model.calls) == result.current_turn == 1
+    snapshot = result.to_state()
+    for saved in (state, snapshot):
+        assert saved.has_remaining_turns
+        assert saved.pending_input == (pending if conversation_id else [])
+    restored = await RunState.from_string(agent, snapshot.to_string())
+    final = await Runner.run(agent, restored)
+    assert final.final_output == "done"
+    assert len(model.calls) == 2
+    assert calls == ["lookup"]
+    sent = model.calls[-1].input
+    assert sent.count(pending[0]) == 1
+    assert [
+        (item["call_id"], item["output"])
+        for item in sent
+        if item.get("type") == "function_call_output"
+    ] == [("c1", "ok")]
+    assert restored.pending_input == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["shell", "patch"])
+@pytest.mark.parametrize("mode", ["immediate", "after_turn"])
+async def test_cancel_at_local_tool_start(
+    processors: tuple[CountingProcessor, SpanProcessorForTests],
+    kind: str,
+    mode: Literal["immediate", "after_turn"],
+) -> None:
+    class Cancel(SpanProcessorForTests):
+        def on_local_tool_start(self, span: Span[AgentSpanData]) -> None:
+            result.cancel(mode=mode)
+
+    add_trace_processor(Cancel())
+    requests: list[Any] = []
+    editor = RecordingEditor()
+
+    def execute(request: Any) -> str:
+        requests.append(request)
+        return "ok"
+
+    call = (
+        make_shell_call("c1")
+        if kind == "shell"
+        else ResponseApplyPatchToolCall(
+            type="apply_patch_call",
+            id="patch",
+            call_id="c1",
+            status="completed",
+            operation={"type": "delete_file", "path": "fixture.txt"},
+        )
+    )
+    model = ScriptedModel([get_exact_output_stream_step([call])])
+    agent = Agent(
+        name="worker",
+        model=model,
+        tools=[ShellTool(executor=execute), ApplyPatchTool(editor=editor)],
+    )
+    result = Runner.run_streamed(agent, "start")
+    async for _ in result.stream_events():
+        pass
+
+    assert processors[0].events.count(("local_tool_start", "worker")) == 1
+    assert len(requests) + len(editor.operations) == (1 if mode == "after_turn" else 0)
+    assert len(model.calls) == 1
 
 
 def _usage(requests: int, input_tokens: int, output_tokens: int) -> Usage:

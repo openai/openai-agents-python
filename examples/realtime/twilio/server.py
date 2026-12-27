@@ -107,7 +107,7 @@ async def incoming_call(request: Request):
     )
     twiml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Say>Hello! You're now connected to an AI assistant. You can start talking!</Say>
+    <Say>Hello! You're calling an AI assistant. Please speak after the beep.</Say>
     <Connect>
         <Stream url={quoteattr(stream_url)} />
     </Connect>

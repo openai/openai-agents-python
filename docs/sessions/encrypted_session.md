@@ -125,6 +125,17 @@ session = EncryptedSession(
 )
 ```
 
+### With Redis sessions
+
+When `EncryptedSession` wraps a [`RedisSession`](index.md#redis-sessions), `pop_item()` checks the newest encrypted item before removing it. If the encryption key cannot authenticate the item, `pop_item()` raises `InvalidToken` and leaves that item in place.
+
+Grant the Redis client permission to run the commands for its connection type.
+
+- **Pooled standalone clients** use `WATCH` and `LINDEX`, then run `LTRIM` in a transaction (`MULTI` and `EXEC`). The client can also send `UNWATCH` if the item changes before the transaction starts.
+- **Redis Cluster clients** and **dedicated standalone clients** (`single_connection_client=True`) run a single-key `EVAL` script that calls `LINDEX` and `RPOP`.
+
+The built-in `RedisSession` supports reading and popping items on Redis Cluster. Appending items, clearing history, and replacing history during compaction require standalone Redis.
+
 ### With SQLAlchemy sessions
 
 Install the `encrypt` and `sqlalchemy` extras for the PostgreSQL example below. The `sqlalchemy` extra includes the `asyncpg` driver used by the `postgresql+asyncpg://` URL.

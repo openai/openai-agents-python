@@ -275,6 +275,6 @@ Serialized run state includes your app context plus SDK-managed runtime metadata
 
 If approvals may sit for a while, store a version marker for your agent definitions or SDK alongside the serialized state. You can then route deserialization to the matching code path to avoid incompatibilities when models, prompts, or tool definitions change.
 
-Snapshots with model checkpoints, turn decisions, provider timing records, or saved reasoning effort updates require a worker that can read `RunState` schema `1.29`. This also applies when a nested run needs that schema. Older workers reject the snapshot.
+A snapshot requires `RunState` schema `1.29` if it contains new approval requests that still await their first session write. Model checkpoints, turn decisions, provider timing records, and saved reasoning effort updates also require `1.29`. If a nested run requires `1.29`, so does the entire snapshot. Workers running SDK `0.29.0` can read up to schema `1.28` and reject these snapshots.
 
 During a rolling upgrade, update the workers that read checkpoints before enabling new writers, or route checkpoints to compatible workers. For example, SDK `0.26.2` can read schema `1.22` from `0.26.1`, but every save with `0.26.2` writes schema `1.26`, even when you load and save an older checkpoint without changing any approvals. If you roll back to `0.26.1`, those workers cannot resume the newly saved checkpoints.

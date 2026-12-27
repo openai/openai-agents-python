@@ -42,6 +42,11 @@ HEADERS_OVERRIDE: ContextVar[dict[str, str] | None] = ContextVar(
 
 class ChatCmplHelpers:
     @staticmethod
+    def tools_require_non_reasoning_mode(model: str, has_tools: bool) -> bool:
+        """Check whether OpenAI Chat Completions requires non-reasoning mode for tools."""
+        return has_tools and model in {"gpt-6-sol", "gpt-6-luna"}
+
+    @staticmethod
     def get_total_tokens(usage: CompletionUsage) -> int:
         # The OpenAI client parses both an omitted total and an explicit null as None.
         if usage.total_tokens is not None:

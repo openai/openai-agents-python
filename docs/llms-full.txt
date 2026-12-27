@@ -42,7 +42,7 @@ The Agents SDK delivers a focused set of Python primitives—agents, tools, guar
 - [Model catalog](https://openai.github.io/openai-agents-python/models/): Covers OpenAI model selection, non-OpenAI provider patterns, websocket transport, and third-party adapter guidance in one place.
 
 ## API Reference – Agents SDK Core
-- [API index](https://openai.github.io/openai-agents-python/ref/index/): Directory of all documented modules, classes, and functions in the SDK.
+- [API index](https://openai.github.io/openai-agents-python/ref/): Directory of all documented modules, classes, and functions in the SDK.
 - [agents.Agent](https://openai.github.io/openai-agents-python/ref/agent/): Constructor arguments, behaviors, guardrail hooks, and serialization helpers.
 - [runs and runners](https://openai.github.io/openai-agents-python/ref/run/): Runner interfaces for launching agents, streaming events, handling cancellations, and background execution.
 - [memory interfaces](https://openai.github.io/openai-agents-python/ref/memory/): Session memory primitives, storage adapters, and utilities for retrieving historical context.
@@ -69,7 +69,7 @@ The Agents SDK delivers a focused set of Python primitives—agents, tools, guar
 - [MCP client utilities](https://openai.github.io/openai-agents-python/ref/mcp/util/): Helpers for consuming MCP servers from within agents.
 
 ## API Reference – Tracing
-- [Tracing overview](https://openai.github.io/openai-agents-python/ref/tracing/index/): End-to-end API documentation for tracing components.
+- [Tracing overview](https://openai.github.io/openai-agents-python/ref/tracing/): End-to-end API documentation for tracing components.
 - [Creating traces](https://openai.github.io/openai-agents-python/ref/tracing/create/): Programmatic APIs for instantiating traces and attaching metadata.
 - [Trace model](https://openai.github.io/openai-agents-python/ref/tracing/traces/): Data models representing traces and their relationships.
 - [Span model](https://openai.github.io/openai-agents-python/ref/tracing/spans/): Span structure, timing data, and message attribution.
@@ -107,7 +107,10 @@ The Agents SDK delivers a focused set of Python primitives—agents, tools, guar
 ## API Reference – Extensions
 - [Handoff filters extension](https://openai.github.io/openai-agents-python/ref/extensions/handoff_filters/): Build filters that decide whether to trigger a handoff.
 - [Handoff prompt extension](https://openai.github.io/openai-agents-python/ref/extensions/handoff_prompt/): Customize prompt templates used when transferring control.
-- [Third-party adapters API reference](https://openai.github.io/openai-agents-python/ref/extensions/): API reference entry point for Any-LLM and LiteLLM model adapters and providers.
+- [Any-LLM model](https://openai.github.io/openai-agents-python/ref/extensions/models/any_llm_model/): Configure the `AnyLLMModel` adapter.
+- [Any-LLM provider](https://openai.github.io/openai-agents-python/ref/extensions/models/any_llm_provider/): Route model calls through `AnyLLMProvider`.
+- [LiteLLM model](https://openai.github.io/openai-agents-python/ref/extensions/models/litellm_model/): Configure the `LitellmModel` adapter.
+- [LiteLLM provider](https://openai.github.io/openai-agents-python/ref/extensions/models/litellm_provider/): Route model calls through `LitellmProvider`.
 - [SQLAlchemy session memory](https://openai.github.io/openai-agents-python/ref/extensions/memory/sqlalchemy_session/): Persist agent session history to SQL databases.
 
 ## Optional
