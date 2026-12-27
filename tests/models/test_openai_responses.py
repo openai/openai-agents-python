@@ -1812,6 +1812,85 @@ async def recording_responses_provider() -> AsyncIterator[
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "expected_fields", "expected_effort"),
+    [
+        (None, {}, None),
+        (ModelSettings(temperature=0.2), {"temperature": 0.2}, "none"),
+        (ModelSettings(top_p=0.85), {"top_p": 0.85}, "none"),
+        (ModelSettings(top_logprobs=3), {"top_logprobs": 3}, "none"),
+        (ModelSettings(extra_args={"temperature": 0.2}), {"temperature": 0.2}, "none"),
+        (ModelSettings(extra_body={"top_p": 0.85}), {"top_p": 0.85}, "none"),
+        (
+            ModelSettings(response_include=["message.output_text.logprobs"]),
+            {"include": ["message.output_text.logprobs"]},
+            "none",
+        ),
+        (
+            ModelSettings(temperature=0, reasoning=Reasoning(effort="high")),
+            {"temperature": 0},
+            "high",
+        ),
+    ],
+)
+async def test_runner_default_luna_reasoning(
+    settings: ModelSettings | None,
+    expected_fields: dict[str, Any],
+    expected_effort: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    recording_responses_provider: tuple[OpenAIProvider, list[dict[str, Any]]],
+) -> None:
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    provider, bodies = recording_responses_provider
+    await Runner.run(
+        Agent(name="test"),
+        "Hi",
+        run_config=RunConfig(
+            model_provider=provider, model_settings=settings, tracing_disabled=True
+        ),
+    )
+
+    (body,) = bodies
+    assert body["model"] == "gpt-6-luna"
+    assert body["text"]["verbosity"] == "low"
+    if expected_effort is None:
+        assert "reasoning" not in body
+    else:
+        assert body["reasoning"] == {"effort": expected_effort}
+    for field, value in expected_fields.items():
+        assert body[field] == value
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_default_luna_sampling_in_agent_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    recording_responses_provider: tuple[OpenAIProvider, list[dict[str, Any]]],
+) -> None:
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    provider, bodies = recording_responses_provider
+    settings = ModelSettings(temperature=0.2)
+    agent = Agent(name="test", model_settings=settings)
+    for override in (None, ModelSettings(reasoning=Reasoning(effort="high"))):
+        await Runner.run(
+            agent,
+            "Hi",
+            run_config=RunConfig(
+                model_provider=provider, model_settings=override, tracing_disabled=True
+            ),
+        )
+
+    sampled, explicit = bodies
+    assert sampled["model"] == "gpt-6-luna"
+    assert sampled["temperature"] == 0.2
+    assert sampled["reasoning"] == {"effort": "none"}
+    assert "text" not in sampled
+    assert explicit["reasoning"] == {"effort": "high"}
+    assert agent.model_settings.reasoning is None
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_runner_preserves_explicit_responses_fields_over_model_defaults(
     recording_responses_provider: tuple[OpenAIProvider, list[dict[str, Any]]],
 ) -> None:

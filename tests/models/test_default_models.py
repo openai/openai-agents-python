@@ -23,11 +23,12 @@ def _gpt_5_default_settings(
     return ModelSettings(reasoning=Reasoning(effort=reasoning_effort), verbosity="low")
 
 
-def test_default_model_is_gpt_5_6_luna():
-    assert get_default_model() == "gpt-5.6-luna"
-    assert is_gpt_5_default() is True
-    assert gpt_5_reasoning_settings_required(get_default_model()) is True
-    assert get_default_model_settings() == _gpt_5_default_settings("none")
+def test_default_model_is_gpt_6_luna(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    assert get_default_model() == "gpt-6-luna"
+    assert not is_gpt_5_default()
+    assert not gpt_5_reasoning_settings_required(get_default_model())
+    assert get_default_model_settings() == ModelSettings(verbosity="low")
 
 
 @patch.dict(os.environ, {"OPENAI_DEFAULT_MODEL": "gpt-5.4"})

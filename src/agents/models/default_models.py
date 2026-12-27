@@ -1,5 +1,6 @@
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import replace
 from typing import Literal
 
@@ -68,7 +69,7 @@ def get_default_model() -> str:
     """
     Returns the default model name.
     """
-    return os.getenv(OPENAI_DEFAULT_MODEL_ENV_VARIABLE_NAME, "gpt-5.6-luna").lower()
+    return os.getenv(OPENAI_DEFAULT_MODEL_ENV_VARIABLE_NAME, "gpt-6-luna").lower()
 
 
 def get_default_model_settings(model: str | None = None) -> ModelSettings:
@@ -83,16 +84,48 @@ def get_default_model_settings(model: str | None = None) -> ModelSettings:
     )
 
 
-def _omit_model_defaults(
+def _sampling_requires_non_reasoning_mode(
+    model: str | None, settings: ModelSettings, *, responses: bool = False
+) -> bool:
+    if model != "gpt-6-luna":
+        return False
+
+    if responses and "message.output_text.logprobs" in (settings.response_include or ()):
+        return True
+
+    fields = ("temperature", "top_p", "top_logprobs")
+    if any(getattr(settings, name) is not None for name in fields):
+        return True
+
+    # The same sampling fields can reach the request through provider kwargs or the HTTP body.
+    args = settings.extra_args or {}
+    for extra in (args, settings.extra_body, args.get("extra_body")):
+        if not isinstance(extra, Mapping):
+            continue
+        if any(extra.get(name) is not None for name in fields) or extra.get("logprobs") is not None:
+            return True
+        include = extra.get("include")
+        if isinstance(include, (list, tuple)) and "message.output_text.logprobs" in include:
+            return True
+    return False
+
+
+def _resolve_model_defaults(
     settings: ModelSettings,
     implicit_fields: set[str],
     *,
-    reasoning: bool = False,
-    verbosity: bool = False,
+    model: str | None = None,
+    responses: bool = False,
+    omit_reasoning: bool = False,
+    omit_verbosity: bool = False,
 ) -> ModelSettings:
-    changes = {}  # type: dict[str, None]
-    if reasoning and "reasoning" in implicit_fields:
-        changes["reasoning"] = None
-    if verbosity and "verbosity" in implicit_fields:
-        changes["verbosity"] = None
-    return replace(settings, **changes) if changes else settings
+    reasoning = settings.reasoning
+    if "reasoning" in implicit_fields:
+        if omit_reasoning:
+            reasoning = None
+        elif _sampling_requires_non_reasoning_mode(model, settings, responses=responses):
+            reasoning = Reasoning(effort="none")
+    level = None if omit_verbosity and "verbosity" in implicit_fields else settings.verbosity
+    if reasoning is settings.reasoning and level == settings.verbosity:
+        return settings
+    return replace(settings, reasoning=reasoning, verbosity=level)

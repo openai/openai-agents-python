@@ -55,7 +55,11 @@ from ...models._trace import (
 from ...models.chatcmpl_converter import Converter
 from ...models.chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
 from ...models.chatcmpl_stream_handler import ChatCmplStreamHandler
-from ...models.default_models import _omit_model_defaults, get_default_model_settings
+from ...models.default_models import (
+    _resolve_model_defaults,
+    _sampling_requires_non_reasoning_mode,
+    get_default_model_settings,
+)
 from ...models.fake_id import FAKE_RESPONSES_ID
 from ...models.interface import Model, ModelTracing
 from ...models.reasoning_content_replay import ShouldReplayReasoningContent
@@ -175,6 +179,33 @@ class LitellmModel(Model):
         model_name = self.model.removeprefix("openai/").removeprefix("openrouter/openai/")
         return get_default_model_settings(model_name)
 
+    def _openai_model(self, settings: ModelSettings) -> str:
+        provider = (settings.extra_args or {}).get("custom_llm_provider")
+        return self.model.removeprefix("openai/") if provider in (None, "openai") else ""
+
+    def _can_default_tool_effort(self, tools: list[Any], kwargs: dict[str, Any]) -> bool:
+        # Let LiteLLM decide the endpoint before setting an effort, which can itself change routing.
+        from litellm import main as litellm_main
+
+        # Older versions of LiteLLM do not accept the base URL or deployment options.
+        options: dict[str, Any] = {
+            "api_base": self.base_url or kwargs.get("api_base"),
+            "deployment_model_info": kwargs.get("model_info"),
+        }
+        params = inspect.signature(litellm_main.responses_api_bridge_check).parameters
+        read_summary = getattr(litellm_main, "peek_reasoning_summary_aliases", None)
+        if read_summary is not None:
+            options["reasoning_summary"] = read_summary(kwargs)
+
+        info, _ = litellm_main.responses_api_bridge_check(
+            model=self.model.removeprefix("openai/"),
+            custom_llm_provider="openai",
+            tools=tools,
+            reasoning_effort=None,
+            **{key: value for key, value in options.items() if key in params},
+        )
+        return info.get("mode") != "responses"
+
     def _get_request_settings(
         self,
         settings: ModelSettings,
@@ -183,10 +214,16 @@ class LitellmModel(Model):
         has_tools: bool,
         implicit_fields: set[str],
     ) -> ModelSettings:
-        return _omit_model_defaults(
+        model = self._openai_model(settings)
+        return _resolve_model_defaults(
             settings,
             implicit_fields,
-            reasoning="reasoning_effort" in (settings.extra_args or {})
+            model=model,
+            omit_reasoning=(
+                ChatCmplHelpers.tools_require_non_reasoning_mode(model, has_tools)
+                and not _sampling_requires_non_reasoning_mode(model, settings)
+            )
+            or "reasoning_effort" in (settings.extra_args or {})
             or (
                 isinstance(settings.extra_body, dict) and "reasoning_effort" in settings.extra_body
             ),
@@ -639,6 +676,34 @@ class LitellmModel(Model):
         # Add kwargs from model_settings.extra_args, filtering out None values
         if model_settings.extra_args:
             extra_kwargs.update(model_settings.extra_args)
+
+        model = self._openai_model(model_settings)
+        # Sampling needs a top-level effort unless LiteLLM only accepts it in the body.
+        if reasoning_effort == "none" and _sampling_requires_non_reasoning_mode(
+            model, model_settings
+        ):
+            supported = litellm.get_supported_openai_params(
+                model=model, custom_llm_provider="openai"
+            )
+            if supported is not None and "reasoning_effort" not in supported:
+                reasoning_effort = None
+                extra_kwargs["extra_body"] = {
+                    "reasoning_effort": "none",
+                    **(extra_kwargs.get("extra_body") or {}),
+                }
+        elif (
+            reasoning_effort is None
+            and ChatCmplHelpers.tools_require_non_reasoning_mode(model, bool(converted_tools))
+            and self._can_default_tool_effort(converted_tools, extra_kwargs)
+        ):
+            body = dict(extra_kwargs.get("extra_body") or {})
+            if body.get("reasoning_effort") is None:
+                # Drop Chat-ignored summaries before the effort can reroute to Responses.
+                for alias in ("reasoning_summary", "reasoningSummary"):
+                    extra_kwargs.pop(alias, None)
+                    body.pop(alias, None)
+                body["reasoning_effort"] = "none"
+            extra_kwargs["extra_body"] = body
 
         if converted_tools:
             # SDK tools are already converted to ordinary function tools, so LiteLLM's proxy-only

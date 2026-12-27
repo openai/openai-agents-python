@@ -45,7 +45,7 @@ from ...models._trace import (
 from ...models.chatcmpl_converter import Converter
 from ...models.chatcmpl_helpers import HEADERS, HEADERS_OVERRIDE, ChatCmplHelpers
 from ...models.chatcmpl_stream_handler import ChatCmplStreamHandler
-from ...models.default_models import _omit_model_defaults, get_default_model_settings
+from ...models.default_models import _resolve_model_defaults, get_default_model_settings
 from ...models.fake_id import FAKE_RESPONSES_ID
 from ...models.interface import Model, ModelTracing
 from ...models.openai_responses import (
@@ -287,6 +287,11 @@ class AnyLLMModel(Model):
             return get_default_model_settings(self._provider_model.removeprefix("openai/"))
         return ModelSettings()
 
+    def _tools_require_non_reasoning_mode(self, has_tools: bool) -> bool:
+        return self._provider_name == "openai" and ChatCmplHelpers.tools_require_non_reasoning_mode(
+            self._provider_model, has_tools
+        )
+
     def _get_request_settings(
         self,
         settings: ModelSettings,
@@ -295,11 +300,16 @@ class AnyLLMModel(Model):
         has_tools: bool,
         implicit_fields: set[str],
     ) -> ModelSettings:
-        return _omit_model_defaults(
+        return _resolve_model_defaults(
             settings,
             implicit_fields,
-            reasoning="reasoning" in implicit_fields
-            and "reasoning_effort" in (settings.extra_args or {})
+            model=self._provider_model if self._provider_name == "openai" else None,
+            responses=bool(settings.response_include) and self._selected_api() == "responses",
+            omit_reasoning="reasoning" in implicit_fields
+            and (
+                self._tools_require_non_reasoning_mode(has_tools)
+                or "reasoning_effort" in (settings.extra_args or {})
+            )
             and self._selected_api() == "chat_completions",
         )
 
@@ -934,8 +944,11 @@ class AnyLLMModel(Model):
         reasoning_effort = (
             model_settings.reasoning.effort if model_settings.reasoning is not None else None
         )
-        if reasoning_effort is None and model_settings.extra_args:
-            reasoning_effort = cast(Any, model_settings.extra_args.get("reasoning_effort"))
+        if reasoning_effort is None:
+            if model_settings.extra_args and "reasoning_effort" in model_settings.extra_args:
+                reasoning_effort = cast(Any, model_settings.extra_args["reasoning_effort"])
+            elif self._tools_require_non_reasoning_mode(bool(converted_tools)):
+                reasoning_effort = "none"
 
         stream_options = None
         if stream and model_settings.include_usage is not None:
