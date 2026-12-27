@@ -93,6 +93,24 @@ def _chat_completion(model: str) -> httpx2.Response:
             False,
             "high",
         ),
+        pytest.param(
+            "gpt-6-luna",
+            "default",
+            "none",
+            ModelSettings(temperature=0, extra_body={"model": "gpt-6-luna"}),
+            False,
+            "none",
+            id="repeated-default-model",
+        ),
+        pytest.param(
+            "gpt-6-sol",
+            "default",
+            "none",
+            ModelSettings(temperature=0, extra_body={"model": "gpt-6-sol"}),
+            False,
+            None,
+            id="different-body-model",
+        ),
         ("gpt-6-luna", "string", "none", ModelSettings(temperature=0), False, None),
         ("gpt-6-sol", "override", "handoff", ModelSettings(), False, "none"),
         (
@@ -230,6 +248,8 @@ async def test_gpt6_tool_request_defaults(
     else:
         assert body["reasoning_effort"] == expected
     assert body["model"] == name
+    if settings.temperature is not None:
+        assert body["temperature"] == settings.temperature
     if isinstance(settings.extra_body, dict) and "logprobs" in settings.extra_body:
         assert body["logprobs"] is settings.extra_body["logprobs"]
     elif settings.extra_args and "logprobs" in settings.extra_args:

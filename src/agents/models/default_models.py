@@ -144,7 +144,7 @@ def _sampling_requires_non_reasoning_mode(
             ):
                 continue
             fields[name] = value
-    return "model" not in fields and _has_sampling(fields, responses=responses)
+    return fields.get("model", model) == model and _has_sampling(fields, responses=responses)
 
 
 def _resolve_model_defaults(

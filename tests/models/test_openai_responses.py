@@ -1838,6 +1838,12 @@ async def recording_responses_provider() -> AsyncIterator[
             id="omitted-temperature",
         ),
         pytest.param(
+            ModelSettings(temperature=0, extra_body={"model": "gpt-6-luna"}),
+            {"model": "gpt-6-luna", "temperature": 0},
+            "none",
+            id="repeated-default-model",
+        ),
+        pytest.param(
             ModelSettings(temperature=0, extra_body={"model": "gpt-6-sol"}),
             {"model": "gpt-6-sol", "temperature": 0},
             None,
