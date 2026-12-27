@@ -1,5 +1,7 @@
+import json
 import logging
 
+import httpx
 import litellm
 import pytest
 from litellm.types.utils import Choices, Message, ModelResponse, Usage
@@ -20,6 +22,65 @@ def test_falsy_reasoning_effort_is_preserved() -> None:
     settings = ModelSettings(reasoning=FalsyReasoning(effort="low"))
 
     assert model._get_reasoning_effort(settings) == "low"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handoff", "force_responses", "effort", "expected_path", "expected_effort"),
+    [
+        (True, False, None, "/v1/chat/completions", "none"),
+        (False, False, None, "/v1/chat/completions", None),
+        (True, True, None, "/v1/responses", None),
+        (True, False, "medium", "/v1/responses", "medium"),
+    ],
+)
+async def test_litellm_default_tool_effort_follows_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    handoff: bool,
+    force_responses: bool,
+    effort: str | None,
+    expected_path: str,
+    expected_effort: str | None,
+) -> None:
+    from agents.extensions.models.litellm_provider import LitellmProvider
+
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    monkeypatch.setattr(litellm, "api_base", "https://example.invalid/v1")
+    monkeypatch.setattr(litellm, "route_all_chat_openai_to_responses", force_responses)
+    requests: list[httpx.Request] = []
+
+    # Inspect the HTTP request because the effort can change LiteLLM routing.
+    class RequestCaptured(BaseException):
+        pass
+
+    async def capture(client: httpx.AsyncClient, request: httpx.Request, **kwargs: object) -> None:
+        requests.append(request)
+        raise RequestCaptured
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", capture)
+    settings = ModelSettings(extra_args={"reasoning_effort": effort}) if effort else None
+    with pytest.raises(RequestCaptured):
+        await Runner.run(
+            Agent(name="test", handoffs=[Agent(name="other")] if handoff else []),
+            "Hello",
+            run_config=RunConfig(
+                model_provider=LitellmProvider(), model_settings=settings, tracing_disabled=True
+            ),
+        )
+
+    (request,) = requests
+    body = json.loads(request.content)
+    assert request.url.path == expected_path
+    assert body["model"] == "gpt-6-luna"
+    assert bool(body.get("tools")) is handoff
+    if expected_effort is None:
+        assert "reasoning_effort" not in body
+        assert "reasoning" not in body
+    elif expected_path == "/v1/responses":
+        assert body["reasoning"]["effort"] == expected_effort
+    else:
+        assert body["reasoning_effort"] == expected_effort
 
 
 @pytest.mark.allow_call_model_methods

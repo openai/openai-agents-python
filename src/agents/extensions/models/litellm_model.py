@@ -175,6 +175,30 @@ class LitellmModel(Model):
         model_name = self.model.removeprefix("openai/").removeprefix("openrouter/openai/")
         return get_default_model_settings(model_name)
 
+    def _tools_require_non_reasoning_mode(self, has_tools: bool, settings: ModelSettings) -> bool:
+        provider = (settings.extra_args or {}).get("custom_llm_provider")
+        return provider in (None, "openai") and ChatCmplHelpers.tools_require_non_reasoning_mode(
+            self.model.removeprefix("openai/"), has_tools
+        )
+
+    def _uses_responses_bridge(self, tools: list[Any], kwargs: dict[str, Any]) -> bool:
+        # Let LiteLLM decide the endpoint before setting an effort, which can itself change routing.
+        from litellm.main import responses_api_bridge_check
+
+        # Older versions of LiteLLM do not accept the base URL or deployment options.
+        options: dict[str, Any] = {
+            "api_base": self.base_url or kwargs.get("api_base"),
+            "deployment_model_info": kwargs.get("model_info"),
+        }
+        params = inspect.signature(responses_api_bridge_check).parameters
+        info, _ = responses_api_bridge_check(
+            model=self.model.removeprefix("openai/"),
+            custom_llm_provider="openai",
+            tools=tools,
+            **{key: value for key, value in options.items() if key in params},
+        )
+        return info.get("mode") == "responses"
+
     def _get_request_settings(
         self,
         settings: ModelSettings,
@@ -186,7 +210,8 @@ class LitellmModel(Model):
         return _omit_model_defaults(
             settings,
             implicit_fields,
-            reasoning="reasoning_effort" in (settings.extra_args or {})
+            reasoning=self._tools_require_non_reasoning_mode(has_tools, settings)
+            or "reasoning_effort" in (settings.extra_args or {})
             or (
                 isinstance(settings.extra_body, dict) and "reasoning_effort" in settings.extra_body
             ),
@@ -639,6 +664,17 @@ class LitellmModel(Model):
         # Add kwargs from model_settings.extra_args, filtering out None values
         if model_settings.extra_args:
             extra_kwargs.update(model_settings.extra_args)
+
+        if (
+            reasoning_effort is None
+            and self._tools_require_non_reasoning_mode(bool(converted_tools), model_settings)
+            and not self._uses_responses_bridge(converted_tools, extra_kwargs)
+        ):
+            # Older LiteLLM releases reject the top-level effort for newer OpenAI models.
+            extra_kwargs["extra_body"] = {
+                "reasoning_effort": "none",
+                **(extra_kwargs.get("extra_body") or {}),
+            }
 
         if converted_tools:
             # SDK tools are already converted to ordinary function tools, so LiteLLM's proxy-only
