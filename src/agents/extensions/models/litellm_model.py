@@ -692,8 +692,8 @@ class LitellmModel(Model):
             if supported is not None and "reasoning_effort" not in supported:
                 reasoning_effort = None
                 extra_kwargs["extra_body"] = {
-                    **(extra_kwargs.get("extra_body") or {}),
                     "reasoning_effort": "none",
+                    **(extra_kwargs.get("extra_body") or {}),
                 }
         elif (
             reasoning_effort is None

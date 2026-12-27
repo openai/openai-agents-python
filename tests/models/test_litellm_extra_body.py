@@ -47,6 +47,22 @@ def test_falsy_reasoning_effort_is_preserved() -> None:
             None,
         ),
         (False, False, ModelSettings(temperature=0.2), "/v1/chat/completions", "none"),
+        (
+            False,
+            False,
+            ModelSettings(temperature=0.2, extra_args={"extra_body": {"reasoning_effort": "none"}}),
+            "/v1/chat/completions",
+            "none",
+        ),
+        (
+            False,
+            False,
+            ModelSettings(
+                extra_args={"extra_body": {"temperature": 0.2, "reasoning_effort": "high"}}
+            ),
+            "/v1/chat/completions",
+            "high",
+        ),
     ],
 )
 async def test_litellm_default_tool_effort_follows_endpoint(

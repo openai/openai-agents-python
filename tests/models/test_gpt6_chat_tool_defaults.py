@@ -259,7 +259,15 @@ async def test_default_chat_sampling_without_tools(monkeypatch: pytest.MonkeyPat
             )
             await Runner.run(agent, "Hi", run_config=config)
 
-    sampled, ordinary = bodies
+        await Runner.run(
+            Agent(name="test", model_settings=ModelSettings(temperature=0.2)),
+            "Hi",
+            run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+        )
+
+    sampled, ordinary, agent_sampled = bodies
+    assert agent_sampled["temperature"] == 0.2
+    assert agent_sampled["reasoning_effort"] == "none"
     assert sampled["model"] == "gpt-6-luna"
     assert sampled["temperature"] == 0
     assert sampled["reasoning_effort"] == "none"

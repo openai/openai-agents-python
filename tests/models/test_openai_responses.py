@@ -1863,6 +1863,34 @@ async def test_runner_default_luna_reasoning(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+async def test_default_luna_sampling_in_agent_settings(
+    monkeypatch: pytest.MonkeyPatch,
+    recording_responses_provider: tuple[OpenAIProvider, list[dict[str, Any]]],
+) -> None:
+    monkeypatch.delenv("OPENAI_DEFAULT_MODEL", raising=False)
+    provider, bodies = recording_responses_provider
+    settings = ModelSettings(temperature=0.2)
+    agent = Agent(name="test", model_settings=settings)
+    for override in (None, ModelSettings(reasoning=Reasoning(effort="high"))):
+        await Runner.run(
+            agent,
+            "Hi",
+            run_config=RunConfig(
+                model_provider=provider, model_settings=override, tracing_disabled=True
+            ),
+        )
+
+    sampled, explicit = bodies
+    assert sampled["model"] == "gpt-6-luna"
+    assert sampled["temperature"] == 0.2
+    assert sampled["reasoning"] == {"effort": "none"}
+    assert "text" not in sampled
+    assert explicit["reasoning"] == {"effort": "high"}
+    assert agent.model_settings.reasoning is None
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_runner_preserves_explicit_responses_fields_over_model_defaults(
     recording_responses_provider: tuple[OpenAIProvider, list[dict[str, Any]]],
 ) -> None:
