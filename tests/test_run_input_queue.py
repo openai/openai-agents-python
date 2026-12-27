@@ -76,7 +76,9 @@ def test_queue_public_api_is_opt_in() -> None:
     assert "RunInputQueue" in public_names and RunQueue is RunInputQueue
     assert RunConfig().input_queue is None
     updates = RunInputQueue()
-    with pytest.raises(TypeError, match="input_queue"):
+    with pytest.raises(
+        TypeError, match="input_queue.*InMemoryRunInputQueue.*RemoteRunInputQueue.*None"
+    ):
         RunConfig(input_queue=object())  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="string"):
         updates.steer(1)  # type: ignore[arg-type]
@@ -4556,3 +4558,23 @@ async def test_take_pending_input_replaces_rejected_live_input(stream: bool) -> 
     assert model.calls[-1].input == [
         {"role": "user", "content": text} for text in ("Start", "Later", "Replacement")
     ]
+
+
+def test_queue_exports_preserve_released_imports() -> None:
+    from importlib import import_module
+
+    from agents.run_input_queue import InMemoryRunInputQueue, RemoteRunInputQueue, RunInputQueue
+
+    agents = import_module("agents")
+    for name in ("InMemoryRunInputQueue", "RedisRunInputQueue", "SQLiteRunInputQueue"):
+        assert name not in agents.__all__ and not hasattr(agents, name)
+
+    for module in (agents, import_module("agents.run"), import_module("agents.run_config")):
+        assert {"RunInputQueue", "RemoteRunInputQueue"} <= set(module.__all__)
+        assert module.RunInputQueue is RunInputQueue is InMemoryRunInputQueue
+        assert module.RemoteRunInputQueue is RemoteRunInputQueue
+
+    queue = InMemoryRunInputQueue()
+    assert RunConfig(input_queue=queue).input_queue is queue
+    queue.add_input("Hello")
+    assert queue.take_pending_input() == ["Hello"]

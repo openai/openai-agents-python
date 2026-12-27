@@ -1433,15 +1433,26 @@ class RunResultStreaming(RunResultBase):
     def __str__(self) -> str:
         return pretty_print_run_result_streaming(self)
 
-    async def _finish_stream_cleanup(self, *, cancelled: bool) -> None:
-        async def release() -> None:
-            await self._await_stream_release(self._await_model_provider_cleanup())
-            await self._run_sandbox_cleanup()
+    async def _release_stream_resources(self) -> None:
+        await self._await_stream_release(self._await_model_provider_cleanup())
+        await self._run_sandbox_cleanup()
 
+    async def _finish_stream_cleanup(self, *, cancelled: bool) -> None:
         if (work := self._settling) is not None:
-            await work.finish(self, release, cancelled=cancelled)
+            await work.finish(self, self._release_stream_resources, cancelled=cancelled)
         elif not cancelled:
-            await release()
+            await self._release_stream_resources()
+
+    async def _settle_for_input_queue(self) -> None:
+        """Keep queue ownership through cleanup even if the reader stopped waiting."""
+        from .run_internal.resume_progress import _StreamResponse
+
+        worker = self._sandbox_wrapped_run_loop_task or self.run_loop_task
+        if worker is not None and not worker.done():
+            self.cancel()
+        # A cancelled wrapper can finish before the worker or its registered disposers.
+        work = self._settling or _StreamResponse()
+        await work.finish(self, self._release_stream_resources, cancelled=True)
 
     async def _await_task_safely(self, task: asyncio.Task[Any] | None) -> None:
         """Wait for a task, leaving its cancellation and exceptions to _check_errors().

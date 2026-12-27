@@ -27,6 +27,7 @@ from .exceptions import (
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
     _is_tool_local_cancellation,
+    _mark_error_data_redacted,
     _prepare_data_redacted_error,
     _raise_data_redacted_error,
 )
@@ -54,18 +55,21 @@ from .run_config import (
     OutputGuardrailBlockedMessageArgs,
     OutputGuardrailBlockedMessageFormatter,
     ReasoningItemIdPolicy,
+    RemoteRunInputQueue,
     RunConfig,
+    RunInputMessage,
     RunInputQueue,
+    RunInputRecovery,
     RunOptions,
     ToolErrorFormatter,
     ToolErrorFormatterArgs,
     ToolExecutionConfig,
     ToolNameCollisionPolicy as ToolNameCollisionPolicy,
     ToolNotFoundBehavior,
-    _input_queue_scope,
 )
 from .run_context import RunContextWrapper, TContext
 from .run_error_handlers import RunErrorHandlers
+from .run_input_queue._buffer import _input_queue_scope, _RunInputBuffer
 from .run_internal._asyncio_progress import wait_for_owned_tasks
 from .run_internal.agent_bindings import bind_public_agent
 from .run_internal.agent_runner_helpers import (
@@ -128,6 +132,7 @@ from .run_internal.items import (
     prepare_initial_guardrail_input,
     reconcile_nested_history_owned_input_after_rewrite,
 )
+from .run_internal.live_input import RemoteConsumer
 from .run_internal.model_provider_lifecycle import (
     _close_runner_owned_model_provider,
     _normalize_run_config_for_runner,
@@ -236,7 +241,10 @@ __all__ = [
     "AgentRunner",
     "Runner",
     "RunConfig",
+    "RemoteRunInputQueue",
+    "RunInputMessage",
     "RunInputQueue",
+    "RunInputRecovery",
     "RunOptions",
     "RunState",
     "RunContextWrapper",
@@ -367,7 +375,9 @@ class Runner:
         at a checkpoint. A progress response with ``end_turn=False`` requests
         another turn within the original ``max_turns`` limit.
         With ``RunConfig.input_queue``, a queued follow-up can start another
-        turn after an answer.
+        turn after an answer. When using a ``RemoteRunInputQueue``, the runner
+        acquires and releases the queue automatically. Keep the storage client
+        open until the run returns.
 
         If ``result.checkpoint_reason`` is set, ``final_output`` is ``None`` and
         ``interruptions`` is empty. Save ``result.to_state()`` without approving
@@ -485,7 +495,9 @@ class Runner:
         at a checkpoint. A progress response with ``end_turn=False`` requests
         another turn within the original ``max_turns`` limit.
         With ``RunConfig.input_queue``, a queued follow-up can start another
-        turn after an answer.
+        turn after an answer. When using a ``RemoteRunInputQueue``, the runner
+        acquires and releases the queue automatically. Keep the storage client
+        open until the run returns.
 
         If ``result.checkpoint_reason`` is set, ``final_output`` is ``None`` and
         ``interruptions`` is empty. Save ``result.to_state()`` without approving
@@ -592,7 +604,10 @@ class Runner:
         at a checkpoint. A progress response with ``end_turn=False`` requests
         another turn within the original ``max_turns`` limit.
         With ``RunConfig.input_queue``, a queued follow-up can start another
-        turn after an answer.
+        turn after an answer. If you pass a ``RemoteRunInputQueue``, enter
+        ``async with queue.consumer():`` before calling ``run_streamed()`` and
+        consume all events inside that scope. See ``RemoteRunInputQueue.consumer``
+        for an example. Wait for the scope to exit before publishing the answer.
 
         Finish reading ``result.stream_events()`` before checking the outcome.
         ``result.is_complete`` can be true even when the run paused.
@@ -642,19 +657,28 @@ class Runner:
         """
 
         runner = DEFAULT_AGENT_RUNNER
-        return runner.run_streamed(
-            starting_agent,
-            input,
-            context=context,
-            max_turns=max_turns,
-            hooks=hooks,
-            run_config=run_config,
-            error_handlers=error_handlers,
-            previous_response_id=previous_response_id,
-            auto_previous_response_id=auto_previous_response_id,
-            conversation_id=conversation_id,
-            session=session,
-        )
+        try:
+            return runner.run_streamed(
+                starting_agent,
+                input,
+                context=context,
+                max_turns=max_turns,
+                hooks=hooks,
+                run_config=run_config,
+                error_handlers=error_handlers,
+                previous_response_id=previous_response_id,
+                auto_previous_response_id=auto_previous_response_id,
+                conversation_id=conversation_id,
+                session=session,
+            )
+        except UserError as error:
+            if not _is_error_data_redacted(error):
+                raise
+            _detach_data_redacted_error_traceback(error)
+            failure = error
+        del runner, starting_agent, input, context, hooks, run_config, error_handlers, session
+        del previous_response_id, conversation_id
+        _raise_data_redacted_error(failure)
 
 
 class AgentRunner:
@@ -672,10 +696,13 @@ class AgentRunner:
         run_config, owns_model_provider = _normalize_run_config_for_runner(kwargs.get("run_config"))
         cast(dict[str, Any], kwargs)["run_config"] = run_config
         redacted_error: BaseException | None = None
+        input_queue: _RunInputBuffer | None = None
+        configured_queue = None
+        result: RunResult | None = None
         # Mask caller tracing before any run-owned preparation or cleanup can execute.
-        with contextlib.ExitStack() as trace_stack:
-            failed = False
-            try:
+        try:
+            async with contextlib.AsyncExitStack() as trace_stack:
+                failed = True
                 try:
                     if isinstance(input, RunState):
                         input._validate_handoff_guardrails(run_config.run_handoff_input_guardrails)
@@ -709,7 +736,12 @@ class AgentRunner:
                         input,
                         kwargs.get("hooks") is not None,
                     )
-                    input_queue = run_config.input_queue
+                    configured_queue = run_config.input_queue
+                    if isinstance(configured_queue, RemoteRunInputQueue):
+                        await trace_stack.enter_async_context(configured_queue.consumer())
+                        input_queue = configured_queue._bind()
+                    else:
+                        input_queue = configured_queue
                     steer = trace_stack.enter_context(
                         _input_queue_scope(input_queue, recover=not isinstance(input, RunState))
                     )
@@ -729,29 +761,37 @@ class AgentRunner:
                             run_state=input if isinstance(input, RunState) else None,
                         ),
                     ):
-                        return await _run_with_response_owner(
+                        result = await _run_with_response_owner(
                             input if isinstance(input, RunState) else None,
                             run_body,
                         )
-                except BaseException as error:
-                    failed = True
-                    if not _is_error_data_redacted(error):
-                        raise
-                    _detach_data_redacted_error_traceback(error)
-                    redacted_error = error
-            finally:
-                if owns_model_provider:
-                    with _preserve_run_failure(failed):
-                        await _run_cleanup(
-                            "protected",
-                            _close_runner_owned_model_provider,
-                            run_config.model_provider,
-                        )
-                if not failed and input_queue is not None and input_queue._in_flight:
-                    # Deliver cancellation requested during cleanup before handing off the state.
-                    await asyncio.sleep(0)
-                    input_queue._in_flight.clear()
+                        failed = False
+                        return result
+                finally:
+                    if owns_model_provider:
+                        with _preserve_run_failure(failed):
+                            await _run_cleanup(
+                                "protected",
+                                _close_runner_owned_model_provider,
+                                run_config.model_provider,
+                            )
+                    if not failed and input_queue is not None and input_queue._in_flight:
+                        # Deliver cleanup cancellation before handing off the state.
+                        await asyncio.sleep(0)
+                        input_queue._in_flight.clear()
+                    if not failed and isinstance(input_queue, RemoteConsumer):
+                        input_queue.transferred()
 
+        except BaseException as error:
+            # Marked cancellations and process-control exceptions also require redaction.
+            if not _is_error_data_redacted(error):
+                raise
+            _detach_data_redacted_error_traceback(error)
+            redacted_error = error
+
+        # Cleanup can fail after a result is ready. Keep both objects out of this traceback.
+        del configured_queue, result
+        input_queue = None
         self = cast(Any, None)
         starting_agent = cast(Any, None)
         input = cast(Any, None)
@@ -766,7 +806,7 @@ class AgentRunner:
         starting_agent: Agent[TContext],
         input: str | list[TResponseInputItem] | RunState[TContext],
         resources: contextlib.AsyncExitStack,
-        input_queue: RunInputQueue | None,
+        input_queue: _RunInputBuffer | None,
         steer: asyncio.Future[None] | None,
         **kwargs: Unpack[RunOptions[TContext]],
     ) -> RunResult:
@@ -783,6 +823,8 @@ class AgentRunner:
         run_config = cast(RunConfig, run_config)
 
         is_resumed_state = isinstance(input, RunState)
+        if isinstance(input_queue, RemoteConsumer) and not is_resumed_state:
+            steer = await input_queue.prepare(initial=True)
         run_state: RunState[TContext] | None = (
             cast(RunState[TContext], input) if is_resumed_state else None
         )
@@ -1224,10 +1266,10 @@ class AgentRunner:
                 nonlocal steer
                 if run_state is None:
                     return None
-                # A steer during admission can still supersede this prepared turn.
+                # Capture the local signal before admission, which can supersede it.
                 if after_answer and input_queue is not None:
                     steer = input_queue._steering
-                return await check_pending_input(
+                prepared = await check_pending_input(
                     current_bindings,
                     run_config,
                     run_state,
@@ -1244,6 +1286,9 @@ class AgentRunner:
                     if after_answer
                     else None,
                 )
+                if isinstance(input_queue, RemoteConsumer):
+                    steer = input_queue._steering
+                return prepared
 
             prepared_followup: _PreparedTurn | None = None
             initial_request = not is_resumed_state
@@ -2053,6 +2098,9 @@ class AgentRunner:
                                         error_handlers=error_handlers,
                                         agent_span=current_span,
                                         on_response_accepted=_commit_server_response,
+                                        remote_consumer=input_queue
+                                        if isinstance(input_queue, RemoteConsumer)
+                                        else None,
                                         on_model_dispatch=_commit_model_turn,
                                         on_response_hooks_started=_mark_response_hooks_started,
                                         run_state=run_state,
@@ -2178,6 +2226,9 @@ class AgentRunner:
                                 error_handlers=error_handlers,
                                 agent_span=current_span,
                                 on_response_accepted=_commit_server_response,
+                                remote_consumer=input_queue
+                                if isinstance(input_queue, RemoteConsumer)
+                                else None,
                                 on_model_dispatch=_commit_model_turn,
                                 on_response_hooks_started=_mark_response_hooks_started,
                                 run_state=run_state,
@@ -3006,10 +3057,24 @@ class AgentRunner:
         run_config, owns_model_provider = _normalize_run_config_for_runner(kwargs.get("run_config"))
         # Claim before preparing a resume, which can change the caller's RunState.
         with contextlib.ExitStack() as startup:
-            steer = startup.enter_context(_input_queue_scope(run_config.input_queue))
+            configured_queue = run_config.input_queue
+            input_queue: _RunInputBuffer | None
+            if isinstance(configured_queue, RemoteRunInputQueue):
+                try:
+                    input_queue = configured_queue._bind()
+                except UserError as error:
+                    _mark_error_data_redacted(error)
+                    _detach_data_redacted_error_traceback(error)
+                    del configured_queue, run_config, kwargs, starting_agent, input
+                    _raise_data_redacted_error(error)
+            else:
+                input_queue = configured_queue
+            steer = startup.enter_context(_input_queue_scope(input_queue))
             streamed_result = self._run_streamed_impl(
-                starting_agent, input, run_config, steer, kwargs
+                starting_agent, input, run_config, input_queue, steer, kwargs
             )
+            if isinstance(input_queue, RemoteConsumer):
+                input_queue.stream = streamed_result
             if steer is not None:
                 # The task can be cancelled before entering its own try/finally.
                 assert streamed_result.run_loop_task is not None
@@ -3028,10 +3093,10 @@ class AgentRunner:
         starting_agent: Agent[TContext],
         input: str | list[TResponseInputItem] | RunState[TContext],
         run_config: RunConfig,
+        input_queue: _RunInputBuffer | None,
         steer: asyncio.Future[None] | None,
         kwargs: RunOptions[TContext],
     ) -> RunResultStreaming:
-        input_queue = run_config.input_queue
         context = kwargs.get("context")
         max_turns = kwargs.get("max_turns", DEFAULT_MAX_TURNS)
         hooks = cast(RunHooks[TContext], validate_run_hooks(kwargs.get("hooks")))
@@ -3354,6 +3419,11 @@ class AgentRunner:
                 streamed_result._finalize_run_loop_failure(error)
                 raise
             else:
+                if (
+                    isinstance(input_queue, RemoteConsumer)
+                    and streamed_result._stored_exception is None
+                ):
+                    input_queue.transferred()
                 streamed_result._finalize_run_loop_failure(None)
 
         # Keep the outer task frame inside the boundary so it cannot retain run payloads.
