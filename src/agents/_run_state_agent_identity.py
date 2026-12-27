@@ -45,6 +45,8 @@ def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
             handoff_agent_name: str | None = None
 
             if isinstance(handoff_item, Handoff):
+                # Custom callbacks can select a target only known at invocation time.
+                queue.extend(handoff_item.target_agents)
                 # Some custom/mocked Handoff subclasses bypass dataclass initialization.
                 # Prefer agent_name, then legacy name fallback used in tests.
                 candidate_name = getattr(handoff_item, "agent_name", None) or getattr(
@@ -69,7 +71,7 @@ def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
                     candidate_name = getattr(handoff_agent, "name", None)
                     handoff_agent_name = candidate_name if isinstance(candidate_name, str) else None
                 if handoff_agent is None or not hasattr(handoff_agent, "handoffs"):
-                    if handoff_agent_name:
+                    if handoff_agent_name and not handoff_item.target_agents:
                         logger.debug(
                             "Skipping unresolved handoff target while building agent map: %s",
                             handoff_agent_name,

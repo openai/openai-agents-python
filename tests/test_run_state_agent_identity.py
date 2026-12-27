@@ -31,7 +31,7 @@ from agents.sandbox.capabilities.capability import Capability
 from agents.testing import ScriptedModel, scripted_sandbox_session
 from agents.tool import function_tool
 
-from .test_responses import get_function_tool_call, get_handoff_tool_call
+from .test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
 from .utils.factories import make_run_state as make_state
 
 
@@ -44,6 +44,86 @@ class _IdentityCapability(Capability):
 
 
 class TestRunState:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("nested", "approve"),
+        [(False, True), (True, True), (True, False)],
+        ids=["direct", "nested-approve", "nested-reject"],
+    )
+    async def test_custom_handoff_restores_pending_approval(
+        self, nested: bool, approve: bool
+    ) -> None:
+        events: list[str] = []
+
+        @function_tool(needs_approval=True)
+        def acknowledge() -> str:
+            events.append("acknowledged")
+            return "received"
+
+        support = Agent(name="support", model=ScriptedModel())
+        billing_model = ScriptedModel(
+            [
+                [get_function_tool_call("acknowledge", "{}", call_id="ticket-42")],
+                [get_text_message("done")],
+            ]
+        )
+        billing = Agent(name="billing", tools=[acknowledge], model=billing_model)
+
+        async def choose(_ctx: RunContextWrapper[Any], args: str) -> Agent[Any]:
+            events.append("routed")
+            return billing if json.loads(args)["billing"] else support
+
+        route = Handoff(
+            tool_name="route",
+            tool_description="Route a ticket.",
+            input_json_schema={
+                "type": "object",
+                "properties": {"billing": {"type": "boolean"}},
+                "required": ["billing"],
+                "additionalProperties": False,
+            },
+            on_invoke_handoff=choose,
+            agent_name="routing",
+            target_agents=[support, billing],
+        )
+        desk = Agent(
+            name="desk",
+            handoffs=[route],
+            model=ScriptedModel(
+                [[get_function_tool_call("route", '{"billing":true}', call_id="route-1")]]
+            ),
+        )
+        root = desk
+        if nested:
+            desk_tool = desk.as_tool(
+                tool_name="ask_desk",
+                tool_description="Route a ticket.",
+                failure_error_function=None,
+            )
+            call = get_function_tool_call("ask_desk", '{"input":"ticket 42"}', call_id="desk-1")
+            root = Agent(
+                name="manager",
+                tools=[desk_tool],
+                model=ScriptedModel([[call], [get_text_message("done")]]),
+            )
+
+        paused = await Runner.run(root, "Route ticket 42 to billing.")
+        restored = await RunState.from_string(root, paused.to_state().to_string())
+        (pending,) = restored.get_interruptions()
+        assert pending.agent is billing
+        assert pending.call_id == "ticket-42"
+        assert events == ["routed"]
+
+        if approve:
+            restored.approve(pending)
+        else:
+            restored.reject(pending)
+        resumed = await Runner.run(root, restored)
+        assert resumed.final_output == "done"
+        assert not resumed.interruptions
+        billing_model.assert_complete()
+        assert events == (["routed", "acknowledged"] if approve else ["routed"])
+
     @pytest.mark.asyncio
     async def test_unique_name_noncopyable_model_survives_pause_save_restore(self) -> None:
         @dataclass(eq=False)
