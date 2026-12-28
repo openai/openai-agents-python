@@ -12,21 +12,34 @@ from .._run_state_agent_identity import (
     _build_agent_identity_map,
     _build_agent_map,
 )
-from .._tool_identity import get_function_tool_trace_name
+from .._tool_identity import (
+    get_function_tool_approval_keys,
+    get_function_tool_lookup_key_for_call,
+    get_function_tool_trace_name,
+    get_mapping_or_attr,
+    get_tool_approval_item_call_id,
+    get_tool_call_trace_name,
+)
 from ..agent import Agent
 from ..items import (
     HandoffCallItem,
     ProviderItem,
+    ToolApprovalItem,
     ToolCallItem,
     ToolCallItemTypes,
     ToolCallOutputItem,
     ToolSearchCallItem,
     ToolSearchOutputItem,
 )
+from ..tool_execution_record import ToolExecutionRecord, _RejectionReason, _Status
 from .run_steps import ProcessedResponse, ToolRunFunction
 
 if TYPE_CHECKING:
+    from openai.types.responses import ResponseFunctionToolCall
+
     from ..models.interface import Model
+    from ..run_context import RunContextWrapper
+    from ..run_state import RunState, _NestedApprovalOwner
 
 __all__ = [
     "AgentToolUseTracker",
@@ -51,16 +64,141 @@ _PROCESSED_RESPONSE_TOOL_ITEM_TYPES = (
 )
 
 
+def _observed_approval_decision(
+    context: RunContextWrapper[Any], item: ToolApprovalItem
+) -> bool | None:
+    """Read a decision without binding an invocation or reevaluating a policy."""
+    call_id = get_tool_approval_item_call_id(item)
+    if call_id is None:
+        return None
+    record, request_id, exact = context._resolve_hosted_mcp_approval_record(
+        item, allow_legacy_exact=True
+    )
+    if request_id is not None:
+        if exact:
+            return context._get_per_call_approval_status_for_record(record, request_id)
+        return context._get_approval_status_for_record(record, request_id)
+    keys = [context._resolve_approval_key(item)]
+    is_function = get_mapping_or_attr(item.raw_item, "type") == "function_call"
+    if is_function:
+        # Match dispatch order. A hook can answer a deferred call using its
+        # qualified name before the runner issues a canonical approval item.
+        for key in get_function_tool_approval_keys(
+            tool_name=context._resolve_tool_name(item),
+            tool_namespace=context._resolve_tool_namespace(item),
+            tool_lookup_key=item.tool_lookup_key,
+            include_legacy_deferred_key=True,
+        ):
+            if key not in keys:
+                keys.append(key)
+    for key in keys:
+        for entry in context._approval_records_for_key(key, item, call_id=call_id):
+            # An exact answer takes precedence over a default on the same key.
+            if (
+                is_function
+                and entry.default_decision is not None
+                and context._get_per_call_approval_status_for_record(entry, call_id) is None
+            ):
+                invocation = context._tool_invocations.get(call_id)
+                if invocation is None or entry.sticky_scope != invocation.approval_scope:
+                    continue
+            decision = context._get_approval_status_for_record(entry, call_id)
+            if decision is not None:
+                return decision
+    return None
+
+
+def _child_still_waiting(
+    run_state: RunState | None,
+    result: Any,
+    owners: dict[int, tuple[RunState[Any, Any], list[_NestedApprovalOwner]]] | None = None,
+) -> bool:
+    # Cached interruptions can outlive their decisions. A child denial resolves
+    # the wait but never counts as a denial of the enclosing agent tool.
+    try:
+        for item in getattr(result, "interruptions", ()):
+            if run_state is None:
+                return True
+            owner = run_state._find_nested_approval_owner(
+                item, read_only=True, _nested_candidates_cache=owners
+            )
+            if owner is None or owner.child_result is not result:
+                return True
+            context = owner.state._context
+            if context is None or _observed_approval_decision(context, owner.item) is None:
+                return True
+    except Exception:
+        # Preserve the last observation and the original error on ambiguous ownership.
+        return True
+    return False
+
+
+class _ToolExecutions:
+    """Run-local observations, independent of approval and tool choice state."""
+
+    def __init__(self, previous: _ToolExecutions | None = None) -> None:
+        self.records: dict[str, ToolExecutionRecord] = (
+            previous.records.copy() if previous is not None else {}
+        )
+
+    def __reduce__(self) -> tuple[type[None], tuple[()]]:
+        # Older SDKs can unpickle run state without importing the record types.
+        return type(None), ()
+
+    def __copy__(self) -> _ToolExecutions:
+        return _ToolExecutions(self)
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> _ToolExecutions:
+        # Records are immutable. Copies in this process retain their own snapshot.
+        return _ToolExecutions(self)
+
+    def record(
+        self,
+        call: ResponseFunctionToolCall,
+        status: _Status,
+        reason: _RejectionReason | None = None,
+    ) -> None:
+        self.record_outcome(
+            getattr(call, "call_id", None), get_tool_call_trace_name(call), status, reason
+        )
+
+    def record_unstarted(
+        self, context: RunContextWrapper[Any], agent: Agent[Any], call: ResponseFunctionToolCall
+    ) -> None:
+        # A hook or standing decision can deny a call before its task starts.
+        item = ToolApprovalItem(
+            agent=agent, raw_item=call, tool_lookup_key=get_function_tool_lookup_key_for_call(call)
+        )
+        if _observed_approval_decision(context, item) is False:
+            self.record(call, "rejected", "approval")
+        else:
+            self.record(call, "cancelled")
+
+    def record_outcome(
+        self,
+        call_id: str | None,
+        name: str | None,
+        status: _Status,
+        reason: _RejectionReason | None = None,
+    ) -> None:
+        if name and isinstance(call_id, str) and call_id:
+            self.records[call_id] = ToolExecutionRecord(call_id, name, status, reason)
+
+    def snapshot(self) -> tuple[ToolExecutionRecord, ...]:
+        return tuple(self.records.values())
+
+
 class AgentToolUseTracker:
     """Track which tools an agent has used to support model_settings resets."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, executions: _ToolExecutions | None = None) -> None:
         # Name-keyed map is used for serialization/hydration only.
         self.agent_map: dict[str, set[str]] = {}
         # Instance-keyed list is used for runtime checks.
         self.agent_to_tools: list[tuple[Agent[Any], list[str]]] = []
         # Model instances are tracked by identity for run-scoped resource cleanup.
         self.models: list[Model] = []
+        self.executions = executions if executions is not None else _ToolExecutions()
 
     def record_model(self, model: Model) -> None:
         if not any(existing is model for existing in self.models):

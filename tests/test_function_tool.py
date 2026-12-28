@@ -1501,6 +1501,51 @@ def test_function_tool_decorator_accepts_guardrail_arguments():
 
 
 @pytest.mark.asyncio
+async def test_invoke_function_tool_respects_a_proxy_with_the_wrapped_class() -> None:
+    from unittest.mock import AsyncMock
+
+    @function_tool
+    async def submit() -> str:
+        pytest.fail("The replacement invoker skipped the call.")
+
+    proxy = AsyncMock(spec=submit.on_invoke_tool, return_value="skipped")
+    submit.on_invoke_tool = proxy
+    context = _tool_context(submit)
+    result = await tool_module.invoke_function_tool(
+        function_tool=submit, context=context, arguments="{}"
+    )
+    assert result == "skipped"
+    proxy.assert_awaited_once_with(context, "{}")
+
+
+@pytest.mark.asyncio
+async def test_timeout_invokes_custom_callable_before_yielding() -> None:
+    loop = asyncio.get_running_loop()
+    events = []
+    result = loop.create_future()
+    result.set_result("ok")
+
+    def invoke(ctx: ToolContext[Any], arguments: str) -> asyncio.Future[str]:
+        events.append("invoked")
+        return result
+
+    tool = FunctionTool(
+        name="custom",
+        description="returns a future",
+        params_json_schema={},
+        on_invoke_tool=invoke,
+        timeout_seconds=1,
+    )
+    context = ToolContext(None, tool_name=tool.name, tool_call_id="1", tool_arguments="{}")
+    loop.call_soon(events.append, "yielded")
+    assert (
+        await tool_module.invoke_function_tool(function_tool=tool, context=context, arguments="{}")
+        == "ok"
+    )
+    assert events[0] == "invoked"
+
+
+@pytest.mark.asyncio
 async def test_invoke_function_tool_timeout_returns_default_message() -> None:
     @function_tool(timeout=0.01)
     async def slow_tool() -> str:

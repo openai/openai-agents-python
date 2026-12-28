@@ -22,10 +22,13 @@ from agents import (
     ModelBehaviorError,
     RunConfig,
     Runner,
+    RunResult,
     RunState,
     Tool,
+    ToolExecutionRecord,
     ToolTimeoutError,
     UserError,
+    get_tool_executions,
     handoff,
 )
 from agents._tool_identity import get_tool_approval_item_call_id
@@ -214,6 +217,45 @@ async def test_streamed_retry_reports_cancellation_of_the_tool_confirmation() ->
             await Runner.run(agent, checkpoint)
     assert len(model.calls) == requests
     assert deliveries == ["sent"]
+
+
+@pytest.mark.asyncio
+async def test_streamed_retry_keeps_new_approval_when_sibling_policy_fails() -> None:
+    @tool(needs_approval=True)
+    async def reserve() -> None:
+        pytest.fail("The request is still pending.")
+
+    def offline(*args: Any) -> NoReturn:
+        raise UserError("Policy offline")
+
+    @tool(needs_approval=offline)
+    async def confirm() -> None:
+        pytest.fail("Planning failed before dispatch.")
+
+    class Offline(RunHooks[Any]):
+        async def on_llm_end(self, *args: Any) -> None:
+            raise UserError("Station offline")
+
+    model, agent, state, _ = await _make_after_turn_state(auto_previous_response_id=True)
+    state.add_input("Book a ticket.")
+    agent.tools.extend([reserve, confirm])
+    model.enqueue(
+        [function_call("reserve", {}, call_id="r"), function_call("confirm", {}, call_id="c")]
+    )
+    with pytest.raises(UserError, match="Station offline"):
+        await _run_with_cancellation(lambda: Runner.run(agent, state, hooks=Offline()))
+
+    retry = Runner.run_streamed(agent, state)
+    with pytest.raises(UserError, match="Policy offline"):
+        async for _ in retry.stream_events():
+            pass
+    for checkpoint in (state, retry.to_state()):
+        (pending,) = checkpoint.get_interruptions()
+        assert pending.tool_name == "reserve"
+    assert get_tool_executions(retry)[-2:] == (
+        ToolExecutionRecord("r", "reserve", "awaiting_approval"),
+        ToolExecutionRecord("c", "confirm", "cancelled"),
+    )
 
 
 @pytest.mark.asyncio
@@ -1238,7 +1280,71 @@ async def test_a_timeout_after_payment_reports_what_the_customer_should_do(
 
 
 @pytest.mark.asyncio
-async def test_first_child_approval_survives_a_cancelled_stream_reporter() -> None:
+@pytest.mark.parametrize("approve", [False, True])
+async def test_child_keeps_earlier_outcome_when_parent_stops_during_cleanup(approve: bool) -> None:
+    ready, release = asyncio.Event(), asyncio.Event()
+    actions: list[str] = []
+    child_records: list[ToolExecutionRecord] = []
+
+    # Hold delivery after the child has advanced its live checkpoint to the second question.
+    class DeskModel(ScriptedModel):
+        async def _cleanup_on_run_end(self, owner: object) -> None:
+            if len(self.calls) == 2:
+                ready.set()
+                await release.wait()
+
+    async def collect(result: RunResultBase) -> str:
+        assert isinstance(result, RunResult)
+        child_records.extend(get_tool_executions(result))
+        return result.final_output_as(str)
+
+    desk = _department("billing", actions)
+    desk.tool_use_behavior = "run_llm_again"
+    desk.model = DeskModel(
+        [
+            [function_call("submit", {}, call_id="first")],
+            [function_call("submit", {}, call_id="second")],
+            [assistant_message("done")],
+        ]
+    )
+    ask = desk.as_tool("ask", "Ask.", custom_output_extractor=collect, failure_error_function=None)
+    parent = Agent(
+        name="parent",
+        tools=[ask],
+        tool_use_behavior="stop_on_first_tool",
+        model=ScriptedModel([[function_call("ask", {"input": "go"}, call_id="a")]]),
+    )
+    state = (await Runner.run(parent, "go")).to_state()
+    (first,) = state.get_interruptions()
+    if approve:
+        state.approve(first)
+    else:
+        state.reject(first)
+    task = asyncio.create_task(_run_with_cancellation(lambda: Runner.run(parent, state)))
+    await cancel_and_release(task, ready, release)
+
+    (second,) = state.get_interruptions()
+    assert second.call_id == "second"
+    state.approve(second)
+    done = await Runner.run(parent, state)
+    assert done.final_output == "done"
+    assert actions == (["billing", "billing"] if approve else ["billing"])
+    assert get_tool_executions(done) == (ToolExecutionRecord("a", "ask", "succeeded"),)
+    assert child_records == [
+        ToolExecutionRecord("first", "submit", "succeeded")
+        if approve
+        else ToolExecutionRecord("first", "submit", "rejected", "approval"),
+        ToolExecutionRecord("second", "submit", "succeeded"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("resumed", [False, True], ids=["first-question", "next-question"])
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+async def test_child_approval_survives_a_cancelled_stream_reporter(
+    streamed: bool, resumed: bool, nested: bool
+) -> None:
     released = asyncio.Event()
     actions: list[str] = []
 
@@ -1248,36 +1354,77 @@ async def test_first_child_approval_survives_a_cancelled_stream_reporter() -> No
             released.set()
 
     async def report(event: Any) -> None:
-        if not actions:
+        if cancel_report:
             await released.wait()
             actions.append("offline")
             raise asyncio.CancelledError
 
+    cancel_report = False
     desk = _department("billing", actions)
     model = DeskModel([[function_call("submit", {}, call_id="payment")]])
+    if resumed:
+        model.enqueue([function_call("submit", {}, call_id="second")])
+        desk.tool_use_behavior = "run_llm_again"
     desk.model = model
     ask = desk.as_tool(
-        "ask", "Ask.", needs_approval=True, on_stream=report, failure_error_function=None
+        "ask", "Ask.", needs_approval=not resumed, on_stream=report, failure_error_function=None
     )
-    parent = Agent(
-        name="parent",
-        tools=[ask],
-        tool_use_behavior="stop_on_first_tool",
-        model=ScriptedModel([[function_call("ask", {"input": "go"}, call_id="a")]]),
-    )
+
+    def delegate(name: str, request: FunctionTool) -> Agent[None]:
+        call = function_call(request.name, {"input": "go"}, call_id="a")
+        return Agent(
+            name=name,
+            tools=[request],
+            tool_use_behavior="stop_on_first_tool",
+            model=ScriptedModel([[call]]),
+        )
+
+    if nested:
+        ask = delegate("office", ask).as_tool("forward", "Forward.", failure_error_function=None)
+    parent = delegate("parent", ask)
     pending = await Runner.run(parent, "go")
+    if resumed:
+        assert pending.interruptions[0].call_id == "payment"
+        released.clear()
+    cancel_report = True
     state = pending.to_state()
     state.approve(pending.interruptions[0])
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(_run_with_cancellation(lambda: Runner.run(parent, state)), 3)
-    assert actions == ["offline"]
+    if streamed:
+        # Leave the accepted response on the checkpoint so the stream owns its retry.
+        def offline(*args: Any) -> NoReturn:
+            raise UserError("Discovery offline")
+
+        ask.is_enabled = offline
+        with pytest.raises(UserError, match="Discovery offline"):
+            await _run_with_cancellation(lambda: Runner.run(parent, state))
+        ask.is_enabled = True
+        stream = Runner.run_streamed(parent, state)
+        with pytest.raises(asyncio.CancelledError):
+            async for _ in stream.stream_events():
+                pass
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(_run_with_cancellation(lambda: Runner.run(parent, state)), 3)
+        # Inspect the saved snapshot without letting a new turn replace the outcome.
+        stream = Runner.run_streamed(parent, state)
+        stream.cancel()
+        async for _ in stream.stream_events():
+            pass
+    assert get_tool_executions(stream) == (ToolExecutionRecord("a", ask.name, "awaiting_approval"),)
+    cancel_report = False
+    before = ["billing", "offline"] if resumed else ["offline"]
+    assert actions == before
     (question,) = state.get_interruptions()
     assert question.agent is desk and question.tool_name == "submit"
+    assert question.call_id == ("second" if resumed else "payment")
     assert state.get_blocked_tool_approval_call_id(question) is None
+    desk.tool_use_behavior = "stop_on_first_tool"
     state.approve(question)
-    assert (await Runner.run(parent, state)).final_output == "submitted"
-    assert actions == ["offline", "billing"]
-    assert len(model.calls) == 1
+    done = await Runner.run(parent, state)
+    assert done.final_output == "submitted"
+    assert get_tool_executions(done) == (ToolExecutionRecord("a", ask.name, "succeeded"),)
+    assert actions == [*before, "billing"]
+    assert len(model.calls) == (2 if resumed else 1)
 
 
 @pytest.mark.asyncio

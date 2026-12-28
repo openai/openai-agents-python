@@ -36,6 +36,7 @@ from .run_cancellation import (
 )
 from .run_steps import NextStepInterruption, ProcessedResponse
 from .tool_planning import _dedupe_tool_call_items
+from .tool_use_tracker import _child_still_waiting, _ToolExecutions
 
 if TYPE_CHECKING:
     from ..tool import ComputerTool
@@ -252,6 +253,7 @@ class _ResumePlan:
         self.local_requests: dict[str, ToolApprovalItem] = {}
         self._from_child: dict[str, set[ToolApprovalItem]] = {}
         self.delegations: list[_Delegation] = []
+        self.executions: _ToolExecutions | None = None
 
     def retain_server_items(self, skipped: set[int]) -> None:
         # Keep the same validated prefix that the tool batch will return.
@@ -326,6 +328,16 @@ class _ResumePlan:
             else:
                 current = []
                 missing |= not answered
+            # An interrupted delegate can pass on a question without returning a result.
+            # Check the decision on the agent that issued it, as in resume planning.
+            if (
+                current
+                and not answered
+                and result is None
+                and self.executions is not None
+                and _child_still_waiting(self._state, pending)
+            ):
+                self.executions.record(call, "awaiting_approval")
             previous = self._from_child.pop(call.call_id, set())
             if current and (outer := self.local_requests.get(call.call_id)) is not None:
                 # The first child question supersedes the authorization to start this delegate.
