@@ -122,21 +122,37 @@ One of the key features of AdvancedSQLiteSession is the ability to create conver
 
 ### Creating branches
 
+When you create a branch, `AdvancedSQLiteSession` copies only the messages before the selected user turn and switches to the new branch. To create another branch from the same turn, switch back to the source branch first.
+
+In this example, the first user message containing `"weather"` is turn 2 on `main`. Each of the three new branches starts with only turn 1. Both turns remain on `main`.
+
 ```python
-# Get available turns for branching
+from agents.extensions.memory import AdvancedSQLiteSession
+
+session = AdvancedSQLiteSession(session_id="branch_demo", create_tables=True)
+await session.add_items(
+    [
+        {"role": "user", "content": "Where is Paris?"},
+        {"role": "user", "content": "What is the weather there?"},
+    ]
+)
+
+# List the available turns on main.
 turns = await session.get_conversation_turns()
 for turn in turns:
     print(f"Turn {turn['turn']}: {turn['content']}")
     print(f"Can branch: {turn['can_branch']}")
 
-# Create a branch from turn 2
+# Create a branch with an automatically generated name.
 branch_id = await session.create_branch_from_turn(2)
 print(f"Created branch: {branch_id}")
 
-# Create a branch with custom name
+# Create a named branch from the same turn.
+await session.switch_to_branch("main")
 branch_id = await session.create_branch_from_turn(2, branch_name="alternative_path")
 
-# Create branch by searching for content
+# Find the same turn by searching user messages.
+await session.switch_to_branch("main")
 branch_id = await session.create_branch_from_content("weather", branch_name="weather_focus")
 ```
 
@@ -162,6 +178,8 @@ await session.delete_branch(branch_id, force=True)  # force=True allows deleting
 ```
 
 ### Branch workflow example
+
+Start this example with a fresh session so the weather question is turn 2 and the branch name `weather_focus` is available.
 
 ```python
 # Original conversation
