@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import json
+import re
 import weakref
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
@@ -439,6 +440,35 @@ ToolCallOutputTypes: TypeAlias = (
 )
 
 
+def _escape_tool_output_surrogates(text: str) -> str:
+    # Filesystem names can contain surrogate escapes that cannot be sent as UTF-8.
+    if text.isascii() or not re.search(r"[\ud800-\udfff]", text):
+        return text
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _copy_tool_output_parts(
+    parts: list[Any], text_fields: tuple[str, ...], *, max_length: int | None = None
+) -> list[Any]:
+    # Request filters can edit structured output without rewriting the run item.
+    copied = deepcopy(parts)
+    remaining = max_length
+    for part in copied:
+        if not isinstance(part, dict):
+            continue
+        for field_name in text_fields:
+            value = part.get(field_name)
+            if not isinstance(value, str):
+                continue
+            text = _escape_tool_output_surrogates(value)
+            if remaining is not None:
+                # Escaping can expand a previously capped shell stream. Keep stdout before stderr.
+                text = text[:remaining]
+                remaining -= len(text)
+            part[field_name] = text
+    return copied
+
+
 @dataclass
 class ToolCallOutputItem(RunItemBase[Any]):
     """Represents the output of a tool call."""
@@ -482,26 +512,24 @@ class ToolCallOutputItem(RunItemBase[Any]):
         if isinstance(self.raw_item, dict):
             payload = dict(self.raw_item)
             payload_type = payload.get("type")
-            # Request filters can edit structured output without rewriting the run item.
+            # Keep request and session text UTF-8 safe without changing the recorded tool result.
             output = payload.get("output")
-            if payload_type == "function_call_output" and isinstance(output, list):
-                payload["output"] = deepcopy(output)
+            if isinstance(output, str):
+                payload["output"] = _escape_tool_output_surrogates(output)
+            elif payload_type == "function_call_output" and isinstance(output, list):
+                payload["output"] = _copy_tool_output_parts(output, ("text", "filename"))
+            elif payload_type == "shell_call_output" and isinstance(output, list):
+                # Only local shell results use a combined capture limit.
+                limit = payload.get("max_output_length") if "shell_output" in payload else None
+                payload["output"] = _copy_tool_output_parts(
+                    output, ("stdout", "stderr"), max_length=limit
+                )
             elif payload_type == "computer_call_output" and isinstance(output, dict):
                 payload["output"] = output.copy()
             if payload_type == "shell_call_output":
-                payload = dict(payload)
                 payload.pop("status", None)
                 payload.pop("shell_output", None)
                 payload.pop("provider_data", None)
-                outputs = payload.get("output")
-                if isinstance(outputs, list):
-                    for entry in outputs:
-                        if not isinstance(entry, dict):
-                            continue
-                        outcome = entry.get("outcome")
-                        if isinstance(outcome, dict):
-                            if outcome.get("type") == "exit":
-                                entry["outcome"] = outcome
             return _output_item_to_input_item(payload)
 
         return super().to_input_item()
