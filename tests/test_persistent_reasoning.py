@@ -3045,10 +3045,18 @@ async def test_session_does_not_automatically_compact_an_opaque_exchange(source:
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stream, late", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "stream, failure",
+    [
+        (False, "missing"),
+        (True, "missing"),
+        (True, "discovery"),
+        (False, "chat"),
+    ],
+)
 @pytest.mark.parametrize("stored", [False, True])
 async def test_renewal_before_first_expiry_preserves_approval(
-    stream: bool, late: bool, stored: bool
+    stream: bool, failure: str, stored: bool
 ) -> None:
     actions: list[str] = []
     requests: list[dict[str, Any]] = []
@@ -3083,12 +3091,16 @@ async def test_renewal_before_first_expiry_preserves_approval(
             state.add_input([_update()])
             return True
 
-        if late:
+        if failure == "discovery":
             write.is_enabled = stage_renewal
         else:
             state.add_input([_update()])
-        with pytest.raises(UserError, match="ModelSettings"):
-            await _run(worker, state, stream)
+        config = RunConfig()
+        if failure == "chat":
+            config.model = OpenAIChatCompletionsModel("offline", client)
+        error = "Responses API adapter" if failure == "chat" else "ModelSettings"
+        with pytest.raises(UserError, match=error):
+            await _run(worker, state, stream, run_config=config)
         assert not actions and len(requests) == 1
         assert state.has_remaining_turns and state.pending_input == [_update()]
 
@@ -3099,6 +3111,151 @@ async def test_renewal_before_first_expiry_preserves_approval(
         assert actions == ["write"] and len(requests) == 2
         assert requests[-1].get("previous_response_id") == ("resp_tool" if stored else None)
         assert requests[-1]["input"].count(_update()) == 1
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stream, failure",
+    [
+        (False, "named"),
+        (True, "default"),
+        (True, "missing"),
+        (False, "effort"),
+        (False, "hook"),
+        (True, "provider"),
+    ],
+)
+async def test_approved_renewal_uses_the_checked_worker(stream: bool, failure: str) -> None:
+    # Use the Responses transport to observe exactly which worker receives the renewal.
+    actions: list[str] = []
+    requests: list[dict[str, Any]] = []
+    selections: list[str | None] = []
+    released: list[Model] = []
+
+    @function_tool(needs_approval=True)
+    def write() -> str:
+        actions.append("write")
+        return "saved"
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        if len(requests) == 1:
+            reply = get_response_obj([get_function_tool_call("write", "{}", "work")], "resp_tool")
+        elif len(requests) == 2:
+            reply = get_response_obj([get_text_message("Working")], "resp_progress")
+            return _reply(request, dict(reply.model_dump(), status="completed", end_turn=False))
+        else:
+            reply = get_response_obj([get_text_message("Done")], "resp_done")
+        return _reply(request, dict(reply.model_dump(), status="completed"))
+
+    class Worker(OpenAIResponsesModel):
+        async def _cleanup_on_run_end(self, owner: object) -> None:
+            released.append(self)
+
+    class Provider(ModelProvider):
+        def get_model(self, model_name: str | None) -> Model:
+            selections.append(model_name)
+            if incompatible or (actions and len(requests) == 1):
+                return OpenAIChatCompletionsModel("offline", client)
+            return Worker(f"worker-{len(selections)}", client)
+
+    class ChangeSelection(RunHooks[Any]):
+        async def on_tool_start(
+            self, context: RunContextWrapper[Any], agent: Agent[Any], tool: Any
+        ) -> None:
+            if failure == "hook":
+                agent.model = "changed"
+            elif failure == "provider":
+                config.model_provider = Provider()
+
+    async with _mock_client(handler) as client:
+        agent = Agent(
+            name="Worker",
+            model=OpenAIResponsesModel("offline", client),
+            model_settings=ModelSettings(reasoning=Reasoning.model_validate(_NATIVE)),
+            tools=[write],
+        )
+        paused = await Runner.run(agent, "Start", max_turns=3)
+        name = None if failure == "default" else "worker"
+        worker = agent.clone(model=name)
+        state = await RunState.from_string(worker, paused.to_state().to_string())
+        state.approve(state.get_interruptions()[0])
+        state.add_input([_update()])
+        incompatible = failure in {"named", "default"}
+        config = RunConfig(model_provider=Provider())
+        error = "Responses API adapter" if incompatible else "selection changed"
+        if failure == "missing":
+            config.model_settings = ModelSettings(reasoning=Reasoning())
+            error = "ModelSettings"
+        elif failure == "effort":
+            config.model_settings = ModelSettings(
+                reasoning=Reasoning.model_validate(dict(_NATIVE, effort="high"))
+            )
+            error = "reasoning.effort"
+        with pytest.raises(UserError, match=error):
+            await _run(worker, state, stream, run_config=config, hooks=ChangeSelection())
+        assert not actions and len(requests) == 1
+        assert state.pending_input == [_update()] and state.has_remaining_turns
+        assert selections == [name]
+        assert len(released) == (0 if incompatible else 1)
+
+        incompatible = False
+        config.model_settings = None
+        worker.model = name
+        restored = await RunState.from_string(worker, state.to_string())
+        if failure in {"hook", "provider"}:
+            # A start hook may already have had side effects. Never repeat the dispatch.
+            with pytest.raises(ModelBehaviorError, match="already executed"):
+                await _run(worker, restored, not stream, run_config=config)
+            assert not actions and len(requests) == 1
+            return
+
+        selections.clear()
+        released.clear()
+        done = await _run(worker, restored, stream, run_config=config)
+        assert done.final_output == "Done" and actions == ["write"]
+        assert selections == [name, name] and len(released) == 2
+        assert [r["model"] for r in requests[1:]] == ["worker-1", "worker-2"]
+        assert requests[1]["input"].count(_update()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("renew", [False, True])
+async def test_custom_worker_after_expiry_only_resolves_early_for_staged_renewal(
+    renew: bool,
+) -> None:
+    events: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def write() -> str:
+        events.append("write")
+        return "saved"
+
+    model = ScriptedModel(
+        [
+            ModelStep(checkpoint_reason=_EXPIRY),
+            [get_function_tool_call("write", "{}", "work")],
+            [get_text_message("Done")],
+        ]
+    )
+
+    class Provider(ModelProvider):
+        def get_model(self, model_name: str | None) -> Model:
+            events.append("select")
+            return model
+
+    agent = Agent(name="Worker", model=model, tools=[write])
+    paused = await Runner.run(agent, "Start")
+    pending = await Runner.run(agent, paused.to_state())
+    state = pending.to_state()
+    state.approve(state.get_interruptions()[0])
+    state.add_input([_update()] if renew else "Continue")
+    done = await Runner.run(
+        agent, state, run_config=RunConfig(model="custom", model_provider=Provider())
+    )
+    assert done.final_output == "Done"
+    assert events == (["select", "write"] if renew else ["write", "select"])
 
 
 @pytest.mark.allow_call_model_methods

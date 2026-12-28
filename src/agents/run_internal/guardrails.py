@@ -17,7 +17,7 @@ from ..guardrail import (
 )
 from ..items import ModelResponse, TResponseInputItem
 from ..model_settings import ModelSettings
-from ..models._persistent_reasoning import _field, is_replay_output
+from ..models._persistent_reasoning import _field, is_persistent_update, is_replay_output
 from ..models._response_output import reject_reasoning_update
 from ..result import RunResultStreaming
 from ..run_context import RunContextWrapper, TContext
@@ -31,10 +31,11 @@ from .run_cancellation import (
     _start_if_active,
     _stop_task,
 )
-from .run_steps import QueueCompleteSentinel
+from .run_steps import NextStepInterruption, QueueCompleteSentinel
 
 if TYPE_CHECKING:
     from ..run_state import RunState
+    from .turn_preparation import RenewalWorker
 
 __all__ = [
     "run_single_input_guardrail",
@@ -60,6 +61,7 @@ class _InputGuardrailToolGate:
     cancel_tools: set[Callable[[], None]] = field(default_factory=set)
     run_state: RunState[Any] | None = field(default=None, repr=False)
     stream: RunResultStreaming | None = field(default=None, repr=False)
+    renewal: RenewalWorker | None = field(default=None, repr=False)
 
 
 _input_guardrail_tool_gate: ContextVar[_InputGuardrailToolGate | None] = ContextVar(
@@ -86,6 +88,20 @@ def agent_tool_run_scope(check: RunSettingsCheck) -> Iterator[None]:
         _agent_tool_parent.reset(token)
 
 
+def bind_renewal_worker(worker: RenewalWorker) -> None:
+    gate = _input_guardrail_tool_gate.get()
+    if gate is not None:
+        gate.renewal = worker
+
+
+def take_renewal_worker() -> RenewalWorker | None:
+    gate = _input_guardrail_tool_gate.get()
+    if gate is None:
+        return None
+    worker, gate.renewal = gate.renewal, None
+    return worker
+
+
 def validate_run_settings(
     settings: ModelSettings | None = None,
     items: Sequence[TResponseInputItem] | None = None,
@@ -93,6 +109,7 @@ def validate_run_settings(
     prepared_overrides: ModelSettings | None = None,
     overrides: ModelSettings | None = None,
     model: object = None,
+    tool_agent: Agent[Any] | None = None,
 ) -> None:
     """Check the effective request or action after callbacks can change it."""
     gate = _input_guardrail_tool_gate.get()
@@ -105,6 +122,15 @@ def validate_run_settings(
         settings = settings.resolve(prepared_overrides).resolve(overrides)
     for check in gate.settings_checks:
         check(settings, items, model)
+    if (
+        gate.renewal is not None
+        and tool_agent is gate.renewal.bindings.public_agent
+        and gate.run_state is not None
+        and isinstance(step := gate.run_state._current_step, NextStepInterruption)
+        and not step.response_accepted
+        and any(is_persistent_update(item) for item in items)
+    ):
+        gate.renewal.validate(items)
 
 
 def validate_provider_item(

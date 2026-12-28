@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from openai.types.responses.response_prompt_param import ResponsePromptParam
@@ -13,14 +15,16 @@ from ..items import TResponseInputItem
 from ..lifecycle import AgentHooksBase, RunHooks, RunHooksBase
 from ..model_settings import ModelSettings
 from ..models.default_models import get_default_model_settings
-from ..models.interface import Model
+from ..models.interface import Model, ModelProvider
 from ..run_config import CallModelData, ModelInputData, RunConfig
 from ..run_context import RunContextWrapper, TContext
 from ..tool import Tool
 from ..tracing import SpanError
 from ..util import _error_tracing
 from ..util._asyncio_tasks import gather_with_cancel
+from .agent_bindings import AgentBindings
 from .run_cancellation import _raise_if_stopped
+from .tool_use_tracker import AgentToolUseTracker
 
 __all__ = [
     "validate_run_hooks",
@@ -151,6 +155,50 @@ def get_model(agent: Agent[Any], run_config: RunConfig) -> Model:
     if isinstance(selection, Model):
         return selection
     return run_config.model_provider.get_model(selection)
+
+
+@dataclass(repr=False)
+class RenewalWorker:
+    """Keep the adapter checked before an approved action for the next turn only."""
+
+    bindings: AgentBindings[Any]
+    config: RunConfig
+    tracker: AgentToolUseTracker
+    resolved: tuple[Model | str | None, ModelProvider, Model] | None = None
+
+    def matches(self, agent: Agent[Any], config: RunConfig) -> bool:
+        if self.resolved is None or agent is not self.bindings.execution_agent:
+            return False
+        previous, provider, _ = self.resolved
+        selection = get_model_selection(agent, config)
+        if isinstance(previous, Model):
+            return selection is previous
+        return provider is config.model_provider and (
+            previous is selection or (isinstance(selection, str) and previous == selection)
+        )
+
+    def validate(self, items: Sequence[TResponseInputItem]) -> None:
+        agent = self.bindings.execution_agent
+        if self.resolved is None:
+            selection = get_model_selection(agent, self.config)
+            provider = self.config.model_provider
+            model = get_model(agent, self.config)
+            self.tracker.record_model(model)
+            self.resolved = selection, provider, model
+        if not self.matches(agent, self.config):
+            raise UserError("Persistent reasoning model selection changed before tool execution.")
+        model = self.resolved[2]
+        # Custom models own their checkpoint semantics and need not have a native deadline.
+        if reject := getattr(type(model), "_reject_persistent_reasoning", None):
+            reject(self.bindings.public_agent.model_settings, items)
+        elif require := getattr(type(model), "_require_deadline", None):
+            settings = get_model_settings(
+                self.bindings.public_agent,
+                self.config,
+                model,
+                prepared_overrides=self.bindings.model_settings_overrides,
+            )
+            require(settings, items=items)
 
 
 def _model_settings_for_resolved_name(
