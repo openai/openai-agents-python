@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from functools import cache
 from importlib import import_module
 from importlib.metadata import version
@@ -91,10 +92,15 @@ def streamable_http_client_v2(
     if not MCP_V2:  # pragma: no cover - guarded by the caller
         raise RuntimeError("MCP v2 transport requested with MCP v1 installed.")
     module = import_module("mcp.client.streamable_http")
+    # MCP 2.4 can fail a single POST without closing the shared transport.
+    options = {}
+    if "keep_open_on_network_error" in inspect.signature(module.streamable_http_client).parameters:
+        options["keep_open_on_network_error"] = True
     return module.streamable_http_client(
         url,
         http_client=http_client,
         terminate_on_close=terminate_on_close,
+        **options,
     )
 
 

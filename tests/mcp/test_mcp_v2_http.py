@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import socket
 import traceback
@@ -28,6 +29,14 @@ from .model_compat import Tool
 
 pytestmark = pytest.mark.skipif(not MCP_V2, reason="MCP v2 HTTP behavior")
 httpx2 = pytest.importorskip("httpx2")
+requires_network_recovery = pytest.mark.skipif(
+    not MCP_V2
+    or "keep_open_on_network_error"
+    not in inspect.signature(
+        pytest.importorskip("mcp.client.streamable_http").streamable_http_client
+    ).parameters,
+    reason="Requires MCP 2.4 or newer",
+)
 
 
 @pytest.mark.asyncio
@@ -376,7 +385,9 @@ async def test_v2_streamable_http_retries_connect_error_on_isolated_session():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["cancel", "http_503"])
+@pytest.mark.parametrize(
+    "outcome", ["cancel", "http_503", pytest.param("network", marks=requires_network_recovery)]
+)
 async def test_v2_overlapping_tool_call_survives_sibling_failure(outcome):
     # Hold the surviving POST at the HTTP boundary until its sibling has failed.
     survivor_started = asyncio.Event()
@@ -392,6 +403,8 @@ async def test_v2_overlapping_tool_call_survives_sibling_failure(outcome):
                 else:
                     await survivor_started.wait()
                     sibling_started.set()
+                    if outcome == "network":
+                        raise httpx2.ReadError("connection dropped", request=request)
                     if outcome == "http_503":
                         return _v2_response_for_request(request, tool_status_code=503)
                 await release_requests.wait()
@@ -424,6 +437,108 @@ async def test_v2_overlapping_tool_call_survives_sibling_failure(outcome):
         finally:
             release_requests.set()
             await asyncio.gather(survivor, sibling, return_exceptions=True)
+
+
+@requires_network_recovery
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retries", [0, 1])
+async def test_v2_network_failure_preserves_shared_session(retries):
+    # Fail the original POST and any configured isolated retry at the HTTP boundary.
+    clients: list[Any] = []
+    deliveries: list[tuple[int, str]] = []
+    offline = True
+
+    def factory(headers=None, timeout=None, auth=None):
+        client_id = len(clients)
+
+        async def handler(request):
+            payload = json.loads(request.content) if request.content else {}
+            if offline and payload.get("method") == "tools/list":
+                raise httpx2.ReadError("connection dropped", request=request)
+            if payload.get("method") == "tools/call":
+                deliveries.append((client_id, payload["params"]["arguments"]["label"]))
+                if offline:
+                    raise httpx2.ConnectError("connection refused", request=request)
+            return _v2_response_for_request(request)
+
+        client = httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handler), headers=headers, timeout=timeout, auth=auth
+        )
+        clients.append(client)
+        return client
+
+    async with MCPServerStreamableHttp(
+        params={
+            "url": "https://example.test/mcp?token=synthetic",
+            "headers": {"Authorization": "Bearer synthetic"},
+            "httpx_client_factory": factory,
+        },
+        max_retry_attempts=retries,
+        retry_backoff_seconds_base=0,
+    ) as server:
+        with pytest.raises(MCPError) as failed:
+            await asyncio.wait_for(server.call_tool("test", {"label": "first"}), timeout=2)
+        assert type(failed.value).__name__ == "ConnectionClosedError"
+        # Exhausting an isolated retry can still attach the SDK retry wrapper.
+        assert not isinstance(failed.value.__cause__, httpx2.HTTPError)
+        assert not isinstance(failed.value.__context__, httpx2.HTTPError)
+        # The dispatcher frame also retains the original HTTP exception in its outcome.
+        assert all(
+            not isinstance(getattr(frame.f_locals.get("outcome"), "cause", None), httpx2.HTTPError)
+            for frame, _ in traceback.walk_tb(failed.value.__traceback__)
+        )
+        with pytest.raises(MCPError) as listing:
+            await asyncio.wait_for(server.list_tools(), timeout=2)
+        assert listing.value.__cause__ is None
+        assert listing.value.__context__ is None
+        offline = False
+        result = await asyncio.wait_for(server.call_tool("test", {"label": "next"}), timeout=2)
+        assert result.content[0].text == "ok"
+        tools = await asyncio.wait_for(server.list_tools(), timeout=2)
+        assert [tool.name for tool in tools] == ["test"]
+
+    assert deliveries == [(0, "first")] + ([(1, "first")] if retries else []) + [(0, "next")]
+    assert all(client.is_closed for client in clients)
+
+
+@pytest.mark.asyncio
+async def test_v2_handshake_preserves_safe_read_error_group():
+    # A plain URL and an unchained read error exercise the generic setup failure path.
+    def factory(headers=None, timeout=None, auth=None):
+        async def handler(request):
+            raise httpx2.ReadError("connection dropped", request=request)
+
+        return httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handler), headers=headers, timeout=timeout, auth=auth
+        )
+
+    server = MCPServerStreamableHttp(
+        params={"url": "https://example.test/mcp", "httpx_client_factory": factory}
+    )
+    with pytest.RaisesGroup(httpx2.ReadError, flatten_subgroups=True):
+        await asyncio.wait_for(server.connect(), timeout=2)
+    assert server.session is None
+
+
+@pytest.mark.asyncio
+async def test_v2_unreachable_handshake_preserves_connection_error():
+    # Exercise the MCP discovery task group and its HTTP error mapping during context entry.
+    def factory(headers=None, timeout=None, auth=None):
+        async def handler(request):
+            raise httpx2.ConnectError("connection refused", request=request)
+
+        return httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handler), headers=headers, timeout=timeout, auth=auth
+        )
+
+    server = MCPServerStreamableHttp(
+        params={"url": "https://example.test/mcp?token=synthetic", "httpx_client_factory": factory}
+    )
+    with pytest.raises(UserError, match="Could not reach the server") as error:
+        await asyncio.wait_for(server.connect(), timeout=2)
+    assert error.value.__cause__ is None
+    assert error.value.__context__ is None
+    assert server.session is None
 
 
 def _first_tool_call_returns_503_factory(clients: list[Any], tool_call_statuses: list[int]):
@@ -562,13 +677,15 @@ async def test_v2_streamable_http_handshake_5xx_fails_connect_without_legacy_fal
     server = MCPServerStreamableHttp(
         params={
             "url": "https://example.test/mcp",
+            "headers": {"Authorization": "Bearer synthetic"},
             "httpx_client_factory": factory,
         },
     )
 
-    with pytest.raises(UserError, match="HTTP error 503"):
+    with pytest.raises(UserError, match="HTTP error 503") as error:
         await server.connect()
 
+    assert isinstance(error.value.__cause__, httpx2.HTTPStatusError)
     assert methods == ["server/discover"]
     assert server.session is None
 
