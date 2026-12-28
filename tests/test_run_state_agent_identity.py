@@ -10,10 +10,13 @@ import pytest
 
 from agents import (
     Agent,
+    AgentHooks,
     Handoff,
+    ModelResponse,
     ModelSettings,
     RunConfig,
     RunContextWrapper,
+    RunHooks,
     Runner,
     RunState,
     UserError,
@@ -24,6 +27,7 @@ from agents._run_state_agent_identity import (
     _build_agent_map,
     _capability_identity_signature,
 )
+from agents.decorators import tool
 from agents.extensions.handoff_filters import remove_all_tools
 from agents.guardrail import GuardrailFunctionOutput, OutputGuardrail, OutputGuardrailResult
 from agents.items import HandoffOutputItem, ToolCallItem
@@ -47,21 +51,39 @@ class _IdentityCapability(Capability):
 class TestRunState:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("nested", "approve"),
-        [(False, True), (True, True), (True, False)],
-        ids=["direct", "nested-approve", "nested-reject"],
+        ("nested", "approve", "names"),
+        [
+            pytest.param(False, True, "unique", id="direct"),
+            pytest.param(True, True, "unique", id="nested-approve"),
+            pytest.param(True, False, "unique", id="nested-reject"),
+            pytest.param(False, True, "distinct", id="same-name-distinct-instructions"),
+            pytest.param(False, True, "tied", id="ambiguous"),
+            pytest.param(False, True, "accepted", id="before-approval-classification"),
+            pytest.param(True, True, "tied", id="nested-ambiguous"),
+            pytest.param(True, True, "hooks", id="nested-ambiguous-hooks"),
+        ],
     )
     async def test_custom_handoff_restores_pending_approval(
-        self, nested: bool, approve: bool
+        self, nested: bool, approve: bool, names: str
     ) -> None:
         events: list[str] = []
 
-        @function_tool(needs_approval=True)
+        @tool(needs_approval=True)
         def acknowledge() -> str:
             events.append("acknowledged")
             return "received"
 
-        support = Agent(name="support", model=ScriptedModel())
+        @tool(name_override="acknowledge", needs_approval=True)
+        def acknowledge_support() -> str:
+            events.append("support")
+            return "support"
+
+        support = Agent(
+            name="support" if names == "unique" else "billing",
+            instructions="Support" if names == "distinct" else None,
+            tools=[acknowledge_support],
+            model=ScriptedModel(),
+        )
         billing_model = ScriptedModel(
             [
                 [get_function_tool_call("acknowledge", "{}", call_id="ticket-42")],
@@ -69,6 +91,10 @@ class TestRunState:
             ]
         )
         billing = Agent(name="billing", tools=[acknowledge], model=billing_model)
+
+        if names == "hooks":
+            support.hooks = AgentHooks()
+            billing.hooks = AgentHooks()
 
         async def choose(_ctx: RunContextWrapper[Any], args: str) -> Agent[Any]:
             events.append("routed")
@@ -104,12 +130,78 @@ class TestRunState:
             call = get_function_tool_call("ask_desk", '{"input":"ticket 42"}', call_id="desk-1")
             root = Agent(
                 name="manager",
+                # A fixed alias distinguishes the owners only in the outer graph.
+                handoffs=[support] if names in ("tied", "hooks") else [],
                 tools=[desk_tool],
                 model=ScriptedModel([[call], [get_text_message("done")]]),
             )
 
+            if names == "tied":
+                # A grandparent must not silently omit an unsafe child checkpoint.
+                root = Agent(
+                    name="front",
+                    tools=[root.as_tool("ask_manager", "Ask the manager.")],
+                    model=ScriptedModel(
+                        [[get_function_tool_call("ask_manager", '{"input":"ticket 42"}')]]
+                    ),
+                )
+
+        if names == "accepted":
+
+            class FailAfterResponse(RunHooks[Any]):
+                async def on_llm_end(
+                    self,
+                    context: RunContextWrapper[Any],
+                    agent: Agent[Any],
+                    response: ModelResponse,
+                ) -> None:
+                    raise RuntimeError("after response")
+
+            stream = Runner.run_streamed(root, "Route ticket 42.", auto_previous_response_id=True)
+            async for event in stream.stream_events():
+                if event.type == "run_item_stream_event" and event.name == "handoff_occured":
+                    stream.cancel(mode="after_turn")
+            state = stream.to_state()
+            state.add_input("Confirm the ticket.")
+            with pytest.raises(RuntimeError, match="after response"):
+                await Runner.run(root, state, hooks=FailAfterResponse())
+            checkpoint = state.to_json()
+            assert checkpoint["current_step"]["data"]["response_accepted"]
+            assert checkpoint["current_step"]["data"]["interruptions"] == []
+            route.target_agents = [billing, support]
+            with pytest.raises(UserError, match="indistinguishable declared handoff"):
+                await RunState.from_json(root, checkpoint)
+            assert events == ["routed"]
+            return
+
         paused = await Runner.run(root, "Route ticket 42 to billing.")
-        restored = await RunState.from_string(root, paused.to_state().to_string())
+        assert paused.interruptions[0].agent is billing
+        if names == "hooks":
+            with pytest.raises(UserError, match="cannot distinguish same-name agents"):
+                paused.to_state().to_string()
+            return
+
+        if nested and names == "tied":
+            state = paused.to_state()
+            with pytest.raises(UserError, match="indistinguishable declared handoff"):
+                state.to_string()
+            assert state.get_interruptions()[0].agent is billing
+            assert events == ["routed"]
+            return
+
+        saved = paused.to_state().to_string()
+        route.target_agents = [billing, support]
+        override = RunContextWrapper(context={})
+        override.reject_tool(paused.interruptions[0], rejection_message="Keep prior denial")
+        if names == "tied":
+            with pytest.raises(UserError, match="indistinguishable declared handoff"):
+                await RunState.from_string(root, saved, context_override=override)
+            assert override.get_rejection_message("acknowledge", "ticket-42") == "Keep prior denial"
+            assert events == ["routed"]
+            return
+        restored = await RunState.from_string(root, saved, context_override=override)
+        assert restored._context is override
+        assert override.get_rejection_message("acknowledge", "ticket-42") is None
         (pending,) = restored.get_interruptions()
         assert pending.agent is billing
         assert pending.call_id == "ticket-42"
@@ -188,6 +280,71 @@ class TestRunState:
             assert not selected_model.calls
         assert not other_model.calls
         assert selections == ["route"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("disabled", [True, False])
+    async def test_unselected_agent_tool_does_not_block_nested_approval(
+        self, disabled: bool
+    ) -> None:
+        calls: list[str] = []
+
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            calls.append("active")
+            return "confirmed"
+
+        route = handoff(Agent(name="Support"))
+        route.target_agents = [Agent(name="Worker"), Agent(name="Worker")]
+        unused = Agent(name="Desk", handoffs=[route], model=ScriptedModel())
+        active = Agent(
+            name="Worker",
+            tools=[confirm],
+            model=ScriptedModel(
+                [[get_function_tool_call("confirm", "{}")], [get_text_message("ok")]]
+            ),
+        )
+        parent = Agent(
+            name="Parent",
+            tools=[
+                unused.as_tool("ask", "Ask desk.", is_enabled=lambda ctx, agent: not disabled),
+                active.as_tool("ask", "Ask worker."),
+            ],
+            model=ScriptedModel(
+                [[get_function_tool_call("ask", '{"input":"confirm"}')], [get_text_message("done")]]
+            ),
+        )
+        paused = await Runner.run(parent, "Confirm.")
+        state = await RunState.from_string(parent, paused.to_state().to_string())
+        (pending,) = state.get_interruptions()
+        assert pending.agent is active
+        state.approve(pending)
+        assert (await Runner.run(parent, state)).final_output == "done"
+        assert calls == ["active"]
+
+    @pytest.mark.asyncio
+    async def test_declarations_preserve_existing_agent_tool_identities(self) -> None:
+        existing = Agent(name="Worker", instructions="Z")
+        extra = Agent(name="Worker", instructions="A")
+        route = handoff(Agent(name="Support"))
+        root = Agent(
+            name="Desk",
+            handoffs=[route],
+            tools=[existing.as_tool(tool_name="ask", tool_description="Ask the worker.")],
+        )
+        state = make_state(root, context=RunContextWrapper(context={}), original_input="ask")
+        state._current_agent = existing
+        before = state.to_string()
+        route.target_agents = [existing, extra]
+        assert (await RunState.from_string(root, before))._current_agent is existing
+
+        state._current_agent = extra
+        saved = state.to_json()
+        assert saved["current_agent"] == {"name": "Worker", "identity": "Worker#2"}
+        route.target_agents = [extra, existing]
+        assert (await RunState.from_json(root, saved))._current_agent is extra
+        route.target_agents = []
+        with pytest.raises(UserError, match="agent identity"):
+            await RunState.from_json(root, saved)
 
     @pytest.mark.asyncio
     async def test_unique_name_noncopyable_model_survives_pause_save_restore(self) -> None:

@@ -232,7 +232,10 @@ class Handoff(Generic[TContext, TAgent]):
     Include the agents that `on_invoke_handoff` can return, for example
     `target_agents=[billing, support]`. Supply the same agent graph when restoring.
     The callback still selects the destination. This list does not restrict routing or
-    expose additional handoff tools to the model.
+    expose additional handoff tools to the model. Use unique names for destinations
+    with otherwise identical configurations. The SDK rejects ambiguous owners
+    when saving nested approvals, restoring interrupted turns, or starting
+    runner-managed workspaces.
     """
 
     def get_transfer_message(self, agent: AgentBase[Any]) -> str:

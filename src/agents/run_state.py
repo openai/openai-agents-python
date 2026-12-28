@@ -286,6 +286,10 @@ _AMBIGUOUS_HANDOFF_DESTINATION = (
     "Cannot resume an ambiguous handoff destination. "
     "Use unique agent names before starting a persistable run."
 )
+_AMBIGUOUS_DECLARED_APPROVAL = (
+    "Cannot identify the interruption owner among indistinguishable declared handoff destinations. "
+    "Use unique agent names before starting a persistable run."
+)
 _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
@@ -3538,6 +3542,17 @@ def _validate_nested_checkpoint(functions: Sequence[ToolRunFunction], scope_id: 
             )
 
 
+def _has_ambiguous_declared_owner(
+    root: Agent[Any] | None, current: Agent[Any] | None, interruptions: Sequence[Any]
+) -> bool:
+    if root is None:
+        return False
+    ambiguous = _get_ambiguous_agent_ids(root, declared_only=True)
+    return id(current) in ambiguous or any(
+        isinstance(item, ToolApprovalItem) and id(item.agent) in ambiguous for item in interruptions
+    )
+
+
 def _serialize_pending_nested_agent_tool_runs(
     *,
     parent_state: RunState[Any, Any],
@@ -3592,6 +3607,16 @@ def _serialize_pending_nested_agent_tool_runs(
         if nested_state is parent_state:
             # Defensive guard against accidental self-referential serialization loops.
             continue
+
+        # The same question is referenced in both graphs. A fixed alias in the parent
+        # can distinguish owners that are tied in the selected child's own graph.
+        if any(
+            _has_ambiguous_declared_owner(
+                state._starting_agent, state._current_agent, interruptions
+            )
+            for state in (parent_state, nested_state)
+        ):
+            raise _UnresolvedComponentOwner(_AMBIGUOUS_DECLARED_APPROVAL)
 
         try:
             entry["agent_run_state"] = nested_state.to_json(
@@ -5159,6 +5184,25 @@ async def _build_run_state_from_json(
     ):
         raise validation_error_factory(_AMBIGUOUS_HANDOFF_DESTINATION, UserError)
 
+    # Check the owner before context restoration or tool discovery. An accepted
+    # response can have pending calls before any approval items have been issued.
+    interruptions: list[ToolApprovalItem] = []
+    if current_step_data and current_step_data.get("type") == "next_step_interruption":
+        interruptions_data = current_step_data.get("data", {}).get(
+            "interruptions", current_step_data.get("interruptions", [])
+        )
+        for item_data in interruptions_data:
+            approval_item = _deserialize_tool_approval_item(
+                item_data,
+                agent_map=agent_map,
+                agent_identity_map=agent_identity_map,
+                validation_error_factory=validation_error_factory,
+            )
+            if approval_item is not None:
+                interruptions.append(approval_item)
+        if _has_ambiguous_declared_owner(initial_agent, current_agent, interruptions):
+            raise validation_error_factory(_AMBIGUOUS_DECLARED_APPROVAL, UserError)
+
     context_data = state_json["context"]
     usage = deserialize_usage(context_data.get("usage", {}))
 
@@ -5561,24 +5605,10 @@ async def _build_run_state_from_json(
             renewal_input_id=current_step_data.get("renewal_input_id"),
         )
     elif current_step_data and current_step_data.get("type") == "next_step_interruption":
-        interruptions: list[ToolApprovalItem] = []
-        interruptions_data = current_step_data.get("data", {}).get(
-            "interruptions", current_step_data.get("interruptions", [])
-        )
-        for item_data in interruptions_data:
-            approval_item = _deserialize_tool_approval_item(
-                item_data,
-                agent_map=agent_map,
-                agent_identity_map=agent_identity_map,
-                validation_error_factory=validation_error_factory,
-            )
-            if approval_item is not None:
-                interruptions.append(approval_item)
-
         from .run_internal.run_steps import NextStepInterruption
 
         state._current_step = NextStepInterruption(
-            interruptions=[item for item in interruptions if isinstance(item, ToolApprovalItem)],
+            interruptions=interruptions,
             response_accepted=bool(
                 current_step_data.get("data", {}).get("response_accepted", False)
             ),
@@ -6641,6 +6671,7 @@ def _clone_original_input(original_input: str | list[Any]) -> str | list[Any]:
 _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         _AMBIGUOUS_HANDOFF_DESTINATION,
+        _AMBIGUOUS_DECLARED_APPROVAL,
         _AMBIGUOUS_MCP_REJECTION,
         "Invalid skill catalog schema version.",
         "RunState cannot distinguish routes to skill owners. Use unique agent names.",

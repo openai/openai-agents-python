@@ -12,9 +12,11 @@ from typing import Any, Generic, cast
 from .._run_state_agent_identity import (
     _allocate_unique_agent_identity,
     _build_agent_identity_keys_by_id,
+    _get_ambiguous_agent_ids,
+    _iter_agents_with_origin,
 )
 from ..agent import Agent
-from ..exceptions import _raise_data_redacted_error
+from ..exceptions import UserError, _raise_data_redacted_error
 from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
 from ..run_context import TContext
 from ..run_internal.run_cancellation import (
@@ -172,6 +174,19 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             if sandbox_config is not None
             else {}
         )
+        if sandbox_config is not None and sandbox_config.session is None:
+            # Agent tools manage their own sessions. Only handoffs share this workspace map.
+            ambiguous = _get_ambiguous_agent_ids(resume_identity_root, declared_only=True)
+            if ambiguous and any(
+                id(agent) in ambiguous and isinstance(agent, SandboxAgent)
+                for agent, _ in _iter_agents_with_origin(
+                    resume_identity_root, include_agent_tools=False
+                )
+            ):
+                raise UserError(
+                    "Cannot assign workspaces to indistinguishable declared handoff destinations. "
+                    "Use unique agent names before starting a sandbox run."
+                )
         self._resources_by_agent: dict[int, _SandboxSessionResources] = {}
         self._current_agent_id: int | None = None
         self._acquired_agents: dict[int, SandboxAgent[TContext]] = {}

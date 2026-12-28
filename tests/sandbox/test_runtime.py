@@ -28,6 +28,7 @@ from agents import (
     AgentHooks,
     ComputerProvider,
     ComputerTool,
+    Handoff,
     LocalShellTool,
     RunHooks,
     Runner,
@@ -4320,6 +4321,46 @@ async def test_runner_serializes_unique_sandbox_resume_keys_for_duplicate_agent_
     )
 
 
+def _declared_worker_route(first: Agent[Any], second: Agent[Any]) -> Handoff[Any, Agent[Any]]:
+    async def choose(_ctx: RunContextWrapper[Any], _args: str) -> Agent[Any]:
+        return second
+
+    return Handoff(
+        tool_name="route",
+        tool_description="Choose a worker.",
+        input_json_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        on_invoke_handoff=choose,
+        agent_name=second.name,
+        target_agents=[first, second],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_rejects_ambiguous_declared_workspaces_before_session_start(streamed: bool) -> None:
+    # The fake client records provider operations before a session becomes available.
+    client = _FakeClient(_FakeSession(Manifest()))
+    first = SandboxAgent(name="Worker", capabilities=[], model=ScriptedModel())
+    second = SandboxAgent(
+        name="Worker", capabilities=[], model=ScriptedModel([[get_final_output_message("done")]])
+    )
+
+    route = _declared_worker_route(first, second)
+    model = ScriptedModel([[get_function_tool_call("route", "{}", call_id="route")]])
+    root = Agent(name="Desk", handoffs=[route], model=model)
+    config = _sandbox_run_config(client)
+    with pytest.raises(UserError, match="indistinguishable declared handoff"):
+        if streamed:
+            result = Runner.run_streamed(root, "go", run_config=config)
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(root, "go", run_config=config)
+    assert not model.calls
+    assert client.create_kwargs is None
+    assert client.resume_state is None
+
+
 def test_duplicate_name_sandbox_identity_map_uses_capability_and_manifest_config() -> None:
     """Duplicate-name sandbox identities should stay stable when only sandbox config differs."""
 
@@ -5660,7 +5701,10 @@ async def test_session_manager_uses_run_state_starting_agent_for_duplicate_resum
 
 
 @pytest.mark.asyncio
-async def test_session_manager_restores_duplicate_name_sessions_when_only_sandbox_config_differs():
+@pytest.mark.parametrize("declared", [False, True])
+async def test_session_manager_restores_duplicate_name_sessions_when_only_sandbox_config_differs(
+    declared: bool,
+) -> None:
     client = _FakeClient(_FakeSession(Manifest()))
 
     def _make_agent(readme: bytes, capability_text: str) -> SandboxAgent[None]:
@@ -5674,7 +5718,10 @@ async def test_session_manager_restores_duplicate_name_sessions_when_only_sandbo
 
     first = _make_agent(b"first", "First capability.")
     second = _make_agent(b"second", "Second capability.")
-    root = Agent(name="triage", handoffs=[second, first])
+    root: Agent[Any] = Agent(
+        name="triage",
+        handoffs=[_declared_worker_route(second, first)] if declared else [second, first],
+    )
     first.handoffs = [root]
     second.handoffs = [root]
 
@@ -5707,7 +5754,12 @@ async def test_session_manager_restores_duplicate_name_sessions_when_only_sandbo
 
     restored_first = _make_agent(b"first", "First capability.")
     restored_second = _make_agent(b"second", "Second capability.")
-    restored_root = Agent(name="triage", handoffs=[restored_first, restored_second])
+    restored_root: Agent[Any] = Agent(
+        name="triage",
+        handoffs=[_declared_worker_route(restored_first, restored_second)]
+        if declared
+        else [restored_first, restored_second],
+    )
     restored_first.handoffs = [restored_root]
     restored_second.handoffs = [restored_root]
 

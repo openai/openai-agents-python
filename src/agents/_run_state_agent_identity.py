@@ -32,23 +32,38 @@ from .tool import (
 
 
 def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
-    """Yield agents reachable from the starting agent in breadth-first order."""
+    """Visit the original graph before destinations added by custom declarations."""
+    for agent, _ in _iter_agents_with_origin(initial_agent):
+        yield agent
+
+
+def _iter_agents_with_origin(
+    initial_agent: Agent[Any], *, include_agent_tools: bool = True
+) -> Iterator[tuple[Agent[Any], bool]]:
     queue: deque[Agent[Any]] = deque([initial_agent])
+    declared: deque[Agent[Any]] = deque()
+    declared_only = False
     seen_agent_ids: set[int] = set()
 
-    while queue:
+    while queue or declared:
+        if not queue:
+            # Finish all fixed handoffs and agent tools before visiting additional targets.
+            queue, declared = declared, queue
+            declared_only = True
         current = queue.popleft()
         current_id = id(current)
         if current_id in seen_agent_ids:
             continue
         seen_agent_ids.add(current_id)
-        yield current
+        yield current, declared_only
 
-        queue.extend(target for _, target in _agent_links(current))
+        for link, target, is_declared in _agent_links(current):
+            if include_agent_tools or not isinstance(link, FunctionTool):
+                (declared if is_declared else queue).append(target)
 
 
-def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
-    """Use the same targets for traversal and checkpoint ownership checks."""
+def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any], bool]]:
+    """Yield each link, its target, and whether it comes from target_agents."""
     for handoff_item in current.handoffs:
         handoff_agent: Any | None = None
         handoff_agent_name: str | None = None
@@ -56,7 +71,7 @@ def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
         if isinstance(handoff_item, Handoff):
             # Custom callbacks can select a target only known at invocation time.
             for target in handoff_item.target_agents:
-                yield handoff_item, target
+                yield handoff_item, target, True
             # Some custom/mocked Handoff subclasses bypass dataclass initialization.
             # Prefer agent_name, then legacy name fallback used in tests.
             candidate_name = getattr(handoff_item, "agent_name", None) or getattr(
@@ -102,7 +117,7 @@ def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
             handoff_agent_name = candidate_name if isinstance(candidate_name, str) else None
 
         if handoff_agent is not None and handoff_agent_name:
-            yield handoff_item, cast(Agent[Any], handoff_agent)
+            yield handoff_item, cast(Agent[Any], handoff_agent), False
 
     # Include agent-as-tool instances so nested approvals can be restored.
     tools = getattr(current, "tools", None)
@@ -113,7 +128,7 @@ def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
             tool_agent = getattr(tool, "_agent_instance", None)
             tool_agent_name = getattr(tool_agent, "name", None)
             if tool_agent is not None and tool_agent_name:
-                yield tool, tool_agent
+                yield tool, tool_agent, False
 
 
 def _skill_owner_routes(
@@ -124,7 +139,7 @@ def _skill_owner_routes(
     parents: dict[str, set[str]] = {}
     outgoing: dict[str, dict[tuple[str, ...], set[str]]] = {}
     for key, agent in agents.items():
-        for link, target in _agent_links(agent):
+        for link, target, _ in _agent_links(agent):
             child = keys[id(target)]
             if isinstance(link, FunctionTool):
                 lookup = get_function_tool_lookup_key_for_tool(link)
@@ -513,34 +528,32 @@ def _agent_identity_signature(agent: Agent[Any]) -> str:
     return _stable_identity_text(signature)
 
 
-def _agent_identity_sort_key(
-    agent: Agent[Any],
-    *,
-    root_agent: Agent[Any],
-    original_index: int,
-) -> tuple[int, str, int]:
-    return (
-        0 if agent is root_agent else 1,
-        _agent_identity_signature(agent),
-        original_index,
-    )
+def _agent_identity_groups(initial_agent: Agent[Any]) -> dict[tuple[bool, str], list[Agent[Any]]]:
+    groups: dict[tuple[bool, str], list[Agent[Any]]] = {}
+    for agent, declared_only in _iter_agents_with_origin(initial_agent):
+        groups.setdefault((declared_only, agent.name), []).append(agent)
+    return groups
 
 
-def _iter_agents_with_duplicate_names(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
+def _iter_agents_with_duplicate_names(
+    initial_agent: Agent[Any], *, declared_only: bool = False
+) -> Iterator[Agent[Any]]:
     # Unique names never need a signature, which may include non-copyable model state.
-    agents = list(_iter_agent_graph(initial_agent))
+    agents = [
+        agent
+        for agent, additional in _iter_agents_with_origin(initial_agent)
+        if additional or not declared_only
+    ]
     counts = Counter(agent.name for agent in agents)
     return (agent for agent in agents if counts[agent.name] > 1)
 
 
-def _get_ambiguous_agent_ids(initial_agent: Agent[Any]) -> set[int]:
-    """Find owners distinguishable only by graph traversal order."""
-    groups: dict[tuple[str, int, str], list[int]] = {}
-    for agent in _iter_agents_with_duplicate_names(initial_agent):
-        priority, signature, _ = _agent_identity_sort_key(
-            agent, root_agent=initial_agent, original_index=0
-        )
-        groups.setdefault((agent.name, priority, signature), []).append(id(agent))
+def _get_ambiguous_agent_ids(initial_agent: Agent[Any], *, declared_only: bool = False) -> set[int]:
+    """Check declared ordinals separately from the graph-wide hook and decision checks."""
+    groups: dict[tuple[str, str], list[int]] = {}
+    for agent in _iter_agents_with_duplicate_names(initial_agent, declared_only=declared_only):
+        if agent is not initial_agent:
+            groups.setdefault((agent.name, _agent_identity_signature(agent)), []).append(id(agent))
     return {agent_id for group in groups.values() if len(group) > 1 for agent_id in group}
 
 
@@ -604,39 +617,25 @@ def _has_ambiguous_agent_owners(initial_agent: Agent[Any]) -> bool:
 
 def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]]:
     """Build a stable identity map that preserves duplicate agent names."""
-    ordered_agents = list(_iter_agent_graph(initial_agent))
-    original_indices = {id(agent): index for index, agent in enumerate(ordered_agents)}
-    literal_names = {agent.name for agent in ordered_agents}
-    agents_by_name: dict[str, list[Agent[Any]]] = {}
-    for agent in ordered_agents:
-        agents_by_name.setdefault(agent.name, []).append(agent)
-
+    groups = _agent_identity_groups(initial_agent)
     agent_identity_map: dict[str, Agent[Any]] = {}
-    used_identities: set[str] = set()
-
-    for agent_name, group in agents_by_name.items():
+    for (additional, name), group in groups.items():
+        # Stable sorting preserves the original traversal order for ties. Unique names
+        # need no signature, which may include non-copyable model state.
         if len(group) > 1:
             group.sort(
-                key=lambda candidate: _agent_identity_sort_key(
-                    candidate,
-                    root_agent=initial_agent,
-                    original_index=original_indices[id(candidate)],
-                ),
+                key=lambda agent: (agent is not initial_agent, _agent_identity_signature(agent))
             )
 
-        base_agent = group[0]
-        used_identities.add(agent_name)
-        agent_identity_map[agent_name] = base_agent
-
+        candidate = name
         next_index = 2
-        for duplicate_agent in group[1:]:
-            candidate = f"{agent_name}#{next_index}"
-            while candidate in used_identities or candidate in literal_names:
+        for agent in group:
+            while candidate in agent_identity_map or (
+                candidate != name and (additional, candidate) in groups
+            ):
+                candidate = f"{name}#{next_index}"
                 next_index += 1
-                candidate = f"{agent_name}#{next_index}"
-            used_identities.add(candidate)
-            agent_identity_map[candidate] = duplicate_agent
-            next_index += 1
+            agent_identity_map[candidate] = agent
 
     return agent_identity_map
 
