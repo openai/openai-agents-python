@@ -98,7 +98,7 @@ class TaskSpanData(SpanData):
 class TurnSpanData(SpanData):
     """Represents one agent loop turn."""
 
-    __slots__ = ("turn", "agent_name", "usage", "metadata")
+    __slots__ = ("turn", "agent_name", "usage", "metadata", "skills")
 
     def __init__(
         self,
@@ -111,6 +111,8 @@ class TurnSpanData(SpanData):
         self.agent_name = agent_name
         self.usage = usage
         self.metadata = metadata
+        self.skills: dict[str, list[str | None]] | None = None
+        """Procedure names grouped by delivery route. Redacted names appear as None."""
 
     @property
     def type(self) -> str:
@@ -124,6 +126,8 @@ class TurnSpanData(SpanData):
         }
         if self.usage is not None:
             data["usage"] = self.usage
+        if self.skills:
+            data["skills"] = self.skills
 
         return {
             "type": "custom",

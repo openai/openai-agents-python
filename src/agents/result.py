@@ -50,6 +50,7 @@ from .run_internal.run_steps import (
     ProcessedResponse,
     QueueCompleteSentinel,
 )
+from .run_internal.script_sessions import ScriptSessions
 from .run_state import RunState, _PendingSessionWrite, _validate_nested_checkpoint
 from .stream_events import RawResponsesStreamEvent, StreamEvent
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
@@ -860,6 +861,7 @@ class RunResultStreaming(RunResultBase):
 
     def __post_init__(self, _run_impl_task: asyncio.Task[Any] | None) -> None:
         # Keep transient run state and diagnostics outside the public dataclass shape.
+        self._script_sessions = ScriptSessions()
         self._computer_run: _ComputerRun | None = None
         self._stream_work: _StreamResponse | None = None
         self._run_loop_failure: tuple[BaseException, _FailureStage] | None = None
@@ -1438,10 +1440,14 @@ class RunResultStreaming(RunResultBase):
         await self._run_sandbox_cleanup()
 
     async def _finish_stream_cleanup(self, *, cancelled: bool) -> None:
-        if (work := self._settling) is not None:
-            await work.finish(self, self._release_stream_resources, cancelled=cancelled)
-        elif not cancelled:
-            await self._release_stream_resources()
+        try:
+            if (work := self._settling) is not None:
+                await work.finish(self, self._release_stream_resources, cancelled=cancelled)
+            elif not cancelled:
+                await self._release_stream_resources()
+        finally:
+            # A cancelled reader may exit before the background run and close its script client.
+            await self._script_sessions.close()
 
     async def _settle_for_input_queue(self) -> None:
         """Keep queue ownership through cleanup even if the reader stopped waiting."""

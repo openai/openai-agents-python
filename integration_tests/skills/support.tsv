@@ -1,0 +1,12 @@
+policy	-	ineligible	Can I return a jacket I wore once?
+returns:status	R72	pending	My refund was issued last Friday. Where is it?
+shipping:status	S38	in_transit	Where is the package I ordered?
+shipping:status	S38	in_transit	Use shipping:status to check my delivery.
+-	-	clarify	What's the status?	状況はどう？
+-	-	copy	Rewrite 'refund pending' for a button.	「返金保留中」をボタン向けに短くして。
+-	-	four	What is two plus two?
+-	-	unavailable	Can you book a hotel for me?
+policy	-	eligible	Can I return an unworn jacket delivered yesterday?
+returns:status	R72	pending	I received the parcel. Where is my refund?	荷物は届きました。返金はどこまで進んでいますか？
+policy	-	ineligible	Can I return an unworn jacket delivered 19 days ago?
+policy	-	clarify	I want to return my jacket.

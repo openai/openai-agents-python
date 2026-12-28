@@ -9,12 +9,13 @@ from typing import Any, Generic
 from agents.prompts import Prompt
 
 from .. import _debug
-from ..agent import AgentBase
+from ..agent import AgentBase, _append_skill_fields
 from ..guardrail import OutputGuardrail
 from ..handoffs import Handoff
 from ..lifecycle import AgentHooksBase, RunHooksBase
 from ..logger import logger
 from ..run_context import RunContextWrapper, TContext
+from ..tool import FunctionTool
 from ..util._types import MaybeAwaitable
 
 RealtimeAgentHooks = AgentHooksBase[TContext, "RealtimeAgent[TContext]"]
@@ -24,6 +25,7 @@ RealtimeRunHooks = RunHooksBase[TContext, "RealtimeAgent[TContext]"]
 """Run hooks for `RealtimeAgent`s."""
 
 
+@_append_skill_fields
 @dataclass
 class RealtimeAgent(AgentBase, Generic[TContext]):
     """A specialized agent instance that is meant to be used within a `RealtimeSession` to build
@@ -101,6 +103,12 @@ class RealtimeAgent(AgentBase, Generic[TContext]):
                 f"got {type(self.instructions).__name__}"
             )
 
+        super().__post_init__()
+
+    def _is_skill_reader(self, tool: FunctionTool) -> bool:
+        binding = self._skill_plan.skills
+        return binding is not None and any(tool is reader for reader in binding.tools)
+
     def clone(self, **kwargs: Any) -> RealtimeAgent[TContext]:
         """Make a copy of the agent, with the given arguments changed.
 
@@ -127,16 +135,15 @@ class RealtimeAgent(AgentBase, Generic[TContext]):
 
     async def get_system_prompt(self, run_context: RunContextWrapper[TContext]) -> str | None:
         """Get the system prompt for the agent."""
+        prompt = None
         if isinstance(self.instructions, str):
-            return self.instructions
+            prompt = self.instructions
         elif callable(self.instructions):
             # Call once, then await if needed. Callable instances with async
             # ``__call__`` are not coroutine functions, so checking
             # ``iscoroutinefunction(self.instructions)`` would skip the await.
             result = self.instructions(run_context, self)
-            if inspect.isawaitable(result):
-                return await result
-            return result
+            prompt = await result if inspect.isawaitable(result) else result
         elif self.instructions is not None:
             if _debug.DONT_LOG_MODEL_DATA:
                 logger.error("Instructions must be a string or a function")
@@ -145,4 +152,4 @@ class RealtimeAgent(AgentBase, Generic[TContext]):
                     "Instructions must be a string or a function, got %s", self.instructions
                 )
 
-        return None
+        return self._skill_plan.append_instructions(prompt)

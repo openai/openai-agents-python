@@ -96,6 +96,7 @@ from .models.openai_responses import (
     OpenAIResponsesWebSocketOptions,
     OpenAIResponsesWSModel,
 )
+from .plugins import Plugin
 from .prompts import DynamicPromptFunction, GenerateDynamicPromptData, Prompt
 from .repl import run_demo_loop
 from .responses_websocket_session import ResponsesWebSocketSession, responses_websocket_session
@@ -136,6 +137,7 @@ from .run_error_handlers import (
     RunErrorHandlers,
 )
 from .run_state import RunState
+from .skills import Skill
 from .stream_events import (
     AgentUpdatedStreamEvent,
     RawResponsesStreamEvent,
@@ -376,6 +378,8 @@ __all__ = [
     "Agent",
     "AgentBase",
     "AgentToolStreamEvent",
+    "Plugin",
+    "Skill",
     "StopAtTools",
     "ToolsToFinalOutputFunction",
     "ToolsToFinalOutputResult",
