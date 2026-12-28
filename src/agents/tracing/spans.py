@@ -8,7 +8,7 @@ from typing_extensions import TypedDict
 
 from ..logger import logger
 from . import util
-from .processor_interface import TracingProcessor
+from .processor_interface import TracingProcessor, _notify_exception
 from .scope import Scope
 from .span_data import SpanData
 
@@ -26,6 +26,20 @@ class SpanError(TypedDict):
 
     message: str
     data: dict[str, Any] | None
+
+
+def _report_span_exception(
+    span: Span[Any] | None, exception_type: type[BaseException] | None
+) -> None:
+    """Report the failure before the span ends, whether the runner or a context manager owns it."""
+    if (
+        exception_type is not None
+        and not issubclass(exception_type, GeneratorExit)
+        and isinstance(span, SpanImpl)
+        and span.started_at is not None
+        and span.ended_at is None
+    ):
+        _notify_exception(span._processor, "on_span_exception", span, exception_type)
 
 
 def _finish_on_generator_exit(span: Span[Any]) -> None:
@@ -368,7 +382,10 @@ class SpanImpl(Span[TSpanData]):
         if exc_type is GeneratorExit:
             _finish_on_generator_exit(self)
         else:
-            self.finish(reset_current=True)
+            try:
+                _report_span_exception(self, exc_type)
+            finally:
+                self.finish(reset_current=True)
 
     def set_error(self, error: SpanError) -> None:
         self._error = error

@@ -1,5 +1,9 @@
 import abc
+import asyncio
+from contextlib import suppress
 from typing import TYPE_CHECKING, Any
+
+from ..logger import logger
 
 if TYPE_CHECKING:
     from ..usage import Usage
@@ -147,6 +151,30 @@ class TracingProcessor(abc.ABC):
         """
         return None
 
+    def on_span_exception(self, span: "Span[Any]", exception_type: type[BaseException]) -> None:
+        """Receive the exception type before the SDK ends a failed span.
+
+        Override this method to record failures, including cancellation. An exception
+        handled inside the span, such as a tool error converted to output, does not
+        end the span. Check `span.error` for those errors.
+
+        The SDK passes the type that reached the span boundary, even when tracing
+        excludes sensitive data. If the SDK already replaced a sensitive error, this
+        is the replacement's type. The SDK never passes the exception object to this
+        callback or adds the type to the span export.
+        """
+        return None
+
+    def on_trace_exception(self, trace: "Trace", exception_type: type[BaseException]) -> None:
+        """Receive the exception type before the SDK ends a failed trace.
+
+        Override this method for `with trace(...)` blocks and runner-created traces.
+        For streamed runs, this includes errors the runner stores for the reader.
+        If the caller owns the trace, only an error escaping its block counts.
+        The same privacy rules apply as for `on_span_exception`.
+        """
+        return None
+
     @abc.abstractmethod
     def on_span_end(self, span: "Span[Any]") -> None:
         """Called when a span completes execution.
@@ -195,3 +223,19 @@ class TracingExporter(abc.ABC):
             items: The items to export.
         """
         pass
+
+
+def _notify_exception(
+    processor: TracingProcessor, method: str, target: Any, exception_type: type[BaseException]
+) -> None:
+    """Notify only processors that override the optional callback."""
+    try:
+        cls = type(processor)
+        if issubclass(cls, TracingProcessor) and getattr(cls, method) is not getattr(
+            TracingProcessor, method
+        ):
+            getattr(processor, method)(target, exception_type)
+    except (Exception, asyncio.CancelledError):
+        # A cancelled export must not replace the failure or interrupt cleanup.
+        with suppress(Exception, asyncio.CancelledError):
+            logger.error("Error in trace processor during %s", method)

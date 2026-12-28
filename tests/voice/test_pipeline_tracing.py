@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import nullcontext
 from contextvars import ContextVar, Token
 from types import SimpleNamespace
@@ -27,8 +27,10 @@ from agents.voice import (
     TTSModelSettings,
     VoicePipeline,
     VoicePipelineConfig,
+    VoiceStreamEvent,
     VoiceWorkflowBase,
 )
+from agents.voice.exceptions import STTWebsocketConnectionError
 from agents.voice.models.openai_model_provider import OpenAIVoiceModelProvider
 from agents.voice.models.openai_stt import OpenAISTTModel
 from agents.voice.models.openai_tts import OpenAITTSModel
@@ -217,8 +219,13 @@ async def _record_failed_speech(
     fail_observer: bool = False,
 ) -> list[str]:
     ended: list[str] = []
+    group_errors: list[type[BaseException]] = []
 
     class Recorder(SpanProcessorForTests):
+        def on_span_exception(self, span: Span[Any], exception_type: type[BaseException]) -> None:
+            if span.span_data.type == "speech_group":
+                group_errors.append(exception_type)
+
         def on_span_end(self, span: Span[Any]) -> None:
             ended.append(span.span_data.type)
             if fail_observer and span.span_data.type == "speech_group":
@@ -236,6 +243,7 @@ async def _record_failed_speech(
             async for _ in result.stream():
                 pass
         assert caught.value is failure
+        assert group_errors == [type(failure)]
         return ended
     finally:
         provider.remove_processor(recorder)
@@ -528,3 +536,205 @@ async def test_disabled_voice_pipeline_uses_configured_provider(
         assert all(value not in json.dumps(payload) for value in (_TRANSCRIPT, _TEXT, _ENCODED))
     finally:
         set_trace_provider(original_provider)
+
+
+@pytest.fixture
+def failed_voice_spans() -> Iterator[list[tuple[str, type[BaseException]]]]:
+    failures: list[tuple[str, type[BaseException]]] = []
+
+    class Recorder(SpanProcessorForTests):
+        def on_span_exception(self, span: Span[Any], exception_type: type[BaseException]) -> None:
+            failures.append((span.span_id, exception_type))
+
+    provider = get_trace_provider()
+    recorder = Recorder()
+    provider.register_processor(recorder)
+    try:
+        yield failures
+    finally:
+        provider.remove_processor(recorder)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [LookupError("workflow failed"), asyncio.CancelledError()])
+async def test_interrupted_speech_group_reports_the_workflow_error(
+    failed_voice_spans: list[tuple[str, type[BaseException]]], error: BaseException
+) -> None:
+    # Keep the fragment buffered so the failure occurs inside an open speech group.
+    class Workflow(ScriptedVoiceWorkflow):
+        async def run(self, transcription: str) -> AsyncIterator[str]:
+            yield _TEXT
+            raise error
+
+    pipeline = VoicePipeline(
+        workflow=Workflow(),
+        stt_model=ScriptedSTTModel(_TRANSCRIPT),
+        tts_model=ScriptedTTSModel(),
+        config=VoicePipelineConfig(
+            tts_settings=TTSModelSettings(text_splitter=lambda text: ("", text)),
+            trace_include_sensitive_data=False,
+        ),
+    )
+    result = await pipeline.run(AudioInput(_PCM.copy()))
+    with pytest.raises(type(error)):
+        async for _ in result.stream():
+            pass
+    [group] = [s for s in fetch_ordered_spans() if s.span_data.type == "speech_group"]
+    assert failed_voice_spans == [(group.span_id, type(error))]
+    assert _TEXT not in repr(group.export())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_on_end", [False, True])
+async def test_speech_group_keeps_the_failure_that_triggered_sibling_cleanup(
+    failed_voice_spans: list[tuple[str, type[BaseException]]], close_on_end: bool
+) -> None:
+    started = asyncio.Event()
+    failure = LookupError("synthesis failed")
+
+    class Synthesis(ScriptedTTSModel):
+        async def run(self, text: str, settings: TTSModelSettings) -> AsyncIterator[bytes]:
+            if text == "first":
+                await asyncio.wait_for(started.wait(), timeout=2)
+                raise failure
+            started.set()
+            await asyncio.Event().wait()
+            yield _PCM.tobytes()
+
+    pipeline = VoicePipeline(
+        workflow=ScriptedVoiceWorkflow([["first", "second"]]),
+        stt_model=ScriptedSTTModel(_TRANSCRIPT),
+        tts_model=Synthesis(),
+        config=VoicePipelineConfig(tts_settings=TTSModelSettings(text_splitter=lambda s: (s, ""))),
+    )
+    result = await pipeline.run(AudioInput(_PCM.copy()))
+    stream = cast(AsyncGenerator[VoiceStreamEvent, None], result.stream())
+    events: list[str] = []
+    with pytest.raises(LookupError) as caught:
+        async for event in stream:
+            assert event.type == "voice_stream_event_lifecycle"
+            events.append(event.event)
+            if close_on_end and event.event == "session_ended":
+                await stream.aclose()
+    assert caught.value is failure
+    assert events == ["turn_started", "session_ended"]
+    group, first, sibling = fetch_ordered_spans()
+    assert failed_voice_spans == [
+        (first.span_id, LookupError),
+        (sibling.span_id, asyncio.CancelledError),
+        (group.span_id, LookupError),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_segment_reports_its_group_at_turn_end(
+    failed_voice_spans: list[tuple[str, type[BaseException]]],
+) -> None:
+    class Interrupted(asyncio.CancelledError):
+        pass
+
+    class Synthesis(ScriptedTTSModel):
+        async def run(self, text: str, settings: TTSModelSettings) -> AsyncIterator[bytes]:
+            if text.startswith("First"):
+                raise Interrupted("synthesis cancelled")
+            yield _PCM.tobytes()
+
+    # The default splitter starts two segments. The second still delivers its audio and turn end.
+    pipeline = VoicePipeline(
+        workflow=ScriptedVoiceWorkflow(["First sentence long enough to speak. Second sentence."]),
+        stt_model=ScriptedSTTModel(_TRANSCRIPT),
+        tts_model=Synthesis(),
+    )
+    result = await pipeline.run(AudioInput(_PCM.copy()))
+    events: list[str] = []
+    with pytest.raises(asyncio.CancelledError):
+        async for event in result.stream():
+            events.append(getattr(event, "event", "audio"))
+    assert events == ["turn_started", "audio", "turn_ended", "session_ended"]
+    group, first, second = fetch_ordered_spans()
+    assert group.span_data.type == "speech_group"
+    assert first.parent_id == second.parent_id == group.span_id
+    assert failed_voice_spans == [(first.span_id, Interrupted), (group.span_id, Interrupted)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome,expected",
+    [
+        ("close", None),
+        ("cancel", asyncio.CancelledError),
+        ("fail", STTWebsocketConnectionError),
+        ("fail_during_close", STTWebsocketConnectionError),
+        ("malformed_during_close", KeyError),
+    ],
+)
+async def test_only_the_open_transcription_can_report_a_failure(
+    speech_client: tuple[Any, ...],
+    failed_voice_spans: list[tuple[str, type[BaseException]]],
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
+    expected: type[BaseException] | None,
+) -> None:
+    # Keep the socket open after one completed transcript to exercise the next span.
+    client, _, _, websocket = speech_client
+
+    async def send(message: str) -> None:
+        if json.loads(message)["type"] == "session.update":
+            websocket.queue.put_nowait({"type": "session.updated"})
+        else:
+            websocket.queue.put_nowait(
+                {
+                    "type": "conversation.item.input_audio_transcription.completed",
+                    "transcript": _TRANSCRIPT,
+                }
+            )
+
+    monkeypatch.setattr(websocket, "send", send)
+    audio = StreamedAudioInput()
+    await audio.add_audio(_PCM.copy())
+    session = await OpenAISTTModel("gpt-4o-transcribe", client).create_session(
+        audio, STTModelSettings(), False, False
+    )
+    with trace("transcription"):
+        turns = session.transcribe_turns()
+        try:
+            assert await asyncio.wait_for(anext(turns), timeout=2) == _TRANSCRIPT
+            if expected is not None and outcome != "cancel":
+                read = asyncio.ensure_future(anext(turns))
+                websocket.queue.put_nowait(
+                    {"type": "input_audio_buffer.committed"}
+                    if outcome == "malformed_during_close"
+                    else {"type": "conversation.item.input_audio_transcription.failed"}
+                )
+                if outcome.endswith("_during_close"):
+                    # Hold the socket open until the reader processes the queued failure.
+                    reader_closing = asyncio.Event()
+
+                    async def close() -> None:
+                        if websocket.closed:
+                            reader_closing.set()
+                        else:
+                            websocket.closed = True
+                            await asyncio.wait_for(reader_closing.wait(), timeout=2)
+
+                    monkeypatch.setattr(websocket, "close", close)
+                    await session.close()
+                with pytest.raises(expected):
+                    await asyncio.wait_for(read, timeout=2)
+            elif outcome == "cancel":
+                read = asyncio.ensure_future(anext(turns))
+                await asyncio.sleep(0)
+                read.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await read
+            else:
+                await cast(AsyncGenerator[str, None], turns).aclose()
+        finally:
+            await session.close()
+
+    first, second = [s for s in fetch_ordered_spans() if s.span_data.type == "transcription"]
+    assert first.ended_at is not None and second.ended_at is not None
+    if expected is None:
+        assert failed_voice_spans == []
+    else:
+        assert failed_voice_spans == [(second.span_id, expected)]

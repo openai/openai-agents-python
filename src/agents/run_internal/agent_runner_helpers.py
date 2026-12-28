@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from typing import Any, cast
 from weakref import WeakValueDictionary
 
@@ -21,14 +23,16 @@ from ..items import ModelResponse, RunItem, TResponseInputItem
 from ..memory import Session
 from ..models.openai_agent_registration import add_openai_harness_id_to_metadata
 from ..models.openai_chatcompletions import OpenAIChatCompletionsModel
-from ..result import RunResult
+from ..result import RunResult, RunResultStreaming
 from ..run_config import ReasoningItemIdPolicy, RunConfig
 from ..run_context import RunContextWrapper, TContext
 from ..run_state import RunState
 from ..tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from ..tracing import Span
 from ..tracing.config import TracingConfig
-from ..tracing.traces import TraceState
+from ..tracing.provider import _reset_runner_agent_span
+from ..tracing.spans import _report_span_exception
+from ..tracing.traces import TraceState, _report_trace_exception
 from ..usage import (
     Usage,
     _cache_write_tokens,
@@ -185,6 +189,57 @@ def attach_usage_to_span(
     metadata = dict(getattr(span.span_data, "metadata", None) or {})
     metadata["usage"] = total_usage_to_span_metadata(usage)
     span.span_data.metadata = metadata
+
+
+# Use __exit__ directly. A generator context manager assigns __traceback__
+# when it re-raises, which can replace a frozen exception with FrozenInstanceError.
+@dataclass(slots=True, repr=False)
+class _UsageSpan:
+    """Finish a task or turn with the error that escaped its entire scope."""
+
+    span: Span[Any] | None
+    context: RunContextWrapper[Any]
+    usage_delta: Callable[[Usage], Usage]
+
+    def __enter__(self) -> None:
+        if self.span is not None:
+            self.span.start(mark_as_current=True)
+
+    def __exit__(self, error_type: type[BaseException] | None, *_: object) -> None:
+        self.finish(error_type)
+
+    def finish(self, error_type: type[BaseException] | None) -> None:
+        if self.span is not None:
+            attach_usage_to_span(self.span, self.usage_delta(self.context.usage))
+            _report_span_exception(self.span, error_type)
+            self.span.finish(reset_current=True)
+
+
+@dataclass(slots=True, repr=False)
+class _RunSpanCleanup:
+    """Keep runner scopes open through cleanup, which may itself be cancelled."""
+
+    agent_span: Span[Any] | None
+    agent_token: contextvars.Token[Any] | None
+    task: _UsageSpan
+    error_type: type[BaseException] | None
+    stream: RunResultStreaming | None = None
+
+    def __enter__(self) -> None:
+        pass
+
+    def __exit__(self, cleanup_error: type[BaseException] | None, *_: object) -> None:
+        _reset_runner_agent_span(self.agent_token)
+        error_type = cleanup_error if cleanup_error is not None else self.error_type
+        if self.stream is not None:
+            error_type = self.stream._stream_failure_type(error_type)
+        if self.agent_span is not None:
+            _report_span_exception(self.agent_span, error_type)
+            self.agent_span.finish(reset_current=True)
+        self.task.finish(error_type)
+        if self.stream is not None and self.stream.trace is not None:
+            _report_trace_exception(self.stream.trace, error_type)
+            self.stream.trace.finish(reset_current=True)
 
 
 def should_cancel_parallel_model_task_on_input_guardrail_trip() -> bool:
