@@ -134,6 +134,7 @@ async def test_sandbox_call_and_cleanup(skill: Skill) -> None:
     assert "Unknown script" in str(model.calls[1].input)
     assert "current" in str(model.calls[2].input)
     entries = client.create.call_args.kwargs["manifest"].entries
+    assert entries["SKILL.md"].content == BODY.encode("utf-8")
     assert entries[HELPER].content == b"fixture"
     assert entries["assets/card.txt"].content == b"card"
     assert OTHER not in entries
@@ -272,24 +273,36 @@ async def test_cancellation_waits_for_sandbox_release(skill: Skill, stage: str) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("entry", ["direct", "nested", "reader", "worker"])
+@pytest.mark.parametrize("entry", ["create", "direct", "nested", "reader", "worker"])
 async def test_runner_waits_for_script_deletion_on_cancel(skill: Skill, entry: str) -> None:
     # The outer Runner normally allows cancelled function tools to drain in the background.
-    # Gate deletion across both the caller loop and the synchronous tool worker.
+    # Gate provider readiness or deletion across the caller loop and synchronous tool worker.
     loop = asyncio.get_running_loop()
-    deleting = asyncio.Event()
+    suspended = asyncio.Event()
     resume: Future[None] = Future()
     deleted = Event()
     worker_done = asyncio.Event()
 
+    async def create(**kwargs: Any) -> Any:
+        if entry == "create":
+            # A provider can allocate the sandbox before waiting for it to become ready.
+            suspended.set()
+            await asyncio.wrap_future(resume)
+        return session
+
     async def delete(session: Any) -> None:
-        loop.call_soon_threadsafe(deleting.set)
-        await asyncio.wrap_future(resume)
+        if entry != "create":
+            loop.call_soon_threadsafe(suspended.set)
+            await asyncio.wrap_future(resume)
         deleted.set()
 
     session = AsyncMock()
     session.exec.return_value = ExecResult(stdout=b"ok", stderr=b"", exit_code=0)
-    client = Mock(backend_id="test", create=AsyncMock(return_value=session), delete=delete)
+    client = Mock(
+        backend_id="test",
+        create=AsyncMock(side_effect=create),
+        delete=AsyncMock(side_effect=delete),
+    )
     scripts = sandbox(client, None)
     call = function_call(
         "run_skill_script",
@@ -342,16 +355,22 @@ async def test_runner_waits_for_script_deletion_on_cancel(skill: Skill, entry: s
             await Runner.run(agent, "run")
 
     task = asyncio.create_task(consume())
-    await asyncio.wait_for(deleting.wait(), timeout=5)
+    await asyncio.wait_for(suspended.wait(), timeout=5)
     task.cancel()
     try:
         done, _ = await asyncio.wait({task}, timeout=0.05)
         assert not done
     finally:
-        resume.set_result(None)
+        if not resume.done():
+            resume.set_result(None)
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, timeout=5)
     assert deleted.is_set()
+    session.aclose.assert_awaited_once()
+    client.delete.assert_awaited_once_with(session)
+    if entry == "create":
+        session.start.assert_not_awaited()
+        session.exec.assert_not_awaited()
     if entry == "worker":
         # Cancellation cannot stop an already running synchronous callback.
         await asyncio.wait_for(worker_done.wait(), timeout=5)

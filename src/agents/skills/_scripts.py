@@ -18,7 +18,7 @@ from .skill import Skill
 
 if TYPE_CHECKING:
     from ..agent_internal.skill_registration import SkillRegistration
-    from ..sandbox.session import BaseSandboxClient
+    from ..sandbox.session import BaseSandboxClient, SandboxSession
     from .script_runtime import ScriptRuntime
 
 _Options = TypeVar("_Options")
@@ -35,16 +35,31 @@ def sandbox_runner(
     async def run(
         skill: Skill, path: str, args: list[str], check_access: Callable[[], None]
     ) -> str:
-        manifest = Manifest(entries={name: File(content=data) for name, data in skill._files})
-        session = await client.create(manifest=manifest, options=options)
+        manifest = Manifest(
+            entries={
+                "SKILL.md": File(content=skill.markdown.encode("utf-8")),
+                **{name: File(content=data) for name, data in skill._files},
+            }
+        )
+        session: SandboxSession | None = None
+
+        async def acquire() -> None:
+            nonlocal session
+            check_access()
+            session = await client.create(manifest=manifest, options=options)
 
         async def cleanup() -> None:
+            if session is None:
+                return
             try:
                 await session.aclose()
             finally:
                 await client.delete(session)
 
         try:
+            # A provider can allocate a sandbox before it finishes waiting for readiness.
+            await run_to_completion(acquire())
+            assert session is not None
             check_access()
             await session.start()
             check_access()
