@@ -33,6 +33,7 @@ from agents import (
     RunConfig,
     RunContextWrapper,
     RunHooks,
+    RunInputQueue,
     Runner,
     RunResultStreaming,
     RunState,
@@ -142,6 +143,35 @@ def _run(mode: str, agent: Agent[Any], input: str | RunState[Any], **kwargs: Any
         return await Runner.run(agent, input, **kwargs)
 
     return asyncio.run(go())
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_steer_at_model_start_keeps_the_first_turn(
+    mode: str, processors: tuple[CountingProcessor, SpanProcessorForTests]
+) -> None:
+    updates = RunInputQueue()
+
+    class CorrectOnce(SpanProcessorForTests):
+        corrected = False
+
+        def on_model_call_start(self, span: Span[AgentSpanData]) -> None:
+            if not self.corrected:
+                self.corrected = True
+                updates.steer("correction")
+
+    add_trace_processor(CorrectOnce())
+    model = ScriptedModel([[assistant_message("corrected")]])
+    agent = Agent(name="editor", model=model)
+    result = _run(mode, agent, "draft", run_config=RunConfig(input_queue=updates), max_turns=1)
+
+    assert result.final_output == "corrected"
+    assert len(model.calls) == result.context_wrapper.usage.requests == 1
+    assert model.calls[0].input == [
+        {"role": "user", "content": "draft"},
+        {"role": "user", "content": "correction"},
+    ]
+    assert not updates.pending_input
+    assert not result.to_state().has_remaining_turns
 
 
 async def _cancel_at_model_start(

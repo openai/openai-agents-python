@@ -3188,6 +3188,7 @@ def _prepare_model_attempt(
     protected_input: bool,
     *,
     stream: bool,
+    start_model_call: Callable[[], None],
 ) -> tuple[list[TResponseInputItem], ModelSettings]:
     """Validate the actual request after hooks, including on retries."""
     items = items if isinstance(items, list) else list(items)
@@ -3216,11 +3217,16 @@ def _prepare_model_attempt(
             turn_steering is not None or _requests_deadline(settings, items)
         ):
             defer_model_dispatch(model, partial(on_model_dispatch, True))
+            on_model_dispatch = None
         else:
             # A worker can select an incompatible adapter when resuming a checkpoint.
             if reject := getattr(type(model), "_reject_persistent_reasoning", None):
                 reject(settings, items)
-            on_model_dispatch(False)
+
+    # A start processor can synchronously steer or cancel before dispatch counts the request.
+    start_model_call()
+    if on_model_dispatch is not None:
+        on_model_dispatch(False)
     return items, settings
 
 
@@ -3584,15 +3590,11 @@ async def run_single_turn_streamed(
         if streamed_result._cancel_mode == "immediate":
             raise asyncio.CancelledError
 
-    def dispatch(dispatched: bool) -> None:
-        # A processor can cancel synchronously before the runner charges this turn.
-        start_model_call()
-        if on_model_dispatch is not None:
-            on_model_dispatch(dispatched)
-
     turn_steering = (
         _TurnSteering(
-            get_steer if steer is not None else None, dispatch, remote_consumer=remote_consumer
+            get_steer if steer is not None else None,
+            on_model_dispatch,
+            remote_consumer=remote_consumer,
         )
         if live and (steer is not None or protected_input)
         else None
@@ -3613,15 +3615,14 @@ async def run_single_turn_streamed(
             model,
             filtered.input,
             model_settings,
-            dispatch,
+            on_model_dispatch,
             turn_steering,
             server_conversation_tracker,
             protected_input,
             stream=True,
+            start_model_call=start_model_call,
         )
         updated_effort = _request_effort(items, settings, server_conversation_tracker)
-        # Some adapters defer dispatch until they are ready to send.
-        start_model_call()
         return model.stream_response(
             filtered.instructions,
             items,
@@ -4244,8 +4245,14 @@ async def get_new_response(
 
     model_call_started = False
 
+    def start_model_call() -> None:
+        nonlocal model_call_started
+        if not model_call_started:
+            model_call_started = True
+            _notify_model_call_start()
+
     def get_model_response() -> Awaitable[ModelResponse]:
-        nonlocal model_call_started, updated_effort
+        nonlocal updated_effort
         items, settings = _prepare_model_attempt(
             model,
             filtered.input,
@@ -4255,11 +4262,9 @@ async def get_new_response(
             server_conversation_tracker,
             protected_input,
             stream=False,
+            start_model_call=start_model_call,
         )
         updated_effort = _request_effort(items, settings, server_conversation_tracker)
-        if not model_call_started:
-            model_call_started = True
-            _notify_model_call_start()
         return model.get_response(
             system_instructions=filtered.instructions,
             input=items,
