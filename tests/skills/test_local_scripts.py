@@ -28,10 +28,11 @@ def package(tmp_path: Path) -> Path:
     (tmp_path / "SKILL.md").write_text(BODY)
     (tmp_path / "scripts").mkdir()
     (tmp_path / "assets").mkdir()
-    (tmp_path / "assets/card.txt").write_text("Admit")
+    (tmp_path / "assets/card.txt").write_text("Café ☕", encoding="utf-8")
     (tmp_path / ENTRY).write_text(
         "import os, sys\nfrom pathlib import Path\n"
-        "print(Path('assets/card.txt').read_text(), sys.argv[1:], os.getenv('EXAMPLE_MARKER'))"
+        "card = Path('assets/card.txt').read_text(encoding='utf-8')\n"
+        "print(card, sys.argv[1:], os.getenv('EXAMPLE_MARKER'))"
     )
     (tmp_path / "scripts/status.mjs").write_text("console.log('ok')")
     return tmp_path
@@ -62,7 +63,7 @@ def test_trusted_directory_executes_the_saved_bytes_only_on_request(
     (package / "assets/card.txt").write_text("replacement")
     model = ScriptedModel([[read(skill.name)], [request(skill.name)], [assistant_message("done")]])
     subprocess_loop.run_until_complete(Runner.run(agent.clone(model=model), "Render"))
-    assert "Admit ['two words', '--help'] None" in str(model.calls[-1].input)
+    assert model.calls[-1].input[-1]["output"].strip() == "Café ☕ ['two words', '--help'] None"
 
 
 @pytest.mark.parametrize("stop", ["timeout", "cancel"])

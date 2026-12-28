@@ -40,7 +40,8 @@ def _stage(skill: Skill, root: Path) -> None:
 @script_session()
 async def _run(skill: Skill, path: str, args: list[str], check_access: Callable[[], None]) -> str:
     if path.endswith(".py"):
-        command = [sys.executable, "-E", "-s", "-B"]
+        # Match the UTF-8 decoder even when Windows defaults to a legacy encoding for pipes.
+        command = [sys.executable, "-E", "-s", "-B", "-X", "utf8"]
     else:
         node = shutil.which("node.exe" if sys.platform == "win32" else "node")
         if not node:
