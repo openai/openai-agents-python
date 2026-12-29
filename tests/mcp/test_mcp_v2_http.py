@@ -762,6 +762,7 @@ async def test_v2_streamable_http_oauth_subrequest_5xx_keeps_http_error_mapping(
                 storage=_UnauthenticatedStorage(),
                 client_id="placeholder-client-id",
                 client_secret="placeholder-client-secret",
+                issuer="https://example.test",
             ),
             "httpx_client_factory": factory,
         },

@@ -23,6 +23,7 @@ from agents.extensions.models.litellm_model import (
     LitellmConverter,
 )
 from agents.models.chatcmpl_converter import Converter
+from tests.model_test_helpers import litellm_message_warnings
 
 
 def create_mock_anthropic_response_with_thinking() -> InternalChatCompletionMessage:
@@ -495,6 +496,7 @@ def test_anthropic_thinking_blocks_without_tool_calls():
     ), "Text content should be preserved"
 
 
+@litellm_message_warnings
 def test_litellm_round_trip_preserves_omitted_thinking_block() -> None:
     thinking_blocks = [{"type": "thinking", "thinking": "", "signature": "OmittedSignature"}]
 
@@ -507,6 +509,7 @@ def test_litellm_round_trip_preserves_omitted_thinking_block() -> None:
     assert outbound_messages[0]["content"][:1] == thinking_blocks
 
 
+@litellm_message_warnings
 def test_litellm_round_trip_preserves_complete_thinking_block_sequence() -> None:
     thinking_blocks = [
         {"type": "thinking", "thinking": "", "signature": "OmittedSignature"},

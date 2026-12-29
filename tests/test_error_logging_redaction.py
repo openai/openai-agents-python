@@ -84,6 +84,7 @@ from agents.tracing.provider import SynchronousMultiTracingProcessor
 from agents.tracing.spans import Span
 from agents.tracing.traces import Trace
 
+from .model_test_helpers import litellm_message_warnings
 from .test_responses import get_function_tool_call, get_text_message
 from .utils.simple_session import SimpleListSession
 
@@ -221,7 +222,16 @@ _PAYLOAD_POLICIES = [
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("model_redacted", "tool_redacted"), _PAYLOAD_POLICIES)
-@pytest.mark.parametrize("adapter", ["responses", "chat", "litellm", "any-chat", "any-responses"])
+@pytest.mark.parametrize(
+    "adapter",
+    [
+        "responses",
+        "chat",
+        pytest.param("litellm", marks=litellm_message_warnings),
+        "any-chat",
+        "any-responses",
+    ],
+)
 async def test_provider_payload_logs_follow_both_policies(
     monkeypatch, caplog, adapter, model_redacted, tool_redacted
 ) -> None:

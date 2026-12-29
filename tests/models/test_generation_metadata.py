@@ -13,12 +13,15 @@ from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from agents import Agent, ModelSettings, OpenAIChatCompletionsModel, RunConfig, Runner, trace
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.models.interface import Model
+from tests.model_test_helpers import litellm_message_warnings
 from tests.testing_processor import fetch_ordered_spans, fetch_traces
 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-@pytest.mark.parametrize("adapter", ["openai", "litellm", "any-llm"])
+@pytest.mark.parametrize(
+    "adapter", ["openai", pytest.param("litellm", marks=litellm_message_warnings), "any-llm"]
+)
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("include_data", [False, True])
 async def test_generation_metadata_respects_sensitive_capture(

@@ -45,10 +45,11 @@ while not (root / release).exists():
     time.sleep(0.01)
 """
 child = subprocess.Popen([sys.executable, "-c", child_code, str(root), step])
+# A signal handler cannot re-enter Popen.wait while it holds the waitpid lock.
+terminated = False
 def terminate(*_):
-    # Reap the worker so process absence is observable on every supported OS.
-    child.wait(timeout=5)
-    sys.exit(143)
+    global terminated
+    terminated = True
 signal.signal(signal.SIGTERM, terminate)
 parent_marker = root / (step + '.started')
 parent_pending = root / (step + '.started.tmp')
@@ -59,6 +60,8 @@ if os.environ.get('ORPHAN_STEP') == step:
         time.sleep(0.01)
     sys.exit(0)
 child.wait()
+if terminated:
+    sys.exit(143)
 (root / (step + '.finished')).touch()
 status = int((root / (step + '.release')).read_text())
 print('controlled ' + step + ' output', flush=True)
@@ -111,6 +114,11 @@ class _Run:
 
     def passed(self, step: str) -> None:
         _await(lambda: f"make {step} passed in " in self.output())
+
+    def finish_grace_period(self, step: str) -> None:
+        child = int((self.root / f"{step}.child").read_text())
+        _await(lambda: not _alive(child))
+        (self.root / "cleanup.release").touch()
 
     def assert_stopped(self) -> None:
         for path in [*self.root.glob("*.started"), *self.root.glob("*.child")]:
@@ -168,7 +176,11 @@ def test_stopped_assertion_accepts_unreaped_child(tmp_path: Path) -> None:
 
 @contextmanager
 def _run(
-    root: Path, *, orphan_step: str = "", interrupt_before_wait: signal.Signals | None = None
+    root: Path,
+    *,
+    orphan_step: str = "",
+    interrupt_before_wait: signal.Signals | None = None,
+    control_grace_period: bool = False,
 ) -> Iterator[_Run]:
     bin_path = root / "bin"
     bin_path.mkdir()
@@ -178,6 +190,22 @@ def _run(
     ps = bin_path / "ps"
     ps.write_text("#!/bin/sh\nexit 1\n")
     ps.chmod(0o755)
+    if control_grace_period:
+        # Hold the runner's TERM-to-KILL delay until the test observes child exit.
+        # Keep the short readiness polls in the injected wait function intact.
+        sleep = bin_path / "sleep"
+        sleep.write_text(
+            """#!/bin/sh
+if [ "$1" != 1 ]; then
+    command -p sleep "$@"
+    exit $?
+fi
+while [ ! -f "$DRIVER_TEST_ROOT/cleanup.release" ]; do
+    command -p sleep 0.01
+done
+"""
+        )
+        sleep.chmod(0o755)
     environment = {
         key: os.environ[key]
         for key in ("PATH", "TMPDIR", "SYSTEMROOT", "LANG")
@@ -224,6 +252,7 @@ source "$1"
             yield run
         finally:
             # Release gates even after failed assertions, then stop only owned groups.
+            (root / "cleanup.release").touch()
             for step in _STEPS:
                 run.release(step)
                 (root / f"{step}.child-release").touch()
@@ -363,9 +392,10 @@ def test_harness_cleans_descendants_after_the_group_leader_exits(
 def test_cancellation_before_wait_stops_the_active_step(
     tmp_path: Path, interrupt: signal.Signals
 ) -> None:
-    with _run(tmp_path, interrupt_before_wait=interrupt) as run:
+    with _run(tmp_path, interrupt_before_wait=interrupt, control_grace_period=True) as run:
+        _await(lambda: (tmp_path / "format.terminated").exists())
+        run.finish_grace_period("format")
         assert run.process.wait(timeout=10) == 128 + interrupt, run.output()
-        assert (tmp_path / "format.terminated").exists()
         assert not (tmp_path / "format.finished").exists()
         assert not (tmp_path / "lint.started").exists()
         assert "all commands passed" not in run.output()
@@ -377,7 +407,7 @@ def test_cancellation_before_wait_stops_the_active_step(
 def test_cancellation_reaps_owned_processes(
     tmp_path: Path, phase: str, interrupt: signal.Signals
 ) -> None:
-    with _run(tmp_path) as run:
+    with _run(tmp_path, control_grace_period=True) as run:
         for step in _STEPS[: _STEPS.index(phase)]:
             run.ready(step)
             run.release(step)
@@ -387,6 +417,7 @@ def test_cancellation_reaps_owned_processes(
         _await(lambda: (tmp_path / f"{phase}.terminated").exists())
         # A second signal during cleanup must preserve the original exit status.
         run.process.send_signal(signal.SIGTERM)
+        run.finish_grace_period(phase)
         assert run.process.wait(timeout=10) == 128 + interrupt, run.output()
         assert "all commands passed" not in run.output()
         for later in _STEPS[_STEPS.index(phase) + 1 :]:
