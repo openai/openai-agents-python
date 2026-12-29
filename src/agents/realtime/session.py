@@ -44,6 +44,7 @@ from ..handoffs import Handoff
 from ..items import ToolApprovalItem
 from ..logger import (
     log_model_action_error,
+    log_model_and_tool_action_error,
     log_model_and_tool_action_warning,
     log_tool_action_error,
     logger,
@@ -2485,7 +2486,8 @@ class RealtimeSession(RealtimeModelListener):
             )
             return
 
-        log_tool_action_error(logger, "Realtime tool call task failed", exception)
+        # A function tool can propagate an exception containing a child agent's model data.
+        log_model_and_tool_action_error(logger, "Realtime tool call task failed", exception)
 
         if self._stored_exception is None:
             self._stored_exception = exception
