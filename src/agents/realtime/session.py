@@ -577,8 +577,13 @@ class RealtimeSession(RealtimeModelListener):
                         )
                         if self._owns_transport is not True:
                             self._owns_transport = False
-                        elif self._audio_buffer is None and not cleanup_needed:
-                            # Preserve retry after an ordinary failed connection.
+                        elif (
+                            self._audio_buffer is None
+                            and not cleanup_needed
+                            and (owners is None or len(owners) == 1)
+                        ):
+                            # A lone failed attempt can retry. With peers, even an idle
+                            # attempt may need to release a transport for a waiter.
                             self._owns_transport = None
                         elif owners is not None:
                             self._owns_transport = owners.claim_rollback(self._reservation)
@@ -603,8 +608,6 @@ class RealtimeSession(RealtimeModelListener):
                         and self._owns_transport is not True
                     ):
                         owners.pop(self._reservation, None)
-                        if owners:
-                            self._owns_transport = False
                     if (
                         self._native_model is not None
                         and self._native_model._session_connect_scope is self._connect_scope

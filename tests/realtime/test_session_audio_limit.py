@@ -1321,7 +1321,8 @@ async def test_closing_waiter_after_unregister_error_preserves_active_connection
     assert not model.slot.locked()
 
 
-async def test_failed_startup_releases_partial_connection_to_waiter() -> None:
+@pytest.mark.parametrize("with_tool", [False, True], ids=["idle", "tool"])
+async def test_failed_startup_releases_partial_connection_to_waiter(with_tool: bool) -> None:
     started, cancelled = asyncio.Event(), asyncio.Event()
 
     @function_tool
@@ -1337,9 +1338,12 @@ async def test_failed_startup_releases_partial_connection_to_waiter() -> None:
         async def connect(self, options: RealtimeModelConfig) -> None:
             await super().connect(options)
             if len(self.connect_calls) == 1:
-                await self.emit(
-                    RealtimeModelToolCallEvent(name="startup", call_id="old", arguments="{}")
-                )
+                if with_tool:
+                    await self.emit(
+                        RealtimeModelToolCallEvent(name="startup", call_id="old", arguments="{}")
+                    )
+                else:
+                    started.set()
                 await self.waiting.wait()
                 raise ConnectionError("setup failed")
 
@@ -1353,7 +1357,7 @@ async def test_failed_startup_releases_partial_connection_to_waiter() -> None:
         with pytest.raises(ConnectionError, match="setup failed"):
             await asyncio.wait_for(opening, timeout=2)
         await first.close()
-        assert cancelled.is_set()
+        assert cancelled.is_set() is with_tool
         assert model.close_calls == 1
         await asyncio.wait_for(entry, timeout=2)
         await first.close()
