@@ -3570,35 +3570,74 @@ def _competing_agent_tool_roots(
     return {key: children for key, children in roots.items() if len(children) > 1}
 
 
-def _nested_run_started_at(data: Mapping[str, Any], name: str) -> bool:
+def _nested_run_started_at(
+    data: Mapping[str, Any], name: str, candidates: Collection[str | None]
+) -> bool:
     """Check the first child turn that could have transferred control."""
     responses = data.get("model_responses")
     if not isinstance(responses, list) or not responses:
         return False
-    # Handoffs require a function call. A filter may have removed that call
-    # from history, so anchor the lookup in the original model responses.
+    items = data.get("session_items")
+    context = data.get("context")
+    ledger = context.get("tool_invocations") if isinstance(context, Mapping) else None
+    # A retained call before the first possible transfer also identifies the starting agent.
     for response in responses:
         if not isinstance(response, Mapping) or not isinstance(response.get("output"), list):
             return False
         for call in response["output"]:
-            if not isinstance(call, Mapping) or call.get("type") != "function_call":
+            if not isinstance(call, Mapping):
                 continue
             identity = tool_invocation_identity(call)
-            items = data.get("session_items")
-            if identity is None or not isinstance(items, list):
+            if identity is None:
+                if call.get("type") == "function_call":
+                    return False
+                continue
+            if not isinstance(items, list):
                 return False
+            call_id = identity[1]
+            record = ledger.get(call_id) if isinstance(ledger, Mapping) else None
+            recorded = (
+                (record.get("type"), call_id, record.get("fingerprint"))
+                if isinstance(record, Mapping)
+                else None
+            )
+            # Retained items use the dispatched invocation, including normalized MCP arguments.
+            expected = recorded or identity
             owners = [
                 item.get("agent")
                 for item in items
                 if isinstance(item, Mapping)
-                and item.get("type") in ("tool_call_item", "handoff_call_item")
-                and tool_invocation_identity(item.get("raw_item")) == identity
+                and item.get("type")
+                in ("tool_call_item", "handoff_call_item", "mcp_approval_request_item")
+                and tool_invocation_identity(
+                    item.get("raw_item"),
+                    tool_lookup_key=deserialize_function_tool_lookup_key(
+                        item.get("tool_lookup_key")
+                    ),
+                    tool_name=item.get("tool_name"),
+                    invocation_role=(
+                        "handoff" if recorded and item.get("type") == "handoff_call_item" else None
+                    ),
+                )
+                == expected
             ]
-            return (
-                len(owners) == 1
-                and isinstance(owners[0], Mapping)
-                and owners[0].get("name") == name
-            )
+            if owners:
+                return (
+                    len(owners) == 1
+                    and isinstance(owners[0], Mapping)
+                    and owners[0].get("name") == name
+                )
+
+            if call.get("type") != "function_call":
+                continue
+            # Only a verified handoff can use the tracker in place of filtered history.
+            transfer = tool_invocation_identity(call, invocation_role="handoff")
+            if transfer is None or recorded != transfer:
+                return False
+
+            # The root keeps its literal key. Deduplication can shift labels within that key.
+            tracker = data.get("tool_use_tracker")
+            return isinstance(tracker, Mapping) and set(tracker).intersection(candidates) == {name}
     current = data.get("current_agent")
     return isinstance(current, Mapping) and current.get("name") == name
 
@@ -3633,7 +3672,7 @@ def _matches_agent_tool_root(
         and origins[0].type == ToolOriginType.AGENT_AS_TOOL
         and origins[0].agent_name == child.name
         and [owner for owner, name in candidates.items() if name == child.name] == [id(child)]
-        and _nested_run_started_at(nested_data, child.name)
+        and _nested_run_started_at(nested_data, child.name, candidates.values())
     )
 
 

@@ -8,11 +8,18 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import pytest
+from openai.types.responses import ResponseCustomToolCall
+from openai.types.responses.response_output_item import McpApprovalRequest
 
 from agents import (
     Agent,
     AgentHooks,
+    ApplyPatchTool,
+    CustomTool,
     Handoff,
+    HostedMCPTool,
+    MCPToolApprovalFunctionResult,
+    MCPToolApprovalRequest,
     ModelResponse,
     ModelSettings,
     RunConfig,
@@ -39,6 +46,7 @@ from agents.tool import function_tool
 
 from .test_responses import get_function_tool_call, get_handoff_tool_call, get_text_message
 from .utils.factories import make_run_state as make_state
+from .utils.hitl import RecordingEditor
 
 
 class _IdentityCapability(Capability):
@@ -718,6 +726,144 @@ class TestRunState:
             "ok" if selection == "handoff" else "done"
         )
         assert calls == ["active"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("switch_before_start", [False, True])
+    @pytest.mark.parametrize("prior_call", [None, "native", "replay", "hosted"])
+    async def test_filtered_handoff_preserves_agent_tool_root(
+        self, switch_before_start: bool, prior_call: str | None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+        function_name = "apply_patch" if prior_call == "native" else "confirm"
+
+        @tool(name_override=function_name, needs_approval=True)
+        def confirm() -> str:
+            calls.append("confirmed")
+            return "ok"
+
+        leaf = Agent(
+            name="Other" if prior_call else "Leaf",
+            tools=[confirm],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call(function_name, "{}", call_id="confirm")],
+                    [get_text_message("ok")],
+                ]
+            ),
+        )
+        route = handoff(leaf, tool_name_override="confirm", input_filter=remove_all_tools)
+        model = ScriptedModel()
+        desk = Agent(name="Desk", handoffs=[route], model=model)
+        transfer = get_function_tool_call("confirm", "{}", call_id="route")
+        if prior_call == "native":
+            # Only the later namesake records "apply_patch" under its raw function name.
+            desk.tools.append(ApplyPatchTool(name="patcher", editor=RecordingEditor()))
+            operation = json.dumps({"type": "update_file", "path": "safe.txt", "diff": "-a\n+b\n"})
+            model.enqueue([get_function_tool_call("apply_patch", operation, call_id="patch")])
+        elif prior_call == "hosted":
+
+            def approve(request: MCPToolApprovalRequest) -> MCPToolApprovalFunctionResult:
+                calls.append(request.data.name)
+                return {"approve": True}
+
+            desk.tools.append(
+                HostedMCPTool(
+                    tool_config={
+                        "type": "mcp",
+                        "server_label": "test_server",
+                        "server_url": "https://example.com",
+                        "require_approval": "always",
+                    },
+                    on_approval_request=approve,
+                )
+            )
+            model.enqueue(
+                [
+                    McpApprovalRequest(
+                        id="mcp_call",
+                        type="mcp_approval_request",
+                        name="read",
+                        server_label="test_server",
+                        arguments="{}",
+                    )
+                ]
+            )
+        if prior_call == "replay":
+            # Deduplication drops the replay from history but can shift the tracker labels.
+            async def edit(_context: Any, value: str) -> str:
+                return value
+
+            desk.tools.append(
+                CustomTool(
+                    name="edit",
+                    description="Edit text.",
+                    on_invoke_tool=edit,
+                    format={"type": "text"},
+                )
+            )
+            raw = ResponseCustomToolCall(
+                type="custom_tool_call", name="edit", call_id="edit", input="text"
+            )
+            model.enqueue([raw])
+            model.enqueue([raw.model_copy(), transfer])
+        else:
+            model.enqueue([transfer])
+        other = Agent(name="Other", tools=[confirm], handoffs=[desk], model=ScriptedModel())
+        parent = Agent(
+            name="Parent",
+            tools=[
+                other.as_tool(
+                    "ask",
+                    "Ask other.",
+                    is_enabled=lambda ctx, agent: not ctx.context["desk"],
+                    needs_approval=switch_before_start,
+                ),
+                desk.as_tool(
+                    "ask",
+                    "Ask desk.",
+                    is_enabled=lambda ctx, agent: ctx.context["desk"],
+                    needs_approval=switch_before_start,
+                ),
+            ],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("ask", '{"input":"go"}')],
+                    [get_text_message("done")],
+                ]
+            ),
+        )
+        context = {"desk": not switch_before_start}
+        state = (await Runner.run(parent, "Confirm.", context=context)).to_state()
+        if switch_before_start:
+            # The parent recorded Other, but Desk made the filtered handoff.
+            state.approve(state.get_interruptions()[0])
+            context["desk"] = True
+            state = (await Runner.run(parent, state)).to_state()
+        (question,) = state.get_interruptions()
+        assert question.agent is leaf
+        if switch_before_start:
+            state.approve(question)
+            # The earlier SDK persisted this selection without checking the child root.
+            with monkeypatch.context() as writer:
+                writer.setattr("agents.run_state._competing_agent_tool_roots", lambda _: {})
+                saved = state.to_string()
+            with pytest.raises(UserError, match="agent tool"):
+                state.to_string()
+        else:
+            saved = state.to_string()
+
+        with pytest.raises(UserError, match="agent tool"):
+            await RunState.from_string(parent, saved, context_override={"desk": False})
+        earlier_calls = ["read"] if prior_call == "hosted" else []
+        assert calls == earlier_calls
+        if switch_before_start:
+            return
+
+        restored = await RunState.from_string(parent, saved)
+        restored.approve(restored.get_interruptions()[0])
+        restored = await RunState.from_string(parent, restored.to_string())
+        assert (await Runner.run(parent, restored)).final_output == "done"
+        assert calls == [*earlier_calls, "confirmed"]
 
     @pytest.mark.asyncio
     async def test_reselected_agent_tool_cannot_claim_a_declared_alias(
