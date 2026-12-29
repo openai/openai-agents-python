@@ -10,7 +10,7 @@ import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Annotated, Any, Literal, TypeAlias, cast
 from urllib.parse import parse_qs
 
@@ -103,6 +103,7 @@ from agents.util._types import MaybeAwaitable
 
 from .. import _debug
 from ..exceptions import UserError, _mark_error_data_redacted
+from ..items import _escape_tool_output_surrogates
 from ..logger import log_model_and_tool_action_warning, logger
 from ..models._openai_websocket import (
     await_openai_websocket_handshake,
@@ -1124,6 +1125,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             )
 
     async def _send_tool_output(self, event: RealtimeModelSendToolOutput) -> None:
+        output = _escape_tool_output_surrogates(event.output)
+        if output != event.output:
+            event = replace(event, output=output)
         converted = _ConversionHelper.convert_tool_output(event)
         await self._send_raw_message(converted)
 
