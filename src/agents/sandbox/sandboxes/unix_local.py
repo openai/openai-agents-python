@@ -594,6 +594,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         launch = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 *exec_command,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=process_cwd,
@@ -762,6 +763,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         else:
             child = subprocess.Popen(  # noqa: ASYNC220
                 exec_command,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 cwd=process_cwd,

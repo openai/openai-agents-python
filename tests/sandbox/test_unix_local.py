@@ -126,6 +126,42 @@ async def test_unix_local_start_cancellation_waits_for_workspace_creation(
 
 
 @pytest.mark.requires_native_macos_sandbox
+def test_unix_local_non_interactive_commands_leave_host_stdin_unread(tmp_path: Path) -> None:
+    # Give the host a real pipe without replacing the test runner's stdin.
+    host = """
+import asyncio
+import sys
+
+from agents.sandbox import Manifest
+from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
+
+
+async def main():
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    async with await client.create(manifest=Manifest(root=sys.argv[1])) as session:
+        result = await session.exec("cat", shell=False)
+        assert result.exit_code == 0 and result.stdout == b"", result
+
+        update = await session.pty_exec_start("cat", shell=False, tty=False)
+        assert update.exit_code == 0 and update.output == b"", update
+
+        sys.stdout.buffer.write(sys.stdin.buffer.read())
+
+
+asyncio.run(main())
+"""
+    payload = b"input for the host\n"
+    result = subprocess.run(
+        [sys.executable, "-c", host, str(tmp_path / "workspace")],
+        input=payload,
+        capture_output=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == payload
+
+
+@pytest.mark.requires_native_macos_sandbox
 @pytest.mark.asyncio
 async def test_local_dir_stages_executable_helpers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
