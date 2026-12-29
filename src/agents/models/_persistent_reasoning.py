@@ -69,6 +69,16 @@ def is_persistent_update(item: object) -> bool:
     )
 
 
+def is_deadline_renewal(item: object) -> bool:
+    reasoning = _field(item, "reasoning")
+    persistent = _field(_field(reasoning, "experimental"), "persistent")
+    return (
+        _field(item, "type") == "configuration_update"
+        and _field(persistent, "deadline") == "24h"
+        and _field(reasoning, "effort") is None
+    )
+
+
 def _is_persistent_reasoning(reasoning: object) -> bool:
     return _field(_field(reasoning, "experimental"), "persistent") is not None
 

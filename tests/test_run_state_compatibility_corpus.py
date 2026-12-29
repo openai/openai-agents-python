@@ -23,6 +23,7 @@ from agents.run_state import (
     CURRENT_SCHEMA_VERSION,
     MCP_APPROVAL_SCHEMA_VERSION,
     PROVIDER_ITEMS_SCHEMA_VERSION,
+    RENEWAL_SCHEMA_VERSION,
     RESPONSE_METADATA_SCHEMA_VERSION,
     SKILL_CATALOG_SCHEMA_VERSION,
     SUPPORTED_SCHEMA_VERSIONS,
@@ -212,6 +213,7 @@ def test_historical_fixture_corpus_matches_supported_schema_versions() -> None:
             RESPONSE_METADATA_SCHEMA_VERSION,
             PROVIDER_ITEMS_SCHEMA_VERSION,
             SKILL_CATALOG_SCHEMA_VERSION,
+            RENEWAL_SCHEMA_VERSION,
         }
         == SUPPORTED_SCHEMA_VERSIONS
     )
