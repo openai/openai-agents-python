@@ -9,7 +9,7 @@ from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar as _ContextVar
 from functools import partial
 from itertools import count
-from typing import Any, cast
+from typing import Any, Literal, cast
 from weakref import ReferenceType
 
 from pydantic import BaseModel
@@ -202,6 +202,13 @@ class _PendingToolOutput:
     skill_owner: _RealtimeDispatchSnapshot | None = None
 
 
+@dataclasses.dataclass
+class _OutOfBandText:
+    agent: RealtimeAgent[Any]
+    transcripts: dict[str, str] = dataclasses.field(default_factory=dict)
+    run_counts: dict[str, int] = dataclasses.field(default_factory=dict)
+
+
 @dataclasses.dataclass(frozen=True)
 class _PendingOutputGuardrail:
     text: str
@@ -325,6 +332,7 @@ class RealtimeSession(RealtimeModelListener):
         self._interrupted_response_ids: set[str] = set()
         self._item_transcripts: dict[str, str] = {}  # item_id -> accumulated transcript
         self._item_guardrail_run_counts: dict[str, int] = {}  # item_id -> run count
+        self._out_of_band_text: dict[str, _OutOfBandText] = {}
         self._pending_output_guardrails: dict[str, _PendingOutputGuardrail] = {}
         self._latest_output_response_generation = 0
         self._active_output_response_generation: int | None = None
@@ -648,6 +656,13 @@ class RealtimeSession(RealtimeModelListener):
                 *(asyncio.shield(task) for task in deferred), return_exceptions=True
             )
 
+    def _text_response_mode(
+        self, response_id: str | None
+    ) -> Literal["standalone", "parallel"] | None:
+        if response_id is not None and isinstance(self._model, OpenAIRealtimeWebSocketModel):
+            return self._model._out_of_band_text_mode(response_id)
+        return None
+
     async def _admit_model_event(
         self, event: RealtimeModelEvent
     ) -> _RealtimeDispatchSnapshot | None:
@@ -662,7 +677,12 @@ class RealtimeSession(RealtimeModelListener):
             async with nullcontext() if blocking else self._response_admission:
                 if event.type == "turn_ended" or self._closing or self._closed:
                     return None
-                if self._active_output_response_generation is not None:
+                text_mode = self._text_response_mode(event.response_id)
+                if text_mode is not None:
+                    # Bind on the first delta if a raw listener prevented turn_started delivery.
+                    if event.response_id in self._out_of_band_text:
+                        return None
+                elif self._active_output_response_generation is not None:
                     if event.type != "turn_started":
                         if self._active_output_response_id is None:
                             self._active_output_response_id = event.response_id
@@ -674,7 +694,8 @@ class RealtimeSession(RealtimeModelListener):
                         return None
 
                 # Supersede older guardrail feedback immediately, even during a settings write.
-                self._latest_output_response_generation += 1
+                if text_mode != "parallel":
+                    self._latest_output_response_generation += 1
                 generation = self._latest_output_response_generation
                 if pending is not None and not blocking:
                     committed = await asyncio.shield(pending)
@@ -683,6 +704,10 @@ class RealtimeSession(RealtimeModelListener):
                     if committed is not None:
                         agent = committed.agent
                         origin = committed
+                if text_mode is not None and event.response_id is not None:
+                    self._out_of_band_text[event.response_id] = _OutOfBandText(agent)
+                    if text_mode == "parallel":
+                        return None
                 self._response_dispatch = origin
                 self._active_output_response_generation = generation
                 self._active_output_response_id = event.response_id
@@ -928,6 +953,8 @@ class RealtimeSession(RealtimeModelListener):
             self._model_stream_ended = True
             self._wake_event_iterators()
         elif event.type == "turn_started":
+            if self._text_response_mode(event.response_id) == "parallel":
+                return
             await self._put_event(
                 RealtimeAgentStartEvent(
                     agent=self._active_output_response_agent or agent_snapshot,
@@ -951,6 +978,7 @@ class RealtimeSession(RealtimeModelListener):
                             output_response_generation=pending.output_response_generation,
                             is_audio_output=pending.is_audio_output,
                         )
+                self._out_of_band_text.pop(response_id, None)
                 self._finish_response_guardrail_lifecycle(response_id)
 
             is_active_response_ended = (
@@ -2193,6 +2221,15 @@ class RealtimeSession(RealtimeModelListener):
             # Interrupt the model
             if self._closing or self._closed:
                 return False
+            # A parallel text check can cancel its response without changing the voice turn.
+            if not is_audio_output and self._text_response_mode(response_id) == "parallel":
+                await self._model.send_event(
+                    RealtimeModelSendInterrupt(response_id=response_id, cancel_response_only=True)
+                )
+                return True
+            if not is_audio_output and output_response_generation is None:
+                # The parallel response ended while its check was running.
+                return True
             if output_response_generation is None:
                 await self._model.send_event(RealtimeModelSendInterrupt(force_response_cancel=True))
             else:
@@ -2255,23 +2292,30 @@ class RealtimeSession(RealtimeModelListener):
         output_response_generation: int | None = None,
         is_audio_output: bool = True,
     ) -> None:
-        if item_id not in self._item_transcripts:
-            self._item_transcripts[item_id] = ""
-            self._item_guardrail_run_counts[item_id] = 0
+        transcripts = self._item_transcripts
+        run_counts = self._item_guardrail_run_counts
+        if not is_audio_output and (side := self._out_of_band_text.get(response_id)):
+            transcripts = side.transcripts
+            run_counts = side.run_counts
+            agent_snapshot = side.agent
+            # A delayed parallel text check must not inherit the voice turn generation.
+            if self._text_response_mode(response_id) == "parallel":
+                output_response_generation = None
+        if item_id not in transcripts:
+            transcripts[item_id] = ""
+            run_counts[item_id] = 0
 
-        self._item_transcripts[item_id] += delta
-        current_length = len(self._item_transcripts[item_id])
+        transcripts[item_id] += delta
+        current_length = len(transcripts[item_id])
         threshold = self._debounce_text_length
-        next_run_threshold = (self._item_guardrail_run_counts[item_id] + 1) * threshold
+        next_run_threshold = (run_counts[item_id] + 1) * threshold
 
         if current_length >= next_run_threshold:
             self._pending_output_guardrails.pop(item_id, None)
             crossed_thresholds = current_length // threshold if threshold > 0 else 1
-            self._item_guardrail_run_counts[item_id] = max(
-                self._item_guardrail_run_counts[item_id] + 1, crossed_thresholds
-            )
+            run_counts[item_id] = max(run_counts[item_id] + 1, crossed_thresholds)
             self._enqueue_guardrail_task(
-                self._item_transcripts[item_id],
+                transcripts[item_id],
                 response_id,
                 agent_snapshot=agent_snapshot,
                 output_response_generation=output_response_generation,
@@ -2279,7 +2323,7 @@ class RealtimeSession(RealtimeModelListener):
             )
         elif delta:
             self._pending_output_guardrails[item_id] = _PendingOutputGuardrail(
-                text=self._item_transcripts[item_id],
+                text=transcripts[item_id],
                 response_id=response_id,
                 agent_snapshot=agent_snapshot,
                 output_response_generation=output_response_generation,
@@ -2500,6 +2544,7 @@ class RealtimeSession(RealtimeModelListener):
         self._response_dispatch = None
         self._item_transcripts.clear()
         self._item_guardrail_run_counts.clear()
+        self._out_of_band_text.clear()
         self._pending_output_guardrails.clear()
         self._guardrail_tasks_by_response_id.clear()
         self._responses_awaiting_guardrail_cleanup.clear()

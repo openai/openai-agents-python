@@ -16,6 +16,7 @@ from pydantic import TypeAdapter
 from agents import Agent, WebSearchTool, function_tool
 from agents.decorators import tool
 from agents.exceptions import UserError
+from agents.guardrail import GuardrailFunctionOutput, OutputGuardrail
 from agents.handoffs import handoff
 from agents.realtime import (
     RealtimeAgent,
@@ -1749,6 +1750,259 @@ class TestEventHandlingRobustness(TestOpenAIRealtimeWebSocketModel):
         ]
         assert truncate_events
         assert truncate_events[0].audio_end_ms == 1000
+
+
+class TestParallelTextResponse(TestOpenAIRealtimeWebSocketModel):
+    # A scripted model would bypass wire parsing and the WebSocket response sequencer.
+    @pytest.fixture
+    async def connected_session(self, model, mock_websocket):
+        model._websocket = mock_websocket
+        session = RealtimeSession(model, RealtimeAgent(name="voice"), None)
+        model.add_listener(session)
+        try:
+            await model.send_event(
+                RealtimeModelSendRawMessage(
+                    message={
+                        "type": "response.create",
+                        "other_data": {
+                            "response": {"conversation": "none", "output_modalities": ["text"]}
+                        },
+                    }
+                )
+            )
+            await asyncio.gather(*model._response_create_tasks)
+            assert (
+                json.loads(mock_websocket.send.await_args.args[0])["response"]["conversation"]
+                == "none"
+            )
+            mock_websocket.send.reset_mock()
+            yield session
+        finally:
+            await session.close()
+
+    async def boundary(self, model, response_id, phase="created", **extra):
+        response = {"id": response_id, **extra}
+        if response_id == "classifier":
+            response.update(conversation_id=None, output_modalities=["text"])
+        await model._handle_ws_event(
+            {
+                "type": f"response.{phase}",
+                "event_id": f"{phase}_{response_id}",
+                "response": response,
+            }
+        )
+
+    def drain_events(self, session):
+        while not session._event_queue.empty():
+            yield session._event_queue.get_nowait()
+
+    async def audio(self, model, response_id):
+        await model._handle_ws_event(
+            {
+                "type": "response.output_audio.delta",
+                "event_id": f"delta_{response_id}",
+                "response_id": response_id,
+                "item_id": f"item_{response_id}",
+                "content_index": 0,
+                "output_index": 0,
+                "delta": "dGVzdA==",
+            }
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("order", ["active", "done", "first", "already_interrupted"])
+    async def test_parallel_text_preserves_voice_interrupt(
+        self, connected_session, model, mock_websocket, order
+    ):
+        session = connected_session
+        if order == "first":
+            await self.boundary(model, "classifier")
+        await self.boundary(model, "voice")
+        if order == "already_interrupted":
+            await session.interrupt()
+        if order != "first":
+            await self.boundary(model, "classifier")
+        if order == "done":
+            await self.boundary(model, "classifier", "done")
+
+        await session.interrupt()
+        if order != "done":
+            await self.boundary(model, "classifier", "done")
+        await self.audio(model, "voice")
+        await session.send_message("next")
+        await asyncio.sleep(0)
+
+        def sent():
+            return [json.loads(call.args[0]) for call in mock_websocket.send.await_args_list]
+
+        assert [event for event in sent() if event["type"].startswith("response.")] == [
+            {"type": "response.cancel"}
+        ]
+        await self.boundary(model, "voice", "done")
+        await asyncio.gather(*model._response_create_tasks)
+        assert [event["type"] for event in sent()].count("response.create") == 1
+        await self.boundary(model, "next")
+        await self.audio(model, "next")
+        events = list(self.drain_events(session))
+        assert [event.audio.response_id for event in events if event.type == "audio"] == ["next"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish_during_check", [False, True])
+    async def test_parallel_text_keeps_voice_turn_and_guardrails(
+        self, connected_session, model, mock_websocket, finish_during_check
+    ):
+        session = connected_session
+        checked = []
+        started = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def guardrail(context, agent, output):
+            checked.append(output)
+            if output == "block" and finish_during_check:
+                started.set()
+                await resume.wait()
+            return GuardrailFunctionOutput(output_info={}, tripwire_triggered=output == "block")
+
+        session._current_agent.output_guardrails = [OutputGuardrail(guardrail_function=guardrail)]
+        session._debounce_text_length = 5
+
+        async def delta(response_id, text):
+            kind = "output_text" if response_id == "classifier" else "output_audio_transcript"
+            await model._handle_ws_event(
+                {
+                    "type": f"response.{kind}.delta",
+                    "event_id": f"delta_{text}",
+                    "response_id": response_id,
+                    "item_id": f"item_{response_id}",
+                    "content_index": 0,
+                    "output_index": 0,
+                    "delta": text,
+                }
+            )
+
+        await self.boundary(model, "voice", conversation_id="conv")
+        await delta("voice", "hel")
+        await self.boundary(model, "classifier")
+        await delta("classifier", "block")
+        try:
+            if finish_during_check:
+                await asyncio.wait_for(started.wait(), 2)
+            else:
+                await asyncio.gather(*session._guardrail_tasks)
+            await self.boundary(model, "classifier", "done", usage={"total_tokens": 7})
+        finally:
+            resume.set()
+        await delta("voice", "lo")
+        await asyncio.gather(*session._guardrail_tasks)
+        assert checked == ["block", "hello"]
+        expected = (
+            []
+            if finish_during_check
+            else [{"type": "response.cancel", "response_id": "classifier"}]
+        )
+        assert [
+            json.loads(call.args[0]) for call in mock_websocket.send.await_args_list
+        ] == expected
+        events = list(self.drain_events(session))
+        assert events[-1].info.context.usage.total_tokens == 7
+        assert any(
+            event.type == "raw_model_event"
+            and isinstance(event.data, RealtimeModelRawServerEvent)
+            and event.data.data["type"] == "response.done"
+            for event in events
+        )
+        assert [event.type for event in events if event.type.startswith("agent_")] == [
+            "agent_start"
+        ]
+        assert sum(event.type == "guardrail_tripped" for event in events) == 1
+        await self.boundary(model, "voice", "done")
+        assert any(event.type == "agent_end" for event in self.drain_events(session))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "omit_modality,miss_start", [(False, False), (True, False), (False, True)]
+    )
+    async def test_parallel_text_done_without_id_checks_tail_and_keeps_voice(
+        self, connected_session, model, mock_websocket, omit_modality, miss_start
+    ):
+        session = connected_session
+        checked = []
+
+        def guardrail(context, agent, output):
+            checked.append(output)
+            return GuardrailFunctionOutput(output_info={}, tripwire_triggered=True)
+
+        session._current_agent.output_guardrails = [OutputGuardrail(guardrail_function=guardrail)]
+        await self.boundary(model, "voice")
+        if miss_start:
+            # A raw observer can fail after the transport records B but before typed delivery.
+            listener = AsyncMock()
+            listener.on_event.side_effect = RuntimeError("observer failed")
+            model.add_listener(listener)
+            with pytest.raises(RuntimeError, match="observer failed"):
+                await self.boundary(model, "classifier")
+            model.remove_listener(listener)
+        else:
+            await self.boundary(model, "classifier")
+        await model._handle_ws_event(
+            {
+                "type": "response.output_text.delta",
+                "event_id": "short",
+                "response_id": "classifier",
+                "item_id": "text",
+                "content_index": 0,
+                "output_index": 0,
+                "delta": "tail",
+            }
+        )
+        response: dict[str, Any] = {"conversation_id": None}
+        if not omit_modality:
+            response["output_modalities"] = ["text"]
+        await model._handle_ws_event(
+            {"type": "response.done", "event_id": "done", "response": response}
+        )
+        await asyncio.gather(*session._guardrail_tasks)
+        assert checked == ["tail"]
+        assert sum(e.type == "guardrail_tripped" for e in self.drain_events(session)) == 1
+        mock_websocket.send.assert_not_awaited()
+        await session.interrupt()
+        await session.send_message("next")
+        await asyncio.sleep(0)
+        assert [
+            json.loads(call.args[0])["type"] for call in mock_websocket.send.await_args_list
+        ] == ["response.cancel", "conversation.item.create"]
+        await self.boundary(model, "voice", "done")
+        await asyncio.gather(*model._response_create_tasks)
+        assert json.loads(mock_websocket.send.await_args.args[0])["type"] == "response.create"
+
+    @pytest.mark.asyncio
+    async def test_parallel_text_done_does_not_release_a_new_create(
+        self, connected_session, model, mock_websocket
+    ):
+        await self.boundary(model, "voice")
+        await self.boundary(model, "classifier")
+        await self.boundary(model, "voice", "done")
+        await connected_session.send_message("next")
+        await asyncio.sleep(0)
+        await self.boundary(model, "classifier", "done")
+        await connected_session.send_message("later")
+        await asyncio.sleep(0)
+        assert [
+            json.loads(call.args[0])["type"] for call in mock_websocket.send.await_args_list
+        ] == ["conversation.item.create", "response.create", "conversation.item.create"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("response_id", ["classifier", None])
+    async def test_standalone_out_of_band_text_still_sequences(
+        self, connected_session, model, mock_websocket, response_id
+    ):
+        await self.boundary(model, response_id, conversation_id=None, output_modalities=["text"])
+        await connected_session.send_message("next")
+        await asyncio.sleep(0)
+        assert mock_websocket.send.await_count == 1
+        await self.boundary(model, response_id, "done")
+        await asyncio.gather(*model._response_create_tasks)
+        assert json.loads(mock_websocket.send.await_args.args[0])["type"] == "response.create"
 
 
 class TestAudioResponseOwnership(TestOpenAIRealtimeWebSocketModel):
