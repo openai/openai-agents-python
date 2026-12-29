@@ -35,7 +35,9 @@ def read_object(path: Path | bytes) -> dict[str, Any] | None:
     try:
         if isinstance(path, bytes) or stat.S_ISREG(path.lstat().st_mode):
             obj = json.loads(
-                path.decode() if isinstance(path, bytes) else path.read_text(encoding="utf-8"),
+                path.decode("utf-8-sig")
+                if isinstance(path, bytes)
+                else path.read_text(encoding="utf-8-sig"),
                 parse_constant=_invalid_constant,
             )
             if isinstance(obj, dict):
