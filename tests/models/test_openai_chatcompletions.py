@@ -190,8 +190,14 @@ async def test_file_search_history_has_one_tool_reply(explicit_output: bool) -> 
 
 
 @pytest.mark.allow_call_model_methods
-@pytest.mark.parametrize("content", ["Checking now", None], ids=["text-first", "tool-only"])
-async def test_chained_runs_replay_reasoning_on_the_correct_assistant(content: str | None) -> None:
+@pytest.mark.parametrize(
+    ("content", "reasoning"),
+    [("Checking now", "Second"), (None, "Second"), (None, None)],
+    ids=["text-first", "tool-only", "tool-only-without-reasoning"],
+)
+async def test_chained_runs_replay_reasoning_on_the_correct_assistant(
+    content: str | None, reasoning: str | None
+) -> None:
     requests: list[list[dict[str, Any]]] = []
     call = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
 
@@ -205,7 +211,9 @@ async def test_chained_runs_replay_reasoning_on_the_correct_assistant(content: s
             choice["message"].update(content="Previous answer", reasoning_content="First")
         elif len(requests) == 2:
             choice["finish_reason"] = "tool_calls"
-            choice["message"].update(content=content, reasoning_content="Second", tool_calls=[call])
+            choice["message"].update(content=content, tool_calls=[call])
+            if reasoning is not None:
+                choice["message"]["reasoning_content"] = reasoning
         return httpx2.Response(200, json=payload)
 
     @tool
@@ -227,7 +235,7 @@ async def test_chained_runs_replay_reasoning_on_the_correct_assistant(content: s
         {
             "role": "assistant",
             "content": content,
-            "reasoning_content": "Second",
+            **({"reasoning_content": reasoning} if reasoning is not None else {}),
             "tool_calls": [call],
         },
         {"role": "tool", "tool_call_id": "call_1", "content": "42"},

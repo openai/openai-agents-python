@@ -117,10 +117,17 @@ def test_reasoning_after_buffered_assistant_text(model: str, field: str, tool_fi
         )
         history.extend(item.model_dump() for item in items)
     if tool_first:
+        # The previous answer may come from a saved stream with per-chunk IDs.
+        history[0]["provider_data"]["response_id"] = "previous-reasoning"
         # Streaming can emit the call before its text.
         history[-2], history[-1] = history[-1], history[-2]
+    history.append({"type": "function_call_output", "call_id": "call_1", "output": "42"})
 
-    assert Converter.items_to_messages(history, model=model) == [previous, current]
+    assert Converter.items_to_messages(history, model=model) == [
+        previous,
+        current,
+        {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+    ]
 
 
 @pytest.mark.parametrize("content", ["Checking now", None], ids=["text-first", "tool-only"])
@@ -478,17 +485,22 @@ async def create_fake_stream(
     yield terminal_chunk
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["chained-stream", "saved-stream"])
-async def test_replay_keeps_one_assistant_for_per_chunk_ids(legacy: bool) -> None:
+@pytest.mark.parametrize(
+    ("legacy", "text_first"),
+    [(False, False), (True, False), (True, True)],
+    ids=["chained-stream", "saved-stream", "saved-stream-text-first"],
+)
+async def test_replay_keeps_one_assistant_for_per_chunk_ids(legacy: bool, text_first: bool) -> None:
     model = "deepseek-chat"
     calls = [
         {"id": f"call_{i}", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
         for i in range(2)
     ]
+    text = create_chunk(create_content_delta("Checking now"))
+    tools = [create_chunk({"tool_calls": [dict(call, index=i)]}) for i, call in enumerate(calls)]
     chunks = [
         create_chunk(create_reasoning_delta("Check both")),
-        *(create_chunk({"tool_calls": [dict(call, index=i)]}) for i, call in enumerate(calls)),
-        create_chunk(create_content_delta("Checking now")),
+        *([text, *tools] if text_first else [*tools, text]),
     ]
     # Some adapters assign a different ID to every chunk of a single response.
     for i, chunk in enumerate(chunks):
