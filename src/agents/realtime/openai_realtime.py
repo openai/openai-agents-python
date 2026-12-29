@@ -10,8 +10,9 @@ import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar as _ContextVar
 from dataclasses import dataclass, replace
-from typing import Annotated, Any, Literal, TypeAlias, cast
+from typing import Annotated, Any, Literal, NoReturn as _NoReturn, TypeAlias, cast
 from urllib.parse import parse_qs
 
 import pydantic
@@ -102,7 +103,13 @@ from agents.util._asyncio_tasks import gather_with_cancel
 from agents.util._types import MaybeAwaitable
 
 from .. import _debug
-from ..exceptions import UserError, _mark_error_data_redacted
+from ..exceptions import (
+    UserError,
+    _detach_data_redacted_error_traceback,
+    _is_error_data_redacted,
+    _mark_error_data_redacted,
+    _raise_data_redacted_error,
+)
 from ..items import _escape_tool_output_surrogates
 from ..logger import log_model_and_tool_action_warning, logger
 from ..models._openai_websocket import (
@@ -618,16 +625,88 @@ class TransportConfig(TypedDict):
     Set a different byte limit to match application needs, or None to disable the limit."""
 
 
-def _check_native_connection_available(
-    model: OpenAIRealtimeWebSocketModel, options: RealtimeModelConfig
-) -> None:
-    if isinstance(model, OpenAIRealtimeSIPModel) and not options.get("call_id"):
-        raise UserError("OpenAIRealtimeSIPModel requires `call_id` in the model configuration.")
-    if (
+_NATIVE_CONNECT_SCOPE: _ContextVar[object | None] = _ContextVar(
+    "realtime_native_connect_scope", default=None
+)
+_LISTENER_SCOPES: _ContextVar[tuple[object, ...]] = _ContextVar(
+    "realtime_listener_scopes", default=()
+)
+
+
+class _AudioBuffer:
+    """One opt-in budget, shared with the native transport for the life of the session."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.queued = 0
+        self.terminal: Literal["closed", "overflow"] | None = None
+        self.pending_operations = 0
+        self.callbacks: dict[object, asyncio.Task[Any] | None] = {}
+        self.request_close: Callable[[], asyncio.Task[None]] | None = None
+
+    def in_transport_callback(self, model: OpenAIRealtimeWebSocketModel) -> bool:
+        # A model listener can shield a child close(). Only active callbacks that
+        # transport shutdown must join can form a cycle with the cleanup task.
+        for scope in _LISTENER_SCOPES.get():
+            task = self.callbacks.get(scope)
+            if task is not None and (
+                task is model._websocket_task or task in model._response_create_tasks
+            ):
+                return True
+        return False
+
+
+def _raise_audio_stop(reason: Literal["closed", "overflow"] | None) -> _NoReturn:
+    """Report the terminal error without retaining the transport, settings or audio."""
+    error: Exception
+    if reason == "overflow":
+        error = BufferError("The Realtime session exceeded max_buffered_audio_bytes and stopped.")
+    else:
+        error = AssertionError("Not connected")
+    _mark_error_data_redacted(error)
+    _raise_data_redacted_error(error)
+
+
+def _native_connection_active(model: OpenAIRealtimeWebSocketModel) -> bool:
+    """Use the same release boundary for admission, setup rollback and close retries."""
+    return (
         model._connection_attempt_active
         or model._websocket is not None
         or model._websocket_task is not None
+    )
+
+
+def _check_audio_send(budget: _AudioBuffer | None) -> None:
+    if budget is not None and budget.terminal is not None:
+        reason = budget.terminal
+        del budget
+        _raise_audio_stop(reason)
+
+
+def _check_native_connection_available(
+    model: OpenAIRealtimeWebSocketModel,
+    options: RealtimeModelConfig,
+    *,
+    scope: object | None = None,
+) -> None:
+    if isinstance(model, OpenAIRealtimeSIPModel) and not options.get("call_id"):
+        raise UserError("OpenAIRealtimeSIPModel requires `call_id` in the model configuration.")
+    budget = model._session_audio_budget
+    busy = _native_connection_active(model)
+    # A socket can disappear before its session and in-flight commands finish.
+    if (model._session_connect_scope is not None and model._session_connect_scope is not scope) or (
+        budget is not None
+        and (
+            busy
+            or budget.pending_operations
+            or (budget.terminal is not None and budget.request_close is not None)
+        )
     ):
+        del model, options, budget
+        error = AssertionError("Already connected")
+        _mark_error_data_redacted(error)
+        _raise_data_redacted_error(error)
+    if busy:
         raise AssertionError("Already connected")
 
 
@@ -640,6 +719,8 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         self._websocket: ClientConnection | None = None
         self._websocket_task: asyncio.Task[None] | None = None
         self._connection_attempt_active = False
+        self._session_connect_scope: object | None = None
+        self._session_audio_budget: _AudioBuffer | None = None
         self._close_requested = False
         self._response_create_tasks: set[asyncio.Task[None]] = set()
         self._user_input_lock = asyncio.Lock()
@@ -678,7 +759,18 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def connect(self, options: RealtimeModelConfig) -> None:
         """Establish a connection to the model and keep it alive."""
-        _check_native_connection_available(self, options)
+        try:
+            _check_native_connection_available(self, options, scope=_NATIVE_CONNECT_SCOPE.get())
+        except AssertionError as error:
+            if _is_error_data_redacted(error):
+                del self, options
+            raise
+        if (
+            self._session_audio_budget is not None
+            and self._session_audio_budget.terminal is not None
+        ):
+            # A direct connection can follow a fully drained limited session.
+            self._session_audio_budget = None
         previous_model = self.model
         self._connection_attempt_active = True
 
@@ -834,9 +926,26 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def _emit_event(self, event: RealtimeModelEvent) -> None:
         """Emit an event to the listeners."""
-        # Copy list to avoid modification during iteration
+        budget = self._session_audio_budget
+        if budget is None:
+            for listener in list(self._listeners):
+                await listener.on_event(event)
+            return
+
+        if budget.terminal is not None and isinstance(event, RealtimeModelExceptionEvent):
+            _detach_data_redacted_error_traceback(event.exception)
+
+        # Child tasks inherit only an opaque marker. Remove it when the callback
+        # returns so a later close from that child waits for shutdown as usual.
         for listener in list(self._listeners):
-            await listener.on_event(event)
+            scope = object()
+            budget.callbacks[scope] = asyncio.current_task()
+            token = _LISTENER_SCOPES.set((*_LISTENER_SCOPES.get(), scope))
+            try:
+                await listener.on_event(event)
+            finally:
+                del budget.callbacks[scope]
+                _LISTENER_SCOPES.reset(token)
 
     async def _emit_normal_disconnect(self) -> None:
         logger.debug("WebSocket connection closed normally")
@@ -845,6 +954,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             await self._emit_event(RealtimeModelEndOfStreamEvent())
 
     async def _listen_for_messages(self):
+        if self._session_audio_budget is not None and self._websocket_task is None:
+            # An eager task can enter a listener before connect records the reader.
+            await asyncio.sleep(0)
         assert self._websocket is not None, "Not connected"
 
         try:
@@ -892,6 +1004,24 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def send_event(self, event: RealtimeModelSendEvent) -> None:
         """Send an event to the model."""
+        budget = self._session_audio_budget
+        if budget is None:
+            return await self.__dispatch_send_event(event)
+        budget.pending_operations += 1
+        try:
+            if budget.terminal is None:
+                return await self.__dispatch_send_event(event)
+        except (BufferError, AssertionError, _RealtimeInterruptError):
+            if budget.terminal is None:
+                raise
+        finally:
+            budget.pending_operations -= 1
+        # An interrupt can collect several send errors. Detach their payloads.
+        reason = budget.terminal
+        del self, event, budget
+        _raise_audio_stop(reason)
+
+    async def __dispatch_send_event(self, event: RealtimeModelSendEvent) -> None:
         if isinstance(event, RealtimeModelSendRawMessage):
             converted = _ConversionHelper.try_convert_raw_message(event)
             if converted is not None:
@@ -928,7 +1058,21 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         self, event: RealtimeModelSendEvent, send_if: Callable[[], bool]
     ) -> bool:
         if isinstance(event, RealtimeModelSendUserInput):
-            return await self._send_user_input(event, send_if=send_if)
+            budget = self._session_audio_budget
+            if budget is None:
+                return await self._send_user_input(event, send_if=send_if)
+            budget.pending_operations += 1
+            try:
+                if budget.terminal is None:
+                    return await self._send_user_input(event, send_if=send_if)
+            except (BufferError, AssertionError):
+                if budget.terminal is None:
+                    raise
+            finally:
+                budget.pending_operations -= 1
+            reason = budget.terminal
+            del self, event, send_if, budget
+            _raise_audio_stop(reason)
         return await super().send_event_if(event, send_if)
 
     def _out_of_band_text_mode(self, response_id: str) -> Literal["standalone", "parallel"] | None:
@@ -943,6 +1087,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def _send_raw_message(self, event: OpenAIRealtimeClientEvent) -> None:
         """Send a raw message to the model."""
+        _check_audio_send(self._session_audio_budget)
         assert self._websocket is not None, "Not connected"
         if isinstance(event, OpenAISessionUpdateEvent):
             if event.event_id is None:
@@ -969,6 +1114,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         self, event: OpenAIRealtimeClientEvent, send_if: Callable[[], bool]
     ) -> bool:
         """Recheck a precondition at the WebSocket send boundary."""
+        _check_audio_send(self._session_audio_budget)
         assert self._websocket is not None, "Not connected"
         payload = event.model_dump_json(exclude_unset=True)
         if not send_if():
@@ -996,8 +1142,13 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         # response sequencing must be released explicitly.
         await self._response_create_sequencer.release_waiters()
 
-    async def _reserve_response_create_request(self, *, manual: bool = False) -> int:
-        return await self._response_create_sequencer.reserve_response_create_request(manual=manual)
+    async def _reserve_response_create_request(
+        self, *, manual: bool = False, gate: _ResponseGate | None = None
+    ) -> int:
+        _check_audio_send(self._session_audio_budget)
+        return await self._response_create_sequencer.reserve_response_create_request(
+            manual=manual, gate=gate
+        )
 
     async def _clear_pending_response_create(self, event_id: str | None = None) -> bool:
         return await self._response_create_sequencer.clear_pending_response_create(event_id)
@@ -1038,6 +1189,12 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         manual: bool = False,
     ) -> None:
         try:
+            if (
+                self._session_audio_budget is not None
+                and asyncio.current_task() not in self._response_create_tasks
+            ):
+                # Let an eager task register before calling any listeners.
+                await asyncio.sleep(0)
             await self._send_response_create_when_idle(
                 request_version,
                 response_create=response_create,
@@ -1068,6 +1225,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
         response_create: OpenAIResponseCreateEvent | None = None,
         manual: bool = False,
     ) -> None:
+        _check_audio_send(self._session_audio_budget)
         task = asyncio.create_task(
             self._send_response_create_in_background(
                 request_version,
@@ -1145,9 +1303,7 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
         if event.start_response:
             gate = event.response_gate if isinstance(event, _SkillToolOutput) else None
-            request_version = await self._response_create_sequencer.reserve_response_create_request(
-                gate=gate
-            )
+            request_version = await self._reserve_response_create_request(gate=gate)
             self._start_response_create(request_version)
 
     def _get_playback_state(self) -> RealtimePlaybackState:
@@ -1449,12 +1605,23 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
 
     async def close(self) -> None:
         """Close the session."""
+        budget = self._session_audio_budget
+        if budget is not None:
+            # A reader or deferred sender cannot join itself. Ask the session to
+            # close so the worker stays registered until it has actually stopped.
+            if budget.request_close is not None and budget.in_transport_callback(self):
+                budget.request_close()
+                return
+            # A direct close can outlive automatic cleanup of the same transport.
+            budget.pending_operations += 1
         transport_teardown_started = False
         try:
             await self._cancel_response_create_tasks()
             # A cancellation above leaves the websocket and its listener running, so the
             # connection is only considered gone from this point on.
             transport_teardown_started = True
+            if budget is not None and budget.terminal is None:
+                budget.terminal = "closed"
             cleanup_error: BaseException | None = None
 
             if self._websocket:
@@ -1466,10 +1633,11 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                 finally:
                     self._websocket = None
 
-            if self._websocket_task:
-                self._websocket_task.cancel()
+            reader = self._websocket_task
+            if reader is not None:
+                reader.cancel()
                 try:
-                    await self._websocket_task
+                    await reader
                 except asyncio.CancelledError:
                     pass
                 except BaseException as exc:
@@ -1477,7 +1645,9 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
                         cleanup_error = exc
                 finally:
                     self._websocket_task = None
-            else:
+            # Shutdown can cancel an exiting reader while it joins deferred sends.
+            # The next connection must not wait for the old response.done.
+            if reader is None or budget is not None:
                 try:
                     await self._release_response_waiters()
                 except BaseException as exc:
@@ -1487,10 +1657,14 @@ class OpenAIRealtimeWebSocketModel(RealtimeModel):
             if cleanup_error is not None:
                 raise cleanup_error
         finally:
-            if transport_teardown_started:
-                self._reset_connection_state()
-            else:
-                self._clear_response_audio_indexes()
+            try:
+                if transport_teardown_started:
+                    self._reset_connection_state()
+                else:
+                    self._clear_response_audio_indexes()
+            finally:
+                if budget is not None:
+                    budget.pending_operations -= 1
 
     def _reset_connection_state(self) -> None:
         # The runner reuses one model instance across runs and connect() accepts a new
@@ -2196,7 +2370,12 @@ class OpenAIRealtimeSIPModel(OpenAIRealtimeWebSocketModel):
 
     async def connect(self, options: RealtimeModelConfig) -> None:
         sip_options = options.copy()
-        await super().connect(sip_options)
+        try:
+            await super().connect(sip_options)
+        except AssertionError as error:
+            if _is_error_data_redacted(error):
+                del self, options, sip_options
+            raise
 
 
 class _ConversionHelper:
