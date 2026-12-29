@@ -134,10 +134,21 @@ class _RealtimeSessionClosedSentinel:
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class _QueuedAudio:
-    """Keep the original payload size until the last queued view is read."""
+    """Keep both charges until the last queued view is read."""
 
     event: RealtimeRawModelEvent | RealtimeAudio
     size: int
+    overhead: int
+
+
+def _audio_event_overhead(*identifiers: object) -> int:
+    # Reserve up to four bytes per character without making encoded copies of large IDs.
+    size = sum(
+        len(value) * (1 if value.isascii() else 4)
+        for value in identifiers
+        if isinstance(value, str)
+    )
+    return max(_AudioBuffer.MIN_PAYLOAD_OVERHEAD, size)
 
 
 class _CustomModelOwners(dict[object, Literal["pending", "connected", "closing", "exclusive"]]):
@@ -744,7 +755,7 @@ class RealtimeSession(RealtimeModelListener):
             if isinstance(event, _QueuedAudio):
                 assert self._audio_buffer is not None
                 self._audio_buffer.queued -= event.size
-                self._audio_buffer.queued_payloads -= 1
+                self._audio_buffer.queued_overhead -= event.overhead
                 event = event.event
             yield cast(RealtimeSessionEvent, event)
             # Release the previous event before an error can capture it in this frame.
@@ -1347,47 +1358,54 @@ class RealtimeSession(RealtimeModelListener):
             return False
         budget = self._audio_buffer
         if budget is not None and isinstance(event, (RealtimeRawModelEvent, RealtimeAudio)):
-            payload = self._queued_audio_payload(event)
-            # Empty chunks still occupy queue entries. Shared views count only once.
-            size = max(1, len(payload)) if payload is not None else 0
-            if size and (
-                budget.queued + size > budget.limit
-                or budget.queued_payloads >= budget.payload_limit
+            queued = self._queued_audio(event)
+            if queued is not None and (
+                budget.queued + queued.size > budget.limit
+                or budget.queued_overhead + queued.overhead > budget.overhead_limit
             ):
                 # Waiting for space here would also block interrupts on the WebSocket.
                 budget.terminal = "overflow"
                 while not self._event_queue.empty():
                     self._event_queue.get_nowait()
                 budget.queued = 0
-                budget.queued_payloads = 0
+                budget.queued_overhead = 0
                 # The transport may need to cancel the current listener to close.
                 self._start_cleanup()
                 return False
-            if size:
-                budget.queued += size
-                budget.queued_payloads += 1
-                self._event_queue.put_nowait(_QueuedAudio(event, size))
+            if queued is not None:
+                budget.queued += queued.size
+                budget.queued_overhead += queued.overhead
+                self._event_queue.put_nowait(queued)
                 return True
         await self._event_queue.put(event)
         return True
 
-    def _queued_audio_payload(
-        self, event: RealtimeRawModelEvent | RealtimeAudio
-    ) -> bytes | str | None:
+    def _queued_audio(self, event: RealtimeRawModelEvent | RealtimeAudio) -> _QueuedAudio | None:
         if isinstance(event, RealtimeAudio):
-            return event.audio.data
-        model_event = event.data
-        if model_event.type == "audio":
-            # Normally the playback event follows and retains the same bytes.
-            if model_event.response_id in self._interrupted_response_ids:
-                return model_event.data
-        elif model_event.type == "raw_server_event":
-            data = model_event.data
+            audio = event.audio
+        elif event.data.type == "audio":
+            # Playback normally holds the same bytes and IDs until the next queue entry.
+            audio = event.data
+            if audio.response_id not in self._interrupted_response_ids:
+                return None
+        elif event.data.type == "raw_server_event":
+            data = event.data.data
             if isinstance(data, dict) and data.get("type") == "response.output_audio.delta":
                 delta = data.get("delta")
                 if isinstance(delta, str):
-                    return delta
-        return None
+                    return _QueuedAudio(
+                        event,
+                        max(1, len(delta)),
+                        _audio_event_overhead(
+                            data.get("event_id"), data.get("item_id"), data.get("response_id")
+                        ),
+                    )
+            return None
+        else:
+            return None
+        return _QueuedAudio(
+            event, max(1, len(audio.data)), _audio_event_overhead(audio.item_id, audio.response_id)
+        )
 
     def _put_event_nowait(self, event: RealtimeSessionEvent) -> bool:
         """Put an event into the unbounded queue from a synchronous callback."""

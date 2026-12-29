@@ -636,13 +636,14 @@ _LISTENER_SCOPES: _ContextVar[tuple[object, ...]] = _ContextVar(
 class _AudioBuffer:
     """One opt-in budget, shared with the native transport for the life of the session."""
 
+    MIN_PAYLOAD_OVERHEAD = 512
+
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.queued = 0
-        # Tiny payloads retain hundreds of bytes of event objects. Allow at least
-        # the encoded and decoded payloads of one frame, subject to the byte limit.
-        self.payload_limit = max(2, limit // 512)
-        self.queued_payloads = 0
+        # Reserve space for both encoded and decoded events even at small audio limits.
+        self.overhead_limit = max(2 * self.MIN_PAYLOAD_OVERHEAD, limit)
+        self.queued_overhead = 0
         self.terminal: Literal["closed", "overflow"] | None = None
         self.pending_operations = 0
         self.callbacks: dict[object, asyncio.Task[Any] | None] = {}

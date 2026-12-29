@@ -191,6 +191,44 @@ async def test_tiny_audio_cannot_fill_the_queue_with_event_objects(data: bytes) 
             await anext(events)
 
 
+async def test_audio_identifier_budget_follows_the_last_shared_view() -> None:
+    model = ScriptedRealtimeModel()
+
+    def chunk(prefix: str) -> RealtimeModelAudioEvent:
+        # Each pair of IDs occupies 1024 bytes of the metadata allowance.
+        return RealtimeModelAudioEvent(
+            data=b"x", item_id=prefix * 512, response_id="🎤" * 128, content_index=0
+        )
+
+    async with await runner(model, 2048).run() as session:
+        events = aiter(session)
+        assert (await anext(events)).type == "history_updated"
+        await model.emit(chunk("a"), chunk("b"))
+        raw = await anext(events)
+        playback = await anext(events)
+        assert raw.type == "raw_model_event" and playback.type == "audio"
+        assert playback.audio is raw.data and playback.item_id == "a" * 512
+        await model.emit(chunk("c"))
+        assert (await anext(events)).type == "raw_model_event"
+        # Reading the second raw view alone leaves its IDs queued for playback.
+        await model.emit(chunk("d"))
+        with pytest.raises(BufferError, match="max_buffered_audio_bytes"):
+            await anext(events)
+
+
+async def test_raw_audio_delta_includes_server_event_id_in_overhead() -> None:
+    model = ScriptedRealtimeModel()
+    async with await runner(model, 7).run() as session:
+        events = aiter(session)
+        assert (await anext(events)).type == "history_updated"
+        # The audio fits exactly, but the three IDs together exceed the raw payload's allowance.
+        frame = json.loads(audio_frame())
+        frame["event_id"] = "e" * 511
+        await model.emit(RealtimeModelRawServerEvent(data=frame), audio())
+        with pytest.raises(BufferError, match="max_buffered_audio_bytes"):
+            await anext(events)
+
+
 async def test_unread_playback_still_counts_after_reading_raw_audio() -> None:
     model = ScriptedRealtimeModel()
     async with await runner(model, 3).run() as session:
