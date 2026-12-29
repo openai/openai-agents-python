@@ -511,7 +511,7 @@ async def _completed_stream_history(model: str, chunks: list[ChatCompletionChunk
             for index in message_indexes:
                 assert event.response.output[index].type == "message"
             return [item.model_dump() for item in event.response.output]
-    pytest.fail("Missing response.completed event")
+    raise AssertionError("Missing response.completed event")
 
 
 async def test_late_reasoning_keeps_the_streamed_call_with_its_text() -> None:
