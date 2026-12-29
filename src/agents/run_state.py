@@ -282,6 +282,10 @@ RESPONSE_METADATA_SCHEMA_VERSION = "1.28"
 PROVIDER_ITEMS_SCHEMA_VERSION = "1.29"
 SKILL_CATALOG_SCHEMA_VERSION = "1.30"
 RENEWAL_SCHEMA_VERSION = "1.31"
+_AMBIGUOUS_HANDOFF_DESTINATION = (
+    "Cannot resume an ambiguous handoff destination. "
+    "Use unique agent names before starting a persistable run."
+)
 _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
@@ -2889,8 +2893,10 @@ class RunState(Generic[TContext, TAgent]):
         Hook instance attributes do not identify agents in schema 1.21 or later.
         Same-name agents that cannot be distinguished without those attributes are
         rejected. Older snapshots are rejected if hook state could have changed
-        their identity ordering. Use unique names before starting new persistable
-        runs; renaming agents does not repair an ambiguous existing checkpoint.
+        their identity ordering. When a run is ready for its next model call, restoration
+        also rejects a handoff destination distinguishable only by graph traversal order.
+        Use unique names before starting new persistable runs. Renaming agents
+        does not repair an ambiguous existing checkpoint.
 
         Executing pending local MCP calls requires recipient bindings written by schema 1.18
         or later.
@@ -2983,8 +2989,10 @@ class RunState(Generic[TContext, TAgent]):
         Hook instance attributes do not identify agents in schema 1.21 or later.
         Same-name agents that cannot be distinguished without those attributes are
         rejected. Older snapshots are rejected if hook state could have changed
-        their identity ordering. Use unique names before starting new persistable
-        runs; renaming agents does not repair an ambiguous existing checkpoint.
+        their identity ordering. When a run is ready for its next model call, restoration
+        also rejects a handoff destination distinguishable only by graph traversal order.
+        Use unique names before starting new persistable runs. Renaming agents
+        does not repair an ambiguous existing checkpoint.
 
         Executing pending local MCP calls requires recipient bindings written by schema 1.18
         or later.
@@ -5140,6 +5148,17 @@ async def _build_run_state_from_json(
     if current_agent is None:
         raise validation_error_factory("Run state agent not found in agent map", UserError)
 
+    # A completed handoff resumes directly on this agent, even when a filter removed
+    # the transfer items. A traversal ordinal cannot identify it on another worker.
+    current_step_data = state_json.get("current_step")
+    if (
+        current_step_data
+        and current_step_data.get("type") == "next_step_run_again"
+        and current_agent is not initial_agent
+        and id(current_agent) in _get_ambiguous_agent_ids(initial_agent)
+    ):
+        raise validation_error_factory(_AMBIGUOUS_HANDOFF_DESTINATION, UserError)
+
     context_data = state_json["context"]
     usage = deserialize_usage(context_data.get("usage", {}))
 
@@ -5533,7 +5552,6 @@ async def _build_run_state_from_json(
                 "Invalid tool output guardrail result boundary", UserError
             )
 
-    current_step_data = state_json.get("current_step")
     if current_step_data and current_step_data.get("type") == "next_step_run_again":
         from .run_internal.run_steps import NextStepRunAgain
 
@@ -6622,6 +6640,7 @@ def _clone_original_input(original_input: str | list[Any]) -> str | list[Any]:
 
 _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
+        _AMBIGUOUS_HANDOFF_DESTINATION,
         _AMBIGUOUS_MCP_REJECTION,
         "Invalid skill catalog schema version.",
         "RunState cannot distinguish routes to skill owners. Use unique agent names.",
