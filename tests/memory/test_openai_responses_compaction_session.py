@@ -237,7 +237,8 @@ class TestOpenAIResponsesCompactionSession:
                 side_effect=fail_once,
             ):
                 with pytest.raises(RuntimeError, match="replacement failed"):
-                    await session.run_compaction({"force": True})
+                    # Use the server chain so local expiry still exercises failed replacement.
+                    await session.run_compaction({"force": True, "response_id": "resp_rollback"})
             client.responses.compact.assert_awaited_once()
             assert await encrypted.get_items() == [live_item]
         finally:

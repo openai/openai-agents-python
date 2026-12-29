@@ -46,6 +46,10 @@ _ALL_SESSION_ITEMS_LIMIT = 2_147_483_647
 OpenAIResponsesCompactionMode = Literal["previous_response_id", "input", "auto"]
 
 
+_CompactionRead = tuple[list[TResponseInputItem], bool, Callable[[int], bool] | None]
+_CompactionReader = Callable[[int | None], Awaitable[_CompactionRead]]
+
+
 def _is_automatic_compaction(wrapper: RunContextWrapper[Any] | None) -> bool:
     return wrapper is not None and bool(getattr(wrapper, "_session_compaction_is_automatic", False))
 
@@ -285,8 +289,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         args: OpenAIResponsesCompactionArgs | None,
         *,
         wrapper: RunContextWrapper[Any] | None,
-        read_items: Callable[[int | None], Awaitable[tuple[list[TResponseInputItem], bool]]]
-        | None = None,
+        read_items: _CompactionReader | None = None,
         prepare_items: Callable[[list[TResponseInputItem]], list[TResponseInputItem]] | None = None,
         read_snapshot: Callable[[int], Awaitable[_CompactionSnapshot | None]] | None = None,
     ) -> None:
@@ -327,8 +330,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         args: OpenAIResponsesCompactionArgs | None,
         *,
         wrapper: RunContextWrapper[Any] | None,
-        read_items: Callable[[int | None], Awaitable[tuple[list[TResponseInputItem], bool]]]
-        | None = None,
+        read_items: _CompactionReader | None = None,
         prepare_items: Callable[[list[TResponseInputItem]], list[TResponseInputItem]] | None = None,
         read_snapshot: Callable[[int], Awaitable[_CompactionSnapshot | None]] | None = None,
     ) -> None:
@@ -404,7 +406,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         )
         if decision is None:
             return
-        compaction_candidate_items, session_items, _ = decision
+        session_items, _, _ = decision
         # A policy veto can end the run before the snapshot ownership check.
         if (
             is_automatic
@@ -424,6 +426,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         if is_automatic and _stop_requested():
             return
 
+        compaction_candidate_items = select_compaction_candidate_items(session_items)
         force = args.get("force", False) if args else False
         should_compact = force or self.should_trigger_compaction(
             {
@@ -449,6 +452,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             )
             return
 
+        input_is_current: Callable[[int], bool] | None = None
         suffix_start = 0
         if is_automatic:
             approved_session_items = session_items
@@ -481,7 +485,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 )
                 if coverage is None or _stop_requested():
                     return
-                _, session_items, complete = coverage
+                session_items, complete, input_is_current = coverage
             # Consume model occurrences in order, allowing additional model-only items
             # between stored items while rejecting reordered or missing occurrences.
             # Replay may omit an old reasoning ID, but new caller input and filters can
@@ -559,7 +563,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             if check_history is None:
                 check_history = getattr(self.underlying_session, "_read_compaction_items", None)
             if check_history is not None:
-                verified, complete = await check_history(rollback_limit)
+                verified, complete, input_is_current = await check_history(rollback_limit)
                 if not complete or not _matches_manual_window(session_items, verified):
                     return
                 if _has_incomplete_tool_groups(verified, automatic=False):
@@ -608,6 +612,14 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         )
 
         if snapshot is not None:
+            # A TTL veto starts no transaction, so the caller still owns its generation.
+            if (
+                resolved_mode == "input"
+                and snapshot.input_is_current is not None
+                and not snapshot.input_is_current(len(session_items))
+            ):
+                self._response_id = None
+                return
             committed_tail: _CompactionTail | None = None
 
             async def replace_snapshot(snapshot: _CompactionSnapshot) -> bool:
@@ -651,19 +663,27 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         else:
             # Manual calls and legacy complete snapshots retain whole-history
             # replacement with the existing rollback semantics.
-            stored_output_items = (
-                prepare_items(output_items) if prepare_items is not None else output_items
-            )
             # Refresh after the API request so rollback cannot revive items that
             # expired while awaiting compaction. This read still honors the budget.
             previous_items, matches = await self._read_rollback_items(
                 observe_tail=read_items is None
             )
+            # Expiry can shorten the read or leave the selected envelopes in place.
+            # Keep the confirmed tail because a short read can also be a lagging replica.
+            if resolved_mode == "input" and (
+                len(previous_items) < len(session_items)
+                or (input_is_current is not None and not input_is_current(len(session_items)))
+            ):
+                self._response_id = None
+                return
             if not matches:
                 return
             # A pending call may become visible only after the provider returns.
             if not is_automatic and _has_incomplete_tool_groups(previous_items, automatic=False):
                 return
+            stored_output_items = (
+                prepare_items(output_items) if prepare_items is not None else output_items
+            )
             try:
                 await self._replace_underlying_session_items(
                     output_items=stored_output_items, previous_items=previous_items, wrapper=wrapper
@@ -908,8 +928,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         store: bool | None = None,
         *,
         expected_generation: int | None = None,
-        read_items: Callable[[int | None], Awaitable[tuple[list[TResponseInputItem], bool]]]
-        | None = None,
+        read_items: _CompactionReader | None = None,
     ) -> None:
         async with self._mutation_lock:
             scope = self._compaction_scope
@@ -923,7 +942,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             decision = await self._ensure_compaction_candidates(read_items)
             if decision is None or _stop_requested():
                 return
-            compaction_candidate_items, session_items, _ = decision
+            session_items, _, _ = decision
+            compaction_candidate_items = select_compaction_candidate_items(session_items)
             resolved_mode = self._resolve_compaction_mode_for_response(
                 response_id=response_id,
                 store=store,
@@ -1088,19 +1108,19 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
 
     async def _ensure_compaction_candidates(
         self,
-        read_items: Callable[[int | None], Awaitable[tuple[list[TResponseInputItem], bool]]]
-        | None = None,
+        read_items: _CompactionReader | None = None,
         *,
         limit: int | None = None,
         budget: int | None = None,
-    ) -> tuple[list[TResponseInputItem], list[TResponseInputItem], bool] | None:
+    ) -> _CompactionRead | None:
         """Return no decision until the store confirms the appended tail."""
+        input_is_current = None
         if read_items is None:
             read_items = getattr(self.underlying_session, "_read_compaction_items", None)
         if read_items is not None:
             # Encrypted policy reads own their logical view, including expiry.
             self._compaction_window = None
-            items, complete = await read_items(limit)
+            items, complete, input_is_current = await read_items(limit)
         elif limit is not None or self._compaction_scope is not None:
             items = await self.underlying_session.get_items(limit=limit)
             complete = limit is not None and len(items) < limit
@@ -1112,7 +1132,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             bound = None
             if isinstance(window, list):
                 if not window or self._preserves_history_on_append:
-                    return select_compaction_candidate_items(window), window[:], False
+                    return window[:], False, None
                 bound = len(window)
             elif window is not None and not window.use_default_limit:
                 # Preserve the previous decision window plus acknowledged batches.
@@ -1132,14 +1152,14 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                         window.expected, use_default_limit=False, observed_count=len(items)
                     )
                     history = _normalize_compaction_session_items(items)
-                    return select_compaction_candidate_items(history), history, False
+                    return history, False, None
             elif not self._observe_compaction_tail(items):
                 return None
             history = _normalize_compaction_session_items(items)
             self._compaction_window = history
-            return select_compaction_candidate_items(history), history[:], False
+            return history[:], False, None
         history = _normalize_compaction_session_items(items)
-        return select_compaction_candidate_items(history), history, complete
+        return history, complete, input_is_current
 
 
 def _strip_orphaned_assistant_ids(
