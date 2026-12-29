@@ -6,6 +6,7 @@ import dataclasses
 import importlib
 import inspect
 import json
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, fields
 from enum import Enum
 from pathlib import Path
@@ -28,6 +29,7 @@ from agents.extensions.experimental.codex import (
     codex_tool,
 )
 from agents.extensions.experimental.codex.codex_tool import CodexToolInputItem
+from agents.extensions.experimental.codex.exec import CodexExec, CodexExecArgs
 from agents.lifecycle import RunHooks
 from agents.run_config import RunConfig
 from agents.run_context import RunContextWrapper
@@ -711,6 +713,66 @@ async def test_codex_tool_persists_session() -> None:
 
     assert state.start_calls == 1
     assert state.resume_calls == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
+async def test_codex_tool_persisted_thread_startup(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    # Pause the CLI stream before the real Thread learns its ID and observe each resume request.
+    started = asyncio.Event()
+    release = asyncio.Event()
+    requests: list[str | None] = []
+
+    async def run(self: CodexExec, args: CodexExecArgs) -> AsyncIterator[str]:
+        requests.append(args.thread_id)
+        if len(requests) == 1:
+            started.set()
+            await release.wait()
+            if outcome == "failure":
+                raise RuntimeError("startup failed")
+        yield json.dumps({"type": "thread.started", "thread_id": args.thread_id or "first"})
+
+    monkeypatch.setattr(CodexExec, "run", run)
+    tool = codex_tool(
+        codex=Codex(codex_path_override="unused"), persist_session=True, failure_error_function=None
+    )
+
+    async def invoke(call_id: str, thread_id: str | None = None) -> CodexToolResult:
+        payload = json.dumps(
+            {"inputs": [{"type": "text", "text": "hello"}], "thread_id": thread_id}
+        )
+        ctx = ToolContext(None, tool_name=tool.name, tool_call_id=call_id, tool_arguments=payload)
+        return await tool.on_invoke_tool(ctx, payload)
+
+    first = asyncio.create_task(invoke("initial"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        with pytest.raises(UserError, match="initializing"):
+            await invoke("explicit", "other")
+        with pytest.raises(UserError, match="initializing"):
+            await invoke("implicit")
+        assert requests == [None]
+    finally:
+        if outcome == "cancel":
+            first.cancel()
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+
+    if outcome == "success":
+        assert first.result().thread_id == "first"
+        with pytest.raises(UserError, match="already has an active thread"):
+            await invoke("mismatch", "other")
+        expected_id = "first"
+    else:
+        with pytest.raises(asyncio.CancelledError if outcome == "cancel" else RuntimeError):
+            first.result()
+        assert (await invoke("retry", "other")).thread_id == "other"
+        expected_id = "other"
+
+    assert (await invoke("follow-up")).thread_id == expected_id
+    assert requests == ([None, "first"] if outcome == "success" else [None, "other", "other"])
 
 
 @pytest.mark.asyncio

@@ -268,6 +268,11 @@ def codex_tool(
 ) -> FunctionTool:
     """Create a Codex tool. Set parameter_validation_mode="json" for Pydantic's JSON input mode.
 
+    With ``persist_session=True``, all calls to this tool instance share one Codex thread.
+    Calls that overlap its initialization fail until the thread ID is available.
+    For independent conversations, use ``use_run_context_thread_id=True`` with separate
+    contexts and leave ``persist_session`` disabled.
+
     By default, the tool rejects local images. To allow a specific image, pass
     ``image_attachments={"diagram": "/app/diagram.png"}`` and tell the model to use
     ``"diagram"`` as the ``path`` of a ``local_image`` input.
@@ -366,6 +371,7 @@ def codex_tool(
 
     async def _on_invoke_tool(ctx: ToolContext[Any], input_json: str) -> Any:
         nonlocal persisted_thread
+        thread: Thread | None = None
         resolved_thread_id: str | None = None
         try:
             parsed = _parse_tool_input(parameters_model, input_json, parameter_validation_mode)
@@ -437,6 +443,10 @@ def codex_tool(
                 enabled=resolved_options.use_run_context_thread_id,
             )
             raise
+        finally:
+            # Only the initializing call can release a thread that never acquired an ID.
+            if thread is not None and persisted_thread is thread and thread.id is None:
+                persisted_thread = None
 
     function_tool = _build_wrapped_function_tool(
         name=name,
@@ -1048,13 +1058,14 @@ def _get_or_create_persisted_thread(
     existing_thread: Thread | None,
 ) -> Thread:
     if existing_thread is not None:
-        if thread_id:
-            existing_id = existing_thread.id
-            if existing_id and existing_id != thread_id:
-                raise UserError(
-                    "Codex tool is configured with persist_session=true "
-                    + "and already has an active thread."
-                )
+        existing_id = existing_thread.id
+        if existing_id is None:
+            raise UserError("Codex is still initializing the persisted thread. Retry later.")
+        if thread_id and existing_id != thread_id:
+            raise UserError(
+                "Codex tool is configured with persist_session=true "
+                + "and already has an active thread."
+            )
         return existing_thread
 
     return _get_thread(codex, thread_id, thread_options)
