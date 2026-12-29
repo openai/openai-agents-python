@@ -165,28 +165,15 @@ class CodexExec:
 
         async def _watch_signal(signal: asyncio.Event) -> None:
             await signal.wait()
-            _stop()
-
-        stderr_task = asyncio.create_task(_drain_stderr())
-        try:
-            if process.stdin is None:
-                raise RuntimeError("Codex subprocess has no stdin")
-            if process.stdout is None:
-                raise RuntimeError("Codex subprocess has no stdout")
-            stdout = process.stdout
-            process.stdin.write(args.input.encode("utf-8"))
-            await process.stdin.drain()
-            process.stdin.close()
-        except BaseException:
             with contextlib.suppress(ProcessLookupError):
-                _stop(kill=True)
-            await asyncio.shield(_discard_prompt(process, stderr_task, tree_stop))
-            raise
-
-        cancel_task: asyncio.Task[None] | None = None
-        if args.signal is not None:
-            # Mirror AbortSignal semantics by terminating the subprocess.
-            cancel_task = asyncio.create_task(_watch_signal(args.signal))
+                _stop()
+            # Keep reading the CLI's final output until it exits. Process.wait() itself
+            # can depend on inherited pipes closing, even after returncode is set.
+            if tree_stop is not None:
+                await asyncio.shield(tree_stop)
+            while process.returncode is None:  # noqa: ASYNC110 - No independent exit event.
+                await asyncio.sleep(0.01)
+            await _disconnect_pipes(process, drain=True)
 
         async def _read_stdout_line() -> bytes:
             if args.idle_timeout_seconds is None:
@@ -204,7 +191,8 @@ class CodexExec:
 
                 if args.signal is not None:
                     args.signal.set()
-                _stop()
+                with contextlib.suppress(ProcessLookupError):
+                    _stop()
 
                 raise RuntimeError(f"Codex stream idle for {args.idle_timeout_seconds} seconds.")
             finally:
@@ -213,7 +201,21 @@ class CodexExec:
                 with contextlib.suppress(asyncio.CancelledError):
                     await read_task
 
+        cancel_task: asyncio.Task[None] | None = None
+        stderr_task = asyncio.create_task(_drain_stderr())
         try:
+            if process.stdin is None:
+                raise RuntimeError("Codex subprocess has no stdin")
+            if process.stdout is None:
+                raise RuntimeError("Codex subprocess has no stdout")
+            stdout = process.stdout
+            process.stdin.write(args.input.encode("utf-8"))
+            await process.stdin.drain()
+            process.stdin.close()
+
+            if args.signal is not None:
+                cancel_task = asyncio.create_task(_watch_signal(args.signal))
+
             while True:
                 line = await _read_stdout_line()
                 if not line:
@@ -221,31 +223,24 @@ class CodexExec:
                 yield line.decode("utf-8").rstrip("\n")
 
             await process.wait()
+            await stderr_task
+            # EOF can win the race with the signal watcher while stdin is still flushing.
+            _abort_stdin(process)
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                _stop(kill=True)
+            await asyncio.shield(_discard_process(process, stderr_task, tree_stop))
+            raise
+        finally:
             if cancel_task is not None:
                 cancel_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await cancel_task
+                await asyncio.gather(cancel_task, return_exceptions=True)
+            if tree_stop is not None:
+                await asyncio.shield(tree_stop)
 
-            if process.returncode not in (0, None):
-                await stderr_task
-                stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-                raise RuntimeError(
-                    f"Codex exec exited with code {process.returncode}: {stderr_text}"
-                )
-        finally:
-            if cancel_task is not None and not cancel_task.done():
-                cancel_task.cancel()
-            _stop(kill=True)
-            try:
-                while await stdout.read(1024):
-                    pass
-            finally:
-                try:
-                    await stderr_task
-                finally:
-                    await process.wait()
-                    if tree_stop is not None:
-                        await asyncio.shield(tree_stop)
+        if process.returncode not in (0, None):
+            stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+            raise RuntimeError(f"Codex exec exited with code {process.returncode}: {stderr_text}")
 
     def _build_env(self, args: CodexExecArgs) -> dict[str, str]:
         # Respect env overrides when provided; otherwise copy from os.environ.
@@ -267,7 +262,34 @@ class CodexExec:
         return env
 
 
-async def _discard_prompt(
+def _abort_stdin(process: asyncio.subprocess.Process) -> None:
+    # close() can leave a partial prompt queued behind an inherited stdin reader.
+    stdin = process.stdin
+    if stdin is not None and (not stdin.is_closing() or stdin.transport.get_write_buffer_size()):
+        stdin.transport.abort()
+
+
+async def _disconnect_pipes(process: asyncio.subprocess.Process, *, drain: bool) -> None:
+    _abort_stdin(process)
+    # asyncio's Process exposes no public method to close its read pipes.
+    transport: asyncio.SubprocessTransport | None = getattr(process, "_transport", None)
+    if transport is None:
+        return
+    pipes = [pipe for fd in (1, 2) if (pipe := transport.get_pipe_transport(fd))]
+    if drain:
+        # Let pending callbacks deliver final CLI output, which may pause a reader.
+        # Give paused pipes one more chance to deliver data without waiting for EOF.
+        await asyncio.sleep(0.01)
+        # Unix pipes on Python 3.10 support resume_reading() but not is_reading().
+        for pipe in pipes:
+            if isinstance(pipe, asyncio.ReadTransport) and not pipe.is_closing():
+                pipe.resume_reading()
+        await asyncio.sleep(0.01)
+    for pipe in pipes:
+        pipe.close()
+
+
+async def _discard_process(
     process: asyncio.subprocess.Process,
     stderr_task: asyncio.Task[None],
     tree_stop: asyncio.Task[None] | None,
@@ -277,18 +299,7 @@ async def _discard_prompt(
         if tree_stop is not None:
             await tree_stop
     finally:
-        # A descendant can keep the pipes open after the CLI exits. Discard
-        # unsent bytes and close our readers so cleanup doesn't depend on EOF.
-        # asyncio's Process exposes no public method to close its read pipes.
-        transport: asyncio.SubprocessTransport | None = getattr(process, "_transport", None)
-        if transport is not None:
-            if process.stdin is not None and not process.stdin.is_closing():
-                process.stdin.transport.abort()
-            for fd in (1, 2):
-                if pipe := transport.get_pipe_transport(fd):
-                    pipe.close()
-        elif process.stdin is not None:
-            process.stdin.close()
+        await _disconnect_pipes(process, drain=False)
         stderr_task.cancel()
         await asyncio.gather(stderr_task, return_exceptions=True)
         await process.wait()

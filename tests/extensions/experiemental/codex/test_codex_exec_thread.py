@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import inspect
 import json
@@ -44,6 +45,19 @@ class FakeStdin:
 
     async def drain(self) -> None:
         return None
+
+    def is_closing(self) -> bool:
+        return self.closed
+
+    @property
+    def transport(self) -> FakeStdin:
+        return self
+
+    def get_write_buffer_size(self) -> int:
+        return 0
+
+    def abort(self) -> None:
+        self.close()
 
     def close(self) -> None:
         self.closed = True
@@ -431,38 +445,27 @@ async def test_codex_exec_run_handles_large_single_line_events(
 
 
 @pytest.mark.asyncio
-async def test_codex_exec_run_drains_stdout_before_waiting_for_live_process(
+async def test_codex_exec_run_disconnects_backpressured_stdout_before_waiting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stderr_eof = asyncio.Event()
-    stdout_drained = asyncio.Event()
+    stdout_closed = asyncio.Event()
 
     class BlockingStderr:
         async def read(self, _size: int) -> bytes:
             await stderr_eof.wait()
             return b""
 
-    class BackpressuredStdout:
-        def __init__(self) -> None:
-            self._line_read = False
-            self._unread_chunks = [b"discarded output", b""]
-
-        async def readline(self) -> bytes:
-            if self._line_read:
-                return b""
-            self._line_read = True
-            return b"line\n"
-
-        async def read(self, _size: int) -> bytes:
-            chunk = self._unread_chunks.pop(0)
-            if not chunk:
-                stdout_drained.set()
-            return chunk
+    class Transport:
+        # A paused read pipe prevents wait() from finishing until the pipe is released.
+        def get_pipe_transport(self, fd: int) -> Any:
+            return SimpleNamespace(close=stdout_closed.set if fd == 1 else stderr_eof.set)
 
     class LiveProcess:
         def __init__(self) -> None:
             self.stdin = FakeStdin()
-            self.stdout = BackpressuredStdout()
+            self._transport = Transport()
+            self.stdout = FakeStdout(["line", "unread"])
             self.stderr = BlockingStderr()
             self.returncode: int | None = None
             self.killed = False
@@ -470,7 +473,7 @@ async def test_codex_exec_run_drains_stdout_before_waiting_for_live_process(
 
         async def wait(self) -> None:
             self.wait_called = True
-            await stdout_drained.wait()
+            await stdout_closed.wait()
             self.returncode = -9
 
         def kill(self) -> None:
@@ -497,13 +500,13 @@ async def test_codex_exec_run_drains_stdout_before_waiting_for_live_process(
     await asyncio.wait_for(close_task, timeout=1)
 
     assert killed_before_stderr_eof is True
-    assert stdout_drained.is_set()
+    assert stdout_closed.is_set()
     assert process.wait_called is True
     assert process.returncode == -9
 
 
 @pytest.mark.asyncio
-async def test_codex_exec_run_cancels_pending_timeout_read_before_draining_stdout(
+async def test_codex_exec_run_cancels_pending_timeout_read_before_killing_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     read_started = asyncio.Event()
@@ -519,10 +522,6 @@ async def test_codex_exec_run_cancels_pending_timeout_read_before_draining_stdou
                 raise
             raise AssertionError("readline unexpectedly completed")
 
-        async def read(self, _size: int) -> bytes:
-            assert readline_cancelled.is_set()
-            return b""
-
     class LiveProcess:
         def __init__(self) -> None:
             self.stdin = FakeStdin()
@@ -535,6 +534,7 @@ async def test_codex_exec_run_cancels_pending_timeout_read_before_draining_stdou
             self.returncode = -9
 
         def kill(self) -> None:
+            assert readline_cancelled.is_set()
             self.killed = True
 
         def terminate(self) -> None:
@@ -678,14 +678,21 @@ async def test_codex_thread_reaps_process_after_prompt_error(
 
 @pytest.mark.asyncio
 @pytest.mark.skipif(not hasattr(socket, "recv_fds"), reason="Requires Unix descriptor passing")
-async def test_cancel_during_prompt_write_with_inherited_pipes(
+@pytest.mark.parametrize("stop", ["prompt", "idle", "signal", "signal-stdin", "cancel", "aclose"])
+async def test_stop_codex_with_inherited_pipes(
     monkeypatch: pytest.MonkeyPatch,
+    stop: str,
 ) -> None:
     # Keep copies of the child's pipe ends here, as a descendant could after the CLI exits.
     helper = """
 import socket, sys
 with socket.socket(fileno=int(sys.argv[1])) as channel:
     socket.send_fds(channel, [b"x"], [0, 1, 2])
+    if sys.argv[2] != "prompt":
+        if sys.argv[2] == "idle":
+            sys.stdin.read()
+            sys.exit(0)
+        print('{"type":"thread.started","thread_id":"t"}', flush=True)
     channel.recv(1)
 """
     parent, child = socket.socketpair()
@@ -695,47 +702,201 @@ with socket.socket(fileno=int(sys.argv[1])) as channel:
     launched = asyncio.Event()
     process: asyncio.subprocess.Process | None = None
 
+    queued = stop in ("signal", "signal-stdin", "aclose")
+
     async def launch(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
-        nonlocal process
+        nonlocal process, inherited
         process = await real_exec(
             sys.executable,
             "-I",
             "-c",
             helper,
             str(child.fileno()),
+            stop,
             pass_fds=(child.fileno(),),
             **kwargs,
         )
+        if queued:
+            # Let drain() finish with a partial prompt still queued, regardless of pipe capacity.
+            assert process.stdin is not None
+            process.stdin.transport.set_write_buffer_limits(high=8 * 1024 * 1024)
+        # Pass the descriptors before the SDK starts its idle timer.
+        _, inherited, _, _ = await asyncio.to_thread(socket.recv_fds, parent, 1, 3)
+        assert len(inherited) == 3
         launched.set()
         return process
 
     monkeypatch.setattr(exec_module.asyncio, "create_subprocess_exec", launch)
     thread = Codex(codex_path_override=sys.executable).start_thread()
-    turn = asyncio.create_task(thread.run("x" * (4 * 1024 * 1024)))
+    signal = asyncio.Event()
+    turn: asyncio.Future[Any] | None = None
     try:
-        await asyncio.wait_for(launched.wait(), timeout=10)
-        _, inherited, _, _ = await asyncio.to_thread(socket.recv_fds, parent, 1, 3)
-        assert len(inherited) == 3
-        assert process is not None and process.stdin is not None
-        assert process.stdin.transport.get_write_buffer_size() > 0
-        turn.cancel()
+        if stop == "prompt":
+            turn = asyncio.create_task(thread.run("x" * (4 * 1024 * 1024)))
+            await asyncio.wait_for(launched.wait(), timeout=10)
+            assert process is not None and process.stdin is not None
+            assert process.stdin.transport.get_write_buffer_size() > 0
+            turn.cancel()
+        elif stop == "idle":
+            turn = asyncio.create_task(thread.run("hello", TurnOptions(idle_timeout_seconds=0.1)))
+        else:
+            prompt = "x" * (4 * 1024 * 1024) if queued else "hello"
+            stream = await thread.run_streamed(prompt, TurnOptions(signal=signal))
+            await asyncio.wait_for(anext(stream.events), timeout=10)
+            if queued:
+                assert process is not None and process.stdin is not None
+                assert process.stdin.is_closing()
+                assert process.stdin.transport.get_write_buffer_size() > 0
+            if stop == "signal-stdin":
+                # Keep only stdin inherited. Resume after stdout reaches EOF.
+                os.close(inherited.pop())
+                os.close(inherited.pop())
+                assert process is not None and process.stdout is not None
+                signal.set()
+                await asyncio.wait_for(process.stdout.read(), timeout=5)
+                # Reset the delivered signal before the consumer observes EOF.
+                signal.clear()
+                turn = asyncio.ensure_future(anext(stream.events))
+            elif stop == "aclose":
+                turn = asyncio.ensure_future(stream.events.aclose())
+            else:
+                turn = asyncio.ensure_future(anext(stream.events))
+                # Interrupt the next read after it suspends.
+                asyncio.get_running_loop().call_soon(
+                    signal.set if stop == "signal" else turn.cancel
+                )
+
         done, _ = await asyncio.wait({turn}, timeout=5)
-        assert turn in done, "Cancellation waited for inherited pipes to close"
-        with pytest.raises(asyncio.CancelledError):
+        assert turn in done, f"{stop} waited for inherited pipes to close"
+        if stop == "idle":
+            with pytest.raises(RuntimeError, match="Codex stream idle"):
+                await turn
+        elif stop in ("signal", "signal-stdin"):
+            with pytest.raises(RuntimeError, match="Codex exec exited with code"):
+                await turn
+        elif stop == "aclose":
             await turn
-        assert process.returncode is not None
-        assert process.stdin.is_closing()
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                await turn
+        assert process is not None and process.returncode is not None
+        assert process.stdin is not None and process.stdin.is_closing()
+        assert process.stdin.transport.get_write_buffer_size() == 0
         assert process.stderr is not None and process.stderr.at_eof()
     finally:
         for fd in inherited:
             os.close(fd)
         parent.close()
         child.close()
-        if not turn.done():
+        if process is not None and process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+        if turn is not None:
             turn.cancel()
-        await asyncio.gather(turn, return_exceptions=True)
+            await asyncio.gather(turn, return_exceptions=True)
         if process is not None:
             await process.wait()
+
+
+@pytest.mark.asyncio
+async def test_late_signal_releases_inherited_stderr_after_codex_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The CLI has exited, but a descendant still holds the stderr writer open.
+    stderr = asyncio.StreamReader()
+    stderr.feed_data(b"CLI diagnostic")
+    pipe = SimpleNamespace(close=stderr.feed_eof)
+    exit_observed = asyncio.Event()
+
+    async def wait() -> int:
+        # Let the consumer reach the stderr drain before delivering the signal.
+        exit_observed.set()
+        return 7
+
+    async def launch(*args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(
+            stdin=FakeStdin(),
+            stdout=FakeStdout(['{"type":"thread.started","thread_id":"t"}']),
+            stderr=stderr,
+            returncode=7,
+            wait=wait,
+            _transport=SimpleNamespace(get_pipe_transport=lambda fd: pipe if fd == 2 else None),
+        )
+
+    monkeypatch.setattr(exec_module.asyncio, "create_subprocess_exec", launch)
+    signal = asyncio.Event()
+    thread = Codex(codex_path_override="codex").start_thread()
+    turn = await thread.run_streamed("hello", TurnOptions(signal=signal))
+    async with contextlib.aclosing(turn.events) as events:
+        assert (await anext(events)).type == "thread.started"
+        pending = asyncio.ensure_future(anext(events))
+        try:
+            await asyncio.wait_for(exit_observed.wait(), timeout=2)
+            assert not pending.done()
+            signal.set()
+            done, _ = await asyncio.wait({pending}, timeout=2)
+            assert pending in done, "Signal did not release inherited stderr"
+            with pytest.raises(
+                RuntimeError, match="^Codex exec exited with code 7: CLI diagnostic$"
+            ):
+                await pending
+            assert stderr.at_eof()
+        finally:
+            stderr.feed_eof()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_late_signal_preserves_queued_codex_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Control the boundary between the reader buffer and bytes still in a paused pipe.
+    reader = asyncio.StreamReader()
+    reader.feed_data(b'{"type":"thread.started","thread_id":"t"}\n{"type":"turn.')
+    closed = asyncio.Event()
+
+    class PausedPipe(asyncio.ReadTransport):
+        paused = False
+
+        def is_closing(self) -> bool:
+            return closed.is_set()
+
+        def pause_reading(self) -> None:
+            self.paused = True
+
+        def resume_reading(self) -> None:
+            if self.paused:
+                self.paused = False
+                asyncio.get_running_loop().call_soon(reader.feed_data, b'started"}\n')
+
+        def close(self) -> None:
+            reader.feed_eof()
+            closed.set()
+
+    pipe = PausedPipe()
+
+    async def launch(*args: Any, **kwargs: Any) -> Any:
+        return SimpleNamespace(
+            stdin=FakeStdin(),
+            stdout=reader,
+            stderr=FakeStderr([]),
+            returncode=0,
+            wait=_wait,
+            _transport=SimpleNamespace(get_pipe_transport=lambda fd: pipe if fd == 1 else None),
+        )
+
+    async def _wait() -> int:
+        return 0
+
+    monkeypatch.setattr(exec_module.asyncio, "create_subprocess_exec", launch)
+    signal = asyncio.Event()
+    thread = Codex(codex_path_override="codex").start_thread()
+    turn = await thread.run_streamed("hello", TurnOptions(signal=signal))
+    async with contextlib.aclosing(turn.events) as events:
+        await anext(events)
+        signal.set()
+        # Model a pending data callback that pauses the transport after the signal fires.
+        asyncio.get_running_loop().call_soon(pipe.pause_reading)
+        await asyncio.wait_for(closed.wait(), timeout=2)
+        assert [event.type async for event in events] == ["turn.started"]
 
 
 @pytest.mark.asyncio
@@ -819,7 +980,6 @@ async def test_windows_batch_stop_falls_back_to_launcher(
 ) -> None:
     # Control the OS process boundary so taskkill failures cannot target a real PID.
     stopped = asyncio.Event()
-    drained = asyncio.Event()
     killer_started = asyncio.Event()
     release_killer = asyncio.Event()
     calls: list[tuple[str, ...]] = []
@@ -847,14 +1007,6 @@ async def test_windows_batch_stop_falls_back_to_launcher(
             release_killer.set()
 
     launcher = Launcher(stdout_lines=['{"type":"thread.started","thread_id":"t"}'], returncode=None)
-    assert launcher.stdout is not None
-
-    async def drain(_size: int) -> bytes:
-        drained.set()
-        await stopped.wait()
-        return b""
-
-    monkeypatch.setattr(launcher.stdout, "read", drain)
     killer = Killer()
 
     async def launch(*args: str, **_kwargs: Any) -> Launcher | Killer:
@@ -882,7 +1034,8 @@ async def test_windows_batch_stop_falls_back_to_launcher(
     try:
         await asyncio.wait_for(killer_started.wait(), timeout=2)
         close = asyncio.create_task(turn.events.aclose())
-        await asyncio.wait_for(drained.wait(), timeout=2)
+        # Let close overlap the in-flight tree stop before releasing taskkill.
+        await asyncio.sleep(0)
         if failure == "nonzero":
             assert not stopped.is_set()
             release_killer.set()
