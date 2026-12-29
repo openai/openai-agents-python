@@ -620,7 +620,10 @@ async def test_nested_catalog_protects_the_outer_approval_checkpoint() -> None:
     assert (await Runner.run(parent, state)).final_output == "done"
 
 
-def test_zip_grants_require_matching_application_client(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bom_file", [None, "plugin.json", "mcp.json"])
+def test_zip_grants_require_matching_application_client(
+    tmp_path: Path, bom_file: str | None
+) -> None:
     from agents.mcp import MCPServerStreamableHttp
 
     url = "https://returns.invalid/mcp"
@@ -632,6 +635,8 @@ def test_zip_grants_require_matching_application_client(tmp_path: Path) -> None:
         },
     }
     files = {**FILES, "mcp.json": json.dumps(config), "skills/invalid/SKILL.md": "bad"}
+    if bom_file is not None:
+        files[bom_file] = "\ufeff" + files[bom_file]
     for name, content in files.items():
         file = tmp_path / name
         file.parent.mkdir(parents=True, exist_ok=True)
