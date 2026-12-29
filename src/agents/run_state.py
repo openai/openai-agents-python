@@ -131,6 +131,7 @@ from .run_internal.items import (
     digest_input_item,
     ensure_nested_history_run_item_occurrence_key,
     nested_history_run_item_occurrence_key,
+    reasoning_item_ids,
     run_item_to_input_item,
 )
 from .run_internal.run_cancellation import _record_retained_history
@@ -355,7 +356,7 @@ SCHEMA_VERSION_SUMMARIES: dict[str, str] = {
     "1.28": "Records MCP omissions, accepted tool results and pending compaction row IDs.",
     "1.29": "Saves provider items, effort, checkpoints, turn decisions and unpublished approvals.",
     "1.30": "Binds versioned and same-name skill owners to their original catalog.",
-    "1.31": "Binds an admitted deadline renewal to the checkpoint it can resume.",
+    "1.31": "Binds deadline renewals and preserves session reasoning IDs for replay.",
 }
 SUPPORTED_SCHEMA_VERSIONS = frozenset(SCHEMA_VERSION_SUMMARIES)
 
@@ -938,7 +939,7 @@ class RunState(Generic[TContext, TAgent]):
     MCP approvals or status-only patch results. Provider items, saved effort updates,
     checkpoints, turn decisions and approvals awaiting their first Session save require 1.29.
     Pinned skill catalogs require schema 1.30.
-    A checkpoint with an admitted deadline renewal requires 1.31.
+    An admitted deadline renewal or session reasoning ID ownership requires 1.31.
     Use a worker that supports the highest version needed by this run or any nested run.
     Restoring a pending local MCP approval requires a fresh decision. Use unique agent
     names so that the SDK can preserve rejections across restoration.
@@ -1010,6 +1011,9 @@ class RunState(Generic[TContext, TAgent]):
 
     _generated_prompt_cache_key: str | None = None
     """SDK-generated prompt cache key to preserve across resume flows."""
+
+    _session_reasoning_item_ids: frozenset[str] = frozenset()
+    """Reasoning IDs inherited from client-managed session history."""
 
     _reasoning_item_id_policy: Literal["preserve", "omit"] | None = None
     """How reasoning item IDs are represented in next-turn model input."""
@@ -2373,7 +2377,7 @@ class RunState(Generic[TContext, TAgent]):
         row IDs need 1.28. Provider items, saved effort updates, checkpoints, turn
         decisions and approvals awaiting their first Session save need 1.29.
         Pinned skill catalogs require schema 1.30.
-        A checkpoint with an admitted deadline renewal needs 1.31.
+        An admitted deadline renewal or session reasoning ID ownership requires 1.31.
         No format records who must finish a failed opt-in response or what
         results that response still owes. If the state needs that information,
         keep the in-memory RunState for retry or inspection.
@@ -2550,12 +2554,20 @@ class RunState(Generic[TContext, TAgent]):
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
             result["pending_session_write"] = copy.deepcopy(self._pending_session_write)
+        if self._session_reasoning_item_ids:
+            # A handoff can replace or remove the original session history.
+            retained = self._session_reasoning_item_ids.intersection(
+                reasoning_item_ids(original_input_serialized)
+            )
+            if retained:
+                result["session_reasoning_item_ids"] = sorted(retained)
         pin = _skill_pin(agents)
         has_catalog = pin is not None or any(
             "skill_catalog_digest" in child for child in _nested_run_states(result)
         )
         if (
             has_catalog
+            or "session_reasoning_item_ids" in result
             or has_provider_items
             or policy_agents
             or any("mcp_approval_agents" in child for child in _nested_run_states(result))
@@ -2566,7 +2578,7 @@ class RunState(Generic[TContext, TAgent]):
             result["skill_catalog_digest"] = pin
 
         # The outer snapshot must require a reader that understands all nested runs.
-        if _has_renewal_binding(result):
+        if _requires_schema_1_31(result):
             result["$schemaVersion"] = RENEWAL_SCHEMA_VERSION
         elif has_catalog:
             result["$schemaVersion"] = SKILL_CATALOG_SCHEMA_VERSION
@@ -4903,10 +4915,15 @@ def _approval_defaults(data: Mapping[str, Any]) -> Iterator[object]:
                 yield decision["default_decision"]
 
 
-def _has_renewal_binding(saved: Mapping[str, Any]) -> bool:
+def _requires_schema_1_31(saved: Mapping[str, Any]) -> bool:
     step = saved.get("current_step")
-    return (isinstance(step, Mapping) and "renewal_input_id" in step) or any(
-        child.get("$schemaVersion") == RENEWAL_SCHEMA_VERSION for child in _nested_run_states(saved)
+    return (
+        "session_reasoning_item_ids" in saved
+        or (isinstance(step, Mapping) and "renewal_input_id" in step)
+        or any(
+            child.get("$schemaVersion") == RENEWAL_SCHEMA_VERSION
+            for child in _nested_run_states(saved)
+        )
     )
 
 
@@ -5013,6 +5030,7 @@ def _validate_saved_run_state_versions(
             saved is not state_json
             and not has_pin
             and not has_response_metadata
+            and "session_reasoning_item_ids" not in saved
             and not has_guardrail_marker
             and not defaults
             and not has_mcp_policy
@@ -5029,9 +5047,10 @@ def _validate_saved_run_state_versions(
             raise validation_error_factory(
                 "Run state handoff input guardrail marker is invalid", UserError
             )
-        if _has_renewal_binding(saved) and schema < (1, 31):
+        if _requires_schema_1_31(saved) and schema < (1, 31):
             raise validation_error_factory(
-                "Run state renewal bindings require schema 1.31 or later.", UserError
+                "Run state renewal bindings or session reasoning IDs require schema 1.31 or later.",
+                UserError,
             )
         if has_provider_items and schema < (1, 29):
             raise validation_error_factory(
@@ -5767,6 +5786,16 @@ async def _build_run_state_from_json(
         if (schema_major, schema_minor) < (1, 17) or terminal_unrecoverable is not True:
             raise validation_error_factory("Run state terminal marker is invalid", UserError)
         state._terminal_unrecoverable = True
+    if "session_reasoning_item_ids" in state_json:
+        session_ids = state_json["session_reasoning_item_ids"]
+        if (
+            not isinstance(session_ids, list)
+            or not all(isinstance(value, str) for value in session_ids)
+            or not reasoning_item_ids(state._original_input).issuperset(session_ids)
+        ):
+            raise validation_error_factory("Invalid session reasoning item IDs.", UserError)
+        state._session_reasoning_item_ids = frozenset(session_ids)
+
     serialized_policy = state_json.get("reasoning_item_id_policy")
     if serialized_policy in {"preserve", "omit"}:
         state._reasoning_item_id_policy = cast(Literal["preserve", "omit"], serialized_policy)
@@ -6654,7 +6683,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         "Run state handoff input guardrail marker is invalid",
         "Run state approval default requires schema 1.26 or later.",
         "Run state provider items require schema 1.29 or later.",
-        "Run state renewal bindings require schema 1.31 or later.",
+        "Run state renewal bindings or session reasoning IDs require schema 1.31 or later.",
         "Run state approval default must be a boolean.",
         "Cannot restore a protected nested agent tool. Provide the matching "
         "tool on the parent when loading the state, or retry the original in-memory state.",
@@ -6673,6 +6702,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
             "Cannot safely restore legacy duplicate-agent identities with hooks. "
             "Start a new run with unique agent names; the saved hook ordering is unavailable."
         ),
+        "Invalid session reasoning item IDs.",
         "Run state pending_input must be a list",
         "Run state pending Session write is invalid",
         "Invalid tool output guardrail result boundary",

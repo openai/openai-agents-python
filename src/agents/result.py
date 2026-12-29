@@ -168,6 +168,7 @@ def _populate_state_from_result(
     source_state = getattr(result, "_state", None)
     if isinstance(source_state, RunState):
         state._requires_handoff_input_guardrails = source_state._requires_handoff_input_guardrails
+        state._session_reasoning_item_ids = source_state._session_reasoning_item_ids
         state._generated_prompt_cache_key = source_state._generated_prompt_cache_key
         state._pending_input = copy.deepcopy(source_state._pending_input)
         state._pending_session_write = copy.deepcopy(source_state._pending_session_write)
@@ -205,6 +206,7 @@ def _populate_state_from_result(
         )
         state._current_step = getattr(result, "_current_step_for_state", None)
         state._requires_handoff_input_guardrails = result._requires_handoff_input_guardrails
+        state._session_reasoning_item_ids = result._session_reasoning_item_ids
         state._terminal_unrecoverable = (
             result._handoff_guardrails_pending or result._lost_child_result
         )
@@ -480,6 +482,9 @@ class RunResultBase(abc.ABC):
     """Root agent graph used when converting the result back into RunState."""
     _generated_prompt_cache_key: str | None = field(default=None, init=False, repr=False)
     """SDK-generated prompt cache key captured during the run."""
+    _session_reasoning_item_ids: frozenset[str] = field(
+        default_factory=frozenset, init=False, repr=False
+    )
     _withheld_original: dict[int, TResponseInputItem] = field(
         default_factory=dict, init=False, repr=False
     )

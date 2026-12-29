@@ -100,6 +100,7 @@ from .items import (
     nested_history_run_item_occurrence_key,
     normalize_input_items_for_api,
     order_current_turn_tool_outputs,
+    reasoning_item_ids,
     reconcile_nested_history_owned_input_after_rewrite,
     run_item_to_input_item,
     run_items_to_input_items,
@@ -729,6 +730,7 @@ async def prepare_input_with_session(
     *,
     include_history_in_prepared_input: bool = True,
     preserve_dropped_new_items: bool = False,
+    session_reasoning_ids: set[str] | None = None,
     reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
     wrapper: RunContextWrapper[Any] | None = None,
 ) -> tuple[str | list[TResponseInputItem], list[TResponseInputItem]]:
@@ -910,6 +912,15 @@ async def prepare_input_with_session(
     appended_as_inputs = [ensure_input_item_format(item) for item in appended_items]
     to_append = normalize_input_items_for_api(appended_as_inputs)
     validate_run_settings(items=to_append)
+    if session_reasoning_ids is not None and not is_openai_conversation_session:
+        # A callback can reorder the inputs. Never claim an ID also supplied by the caller.
+        history_ids = reasoning_item_ids(converted_history)
+        if history_ids:
+            history_ids.intersection_update(reasoning_item_ids(deduplicated))
+            history_ids.difference_update(
+                reasoning_item_ids(new_input_list), reasoning_item_ids(to_append)
+            )
+            session_reasoning_ids.update(history_ids)
     return deduplicated, to_append
 
 

@@ -2358,6 +2358,132 @@ async def test_omit_policy_strips_reasoning_ids_already_stored_in_the_session() 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode", ["approval", "stream", "after_turn", "legacy", "preserve", "cancelled"]
+)
+async def test_resumed_session_reasoning_ids(mode: str) -> None:
+    @function_tool(needs_approval=mode != "after_turn")
+    def record_order() -> str:
+        return "recorded"
+
+    model = ScriptedModel(
+        [
+            [
+                ResponseReasoningItem(id="rs_history", type="reasoning", summary=[]),
+                get_text_message("Hi"),
+            ],
+            [
+                ResponseReasoningItem(id="rs_run", type="reasoning", summary=[]),
+                get_function_tool_call("record_order", "{}", call_id="call_order"),
+            ],
+            [get_text_message("done")],
+        ]
+    )
+    agent = Agent(name="test", model=model, tools=[record_order])
+    with closing(SQLiteSession("resume")) as session:
+        await Runner.run(agent, "Hello", session=session)
+        if mode == "after_turn":
+            stream = Runner.run_streamed(agent, "Order", session=session)
+            async for event in stream.stream_events():
+                if event.type == "run_item_stream_event" and event.name == "tool_output":
+                    stream.cancel(mode="after_turn")
+            saved = stream.to_state().to_json()
+        else:
+            # A callback can place caller reasoning before session history.
+            paused = await Runner.run(
+                agent,
+                [
+                    {"type": "reasoning", "id": "rs_caller", "summary": []},
+                    {"role": "user", "content": "Order"},
+                ],
+                session=session,
+                run_config=RunConfig(
+                    session_input_callback=lambda history, new: new[:1] + history + new[1:]
+                ),
+            )
+            saved = paused.to_state().to_json()
+        if mode == "legacy":
+            assert saved["$schemaVersion"] == "1.31"
+            with pytest.raises(UserError, match="1.31"):
+                await RunState.from_json(agent, {**saved, "$schemaVersion": "1.29"})
+            with pytest.raises(UserError, match="Invalid session reasoning"):
+                await RunState.from_json(
+                    agent, {**saved, "session_reasoning_item_ids": ["rs_missing"]}
+                )
+            assert saved.pop("session_reasoning_item_ids") == ["rs_history"]
+            saved.pop("mcp_approval_agents", None)
+            saved["$schemaVersion"] = "1.26"
+        state = await RunState.from_string(agent, json.dumps(saved))
+        if mode != "after_turn":
+            state.approve(state.get_interruptions()[0])
+        if mode == "cancelled":
+            # Cancellation can prevent the streaming loop from ever publishing its input.
+            stream = Runner.run_streamed(
+                agent, state, session=session, run_config=RunConfig(reasoning_item_id_policy="omit")
+            )
+            stream.cancel()
+            assert [event async for event in stream.stream_events()] == []
+            for replay in (stream.to_input_list(), stream.to_state().to_json()["original_input"]):
+                assert [i.get("id") for i in replay if i.get("type") == "reasoning"][:2] == [
+                    "rs_caller",
+                    None,
+                ]
+            return
+        if mode == "stream":
+            state.set_reasoning_item_id_policy("omit")
+            stream = Runner.run_streamed(agent, state, session=session)
+            async for _ in stream.stream_events():
+                pass
+            assert stream.final_output == "done"
+        else:
+            config = RunConfig(
+                reasoning_item_id_policy="preserve" if mode == "preserve" else "omit"
+            )
+            result = await Runner.run(agent, state, session=session, run_config=config)
+            assert result.final_output == "done"
+
+        sent = model.calls[-1].input
+        assert isinstance(sent, list)
+        expected: list[str | None] = [] if mode == "after_turn" else ["rs_caller"]
+        expected.append("rs_history" if mode in ("legacy", "preserve") else None)
+        expected.append("rs_run" if mode == "preserve" else None)
+        assert [i.get("id") for i in sent if i.get("type") == "reasoning"] == expected
+        assert any(i.get("id") == "rs_history" for i in await session.get_items())
+
+
+@pytest.mark.asyncio
+async def test_resumed_session_reasoning_ids_survive_another_approval() -> None:
+    @function_tool(needs_approval=True)
+    def confirm() -> str:
+        return "ok"
+
+    model = ScriptedModel(
+        [
+            [get_function_tool_call("confirm", "{}", call_id="first")],
+            [get_function_tool_call("confirm", "{}", call_id="second")],
+            [get_text_message("done")],
+        ]
+    )
+    agent = Agent(name="test", model=model, tools=[confirm])
+    with closing(SQLiteSession("twice")) as session:
+        await session.add_items([{"type": "reasoning", "id": "rs_old", "summary": []}])
+        first = (await Runner.run(agent, "start", session=session)).to_state()
+        first.approve(first.get_interruptions()[0])
+        second = (await Runner.run(agent, first, session=session)).to_state()
+        restored = await RunState.from_string(agent, second.to_string())
+        restored.approve(restored.get_interruptions()[0])
+        result = await Runner.run(
+            agent, restored, session=session, run_config=RunConfig(reasoning_item_id_policy="omit")
+        )
+        assert result.final_output == "done"
+        assert _find_reasoning_input_item(model.calls[-1].input) == {
+            "type": "reasoning",
+            "summary": [],
+        }
+        assert "session_reasoning_item_ids" not in result.to_state().to_json()
+
+
+@pytest.mark.asyncio
 async def test_resumed_run_uses_serialized_reasoning_item_id_policy() -> None:
     model = ScriptedModel()
 
