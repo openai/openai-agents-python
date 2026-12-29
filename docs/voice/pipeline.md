@@ -116,6 +116,8 @@ Starting with version `0.28.0` of `openai-agents`, the default OpenAI provider f
 
 If you use an earlier version or explicitly set `tts_model="gpt-4o-mini-tts"`, upgrade to `0.28.0` or later and remove the old model override before [the January 6, 2027 shutdown](https://developers.openai.com/api/docs/deprecations). The built-in provider uses the Speech API for all model names except `gpt-realtime-2.1-mini`.
 
+The default `TTSModelSettings.text_splitter` recognizes sentence endings such as `。`, `！`, `？` and the single and double danda (`।` and `॥`) used in Hindi and Bengali, even without a following space. To control when buffered text goes to speech synthesis, supply a custom splitter that returns the text to speak and the text to keep.
+
 Pass [`STTModelSettings`][agents.voice.model.STTModelSettings] and [`TTSModelSettings`][agents.voice.model.TTSModelSettings] through `VoicePipelineConfig` to configure the default OpenAI speech models:
 
 ```python

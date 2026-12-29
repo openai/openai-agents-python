@@ -21,7 +21,15 @@ We will increment `Z` for non-breaking changes:
 
 The SDK may update the [built-in default model for agents](models/index.md#default-model) to a newer model with equivalent capabilities in a patch or minor release. This change alone is compatible. Model outputs, latency, and cost can vary. To control when your application switches models, set `Agent.model` explicitly or set `OPENAI_DEFAULT_MODEL` before creating your agents.
 
+In the next release, the default model changes from `gpt-5.6-luna` to `gpt-6-luna`. With the default Responses settings, reasoning effort now follows the API default. Set `OPENAI_DEFAULT_MODEL=gpt-5.6-luna` before upgrading to keep the previous model and its defaults.
+
 ## Breaking change changelog
+
+### Next release
+
+-   Upgrade [checkpoint readers](human_in_the_loop.md#versioning-pending-tasks) before saving states that pin a skill catalog, record an accepted deadline renewal, or retain reasoning item IDs from client-managed session history. Workers on SDK 0.30.0 can read through schema `1.29`.
+-   If your application resumes an [expired reasoning deadline](running_agents.md#resume-in-another-process), preserve the fresh renewal in any input filter. A renewal in older history is insufficient.
+-   When reusing a sandbox with [Blaxel Drives](sandbox/clients.md#blaxel-drives), ensure the requested attachments already exist with matching access modes.
 
 ### 0.28.0
 

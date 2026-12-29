@@ -1,0 +1,3 @@
+# `Config`
+
+::: agents.skills.config

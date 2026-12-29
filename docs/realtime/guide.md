@@ -82,6 +82,7 @@ Useful session-level settings include:
 Useful run-level settings on `RealtimeRunner(config=...)` include:
 
 -   `async_tool_calls`
+-   [`max_buffered_audio_bytes`](#limit-unread-output-audio)
 -   `output_guardrails`
 -   `guardrails_settings.debounce_text_length`
 -   `tool_error_formatter` for tool approval rejections
@@ -92,6 +93,16 @@ See [`RealtimeRunConfig`][agents.realtime.config.RealtimeRunConfig] and [`Realti
 In Realtime, `tool_error_formatter` receives `kind="approval_rejected"` when a function tool call is rejected without an explicit rejection message. An explicit `rejection_message` takes precedence. Returning `None` or raising an exception in the formatter keeps the SDK's default rejection message.
 
 `RealtimeRunConfig.tool_error_formatter` does not format function-tool exceptions or unknown-tool errors. The ordinary `Runner` supports broader error formatting through `RunConfig.tool_error_formatter`. To customize a function tool's error message in Realtime, set `failure_error_function` on `@tool` as shown in [function tool error handling](../tools.md#handling-errors-in-function-tools). Return only details your application approves for the model to see. For an expected business outcome, such as an order that does not exist, you can return a result directly from the tool.
+
+### Limit unread output audio
+
+If playback can fall behind, set a positive byte limit on the runner, for example `RealtimeRunner(starting_agent=agent, config={"max_buffered_audio_bytes": 1048576})`. Omitting the setting or passing `None` leaves unread audio unlimited.
+
+The session counts both the base64 text in raw server events and the decoded audio bytes. The raw model event and playback event share the decoded bytes, so the session counts those bytes once. Empty payloads count as one byte each. A separate budget of `max(1024, max_buffered_audio_bytes)` bytes covers event overhead, with a minimum of 512 bytes per payload. Many small chunks can exhaust that budget first. Neither limit bounds total session memory.
+
+If the next chunk would exceed either limit, the session discards **all pending events**, including non-audio events, and starts closing. Entering the session or reading its events raises `BufferError` unless an earlier error takes precedence. Check whether any tools already ran before retrying.
+
+Before reusing the model, let pending sends finish and await `session.close()`. With a limit enabled, a custom model must support weak references and let the session manage its connection. If closing fails, retry `close()` on the original session or use a fresh model instance.
 
 ### Input transcription settings
 
@@ -271,6 +282,10 @@ For example, give each refund an ID that your app can look up with the payment s
 
 ## Tools, approvals, handoffs, and guardrails
 
+### Skills and plugins
+
+Pass [`skills` and `plugins`](../skills.md) to `RealtimeAgent` to let the model discover procedures by name and description, read a procedure and consult its text resources. Realtime uses the full catalog. It doesn't support `skill_config` or skill script execution.
+
 ### Function tools
 
 Realtime agents support function tools during live conversations:
@@ -291,6 +306,8 @@ agent = RealtimeAgent(
     tools=[get_weather],
 )
 ```
+
+If a session error reports unconfirmed tool output delivery, the tool may already have performed its action. Check the external system and whether the result reached the session before retrying. Don't assume the session will resend the output.
 
 ### Tool approvals
 

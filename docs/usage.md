@@ -14,6 +14,8 @@ The SDK tracks token usage across model calls in a run. Use `result.context_wrap
   - `input_tokens_details.cache_write_tokens`
   - `output_tokens_details.reasoning_tokens`
 
+When an OpenAI Responses result omits `total_tokens` but reports both input and output counts, the SDK adds those counts for usage tracking. The raw response still omits the field.
+
 A failed model turn can still contribute to these totals. For example, if a streamed turn ends in `ModelBehaviorError` after the model reports usage for the final attempt, `requests` includes the runner's retries. Token totals include only reported usage. If an attempt fails without reporting usage, the SDK cannot tell how many tokens it consumed.
 
 If `result.stream_events()` raises a connection error, treat the run totals as incomplete. The SDK can omit the last request and its tokens from the totals and `request_usage_entries`. This can happen even if your app received a `response.completed` event with usage for that request.

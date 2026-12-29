@@ -24,6 +24,8 @@ The SDK focuses on a concise set of primitives so you can orchestrate multi-agen
 - [Multi-agent patterns](https://openai.github.io/openai-agents-python/multi_agent/): Architect teams of agents that collaborate, escalate, or specialize by capability.
 - [Guardrails](https://openai.github.io/openai-agents-python/guardrails/): Define validators that run alongside the agent loop to enforce business and safety rules.
 - [Tools](https://openai.github.io/openai-agents-python/tools/): Register Python callables as structured tools, manage schemas, and work with tool contexts.
+- [Skills and plugins](https://openai.github.io/openai-agents-python/skills/): Load procedures, combine packages, and control access to files and scripts.
+- [Live input queues](https://openai.github.io/openai-agents-python/running_agents/#send-input-from-another-process): Send follow-ups and corrections across workers with SQLite or Redis.
 - [Model Context Protocol](https://openai.github.io/openai-agents-python/mcp/): Connect MCP servers so agents can request external data or actions through standardized tool APIs.
 
 ## Operations and Configuration

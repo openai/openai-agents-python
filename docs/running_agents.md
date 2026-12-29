@@ -513,6 +513,8 @@ When `result.checkpoint_reason` is `"reasoning_deadline_exceeded"`, the model ha
 4. Stage a [configuration update][agents.models.openai_responses.OpenAIResponsesModel.persistent_reasoning_update] with `state.add_input()`. Setting `"24h"` on the agent keeps the same deadline. The update requests another 24 hours.
 5. Pass the state to `Runner.run()` or `Runner.run_streamed()` with the original guardrails, hooks, and [session](sessions/index.md#resuming-interrupted-runs-with-the-same-session). The runner checks the update with the [input guardrails](guardrails.md#input-guardrails) before sending it. Check the [new result](results.md#final-output) before showing an answer.
 
+The OpenAI Responses model requires a fresh renewal for each expired deadline. An update from an earlier turn or a user message alone won't resume the run. If you use [`call_model_input_filter`](#call-model-input-filter), preserve the new `configuration_update` in the outgoing input. If the filter removes it, the runner raises `UserError` before dispatch. Check `state.pending_input` and correct the filter before retrying.
+
 If the model asks to keep working with `end_turn=False` on the last turn, the runner raises [`MaxTurnsExceeded`][agents.exceptions.MaxTurnsExceeded] by default.
 
 ### Check whether a renewal succeeded
@@ -548,13 +550,15 @@ There are four common ways to carry state into the next turn:
 
 ### Send input to an active run
 
-Suppose a user asks for a meeting announcement, then changes the time while the agent is writing. Pass a [`RunInputQueue`][agents.run_config.RunInputQueue] to the runner so the user can correct the time without starting a second run. You can use the queue with `Runner.run()` or `Runner.run_streamed()` without enabling persistent reasoning.
+Suppose a user asks for a meeting announcement, then changes the time while the agent is writing. Pass a [`RunInputQueue`](ref/run_input_queue/in_memory.md) to the runner so the user can correct the time without starting a second run. You can use the queue with `Runner.run()` or `Runner.run_streamed()` without enabling persistent reasoning.
 
 | What the user wants | What to call | What happens |
 | --- | --- | --- |
 | Add a detail | `updates.add_input("Include Room 2.")` | The current request can finish. The runner can send the follow-up on the next model call, even after an answer. |
 | Correct a mistake | `updates.steer("Start at 7 PM instead.")` | The runner interrupts an open request if it can safely repeat it. Otherwise, it queues the correction. |
 | Stop after the current turn | [`result.cancel(mode="after_turn")`](streaming.md#cancel-streaming-after-the-current-turn) | The streamed run stops after the turn. Check the queue for messages the runner didn't take. |
+
+Use `RunInputQueue` (also called `InMemoryRunInputQueue`) for a single event loop. For a web server and a separate agent worker, [use a remote queue](#send-input-from-another-process). With the default `RunConfig.input_queue=None`, the runner doesn't check a queue.
 
 Create a queue for one active run. An input handler on the same event loop can call either queue method as soon as `Runner.run_streamed()` returns. Both methods take a string and return immediately. This example uses your [OpenAI API key](quickstart.md#set-an-openai-api-key).
 
@@ -587,7 +591,7 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-In this example, you call `updates.steer()` after `Runner.run_streamed()` returns and before the runner sends the first model request. The run is already active, so the runner includes both messages in that request. Calling `updates.steer()` before starting the run only queues the correction. The agent can call a tool before the model sees the correction.
+In this example, you call `updates.steer()` after `Runner.run_streamed()` returns and before the runner sends the first model request. The run is already active, so the runner includes both messages in that request. The runner can also include a correction received during `on_llm_start` in the same turn. Calling `updates.steer()` before starting the run only queues the correction. The agent can call a tool before the model sees the correction.
 
 If the model needs the correction on the first request, include it in the initial input. If all queued messages belong in the initial input, call `updates.take_pending_input()` before starting the run and append each returned string as a user message. Copying `updates.pending_input` leaves the messages in the queue, so the model can receive them twice.
 
@@ -609,7 +613,7 @@ The example adds a room as the first answer arrives. The end hook runs twice. Th
 
 #### Keep messages when a run stops
 
-The queue lives in your process. `RunState` doesn't save messages still in the queue. If a process can restart, save user messages in your app before queuing them. Track which messages the agent has already received so you can avoid sending them twice.
+The in-memory queue lives in your process. `RunState` doesn't save messages still in the queue. If a process can restart, save user messages in your app before queuing them. Track which messages the agent has already received so you can avoid sending them twice.
 
 Check `updates.pending_input` after the run stops, even if you got a final answer. It returns a copy of the messages the runner hasn't taken. For example, the agent can answer on its last turn and leave a follow-up in the queue. Save that message for the next user turn.
 
@@ -618,6 +622,66 @@ If the run paused, you can pass the same queue when you resume. To transfer mess
 For a reasoning deadline, call `state = result.to_state()` and check `state.has_remaining_turns`. If turns remain and you want to renew, call `state.add_input([OpenAIResponsesModel.persistent_reasoning_update()])` first. Then [call `state.add_input(text)`](results.md#add-input-before-resuming) for each message. Preserve any input already in `state.pending_input`. Keep the messages until you save the updated state.
 
 For an approval, check whether the tool result can end the run. If it can, `state.add_input()` can raise `UserError` even with turns left. Keep the message separately for the next user turn. Adding input never approves a tool.
+
+### Send input from another process
+
+Use a remote queue when the process receiving a user's correction differs from the one running the agent. The runner and sender each open the same store with the same application-generated `run_id`. Authorize access to the tenant and run before sharing the key. Give each new run a unique ID and keep that ID across pauses.
+
+| Where the processes run | Queue | How the runner notices a correction |
+| --- | --- | --- |
+| On one machine | [`SQLiteRunInputQueue`](ref/run_input_queue/sqlite.md) with a shared local file | Polls every 0.1 seconds by default. Keep the database off network filesystems. |
+| Across machines | [`RedisRunInputQueue`](ref/run_input_queue/redis.md) with an async Redis client | Uses Pub/Sub with a five-second fallback check. Set `notification_mode="polling"` to poll every 0.1 seconds instead. |
+
+Both backends accept `poll_interval` in seconds. Follow-ups wait for an eligible turn boundary. A correction can interrupt a request only if the runner notices it in time and can safely repeat the request.
+
+#### Stream with a single consumer
+
+Pass the receiver to `RunConfig(input_queue=...)`. `Runner.run()` and `Runner.run_sync()` acquire and release the queue automatically. For streaming, enter `consumer()` **before** starting the run and drain the stream inside that scope. Wait for cleanup to finish before publishing an answer.
+
+```python
+from agents import RunConfig, Runner
+from agents.run_input_queue.sqlite import SQLiteRunInputQueue
+
+
+async def announce(agent, run_id, db_path):
+    queue = SQLiteRunInputQueue(run_id, db_path=db_path)
+    async with queue.consumer():
+        stream = Runner.run_streamed(
+            agent,
+            "Announce that book club starts at 6 PM.",
+            run_config=RunConfig(input_queue=queue),
+        )
+        async for event in stream.stream_events():
+            print(event.type)
+    return stream
+```
+
+In the sending process, await `add_input()` or `steer()`. Only the runner acquires the consumer. Generate and save a message ID before the first attempt if you might retry.
+
+```python
+from agents.run_input_queue.sqlite import SQLiteRunInputQueue
+
+
+async def correct_time(run_id, db_path, message_id):
+    sender = SQLiteRunInputQueue(run_id, db_path=db_path)
+    return await sender.steer("Start at 7 PM instead.", message_id=message_id)
+```
+
+The returned ID confirms that the queue accepted the message. The run may still finish before reading it. Retry the same operation with the same text and ID (1 to 128 UTF-8 bytes). The queue checks outstanding messages and the last 256 settled IDs for duplicates. Use a new ID for a separate submission, even if the text is identical. Both methods share the limit of 64 outstanding messages and 64 KiB of text.
+
+For Redis, install `openai-agents[redis]`. Create a binary `redis.asyncio.Redis` client with `decode_responses=False`, a bounded socket timeout and `retry=Retry(NoBackoff(), 0)`. Pass the client to `RedisRunInputQueue(run_id, redis_client=client)`. Automatic retries can hide a successful write if the reply is lost. Keep the client open through cleanup and reserve an extra connection for each subscription. Protect queue data like conversation history and prevent eviction or expiry while workers can still use the key.
+
+Run `uv run python -m examples.run_input_queue.sqlite_queue` from the repository root to try both runner modes with a separate sender and no API key. The [queue examples](https://github.com/openai/openai-agents-python/tree/main/examples/run_input_queue) also show Redis client setup and how to implement a custom [`RemoteRunInputQueue`](ref/run_input_queue/remote.md) with consistent reads and conditional writes.
+
+#### Resume or recover a remote queue
+
+Save the queue key alongside the paused `RunState` and reopen the same queue on resume. Unread messages stay outside the checkpoint. Inspect `await queue.get_pending_input()` for ordered `RunInputMessage` objects. Check session history and staged input before retrying because the session can already contain a message when model dispatch fails.
+
+To transfer unread messages to a checkpoint, exclude competing consumers. Check [whether the state accepts input](results.md#add-input-before-resuming), stage each message's `text` in order, then durably save the state and the ordered message IDs together. Only then call `await queue.confirm_transfer(ids)`. A crash after a destructive `await queue.take_pending_input()` can lose messages.
+
+A crashed worker's ownership doesn't expire automatically. Stop the old worker before recovery. Have an authorized operator inspect `snapshot = await queue.inspect_recovery()` and reconcile every message in `snapshot.applying` against saved state, session history and records of tool effects. Call `await queue.recover(generation=snapshot.generation, revision=snapshot.revision, dispositions=decisions)` only when every ID has a known outcome. Map untouched IDs to `"retry"` and transferred IDs to `"settle"`. Leave uncertain outcomes blocked.
+
+If a drain or result transfer is interrupted, check `queue.interrupted_transfer` on the same instance before discarding it. Reconcile those IDs against storage to avoid duplicates. The [queue recovery guide](https://github.com/openai/openai-agents-python/tree/main/examples/run_input_queue#resume-and-recover) describes which records survive a process restart.
 
 ### Conversations/chat threads
 

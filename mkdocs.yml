@@ -88,6 +88,7 @@ plugins:
                     - Encrypted session: sessions/encrypted_session.md
                 - Context management: context.md
                 - Usage: usage.md
+                - Skills / Plugins: skills.md
                 - Model context protocol (MCP): mcp.md
                 - Agent2Agent (A2A):
                     - Overview: a2a/index.md
@@ -106,6 +107,17 @@ plugins:
                     - Runner: ref/run.md
                     - Run config: ref/run_config.md
                     - Run state: ref/run_state.md
+                    - Run input queues:
+                        - In-memory queue: ref/run_input_queue/in_memory.md
+                        - Remote queues: ref/run_input_queue/remote.md
+                        - SQLite queue: ref/run_input_queue/sqlite.md
+                        - Redis queue: ref/run_input_queue/redis.md
+                    - Skills and plugins:
+                        - Skill: ref/skills/skill.md
+                        - Skill configuration: ref/skills/config.md
+                        - Script runtime: ref/skills/script_runtime.md
+                        - Git source: ref/skills/sources.md
+                        - Plugin: ref/plugins/plugin.md
                     - Testing: ref/testing.md
                     - Sandbox:
                         - Overview: ref/sandbox.md
