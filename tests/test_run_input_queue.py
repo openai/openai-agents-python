@@ -4416,21 +4416,28 @@ async def test_steer_preserves_a_stream_read_failure_during_close(timing: str) -
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("blocked", [False, True], ids=["terminal-error", "cleanup-timeout"])
 async def test_steer_drains_provider_until_the_attempt_deadline(
-    stream: bool, blocked: bool
+    stream: bool, blocked: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from agents.models._response_terminal import response_terminal_failure_error
 
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    timeout = 0.1
+    now = 0.0
+    interrupted_at: float | None = None
     updates = RunInputQueue()
-    cleaning = asyncio.Event()
     release = asyncio.Event()
     events: list[str] = []
 
     async def wait_for_cancel(call: ModelCall) -> ModelStep:
+        nonlocal now, interrupted_at
+        # Steering halfway through the attempt leaves only half the timeout for cleanup.
+        now = timeout / 2
         updates.steer("Change direction")
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            cleaning.set()
+            events.append("cleaning")
             try:
                 await release.wait()
                 # The adapter can report usage through an error rather than an event.
@@ -4438,6 +4445,9 @@ async def test_steer_drains_provider_until_the_attempt_deadline(
                 raise response_terminal_failure_error(
                     "response.incomplete", get_response_obj([], usage=usage)
                 )
+            except asyncio.CancelledError:
+                interrupted_at = loop.time()
+                raise
             finally:
                 events.append("closed")
         raise AssertionError("The original request should have been cancelled")
@@ -4450,20 +4460,39 @@ async def test_steer_drains_provider_until_the_attempt_deadline(
         )
 
     model = ScriptedModel([ModelStep.respond(wait_for_cancel), ModelStep.respond(replacement)])
-    agent = Agent(name="Worker", model=model, model_settings=ModelSettings(timeout=0.1))
+    agent = Agent(name="Worker", model=model, model_settings=ModelSettings(timeout=timeout))
+
+    async def wait_for_event(event: str) -> None:
+        # The loop clock is frozen, so use the real clock only as a deadlock guard.
+        limit = real_time() + 2
+        while event not in events and not task.done() and real_time() < limit:
+            await asyncio.sleep(0)
+        assert event in events
+
     task = asyncio.create_task(_run(agent, updates, stream))
     try:
-        await asyncio.wait_for(cleaning.wait(), timeout=2)
-        if not blocked:
-            release.set()
-        done, _ = await asyncio.wait({task}, timeout=0.5)
-        assert task in done, "Steering waited past the attempt deadline."
-        result = await task
+        with monkeypatch.context() as clock:
+            clock.setattr(loop, "time", lambda: now)
+            await wait_for_event("cleaning")
+            # Leave room for coarse timer resolution while checking for premature cancellation.
+            now = timeout * 0.75
+            await asyncio.wait({task}, timeout=0)
+            await asyncio.sleep(0)
+            assert events == ["cleaning"]
+            if blocked:
+                now = timeout
+            else:
+                release.set()
+            await wait_for_event("closed")
+        result = await asyncio.wait_for(task, timeout=2)
     finally:
         release.set()
+        if not task.done():
+            task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-    assert events == ["closed", "replacement"]
+    assert interrupted_at == (timeout if blocked else None)
+    assert events == ["cleaning", "closed", "replacement"]
     assert result.final_output == "Updated" and len(result.raw_responses) == 1
     assert model.calls[-1].input[-1] == {"role": "user", "content": "Change direction"}
     assert not updates.pending_input
