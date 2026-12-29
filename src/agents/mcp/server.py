@@ -237,6 +237,31 @@ def _safe_transport_cause(http_error: Exception) -> Exception | None:
     return http_error
 
 
+def _mcp_network_cause(error: BaseException) -> Exception | None:
+    if is_mcp_connection_closed_error(error) and isinstance(
+        error.__cause__, mcp_compat.HTTP_REQUEST_ERROR_TYPES
+    ):
+        return error.__cause__
+    return None
+
+
+def _handshake_error(error: BaseException) -> BaseException:
+    # Restore the HTTP leaf for setup error mapping without flattening its task groups.
+    if isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
+        child = error.exceptions[0]
+        restored = _handshake_error(child)
+        return error if restored is child else error.derive([restored])
+    return _mcp_network_cause(error) or error
+
+
+def _redact_mcp_network_error(error: BaseException) -> None:
+    if _mcp_network_cause(error) is not None:
+        # Keep the MCP error and retry code. The dispatcher traceback also holds the HTTP request.
+        error.__cause__ = None
+        error.__context__ = None
+        error.__traceback__ = None
+
+
 def _first_unsafe_transport_error(http_errors: list[Exception]) -> Exception | None:
     """Return the first transport error whose HTTPX URLs require sanitization."""
     return next(
@@ -1128,7 +1153,11 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                 state.active -= 1
 
         if not self._serialize_session_requests:
-            return await send()
+            try:
+                return await send()
+            except MCPError as error:
+                _redact_mcp_network_error(error)
+                raise
         async with self._request_lock:
             return await send()
 
@@ -1470,7 +1499,7 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                             await close_client.wait()
                     except BaseException as exc:
                         if not session_ready.done():
-                            session_ready.set_exception(exc)
+                            session_ready.set_exception(_handshake_error(exc))
                             return
                         raise
 
@@ -3119,6 +3148,7 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                 session, tool_name, arguments, meta, retry=True, isolated_tools=tools
             )
         except BaseException as exc:
+            _redact_mcp_network_error(exc)
             outcome = exc
 
         # Teardown can supply the actual transport failure. Decide whether the attempt
