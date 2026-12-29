@@ -2833,27 +2833,30 @@ class TestCompactionMutationSerialization:
                 resumed_write_state=state,
             )
         )
-        await asyncio.wait_for(resumed_persisted.wait(), timeout=1)
-        await asyncio.wait_for(
-            Runner.run(
-                Agent(
-                    name="worker-b",
-                    model=ScriptedModel(
-                        steps=[
-                            ModelStep(
-                                output=[get_text_message("run-B")],
-                                response_id="resp-b",
-                            )
-                        ]
+        try:
+            # Events enforce the ordering. Allow for worker startup under parallel CI load.
+            await asyncio.wait_for(resumed_persisted.wait(), timeout=5)
+            await asyncio.wait_for(
+                Runner.run(
+                    Agent(
+                        name="worker-b",
+                        model=ScriptedModel(
+                            steps=[
+                                ModelStep(
+                                    output=[get_text_message("run-B")],
+                                    response_id="resp-b",
+                                )
+                            ]
+                        ),
                     ),
+                    "input-B",
+                    session=session,
                 ),
-                "input-B",
-                session=session,
-            ),
-            timeout=1,
-        )
-        release_resumed.set()
-        await resumed_save
+                timeout=5,
+            )
+        finally:
+            release_resumed.set()
+            await asyncio.wait_for(resumed_save, timeout=5)
 
         client.responses.compact.assert_not_awaited()
         stored = str(await underlying.get_items())
