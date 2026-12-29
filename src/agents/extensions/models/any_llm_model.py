@@ -1176,6 +1176,9 @@ class AnyLLMModel(Model):
                 "AnyLLMModel expects model names in the form 'provider/model', "
                 "for example 'openrouter/openai/gpt-5.4-mini'."
             )
+        # Match Any-LLM's Gemini key for routing, Google headers and tool result conversion.
+        if provider_name.strip().lower() == "gemini":
+            provider_name = "gemini"
         return provider_name, provider_model
 
     def _supports_responses(self) -> bool:
@@ -1198,6 +1201,10 @@ class AnyLLMModel(Model):
                     f"Provider '{self._provider_name}' does not support the Responses API."
                 )
             return self.api
+
+        # Gemini Responses only accepts strings, but this adapter always sends input items.
+        if self._provider_name == "gemini":
+            return "chat_completions"
 
         return "responses" if self._supports_responses() else "chat_completions"
 

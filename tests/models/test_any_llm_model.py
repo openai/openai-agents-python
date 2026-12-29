@@ -433,6 +433,67 @@ async def test_routed_any_llm_chat_preserves_explicit_reasoning_effort(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("stream", "provider_name"), [(False, "gemini"), (True, " Gemini ")])
+async def test_any_llm_gemini_defaults_to_chat_with_partial_responses_support(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, provider_name: str
+) -> None:
+    any_llm = pytest.importorskip("any_llm")
+    # Capture the selected API when Gemini advertises text-only Responses support.
+    provider = FakeAnyLLMProvider(
+        supports_responses=True,
+        chat_response=_ClosableStream([_chat_chunk("Hello")])
+        if stream
+        else _chat_completion("Hello"),
+    )
+    monkeypatch.setattr(any_llm.AnyLLM, "create", lambda *args, **kwargs: provider)
+    agent = Agent(
+        name="test",
+        model=f"any-llm/{provider_name}/gemini-3-flash-preview",
+        tools=[function_tool(lambda: "ok", name_override="ping")] if stream else [],
+    )
+
+    if stream:
+        streamed = Runner.run_streamed(agent, "hi")
+        async for _ in streamed.stream_events():
+            pass
+        assert streamed.final_output == "Hello"
+    else:
+        result = await Runner.run(agent, "hi")
+        assert result.final_output == "Hello"
+
+    (call,) = provider.chat_calls
+    assert call["messages"] == [{"role": "user", "content": "hi"}]
+    assert "http_options" in call
+    if stream:
+        assert call["tools"][0]["function"]["name"] == "ping"
+    assert not provider.responses_calls and not provider.private_responses_calls
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "api"),
+    [
+        ("gemini/gemini-3-flash-preview", "responses"),
+        ("openrouter/google/gemini-3-flash-preview", None),
+    ],
+)
+async def test_any_llm_gemini_chat_default_preserves_other_responses_routes(
+    monkeypatch: pytest.MonkeyPatch, model: str, api: str | None
+) -> None:
+    # Observe API selection independently of the provider's input validation.
+    provider = FakeAnyLLMProvider(supports_responses=True, responses_response=_response("Hello"))
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    agent = Agent(name="test", model=module.AnyLLMModel(model=model, api=api))
+
+    result = await Runner.run(agent, "hi")
+
+    assert result.final_output == "Hello"
+    assert not provider.chat_calls
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("with_tools", "clone", "settings", "expected"),
     [
