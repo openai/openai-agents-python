@@ -20,7 +20,10 @@ from agents.models.interface import ModelTracing
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from agents.retry import ModelRetryAdviceRequest, ModelRetrySettings
 from agents.tool import Tool
+from tests.model_test_helpers import litellm_message_warnings
 from tests.testing_processor import fetch_ordered_spans
+
+pytestmark = litellm_message_warnings
 
 
 @pytest.mark.allow_call_model_methods

@@ -911,6 +911,16 @@ class AnyLLMModel(Model):
         if any(name in self.model.lower() for name in ["anthropic", "claude", "gemini"]):
             converted_messages = self._fix_tool_message_ordering(converted_messages)
 
+        if self._provider_name.strip().lower() == "ollama":
+            # AnyLLM's Ollama adapter concatenates the content with serialized tool calls.
+            for message in converted_messages:
+                if (
+                    message["role"] == "assistant"
+                    and message.get("tool_calls")
+                    and message.get("content") is None
+                ):
+                    message["content"] = ""
+
         if system_instructions:
             converted_messages.insert(0, {"content": system_instructions, "role": "system"})
         converted_messages = _to_dump_compatible(converted_messages)
@@ -1176,6 +1186,9 @@ class AnyLLMModel(Model):
                 "AnyLLMModel expects model names in the form 'provider/model', "
                 "for example 'openrouter/openai/gpt-5.4-mini'."
             )
+        # Match Any-LLM's Gemini key for routing, Google headers and tool result conversion.
+        if provider_name.strip().lower() == "gemini":
+            provider_name = "gemini"
         return provider_name, provider_model
 
     def _supports_responses(self) -> bool:
@@ -1198,6 +1211,10 @@ class AnyLLMModel(Model):
                     f"Provider '{self._provider_name}' does not support the Responses API."
                 )
             return self.api
+
+        # Gemini Responses only accepts strings, but this adapter always sends input items.
+        if self._provider_name == "gemini":
+            return "chat_completions"
 
         return "responses" if self._supports_responses() else "chat_completions"
 

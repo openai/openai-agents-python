@@ -587,7 +587,11 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-Here the correction arrives before the first request starts, so the runner sends both messages in one turn. Once the runner sends a request, it counts toward `max_turns` even if steering interrupts it. Retries share that turn. A provider can charge for an interrupted request without reporting token usage.
+In this example, you call `updates.steer()` after `Runner.run_streamed()` returns and before the runner sends the first model request. The run is already active, so the runner includes both messages in that request. Calling `updates.steer()` before starting the run only queues the correction. The agent can call a tool before the model sees the correction.
+
+If the model needs the correction on the first request, include it in the initial input. If all queued messages belong in the initial input, call `updates.take_pending_input()` before starting the run and append each returned string as a user message. Copying `updates.pending_input` leaves the messages in the queue, so the model can receive them twice.
+
+Once the runner sends a request, it counts toward `max_turns` even if steering interrupts it. Retries share that turn. A provider can charge for an interrupted request without reporting token usage.
 
 Steering never stops a tool that has started. With hosted tools or a mutable conversation, the runner can queue the correction to avoid repeating work.
 

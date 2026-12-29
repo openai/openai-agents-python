@@ -36,7 +36,7 @@ from pydantic import PrivateAttr
 
 from ...logger import log_tool_action_warning
 from .._mount_security import redact_mount_error_data
-from ..entries import Mount
+from ..entries import LocalDir, Mount
 from ..entries.mounts.patterns import generated_mount_paths
 from ..errors import (
     ExecNonZeroError,
@@ -81,7 +81,7 @@ from ..util.tar_utils import (
 )
 from ..workspace_paths import _raise_if_filesystem_root
 from . import _unix_local_file_ops
-from ._unix_local_files import _UnixLocalFiles
+from ._unix_local_files import _UnixLocalFiles, _WorkspaceRollback
 
 # Capture installed SDK code at import, before a session can run workspace processes.
 _USER_FILE_WORKER_SOURCE = inspect.getsource(_unix_local_file_ops)
@@ -396,6 +396,7 @@ class UnixLocalSandboxSession(BaseSandboxSession):
             raise WorkspaceStartError(path=workspace, cause=e) from e
 
     async def _after_start(self) -> None:
+        self._files.discard_rollback()
         # Mark the session live only after restore/apply completes. A resumed UnixLocal session may
         # recreate an empty workspace after cleanup deleted the previous root, so reporting
         # "running" too early can incorrectly skip snapshot restoration based on a stale
@@ -1908,6 +1909,8 @@ class UnixLocalSandboxSession(BaseSandboxSession):
         return buf
 
     async def _restore_snapshot_into_workspace_on_resume(self) -> None:
+        # Snapshot contents are outside initial manifest materialization.
+        self._files.discard_rollback()
         root = Path(self.state.manifest.root)
         archive = await self.state.snapshot.restore(dependencies=self.dependencies)
 
@@ -2028,11 +2031,17 @@ class UnixLocalSandboxClient(BaseSandboxClient[UnixLocalSandboxClientOptions | N
         # unless the caller explicitly chose a custom host path.
         workspace_dir = None
         workspace_stat = None
+        rollback = None
         try:
             if manifest.root == _DEFAULT_MANIFEST_ROOT:
                 workspace_dir = tempfile.mkdtemp(prefix=_DEFAULT_WORKSPACE_PREFIX)
                 with suppress(OSError):
                     workspace_stat = os.lstat(workspace_dir)
+                if workspace_stat is not None and any(
+                    isinstance(entry, LocalDir) and not (entry.permissions.owner & 0o2)
+                    for _, entry in manifest.iter_entries()
+                ):
+                    rollback = _WorkspaceRollback(Path(workspace_dir), workspace_stat)
                 manifest = manifest.model_copy(update={"root": workspace_dir}, deep=True)
 
             session_id = uuid.uuid4()
@@ -2046,10 +2055,13 @@ class UnixLocalSandboxClient(BaseSandboxClient[UnixLocalSandboxClientOptions | N
                 exposed_ports=resolved_options.exposed_ports,
             )
             inner = UnixLocalSandboxSession.from_state(state)
+            inner._files.rollback = rollback
             # Only the client controls host environment inheritance, even on resume.
             inner._host_environment_allowlist = self._host_environment_allowlist
             return self._wrap_session(inner, instrumentation=self._instrumentation)
         except BaseException:
+            if rollback is not None:
+                rollback.close()
             # An application callback can replace or populate the workspace during setup.
             if workspace_dir is not None and workspace_stat is not None:
                 with suppress(OSError):
@@ -2097,12 +2109,22 @@ class UnixLocalSandboxClient(BaseSandboxClient[UnixLocalSandboxClientOptions | N
                 )
         if unmount_failed or await run_blocking_workspace_io(inner._has_attached_workspace_mount):
             return session
+        # A blocked unmount can be retried. Release handles after the actual removal attempt.
+        rollback = inner._files.rollback
         try:
-            await run_blocking_workspace_io(shutil.rmtree, Path(inner.state.manifest.root))
+            root = Path(inner.state.manifest.root)
+            if rollback is not None and inner._workspace_incomplete:
+                if root == rollback.root:
+                    await run_blocking_workspace_io(rollback.remove)
+            else:
+                await run_blocking_workspace_io(shutil.rmtree, root)
         except FileNotFoundError:
             pass
         except Exception:
             pass
+        finally:
+            if rollback is not None:
+                rollback.close()
         return session
 
     @redact_mount_error_data

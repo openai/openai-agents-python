@@ -4,7 +4,7 @@ import traceback
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from openai.types.responses import ResponseReasoningItem
@@ -17,6 +17,7 @@ from agents.memory import OpenAIResponsesCompactionSession, Session, SessionSett
 from agents.memory.session import SessionABC
 from agents.result import RunResult, RunResultStreaming
 from agents.run_config import CallModelData, ModelInputData
+from agents.run_context import RunContextWrapper
 from agents.testing import ScriptedModel
 from tests.model_test_helpers import get_exact_output_stream_step
 from tests.test_responses import (
@@ -991,6 +992,177 @@ async def test_manual_compaction_error_keeps_older_history_out_of_traceback(
         trace = traceback.TracebackException.from_exception(exc.value, capture_locals=True)
         assert all("synthetic-hidden-history" not in str(frame.locals) for frame in trace.stack[1:])
         assert await session.get_items(limit=10) == items
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("outer", [False, True], ids=["inner", "outer"])
+@pytest.mark.parametrize("path", ["manual", "limited", "automatic", "snapshot"])
+async def test_input_expires_during_compaction(
+    outer: bool, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("cryptography")
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+
+    clock = [1000]
+    monkeypatch.setattr("cryptography.fernet.time.time", lambda: clock[0])
+    backend = SQLiteSession("test") if path == "snapshot" else SimpleListSession()
+    client = MagicMock()
+    expired: TResponseInputItem = {"role": "user", "content": "expires"}
+    fresh: TResponseInputItem = {"role": "user", "content": "fresh"}
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+    original: list[TResponseInputItem] = []
+
+    async def compact(**kwargs: Any) -> SimpleNamespace:
+        # Advance the clock after the request has captured the old message.
+        original.extend(await backend.get_items())
+        clock[0] = 1011
+        return SimpleNamespace(
+            output=[expired, summary],
+            usage=SimpleNamespace(
+                input_tokens=7,
+                output_tokens=3,
+                total_tokens=10,
+                input_tokens_details=None,
+                output_tokens_details=None,
+            ),
+        )
+
+    client.responses.compact = AsyncMock(side_effect=compact)
+    manual = path in ("manual", "limited")
+    mode: Literal["auto", "input"] = "auto" if manual else "input"
+    store = backend if outer else EncryptedSession("test", backend, "synthetic-key", ttl=10)
+    compaction = OpenAIResponsesCompactionSession(
+        "test",
+        store,
+        client=client,
+        compaction_mode=mode,
+        should_trigger_compaction=lambda _: True,
+    )
+    session = EncryptedSession("test", compaction, "synthetic-key", ttl=10) if outer else compaction
+    try:
+        await session.add_items([expired])
+        clock[0] = 1005
+        if manual:
+            await session.add_items([fresh])
+            if path == "limited":
+                # An envelope encrypted before a queued append can be stored after a newer one.
+                delayed, live = await backend.get_items()
+                await backend.clear_session()
+                await backend.add_items([live, delayed])
+                encrypted = session if outer else store
+                encrypted.session_settings = SessionSettings(limit=1)
+            wrapper = RunContextWrapper(context=None)
+            await session.run_compaction(
+                {"force": True, "response_id": "resp_old", "compaction_mode": "input"},
+                wrapper=wrapper,
+            )
+        else:
+            agent = Agent(name="worker", model=ScriptedModel([[get_text_message("reply")]]))
+            result = await Runner.run(agent, "fresh", session=session)
+            assert result.final_output == "reply"
+            wrapper = result.context_wrapper
+
+        usage = wrapper.usage
+
+        assert client.responses.compact.call_args.kwargs["input"][0] == expired
+        if path == "limited":
+            assert client.responses.compact.call_args.kwargs["input"] == [expired]
+        assert usage.requests == (1 if manual else 2)
+        assert usage.total_tokens == 10
+        assert [entry.total_tokens for entry in usage.request_usage_entries] == [10]
+        assert await backend.get_items() == original
+        surviving = await session.get_items()
+        assert surviving[0] == fresh
+        assert len(surviving) == (1 if manual else 2)
+
+        client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[summary]))
+        await session.run_compaction({"force": True}, wrapper=wrapper)
+        client.responses.compact.assert_awaited_once_with(model=compaction.model, input=surviving)
+        assert usage.total_tokens == 10
+        assert await session.get_items() == [summary]
+    finally:
+        if isinstance(backend, SQLiteSession):
+            backend.close()
+
+
+async def test_automatic_input_expires_during_compaction_beyond_policy_window() -> None:
+    # The policy sees one item, but the model and the compaction request see the full history.
+    class LimitedSession(SimpleListSession):
+        async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
+            return await super().get_items(limit=1 if limit is None else limit)
+
+    expired: TResponseInputItem = {"role": "user", "content": "expires"}
+    backend = LimitedSession(history=[expired])
+    client = MagicMock()
+
+    async def compact(**kwargs: Any) -> SimpleNamespace:
+        assert kwargs["input"][0] == expired
+        backend.saved_items.pop(0)
+        return SimpleNamespace(output=[expired])
+
+    client.responses.compact = AsyncMock(side_effect=compact)
+    session = OpenAIResponsesCompactionSession(
+        "test",
+        backend,
+        client=client,
+        compaction_mode="input",
+        should_trigger_compaction=lambda _: True,
+    )
+    agent = Agent(name="worker", model=ScriptedModel([[get_text_message("reply")]]))
+    await Runner.run(
+        agent, "fresh", session=session, run_config=RunConfig(session_settings={"limit": 10})
+    )
+    client.responses.compact.assert_awaited_once()
+    surviving = await session.get_items(limit=10)
+    assert len(surviving) == 2
+    assert surviving[0].get("content") == "fresh"
+
+    # A short read might also be a lagging replica. Keep the confirmed tail across retries.
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+    with patch.object(backend, "get_items", return_value=[expired]):
+        await session.run_compaction({"force": True})
+    client.responses.compact.assert_not_awaited()
+    assert await session.get_items(limit=10) == surviving
+    await session.run_compaction({"force": True})
+    client.responses.compact.assert_awaited_once_with(model=session.model, input=surviving[-1:])
+    assert await session.get_items(limit=10) == []
+
+
+async def test_only_unselected_prefix_expires_during_compaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("cryptography")
+    from agents.extensions.memory.encrypt_session import EncryptedSession
+
+    clock = [1000]
+    monkeypatch.setattr("cryptography.fernet.time.time", lambda: clock[0])
+    backend = SQLiteSession("test")
+    client = MagicMock()
+    summary = {"type": "compaction", "encrypted_content": "summary"}
+
+    async def compact(**kwargs: Any) -> SimpleNamespace:
+        clock[0] = 1011
+        return SimpleNamespace(output=[summary])
+
+    client.responses.compact = AsyncMock(side_effect=compact)
+    session = OpenAIResponsesCompactionSession(
+        "test",
+        EncryptedSession("test", backend, "synthetic-key", ttl=10),
+        client=client,
+        should_trigger_compaction=lambda _: True,
+    )
+    try:
+        await session.add_items([{"role": "user", "content": "hidden"}])
+        prefix = await backend.get_items()
+        clock[0] = 1005
+        agent = Agent(name="worker", model=ScriptedModel([[get_text_message("reply")]]))
+        await Runner.run(
+            agent, "fresh", session=session, run_config=RunConfig(session_settings={"limit": 0})
+        )
+        assert client.responses.compact.call_args.kwargs["input"][0].get("content") == "fresh"
+        assert await session.get_items() == [summary]
+        assert (await backend.get_items())[:1] == prefix
     finally:
         backend.close()
 

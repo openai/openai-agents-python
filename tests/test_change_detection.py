@@ -117,6 +117,38 @@ def _detect(
     return value == "run=true\n"
 
 
+def _assert_path_modes(tmp_path: Path, paths: tuple[str, ...], **expected: bool) -> None:
+    # Replay Git's NUL-delimited output for the path matrix. Run the actual detector
+    # in a fresh subshell per mode so exits, traps and variables stay isolated.
+    script = r"""
+set -eu
+paths=("$@")
+git() {
+    case "$1" in
+        cat-file) return 0 ;;
+        diff) printf '%s\0' "${paths[@]}" ;;
+        *) return 1 ;;
+    esac
+}
+for mode in $MODES; do
+    (export GITHUB_OUTPUT="$PWD/$mode"
+     source "$0" "$mode" base head)
+done
+"""
+    modes = {mode.replace("_", "-"): value for mode, value in expected.items()}
+    env = _environment()
+    env["MODES"] = " ".join(modes)
+    subprocess.run(
+        [_bash_executable(), "-c", script, DETECTOR.as_posix(), *sorted(set(paths))],
+        cwd=tmp_path,
+        env=env,
+        check=True,
+        timeout=SUBPROCESS_TIMEOUT_SECONDS,
+    )
+    for mode, value in modes.items():
+        assert (tmp_path / mode).read_text(encoding="utf-8") == f"run={str(value).lower()}\n", mode
+
+
 @pytest.mark.parametrize(
     ("path", "code", "docs", "docs_only"),
     [
@@ -148,15 +180,6 @@ def _detect(
         (".agents/skills/code-change-verification/SKILL.md", True, False, False),
         (".agents/skills/examples-run-analysis/SKILL.md", True, False, False),
         ("docs/scripts/generate_ref_files.py", True, True, True),
-        ("docs/index.md", False, True, True),
-        ("docs/日本語 guide.md", False, True, True),
-        pytest.param(
-            "docs/line\nbreak.md",
-            False,
-            True,
-            True,
-            marks=pytest.mark.skipif(os.name == "nt", reason="Windows forbids newlines in paths."),
-        ),
         ("mkdocs.yml", False, True, True),
         ("mkdocs-yml", False, False, False),
         ("README.md", False, False, False),
@@ -167,18 +190,31 @@ def _detect(
     ],
 )
 def test_changed_paths_select_owning_checks(
-    change_repo: tuple[Path, str], path: str, code: bool, docs: bool, docs_only: bool
+    tmp_path: Path, path: str, code: bool, docs: bool, docs_only: bool
 ) -> None:
+    _assert_path_modes(
+        tmp_path, (path,), code=code, docs=docs, docs_only=docs_only, docs_deploy=docs
+    )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/index.md",
+        "docs/日本語 guide.md",
+        pytest.param(
+            "docs/line\nbreak.md",
+            marks=pytest.mark.skipif(os.name == "nt", reason="Windows forbids newlines in paths."),
+        ),
+    ],
+)
+def test_docs_paths_survive_git_diff(change_repo: tuple[Path, str], path: str) -> None:
     repo, base = change_repo
     head = _commit(repo, path)
-
-    for mode, expected in (
-        ("code", code),
-        ("docs", docs),
-        ("docs-only", docs_only),
-        ("docs-deploy", docs),
-    ):
-        assert _detect(repo, mode, base, head) is expected, mode
+    assert not _detect(repo, "code", base, head)
+    assert _detect(repo, "docs", base, head)
+    assert _detect(repo, "docs-only", base, head)
+    assert _detect(repo, "docs-deploy", base, head)
 
 
 def test_mixed_push_builds_docs_and_checks_code_without_deploying(
@@ -211,14 +247,9 @@ def test_mixed_push_builds_docs_and_checks_code_without_deploying(
     ],
 )
 def test_docs_deploy_allows_examples_and_accompanying_example_tests(
-    change_repo: tuple[Path, str], paths: tuple[str, ...], deploy: bool
+    tmp_path: Path, paths: tuple[str, ...], deploy: bool
 ) -> None:
-    repo, base = change_repo
-    head = _commit(repo, *paths)
-
-    assert _detect(repo, "code", base, head)
-    assert not _detect(repo, "docs-only", base, head)
-    assert _detect(repo, "docs-deploy", base, head) is deploy
+    _assert_path_modes(tmp_path, paths, code=True, docs_only=False, docs_deploy=deploy)
 
 
 @pytest.mark.parametrize(
@@ -438,15 +469,16 @@ def test_docs_workflow_requires_positive_detector_evidence(change_repo: tuple[Pa
     ],
 )
 def test_deployment_input_changes_build_and_deploy_docs(
-    change_repo: tuple[Path, str], deployment_input: str, mixed_paths: tuple[str, ...]
+    tmp_path: Path, deployment_input: str, mixed_paths: tuple[str, ...]
 ) -> None:
-    repo, base = change_repo
-    head = _commit(repo, deployment_input, *mixed_paths)
-
-    assert _detect(repo, "code", base, head)
-    assert _detect(repo, "docs", base, head)
-    assert _detect(repo, "docs-deploy", base, head)
-    assert not _detect(repo, "docs-only", base, head)
+    _assert_path_modes(
+        tmp_path,
+        (deployment_input, *mixed_paths),
+        code=True,
+        docs=True,
+        docs_deploy=True,
+        docs_only=False,
+    )
 
 
 def test_docs_build_and_publish_have_separate_permissions() -> None:

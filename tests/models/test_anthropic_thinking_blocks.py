@@ -1,28 +1,26 @@
-"""
-Test for Anthropic thinking blocks in conversation history.
-
-This test validates the fix for issue #1704:
-- Thinking blocks are properly preserved from Anthropic responses
-- Reasoning items are stored in session but not sent back in conversation history
-- Non-reasoning models are unaffected
-- Token usage is not increased for non-reasoning scenarios
-"""
+"""Verify Claude thinking block conversion and replay through LiteLLM."""
 
 from __future__ import annotations
 
 from typing import Any, cast
 
 import httpx
+import litellm
+import pytest
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-from litellm.types.utils import ModelResponse as LiteLLMModelResponse
+from litellm.types.utils import Choices, Message, ModelResponse as LiteLLMModelResponse
 from openai.types.chat import ChatCompletionMessageToolCall
 from openai.types.chat.chat_completion_message_tool_call import Function
+from openai.types.shared import Reasoning
 
+from agents import Agent, ModelSettings, RunConfig, Runner
+from agents.decorators import tool
 from agents.extensions.models.litellm_model import (
     InternalChatCompletionMessage,
     LitellmConverter,
 )
 from agents.models.chatcmpl_converter import Converter
+from tests.model_test_helpers import litellm_message_warnings
 
 
 def create_mock_anthropic_response_with_thinking() -> InternalChatCompletionMessage:
@@ -53,6 +51,7 @@ def _litellm_anthropic_message(
     thinking_blocks: list[dict[str, Any]],
     *,
     tool_call: bool = False,
+    model: str = "claude-sonnet-4-5",
 ) -> Any:
     response_tail = (
         {
@@ -68,7 +67,7 @@ def _litellm_anthropic_message(
         "id": "msg-thinking",
         "type": "message",
         "role": "assistant",
-        "model": "claude-sonnet-4-5",
+        "model": model,
         "content": [*thinking_blocks, response_tail],
         "stop_reason": "tool_use" if tool_call else "end_turn",
         "stop_sequence": None,
@@ -81,7 +80,7 @@ def _litellm_anthropic_message(
     response = AnthropicConfig().transform_parsed_response(
         completion_response=completion_response,
         raw_response=raw_response,
-        model_response=LiteLLMModelResponse(model="claude-sonnet-4-5"),
+        model_response=LiteLLMModelResponse(model=model),
     )
     return response.choices[0].message
 
@@ -495,6 +494,7 @@ def test_anthropic_thinking_blocks_without_tool_calls():
     ), "Text content should be preserved"
 
 
+@litellm_message_warnings
 def test_litellm_round_trip_preserves_omitted_thinking_block() -> None:
     thinking_blocks = [{"type": "thinking", "thinking": "", "signature": "OmittedSignature"}]
 
@@ -507,6 +507,7 @@ def test_litellm_round_trip_preserves_omitted_thinking_block() -> None:
     assert outbound_messages[0]["content"][:1] == thinking_blocks
 
 
+@litellm_message_warnings
 def test_litellm_round_trip_preserves_complete_thinking_block_sequence() -> None:
     thinking_blocks = [
         {"type": "thinking", "thinking": "", "signature": "OmittedSignature"},
@@ -526,6 +527,101 @@ def test_litellm_round_trip_preserves_complete_thinking_block_sequence() -> None
         "name": "get_weather",
         "input": {"city": "Tokyo"},
     }
+
+
+@litellm_message_warnings
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings", "replay_previous_turn"),
+    [
+        (ModelSettings(), False),
+        (ModelSettings(extra_args={"thinking": {"type": "adaptive"}}), False),
+        (ModelSettings(reasoning=Reasoning(summary="auto")), False),
+        (ModelSettings(reasoning=Reasoning(effort="medium")), True),
+    ],
+    ids=["default", "adaptive", "summary-only", "explicit-effort"],
+)
+async def test_litellm_replays_claude_thinking_with_tool_result(
+    monkeypatch: pytest.MonkeyPatch, settings: ModelSettings, replay_previous_turn: bool
+) -> None:
+    blocks = [
+        {"type": "thinking", "thinking": "", "signature": "test-signature"},
+        {"type": "redacted_thinking", "data": "test-data"},
+    ]
+    requests: list[list[dict[str, Any]]] = []
+
+    # ScriptedModel bypasses LiteLLM request conversion, so stub only the provider call.
+    async def complete(*, messages: list[dict[str, Any]], **kwargs: Any) -> LiteLLMModelResponse:
+        requests.append(messages)
+        if len(requests) == 1:
+            message = _litellm_anthropic_message(blocks, tool_call=True, model="claude-sonnet-5-6")
+            return LiteLLMModelResponse(
+                choices=[Choices(message=message, finish_reason="tool_calls")]
+            )
+        return LiteLLMModelResponse(
+            choices=[Choices(message=Message(role="assistant", content="Sunny"))]
+        )
+
+    @tool
+    def get_weather(city: str) -> str:
+        return f"Sunny in {city}"
+
+    monkeypatch.setattr(litellm, "acompletion", complete)
+    agent = Agent(
+        name="weather",
+        model="litellm/anthropic/claude-sonnet-5-6",
+        tools=[get_weather],
+        model_settings=settings,
+    )
+    config = RunConfig(tracing_disabled=True)
+    run = await Runner.run(agent, "Weather in Tokyo?", max_turns=2, run_config=config)
+    assistant, result = requests[1][-2:]
+    assert result["role"] == "tool"
+    assert result["content"] == "Sunny in Tokyo"
+    assert assistant["tool_calls"][0]["id"] == result["tool_call_id"]
+    assert assistant.get("thinking_blocks") == blocks
+
+    # A new user message ends the tool loop. Keep the released history behavior.
+    history = run.to_input_list()
+    history.append({"role": "user", "content": "Thanks!"})
+    await Runner.run(agent, history, run_config=config)
+    previous = next(msg for msg in requests[2] if msg.get("tool_calls"))
+    if replay_previous_turn:
+        assert previous.get("thinking_blocks") == blocks
+    else:
+        assert "thinking_blocks" not in previous
+
+
+@pytest.mark.parametrize(
+    "provider_data",
+    [
+        {"model": "anthropic/claude-sonnet-5-6"},
+        {"thinking_blocks": [{"type": "thinking", "thinking": "", "signature": "unknown"}]},
+        {
+            "model": "anthropic/claude-opus-5-6",
+            "thinking_blocks": [{"type": "thinking", "thinking": "", "signature": "other"}],
+        },
+    ],
+    ids=["legacy", "missing-origin", "different-model"],
+)
+def test_native_replay_requires_matching_blocks(provider_data: dict[str, Any]) -> None:
+    history: list[Any] = [
+        {
+            "type": "reasoning",
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": "Legacy text"}],
+            "encrypted_content": "opaque",
+            "provider_data": provider_data,
+        },
+        {"type": "function_call", "call_id": "call", "name": "lookup", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call", "output": "done"},
+    ]
+    assistant, _ = Converter.items_to_messages(
+        history, model="anthropic/claude-sonnet-5-6", preserve_thinking_blocks="native"
+    )
+    assert "thinking_blocks" not in assistant
+    assert assistant.get("content") is None
 
 
 def test_complete_thinking_blocks_respect_replay_guards() -> None:

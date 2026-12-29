@@ -12,8 +12,10 @@ from agents import Agent, RunConfig, Runner, function_tool
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.model_settings import ModelSettings
 from agents.models.interface import ModelTracing
-from tests.model_test_helpers import get_response_obj
+from tests.model_test_helpers import get_response_obj, litellm_message_warnings
 from tests.test_responses import get_function_tool, get_text_message
+
+pytestmark = litellm_message_warnings
 
 
 def test_falsy_reasoning_effort_is_preserved() -> None:
@@ -27,6 +29,13 @@ def test_falsy_reasoning_effort_is_preserved() -> None:
     assert model._get_reasoning_effort(settings) == "low"
 
 
+# The real LiteLLM dispatcher imports Copilot authentication schemas even for OpenAI.
+@pytest.mark.filterwarnings(
+    r"ignore:Items? .+ on TypedDict class "
+    r"'(_DeviceCode|_AccessTokenPoll|_CopilotUserPayload|_DeviceCodePayload|"
+    r"_AccessTokenPollPayload|_GithubUserPayload|_CopilotEndpointsPayload)' "
+    r"(is|are) using the `ReadOnly` qualifier\.:UserWarning:pydantic\._internal\._generate_schema$"
+)
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

@@ -190,6 +190,68 @@ async def test_file_search_history_has_one_tool_reply(explicit_output: bool) -> 
 
 
 @pytest.mark.allow_call_model_methods
+@pytest.mark.parametrize(
+    ("content", "reasoning"),
+    [("Checking now", "Second"), (None, "Second"), (None, None)],
+    ids=["text-first", "tool-only", "tool-only-without-reasoning"],
+)
+async def test_chained_runs_replay_reasoning_on_the_correct_assistant(
+    content: str | None, reasoning: str | None
+) -> None:
+    requests: list[list[dict[str, Any]]] = []
+    call = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+
+    # Mock the transport to exercise provider metadata capture and inspect the serialized replay.
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content)["messages"])
+        payload = _minimal_chat_completion().model_dump()
+        payload["id"] = f"chatcmpl-{len(requests)}"
+        choice = payload["choices"][0]
+        if len(requests) == 1:
+            choice["message"].update(content="Previous answer", reasoning_content="First")
+        elif len(requests) == 2:
+            choice["finish_reason"] = "tool_calls"
+            choice["message"].update(content=content, tool_calls=[call])
+            if reasoning is not None:
+                choice["message"]["reasoning_content"] = reasoning
+        return httpx2.Response(200, json=payload)
+
+    @tool
+    def lookup() -> str:
+        return "42"
+
+    async with AsyncOpenAI(
+        api_key="test-placeholder",
+        base_url="https://provider.example/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        model = OpenAIChatCompletionsModel("deepseek-v4-pro", client)
+        first = await Runner.run(Agent(name="first", model=model), "Check the value")
+        second = Agent(name="second", model=model, tools=[lookup])
+        result = await Runner.run(second, first.to_input_list())
+        saved = json.loads(json.dumps(result.to_input_list()))
+        await Runner.run(second, [*saved, {"role": "user", "content": "Next"}])
+
+    expected = [
+        {"role": "user", "content": "Check the value"},
+        {"role": "assistant", "content": "Previous answer", "reasoning_content": "First"},
+        {
+            "role": "assistant",
+            "content": content,
+            **({"reasoning_content": reasoning} if reasoning is not None else {}),
+            "tool_calls": [call],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+    ]
+    assert requests[2] == expected
+    assert requests[3] == [
+        *expected,
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Next"},
+    ]
+
+
+@pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 async def test_handoff_replays_redacted_reasoning_content() -> None:
     requests: list[dict[str, Any]] = []

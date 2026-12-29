@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 from collections.abc import AsyncIterator
 
+import pytest
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
@@ -14,6 +15,14 @@ from openai.types.responses.response_usage import InputTokensDetails, OutputToke
 from agents.items import TResponseOutputItem, TResponseStreamEvent
 from agents.testing import ModelStep
 from agents.usage import Usage
+
+# LiteLLM builds Message on first use, which varies by worker and selection.
+# Only these upstream TypedDict fields are read-only for static type checkers.
+litellm_message_warnings = pytest.mark.filterwarnings(
+    r"ignore:Item '(index|summary)' on TypedDict class "
+    r"'ChatCompletion(ThinkingBlock|RedactedThinkingBlock|ReasoningItem)' "
+    r"is using the `ReadOnly` qualifier\.:UserWarning:pydantic\._internal\._generate_schema$"
+)
 
 
 def get_response_obj(

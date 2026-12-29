@@ -20,6 +20,7 @@ from openai.types.responses import (
 
 from agents.model_settings import ModelSettings
 from agents.models.chatcmpl_converter import Converter
+from agents.models.chatcmpl_stream_handler import ChatCmplStreamHandler
 from agents.models.interface import ModelTracing
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from agents.models.openai_provider import OpenAIProvider
@@ -87,6 +88,92 @@ def test_plaintext_reasoning_round_trips_with_a_tool_call() -> None:
     assert assistant["content"] is None
     assert assistant["reasoning"] == "I should call the weather tool."  # type: ignore[typeddict-item]
     assert len(assistant["tool_calls"]) == 1  # type: ignore[typeddict-item]
+
+
+@pytest.mark.parametrize(
+    ("model", "field"),
+    [("deepseek-chat", "reasoning_content"), ("openrouter/reasoning-model", "reasoning")],
+)
+@pytest.mark.parametrize(
+    "tool_first", [False, True], ids=["legacy-text-first", "stream-tool-first"]
+)
+def test_reasoning_after_buffered_assistant_text(model: str, field: str, tool_first: bool) -> None:
+    call = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    previous = {"role": "assistant", "content": "Previous answer", field: "First"}
+    current = {
+        "role": "assistant",
+        "content": "Checking now",
+        field: "Second",
+        "tool_calls": [call],
+    }
+    history: list[Any] = []
+    for response_id, message in (("previous", previous), ("current", current)):
+        # Older histories may lack response IDs but have two distinct text messages.
+        metadata = {"model": model}
+        if tool_first:
+            metadata["response_id"] = response_id
+        items = Converter.message_to_output_items(
+            ChatCompletionMessage.model_validate(message), provider_data=metadata
+        )
+        history.extend(item.model_dump() for item in items)
+    if tool_first:
+        # The previous answer may come from a saved stream with per-chunk IDs.
+        history[0]["provider_data"]["response_id"] = "previous-reasoning"
+        # Streaming can emit the call before its text.
+        history[-2], history[-1] = history[-1], history[-2]
+    history.append({"type": "function_call_output", "call_id": "call_1", "output": "42"})
+
+    assert Converter.items_to_messages(history, model=model) == [
+        previous,
+        current,
+        {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+    ]
+
+
+@pytest.mark.parametrize("content", ["Checking now", None], ids=["text-first", "tool-only"])
+def test_reasoning_only_response_is_not_replayed_on_a_later_call(content: str | None) -> None:
+    model = "deepseek-chat"
+    call = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    previous = {"role": "assistant", "content": "Previous answer"}
+    reasoning_only = {"role": "assistant", "content": None, "reasoning_content": "Unfinished"}
+    current = {"role": "assistant", "content": content, "tool_calls": [call]}
+    history: list[Any] = []
+    # Each reasoning-only completion replaces the last one without producing any text.
+    for index, message in enumerate((previous, reasoning_only, reasoning_only, current)):
+        # The first historical completion may not identify its response.
+        metadata = {"model": model}
+        if index != 1:
+            metadata["response_id"] = f"response-{index}"
+        items = Converter.message_to_output_items(
+            ChatCompletionMessage.model_validate(message),
+            provider_data=metadata,
+        )
+        history.extend(item.model_dump() for item in items)
+    history.append({"type": "function_call_output", "call_id": "call_1", "output": "42"})
+
+    assert Converter.items_to_messages(history, model=model) == [
+        previous,
+        current,
+        {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+    ]
+
+
+def test_user_message_clears_unconsumed_reasoning_after_buffered_text() -> None:
+    prior = ChatCompletionMessage(role="assistant", content="Previous answer")
+    history: list[Any] = [item.model_dump() for item in Converter.message_to_output_items(prior)]
+    history.extend(
+        [
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Old reasoning"}]},
+            {"role": "user", "content": "New turn"},
+            {"type": "function_call", "call_id": "call_1", "name": "lookup", "arguments": "{}"},
+        ]
+    )
+    previous, user, assistant = Converter.items_to_messages(history, model="deepseek-chat")
+    assert previous == {"role": "assistant", "content": "Previous answer"}
+    assert user == {"role": "user", "content": "New turn"}
+    assert assistant["role"] == "assistant"
+    assert assistant.get("tool_calls")
+    assert "reasoning_content" not in assistant
 
 
 def test_plaintext_reasoning_is_not_replayed_to_a_different_model() -> None:
@@ -396,6 +483,119 @@ async def create_fake_stream(
     terminal_chunk = create_chunk({})
     terminal_chunk.choices[0].finish_reason = "stop"
     yield terminal_chunk
+
+
+async def _completed_stream_history(model: str, chunks: list[ChatCompletionChunk]) -> list[Any]:
+    # Exercise provider chunk ordering and metadata through the completed event used by the runner.
+    response = Response(
+        id="resp-id",
+        created_at=0,
+        model=model,
+        object="response",
+        output=[],
+        tool_choice="none",
+        tools=[],
+        parallel_tool_calls=True,
+    )
+    message_indexes: list[int] = []
+    async for event in ChatCmplStreamHandler.handle_stream(
+        response, cast(Any, create_fake_stream(chunks)), model=model
+    ):
+        if (
+            event.type in ("response.output_item.added", "response.output_item.done")
+            and event.item.type == "message"
+        ):
+            message_indexes.append(event.output_index)
+        if event.type == "response.completed":
+            assert message_indexes
+            for index in message_indexes:
+                assert event.response.output[index].type == "message"
+            return [item.model_dump() for item in event.response.output]
+    raise AssertionError("Missing response.completed event")
+
+
+async def test_late_reasoning_keeps_the_streamed_call_with_its_text() -> None:
+    model = "deepseek-chat"
+    call = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    chunks = [
+        create_chunk({"tool_calls": [dict(call, index=0)]}),
+        create_chunk(create_content_delta("Checking now")),
+        create_chunk(create_reasoning_delta("Check the value")),
+    ]
+    history = await _completed_stream_history(model, chunks)
+    assert [item["type"] for item in history] == ["reasoning", "message", "function_call"]
+    history.append({"type": "function_call_output", "call_id": "call_1", "output": "42"})
+    assert Converter.items_to_messages(history, model=model) == [
+        {
+            "role": "assistant",
+            "content": "Checking now",
+            "reasoning_content": "Check the value",
+            "tool_calls": [call],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("legacy", "text_first", "reasoning"),
+    [
+        pytest.param(False, False, True, id="chained-stream"),
+        pytest.param(True, False, True, id="saved-stream"),
+        pytest.param(True, True, True, id="saved-stream-text-first"),
+        pytest.param(True, True, False, id="saved-stream-without-reasoning"),
+        pytest.param(False, False, False, id="chained-stream-without-reasoning"),
+        pytest.param(False, True, False, id="chained-stream-text-first"),
+    ],
+)
+async def test_replay_keeps_one_assistant_for_per_chunk_ids(
+    legacy: bool, text_first: bool, reasoning: bool
+) -> None:
+    model = "deepseek-chat"
+    calls = [
+        {"id": f"call_{i}", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        for i in range(2)
+    ]
+    text = create_chunk(create_content_delta("Checking now"))
+    tools = [create_chunk({"tool_calls": [dict(call, index=i)]}) for i, call in enumerate(calls)]
+    chunks = [text, *tools] if text_first else [*tools, text]
+    if reasoning:
+        chunks.insert(0, create_chunk(create_reasoning_delta("Check both")))
+    # Some adapters assign a different ID to every chunk of a single response.
+    for i, chunk in enumerate(chunks):
+        chunk.id = f"chunk-{i}"
+    history = await _completed_stream_history(model, chunks)
+    if legacy:
+        # Older SDKs saved each item's chunk ID even within a single assistant turn.
+        for i, item in enumerate(history):
+            item["provider_data"] = {"model": model, "response_id": f"chunk-{i}"}
+    else:
+        previous = ChatCompletionMessage(role="assistant", content="Previous answer")
+        # A provider can reuse the same ID on the next response.
+        prior_id = "prior" if reasoning else "chunk-0"
+        prior = Converter.message_to_output_items(previous, provider_data={"response_id": prior_id})
+        prefix = [item.model_dump() for item in prior]
+        if reasoning:
+            # An older reasoning item without an ID must not hide the previous text's ID.
+            prefix.append(
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Unfinished"}]}
+            )
+        history = prefix + history
+    history.extend(
+        {"type": "function_call_output", "call_id": call["id"], "output": "42"} for call in calls
+    )
+    messages = Converter.items_to_messages(history, model=model)
+    if not legacy:
+        assert messages.pop(0) == {"role": "assistant", "content": "Previous answer"}
+    assert messages == [
+        {
+            "role": "assistant",
+            "content": "Checking now",
+            **({"reasoning_content": "Check both"} if reasoning else {}),
+            "tool_calls": calls,
+        },
+        {"role": "tool", "tool_call_id": "call_0", "content": "42"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+    ]
 
 
 @pytest.mark.allow_call_model_methods

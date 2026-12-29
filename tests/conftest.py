@@ -43,6 +43,9 @@ def _remove_ambient_proxy_environment(environment: MutableMapping[str, str]) -> 
 
 
 _remove_ambient_proxy_environment(os.environ)
+# Keep worker collection offline and independent of optional legacy A2A telemetry.
+os.environ["LITELLM_OFFLINE_MODE"] = "true"
+os.environ["OTEL_INSTRUMENTATION_A2A_SDK_ENABLED"] = "false"
 
 
 def _running_in_nested_codex_macos_sandbox(

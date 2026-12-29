@@ -16,6 +16,7 @@ import httpx2
 
 from .. import _debug
 from ..logger import (
+    contains_thinking_blocks_dump,
     log_model_and_tool_action_error,
     log_model_and_tool_action_warning,
     logger,
@@ -349,6 +350,15 @@ class BackendSpanExporter(TracingExporter):
         span_data = payload_item.get("span_data")
         if not isinstance(span_data, dict):
             return payload_item
+
+        # A LiteLLM conversion error can echo the request on every enclosing span.
+        # Omit that detail from hosted traces without changing the original span or tool metadata.
+        error = payload_item.get("error")
+        if isinstance(error, dict) and isinstance(data := error.get("data"), dict):
+            detail = data.get("error")
+            if isinstance(detail, str) and contains_thinking_blocks_dump(detail):
+                safe_data = {key: value for key, value in data.items() if key != "error"}
+                payload_item = {**payload_item, "error": {**error, "data": safe_data or None}}
 
         sanitized_span_data = span_data
         did_mutate = False

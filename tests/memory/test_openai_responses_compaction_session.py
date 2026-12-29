@@ -237,7 +237,8 @@ class TestOpenAIResponsesCompactionSession:
                 side_effect=fail_once,
             ):
                 with pytest.raises(RuntimeError, match="replacement failed"):
-                    await session.run_compaction({"force": True})
+                    # Use the server chain so local expiry still exercises failed replacement.
+                    await session.run_compaction({"force": True, "response_id": "resp_rollback"})
             client.responses.compact.assert_awaited_once()
             assert await encrypted.get_items() == [live_item]
         finally:
@@ -2832,27 +2833,30 @@ class TestCompactionMutationSerialization:
                 resumed_write_state=state,
             )
         )
-        await asyncio.wait_for(resumed_persisted.wait(), timeout=1)
-        await asyncio.wait_for(
-            Runner.run(
-                Agent(
-                    name="worker-b",
-                    model=ScriptedModel(
-                        steps=[
-                            ModelStep(
-                                output=[get_text_message("run-B")],
-                                response_id="resp-b",
-                            )
-                        ]
+        try:
+            # Events enforce the ordering. Allow for worker startup under parallel CI load.
+            await asyncio.wait_for(resumed_persisted.wait(), timeout=5)
+            await asyncio.wait_for(
+                Runner.run(
+                    Agent(
+                        name="worker-b",
+                        model=ScriptedModel(
+                            steps=[
+                                ModelStep(
+                                    output=[get_text_message("run-B")],
+                                    response_id="resp-b",
+                                )
+                            ]
+                        ),
                     ),
+                    "input-B",
+                    session=session,
                 ),
-                "input-B",
-                session=session,
-            ),
-            timeout=1,
-        )
-        release_resumed.set()
-        await resumed_save
+                timeout=5,
+            )
+        finally:
+            release_resumed.set()
+            await asyncio.wait_for(resumed_save, timeout=5)
 
         client.responses.compact.assert_not_awaited()
         stored = str(await underlying.get_items())

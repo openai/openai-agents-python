@@ -15,10 +15,12 @@ from agents.extensions.models.litellm_model import LitellmModel
 from agents.model_settings import ModelSettings
 from agents.models.chatcmpl_converter import Converter
 from agents.models.interface import ModelTracing
+from tests.model_test_helpers import litellm_message_warnings
 
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@litellm_message_warnings
 async def test_deepseek_reasoning_content_preserved_in_tool_calls(monkeypatch):
     """
     Ensure DeepSeek reasoning_content is preserved when converting items to messages.
@@ -108,6 +110,7 @@ async def test_deepseek_reasoning_content_preserved_in_tool_calls(monkeypatch):
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@litellm_message_warnings
 async def test_deepseek_reasoning_content_in_multi_turn_conversation(monkeypatch):
     """
     Verify reasoning_content is included in assistant messages during multi-turn conversations.

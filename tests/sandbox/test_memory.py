@@ -662,6 +662,45 @@ async def test_phase_two_selection_tracks_added_retained_and_removed_rollouts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("echo", [False, True])
+async def test_memory_omits_echoed_thinking_from_provider_failures(echo: bool) -> None:
+    client = FilesystemTestSandboxClient()
+    session = await client.create(manifest=Manifest())
+    phase_one_model = ScriptedModel(steps=[[_phase_one_message()]])
+    message = "Invalid input"
+    if echo:
+        message += ' Received Messages=[{"thinking_blocks":[{"signature":"PRIVATE_SIG"}]}]'
+    error = ValueError(message)
+    agent = SandboxAgent(
+        name="worker",
+        model=ScriptedModel(steps=[error]),
+        capabilities=[_memory_config(phase_one_model=phase_one_model)],
+    )
+
+    closed = False
+    try:
+        with pytest.raises(ValueError) as caught:
+            await Runner.run(agent, "hello", run_config=_run_config_for_session(session))
+        assert caught.value is error
+        root = Path(session.state.manifest.root)
+        (rollout,) = (root / "sessions").glob("*.jsonl")
+        contents = rollout.read_text()
+        metadata = json.loads(contents)["terminal_metadata"]
+        assert metadata["terminal_state"] == "failed"
+        assert metadata["exception_type"] == "ValueError"
+        assert metadata["exception_message"] == (None if echo else message)
+        assert "PRIVATE_SIG" not in contents
+
+        await session.aclose()
+        closed = True
+        prompt = _extract_user_text(phase_one_model)
+        assert "ValueError" in prompt
+        assert "PRIVATE_SIG" not in prompt
+    finally:
+        await _cleanup_session(client, session, close=not closed)
+
+
+@pytest.mark.asyncio
 async def test_runner_memory_generation_sanitizes_and_truncates_phase_one_prompt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

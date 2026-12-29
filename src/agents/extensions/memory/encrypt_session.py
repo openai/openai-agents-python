@@ -48,6 +48,7 @@ from ...items import TResponseInputItem
 from ...memory.openai_responses_compaction_session import (
     _ALL_SESSION_ITEMS_LIMIT,
     OpenAIResponsesCompactionSession,
+    _CompactionRead,
     _is_automatic_compaction,
 )
 from ...memory.session import (
@@ -294,8 +295,21 @@ class EncryptedSession(SessionABC):
             return await raw.replace_suffix(raw_start, self._encrypt_items(output))
 
         return _CompactionSnapshot(
-            items, raw.complete and retained_boundary == 0, replace_suffix, tail_id=raw.tail_id
+            items,
+            raw.complete and retained_boundary == 0,
+            replace_suffix,
+            tail_id=raw.tail_id,
+            input_is_current=self._compaction_input_check([raw.items[i] for i in positions]),
         )
+
+    def _compaction_input_check(self, envelopes: list[TResponseInputItem]) -> Callable[[int], bool]:
+        # A retrieval limit can select only the last few visible rows. Encryption
+        # can precede a queued append, so timestamps need not follow storage order.
+        def input_is_current(count: int) -> bool:
+            start = len(envelopes) - count
+            return all(self._unwrap(envelopes[i]) is not None for i in range(start, len(envelopes)))
+
+        return input_is_current
 
     async def _read_compaction_items(
         self,
@@ -303,7 +317,7 @@ class EncryptedSession(SessionABC):
         *,
         wrapper: RunContextWrapper[Any] | None = None,
         limit_is_raw: bool = False,
-    ) -> tuple[list[TResponseInputItem], bool]:
+    ) -> _CompactionRead:
         if limit is None:
             # A default-limited policy read must not discard overhead already
             # observed by a larger model-history read.
@@ -312,7 +326,7 @@ class EncryptedSession(SessionABC):
                 self.get_items, wrapper=_get_session_wrapper(self, wrapper)
             )
             self._compaction_read_overhead = max(overhead, self._compaction_read_overhead)
-            return items, False
+            return items, False, None
         # Outer encryption already counts every stored envelope for manual rollback.
         # Only logical limits need room for rows skipped by earlier history reads.
         overhead = 0 if limit_is_raw else self._compaction_read_overhead
@@ -329,18 +343,20 @@ class EncryptedSession(SessionABC):
             ),
         )
         if len(items) >= raw_limit:
-            return [], False
+            return [], False, None
         # Whole-history replacement would also delete rows omitted from get_items().
         # Only authenticated expiry permits dropping an unreadable row.
         is_expired = self._compaction_expiry_check()
         visible: list[TResponseInputItem] = []
+        envelopes: list[TResponseInputItem] = []
         for stored in items:
             item = self._unwrap(stored)
             if item is not None:
                 visible.append(item)
+                envelopes.append(stored)
             elif not is_expired(stored):
-                return [], False
-        return visible, True
+                return [], False, None
+        return visible, True, self._compaction_input_check(envelopes)
 
     @property
     def session_settings(self) -> SessionSettings | None:

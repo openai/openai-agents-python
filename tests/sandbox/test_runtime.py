@@ -108,6 +108,7 @@ from agents.sandbox.sandboxes.unix_local import (
     UnixLocalSandboxSession,
     UnixLocalSandboxSessionState,
 )
+from agents.sandbox.session import CallbackSink, Instrumentation, SandboxSessionEvent
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.dependencies import Dependencies
 from agents.sandbox.session.runtime_helpers import (
@@ -3610,6 +3611,52 @@ async def test_runner_streamed_ignores_sandbox_cleanup_failures_after_success() 
     assert events
     assert result.final_output == "done"
     assert result._sandbox_session is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hide_model", [True, False])
+@pytest.mark.parametrize("sink_failure", [False, True], ids=["stop", "inline-sink"])
+async def test_failed_session_stop_does_not_log_a_redacted_model_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    hide_model: bool,
+    sink_failure: bool,
+) -> None:
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", hide_model)
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", False)
+    failure = ValueError("PRIVATE_MODEL_REQUEST")
+    agent = SandboxAgent(name="sandbox", model=ScriptedModel([ModelStep.raise_error(failure)]))
+
+    def fail_on_stop(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "stop" and event.phase == "start":
+            raise OSError("sink failed")
+
+    # Exercise both an inline failure consumed by instrumentation and an escaping stop error.
+    if sink_failure:
+        client = _FakeClient(_FakeSession(Manifest()))
+        sink = CallbackSink(fail_on_stop, mode="sync", on_error="log")
+        client.session = SandboxSession(
+            client.inner_session, instrumentation=Instrumentation(sinks=[sink])
+        )
+        message = "Sandbox event sink failed"
+    else:
+        client = _FakeClient(_FailingStopSession(Manifest()))
+        message = "Failed to clean up sandbox resources"
+
+    with caplog.at_level(logging.WARNING, logger="openai.agents"), pytest.raises(ValueError) as exc:
+        await Runner.run(agent, "hello", run_config=_sandbox_run_config(client))
+
+    assert exc.value is failure
+    record = next(record for record in caplog.records if message in record.getMessage())
+    if sink_failure:
+        assert record.__dict__["openai_agents_diagnostic_context"] == {"sink_type": "CallbackSink"}
+    if hide_model:
+        assert record.exc_info is None
+        assert "PRIVATE_MODEL_REQUEST" not in caplog.text
+    else:
+        assert record.exc_info and record.exc_info[1] is not None
+        assert record.exc_info[1].__context__ is failure
+        assert ("sink failed" if sink_failure else "stop failed") in record.getMessage()
 
 
 @pytest.mark.asyncio
