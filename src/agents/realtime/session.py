@@ -10,7 +10,7 @@ from contextvars import ContextVar as _ContextVar
 from functools import partial
 from itertools import count
 from typing import Any, Literal, cast
-from weakref import ReferenceType
+from weakref import ReferenceType, WeakValueDictionary
 
 from pydantic import BaseModel
 from typing_extensions import assert_never
@@ -140,12 +140,36 @@ class _QueuedAudio:
     size: int
 
 
-# A failed close can outlive its session. Keep only reservation tokens and their
-# limit flags for the lifetime of the custom model, even when it is unhashable.
-_CUSTOM_MODEL_OWNERS: dict[int, tuple[ReferenceType[RealtimeModel], dict[object, bool]]] = {}
+class _CustomModelOwners(dict[object, Literal["pending", "connected", "closing", "exclusive"]]):
+    """Track custom attempts in admission order without retaining their sessions."""
+
+    def connected(self, token: object) -> None:
+        # A queued connect can succeed even if the previous close raised after
+        # releasing the transport. A retry must not close the new connection.
+        for previous, state in list(self.items()):
+            if state in ("closing", "exclusive"):
+                del self[previous]
+        self[token] = "connected"
+
+    def claim_rollback(self, token: object) -> bool:
+        # Broadcasts can start work on a waiting listener. Only the first attempt
+        # can roll back while all later attempts are still pending.
+        if next(iter(self)) is not token or any(
+            other is not token and state != "pending" for other, state in self.items()
+        ):
+            return False
+        self[token] = "exclusive"
+        return True
 
 
-def _custom_model_owners(model: RealtimeModel) -> dict[object, bool] | None:
+_LIVE_SESSION_OWNERS: WeakValueDictionary[int, _CustomModelOwners] = WeakValueDictionary()
+
+# A failed close can outlive its session. Keep the reservations for the lifetime
+# of the custom model, even when it is unhashable.
+_CUSTOM_MODEL_OWNERS: dict[int, tuple[ReferenceType[RealtimeModel], _CustomModelOwners]] = {}
+
+
+def _custom_model_owners(model: RealtimeModel) -> _CustomModelOwners | None:
     key = id(model)
     current = _CUSTOM_MODEL_OWNERS.get(key)
     if current is not None and current[0]() is model:
@@ -161,7 +185,7 @@ def _custom_model_owners(model: RealtimeModel) -> dict[object, bool] | None:
     except TypeError:
         # A slotted interface-only implementation may not support weak references.
         return None
-    owners: dict[object, bool] = {}
+    owners = _CustomModelOwners()
     _CUSTOM_MODEL_OWNERS[key] = (model_ref, owners)
     return owners
 
@@ -300,6 +324,12 @@ class RealtimeSession(RealtimeModelListener):
     """A connection to a realtime model. It streams events from the model to you, and allows you to
     send messages and audio to the model.
 
+    When sessions share a custom model without audio limits, the model controls
+    concurrent connections. If `connect()` fails or is cancelled while another
+    session still owns or is releasing the connection, the model must undo any
+    partial acquisition before propagating the error. The SDK cannot tell whether
+    the transport has changed hands and will not close it on behalf of the waiter.
+
     Example:
         ```python
         runner = RealtimeRunner(agent)
@@ -356,6 +386,9 @@ class RealtimeSession(RealtimeModelListener):
             )
             _mark_error_data_redacted(error)
             _raise_data_redacted_error(error)
+        if self._native_model is None and self._custom_owners is None:
+            # Slotted adapters still need to distinguish a failed peer from a sole owner.
+            self._custom_owners = _LIVE_SESSION_OWNERS.setdefault(id(model), _CustomModelOwners())
         self._reservation = object()
         self._current_agent = agent
         self._agent_update_order = count(1)
@@ -488,7 +521,10 @@ class RealtimeSession(RealtimeModelListener):
                         self._current_dispatch_snapshot = initial_dispatch_snapshot
                     elif current is not None and current.settings is not None:
                         model_config["initial_model_settings"] = current.settings.copy()
-                    self._reserve_custom_model()
+                    if owners is not None:
+                        owners[self._reservation] = (
+                            "exclusive" if self._audio_buffer is not None else "pending"
+                        )
                     # Custom registration can install a listener and then fail during delivery.
                     registration_attempted = True
                     self._listening = True
@@ -506,6 +542,8 @@ class RealtimeSession(RealtimeModelListener):
                     attempt = _NATIVE_CONNECT_SCOPE.set(self._connect_scope)
                     try:
                         await self._model.connect(model_config)
+                        if owners is not None and self._audio_buffer is None:
+                            owners.connected(self._reservation)
                     finally:
                         _NATIVE_CONNECT_SCOPE.reset(attempt)
                 except BaseException as error:
@@ -517,35 +555,44 @@ class RealtimeSession(RealtimeModelListener):
                         and (self._audio_buffer is not None or _is_error_data_redacted(error))
                     ):
                         self._owns_transport = False
-                    # Once shutdown starts, cleanup owns the listener.
-                    if registration_attempted and not self._closing:
-                        connect_started = self._owns_transport is True
-                        # Only the native model can confirm rollback. An exclusive custom
-                        # attempt may have opened a transport before connect failed.
-                        self._owns_transport = connect_started and (
-                            _native_connection_active(self._native_model)
-                            if self._native_model is not None
-                            else self._audio_buffer is not None
+                    if registration_attempted:
+                        # Once shutdown starts, cleanup owns the listener. A cancelled
+                        # connection must still settle ownership before cleanup resumes.
+                        if not self._closing:
+                            if self._audio_buffer is not None:
+                                self._audio_buffer.terminal = "closed"
+                            try:
+                                self._model.remove_listener(self)
+                            except (Exception, asyncio.CancelledError):
+                                # Retry removal during cleanup without masking the setup failure.
+                                pass
+                            else:
+                                self._listening = False
+
+                        cleanup_needed = bool(
+                            self._closing
+                            or self._listening
+                            or self._tool_call_tasks
+                            or self._guardrail_tasks
                         )
-                        if self._audio_buffer is not None:
-                            self._audio_buffer.terminal = "closed"
-                            if not self._owns_transport:
-                                self._audio_buffer.request_close = None
-                        try:
-                            self._model.remove_listener(self)
-                        except (Exception, asyncio.CancelledError):
-                            # Ignore further events and retry removal without masking setup failure.
+                        if self._owns_transport is not True:
+                            self._owns_transport = False
+                        elif self._audio_buffer is None and not cleanup_needed:
+                            # Preserve retry after an ordinary failed connection.
+                            self._owns_transport = None
+                        elif owners is not None:
+                            self._owns_transport = owners.claim_rollback(self._reservation)
+                        elif self._native_model is not None and not self._closing:
+                            self._owns_transport = _native_connection_active(self._native_model)
+
+                        if self._audio_buffer is not None and not self._owns_transport:
+                            self._audio_buffer.request_close = None
+                        if (
+                            cleanup_needed
+                            or self._owns_transport
+                            or (self._owns_transport is False and not self._event_queue.empty())
+                        ):
                             self._start_cleanup()
-                        else:
-                            self._listening = False
-                            # Startup callbacks can launch work even without a limit. Stop it
-                            # before a replacement can receive a late output or interrupt.
-                            if self._tool_call_tasks or self._guardrail_tasks:
-                                self._start_cleanup()
-                            elif self._audio_buffer is None and connect_started:
-                                self._owns_transport = None
-                            elif self._owns_transport or not self._event_queue.empty():
-                                self._start_cleanup()
                     raise
                 finally:
                     # Cleanup can unregister the listener while cancelling connect.
@@ -694,6 +741,7 @@ class RealtimeSession(RealtimeModelListener):
             if isinstance(event, _QueuedAudio):
                 assert self._audio_buffer is not None
                 self._audio_buffer.queued -= event.size
+                self._audio_buffer.queued_payloads -= 1
                 event = event.event
             yield cast(RealtimeSessionEvent, event)
             # Release the previous event before an error can capture it in this frame.
@@ -746,11 +794,6 @@ class RealtimeSession(RealtimeModelListener):
         task.add_done_callback(self._on_cleanup_task_done)
         return task
 
-    def _reserve_custom_model(self) -> None:
-        # Overlapping default operations can finish in either order.
-        if self._custom_owners is not None:
-            self._custom_owners[self._reservation] = self._audio_buffer is not None
-
     def _another_session_owns_model(self) -> bool:
         if self._native_model is not None:
             scope = self._native_model._session_connect_scope
@@ -764,15 +807,17 @@ class RealtimeSession(RealtimeModelListener):
             )
         if self._custom_owners is None:
             return False
-        # Two unlimited sessions leave connection policy to the custom model.
+        # Unlimited sessions normally delegate serialization to the model. An exclusive
+        # rollback must finish before another session registers.
         return any(
-            token is not self._reservation and (limited or self._audio_buffer is not None)
-            for token, limited in self._custom_owners.items()
+            token is not self._reservation
+            and (state == "exclusive" or self._audio_buffer is not None)
+            for token, state in self._custom_owners.items()
         )
 
     @property
     def _send_stopped(self) -> bool:
-        if self._owns_transport is False or self._another_session_owns_model():
+        if self._closing or self._owns_transport is False or self._another_session_owns_model():
             return True
         budget = self._audio_buffer
         if budget is None:
@@ -1302,17 +1347,22 @@ class RealtimeSession(RealtimeModelListener):
             payload = self._queued_audio_payload(event)
             # Empty chunks still occupy queue entries. Shared views count only once.
             size = max(1, len(payload)) if payload is not None else 0
-            if budget.queued + size > budget.limit:
+            if size and (
+                budget.queued + size > budget.limit
+                or budget.queued_payloads >= budget.payload_limit
+            ):
                 # Waiting for space here would also block interrupts on the WebSocket.
                 budget.terminal = "overflow"
                 while not self._event_queue.empty():
                     self._event_queue.get_nowait()
                 budget.queued = 0
+                budget.queued_payloads = 0
                 # The transport may need to cancel the current listener to close.
                 self._start_cleanup()
                 return False
             if size:
                 budget.queued += size
+                budget.queued_payloads += 1
                 self._event_queue.put_nowait(_QueuedAudio(event, size))
                 return True
         await self._event_queue.put(event)
@@ -2874,7 +2924,9 @@ class RealtimeSession(RealtimeModelListener):
 
     def _can_close_transport(self) -> bool:
         if self._owns_transport is None:
-            return self._audio_buffer is None
+            return self._audio_buffer is None and not self._custom_owners
+        if self._custom_owners is not None:
+            return self._reservation in self._custom_owners
         return self._owns_transport
 
     def _release_transport(self) -> None:
@@ -2905,7 +2957,9 @@ class RealtimeSession(RealtimeModelListener):
             try:
                 self._model.remove_listener(self)
             except (Exception, asyncio.CancelledError) as error:
-                if self._audio_buffer is None:
+                if self._audio_buffer is None and not (
+                    self._native_model is None and self._owns_transport
+                ):
                     raise
                 if self._audio_overflow:
                     self._warn_on_cleanup(
@@ -2928,7 +2982,12 @@ class RealtimeSession(RealtimeModelListener):
         if self._can_close_transport() and not self._another_session_owns_model():
             # Unlimited sessions can close before entry or after a failed connect.
             # Keep conflicting entries out until the transport confirms release.
-            self._reserve_custom_model()
+            if self._custom_owners is not None:
+                if self._custom_owners.get(self._reservation) == "connected":
+                    self._custom_owners[self._reservation] = "closing"
+                else:
+                    self._custom_owners.setdefault(self._reservation, "exclusive")
+                self._owns_transport = True
             try:
                 await self._model.close()
             except (Exception, asyncio.CancelledError):

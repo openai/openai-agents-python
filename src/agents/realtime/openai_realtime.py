@@ -639,6 +639,10 @@ class _AudioBuffer:
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.queued = 0
+        # Tiny payloads retain hundreds of bytes of event objects. Allow at least
+        # the encoded and decoded payloads of one frame, subject to the byte limit.
+        self.payload_limit = max(2, limit // 512)
+        self.queued_payloads = 0
         self.terminal: Literal["closed", "overflow"] | None = None
         self.pending_operations = 0
         self.callbacks: dict[object, asyncio.Task[Any] | None] = {}
@@ -660,7 +664,9 @@ def _raise_audio_stop(reason: Literal["closed", "overflow"] | None) -> _NoReturn
     """Report the terminal error without retaining the transport, settings or audio."""
     error: Exception
     if reason == "overflow":
-        error = BufferError("The Realtime session exceeded max_buffered_audio_bytes and stopped.")
+        error = BufferError(
+            "The Realtime session exceeded a buffering limit set by max_buffered_audio_bytes."
+        )
     else:
         error = AssertionError("Not connected")
     _mark_error_data_redacted(error)

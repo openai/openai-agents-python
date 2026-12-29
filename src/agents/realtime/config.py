@@ -288,10 +288,12 @@ class _RealtimeAudioLimit(TypedDict, total=False):
     Set a positive integer in the runner's `config`. Omit it or use `None` for no limit.
     The session counts both the base64 text in raw server events and the decoded audio.
     The raw model event and the playback event share the decoded bytes, so they count once.
-    Empty base64 and decoded payloads each count as one byte to bound queued empty chunks.
-    This limit excludes other events, history, transport buffers and audio your app has read.
+    Empty payloads count as one byte each. To limit event overhead from tiny chunks,
+    the session also allows at most `max(2, max_buffered_audio_bytes // 512)` unread
+    audio payloads. A server delta normally contributes two payloads, encoded and decoded.
+    Neither limit covers other events, history, transport buffers or audio your app has read.
 
-    If the next chunk would exceed the limit, the session discards all pending events
+    If the next chunk would exceed either limit, the session discards all pending events
     and starts closing. Entering or reading the session raises `BufferError` unless an
     earlier error takes precedence. Let pending sends finish before reusing the model.
     Custom models must support weak references and allow the session to manage the connection.

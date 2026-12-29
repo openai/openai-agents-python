@@ -22,6 +22,7 @@ from agents.realtime import (
     RealtimeModelSendRawMessage,
     RealtimeModelSendToolOutput,
     RealtimeModelSendUserInput,
+    RealtimePlaybackTracker,
     RealtimeRunConfig,
     RealtimeRunner,
 )
@@ -168,6 +169,24 @@ async def test_empty_audio_counts_toward_limit_without_dropping_events() -> None
         await model.emit(delta, chunk)
         assert (await anext(events)).type == "raw_model_event"
         await model.emit(delta, chunk)
+        with pytest.raises(BufferError, match="max_buffered_audio_bytes"):
+            await anext(events)
+
+
+@pytest.mark.parametrize("data", [b"", b"x"], ids=["empty", "one-byte"])
+async def test_tiny_audio_cannot_fill_the_queue_with_event_objects(data: bytes) -> None:
+    model = ScriptedRealtimeModel()
+    async with await runner(model, 2048).run() as session:
+        events = aiter(session)
+        assert (await anext(events)).type == "history_updated"
+        # Four decoded payloads fit. Reading both views frees one slot.
+        await model.emit(*(audio(data) for _ in range(4)))
+        assert (await anext(events)).type == "raw_model_event"
+        assert (await anext(events)).type == "audio"
+        await model.emit(audio(data))
+        assert (await anext(events)).type == "raw_model_event"
+        # The unread playback view still holds its slot.
+        await model.emit(audio(data))
         with pytest.raises(BufferError, match="max_buffered_audio_bytes"):
             await anext(events)
 
@@ -466,7 +485,12 @@ async def test_overflow_does_not_expose_entry_or_send_data_in_traceback() -> Non
 async def test_background_overflow_does_not_expose_data_to_model_listeners(deferred: bool) -> None:
     # Deliver two frames together so the reader handles speech before cleanup starts.
     socket = AsyncMock()
+    options: RealtimeModelConfig = {"api_key": "test"}
     if not deferred:
+        # Keep the short audio frame unplayed so speech always triggers truncation.
+        tracker = RealtimePlaybackTracker()
+        tracker.on_play_ms("i", 0, 0)
+        options["playback_tracker"] = tracker
         socket.__aiter__.return_value = [
             audio_frame(),
             json.dumps(
@@ -484,7 +508,7 @@ async def test_background_overflow_does_not_expose_data_to_model_listeners(defer
     model.add_listener(observer)
     run = runner(model, 2)
     with pytest.raises(BufferError):
-        async with await run.run(model_config={"api_key": "test"}) as session:
+        async with await run.run(model_config=options) as session:
             if deferred:
                 await model.send_event(
                     RealtimeModelSendRawMessage(
@@ -1221,30 +1245,34 @@ async def test_failed_custom_close_blocks_entry_before_tool_delivery(
         assert model.connected
 
 
+class _SerializedModel(ScriptedRealtimeModel):
+    """Queue connect calls behind a transport slot released only by close."""
+
+    def __init__(self) -> None:
+        super().__init__(strict=False)
+        self.slot = asyncio.Lock()
+        self.waiting = asyncio.Event()
+
+    async def connect(self, options: RealtimeModelConfig) -> None:
+        if self.slot.locked():
+            self.waiting.set()
+        await self.slot.acquire()
+        await super().connect(options)
+
+    async def close(self) -> None:
+        await super().close()
+        self.slot.release()
+
+
 async def test_default_close_releases_a_waiting_custom_connection() -> None:
-    # This model queues the next connection instead of rejecting concurrent entry.
-    slot = asyncio.Lock()
-    waiting = asyncio.Event()
-
-    class Model(ScriptedRealtimeModel):
-        async def connect(self, options: RealtimeModelConfig) -> None:
-            if slot.locked():
-                waiting.set()
-            await slot.acquire()
-            await super().connect(options)
-
-        async def close(self) -> None:
-            await super().close()
-            slot.release()
-
-    model = Model(strict=False)
-    run = RealtimeRunner(RealtimeAgent(name="voice"), model=model)
+    model = _SerializedModel()
+    run = runner(model, None)
     first = await run.run()
     second = await run.run()
     await first.enter()
     entry = asyncio.create_task(second.enter())
     try:
-        await asyncio.wait_for(waiting.wait(), timeout=2)
+        await asyncio.wait_for(model.waiting.wait(), timeout=2)
         await asyncio.wait_for(first.close(), timeout=2)
         await asyncio.wait_for(entry, timeout=2)
         await second.send_audio(b"new")
@@ -1256,7 +1284,264 @@ async def test_default_close_releases_a_waiting_custom_connection() -> None:
         if not entry.cancelled() and entry.exception() is None:
             await second.close()
     assert model.close_calls == 2
-    assert not slot.locked()
+    assert not model.slot.locked()
+
+
+async def test_closing_waiter_after_unregister_error_preserves_active_connection() -> None:
+    class Model(_SerializedModel):
+        fail_remove = True
+
+        def remove_listener(self, listener: RealtimeModelListener) -> None:
+            if self.fail_remove:
+                self.fail_remove = False
+                raise RuntimeError("unregister failed")
+            super().remove_listener(listener)
+
+    model = Model()
+    run = runner(model, None)
+    owner, waiter = await run.run(), await run.run()
+    await owner.enter()
+    entry = asyncio.create_task(waiter.enter())
+    try:
+        await asyncio.wait_for(model.waiting.wait(), timeout=2)
+        with pytest.raises(RuntimeError, match="unregister failed"):
+            await asyncio.wait_for(waiter.close(), timeout=2)
+        with pytest.raises(asyncio.CancelledError):
+            await entry
+        await waiter.close()
+        assert model.listeners == (owner,)
+        assert model.close_calls == 0
+        await owner.send_audio(b"still connected")
+    finally:
+        entry.cancel()
+        await asyncio.gather(entry, return_exceptions=True)
+        if model.connected:
+            await owner.close()
+    assert model.close_calls == 1
+    assert not model.slot.locked()
+
+
+async def test_failed_startup_releases_partial_connection_to_waiter() -> None:
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    @function_tool
+    async def startup() -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+        return "done"
+
+    class Model(_SerializedModel):
+        async def connect(self, options: RealtimeModelConfig) -> None:
+            await super().connect(options)
+            if len(self.connect_calls) == 1:
+                await self.emit(
+                    RealtimeModelToolCallEvent(name="startup", call_id="old", arguments="{}")
+                )
+                await self.waiting.wait()
+                raise ConnectionError("setup failed")
+
+    model = Model()
+    first = await RealtimeRunner(RealtimeAgent(name="first", tools=[startup]), model=model).run()
+    second = await runner(model, None).run()
+    opening = asyncio.create_task(first.enter())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    entry = asyncio.create_task(second.enter())
+    try:
+        with pytest.raises(ConnectionError, match="setup failed"):
+            await asyncio.wait_for(opening, timeout=2)
+        await first.close()
+        assert cancelled.is_set()
+        assert model.close_calls == 1
+        await asyncio.wait_for(entry, timeout=2)
+        await first.close()
+        assert model.listeners == (second,)
+        await second.send_audio(b"new")
+    finally:
+        entry.cancel()
+        await asyncio.gather(entry, return_exceptions=True)
+        if not entry.cancelled() and entry.exception() is None:
+            await second.close()
+    assert model.close_calls == 2
+    assert not model.slot.locked()
+
+
+async def test_cancelled_waiter_with_broadcast_work_cannot_take_over_close() -> None:
+    started, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    @function_tool
+    async def hold() -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return "done"
+
+    class Model(_SerializedModel):
+        async def close(self) -> None:
+            if not closing.is_set():
+                closing.set()
+                await release.wait()
+            await super().close()
+
+    model = Model()
+    run = RealtimeRunner(RealtimeAgent(name="voice", tools=[hold]), model=model)
+    owner, waiter = await run.run(), await run.run()
+    await owner.enter()
+    entry = asyncio.create_task(waiter.enter())
+    await asyncio.wait_for(model.waiting.wait(), timeout=2)
+    # The active connection broadcasts to both listeners before releasing its slot.
+    await model.emit(RealtimeModelToolCallEvent(name="hold", call_id="broadcast", arguments="{}"))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    teardown = asyncio.create_task(owner.close())
+    try:
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        entry.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await entry
+        await asyncio.wait_for(waiter.close(), timeout=2)
+        assert model.connected and model.slot.locked()
+        assert model.close_calls == 0
+    finally:
+        release.set()
+        await teardown
+    assert model.close_calls == 1
+    async with await run.run() as new:
+        await waiter.close()
+        await new.send_audio(b"new")
+
+
+async def test_close_retry_after_slot_release_preserves_successful_waiter() -> None:
+    class Model(_SerializedModel):
+        fail_remove = True
+
+        def remove_listener(self, listener: RealtimeModelListener) -> None:
+            if self.fail_remove:
+                self.fail_remove = False
+                raise RuntimeError("unregister failed")
+            super().remove_listener(listener)
+
+        async def close(self) -> None:
+            await super().close()
+            if self.close_calls == 1:
+                raise ConnectionError("failed after release")
+
+    model = Model()
+    run = runner(model, None)
+    owner, waiter = await run.run(), await run.run()
+    await owner.enter()
+    entry = asyncio.create_task(waiter.enter())
+    await asyncio.wait_for(model.waiting.wait(), timeout=2)
+    with pytest.raises(ConnectionError, match="failed after release"):
+        await owner.close()
+    await asyncio.wait_for(entry, timeout=2)
+    await owner.close()
+    assert model.listeners == (waiter,)
+    assert model.close_calls == 1 and model.slot.locked()
+    await waiter.send_audio(b"new")
+    await waiter.close()
+    assert model.close_calls == 2 and not model.slot.locked()
+
+
+async def test_model_rolls_back_partial_startup_during_previous_close() -> None:
+    released, finish, started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    @function_tool
+    async def startup() -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return "done"
+
+    class Model(_SerializedModel):
+        async def connect(self, options: RealtimeModelConfig) -> None:
+            await super().connect(options)
+            if len(self.connect_calls) == 2:
+                await self.emit(
+                    RealtimeModelToolCallEvent(name="startup", call_id="new", arguments="{}")
+                )
+                await started.wait()
+                # Only the model knows it acquired the slot before the prior close returned.
+                await super().close()
+                raise ConnectionError("setup failed")
+
+        async def close(self) -> None:
+            await super().close()
+            if self.close_calls == 1:
+                released.set()
+                await finish.wait()
+
+    model = Model()
+    run = runner(model, None)
+    owner = await run.run()
+    await owner.enter()
+    second = await RealtimeRunner(RealtimeAgent(name="second", tools=[startup]), model=model).run()
+    entry = asyncio.create_task(second.enter())
+    await asyncio.wait_for(model.waiting.wait(), timeout=2)
+    closing = asyncio.create_task(owner.close())
+    try:
+        await asyncio.wait_for(released.wait(), timeout=2)
+        with pytest.raises(ConnectionError, match="setup failed"):
+            await asyncio.wait_for(entry, timeout=2)
+    finally:
+        finish.set()
+        await closing
+    await second.close()
+    assert model.close_calls == 2
+    assert not model.slot.locked()
+    async with await run.run() as third:
+        await owner.close()
+        await second.close()
+        await third.send_audio(b"third")
+
+
+async def test_successful_waiter_revokes_failed_startup_sends() -> None:
+    started, stopping, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    @function_tool
+    async def startup() -> str:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopping.set()
+            await finish.wait()
+        return "done"
+
+    class Model(_SerializedModel):
+        async def connect(self, options: RealtimeModelConfig) -> None:
+            await super().connect(options)
+            if len(self.connect_calls) == 1:
+                await self.emit(
+                    RealtimeModelToolCallEvent(name="startup", call_id="old", arguments="{}")
+                )
+                await self.waiting.wait()
+                # The model releases its own failed attempt before reporting the failure.
+                await self.close()
+                raise ConnectionError("setup failed")
+
+    model = Model()
+    old = await RealtimeRunner(RealtimeAgent(name="old", tools=[startup]), model=model).run()
+    new = await runner(model, None).run()
+    opening = asyncio.create_task(old.enter())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    try:
+        await asyncio.wait_for(new.enter(), timeout=2)
+        with pytest.raises(ConnectionError, match="setup failed"):
+            await opening
+        await asyncio.wait_for(stopping.wait(), timeout=2)
+        with pytest.raises(AssertionError, match="Not connected"):
+            await old.send_audio(b"stale")
+        finish.set()
+        await old.close()
+        with pytest.raises(AssertionError, match="Not connected"):
+            await old.interrupt()
+        assert not model.sent_events
+        await new.send_audio(b"new")
+        assert model.close_calls == 1
+    finally:
+        finish.set()
+        await old.close()
+        await new.close()
 
 
 async def test_cancelled_setup_rollback_releases_the_live_socket() -> None:
@@ -1409,7 +1694,34 @@ async def test_failed_limited_entry_retains_partial_connection_until_close(cance
         assert model.close_calls == 1
 
 
-async def test_failed_entry_closes_transport_even_when_listener_removal_requires_it() -> None:
+# This interface-only adapter cannot participate in model-lifetime reservations.
+class _SlottedModel:
+    __slots__ = ("transport",)
+
+    def __init__(self, transport: ScriptedRealtimeModel) -> None:
+        self.transport = transport
+
+    def add_listener(self, listener: RealtimeModelListener) -> None:
+        self.transport.add_listener(listener)
+
+    def remove_listener(self, listener: RealtimeModelListener) -> None:
+        self.transport.remove_listener(listener)
+
+    async def connect(self, options: RealtimeModelConfig) -> None:
+        await self.transport.connect(options)
+
+    async def send_event(self, event: Any) -> None:
+        await self.transport.send_event(event)
+
+    async def close(self) -> None:
+        await self.transport.close()
+
+
+@pytest.mark.parametrize(("limit", "slotted"), [(None, False), (None, True), (3, False)])
+async def test_failed_entry_closes_transport_even_when_listener_removal_requires_it(
+    limit: int | None,
+    slotted: bool,
+) -> None:
     # This transport cannot unregister a listener while its failed connection is live.
     closing, release = asyncio.Event(), asyncio.Event()
 
@@ -1430,7 +1742,7 @@ async def test_failed_entry_closes_transport_even_when_listener_removal_requires
             await super().close()
 
     model = Model(strict=False)
-    run = runner(model, 3)
+    run = runner(cast(RealtimeModel, _SlottedModel(model)) if slotted else model, limit)
     old = await run.run()
     try:
         with pytest.raises(ConnectionError, match="setup failed"):
@@ -1479,16 +1791,39 @@ async def test_failed_entry_releases_reservation_even_when_unregister_fails(
     with pytest.raises(ConnectionError, match="failed setup"):
         await old.enter()
     await asyncio.wait_for(removed.wait(), timeout=2)
-    # A limited session owns the exclusive attempt even if connect failed before opening.
-    expected_closes = 0 if limit is None else 1
-    assert model.close_calls == expected_closes
+    assert model.close_calls == 1
     async with await runner(model, 3).run() as new:
         assert model.listeners == (new,)
         await old.close()
         await new.send_audio(b"next")
         assert model.connected
-        assert model.close_calls == expected_closes
-    assert model.close_calls == expected_closes + 1
+        assert model.close_calls == 1
+    assert model.close_calls == 2
+
+
+@pytest.mark.parametrize("slotted", [False, True])
+async def test_failed_unlimited_entry_cannot_close_another_custom_session(slotted: bool) -> None:
+    # The model rejects a second connection and fails the first attempt to unregister it.
+    class Model(ScriptedRealtimeModel):
+        fail_remove = True
+
+        def remove_listener(self, listener: RealtimeModelListener) -> None:
+            if self.fail_remove:
+                self.fail_remove = False
+                raise RuntimeError("failed unregister")
+            super().remove_listener(listener)
+
+    model = Model(strict=False)
+    run = runner(cast(RealtimeModel, _SlottedModel(model)) if slotted else model, None)
+    async with await run.run() as owner:
+        other = await run.run()
+        with pytest.raises(AssertionError, match="Already connected"):
+            await other.enter()
+        await other.close()
+        assert model.listeners == (owner,)
+        assert model.close_calls == 0
+        await owner.send_audio(b"next")
+    assert model.close_calls == 1
 
 
 @pytest.mark.parametrize("first_failure", [0, 1])
@@ -1541,29 +1876,7 @@ async def test_failed_custom_attempts_retire_only_their_own_reservations(
 
 
 async def test_slotted_custom_model_without_weakrefs_preserves_unlimited_reuse() -> None:
-    # This interface-only adapter cannot participate in model-lifetime reservations.
-    class SlottedModel:
-        __slots__ = ("transport",)
-
-        def __init__(self) -> None:
-            self.transport = ScriptedRealtimeModel(strict=False)
-
-        def add_listener(self, listener: RealtimeModelListener) -> None:
-            self.transport.add_listener(listener)
-
-        def remove_listener(self, listener: RealtimeModelListener) -> None:
-            self.transport.remove_listener(listener)
-
-        async def connect(self, options: RealtimeModelConfig) -> None:
-            await self.transport.connect(options)
-
-        async def send_event(self, event: Any) -> None:
-            await self.transport.send_event(event)
-
-        async def close(self) -> None:
-            await self.transport.close()
-
-    model = SlottedModel()
+    model = _SlottedModel(ScriptedRealtimeModel(strict=False))
     transport = cast(RealtimeModel, model)
     with pytest.raises(ValueError, match="weak references") as caught:
         await runner(transport, 2).run(model_config={"api_key": "SYNTHETIC_KEY"})
@@ -1716,8 +2029,11 @@ async def test_native_session_reserves_before_subclass_setup(
     socket.close.assert_awaited_once()
 
 
-async def test_failed_unlimited_startup_cannot_send_tool_output_to_replacement() -> None:
-    # A custom transport can deliver a call before its handshake finishes.
+async def test_failed_unlimited_startup_cannot_send_tool_output_to_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A startup tool can outlive the cleanup grace period and finish after model reuse.
+    monkeypatch.setattr("agents.realtime.session._BACKGROUND_TASK_CANCEL_GRACE_SECONDS", 0)
     started, cancelled, release, finished = (asyncio.Event() for _ in range(4))
 
     @function_tool
@@ -1742,7 +2058,6 @@ async def test_failed_unlimited_startup_cannot_send_tool_output_to_replacement()
                     RealtimeModelToolCallEvent(name="slow_tool", call_id="old", arguments="{}")
                 )
                 await started.wait()
-                await super().close()
                 raise ConnectionError("setup failed")
 
     model = Model(strict=False)
@@ -1750,8 +2065,11 @@ async def test_failed_unlimited_startup_cannot_send_tool_output_to_replacement()
     try:
         with pytest.raises(ConnectionError, match="setup failed"):
             await asyncio.wait_for(old.enter(), timeout=2)
+        await asyncio.wait_for(cancelled.wait(), timeout=2)
+        await old.close()
+        assert not model.connected
+        assert model.close_calls == 1
         async with await runner(model, 3).run() as new:
-            await asyncio.wait_for(cancelled.wait(), timeout=2)
             release.set()
             await asyncio.wait_for(finished.wait(), timeout=2)
             await old.close()
