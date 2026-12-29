@@ -542,19 +542,86 @@ def _iter_agents_with_duplicate_names(initial_agent: Agent[Any]) -> Iterator[Age
     return (agent for agent in agents if counts[agent.name] > 1)
 
 
-def _get_ambiguous_agent_ids(initial_agent: Agent[Any], *, declared_only: bool = False) -> set[int]:
-    """Find owners distinguishable only by graph traversal order."""
-    groups: dict[tuple[str, int, str], list[int]] = {}
+def _agent_identity_ties(initial_agent: Agent[Any]) -> list[set[int]]:
+    """Find groups distinguishable only by graph traversal order."""
+    groups: dict[tuple[str, int, str], set[int]] = {}
     for agent in _iter_agents_with_duplicate_names(initial_agent):
         priority, signature, _ = _agent_identity_sort_key(
             agent, root_agent=initial_agent, original_index=0
         )
-        groups.setdefault((agent.name, priority, signature), []).append(id(agent))
-    ties = [group for group in groups.values() if len(group) > 1]
-    if declared_only and ties:
-        declared = {id(agent) for agent in _iter_agent_graph(initial_agent, declared_only=True)}
-        ties = [group for group in ties if not declared.isdisjoint(group)]
-    return {agent_id for group in ties for agent_id in group}
+        groups.setdefault((agent.name, priority, signature), set()).add(id(agent))
+    return [group for group in groups.values() if len(group) > 1]
+
+
+def _get_ambiguous_agent_ids(initial_agent: Agent[Any]) -> set[int]:
+    return {owner for group in _agent_identity_ties(initial_agent) for owner in group}
+
+
+def _declared_owner_ties(root: Agent[Any]) -> tuple[set[int], dict[int, set[int]]]:
+    """Return unresolved current agents and global ties for forwarded approvals."""
+    ties = _agent_identity_ties(root)
+    if not ties:
+        return set(), {}
+    declared = {id(agent) for agent in _iter_agent_graph(root, declared_only=True)}
+    if not declared:
+        return set(), {}
+    # Agent tools have separate runs and workspaces. Only handoffs can change
+    # this run's current agent or use another workspace in the same manager.
+    reachable = {id(agent) for agent in _iter_agent_graph(root, include_agent_tools=False)}
+    local_declarations = {
+        id(agent)
+        for agent in _iter_agent_graph(root, include_agent_tools=False, declared_only=True)
+    }
+    unresolved: set[int] = set()
+    global_ties = {}
+    for group in ties:
+        if group.isdisjoint(declared):
+            continue
+        local = group & reachable
+        # Declarations confined to another run cannot turn fixed local owners
+        # into declared competitors, but they can still move a global key.
+        competing = len(local) > 1 and not local.isdisjoint(local_declarations)
+        for owner in group:
+            global_ties[owner] = group
+            if owner not in local or competing or _can_reorder_owner(root, owner, group):
+                unresolved.add(owner)
+    return unresolved, global_ties
+
+
+def _can_reorder_owner(root: Agent[Any], owner: int, group: set[int]) -> bool:
+    """Whether reordering a declaration can change this owner's breadth-first ordinal."""
+    # Only shortest paths matter. Keep the allocator's edge order and group
+    # the possible destinations of each custom handoff into a single slot.
+    depth = {id(root): 0}
+    edges: dict[int, list[list[int]]] = {}
+    for agent in _iter_agent_graph(root):
+        slots: list[list[int]] = []
+        edges[id(agent)] = slots
+        previous = None
+        for link, target, declared in _agent_links(agent):
+            level = depth[id(agent)] + 1
+            if depth.setdefault(id(target), level) != level:
+                continue
+            if not declared or link is not previous:
+                slots.append([])
+            slots[-1].append(id(target))
+            previous = link if declared else None
+
+    for peer in group:
+        if peer == owner or depth[peer] != depth[owner]:
+            continue
+        # The earliest slot reaching either peer decides which can be visited
+        # first. Routes that merge at a shared parent inherit the same order.
+        first = {owner: {owner}, peer: {peer}}
+        for source, slots in reversed(edges.items()):
+            for slot in slots:
+                winners = {winner for target in slot for winner in first.get(target, ())}
+                if winners:
+                    first[source] = winners
+                    break
+        if len(first[id(root)]) > 1:
+            return True
+    return False
 
 
 def _has_legacy_hook_identity_ambiguity(initial_agent: Agent[Any]) -> bool:

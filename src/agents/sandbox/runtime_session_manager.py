@@ -12,7 +12,7 @@ from typing import Any, Generic, cast
 from .._run_state_agent_identity import (
     _allocate_unique_agent_identity,
     _build_agent_identity_keys_by_id,
-    _get_ambiguous_agent_ids,
+    _declared_owner_ties,
     _iter_agent_graph,
 )
 from ..agent import Agent
@@ -176,7 +176,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         )
         if sandbox_config is not None and sandbox_config.session is None:
             # Agent tools manage their own sessions. Only handoffs share this workspace map.
-            ambiguous = _get_ambiguous_agent_ids(resume_identity_root, declared_only=True)
+            ambiguous, _ = _declared_owner_ties(resume_identity_root)
             if ambiguous and any(
                 id(agent) in ambiguous and isinstance(agent, SandboxAgent)
                 for agent in _iter_agent_graph(resume_identity_root, include_agent_tools=False)

@@ -360,7 +360,7 @@ class TestRunState:
         assert paused.interruptions[0].agent is leaf
         with monkeypatch.context() as writer:
             # Reproduce the earlier 1.26 writer, which did not check nested owners on save.
-            writer.setattr("agents.run_state._has_ambiguous_declared_owner", lambda *_: False)
+            writer.setattr("agents.run_state._approvals_requiring_child", lambda *_: [])
             saved = paused.to_state().to_string()
         assert json.loads(saved)["$schemaVersion"] == "1.26"
 
@@ -400,9 +400,12 @@ class TestRunState:
         assert calls == ["leaf"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("disabled", [True, False])
-    async def test_unselected_agent_tool_does_not_block_nested_approval(
-        self, disabled: bool
+    @pytest.mark.parametrize(
+        "selection",
+        ["disabled", "shadowed", "handoff", "missing-child", "failed-restore", "router"],
+    )
+    async def test_unselected_agent_tool_does_not_block_approval(
+        self, selection: str, caplog: pytest.LogCaptureFixture
     ) -> None:
         calls: list[str] = []
 
@@ -411,8 +414,15 @@ class TestRunState:
             calls.append("active")
             return "confirmed"
 
+        @tool(name_override="confirm", needs_approval=True)
+        def unused_confirm() -> str:
+            calls.append("unused")
+            return "unused"
+
         route = handoff(Agent(name="Support"))
-        route.target_agents = [Agent(name="Worker"), Agent(name="Worker")]
+        route.target_agents = [
+            Agent(name="Worker", tools=[unused_confirm], model=ScriptedModel()) for _ in range(2)
+        ]
         unused = Agent(name="Desk", handoffs=[route], model=ScriptedModel())
         active = Agent(
             name="Worker",
@@ -421,23 +431,291 @@ class TestRunState:
                 [[get_function_tool_call("confirm", "{}")], [get_text_message("ok")]]
             ),
         )
+        disabled = selection in ("disabled", "router")
+        unused_tool = unused.as_tool("ask", "Ask desk.", is_enabled=lambda ctx, agent: not disabled)
+        active_tool = active.as_tool("ask", "Ask worker.")
         parent = Agent(
             name="Parent",
-            tools=[
-                unused.as_tool("ask", "Ask desk.", is_enabled=lambda ctx, agent: not disabled),
-                active.as_tool("ask", "Ask worker."),
-            ],
+            tools=[active_tool, unused_tool] if disabled else [unused_tool, active_tool],
             model=ScriptedModel(
-                [[get_function_tool_call("ask", '{"input":"confirm"}')], [get_text_message("done")]]
+                [
+                    [
+                        get_function_tool_call(
+                            "ask", '{"input":"confirm"}', call_id="private-call-id"
+                        )
+                    ],
+                    [get_text_message("done")],
+                ]
             ),
         )
+        if selection == "router":
+            # Both routes reach the same parent. Its fixed tool order survives reordering.
+            parent.tools = [
+                active_tool,
+                route.target_agents[0].as_tool("ask", "Unused.", is_enabled=False),
+            ]
+            left = Agent(
+                name="Left",
+                handoffs=[parent],
+                model=ScriptedModel([[get_handoff_tool_call(parent, call_id="parent-1")]]),
+            )
+            right = Agent(name="Right", handoffs=[parent], model=ScriptedModel())
+
+            async def choose(_ctx: RunContextWrapper[Any], _args: str) -> Agent[Any]:
+                return left
+
+            upstream = Handoff(
+                tool_name="route",
+                tool_description="Route to the parent.",
+                input_json_schema={
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+                on_invoke_handoff=choose,
+                agent_name=left.name,
+                target_agents=[left, right],
+            )
+            parent = Agent(
+                name="Router",
+                handoffs=[upstream],
+                model=ScriptedModel([[get_function_tool_call("route", "{}", call_id="route-1")]]),
+            )
+        if selection == "handoff":
+            parent.tools = [unused_tool]
+            parent.handoffs = [handoff(active, tool_name_override="pick")]
+            parent.model = ScriptedModel([[get_function_tool_call("pick", "{}", call_id="pick-1")]])
+        if selection in ("missing-child", "failed-restore"):
+            paused = await Runner.run(
+                parent, "Confirm.", context=object() if selection == "missing-child" else {}
+            )
+            (question,) = paused.interruptions
+            wrapper: RunContextWrapper[Any] = RunContextWrapper(context={})
+            wrapper.reject_tool(question, rejection_message="prior denial")
+            serialized = False
+
+            def serialize(_context: Any) -> Mapping[str, Any]:
+                nonlocal serialized
+                if serialized:
+                    raise ValueError("Cannot save child context")
+                serialized = True
+                return {}
+
+            def fail_child(_context: Any) -> Any:
+                raise ValueError("Cannot restore child context")
+
+            # The non-strict writer or reader can lose a child after handling the parent.
+            caplog.clear()
+            saved = paused.to_state().to_string(context_serializer=serialize)
+            with pytest.raises(UserError, match="indistinguishable declared handoff"):
+                await RunState.from_string(
+                    parent, saved, context_override=wrapper, context_deserializer=fail_child
+                )
+            assert "private-call-id" not in caplog.text
+            assert all("private-call-id" not in str(record.args) for record in caplog.records)
+            assert wrapper.get_rejection_message("confirm", question.call_id) == "prior denial"
+            assert not calls
+            return
+
         paused = await Runner.run(parent, "Confirm.")
-        state = await RunState.from_string(parent, paused.to_state().to_string())
+        saved = paused.to_state().to_string()
+        if selection == "router":
+            upstream.target_agents = [right, left]
+        state = await RunState.from_string(parent, saved)
         (pending,) = state.get_interruptions()
         assert pending.agent is active
         state.approve(pending)
-        assert (await Runner.run(parent, state)).final_output == "done"
+        if selection != "handoff":
+            state = await RunState.from_string(parent, state.to_string())
+        assert (await Runner.run(parent, state)).final_output == (
+            "ok" if selection == "handoff" else "done"
+        )
         assert calls == ["active"]
+
+    @pytest.mark.asyncio
+    async def test_reselected_agent_tool_cannot_claim_a_declared_alias(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            calls.append("first")
+            return "first"
+
+        @tool(name_override="confirm", needs_approval=True)
+        def other_confirm() -> str:
+            calls.append("second")
+            return "second"
+
+        first = Agent(
+            name="Worker",
+            tools=[confirm],
+            model=ScriptedModel([[get_function_tool_call("confirm", "{}")]]),
+        )
+        second = Agent(name="Worker", tools=[other_confirm], model=ScriptedModel())
+        route = handoff(Agent(name="Support"))
+        route.target_agents = [first, second]
+        parent = Agent(
+            name="Parent",
+            handoffs=[route],
+            tools=[
+                first.as_tool(
+                    "ask", "Ask first.", is_enabled=lambda ctx, agent: ctx.context["first"]
+                ),
+                second.as_tool(
+                    "ask", "Ask second.", is_enabled=lambda ctx, agent: not ctx.context["first"]
+                ),
+            ],
+            model=ScriptedModel([[get_function_tool_call("ask", '{"input":"confirm"}')]]),
+        )
+        paused = await Runner.run(parent, "Confirm.", context={"first": True})
+        state = paused.to_state()
+        (question,) = state.get_interruptions()
+        assert question.agent is first
+        state.approve(question)
+        with monkeypatch.context() as writer:
+            # The earlier writer saved the approved child under the same key as its sibling.
+            writer.setattr("agents.run_state._approvals_requiring_child", lambda *_: [])
+            writer.setattr("agents.run_state._competing_agent_tool_roots", lambda _: {})
+            saved = state.to_string()
+        with pytest.raises(UserError, match="indistinguishable declared handoff"):
+            state.to_string()
+
+        route.target_agents = [second, first]
+        with pytest.raises(UserError, match="indistinguishable declared handoff"):
+            await RunState.from_string(parent, saved, context_override={"first": False})
+        assert not calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("selection", ["same-name", "handoff", "shadowed", "parent-approval"])
+    async def test_shared_leaf_does_not_prove_ownership_of_standing_approval(
+        self, selection: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[str] = []
+
+        @tool(needs_approval=True)
+        def operate() -> str:
+            calls.append("first")
+            return "ok"
+
+        @tool(name_override="operate", needs_approval=True)
+        def other_operation() -> str:
+            calls.append("second")
+            return "ok"
+
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            calls.append("leaf")
+            return "ok"
+
+        leaf = Agent(
+            name="Leaf",
+            tools=[confirm],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("confirm", "{}", call_id="confirm")],
+                    [get_text_message("ok")],
+                ]
+            ),
+        )
+        link = leaf.as_tool("leaf", "Ask leaf.")
+        first = Agent(
+            name="Worker",
+            tools=[operate, link],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("operate", "{}", call_id="one")],
+                    [get_function_tool_call("leaf", '{"input":"go"}', call_id="shared")],
+                    [get_function_tool_call("operate", "{}", call_id="two")],
+                    [get_text_message("ok")],
+                ]
+            ),
+        )
+        second = Agent(
+            name="Worker",
+            tools=[other_operation, link],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("operate", "{}", call_id="two")],
+                    [get_text_message("ok")],
+                ]
+            ),
+        )
+        route = handoff(Agent(name="Support"))
+        route.target_agents = [
+            first,
+            second,
+            Agent(name="Leaf", tools=[confirm], model=ScriptedModel()),
+        ]
+        parent_approval = selection == "parent-approval"
+        alternative = (
+            Agent(name="Desk", handoffs=[second])
+            if selection == "handoff" or parent_approval
+            else second
+        )
+        parent = Agent(
+            name="Parent",
+            handoffs=[route],
+            tools=[
+                alternative.as_tool(
+                    "ask",
+                    "Ask second.",
+                    is_enabled=lambda ctx, agent: not ctx.context["first"],
+                    needs_approval=parent_approval,
+                ),
+                first.as_tool(
+                    "ask",
+                    "Ask first.",
+                    needs_approval=parent_approval,
+                    is_enabled=True
+                    if selection == "shadowed"
+                    else lambda ctx, agent: ctx.context["first"],
+                ),
+            ],
+            model=ScriptedModel(
+                [[get_function_tool_call("ask", '{"input":"go"}')], [get_text_message("done")]]
+            ),
+        )
+        context = {"first": not parent_approval}
+        state = (await Runner.run(parent, "Confirm.", context=context)).to_state()
+        if parent_approval:
+            # The parent call records Desk, but the child actually starts as Worker.
+            state.approve(state.get_interruptions()[0])
+            context["first"] = True
+            state = (await Runner.run(parent, state)).to_state()
+        (question,) = state.get_interruptions()
+        assert question.agent is first
+        state.approve(question, always_approve=True)
+        state = (await Runner.run(parent, state)).to_state()
+        (pending,) = state.get_interruptions()
+        assert pending.agent is leaf
+        wrapper: RunContextWrapper[Any] = RunContextWrapper(context={"first": False})
+        if selection == "same-name" or parent_approval:
+            # The earlier writer persisted the grant relative to the selected child root.
+            with monkeypatch.context() as writer:
+                writer.setattr("agents.run_state._competing_agent_tool_roots", lambda _: {})
+                saved = state.to_string()
+            with pytest.raises(UserError, match="agent tool"):
+                state.to_string()
+        else:
+            saved = state.to_string()
+
+        if selection != "shadowed":
+            wrapper.reject_tool(pending, rejection_message="prior denial")
+            with pytest.raises(UserError, match="agent tool"):
+                await RunState.from_string(parent, saved, context_override=wrapper)
+            assert wrapper.get_rejection_message("confirm", "confirm") == "prior denial"
+            assert calls == ["first"]
+            if selection == "same-name" or parent_approval:
+                return
+            wrapper.context["first"] = True
+
+        # Keep the original selection when the other root is disabled or shadowed.
+        restored = await RunState.from_string(parent, saved, context_override=wrapper)
+        restored.approve(restored.get_interruptions()[0])
+        assert (await Runner.run(parent, restored)).final_output == "done"
+        assert calls == ["first", "leaf", "first"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("destination", ["literal", "fixed", "previously-fixed"])

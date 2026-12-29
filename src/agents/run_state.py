@@ -44,6 +44,8 @@ from ._run_state_agent_identity import (
     _build_agent_identity_keys_by_id,
     _build_agent_identity_map,
     _build_agent_map,
+    _can_reorder_owner,
+    _declared_owner_ties,
     _get_ambiguous_agent_ids,
     _has_ambiguous_agent_owners,
     _has_legacy_hook_identity_ambiguity,
@@ -285,6 +287,10 @@ RENEWAL_SCHEMA_VERSION = "1.31"
 _AMBIGUOUS_HANDOFF_DESTINATION = (
     "Cannot resume an ambiguous handoff destination. "
     "Use unique agent names before starting a persistable run."
+)
+_AMBIGUOUS_AGENT_TOOL_ROOT = (
+    "Cannot identify the agent tool that owns this checkpoint. "
+    "Use distinct tool names or agent names before starting a persistable run."
 )
 _AMBIGUOUS_DECLARED_APPROVAL = (
     "Cannot identify the interruption owner among indistinguishable declared handoff destinations. "
@@ -2625,6 +2631,7 @@ class RunState(Generic[TContext, TAgent]):
             parent_state=self,
             function_entries=action_groups.get("functions", []),
             function_runs=processed_response.functions,
+            new_items=processed_response.new_items,
             scope_id=self._agent_tool_state_scope_id,
             context_serializer=context_serializer,
             strict_context=strict_context,
@@ -3542,22 +3549,123 @@ def _validate_nested_checkpoint(functions: Sequence[ToolRunFunction], scope_id: 
             )
 
 
-def _has_ambiguous_declared_owner(
-    root: Agent[Any] | None, current: Agent[Any] | None, interruptions: Sequence[Any]
-) -> bool:
-    if root is None:
+def _competing_agent_tool_roots(
+    agent: Agent[Any],
+) -> dict[FunctionToolLookupKey, dict[int, str | None]]:
+    """Group distinct possible children by the parent's dispatch key."""
+    # Last enabled tool wins. A callback can change its answer on resume, but
+    # an unconditional binding shadows every earlier one without any discovery.
+    shadowed: set[FunctionToolLookupKey] = set()
+    roots: dict[FunctionToolLookupKey, dict[int, str | None]] = {}
+    for tool in reversed(agent.tools):
+        if not isinstance(tool, FunctionTool) or tool.is_enabled is False:
+            continue
+        key = get_function_tool_lookup_key_for_tool(tool)
+        if key is None or key in shadowed:
+            continue
+        if tool.is_enabled is True:
+            shadowed.add(key)
+        child = tool._agent_instance
+        roots.setdefault(key, {})[id(child)] = child.name if isinstance(child, Agent) else None
+    return {key: children for key, children in roots.items() if len(children) > 1}
+
+
+def _nested_run_started_at(data: Mapping[str, Any], name: str) -> bool:
+    """Check the first child turn that could have transferred control."""
+    responses = data.get("model_responses")
+    if not isinstance(responses, list) or not responses:
         return False
-    ambiguous = _get_ambiguous_agent_ids(root, declared_only=True)
-    return id(current) in ambiguous or any(
-        isinstance(item, ToolApprovalItem) and id(item.agent) in ambiguous for item in interruptions
+    # Handoffs require a function call. A filter may have removed that call
+    # from history, so anchor the lookup in the original model responses.
+    for response in responses:
+        if not isinstance(response, Mapping) or not isinstance(response.get("output"), list):
+            return False
+        for call in response["output"]:
+            if not isinstance(call, Mapping) or call.get("type") != "function_call":
+                continue
+            identity = tool_invocation_identity(call)
+            items = data.get("session_items")
+            if identity is None or not isinstance(items, list):
+                return False
+            owners = [
+                item.get("agent")
+                for item in items
+                if isinstance(item, Mapping)
+                and item.get("type") in ("tool_call_item", "handoff_call_item")
+                and tool_invocation_identity(item.get("raw_item")) == identity
+            ]
+            return (
+                len(owners) == 1
+                and isinstance(owners[0], Mapping)
+                and owners[0].get("name") == name
+            )
+    current = data.get("current_agent")
+    return isinstance(current, Mapping) and current.get("name") == name
+
+
+def _matches_agent_tool_root(
+    parent: Agent[Any],
+    run: ToolRunFunction,
+    new_items: Sequence[RunItem],
+    nested_data: Mapping[str, Any],
+) -> bool:
+    """Bind a nested checkpoint to the original invocation before resolving child-local IDs."""
+    key = get_function_tool_lookup_key_for_tool(run.function_tool)
+    candidates = _competing_agent_tool_roots(parent).get(key) if key is not None else None
+    if not candidates:
+        return True
+
+    # The parent call can predate approval and reselection. Check both sides of the invocation.
+    child = run.function_tool._agent_instance
+    identity = tool_invocation_identity(run.tool_call, tool_lookup_key=key)
+    if not isinstance(child, Agent) or identity is None:
+        return False
+    origins = [
+        item.tool_origin
+        for item in new_items
+        if isinstance(item, ToolCallItem)
+        and item.call_id == run.tool_call.call_id
+        and tool_invocation_identity(item.raw_item, tool_lookup_key=key) == identity
+    ]
+    return (
+        len(origins) == 1
+        and origins[0] is not None
+        and origins[0].type == ToolOriginType.AGENT_AS_TOOL
+        and origins[0].agent_name == child.name
+        and [owner for owner, name in candidates.items() if name == child.name] == [id(child)]
+        and _nested_run_started_at(nested_data, child.name)
     )
+
+
+def _approvals_requiring_child(
+    root: Agent[Any] | None, current: Agent[Any] | None, interruptions: Sequence[Any]
+) -> list[ToolApprovalItem] | None:
+    """Return questions requiring a child checkpoint, or None for an unresolved owner."""
+    if root is None:
+        return []
+    unresolved, ties = _declared_owner_ties(root)
+    if id(current) in unresolved:
+        return None
+    forwarded = [
+        item
+        for item in interruptions
+        if isinstance(item, ToolApprovalItem)
+        and item.agent is not current
+        and id(item.agent) in ties
+    ]
+    # A reselected tool and a reordered ordinal can agree on the wrong owner.
+    for owner in {id(item.agent) for item in forwarded}:
+        if _can_reorder_owner(root, owner, ties[owner]):
+            return None
+    return forwarded
 
 
 def _serialize_pending_nested_agent_tool_runs(
     *,
     parent_state: RunState[Any, Any],
     function_entries: Sequence[dict[str, Any]],
-    function_runs: Sequence[Any],
+    function_runs: Sequence[ToolRunFunction],
+    new_items: Sequence[RunItem],
     scope_id: str | None = None,
     context_serializer: ContextSerializer | None = None,
     strict_context: bool = False,
@@ -3596,10 +3704,7 @@ def _serialize_pending_nested_agent_tool_runs(
         except Exception:
             if strict_context or protected:
                 raise
-            logger.warning(
-                "Failed to capture nested agent run state for tool call %s.",
-                tool_call.call_id,
-            )
+            logger.warning("Failed to capture nested agent run state.")
             continue
 
         if not isinstance(nested_state, RunState):
@@ -3608,22 +3713,29 @@ def _serialize_pending_nested_agent_tool_runs(
             # Defensive guard against accidental self-referential serialization loops.
             continue
 
-        # The same question is referenced in both graphs. A fixed alias in the parent
-        # can distinguish owners that are tied in the selected child's own graph.
-        if any(
-            _has_ambiguous_declared_owner(
+        # A forwarded question can have namesakes under unused tools. Its selected
+        # child must still distinguish the owner within its own checkpoint.
+        for state in (parent_state, nested_state):
+            forwarded = _approvals_requiring_child(
                 state._starting_agent, state._current_agent, interruptions
             )
-            for state in (parent_state, nested_state)
-        ):
-            raise _UnresolvedComponentOwner(_AMBIGUOUS_DECLARED_APPROVAL)
+            if forwarded is None or any(
+                not state._has_nested_approval_owner(item) for item in forwarded
+            ):
+                raise _UnresolvedComponentOwner(_AMBIGUOUS_DECLARED_APPROVAL)
 
         try:
-            entry["agent_run_state"] = nested_state.to_json(
+            nested_data = nested_state.to_json(
                 context_serializer=context_serializer,
                 strict_context=strict_context,
                 include_tracing_api_key=include_tracing_api_key,
             )
+            parent = parent_state._current_agent
+            if parent is not None and not _matches_agent_tool_root(
+                parent, function_run, new_items, nested_data
+            ):
+                raise _UnresolvedComponentOwner(_AMBIGUOUS_AGENT_TOOL_ROOT)
+            entry["agent_run_state"] = nested_data
         except _UnresolvedComponentOwner:
             raise
         except Exception:
@@ -3637,10 +3749,7 @@ def _serialize_pending_nested_agent_tool_runs(
                 )
             ):
                 raise
-            logger.warning(
-                "Failed to serialize nested agent run state for tool call %s.",
-                tool_call.call_id,
-            )
+            logger.warning("Failed to serialize nested agent run state.")
 
 
 def _existing_child_state(pending: object) -> RunState | None:
@@ -3804,6 +3913,7 @@ async def _restore_pending_nested_agent_tool_runs(
     *,
     current_agent: Agent[Any],
     function_actions: Sequence[_DeserializedFunctionAction],
+    new_items: Sequence[RunItem],
     scope_id: str | None = None,
     context_deserializer: ContextDeserializer | None = None,
     strict_context: bool = False,
@@ -3827,6 +3937,10 @@ async def _restore_pending_nested_agent_tool_runs(
 
         # A nested run serializes agent references relative to the agent tool's own agent,
         # so that agent must also be the root when the references are resolved again.
+        if not _matches_agent_tool_root(
+            current_agent, function_action.action, new_items, nested_state_data
+        ):
+            raise validation_error_factory(_AMBIGUOUS_AGENT_TOOL_ROOT, UserError)
         nested_root_agent = function_action.action.function_tool._agent_instance
         if not isinstance(nested_root_agent, Agent):
             nested_root_agent = current_agent
@@ -3845,14 +3959,12 @@ async def _restore_pending_nested_agent_tool_runs(
             # Losing a selected child would leave its forwarded approval on the parent.
             if (
                 strict_context
-                or _known_run_state_error_message(error) == _AMBIGUOUS_DECLARED_APPROVAL
+                or _known_run_state_error_message(error)
+                in (_AMBIGUOUS_DECLARED_APPROVAL, _AMBIGUOUS_AGENT_TOOL_ROOT)
                 or any(_protected_run_states(nested_state_data))
             ):
                 raise
-            logger.warning(
-                "Failed to deserialize nested agent run state for tool call %s.",
-                tool_call.call_id,
-            )
+            logger.warning("Failed to deserialize nested agent run state.")
             continue
 
         pending_result = _SerializedAgentToolRunResult(nested_state)
@@ -4221,6 +4333,7 @@ async def _deserialize_processed_response(
     await _restore_pending_nested_agent_tool_runs(
         current_agent=current_agent,
         function_actions=function_actions,
+        new_items=new_items,
         scope_id=scope_id,
         context_updates=context_updates,
         context_deserializer=context_deserializer,
@@ -5196,9 +5309,10 @@ async def _build_run_state_from_json(
     ):
         raise validation_error_factory(_AMBIGUOUS_HANDOFF_DESTINATION, UserError)
 
-    # Check the owner before context restoration or tool discovery. An accepted
-    # response can have pending calls before any approval items have been issued.
+    # Check the current agent before discovery, even for an accepted response
+    # with pending calls but no approval items yet.
     interruptions: list[ToolApprovalItem] = []
+    forwarded: list[ToolApprovalItem] | None = []
     if current_step_data and current_step_data.get("type") == "next_step_interruption":
         interruptions_data = current_step_data.get("data", {}).get(
             "interruptions", current_step_data.get("interruptions", [])
@@ -5212,8 +5326,9 @@ async def _build_run_state_from_json(
             )
             if approval_item is not None:
                 interruptions.append(approval_item)
-        if _has_ambiguous_declared_owner(initial_agent, current_agent, interruptions):
-            raise validation_error_factory(_AMBIGUOUS_DECLARED_APPROVAL, UserError)
+        forwarded = _approvals_requiring_child(initial_agent, current_agent, interruptions)
+    if forwarded is None or (forwarded and not any(_nested_run_states(state_json))):
+        raise validation_error_factory(_AMBIGUOUS_DECLARED_APPROVAL, UserError)
 
     context_data = state_json["context"]
     usage = deserialize_usage(context_data.get("usage", {}))
@@ -5236,15 +5351,15 @@ async def _build_run_state_from_json(
             raise validation_error_factory(warning_message, UserError)
         logger.warning(warning_message)
 
-    # Only a nested restore with declared destinations can discover a tied owner later.
+    # A nested restore can discover an ambiguous handoff or agent tool after discovery.
     publish_contexts = (
         context_updates is None
         and (isinstance(context_override, RunContextWrapper) or context_deserializer is not None)
         and any(_nested_run_states(state_json))
         and any(
-            isinstance(route, Handoff) and route.target_agents
+            any(isinstance(route, Handoff) and route.target_agents for route in agent.handoffs)
+            or _competing_agent_tool_roots(agent)
             for agent in agent_identity_map.values()
-            for route in agent.handoffs
         )
     )
     if publish_contexts:
@@ -5688,6 +5803,8 @@ async def _build_run_state_from_json(
         )
         if state._current_step.response_accepted:
             state._clear_generated_items_last_processed_marker()
+        if any(not state._has_nested_approval_owner(item) for item in forwarded):
+            raise validation_error_factory(_AMBIGUOUS_DECLARED_APPROVAL, UserError)
         for approval_item in state._current_step.interruptions:
             context._mark_restored_unbound_pending_approval(approval_item)
             if "mcp_approval_agents" in state_json and state._last_processed_response:
@@ -6725,6 +6842,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         _AMBIGUOUS_HANDOFF_DESTINATION,
         _AMBIGUOUS_DECLARED_APPROVAL,
+        _AMBIGUOUS_AGENT_TOOL_ROOT,
         _AMBIGUOUS_MCP_REJECTION,
         "Invalid skill catalog schema version.",
         "RunState cannot distinguish routes to skill owners. Use unique agent names.",
