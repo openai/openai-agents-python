@@ -80,6 +80,8 @@ class _CompactionSnapshot:
     # A retained user turn can own subsequent appends after successful replacement.
     replacement_tail: _CompactionTail | None = None
     tail_id: int | None = None
+    # Logical visibility can change even when the backend still has the same rows.
+    input_is_current: Callable[[int], bool] | None = None
 
 
 @runtime_checkable
