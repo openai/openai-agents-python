@@ -158,6 +158,7 @@ class _ToolInvocationRecord:
     executed: bool = False
     completed: bool = False
     mcp_protected: bool = False
+    output_filtered: bool = False
 
     def __post_init__(self) -> None:
         # Context converters carry the reservation, never the live request identity.
@@ -202,6 +203,7 @@ class _ApprovalRecord:
     def __post_init__(self) -> None:
         # Only dataclass fields are transported by Pydantic and Temporal.
         self.live_mcp_grants: set[str] = set()
+        self._decision_revision = 0
 
     @model_validator(mode="before")
     @classmethod
@@ -304,6 +306,21 @@ class RunContextWrapper(Generic[TContext]):
             resolved = _FunctionToolApprovalKey(resolved_owner, key.tool_key)
             # A fresh live decision takes precedence over transported state.
             self._approvals.setdefault(resolved, record)
+
+    def _tool_state_revision(self) -> tuple[object, ...]:
+        """Track run ownership and ledger changes without copying application context."""
+        from .agent_tool_state import _get_agent_tool_state_scope_claim
+
+        return (
+            _get_agent_tool_state_scope_claim(self),
+            tuple(
+                (key, record, record._decision_revision) for key, record in self._approvals.items()
+            ),
+            tuple(
+                (key, record, vars(record).copy()) for key, record in self._tool_invocations.items()
+            ),
+            frozenset(self._restored_unbound_approval_call_ids),
+        )
 
     def _share_tool_state_with(self, target: RunContextWrapper[Any]) -> None:
         """Share tool approval and invocation state with a derived context wrapper."""
@@ -1344,6 +1361,8 @@ class RunContextWrapper(Generic[TContext]):
             )
 
         for approval_entry, entry_is_sticky in approval_entries:
+            # Reaffirming the same decision during discovery also supersedes a pending restore.
+            approval_entry._decision_revision += 1
             if entry_is_sticky or call_id is None:
                 approval_entry.sticky_scope = (
                     scope_identity[1] if scope_identity is not None else None

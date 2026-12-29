@@ -2023,6 +2023,46 @@ async def test_strict_mcp_repeated_call_uses_one_invocation():
 
 
 @pytest.mark.asyncio
+async def test_strict_mcp_approval_preserves_dynamic_agent_tool_owner():
+    server = FakeMCPServer(require_approval="always")
+    server.add_tool("read", {"type": "object", "properties": {"limit": {"type": "integer"}}})
+    desk = Agent(
+        name="Desk",
+        mcp_servers=[server],
+        mcp_config={"convert_schemas_to_strict": True},
+        model=ScriptedModel(
+            [[get_function_tool_call("read", '{"limit":null}')], [get_text_message("ok")]]
+        ),
+    )
+    other = Agent(name="Other", model=ScriptedModel())
+    parent = Agent(
+        name="Parent",
+        tools=[
+            desk.as_tool("ask", "Ask desk.", is_enabled=lambda ctx, agent: ctx.context["desk"]),
+            other.as_tool(
+                "ask", "Ask other.", is_enabled=lambda ctx, agent: not ctx.context["desk"]
+            ),
+        ],
+        model=ScriptedModel(
+            [[get_function_tool_call("ask", '{"input":"go"}')], [get_text_message("done")]]
+        ),
+    )
+    paused = await Runner.run(parent, "Read.", context={"desk": True})
+    saved = paused.to_state().to_string()
+    with pytest.raises(UserError, match="agent tool"):
+        await RunState.from_string(parent, saved, context_override={"desk": False})
+    assert not server.tool_calls
+
+    restored = await RunState.from_string(parent, saved)
+    (question,) = restored.get_interruptions()
+    assert question.agent is desk
+    assert question.arguments == "{}"
+    restored.approve(question)
+    assert (await Runner.run(parent, restored)).final_output == "done"
+    assert server.tool_results == ["result_read_{}"]
+
+
+@pytest.mark.asyncio
 async def test_completed_strict_mcp_call_restores_after_nested_handoff():
     server = FakeMCPServer()
     row = {"type": "object", "properties": {"limit": {"type": "integer"}}}

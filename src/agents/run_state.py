@@ -44,6 +44,8 @@ from ._run_state_agent_identity import (
     _build_agent_identity_keys_by_id,
     _build_agent_identity_map,
     _build_agent_map,
+    _can_reorder_owner,
+    _declared_owner_ties,
     _get_ambiguous_agent_ids,
     _has_ambiguous_agent_owners,
     _has_legacy_hook_identity_ambiguity,
@@ -284,6 +286,14 @@ SKILL_CATALOG_SCHEMA_VERSION = "1.30"
 RENEWAL_SCHEMA_VERSION = "1.31"
 _AMBIGUOUS_HANDOFF_DESTINATION = (
     "Cannot resume an ambiguous handoff destination. "
+    "Use unique agent names before starting a persistable run."
+)
+_AMBIGUOUS_AGENT_TOOL_ROOT = (
+    "Cannot identify the agent tool that owns this checkpoint. "
+    "Use distinct tool names or agent names before starting a persistable run."
+)
+_AMBIGUOUS_DECLARED_APPROVAL = (
+    "Cannot identify the interruption owner among indistinguishable declared handoff destinations. "
     "Use unique agent names before starting a persistable run."
 )
 _AMBIGUOUS_MCP_REJECTION = (
@@ -2542,10 +2552,19 @@ class RunState(Generic[TContext, TAgent]):
             )
         ):
             raise UserError("Restore the original local MCP approval policy before saving.")
+        raw_items = _run_state_raw_items(result)
+        # A filtered output may still be present in earlier session history.
+        # Keep the execution guard without claiming a receipt the reader cannot verify.
+        if any(inv.output_filtered for inv in self._context._tool_invocations.values()):
+            outputs = {tool_output_identity(item) for item in raw_items}
+            for call_id, inv in self._context._tool_invocations.items():
+                if inv.output_filtered and (inv.invocation_type, call_id) not in outputs:
+                    tool_invocations[call_id]["completed"] = False
+
         # Older writers could save timing input before checkpoint support. Label
         # new snapshots for safe replay even when that input is the only provider data.
         has_provider_items = _has_provider_items(result) or any(
-            is_timing_input(item) for item in _run_state_raw_items(result)
+            is_timing_input(item) for item in raw_items
         )
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
@@ -2621,6 +2640,7 @@ class RunState(Generic[TContext, TAgent]):
             parent_state=self,
             function_entries=action_groups.get("functions", []),
             function_runs=processed_response.functions,
+            new_items=processed_response.new_items,
             scope_id=self._agent_tool_state_scope_id,
             context_serializer=context_serializer,
             strict_context=strict_context,
@@ -3538,11 +3558,192 @@ def _validate_nested_checkpoint(functions: Sequence[ToolRunFunction], scope_id: 
             )
 
 
+def _competing_agent_tool_roots(
+    agent: Agent[Any],
+) -> dict[FunctionToolLookupKey, dict[int, str | None]]:
+    """Group distinct possible children by the parent's dispatch key."""
+    # Last enabled tool wins. A callback can change its answer on resume, but
+    # an unconditional binding shadows every earlier one without any discovery.
+    shadowed: set[FunctionToolLookupKey] = set()
+    roots: dict[FunctionToolLookupKey, dict[int, str | None]] = {}
+    for tool in reversed(agent.tools):
+        if not isinstance(tool, FunctionTool) or tool.is_enabled is False:
+            continue
+        key = get_function_tool_lookup_key_for_tool(tool)
+        if key is None or key in shadowed:
+            continue
+        if tool.is_enabled is True:
+            shadowed.add(key)
+        child = tool._agent_instance
+        roots.setdefault(key, {})[id(child)] = child.name if isinstance(child, Agent) else None
+    return {key: children for key, children in roots.items() if len(children) > 1}
+
+
+def _nested_run_started_at(
+    data: Mapping[str, Any], name: str, candidates: Collection[str | None]
+) -> bool:
+    """Check the first child turn that could have transferred control."""
+    responses = data.get("model_responses")
+    if not isinstance(responses, list) or not responses:
+        return False
+    items = data.get("session_items")
+    context = data.get("context")
+    ledger = context.get("tool_invocations") if isinstance(context, Mapping) else None
+    participants: set[str | None] | None = None
+    for response in responses:
+        if not isinstance(response, Mapping) or not isinstance(response.get("output"), list):
+            return False
+        # All calls in a response belong to the agent that started that turn.
+        transfer_turn = False
+        unresolved = False
+        for call in response["output"]:
+            if not isinstance(call, Mapping):
+                continue
+            identity = tool_invocation_identity(call)
+            if identity is None:
+                if call.get("type") == "function_call":
+                    return False
+                continue
+            if not isinstance(items, list):
+                return False
+            call_id = identity[1]
+            record = ledger.get(call_id) if isinstance(ledger, Mapping) else None
+            recorded = (
+                (record.get("type"), call_id, record.get("fingerprint"))
+                if isinstance(record, Mapping)
+                else None
+            )
+            if participants is not None:
+                # A second transfer would leave the first destination unknown.
+                if call.get("type") != "function_call" or recorded == identity:
+                    continue
+                if recorded is None or recorded == tool_invocation_identity(
+                    call, invocation_role="handoff"
+                ):
+                    return False
+                continue
+
+            # Retained items use the dispatched invocation, including normalized MCP arguments.
+            expected = recorded or identity
+            owners = [
+                item.get("agent")
+                for item in items
+                if isinstance(item, Mapping)
+                and item.get("type")
+                in ("tool_call_item", "handoff_call_item", "mcp_approval_request_item")
+                and tool_invocation_identity(
+                    item.get("raw_item"),
+                    tool_lookup_key=deserialize_function_tool_lookup_key(
+                        item.get("tool_lookup_key")
+                    ),
+                    tool_name=item.get("tool_name"),
+                    invocation_role=(
+                        "handoff" if recorded and item.get("type") == "handoff_call_item" else None
+                    ),
+                )
+                == expected
+            ]
+            if owners:
+                return (
+                    len(owners) == 1
+                    and isinstance(owners[0], Mapping)
+                    and owners[0].get("name") == name
+                )
+
+            if call.get("type") != "function_call" or recorded == identity:
+                continue
+            # Only a verified handoff can use the tracker in place of filtered history.
+            transfer = tool_invocation_identity(call, invocation_role="handoff")
+            if transfer is not None and recorded == transfer:
+                transfer_turn = True
+            else:
+                unresolved = True
+
+        # A filtered sibling may have been normalized before dispatch. Never look
+        # past an unresolved turn unless this same response proves the handoff.
+        if unresolved and not transfer_turn:
+            return False
+        if transfer_turn:
+            tracker = data.get("tool_use_tracker")
+            if not isinstance(tracker, Mapping):
+                return False
+            participants = set(candidates).intersection(tracker)
+            if len(participants) <= 1:
+                return participants == {name}
+
+    current = data.get("current_agent")
+    if not isinstance(current, Mapping):
+        return False
+    if participants is None:
+        return current.get("name") == name
+    # After just one transfer, only the root and current agent could have used tools.
+    destination = current.get("identity", current.get("name"))
+    return isinstance(destination, str) and participants - {destination} == {name}
+
+
+def _matches_agent_tool_root(
+    parent: Agent[Any],
+    run: ToolRunFunction,
+    new_items: Sequence[RunItem],
+    nested_data: Mapping[str, Any],
+) -> bool:
+    """Bind a nested checkpoint to the original invocation before resolving child-local IDs."""
+    key = get_function_tool_lookup_key_for_tool(run.function_tool)
+    candidates = _competing_agent_tool_roots(parent).get(key) if key is not None else None
+    if not candidates:
+        return True
+
+    # The parent call can predate approval and reselection. Check both sides of the invocation.
+    child = run.function_tool._agent_instance
+    identity = tool_invocation_identity(run.tool_call, tool_lookup_key=key)
+    if not isinstance(child, Agent) or identity is None:
+        return False
+    origins = [
+        item.tool_origin
+        for item in new_items
+        if isinstance(item, ToolCallItem)
+        and item.call_id == run.tool_call.call_id
+        and tool_invocation_identity(item.raw_item, tool_lookup_key=key) == identity
+    ]
+    return (
+        len(origins) == 1
+        and origins[0] is not None
+        and origins[0].type == ToolOriginType.AGENT_AS_TOOL
+        and origins[0].agent_name == child.name
+        and [owner for owner, name in candidates.items() if name == child.name] == [id(child)]
+        and _nested_run_started_at(nested_data, child.name, candidates.values())
+    )
+
+
+def _approvals_requiring_child(
+    root: Agent[Any] | None, current: Agent[Any] | None, interruptions: Sequence[Any]
+) -> list[ToolApprovalItem] | None:
+    """Return questions requiring a child checkpoint, or None for an unresolved owner."""
+    if root is None:
+        return []
+    unresolved, ties = _declared_owner_ties(root)
+    if id(current) in unresolved:
+        return None
+    forwarded = [
+        item
+        for item in interruptions
+        if isinstance(item, ToolApprovalItem)
+        and item.agent is not current
+        and id(item.agent) in ties
+    ]
+    # A reselected tool and a reordered ordinal can agree on the wrong owner.
+    for owner in {id(item.agent) for item in forwarded}:
+        if _can_reorder_owner(root, owner, ties[owner]):
+            return None
+    return forwarded
+
+
 def _serialize_pending_nested_agent_tool_runs(
     *,
     parent_state: RunState[Any, Any],
     function_entries: Sequence[dict[str, Any]],
-    function_runs: Sequence[Any],
+    function_runs: Sequence[ToolRunFunction],
+    new_items: Sequence[RunItem],
     scope_id: str | None = None,
     context_serializer: ContextSerializer | None = None,
     strict_context: bool = False,
@@ -3581,10 +3782,7 @@ def _serialize_pending_nested_agent_tool_runs(
         except Exception:
             if strict_context or protected:
                 raise
-            logger.warning(
-                "Failed to capture nested agent run state for tool call %s.",
-                tool_call.call_id,
-            )
+            logger.warning("Failed to capture nested agent run state.")
             continue
 
         if not isinstance(nested_state, RunState):
@@ -3593,12 +3791,29 @@ def _serialize_pending_nested_agent_tool_runs(
             # Defensive guard against accidental self-referential serialization loops.
             continue
 
+        # A forwarded question can have namesakes under unused tools. Its selected
+        # child must still distinguish the owner within its own checkpoint.
+        for state in (parent_state, nested_state):
+            forwarded = _approvals_requiring_child(
+                state._starting_agent, state._current_agent, interruptions
+            )
+            if forwarded is None or any(
+                not state._has_nested_approval_owner(item) for item in forwarded
+            ):
+                raise _UnresolvedComponentOwner(_AMBIGUOUS_DECLARED_APPROVAL)
+
         try:
-            entry["agent_run_state"] = nested_state.to_json(
+            nested_data = nested_state.to_json(
                 context_serializer=context_serializer,
                 strict_context=strict_context,
                 include_tracing_api_key=include_tracing_api_key,
             )
+            parent = parent_state._current_agent
+            if parent is not None and not _matches_agent_tool_root(
+                parent, function_run, new_items, nested_data
+            ):
+                raise _UnresolvedComponentOwner(_AMBIGUOUS_AGENT_TOOL_ROOT)
+            entry["agent_run_state"] = nested_data
         except _UnresolvedComponentOwner:
             raise
         except Exception:
@@ -3612,10 +3827,7 @@ def _serialize_pending_nested_agent_tool_runs(
                 )
             ):
                 raise
-            logger.warning(
-                "Failed to serialize nested agent run state for tool call %s.",
-                tool_call.call_id,
-            )
+            logger.warning("Failed to serialize nested agent run state.")
 
 
 def _existing_child_state(pending: object) -> RunState | None:
@@ -3775,13 +3987,36 @@ def _build_handoffs_map(current_agent: Agent[Any]) -> dict[str, Handoff[Any, Age
     return handoffs_map
 
 
+@dataclass(eq=False, repr=False)
+class _ContextUpdates:
+    """Share initial ledger snapshots across siblings and stage writes per subtree."""
+
+    original: dict[RunContextWrapper[Any], tuple[object, tuple[object, ...]]] = field(
+        default_factory=dict
+    )
+    pending: dict[RunContextWrapper[Any], Callable[[], None] | None] = field(default_factory=dict)
+
+    def publish(self) -> None:
+        for target, update in self.pending.items():
+            invocations, revision = self.original[target]
+            # Another restore can replace the ledgers, while decisions mutate them in place.
+            if (
+                update is not None
+                and target._tool_invocations is invocations
+                and target._tool_state_revision() == revision
+            ):
+                update()
+
+
 async def _restore_pending_nested_agent_tool_runs(
     *,
     current_agent: Agent[Any],
     function_actions: Sequence[_DeserializedFunctionAction],
+    new_items: Sequence[RunItem],
     scope_id: str | None = None,
     context_deserializer: ContextDeserializer | None = None,
     strict_context: bool = False,
+    context_updates: _ContextUpdates | None = None,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
 ) -> None:
     """Rehydrate nested agent-as-tool run state into the ephemeral tool-call cache."""
@@ -3801,30 +4036,47 @@ async def _restore_pending_nested_agent_tool_runs(
 
         # A nested run serializes agent references relative to the agent tool's own agent,
         # so that agent must also be the root when the references are resolved again.
+        if not _matches_agent_tool_root(
+            current_agent, function_action.action, new_items, nested_state_data
+        ):
+            raise validation_error_factory(_AMBIGUOUS_AGENT_TOOL_ROOT, UserError)
         nested_root_agent = function_action.action.function_tool._agent_instance
         if not isinstance(nested_root_agent, Agent):
             nested_root_agent = current_agent
 
+        child_updates = (
+            _ContextUpdates(original=context_updates.original)
+            if context_updates is not None
+            else None
+        )
         try:
             nested_state = await _build_run_state_from_json(
                 initial_agent=nested_root_agent,
                 state_json=dict(nested_state_data),
                 context_deserializer=context_deserializer,
                 strict_context=strict_context,
+                context_updates=child_updates,
                 validation_error_factory=validation_error_factory,
             )
-        except Exception:
-            if strict_context or any(_protected_run_states(nested_state_data)):
+        except Exception as error:
+            # Losing a selected child would leave its forwarded approval on the parent.
+            if (
+                strict_context
+                or _known_run_state_error_message(error)
+                in (_AMBIGUOUS_DECLARED_APPROVAL, _AMBIGUOUS_AGENT_TOOL_ROOT)
+                or any(_protected_run_states(nested_state_data))
+            ):
                 raise
-            logger.warning(
-                "Failed to deserialize nested agent run state for tool call %s.",
-                tool_call.call_id,
-            )
+            logger.warning("Failed to deserialize nested agent run state.")
             continue
 
         pending_result = _SerializedAgentToolRunResult(nested_state)
         if not pending_result.interruptions:
             continue
+        if context_updates is not None and child_updates is not None:
+            # Only the first retained run can publish to a shared wrapper.
+            for wrapper, update in child_updates.pending.items():
+                context_updates.pending.setdefault(wrapper, update)
 
         # Replace any stale cache entry with the same signature so resumed runs do not read
         # older pending interruptions after consuming this restored entry.
@@ -3842,6 +4094,7 @@ async def _deserialize_processed_response(
     scope_id: str | None = None,
     context_deserializer: ContextDeserializer | None = None,
     strict_context: bool = False,
+    context_updates: _ContextUpdates | None = None,
     program_call_ids: Collection[str] = (),
     completed_program_call_ids: Collection[str] = (),
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
@@ -4185,7 +4438,9 @@ async def _deserialize_processed_response(
     await _restore_pending_nested_agent_tool_runs(
         current_agent=current_agent,
         function_actions=function_actions,
+        new_items=new_items,
         scope_id=scope_id,
+        context_updates=context_updates,
         context_deserializer=context_deserializer,
         strict_context=strict_context,
         validation_error_factory=validation_error_factory,
@@ -4363,20 +4618,19 @@ def _resolve_agent_from_data(
     elif isinstance(agent_data, str):
         agent_name = agent_data
 
-    if isinstance(agent_identity, str) and agent_identity_map is not None:
-        resolved = agent_identity_map.get(agent_identity)
-        if resolved is not None:
+    key = agent_identity if isinstance(agent_identity, str) else agent_name
+    if agent_identity_map is not None and isinstance(key, str):
+        resolved = agent_identity_map.get(key)
+        # A literal name and a generated key can trade places when declarations change.
+        if resolved is not None and (agent_name is None or resolved.name == agent_name):
             return resolved
-        raise validation_error_factory(
-            "Run state references an agent identity that is not present in the restored graph",
-            UserError,
-        )
+        if resolved is not None or isinstance(agent_identity, str):
+            raise validation_error_factory(
+                "Run state references an agent identity that is not present in the restored graph",
+                UserError,
+            )
 
     if agent_name:
-        if agent_identity_map is not None:
-            resolved = agent_identity_map.get(agent_name)
-            if resolved is not None:
-                return resolved
         resolved = agent_map.get(agent_name)
         return resolved if resolved is not None else fallback_agent
     return fallback_agent
@@ -5074,6 +5328,7 @@ async def _build_run_state_from_json(
     context_override: ContextOverride | None = None,
     context_deserializer: ContextDeserializer | None = None,
     strict_context: bool = False,
+    context_updates: _ContextUpdates | None = None,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
 ) -> RunState[Any, Agent[Any]]:
     """Shared helper to rebuild RunState from JSON payload.
@@ -5159,6 +5414,27 @@ async def _build_run_state_from_json(
     ):
         raise validation_error_factory(_AMBIGUOUS_HANDOFF_DESTINATION, UserError)
 
+    # Check the current agent before discovery, even for an accepted response
+    # with pending calls but no approval items yet.
+    interruptions: list[ToolApprovalItem] = []
+    forwarded: list[ToolApprovalItem] | None = []
+    if current_step_data and current_step_data.get("type") == "next_step_interruption":
+        interruptions_data = current_step_data.get("data", {}).get(
+            "interruptions", current_step_data.get("interruptions", [])
+        )
+        for item_data in interruptions_data:
+            approval_item = _deserialize_tool_approval_item(
+                item_data,
+                agent_map=agent_map,
+                agent_identity_map=agent_identity_map,
+                validation_error_factory=validation_error_factory,
+            )
+            if approval_item is not None:
+                interruptions.append(approval_item)
+        forwarded = _approvals_requiring_child(initial_agent, current_agent, interruptions)
+    if forwarded is None or (forwarded and not any(_nested_run_states(state_json))):
+        raise validation_error_factory(_AMBIGUOUS_DECLARED_APPROVAL, UserError)
+
     context_data = state_json["context"]
     usage = deserialize_usage(context_data.get("usage", {}))
 
@@ -5180,6 +5456,20 @@ async def _build_run_state_from_json(
             raise validation_error_factory(warning_message, UserError)
         logger.warning(warning_message)
 
+    # A nested restore can discover an ambiguous handoff or agent tool after discovery.
+    publish_contexts = (
+        context_updates is None
+        and (isinstance(context_override, RunContextWrapper) or context_deserializer is not None)
+        and any(_nested_run_states(state_json))
+        and any(
+            any(isinstance(route, Handoff) and route.target_agents for route in agent.handoffs)
+            or _competing_agent_tool_roots(agent)
+            for agent in agent_identity_map.values()
+        )
+    )
+    if publish_contexts:
+        context_updates = _ContextUpdates()
+    supplied: RunContextWrapper[Any] | None = None
     if isinstance(context_override, RunContextWrapper):
         if type(context_override) is not RunContextWrapper:
             raise validation_error_factory(
@@ -5187,7 +5477,7 @@ async def _build_run_state_from_json(
                 "provide the custom context value directly or wrap it in RunContextWrapper.",
                 UserError,
             )
-        context = context_override
+        supplied = context = context_override
     elif context_override is not None:
         context = RunContextWrapper(context=context_override)
     elif serialized_context is None:
@@ -5212,7 +5502,7 @@ async def _build_run_state_from_json(
                     "provide the custom context value directly or wrap it in RunContextWrapper.",
                     UserError,
                 )
-            context = rebuilt_context
+            supplied = context = rebuilt_context
         else:
             context = RunContextWrapper(context=rebuilt_context)
     elif isinstance(serialized_context, Mapping):
@@ -5222,15 +5512,48 @@ async def _build_run_state_from_json(
             "Serialized run state context must be a mapping. Please provide one.",
             UserError,
         )
-    if any(
-        not record.completed
-        and (record.mcp_request_id is not None or "mcp_approval_agents" in state_json)
-        for record in context._tool_invocations.values()
+
+    def has_live_request(wrapper: RunContextWrapper[Any]) -> bool:
+        return any(
+            not record.completed
+            and (record.mcp_request_id is not None or "mcp_approval_agents" in state_json)
+            for record in wrapper._tool_invocations.values()
+        )
+
+    if (
+        supplied is not None
+        and context_updates is not None
+        and supplied not in context_updates.original
     ):
-        # Restoring must not overwrite a live request on a shared wrapper.
+        context_updates.original[supplied] = (
+            supplied._tool_invocations,
+            supplied._tool_state_revision(),
+        )
+
+    if has_live_request(context):
+        # A child without the parent's MCP policy may otherwise claim this same wrapper.
+        if supplied is not None and context_updates is not None:
+            context_updates.pending[supplied] = None
         context = RunContextWrapper(
             context=context.context, turn_input=context.turn_input, tool_input=context.tool_input
         )
+    elif supplied is not None and context_updates is not None:
+        # Tool discovery needs restored decisions, but a later child can still refuse ownership.
+        # Rebuilding below replaces the SDK ledgers without copying application objects.
+        context = copy.copy(supplied)
+
+        def publish(target: RunContextWrapper[Any] = supplied) -> None:
+            if has_live_request(target):
+                return
+            context._share_tool_state_with(target)
+            target.context = context.context
+            target.turn_input = context.turn_input
+            target.usage = context.usage
+            target.tool_input = context.tool_input
+            set_agent_tool_state_scope(target, state._agent_tool_state_scope_id)
+            state._context = target
+
+        context_updates.pending[supplied] = publish
     context.usage = usage
     context._restored_unbound_approval_call_ids = set()
     context._allow_legacy_approval_binding_reconstruction = (schema_major, schema_minor) < (1, 15)
@@ -5378,6 +5701,7 @@ async def _build_run_state_from_json(
             agent_map,
             agent_identity_map=agent_identity_map,
             scope_id=state._agent_tool_state_scope_id,
+            context_updates=context_updates,
             context_deserializer=context_deserializer,
             strict_context=strict_context,
             program_call_ids=program_call_ids,
@@ -5561,24 +5885,10 @@ async def _build_run_state_from_json(
             renewal_input_id=current_step_data.get("renewal_input_id"),
         )
     elif current_step_data and current_step_data.get("type") == "next_step_interruption":
-        interruptions: list[ToolApprovalItem] = []
-        interruptions_data = current_step_data.get("data", {}).get(
-            "interruptions", current_step_data.get("interruptions", [])
-        )
-        for item_data in interruptions_data:
-            approval_item = _deserialize_tool_approval_item(
-                item_data,
-                agent_map=agent_map,
-                agent_identity_map=agent_identity_map,
-                validation_error_factory=validation_error_factory,
-            )
-            if approval_item is not None:
-                interruptions.append(approval_item)
-
         from .run_internal.run_steps import NextStepInterruption
 
         state._current_step = NextStepInterruption(
-            interruptions=[item for item in interruptions if isinstance(item, ToolApprovalItem)],
+            interruptions=interruptions,
             response_accepted=bool(
                 current_step_data.get("data", {}).get("response_accepted", False)
             ),
@@ -5608,6 +5918,8 @@ async def _build_run_state_from_json(
         )
         if state._current_step.response_accepted:
             state._clear_generated_items_last_processed_marker()
+        if any(not state._has_nested_approval_owner(item) for item in forwarded):
+            raise validation_error_factory(_AMBIGUOUS_DECLARED_APPROVAL, UserError)
         for approval_item in state._current_step.interruptions:
             context._mark_restored_unbound_pending_approval(approval_item)
             if "mcp_approval_agents" in state_json and state._last_processed_response:
@@ -5791,6 +6103,8 @@ async def _build_run_state_from_json(
         validation_error_factory=validation_error_factory,
     )
 
+    if publish_contexts and context_updates is not None:
+        context_updates.publish()
     return state
 
 
@@ -6641,6 +6955,8 @@ def _clone_original_input(original_input: str | list[Any]) -> str | list[Any]:
 _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         _AMBIGUOUS_HANDOFF_DESTINATION,
+        _AMBIGUOUS_DECLARED_APPROVAL,
+        _AMBIGUOUS_AGENT_TOOL_ROOT,
         _AMBIGUOUS_MCP_REJECTION,
         "Invalid skill catalog schema version.",
         "RunState cannot distinguish routes to skill owners. Use unique agent names.",

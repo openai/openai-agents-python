@@ -31,24 +31,33 @@ from .tool import (
 )
 
 
-def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
-    """Yield agents reachable from the starting agent in breadth-first order."""
-    queue: deque[Agent[Any]] = deque([initial_agent])
-    seen_agent_ids: set[int] = set()
+def _iter_agent_graph(
+    initial_agent: Agent[Any], *, include_agent_tools: bool = True, declared_only: bool = False
+) -> Iterator[Agent[Any]]:
+    """Visit the graph in breadth-first order, optionally selecting declared paths."""
+    queue: deque[tuple[Agent[Any], bool]] = deque([(initial_agent, False)])
+    seen: set[tuple[int, bool]] = set()
 
     while queue:
-        current = queue.popleft()
-        current_id = id(current)
-        if current_id in seen_agent_ids:
+        current, declared = queue.popleft()
+        key = (id(current), declared)
+        if key in seen:
             continue
-        seen_agent_ids.add(current_id)
-        yield current
+        seen.add(key)
+        if not declared_only or declared:
+            yield current
 
-        queue.extend(target for _, target in _agent_links(current))
+        for link, target, is_declared in _agent_links(current):
+            if target is initial_agent or (
+                not include_agent_tools and isinstance(link, FunctionTool)
+            ):
+                continue
+            # Only the ambiguity check revisits fixed aliases reached through a declaration.
+            queue.append((target, declared_only and (declared or is_declared)))
 
 
-def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
-    """Use the same targets for traversal and checkpoint ownership checks."""
+def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any], bool]]:
+    """Yield each link, its target, and whether it comes from target_agents."""
     for handoff_item in current.handoffs:
         handoff_agent: Any | None = None
         handoff_agent_name: str | None = None
@@ -56,7 +65,7 @@ def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
         if isinstance(handoff_item, Handoff):
             # Custom callbacks can select a target only known at invocation time.
             for target in handoff_item.target_agents:
-                yield handoff_item, target
+                yield handoff_item, target, True
             # Some custom/mocked Handoff subclasses bypass dataclass initialization.
             # Prefer agent_name, then legacy name fallback used in tests.
             candidate_name = getattr(handoff_item, "agent_name", None) or getattr(
@@ -102,7 +111,7 @@ def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
             handoff_agent_name = candidate_name if isinstance(candidate_name, str) else None
 
         if handoff_agent is not None and handoff_agent_name:
-            yield handoff_item, cast(Agent[Any], handoff_agent)
+            yield handoff_item, cast(Agent[Any], handoff_agent), False
 
     # Include agent-as-tool instances so nested approvals can be restored.
     tools = getattr(current, "tools", None)
@@ -113,7 +122,7 @@ def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
             tool_agent = getattr(tool, "_agent_instance", None)
             tool_agent_name = getattr(tool_agent, "name", None)
             if tool_agent is not None and tool_agent_name:
-                yield tool, tool_agent
+                yield tool, tool_agent, False
 
 
 def _skill_owner_routes(
@@ -124,7 +133,7 @@ def _skill_owner_routes(
     parents: dict[str, set[str]] = {}
     outgoing: dict[str, dict[tuple[str, ...], set[str]]] = {}
     for key, agent in agents.items():
-        for link, target in _agent_links(agent):
+        for link, target, _ in _agent_links(agent):
             child = keys[id(target)]
             if isinstance(link, FunctionTool):
                 lookup = get_function_tool_lookup_key_for_tool(link)
@@ -533,15 +542,86 @@ def _iter_agents_with_duplicate_names(initial_agent: Agent[Any]) -> Iterator[Age
     return (agent for agent in agents if counts[agent.name] > 1)
 
 
-def _get_ambiguous_agent_ids(initial_agent: Agent[Any]) -> set[int]:
-    """Find owners distinguishable only by graph traversal order."""
-    groups: dict[tuple[str, int, str], list[int]] = {}
+def _agent_identity_ties(initial_agent: Agent[Any]) -> list[set[int]]:
+    """Find groups distinguishable only by graph traversal order."""
+    groups: dict[tuple[str, int, str], set[int]] = {}
     for agent in _iter_agents_with_duplicate_names(initial_agent):
         priority, signature, _ = _agent_identity_sort_key(
             agent, root_agent=initial_agent, original_index=0
         )
-        groups.setdefault((agent.name, priority, signature), []).append(id(agent))
-    return {agent_id for group in groups.values() if len(group) > 1 for agent_id in group}
+        groups.setdefault((agent.name, priority, signature), set()).add(id(agent))
+    return [group for group in groups.values() if len(group) > 1]
+
+
+def _get_ambiguous_agent_ids(initial_agent: Agent[Any]) -> set[int]:
+    return {owner for group in _agent_identity_ties(initial_agent) for owner in group}
+
+
+def _declared_owner_ties(root: Agent[Any]) -> tuple[set[int], dict[int, set[int]]]:
+    """Return unresolved current agents and global ties for forwarded approvals."""
+    ties = _agent_identity_ties(root)
+    if not ties:
+        return set(), {}
+    declared = {id(agent) for agent in _iter_agent_graph(root, declared_only=True)}
+    if not declared:
+        return set(), {}
+    # Agent tools have separate runs and workspaces. Only handoffs can change
+    # this run's current agent or use another workspace in the same manager.
+    reachable = {id(agent) for agent in _iter_agent_graph(root, include_agent_tools=False)}
+    local_declarations = {
+        id(agent)
+        for agent in _iter_agent_graph(root, include_agent_tools=False, declared_only=True)
+    }
+    unresolved: set[int] = set()
+    global_ties = {}
+    for group in ties:
+        if group.isdisjoint(declared):
+            continue
+        local = group & reachable
+        # Declarations confined to another run cannot turn fixed local owners
+        # into declared competitors, but they can still move a global key.
+        competing = len(local) > 1 and not local.isdisjoint(local_declarations)
+        for owner in group:
+            global_ties[owner] = group
+            if owner not in local or competing or _can_reorder_owner(root, owner, group):
+                unresolved.add(owner)
+    return unresolved, global_ties
+
+
+def _can_reorder_owner(root: Agent[Any], owner: int, group: set[int]) -> bool:
+    """Whether reordering a declaration can change this owner's breadth-first ordinal."""
+    # Only shortest paths matter. Keep the allocator's edge order and group
+    # the possible destinations of each custom handoff into a single slot.
+    depth = {id(root): 0}
+    edges: dict[int, list[list[int]]] = {}
+    for agent in _iter_agent_graph(root):
+        slots: list[list[int]] = []
+        edges[id(agent)] = slots
+        previous = None
+        for link, target, declared in _agent_links(agent):
+            level = depth[id(agent)] + 1
+            if depth.setdefault(id(target), level) != level:
+                continue
+            if not declared or link is not previous:
+                slots.append([])
+            slots[-1].append(id(target))
+            previous = link if declared else None
+
+    for peer in group:
+        if peer == owner or depth[peer] != depth[owner]:
+            continue
+        # The earliest slot reaching either peer decides which can be visited
+        # first. Routes that merge at a shared parent inherit the same order.
+        first = {owner: {owner}, peer: {peer}}
+        for source, slots in reversed(edges.items()):
+            for slot in slots:
+                winners = {winner for target in slot for winner in first.get(target, ())}
+                if winners:
+                    first[source] = winners
+                    break
+        if len(first[id(root)]) > 1:
+            return True
+    return False
 
 
 def _has_legacy_hook_identity_ambiguity(initial_agent: Agent[Any]) -> bool:
