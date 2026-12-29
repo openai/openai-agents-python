@@ -3634,6 +3634,42 @@ class TestSendEventAndConfig(TestOpenAIRealtimeWebSocketModel):
         assert model._response_control == "free"
 
     @pytest.mark.asyncio
+    async def test_tool_output_escapes_surrogate_for_delivery_and_history(
+        self, model, mock_websocket
+    ):
+        original = "東京 😀 \ud83d"
+        expected = "東京 😀 \\ud83d"
+
+        @tool
+        def preview() -> str:
+            return original
+
+        # Keep the real adapter because a scripted model skips WebSocket serialization.
+        model._websocket = mock_websocket
+        session = RealtimeSession(
+            model,
+            RealtimeAgent(name="agent", tools=[preview]),
+            None,
+            run_config={"async_tool_calls": False},
+        )
+        model.add_listener(session)
+        try:
+            await session.on_event(
+                RealtimeModelToolCallEvent(name="preview", call_id="c1", arguments="{}", id="i1")
+            )
+            await asyncio.gather(*model._response_create_tasks)
+        finally:
+            await session.close()
+
+        sent = [json.loads(call.args[0]) for call in mock_websocket.send.await_args_list]
+        assert [event["type"] for event in sent] == ["conversation.item.create", "response.create"]
+        assert sent[0]["item"]["output"] == expected
+        events = await _collect_session_events(session)
+        [item] = [event.item for event in events if event.type == "history_added"]
+        assert json.loads(item.model_dump_json())["output"] == expected
+        assert [event.output for event in events if event.type == "tool_end"] == [original]
+
+    @pytest.mark.asyncio
     async def test_tool_output_start_response_defers_response_create_without_blocking_caller(
         self, model, monkeypatch
     ):
