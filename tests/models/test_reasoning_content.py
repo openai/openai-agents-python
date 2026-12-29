@@ -117,10 +117,17 @@ def test_reasoning_after_buffered_assistant_text(model: str, field: str, tool_fi
         )
         history.extend(item.model_dump() for item in items)
     if tool_first:
+        # The previous answer may come from a saved stream with per-chunk IDs.
+        history[0]["provider_data"]["response_id"] = "previous-reasoning"
         # Streaming can emit the call before its text.
         history[-2], history[-1] = history[-1], history[-2]
+    history.append({"type": "function_call_output", "call_id": "call_1", "output": "42"})
 
-    assert Converter.items_to_messages(history, model=model) == [previous, current]
+    assert Converter.items_to_messages(history, model=model) == [
+        previous,
+        current,
+        {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+    ]
 
 
 @pytest.mark.parametrize("content", ["Checking now", None], ids=["text-first", "tool-only"])
@@ -478,21 +485,8 @@ async def create_fake_stream(
     yield terminal_chunk
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["chained-stream", "saved-stream"])
-async def test_replay_keeps_one_assistant_for_per_chunk_ids(legacy: bool) -> None:
-    model = "deepseek-chat"
-    calls = [
-        {"id": f"call_{i}", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
-        for i in range(2)
-    ]
-    chunks = [
-        create_chunk(create_reasoning_delta("Check both")),
-        *(create_chunk({"tool_calls": [dict(call, index=i)]}) for i, call in enumerate(calls)),
-        create_chunk(create_content_delta("Checking now")),
-    ]
-    # Some adapters assign a different ID to every chunk of a single response.
-    for i, chunk in enumerate(chunks):
-        chunk.id = f"chunk-{i}"
+async def _completed_stream_history(model: str, chunks: list[ChatCompletionChunk]) -> list[Any]:
+    # Exercise provider chunk ordering and metadata through the completed event used by the runner.
     response = Response(
         id="resp-id",
         created_at=0,
@@ -503,22 +497,89 @@ async def test_replay_keeps_one_assistant_for_per_chunk_ids(legacy: bool) -> Non
         tools=[],
         parallel_tool_calls=True,
     )
-    history: list[Any] = []
+    message_indexes: list[int] = []
     async for event in ChatCmplStreamHandler.handle_stream(
         response, cast(Any, create_fake_stream(chunks)), model=model
     ):
+        if (
+            event.type in ("response.output_item.added", "response.output_item.done")
+            and event.item.type == "message"
+        ):
+            message_indexes.append(event.output_index)
         if event.type == "response.completed":
-            history = [item.model_dump() for item in event.response.output]
+            assert message_indexes
+            for index in message_indexes:
+                assert event.response.output[index].type == "message"
+            return [item.model_dump() for item in event.response.output]
+    raise AssertionError("Missing response.completed event")
+
+
+async def test_late_reasoning_keeps_the_streamed_call_with_its_text() -> None:
+    model = "deepseek-chat"
+    call = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    chunks = [
+        create_chunk({"tool_calls": [dict(call, index=0)]}),
+        create_chunk(create_content_delta("Checking now")),
+        create_chunk(create_reasoning_delta("Check the value")),
+    ]
+    history = await _completed_stream_history(model, chunks)
+    assert [item["type"] for item in history] == ["reasoning", "message", "function_call"]
+    history.append({"type": "function_call_output", "call_id": "call_1", "output": "42"})
+    assert Converter.items_to_messages(history, model=model) == [
+        {
+            "role": "assistant",
+            "content": "Checking now",
+            "reasoning_content": "Check the value",
+            "tool_calls": [call],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("legacy", "text_first", "reasoning"),
+    [
+        pytest.param(False, False, True, id="chained-stream"),
+        pytest.param(True, False, True, id="saved-stream"),
+        pytest.param(True, True, True, id="saved-stream-text-first"),
+        pytest.param(True, True, False, id="saved-stream-without-reasoning"),
+        pytest.param(False, False, False, id="chained-stream-without-reasoning"),
+        pytest.param(False, True, False, id="chained-stream-text-first"),
+    ],
+)
+async def test_replay_keeps_one_assistant_for_per_chunk_ids(
+    legacy: bool, text_first: bool, reasoning: bool
+) -> None:
+    model = "deepseek-chat"
+    calls = [
+        {"id": f"call_{i}", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        for i in range(2)
+    ]
+    text = create_chunk(create_content_delta("Checking now"))
+    tools = [create_chunk({"tool_calls": [dict(call, index=i)]}) for i, call in enumerate(calls)]
+    chunks = [text, *tools] if text_first else [*tools, text]
+    if reasoning:
+        chunks.insert(0, create_chunk(create_reasoning_delta("Check both")))
+    # Some adapters assign a different ID to every chunk of a single response.
+    for i, chunk in enumerate(chunks):
+        chunk.id = f"chunk-{i}"
+    history = await _completed_stream_history(model, chunks)
     if legacy:
         # Older SDKs saved each item's chunk ID even within a single assistant turn.
         for i, item in enumerate(history):
-            item["provider_data"]["response_id"] = f"chunk-{i}"
+            item["provider_data"] = {"model": model, "response_id": f"chunk-{i}"}
     else:
         previous = ChatCompletionMessage(role="assistant", content="Previous answer")
-        prior = Converter.message_to_output_items(previous, provider_data={"response_id": "prior"})
-        # An older reasoning item without an ID must not hide the previous text's ID.
-        old = {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Unfinished"}]}
-        history = [item.model_dump() for item in prior] + [old] + history
+        # A provider can reuse the same ID on the next response.
+        prior_id = "prior" if reasoning else "chunk-0"
+        prior = Converter.message_to_output_items(previous, provider_data={"response_id": prior_id})
+        prefix = [item.model_dump() for item in prior]
+        if reasoning:
+            # An older reasoning item without an ID must not hide the previous text's ID.
+            prefix.append(
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "Unfinished"}]}
+            )
+        history = prefix + history
     history.extend(
         {"type": "function_call_output", "call_id": call["id"], "output": "42"} for call in calls
     )
@@ -529,7 +590,7 @@ async def test_replay_keeps_one_assistant_for_per_chunk_ids(legacy: bool) -> Non
         {
             "role": "assistant",
             "content": "Checking now",
-            "reasoning_content": "Check both",
+            **({"reasoning_content": "Check both"} if reasoning else {}),
             "tool_calls": calls,
         },
         {"role": "tool", "tool_call_id": "call_0", "content": "42"},

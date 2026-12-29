@@ -60,7 +60,11 @@ from ..tool import (
     ensure_function_tool_supports_responses_only_features,
     ensure_tool_choice_supports_backend,
 )
-from .chatcmpl_helpers import ChatCmplHelpers
+from .chatcmpl_helpers import (
+    _CHAT_COMPLETIONS_BEFORE_MESSAGE,
+    ChatCmplHelpers,
+    _mark_leading_tool_calls,
+)
 from .fake_id import FAKE_RESPONSES_ID, normalize_response_id
 from .reasoning_content_replay import (
     _CHAT_COMPLETIONS_REASONING_FIELD_KEY,
@@ -287,6 +291,7 @@ class Converter:
                             "Custom tool calls are not supported by the Chat Completions converter"
                         )
 
+        _mark_leading_tool_calls(items)
         return items
 
     @classmethod
@@ -743,6 +748,16 @@ class Converter:
             nonlocal current_assistant_msg, pending_response
             resolve_reasoning_after_text(response_id(call))
             pending_response = None
+            # A leading call belongs to the next assistant, even without a reasoning item.
+            # Unmarked histories retain positional grouping, as do parallel calls.
+            metadata = call.get("provider_data")
+            if (
+                current_assistant_msg is not None
+                and not current_assistant_msg.get("tool_calls")
+                and isinstance(metadata, dict)
+                and metadata.get(_CHAT_COMPLETIONS_BEFORE_MESSAGE) is True
+            ):
+                flush_assistant_message(clear_pending_reasoning=False)
             if current_assistant_msg is None:
                 current_assistant_msg = ChatCompletionAssistantMessageParam(role="assistant")
                 current_assistant_msg["content"] = None
