@@ -20,6 +20,7 @@ from agents import (
     HostedMCPTool,
     MCPToolApprovalFunctionResult,
     MCPToolApprovalRequest,
+    ModelBehaviorError,
     ModelResponse,
     ModelSettings,
     RunConfig,
@@ -729,7 +730,9 @@ class TestRunState:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("switch_before_start", [False, True])
-    @pytest.mark.parametrize("prior_call", [None, "native", "replay", "hosted"])
+    @pytest.mark.parametrize(
+        "prior_call", [None, "namesake", "sibling", "native", "replay", "hosted"]
+    )
     async def test_filtered_handoff_preserves_agent_tool_root(
         self, switch_before_start: bool, prior_call: str | None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -742,7 +745,7 @@ class TestRunState:
             return "ok"
 
         leaf = Agent(
-            name="Other" if prior_call else "Leaf",
+            name="Leaf" if prior_call in (None, "sibling") else "Other",
             tools=[confirm],
             model=ScriptedModel(
                 [
@@ -806,6 +809,15 @@ class TestRunState:
             )
             model.enqueue([raw])
             model.enqueue([raw.model_copy(), transfer])
+        elif prior_call == "sibling":
+
+            @tool
+            def read() -> str:
+                calls.append("read")
+                return "filtered result"
+
+            desk.tools.append(read)
+            model.enqueue([get_function_tool_call("read", "{}", call_id="early"), transfer])
         else:
             model.enqueue([transfer])
         other = Agent(name="Other", tools=[confirm], handoffs=[desk], model=ScriptedModel())
@@ -854,7 +866,8 @@ class TestRunState:
 
         with pytest.raises(UserError, match="agent tool"):
             await RunState.from_string(parent, saved, context_override={"desk": False})
-        earlier_calls = ["read"] if prior_call == "hosted" else []
+        assert "filtered result" not in saved
+        earlier_calls = ["read"] if prior_call in ("hosted", "sibling") else []
         assert calls == earlier_calls
         if switch_before_start:
             return
@@ -864,6 +877,49 @@ class TestRunState:
         restored = await RunState.from_string(parent, restored.to_string())
         assert (await Runner.run(parent, restored)).final_output == "done"
         assert calls == [*earlier_calls, "confirmed"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("filtered", [False, True])
+    async def test_handoff_sibling_cannot_execute_again_after_restore(self, filtered: bool) -> None:
+        calls: list[str] = []
+
+        @tool
+        def read() -> str:
+            calls.append("read")
+            return "receipt"
+
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            calls.append("confirm")
+            return "ok"
+
+        earlier = get_function_tool_call("read", "{}", call_id="early")
+        leaf = Agent(
+            name="Leaf",
+            tools=[read, confirm],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("confirm", "{}", call_id="confirm")],
+                    [earlier.model_copy(), get_text_message("done")],
+                ]
+            ),
+        )
+        root = Agent(
+            name="Desk",
+            tools=[read],
+            handoffs=[handoff(leaf, input_filter=remove_all_tools if filtered else None)],
+            model=ScriptedModel([[earlier, get_handoff_tool_call(leaf, call_id="route")]]),
+        )
+        paused = await Runner.run(root, "Read and confirm.")
+        saved = paused.to_state().to_string()
+        restored = await RunState.from_string(root, saved)
+        restored.approve(restored.get_interruptions()[0])
+        if filtered:
+            with pytest.raises(ModelBehaviorError, match="output was not committed"):
+                await Runner.run(root, restored)
+        else:
+            assert (await Runner.run(root, restored)).final_output == "done"
+        assert calls == ["read", "confirm"]
 
     @pytest.mark.asyncio
     async def test_reselected_agent_tool_cannot_claim_a_declared_alias(

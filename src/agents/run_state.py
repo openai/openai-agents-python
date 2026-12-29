@@ -2552,10 +2552,19 @@ class RunState(Generic[TContext, TAgent]):
             )
         ):
             raise UserError("Restore the original local MCP approval policy before saving.")
+        raw_items = _run_state_raw_items(result)
+        # A filtered output may still be present in earlier session history.
+        # Keep the execution guard without claiming a receipt the reader cannot verify.
+        if any(inv.output_filtered for inv in self._context._tool_invocations.values()):
+            outputs = {tool_output_identity(item) for item in raw_items}
+            for call_id, inv in self._context._tool_invocations.items():
+                if inv.output_filtered and (inv.invocation_type, call_id) not in outputs:
+                    tool_invocations[call_id]["completed"] = False
+
         # Older writers could save timing input before checkpoint support. Label
         # new snapshots for safe replay even when that input is the only provider data.
         has_provider_items = _has_provider_items(result) or any(
-            is_timing_input(item) for item in _run_state_raw_items(result)
+            is_timing_input(item) for item in raw_items
         )
         result["current_turn_persisted_item_count"] = self._current_turn_persisted_item_count
         if self._pending_session_write is not None:
@@ -3580,10 +3589,13 @@ def _nested_run_started_at(
     items = data.get("session_items")
     context = data.get("context")
     ledger = context.get("tool_invocations") if isinstance(context, Mapping) else None
-    # A retained call before the first possible transfer also identifies the starting agent.
+    participants: set[str | None] | None = None
     for response in responses:
         if not isinstance(response, Mapping) or not isinstance(response.get("output"), list):
             return False
+        # All calls in a response belong to the agent that started that turn.
+        transfer_turn = False
+        unresolved = False
         for call in response["output"]:
             if not isinstance(call, Mapping):
                 continue
@@ -3601,6 +3613,16 @@ def _nested_run_started_at(
                 if isinstance(record, Mapping)
                 else None
             )
+            if participants is not None:
+                # A second transfer would leave the first destination unknown.
+                if call.get("type") != "function_call" or recorded == identity:
+                    continue
+                if recorded is None or recorded == tool_invocation_identity(
+                    call, invocation_role="handoff"
+                ):
+                    return False
+                continue
+
             # Retained items use the dispatched invocation, including normalized MCP arguments.
             expected = recorded or identity
             owners = [
@@ -3628,18 +3650,35 @@ def _nested_run_started_at(
                     and owners[0].get("name") == name
                 )
 
-            if call.get("type") != "function_call":
+            if call.get("type") != "function_call" or recorded == identity:
                 continue
             # Only a verified handoff can use the tracker in place of filtered history.
             transfer = tool_invocation_identity(call, invocation_role="handoff")
-            if transfer is None or recorded != transfer:
-                return False
+            if transfer is not None and recorded == transfer:
+                transfer_turn = True
+            else:
+                unresolved = True
 
-            # The root keeps its literal key. Deduplication can shift labels within that key.
+        # A filtered sibling may have been normalized before dispatch. Never look
+        # past an unresolved turn unless this same response proves the handoff.
+        if unresolved and not transfer_turn:
+            return False
+        if transfer_turn:
             tracker = data.get("tool_use_tracker")
-            return isinstance(tracker, Mapping) and set(tracker).intersection(candidates) == {name}
+            if not isinstance(tracker, Mapping):
+                return False
+            participants = set(candidates).intersection(tracker)
+            if len(participants) <= 1:
+                return participants == {name}
+
     current = data.get("current_agent")
-    return isinstance(current, Mapping) and current.get("name") == name
+    if not isinstance(current, Mapping):
+        return False
+    if participants is None:
+        return current.get("name") == name
+    # After just one transfer, only the root and current agent could have used tools.
+    destination = current.get("identity", current.get("name"))
+    return isinstance(destination, str) and participants - {destination} == {name}
 
 
 def _matches_agent_tool_root(

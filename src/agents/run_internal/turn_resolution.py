@@ -836,6 +836,16 @@ async def execute_handoffs(
             nested_history_owned_items = list(
                 _get_nested_history_owned_items(filtered, source_data=handoff_input_data)
             )
+            # Sibling tools can commit outputs before this filter runs. Distinguish
+            # deliberately removed results from outputs withheld by a failed turn.
+            retained = {tool_output_identity(item.raw_item) for item in filtered.new_items}
+            for item in handoff_input_data.new_items:
+                key = tool_output_identity(item.raw_item)
+                if key is None or key in retained:
+                    continue
+                record = context_wrapper._tool_invocations.get(key[1])
+                if record is not None and record.invocation_type == key[0] and record.completed:
+                    record.output_filtered = True
         elif should_nest_history and handoff_input_data is not None:
             nested, nested_history_owned_items = nest_history(
                 handoff_input_data,

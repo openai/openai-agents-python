@@ -4403,12 +4403,16 @@ async def test_disabled_tool_cannot_claim_reordered_workspace(
         async for event in stream.stream_events():
             if event.type == "run_item_stream_event" and event.name == "tool_output":
                 stream.cancel(mode="after_turn")
-        saved = stream.to_state().to_json()
+        state = stream.to_state()
+        saved = state.to_json()
     assert saved["current_step"]["type"] == "next_step_run_again"
     assert saved["sandbox"]["current_agent_key"] == "Worker#2"
 
     route.target_agents = [desk, other]
-    state = await RunState.from_json(root, saved)
+    with pytest.raises(UserError, match="ambiguous handoff destination"):
+        await RunState.from_json(root, saved)
+
+    # An in-memory continuation still needs the session manager's ownership check.
     state.add_input("continue")
     # The fake client exposes attempts to acquire another worker's snapshot.
     client = _FakeClient(_FakeSession(Manifest()))

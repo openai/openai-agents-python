@@ -158,6 +158,7 @@ class _ToolInvocationRecord:
     executed: bool = False
     completed: bool = False
     mcp_protected: bool = False
+    output_filtered: bool = False
 
     def __post_init__(self) -> None:
         # Context converters carry the reservation, never the live request identity.
