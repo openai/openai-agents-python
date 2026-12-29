@@ -39,6 +39,7 @@ from agents.extensions.experimental.hosted_multi_agent import (
 from agents.testing import ScriptedModel
 from agents.tool_context import ToolContext
 from tests.test_responses import get_text_message
+from tests.testing_processor import fetch_ordered_spans
 
 pytestmark = pytest.mark.allow_call_model_methods
 
@@ -228,6 +229,8 @@ class _DummyBetaResponses:
 
 class _DummyClient:
     def __init__(self, event_batches: Sequence[Sequence[object]]) -> None:
+        self.base_url: str | None = None
+        self.websocket_base_url: str | None = None
         self.beta = SimpleNamespace(responses=_DummyBetaResponses(event_batches))
 
 
@@ -768,7 +771,14 @@ async def test_injection_failure_after_completion_starts_continuation_response(
 
 
 @pytest.mark.asyncio
-async def test_injection_failure_continues_with_conversation_without_previous_response_id() -> None:
+@pytest.mark.parametrize(
+    ("override", "custom_socket"),
+    [(None, False), ("https://api.openai.com/v1", False), ("wss://proxy.example.test/v1", True)],
+)
+async def test_injection_failure_continues_with_conversation_without_previous_response_id(
+    override: str | None,
+    custom_socket: bool,
+) -> None:
     function_call = {
         "id": "fc_conversation",
         "type": "function_call",
@@ -805,15 +815,20 @@ async def test_injection_failure_continues_with_conversation_without_previous_re
         ]
     )
 
+    client.base_url = "https://eu.api.openai.com/v1"
+    client.websocket_base_url = override
+
     @function_tool
     def lookup_document(section: str) -> str:
+        # A continuation reuses the original socket even after the client is reconfigured.
+        client.websocket_base_url = None
         return f"document:{section}"
 
     result = await Runner.run(
         Agent(name="SDK root", model=model, tools=[lookup_document]),
         "Inspect alpha.",
         conversation_id="conv_123",
-        run_config=RunConfig(tracing_disabled=True),
+        run_config=RunConfig(trace_include_sensitive_data=False),
     )
 
     assert result.final_output == "continued in conversation"
@@ -822,6 +837,16 @@ async def test_injection_failure_continues_with_conversation_without_previous_re
     assert continuation_frame["conversation"] == "conv_123"
     assert "previous_response_id" not in continuation_frame
     assert continuation_frame["input"] == [function_output]
+    for frame in (connection.sent[0], continuation_frame):
+        assert ("prompt_cache_key" in frame) is not custom_socket
+    ids = [
+        span.span_data.export()["response_id"]
+        for span in fetch_ordered_spans()
+        if span.span_data.type == "response"
+    ]
+    assert ids == (
+        [None, None] if custom_socket else ["resp_conversation_old", "resp_conversation_new"]
+    )
     assert connection.closed
 
 

@@ -6,7 +6,7 @@ from hashlib import sha256
 from typing import Any
 
 from ..memory import Session
-from ..model_settings import ModelSettings
+from ..model_settings import ModelSettings, _GeneratedPromptCacheKey
 from ..run_state import RunState
 from .run_grouping import RunGroupingKind, resolve_run_grouping
 
@@ -103,7 +103,7 @@ def model_settings_with_prompt_cache_key(
         return model_settings
 
     extra_args = dict(model_settings.extra_args or {})
-    extra_args[PROMPT_CACHE_KEY_FIELD] = prompt_cache_key
+    extra_args[PROMPT_CACHE_KEY_FIELD] = _GeneratedPromptCacheKey(prompt_cache_key)
     return dataclass_replace(model_settings, extra_args=extra_args)
 
 

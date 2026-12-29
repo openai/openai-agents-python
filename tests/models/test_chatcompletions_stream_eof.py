@@ -196,9 +196,17 @@ async def test_streamed_function_choice_named_like_a_hosted_tool(tool_name: str)
 
 
 @pytest.mark.parametrize("buffered", [False, True])
-@pytest.mark.parametrize("output", ["text", "tool", "empty"])
+@pytest.mark.parametrize(
+    ("host", "output"),
+    [
+        ("api.openai.com", "text"),
+        ("api.openai.com", "tool"),
+        ("api.openai.com", "empty"),
+        ("eu.api.openai.com", "text"),
+    ],
+)
 async def test_official_stream_rejects_eof_before_terminal_choice(
-    buffered: bool, output: str
+    host: str, buffered: bool, output: str
 ) -> None:
     calls = []
 
@@ -224,12 +232,18 @@ async def test_official_stream_rejects_eof_before_terminal_choice(
     http_response = httpx2.Response(
         200, content=_sse_body(delta, None), headers={"content-type": "text/event-stream"}
     )
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.host == host
+        if host == "eu.api.openai.com":
+            # Reconfigure the shared client after dispatch but before headers arrive.
+            client.base_url = "https://provider.example/v1"
+        return http_response
+
     async with AsyncOpenAI(
         api_key="synthetic",
-        base_url="https://api.openai.com/v1",
-        http_client=httpx2.AsyncClient(
-            transport=httpx2.MockTransport(lambda request: http_response), trust_env=False
-        ),
+        base_url=f"https://{host}/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
     ) as client:
         agent = Agent(
             name="Synthetic",
@@ -256,6 +270,56 @@ async def test_official_stream_rejects_eof_before_terminal_choice(
     assert generation.span_data.usage is not None
     assert generation.span_data.usage["requests"] == 1
     assert generation.span_data.usage["total_tokens"] == 0
+
+
+@pytest.mark.parametrize(
+    ("host", "stream_options"),
+    [
+        ("eu.api.openai.com", None),
+        ("us.api.openai.com", None),
+        ("eu.api.openai.com", {"include_usage": True, "include_obfuscation": False}),
+    ],
+)
+async def test_regional_stream_request_defaults(
+    host: str, stream_options: dict[str, bool] | None
+) -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            content=_sse_body({"content": "Answer"}, "stop") + b"data: [DONE]\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with AsyncOpenAI(
+        api_key="synthetic",
+        base_url=f"https://{host}/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
+    ) as client:
+        result = Runner.run_streamed(
+            Agent(
+                name="Synthetic",
+                model=OpenAIChatCompletionsModel("o4-mini", client),
+                model_settings=ModelSettings(
+                    max_tokens=256,
+                    extra_args={"stream_options": stream_options} if stream_options else None,
+                ),
+            ),
+            "Answer",
+            run_config=RunConfig(tracing_disabled=True),
+        )
+        async for _ in result.stream_events():
+            pass
+
+    [body] = requests
+    assert body["max_completion_tokens"] == 256
+    assert "max_tokens" not in body
+    assert body["stream_options"] == (stream_options or {"include_usage": True})
+    assert body["prompt_cache_key"].startswith("agents-sdk:run:")
+    assert "store" not in body
+    assert result.context_wrapper.usage.total_tokens == 5
 
 
 @pytest.mark.parametrize("buffered", [False, True])
@@ -303,17 +367,16 @@ async def test_official_stream_accepts_terminal_choice_with_usage_trailer(
 @pytest.mark.parametrize("buffered", [False, True])
 async def test_third_party_stream_preserves_eof_completion(buffered: bool) -> None:
     body = _sse_body({"content": "Answer"}, None)
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.host == "provider.example"
+        client.base_url = "https://eu.api.openai.com/v1"
+        return httpx2.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
     async with AsyncOpenAI(
         api_key="synthetic",
         base_url="https://provider.example/v1",
-        http_client=httpx2.AsyncClient(
-            transport=httpx2.MockTransport(
-                lambda request: httpx2.Response(
-                    200, content=body, headers={"content-type": "text/event-stream"}
-                )
-            ),
-            trust_env=False,
-        ),
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
     ) as client:
         result = Runner.run_streamed(
             Agent(

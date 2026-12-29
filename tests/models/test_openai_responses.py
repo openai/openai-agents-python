@@ -2084,6 +2084,47 @@ async def test_get_response_with_official_client_applies_transport_extra_kwargs(
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+async def test_regional_http_retry_omits_generated_cache_key_on_custom_endpoint() -> None:
+    # Inspect request bodies across SDK retry attempts with the real HTTP adapter.
+    requests: list[httpx2.Request] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx2.Response(503, json={"error": {"message": "busy"}})
+        return httpx2.Response(200, json=get_response_obj([]).model_dump(mode="json"))
+
+    async with AsyncOpenAI(
+        api_key="synthetic",
+        base_url="https://eu.api.openai.com/v1",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
+    ) as client:
+
+        def retry_on_proxy(context: RetryPolicyContext) -> bool:
+            client.base_url = "https://proxy.example.test/v1"
+            return True
+
+        agent = Agent(
+            name="Synthetic",
+            model=OpenAIResponsesModel(model="gpt-4", openai_client=client),
+            model_settings=ModelSettings(
+                retry=ModelRetrySettings(
+                    max_retries=1, backoff={"initial_delay": 0}, policy=retry_on_proxy
+                )
+            ),
+        )
+        await Runner.run(agent, "hi", run_config=RunConfig(tracing_disabled=True))
+
+    first, second = requests
+    assert first.url.host == "eu.api.openai.com"
+    assert json.loads(first.content)["prompt_cache_key"].startswith("agents-sdk:run:")
+    assert second.url.host == "proxy.example.test"
+    assert "prompt_cache_key" not in json.loads(second.content)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
 async def test_custom_base_url_prompt_cache_key_uses_model_settings_only() -> None:
     default_kwargs = await _run_responses_model_with_custom_base_url()
     explicit_kwargs = await _run_responses_model_with_custom_base_url(

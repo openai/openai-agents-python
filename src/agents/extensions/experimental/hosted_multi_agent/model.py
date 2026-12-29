@@ -37,7 +37,13 @@ from ....models._response_terminal import (
     response_terminal_failure_error,
 )
 from ....models._run_context import get_model_run_owner
-from ....models.openai_responses import OpenAIResponsesModel, _is_openai_omitted_value
+from ....models.openai_client_utils import finalize_prompt_cache_key
+from ....models.openai_responses import (
+    OpenAIResponsesModel,
+    _is_official_websocket_client,
+    _is_openai_omitted_value,
+    _record_websocket_endpoint,
+)
 from ....tool import Tool
 from ....tool_context import ToolContext
 from ....usage import _combine_cache_write_details, _mark_requests_completed_without_usage
@@ -114,6 +120,7 @@ class _PendingInjection:
 @dataclass
 class _ActiveWebSocketResponse:
     connection: AsyncResponsesConnection
+    official_endpoint: bool
     loop: asyncio.AbstractEventLoop
     owner: object
     response_id: str | None = None
@@ -401,6 +408,14 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         self._request_lock: asyncio.Lock | None = None
         self._request_lock_loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
 
+    def _uses_official_openai_endpoint(self) -> bool:
+        if self._active_response is not None:
+            return self._active_response.official_endpoint
+        return _is_official_websocket_client(self._get_client())
+
+    def _supports_default_prompt_cache_key(self) -> bool:
+        return self._uses_official_openai_endpoint()
+
     def _validate_beta_settings(
         self,
         model_settings: ModelSettings,
@@ -547,7 +562,10 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
         owner: object,
     ) -> _ActiveWebSocketResponse:
         frame, headers, query = self._prepare_websocket_request(create_kwargs)
-        manager = self._get_client().beta.responses.connect(
+        client = self._get_client()
+        official_endpoint = _is_official_websocket_client(client)
+        finalize_prompt_cache_key(frame, official=official_endpoint)
+        manager = client.beta.responses.connect(
             extra_headers=headers,
             extra_query=query,
             max_retries=0,
@@ -556,6 +574,7 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
 
         active = _ActiveWebSocketResponse(
             connection=connection,
+            official_endpoint=official_endpoint,
             loop=asyncio.get_running_loop(),
             owner=owner,
         )
@@ -737,6 +756,7 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
             continuation_kwargs["previous_response_id"] = response_id
 
         frame, _, _ = self._prepare_websocket_request(continuation_kwargs)
+        finalize_prompt_cache_key(frame, official=active.official_endpoint)
         active.response_id = None
         active.response_template = None
         active.pending_call_ids.clear()
@@ -804,6 +824,9 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
                             accumulated_usage=active.accumulated_usage,
                             request_usages=active.request_usages,
                             request_count=active.request_count,
+                        )
+                        _record_websocket_endpoint(
+                            normalized_response, official=active.official_endpoint
                         )
                         if normalized_response.usage is None:
                             _mark_requests_completed_without_usage(
@@ -900,6 +923,7 @@ class OpenAIHostedMultiAgentModel(OpenAIResponsesModel):
                         if key is not None:
                             active.delivered_item_keys.add(key)
                     logical_response = _logical_pause_response(active, current_output)
+                    _record_websocket_endpoint(logical_response, official=active.official_endpoint)
                     reached_boundary = True
                     yield ResponseCompletedEvent.model_construct(
                         type="response.completed",
