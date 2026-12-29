@@ -123,7 +123,11 @@ from ._run_context import defer_model_dispatch, take_model_dispatch
 from .default_models import _resolve_model_defaults
 from .fake_id import FAKE_RESPONSES_ID
 from .interface import Model, ModelTracing
-from .openai_client_utils import is_official_openai_base_url, is_official_openai_client
+from .openai_client_utils import (
+    finalize_prompt_cache_key,
+    is_official_openai_base_url,
+    is_official_openai_client,
+)
 
 if TYPE_CHECKING:
     from ..model_settings import ModelSettings
@@ -268,6 +272,34 @@ class OpenAIResponsesWebSocketOptions(TypedDict):
     The SDK defaults to ``None`` (no limit). Set an explicit byte limit to bound memory usage
     for long-lived agent processes running behind proxies or in memory-constrained containers.
     """
+
+
+_CUSTOM_WS_ENDPOINT = "_agents_sdk_custom_ws_endpoint"
+
+
+def _is_official_websocket_client(client: AsyncOpenAI) -> bool:
+    """Classify the effective WebSocket target, including HTTPS overrides converted to WSS."""
+    if (
+        getattr(client, "websocket_base_url", None) is None
+        and getattr(client, "base_url", None) is None
+    ):
+        return False
+    try:
+        base_url = prepare_openai_client_websocket_base_url(
+            client,
+            context="Responses websocket",
+        )
+    except BaseException as error:
+        _filter_openai_websocket_handshake_tracebacks(error, redact_url_errors=True)
+        # Keep the filtered traceback on Python 3.10 as well as 3.11+.
+        raise BaseException.with_traceback(error, error.__traceback__)  # noqa: B904
+    return is_official_openai_base_url(base_url, websocket=True)
+
+
+def _record_websocket_endpoint(response: object, *, official: bool) -> None:
+    """Prevent later client reconfiguration from authorizing a custom response ID."""
+    if not official and isinstance(response, Response):
+        object.__setattr__(response, _CUSTOM_WS_ENDPOINT, True)
 
 
 def _mark_transport_request_without_usage(response: object) -> None:
@@ -730,6 +762,7 @@ class OpenAIResponsesModel(Model):
                 elif (
                     redacted_response_id_endpoint_is_trusted
                     and self._uses_official_openai_endpoint()
+                    and not getattr(response, _CUSTOM_WS_ENDPOINT, False)
                 ):
                     span_response.span_data._response_id = response.id
             except asyncio.CancelledError:
@@ -848,6 +881,7 @@ class OpenAIResponsesModel(Model):
                             if (
                                 redacted_response_id_endpoint_is_trusted
                                 and self._uses_official_openai_endpoint()
+                                and not getattr(chunk.response, _CUSTOM_WS_ENDPOINT, False)
                             ):
                                 span_response.span_data._response_id = chunk.response.id
                             if model_settings.preserve_raw_usage is True:
@@ -1022,6 +1056,7 @@ class OpenAIResponsesModel(Model):
         if on_dispatch is not None:
             on_dispatch()
 
+        finalize_prompt_cache_key(create_kwargs, official=is_official_openai_client(client))
         if not stream:
             persistent = has_persistent_reasoning(model_settings)
             response = await client.responses.create(**create_kwargs)
@@ -1321,16 +1356,7 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
         self._ws_client_close_generation = 0
 
     def _uses_official_openai_endpoint(self) -> bool:
-        try:
-            base_url = prepare_openai_client_websocket_base_url(
-                self._client,
-                context="Responses websocket",
-            )
-        except BaseException as error:
-            _filter_openai_websocket_handshake_tracebacks(error, redact_url_errors=True)
-            # Keep the filtered traceback on Python 3.10 as well as 3.11+.
-            raise BaseException.with_traceback(error, error.__traceback__)  # noqa: B904
-        return is_official_openai_base_url(base_url, websocket=True)
+        return _is_official_websocket_client(self._client)
 
     def _supports_default_prompt_cache_key(self) -> bool:
         if self._client.websocket_base_url is not None:
@@ -1590,6 +1616,12 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                 lambda: self._prepare_websocket_request(create_kwargs),
                 redact_url_errors=True,
             )
+            # The client URL can change while queued and change back before completion.
+            # Classify the handshake target without caching its query parameters.
+            official_endpoint = is_official_openai_base_url(
+                ws_url.partition("?")[0], websocket=True
+            )
+            finalize_prompt_cache_key(request_frame, official=official_endpoint)
             retry_pre_event_disconnect = _should_retry_pre_event_websocket_disconnect()
             while True:
                 connection: Any = None
@@ -1662,7 +1694,11 @@ class OpenAIResponsesWSModel(OpenAIResponsesModel):
                         }
                         if is_terminal_event:
                             yielded_terminal_event = True
-                            _derive_missing_response_total(getattr(event, "response", None))
+                            terminal_response = getattr(event, "response", None)
+                            _derive_missing_response_total(terminal_response)
+                            _record_websocket_endpoint(
+                                terminal_response, official=official_endpoint
+                            )
                         if event_type == "response.completed":
                             _mark_transport_request_without_usage(getattr(event, "response", None))
                         yield event

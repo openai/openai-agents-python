@@ -22,6 +22,10 @@ from .retry import (
 )
 
 
+class _GeneratedPromptCacheKey(str):
+    """Identify a runner-generated key until the adapter knows the request destination."""
+
+
 class _OmitTypeAnnotation:
     @classmethod
     def __get_pydantic_core_schema__(
@@ -144,8 +148,8 @@ class ModelSettings:
     store: bool | None = None
     """Whether to store the generated model response for later retrieval.
     For Responses API: automatically enabled when not specified.
-    For Chat Completions API: enabled when not specified for the official OpenAI API, and
-    omitted for other providers so their own default applies."""
+    For Chat Completions, the SDK defaults to True only on https://api.openai.com.
+    When unset, the SDK omits this parameter on regional and third-party endpoints."""
 
     prompt_cache_retention: Literal["in_memory", "24h"] | None = None
     """The retention policy for the prompt cache. Set to `24h` to enable extended

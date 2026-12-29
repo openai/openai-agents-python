@@ -15,7 +15,7 @@ import pytest
 from websockets.exceptions import InvalidURI
 from websockets.uri import parse_uri
 
-from agents import Agent, ModelSettings, Runner
+from agents import Agent, ModelSettings, RunConfig, Runner
 from agents.exceptions import ModelBehaviorError, UserError
 from agents.models.interface import ModelTracing
 from agents.models.openai_responses import OpenAIResponsesWSModel, ResponsesWebSocketError
@@ -25,6 +25,7 @@ from tests.models.test_openai_responses import (
     _response_completed_frame,
     _response_event_frame,
 )
+from tests.testing_processor import fetch_ordered_spans
 
 pytestmark = pytest.mark.allow_call_model_methods
 
@@ -272,6 +273,53 @@ async def test_rejected_endpoint_preserves_reason_without_url_parser_credentials
             assert not model._ws_request_lock.locked()
         assert all(iterator.ag_frame is None for iterator in model.iterators)
         assert not model.opened
+    finally:
+        await model.finish()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("explicit_key", [None, "agents-sdk:run:caller-supplied"])
+async def test_metadata_uses_the_dispatched_websocket_endpoint(streaming, explicit_key):
+    regional = "wss://eu.api.openai.com/v1"
+    model = RecordingModel([])
+    model.client.websocket_base_url = regional
+
+    # Switch endpoints during request preparation and restore the original before completion.
+    async def refresh():
+        model.client.websocket_base_url = "wss://proxy.example.test/v1"
+
+    class RestoringConnection(DummyWSConnection):
+        async def recv(self):
+            model.client.websocket_base_url = regional
+            return await super().recv()
+
+    model.client._refresh_api_key = refresh
+    model.connection = RestoringConnection([_response_completed_frame("provider-id", 1)])
+    settings = ModelSettings(
+        extra_args={"prompt_cache_key": explicit_key} if explicit_key else None
+    )
+    agent = Agent(name="synthetic", model=model, model_settings=settings)
+    config = RunConfig(trace_include_sensitive_data=False)
+    try:
+        if streaming:
+            result = Runner.run_streamed(agent, "hello", run_config=config)
+            async for _ in result.stream_events():
+                pass
+        else:
+            result = await Runner.run(agent, "hello", run_config=config)
+
+        assert result.last_response_id == "provider-id"
+        assert model.opened[0][0] == "wss://proxy.example.test/v1/responses"
+        [frame] = model.connection.sent_messages
+        if explicit_key is None:
+            assert "prompt_cache_key" not in frame
+        else:
+            assert frame["prompt_cache_key"] == explicit_key
+        [span] = [s for s in fetch_ordered_spans() if s.span_data.type == "response"]
+        assert span.span_data.export()["response_id"] is None
+        assert model._ws_request_lock is not None
+        assert not model._ws_request_lock.locked()
     finally:
         await model.finish()
 

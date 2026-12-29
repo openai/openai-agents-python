@@ -130,12 +130,13 @@ async def test_get_response_creates_trace(monkeypatch):
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
-async def test_non_data_tracing_preserves_response_id_without_response(monkeypatch):
+@pytest.mark.parametrize("host", ["api.openai.com", "eu.api.openai.com"])
+async def test_non_data_tracing_preserves_response_id_without_response(monkeypatch, host):
     with trace(workflow_name="test"):
         # Create an instance of the model
         model = OpenAIResponsesModel(
             model="test-model",
-            openai_client=AsyncOpenAI(api_key="test", base_url="https://api.openai.com/v1"),
+            openai_client=AsyncOpenAI(api_key="test", base_url=f"https://{host}/v1"),
         )
 
         # Mock _fetch_response to return a dummy response with a known id

@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from ..logger import log_model_action_debug, logger
 from ..model_settings import ModelSettings
 from ..version import __version__
-from .openai_client_utils import is_official_openai_client
+from .openai_client_utils import is_global_openai_client, is_official_openai_client
 
 
 def _mapping_or_attr(source: Any, name: str) -> Any:
@@ -83,8 +83,8 @@ class ChatCmplHelpers:
 
     @classmethod
     def get_store_param(cls, client: AsyncOpenAI, model_settings: ModelSettings) -> bool | None:
-        # Match the behavior of Responses where store is True when not given
-        default_store = True if cls.is_openai(client) else None
+        # Omit the storage default on regional hosts. Non-US regions do not allow store=True.
+        default_store = True if is_global_openai_client(client) else None
         return model_settings.store if model_settings.store is not None else default_store
 
     @classmethod
@@ -94,14 +94,17 @@ class ChatCmplHelpers:
         if not stream:
             return None
 
-        default_include_usage = True if cls.is_openai(client) else None
-        include_usage = (
-            model_settings.include_usage
-            if model_settings.include_usage is not None
-            else default_include_usage
-        )
-        stream_options = {"include_usage": include_usage} if include_usage is not None else None
-        return stream_options
+        if model_settings.include_usage is not None:
+            return {"include_usage": model_settings.include_usage}
+        if not cls.is_openai(client):
+            return None
+        # Regional clients already accept explicit stream_options through extra_args.
+        # Preserve the existing duplicate argument check on the global endpoint.
+        if "stream_options" in (model_settings.extra_args or {}) and not is_global_openai_client(
+            client
+        ):
+            return None
+        return {"include_usage": True}
 
     @classmethod
     def convert_logprobs_for_output_text(
