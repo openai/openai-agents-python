@@ -578,16 +578,15 @@ class LitellmModel(Model):
         prompt: Any | None = None,
     ) -> litellm.types.utils.ModelResponse | tuple[Response, AsyncStream[ChatCompletionChunk]]:
         self._reject_persistent_reasoning(model_settings, input)
-        # Preserve reasoning messages for tool calls when reasoning is on
-        # This is needed for models like Claude 4 Sonnet/Opus which support interleaved thinking
-        preserve_thinking_blocks = (
+        # Claude can return signed blocks without effort. Keep full history replay opt-in.
+        replay_history = (
             model_settings.reasoning is not None and model_settings.reasoning.effort is not None
         )
 
         converted_messages = Converter.items_to_messages(
             input,
             base_url=self.base_url,
-            preserve_thinking_blocks=preserve_thinking_blocks,
+            preserve_thinking_blocks=True if replay_history else "native",
             preserve_tool_output_all_content=True,
             model=self.model,
             should_replay_reasoning_content=self.should_replay_reasoning_content,

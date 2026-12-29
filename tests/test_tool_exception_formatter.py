@@ -260,12 +260,18 @@ def test_formatter_args_preserve_old_positional_constructor() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_redacted", [False, True])
+@pytest.mark.parametrize(
+    ("model_redacted", "tool_redacted"), [(True, False), (False, True), (False, False)]
+)
 async def test_formatter_failure_respects_local_diagnostic_opt_in(
-    tool_redacted: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    model_redacted: bool,
+    tool_redacted: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     import agents._debug as debug
 
+    monkeypatch.setattr(debug, "DONT_LOG_MODEL_DATA", model_redacted)
     monkeypatch.setattr(debug, "DONT_LOG_TOOL_DATA", tool_redacted)
 
     @tool
@@ -287,11 +293,12 @@ async def test_formatter_failure_respects_local_diagnostic_opt_in(
     assert SECRET not in json.dumps(
         [span.export() for span in SPAN_PROCESSOR_TESTING.get_ordered_spans()]
     )
-    if tool_redacted:
+    warning = next(r for r in caplog.records if "Tool error formatter failed" in r.getMessage())
+    if model_redacted or tool_redacted:
         assert_redacted(caplog, result, model)
     else:
         assert SECRET in caplog.text
-        assert any(record.exc_info is not None for record in caplog.records)
+        assert warning.exc_info is not None
 
 
 @pytest.mark.asyncio

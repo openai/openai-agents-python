@@ -573,7 +573,7 @@ class Converter:
         cls,
         items: str | Iterable[TResponseInputItem],
         model: str | None = None,
-        preserve_thinking_blocks: bool = False,
+        preserve_thinking_blocks: bool | Literal["native"] = False,
         preserve_tool_output_all_content: bool = False,
         base_url: str | None = None,
         should_replay_reasoning_content: ShouldReplayReasoningContent | None = None,
@@ -587,10 +587,9 @@ class Converter:
             model: The target model to convert to. Used to restore provider-specific data
                 (e.g., Gemini thought signatures, Claude thinking blocks) when converting
                 items back to chat completion messages for the target model.
-            preserve_thinking_blocks: Whether to preserve thinking blocks in tool calls
-                for reasoning models like Claude 4 Sonnet/Opus which support interleaved
-                thinking. When True, thinking blocks are reconstructed and included in
-                assistant messages with tool calls.
+            preserve_thinking_blocks: Pass "native" to replay the target Claude model's native
+                blocks only for tool calls in the current turn. True also replays earlier turns
+                and supports legacy histories and reconstruction from normalized reasoning.
             preserve_tool_output_all_content: Whether to preserve non-text content (like images)
                 in tool outputs. When False (default), only text content is extracted.
                 OpenAI Chat Completions API doesn't support non-text content in tool results.
@@ -631,6 +630,10 @@ class Converter:
         file_search_ids_by_message: dict[int, list[str]] = {}
         pending_thinking_blocks: list[dict[str, Any]] | None = None
         pending_thinking_blocks_are_native = False
+        # In native mode defer attachment until the full tool loop is known. A user message or a
+        # completed assistant answer ends the loop, but a tool result continues it.
+        turn_blocks: list[tuple[ChatCompletionAssistantMessageParam, list[dict[str, Any]]]] = []
+        pending_response: Mapping[str, Any] | None = None
         pending_reasoning_content: str | None = None  # For DeepSeek reasoning_content
         pending_reasoning: str | None = None
         normalized_base_url = base_url.rstrip("/") if base_url is not None else None
@@ -645,16 +648,20 @@ class Converter:
             pending_thinking_blocks_are_native = False
 
         def flush_assistant_message(*, clear_pending_reasoning: bool = True) -> None:
-            nonlocal current_assistant_msg, current_assistant_response_id
+            nonlocal current_assistant_msg, current_assistant_response_id, pending_response
             if current_assistant_msg is not None:
                 # The API doesn't support empty arrays for tool_calls
                 if not current_assistant_msg.get("tool_calls"):
                     del current_assistant_msg["tool_calls"]
+                    turn_blocks.clear()
                 result.append(current_assistant_msg)
                 current_assistant_msg = None
                 current_assistant_response_id = None
             if clear_pending_reasoning:
                 # Unconsumed reasoning and signed thinking blocks must not cross turn boundaries.
+                if pending_response is not None:
+                    turn_blocks.clear()
+                    pending_response = None
                 clear_pending_reasoning_state()
 
         def response_id(item: Mapping[str, Any]) -> str | None:
@@ -694,7 +701,9 @@ class Converter:
             if not pending_thinking_blocks:
                 return
 
-            if pending_thinking_blocks_are_native:
+            if preserve_thinking_blocks == "native":
+                turn_blocks.append((assistant_msg, pending_thinking_blocks))
+            elif pending_thinking_blocks_are_native:
                 # LiteLLM's native field preserves the complete Anthropic block sequence,
                 # including empty thinking and redacted_thinking blocks.
                 assistant_msg["thinking_blocks"] = pending_thinking_blocks  # type: ignore[typeddict-unknown-key]
@@ -731,8 +740,9 @@ class Converter:
         def ensure_assistant_message(
             call: Mapping[str, Any],
         ) -> ChatCompletionAssistantMessageParam:
-            nonlocal current_assistant_msg, pending_thinking_blocks
+            nonlocal current_assistant_msg, pending_response
             resolve_reasoning_after_text(response_id(call))
+            pending_response = None
             if current_assistant_msg is None:
                 current_assistant_msg = ChatCompletionAssistantMessageParam(role="assistant")
                 current_assistant_msg["content"] = None
@@ -744,6 +754,18 @@ class Converter:
             return current_assistant_msg
 
         for item in items:
+            # Reasoning and text can precede a call in the same response. An unmatched
+            # response ends the tool loop even when it produced no visible text.
+            if pending_response is not None:
+                previous_id = response_id(pending_response)
+                next_id = response_id(item)
+                if item.get("type") == "reasoning" or (
+                    previous_id and next_id and previous_id != next_id
+                ):
+                    turn_blocks.clear()
+                    pending_response = None
+                    pending_thinking_blocks = None
+
             # 1) Check easy input message
             if easy_msg := cls.maybe_easy_input_message(item):
                 role = easy_msg["role"]
@@ -751,6 +773,7 @@ class Converter:
 
                 if role == "user":
                     flush_assistant_message()
+                    turn_blocks.clear()
                     msg_user: ChatCompletionUserMessageParam = {
                         "role": "user",
                         "content": cls.extract_all_content(content),
@@ -772,6 +795,7 @@ class Converter:
                     result.append(msg_developer)
                 elif role == "assistant":
                     flush_assistant_message()
+                    turn_blocks.clear()
                     msg_assistant: ChatCompletionAssistantMessageParam = {
                         "role": "assistant",
                         "content": cls.extract_text_content(content),
@@ -787,6 +811,7 @@ class Converter:
                 flush_assistant_message()
 
                 if role == "user":
+                    turn_blocks.clear()
                     msg_user = {
                         "role": "user",
                         "content": cls.extract_all_content(content),
@@ -880,6 +905,8 @@ class Converter:
                     apply_pending_reasoning_content(new_asst)
                     current_assistant_msg = new_asst
                     current_assistant_response_id = message_response_id
+                    if turn_blocks:
+                        pending_response = resp_msg
 
             # 4) function/file-search calls => attach to assistant
             elif file_search := cls.maybe_file_search_call(item):
@@ -1024,10 +1051,11 @@ class Converter:
                     model
                     and ("claude" in model.lower() or "anthropic" in model.lower())
                     and preserve_thinking_blocks
-                    # Items may not all originate from Claude, so we need to check for model match.
-                    # New thinking-block metadata alone does not establish a conflicting origin,
-                    # but other provider metadata without a model must remain origin-unknown.
-                    and (model == item_model or not origin_provider_data)
+                    # Only explicit history replay accepts legacy items without an origin.
+                    and (
+                        model == item_model
+                        or (preserve_thinking_blocks is True and not origin_provider_data)
+                    )
                 ):
                     complete_thinking_blocks = item_provider_data.get("thinking_blocks")
                     if (
@@ -1038,7 +1066,11 @@ class Converter:
                         pending_reasoning = None
                         pending_thinking_blocks = deepcopy(complete_thinking_blocks)
                         pending_thinking_blocks_are_native = True
-                    elif content_items and reasoning_field != "reasoning":
+                    elif (
+                        preserve_thinking_blocks is True
+                        and content_items
+                        and reasoning_field != "reasoning"
+                    ):
                         signatures = encrypted_content.split("\n") if encrypted_content else []
 
                         reconstructed_thinking_blocks: list[dict[str, Any]] = []
@@ -1057,6 +1089,11 @@ class Converter:
 
                         pending_thinking_blocks = reconstructed_thinking_blocks
                         pending_thinking_blocks_are_native = False
+
+                if preserve_thinking_blocks == "native" and (
+                    pending_thinking_blocks or turn_blocks
+                ):
+                    pending_response = reasoning_item
 
                 if model is not None:
                     replay_context = ReasoningContentReplayContext(
@@ -1096,6 +1133,8 @@ class Converter:
                 raise UserError(f"Unhandled item type or structure: {item}")
 
         flush_assistant_message()
+        for assistant, blocks in turn_blocks:
+            assistant["thinking_blocks"] = blocks  # type: ignore[typeddict-unknown-key]
         if not file_search_ids_by_message:
             return result
 

@@ -151,6 +151,7 @@ async def test_default_failure_does_not_format_the_exception() -> None:
 async def test_explicit_local_diagnostics_keep_exception_detail(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    monkeypatch.setattr(_debug, "DONT_LOG_MODEL_DATA", False)
     monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", False)
 
     @tool

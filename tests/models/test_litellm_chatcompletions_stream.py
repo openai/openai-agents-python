@@ -29,6 +29,7 @@ from openai.types.responses import (
 )
 
 from agents import Agent, RunConfig, Runner, function_tool
+from agents.decorators import tool
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.extensions.models.litellm_provider import LitellmProvider
 from agents.items import TResponseStreamEvent
@@ -811,6 +812,103 @@ def _text_chunk(text: str) -> ChatCompletionChunk:
         object="chat.completion.chunk",
         choices=[Choice(index=0, delta=ChoiceDelta(content=text))],
     )
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("silent_answer", "follow_up_thinks"), [(False, False), (False, True), (True, False)]
+)
+async def test_litellm_stream_replays_thinking_across_tool_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+    silent_answer: bool,
+    follow_up_thinks: bool,
+) -> None:
+    # Exercise the real stream handler and outgoing LiteLLM messages that ScriptedModel bypasses.
+    requests: list[list[dict[str, Any]]] = []
+    blocks = [
+        [{"type": "thinking", "thinking": "", "signature": "first"}],
+        [{"type": "redacted_thinking", "data": "second"}],
+    ]
+    next_blocks = [{"type": "thinking", "thinking": "", "signature": "next"}]
+    responses = iter([*blocks, None, next_blocks if follow_up_thinks else [], None])
+
+    async def complete(*, messages: list[dict[str, Any]], **kwargs: Any) -> _ClosableChatStream:
+        index = len(requests)
+        requests.append(messages)
+
+        def chunk(text: str = "") -> ChatCompletionChunk:
+            result = _text_chunk(text)
+            result.id = f"response-{index}"
+            return result
+
+        current_blocks = next(responses)
+        if current_blocks is None:
+            if index == 2 and silent_answer:
+                silent = chunk()
+                silent.choices[0].delta = ChoiceDelta.model_construct(
+                    thinking_blocks=[{"type": "thinking", "thinking": "", "signature": "silent"}]
+                )
+                silent.choices[0].finish_reason = "stop"
+                return _ClosableChatStream([silent])
+            return _ClosableChatStream([chunk("done")])
+        chunks = []
+        if current_blocks:
+            thinking = chunk()
+            thinking.choices[0].delta = ChoiceDelta.model_construct(thinking_blocks=current_blocks)
+            chunks.append(thinking)
+        if index == 0:
+            chunks.append(chunk("Checking now."))
+        call = chunk()
+        call.choices[0].delta = ChoiceDelta(
+            tool_calls=[
+                ChoiceDeltaToolCall(
+                    index=0,
+                    id=f"call-{index}",
+                    type="function",
+                    function=ChoiceDeltaToolCallFunction(name="lookup", arguments="{}"),
+                )
+            ]
+        )
+        call.choices[0].finish_reason = "tool_calls"
+        return _ClosableChatStream([*chunks, call])
+
+    @tool
+    def lookup() -> str:
+        return "ok"
+
+    monkeypatch.setattr("litellm.acompletion", complete)
+    agent = Agent(
+        name="test", model=LitellmModel(model="anthropic/claude-sonnet-5-6"), tools=[lookup]
+    )
+    run = Runner.run_streamed(
+        agent, "Check twice", run_config=RunConfig(tracing_disabled=True), max_turns=3
+    )
+    async for _ in run.stream_events():
+        pass
+    assert run.final_output == ("" if silent_answer else "done")
+    if silent_answer:
+        assert run.to_input_list()[-1]["type"] == "reasoning"
+    assert requests[1][-2].get("thinking_blocks") == blocks[0]
+    assert [msg.get("thinking_blocks") for msg in requests[2] if msg.get("tool_calls")] == blocks
+    assert [msg["tool_call_id"] for msg in requests[2] if msg["role"] == "tool"] == [
+        "call-0",
+        "call-1",
+    ]
+
+    # Continue from the completed answer without an intervening user message.
+    follow_up = Runner.run_streamed(
+        agent, run.to_input_list(), run_config=RunConfig(tracing_disabled=True), max_turns=2
+    )
+    async for _ in follow_up.stream_events():
+        pass
+    assert follow_up.final_output == "done"
+    assert all("thinking_blocks" not in msg for msg in requests[3])
+    assert [msg.get("thinking_blocks") for msg in requests[4] if msg.get("tool_calls")] == [
+        None,
+        None,
+        next_blocks if follow_up_thinks else None,
+    ]
 
 
 @pytest.mark.allow_call_model_methods

@@ -23,7 +23,7 @@ from .._tool_identity import get_mapping_or_attr, get_tool_trace_name_for_tool
 from ..agent import Agent
 from ..exceptions import ModelBehaviorError
 from ..items import ItemHelpers, RunItem, ToolApprovalItem, ToolCallOutputItem
-from ..logger import logger
+from ..logger import log_model_and_tool_action_error, logger
 from ..run_config import RunConfig
 from ..run_context import RunContextWrapper
 from ..tool import (
@@ -52,7 +52,6 @@ from .tool_execution import (
     extract_apply_patch_call_id,
     format_shell_error,
     get_trace_tool_error,
-    log_tool_action_error,
     normalize_apply_patch_result,
     normalize_max_output_length,
     normalize_shell_output,
@@ -164,7 +163,7 @@ class ComputerAction:
                             },
                         )
                     )
-                log_tool_action_error("Failed to execute computer action", exc)
+                log_model_and_tool_action_error(logger, "Failed to execute computer action", exc)
                 raise
 
             image_url = f"data:image/png;base64,{output}" if output else ""
@@ -632,7 +631,7 @@ class ShellAction:
                     if requested_max_output_length is not None:
                         max_output_length = requested_max_output_length
                         output_text = output_text[:max_output_length]
-                    log_tool_action_error("Shell executor failed", exc)
+                    log_model_and_tool_action_error(logger, "Shell executor failed", exc)
 
                 raw_entries: list[dict[str, Any]] | None = None
                 if shell_output_payload is not None:
@@ -828,7 +827,7 @@ class CustomToolAction:
                                 },
                             )
                         )
-                    log_tool_action_error("Custom tool failed", exc)
+                    log_model_and_tool_action_error(logger, "Custom tool failed", exc)
 
             raw_item = cls._raw_tool_output_item(
                 call_id,
@@ -1078,7 +1077,7 @@ class ApplyPatchAction:
                                 },
                             )
                         )
-                    log_tool_action_error("Apply patch editor failed", exc)
+                    log_model_and_tool_action_error(logger, "Apply patch editor failed", exc)
 
             raw_item: dict[str, Any] = {
                 "type": "apply_patch_call_output",
