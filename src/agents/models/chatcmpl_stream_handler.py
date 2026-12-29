@@ -60,7 +60,7 @@ from ..usage import (
     _response_usage_to_usage,
 )
 from .chatcmpl_helpers import ChatCmplHelpers
-from .fake_id import FAKE_RESPONSES_ID
+from .fake_id import FAKE_RESPONSES_ID, normalize_response_id
 from .reasoning_content_replay import _CHAT_COMPLETIONS_REASONING_FIELD_KEY
 
 
@@ -727,8 +727,10 @@ class ChatCmplStreamHandler:
             elif hasattr(chunk, "model") and chunk.model:
                 state.provider_data["model"] = chunk.model
 
-            if hasattr(chunk, "id") and chunk.id:
-                state.provider_data["response_id"] = chunk.id
+            # Some adapters generate a fresh ID per chunk. All items in this completion
+            # must share a response ID when replayed alongside other assistant turns.
+            if response_id := normalize_response_id(getattr(chunk, "id", None)):
+                state.provider_data.setdefault("response_id", response_id)
 
             delta = choice.delta
             choice_logprobs = choice.logprobs
