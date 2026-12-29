@@ -1,5 +1,6 @@
 """Agent graph identities and durable RunState ownership across save and restore."""
 
+import asyncio
 import json
 import threading
 from collections.abc import Mapping
@@ -298,6 +299,192 @@ class TestRunState:
             assert not selected_model.calls
         assert not other_model.calls
         assert selections == ["route"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "decision", ["unchanged", "reject", "reaffirm", "parent-policy", "fresh-run", "resume"]
+    )
+    async def test_parent_decision_during_nested_restore(self, decision: str) -> None:
+        calls: list[str] = []
+
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            calls.append("confirmed")
+            return "confirmed"
+
+        child = Agent(
+            name="Child",
+            tools=[confirm],
+            model=ScriptedModel([[get_function_tool_call("confirm", "{}", call_id="child")]]),
+        )
+        route = handoff(child)
+        route.target_agents = [child]
+        desk = Agent(
+            name="Desk",
+            handoffs=[route],
+            model=ScriptedModel([[get_handoff_tool_call(child, call_id="route")]]),
+        )
+        discovering = asyncio.Event()
+        release = asyncio.Event()
+        restoring = False
+
+        async def enabled(ctx: RunContextWrapper[Any], _agent: Any) -> bool:
+            if restoring and ctx is wrapper:
+                # Finish restoration after the new run claims the wrapper, before its first call.
+                release.set()
+                await restore
+            elif restoring:
+                discovering.set()
+                await release.wait()
+            return True
+
+        parent = Agent(
+            name="Parent",
+            tools=[confirm, desk.as_tool("ask", "Ask desk.", is_enabled=enabled)],
+            mcp_config={"tool_needs_approval": True} if decision == "parent-policy" else {},
+            model=ScriptedModel(
+                [
+                    [
+                        get_function_tool_call("confirm", "{}", call_id="parent"),
+                        get_function_tool_call("ask", '{"input":"go"}', call_id="ask"),
+                    ]
+                ]
+            ),
+        )
+        state = (await Runner.run(parent, "Confirm.", context={})).to_state()
+        questions = {item.call_id: item for item in state.get_interruptions()}
+        assert set(questions) == {"parent", "child"}
+        question = questions["parent"]
+        wrapper: RunContextWrapper[Any] = RunContextWrapper(context={})
+        if decision == "resume":
+            state.reject(question)
+            pending = await RunState.from_string(
+                parent, state.to_string(), context_override=wrapper
+            )
+            state.approve(questions["child"])
+        else:
+            state.approve(question, always_approve=decision == "fresh-run")
+            if decision in ("reject", "parent-policy"):
+                wrapper.approve_tool(question)
+            elif decision != "fresh-run":
+                wrapper.reject_tool(question, rejection_message="denied")
+        saved = state.to_string()
+
+        restoring = True
+        restore = asyncio.create_task(
+            RunState.from_string(
+                parent,
+                saved,
+                context_override=wrapper,
+                context_deserializer=(
+                    (lambda _: wrapper) if decision in ("reaffirm", "parent-policy") else None
+                ),
+            )
+        )
+        try:
+            await asyncio.wait_for(discovering.wait(), timeout=5)
+            if decision == "resume":
+                child.model = ScriptedModel([[get_text_message("child done")]])
+                parent.model = ScriptedModel([[get_text_message("done")]])
+                pending.reject(next(q for q in pending.get_interruptions() if q.call_id == "child"))
+                resumed = await asyncio.wait_for(Runner.run(parent, pending), timeout=5)
+                assert restore.done()
+                assert resumed.final_output == "done"
+                assert calls == []
+                return
+            if decision == "fresh-run":
+                parent.model = ScriptedModel(
+                    [
+                        [get_function_tool_call("confirm", "{}", call_id="fresh")],
+                        [get_text_message("done")],
+                    ]
+                )
+                fresh = await asyncio.wait_for(
+                    Runner.run(parent, "Fresh.", context=wrapper), timeout=5
+                )
+                assert restore.done()
+                assert calls == []
+                assert [item.call_id for item in fresh.interruptions] == ["fresh"]
+                return
+            if decision != "unchanged":
+                wrapper.reject_tool(question, rejection_message="denied")
+        finally:
+            release.set()
+            restored = await restore
+
+        assert wrapper.get_approval_status("confirm", "parent", current_invocation=question) is (
+            decision == "unchanged"
+        )
+        if decision == "unchanged":
+            assert restored._context is wrapper
+        else:
+            assert restored._context is not wrapper
+            assert wrapper.get_rejection_message("confirm", "parent") == "denied"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reject_during_discovery", [False, True])
+    async def test_failed_child_cannot_reset_shared_wrapper_before_sibling_restore(
+        self, reject_during_discovery: bool
+    ) -> None:
+        wrapper: RunContextWrapper[Any] = RunContextWrapper(context={})
+        restoring = False
+
+        async def enabled(_ctx: RunContextWrapper[Any], agent: Agent[Any]) -> bool:
+            if restoring and agent.name == "First":
+                if reject_during_discovery:
+                    wrapper.reject_tool(first, rejection_message="denied")
+                raise RuntimeError("Discovery failed.")
+            return True
+
+        @tool(needs_approval=True, is_enabled=enabled)
+        def confirm() -> str:
+            return "confirmed"
+
+        def child(name: str) -> Agent[Any]:
+            return Agent(
+                name=name,
+                tools=[confirm],
+                model=ScriptedModel([[get_function_tool_call("confirm", "{}", call_id=name)]]),
+            )
+
+        route = handoff(Agent(name="Support"))
+        route.target_agents = [Agent(name="Backup")]
+        parent = Agent(
+            name="Parent",
+            handoffs=[route],
+            tools=[
+                child("First").as_tool("one", "Ask first."),
+                child("Second").as_tool("two", "Ask second."),
+            ],
+            model=ScriptedModel(
+                [
+                    [
+                        get_function_tool_call(name, '{"input":"go"}', call_id=name)
+                        for name in ("one", "two")
+                    ]
+                ]
+            ),
+        )
+        state = (await Runner.run(parent, "Confirm.", context={})).to_state()
+        first, second = state.get_interruptions()
+        assert first.call_id == "First"
+        state.approve(second)
+        saved = state.to_string()
+
+        restoring = True
+        restored = await RunState.from_string(
+            parent, saved, context_override={}, context_deserializer=lambda _: wrapper
+        )
+        # The surviving child keeps its own approval even when it cannot claim the wrapper.
+        actions = restored.to_json()["last_processed_response"]["functions"]
+        survivor = next(action for action in actions if action["tool_call"]["call_id"] == "two")
+        (approval,) = survivor["agent_run_state"]["context"]["function_tool_approvals"]
+        assert approval["decision"]["approved"] == ["Second"]
+        if reject_during_discovery:
+            assert wrapper.get_rejection_message("confirm", "First") == "denied"
+        assert wrapper.get_approval_status("confirm", "Second", current_invocation=second) is (
+            None if reject_during_discovery else True
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("tied", [True, False])

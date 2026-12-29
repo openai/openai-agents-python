@@ -118,7 +118,14 @@ def _checkpoint_for_parent(result: Any, *, detach: bool) -> RunState | None:
     return state
 
 
-_AGENT_TOOL_STATE_SCOPE_ATTR = "_agent_tool_state_scope_id"
+@dataclass(frozen=True, eq=False)
+class _AgentToolStateScope:
+    """Each assignment has its own identity, even when a resume reuses the cache key."""
+
+    scope_id: str | None
+
+
+_AGENT_TOOL_STATE_SCOPE_ATTR = "_agent_tool_state_scope"
 
 # Ephemeral maps linking tool call objects to nested agent results within the same run.
 # Store by object identity, and index by a stable signature to avoid call ID collisions.
@@ -136,24 +143,23 @@ _agent_tool_run_result_signature_by_obj: dict[
 _agent_tool_call_refs_by_obj: dict[int, weakref.ReferenceType[ResponseFunctionToolCall]] = {}
 
 
+def _get_agent_tool_state_scope_claim(context: Any) -> _AgentToolStateScope | None:
+    claim = getattr(context, _AGENT_TOOL_STATE_SCOPE_ATTR, None)
+    return claim if isinstance(claim, _AgentToolStateScope) else None
+
+
 def get_agent_tool_state_scope(context: Any) -> str | None:
     """Read the private agent-tool cache scope id from a context wrapper."""
-    scope_id = getattr(context, _AGENT_TOOL_STATE_SCOPE_ATTR, None)
-    return scope_id if isinstance(scope_id, str) else None
+    claim = _get_agent_tool_state_scope_claim(context)
+    return claim.scope_id if claim is not None else None
 
 
 def set_agent_tool_state_scope(context: Any, scope_id: str | None) -> None:
     """Attach or clear the private agent-tool cache scope id on a context wrapper."""
     if context is None:
         return
-    if scope_id is None:
-        try:
-            delattr(context, _AGENT_TOOL_STATE_SCOPE_ATTR)
-        except Exception:
-            return
-        return
     try:
-        setattr(context, _AGENT_TOOL_STATE_SCOPE_ATTR, scope_id)
+        setattr(context, _AGENT_TOOL_STATE_SCOPE_ATTR, _AgentToolStateScope(scope_id))
     except Exception:
         return
 
