@@ -227,9 +227,12 @@ async def test_chained_runs_replay_reasoning_on_the_correct_assistant(
     ) as client:
         model = OpenAIChatCompletionsModel("deepseek-v4-pro", client)
         first = await Runner.run(Agent(name="first", model=model), "Check the value")
-        await Runner.run(Agent(name="second", model=model, tools=[lookup]), first.to_input_list())
+        second = Agent(name="second", model=model, tools=[lookup])
+        result = await Runner.run(second, first.to_input_list())
+        saved = json.loads(json.dumps(result.to_input_list()))
+        await Runner.run(second, [*saved, {"role": "user", "content": "Next"}])
 
-    assert requests[2] == [
+    expected = [
         {"role": "user", "content": "Check the value"},
         {"role": "assistant", "content": "Previous answer", "reasoning_content": "First"},
         {
@@ -239,6 +242,12 @@ async def test_chained_runs_replay_reasoning_on_the_correct_assistant(
             "tool_calls": [call],
         },
         {"role": "tool", "tool_call_id": "call_1", "content": "42"},
+    ]
+    assert requests[2] == expected
+    assert requests[3] == [
+        *expected,
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": "Next"},
     ]
 
 

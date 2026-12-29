@@ -59,7 +59,7 @@ from ..usage import (
     _mark_request_completed_without_usage,
     _response_usage_to_usage,
 )
-from .chatcmpl_helpers import ChatCmplHelpers
+from .chatcmpl_helpers import ChatCmplHelpers, _mark_leading_tool_calls
 from .fake_id import FAKE_RESPONSES_ID, normalize_response_id
 from .reasoning_content_replay import _CHAT_COMPLETIONS_REASONING_FIELD_KEY
 
@@ -1373,6 +1373,7 @@ class ChatCmplStreamHandler:
             )
 
         outputs.extend(output_layout.function_calls_after_message(state))
+        _mark_leading_tool_calls(outputs)
 
         final_response = response.model_copy()
         final_response.model = state.reported_model or response.model

@@ -7,6 +7,7 @@ from typing import Any
 from openai import AsyncOpenAI
 from openai.types.chat.chat_completion_token_logprob import ChatCompletionTokenLogprob
 from openai.types.completion_usage import CompletionUsage
+from openai.types.responses import ResponseFunctionToolCall, ResponseOutputItem
 from openai.types.responses.response_output_text import (
     Annotation as ResponseOutputTextAnnotation,
     AnnotationURLCitation,
@@ -30,6 +31,21 @@ def _mapping_or_attr(source: Any, name: str) -> Any:
     if isinstance(source, Mapping):
         return source.get(name)
     return getattr(source, name, None)
+
+
+# Older streams stored per-chunk IDs, so differing IDs alone cannot identify a new response.
+_CHAT_COMPLETIONS_BEFORE_MESSAGE = "chat_completions_before_message"
+
+
+def _mark_leading_tool_calls(items: list[ResponseOutputItem]) -> None:
+    """Record which calls precede assistant text or refusal in the completed replay order."""
+    for item in items:
+        if item.type == "message":
+            break
+        if isinstance(item, ResponseFunctionToolCall):
+            metadata = dict(getattr(item, "provider_data", None) or {})
+            metadata[_CHAT_COMPLETIONS_BEFORE_MESSAGE] = True
+            item.provider_data = metadata  # type: ignore[attr-defined]
 
 
 _USER_AGENT = f"Agents/Python {__version__}"
