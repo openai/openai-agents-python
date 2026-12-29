@@ -4388,20 +4388,19 @@ def _resolve_agent_from_data(
     elif isinstance(agent_data, str):
         agent_name = agent_data
 
-    if isinstance(agent_identity, str) and agent_identity_map is not None:
-        resolved = agent_identity_map.get(agent_identity)
-        if resolved is not None:
+    key = agent_identity if isinstance(agent_identity, str) else agent_name
+    if agent_identity_map is not None and isinstance(key, str):
+        resolved = agent_identity_map.get(key)
+        # A literal name and a generated key can trade places when declarations change.
+        if resolved is not None and (agent_name is None or resolved.name == agent_name):
             return resolved
-        raise validation_error_factory(
-            "Run state references an agent identity that is not present in the restored graph",
-            UserError,
-        )
+        if resolved is not None or isinstance(agent_identity, str):
+            raise validation_error_factory(
+                "Run state references an agent identity that is not present in the restored graph",
+                UserError,
+            )
 
     if agent_name:
-        if agent_identity_map is not None:
-            resolved = agent_identity_map.get(agent_name)
-            if resolved is not None:
-                return resolved
         resolved = agent_map.get(agent_name)
         return resolved if resolved is not None else fallback_agent
     return fallback_agent

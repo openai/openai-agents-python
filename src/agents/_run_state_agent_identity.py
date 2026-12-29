@@ -618,8 +618,10 @@ def _has_ambiguous_agent_owners(initial_agent: Agent[Any]) -> bool:
 def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]]:
     """Build a stable identity map that preserves duplicate agent names."""
     groups = _agent_identity_groups(initial_agent)
+    # A declared literal such as "worker#2" also reserves that key for fixed groups.
+    literal_names = {name for _, name in groups}
     agent_identity_map: dict[str, Agent[Any]] = {}
-    for (additional, name), group in groups.items():
+    for (_, name), group in groups.items():
         # Stable sorting preserves the original traversal order for ties. Unique names
         # need no signature, which may include non-copyable model state.
         if len(group) > 1:
@@ -631,7 +633,7 @@ def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]
         next_index = 2
         for agent in group:
             while candidate in agent_identity_map or (
-                candidate != name and (additional, candidate) in groups
+                candidate != name and candidate in literal_names
             ):
                 candidate = f"{name}#{next_index}"
                 next_index += 1

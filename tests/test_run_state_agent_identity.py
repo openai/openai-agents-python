@@ -322,6 +322,84 @@ class TestRunState:
         assert calls == ["active"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("destination", ["literal", "fixed", "previously-fixed"])
+    async def test_declared_literal_keeps_approval_separate_from_generated_suffix(
+        self, destination: str
+    ) -> None:
+        calls: list[str] = []
+
+        def worker(name: str) -> Agent[Any]:
+            @tool(needs_approval=True)
+            def confirm() -> str:
+                calls.append(name)
+                return "confirmed"
+
+            return Agent(
+                name=name,
+                tools=[confirm],
+                model=ScriptedModel(
+                    [
+                        [get_function_tool_call("confirm", "{}", call_id="confirm-1")],
+                        [get_text_message("done")],
+                    ]
+                ),
+            )
+
+        fixed = worker("worker")
+        literal = worker("worker#2")
+
+        async def choose(_ctx: RunContextWrapper[Any], _args: str) -> Agent[Any]:
+            return literal
+
+        route = Handoff(
+            tool_name="route",
+            tool_description="Route the request.",
+            input_json_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            on_invoke_handoff=choose,
+            agent_name="route",
+            target_agents=[] if destination == "previously-fixed" else [literal],
+        )
+        literal_owner = destination == "literal"
+        root = Agent(
+            name="worker",
+            handoffs=[handoff(fixed, tool_name_override="fixed"), route],
+            model=ScriptedModel(
+                [[get_function_tool_call("route" if literal_owner else "fixed", "{}")]]
+            ),
+        )
+        paused = await Runner.run(root, "Confirm.")
+        state = paused.to_state()
+        state.approve(paused.interruptions[0])
+        saved = state.to_json()
+
+        if destination == "previously-fixed":
+            # The old generated key now names a different agent. Never transfer the approval.
+            assert saved["current_agent"] == {"name": "worker", "identity": "worker#2"}
+            route.target_agents = [literal]
+            with pytest.raises(UserError, match="agent identity"):
+                await RunState.from_json(root, saved)
+            return
+
+        # Earlier writers reserved every literal name before allocating numbered identities.
+        owner = literal if literal_owner else fixed
+        reference = (
+            {"name": "worker#2"} if literal_owner else {"name": "worker", "identity": "worker#3"}
+        )
+        assert saved["current_agent"] == reference
+        assert saved["current_step"]["data"]["interruptions"][0]["agent"] == reference
+        assert saved["context"]["function_tool_approvals"][0]["agent"] == reference
+        restored = await RunState.from_json(root, saved)
+        assert restored.get_interruptions()[0].agent is owner
+        assert (await Runner.run(root, restored)).final_output == "done"
+        assert calls == [owner.name]
+
+        if literal_owner:
+            # Removing the literal must not turn its bare name into a generated key.
+            route.target_agents = []
+            with pytest.raises(UserError, match="agent identity"):
+                await RunState.from_json(root, saved)
+
+    @pytest.mark.asyncio
     async def test_declarations_preserve_existing_agent_tool_identities(self) -> None:
         existing = Agent(name="Worker", instructions="Z")
         extra = Agent(name="Worker", instructions="A")
