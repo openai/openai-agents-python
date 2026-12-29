@@ -32,6 +32,7 @@ class _WorkspaceRollback:
         self.identity = identity
         self.staged: dict[int, dict[str, tuple[int, int | None]]] = {}
         self._pins: dict[int, int] = {}
+        self._retry_mtimes: dict[int, int] = {}
         self._lock = threading.Lock()
         self.close = weakref.finalize(self, self._release, self._pins)
         self.pin(root, identity)
@@ -61,11 +62,28 @@ class _WorkspaceRollback:
                     os.close(fd)
 
     def remove(self) -> None:
-        if self.identity.st_ino not in self._pins:
-            return
-        # Allow host aliases of the temporary base, never a symlink at the workspace itself.
-        with _FileOps().parent(self.root.parent.resolve() / self.root.name) as (parent_fd, name):
-            self._remove_directory(parent_fd, name, self.identity)
+        with self._lock:
+            if (
+                self.identity.st_ino not in self._pins
+                and self.identity.st_ino not in self._retry_mtimes
+            ):
+                return
+            try:
+                # Allow host aliases of the temporary base, never a symlink at the workspace itself.
+                root = self.root.parent.resolve() / self.root.name
+                with _FileOps().parent(root) as (parent_fd, name):
+                    self._remove_directory(parent_fd, name, self.identity)
+            except OSError:
+                # A caller can repair permissions without changing directory contents. Remember
+                # surviving directories through their original handles, even those now mode 000.
+                for inode, fd in self._pins.items():
+                    with suppress(OSError):
+                        directory = os.fstat(fd)
+                        if directory.st_nlink:
+                            self._retry_mtimes[inode] = directory.st_mtime_ns
+                raise
+            finally:
+                self.close()
 
     @staticmethod
     def _linux_mount_id(fd: int) -> bytes:
@@ -123,6 +141,9 @@ class _WorkspaceRollback:
             ):
                 return
 
+            retry = not self._pins
+            if retry and self._retry_mtimes.get(directory.st_ino) != directory.st_mtime_ns:
+                return
             staged = self.staged.get(directory.st_ino, {})
             mode = stat.S_IMODE(directory.st_mode)
             access = stat.S_IWUSR | stat.S_IXUSR
@@ -136,7 +157,7 @@ class _WorkspaceRollback:
             # Write permission affects this directory's entries. Search affects all descendants.
             search_added = search_added or (needs_access and not mode & stat.S_IXUSR)
             for child_name, child, recorded in self._children(
-                fd, staged, recorded_only=search_added
+                fd, staged, recorded_only=search_added or retry
             ):
                 if child.st_dev != directory.st_dev:
                     continue
@@ -156,15 +177,22 @@ class _WorkspaceRollback:
                             remove_self=can_remove,
                         )
                     elif can_remove:
-                        # Only permission-assisted removal requires an unchanged write timestamp.
-                        if needs_access or search_added:
+                        # After releasing the handles, only remove unchanged staged files.
+                        if needs_access or search_added or retry:
                             if staged[child_name][1] != child.st_mtime_ns:
                                 continue
                         os.unlink(child_name, dir_fd=fd)
             if remove_self and os.path.samestat(
                 directory, os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
             ):
-                os.rmdir(name, dir_fd=parent_fd)
+                try:
+                    os.rmdir(name, dir_fd=parent_fd)
+                except OSError:
+                    if retry:
+                        # A partial retry can itself change the directory's mtime.
+                        self._retry_mtimes[directory.st_ino] = os.fstat(fd).st_mtime_ns
+                    raise
+                self._retry_mtimes.pop(directory.st_ino, None)
                 restore_mode = None
         finally:
             if restore_mode is not None:

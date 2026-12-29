@@ -900,6 +900,44 @@ async def test_runner_removes_populated_local_dir_after_failed_start(
         assert list(tmp_path.iterdir()) == [local_dir_source]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory read permissions")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["repaired", "replaced", "partial"])
+async def test_failed_start_retries_delete_after_permission_repair(
+    tmp_path: Path, local_dir_source: Path, change: str
+) -> None:
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    manifest = _failing_local_dir_manifest(0)
+    if change == "partial":
+        manifest.entries = {
+            "other": LocalDir(src=Path("source"), permissions=Permissions.from_mode(0)),
+            **manifest.entries,
+        }
+    session = await client.create(manifest=manifest)
+    root = Path(session.state.manifest.root)
+    locked = root / "locked"
+    with pytest.raises(LocalDirReadError):
+        await session.start()
+    await session.shutdown()
+    await client.delete(session)
+    assert stat.S_IMODE(locked.stat().st_mode) == 0
+    locked.chmod(0o755)
+    assert (locked / "note").read_bytes() == b"private"
+    if change == "replaced":
+        locked.rename(tmp_path / "original")
+        locked.mkdir()
+        (locked / "note").write_bytes(b"replacement")
+    await client.delete(session)
+    if change == "replaced":
+        assert (locked / "note").read_bytes() == b"replacement"
+        return
+    if change == "partial":
+        assert not locked.exists()
+        (root / "other").chmod(0o755)
+        await client.delete(session)
+    assert not root.exists()
+
+
 @pytest.mark.asyncio
 async def test_failed_start_preserves_same_inode_bind_mount(
     local_dir_source: Path, monkeypatch: pytest.MonkeyPatch
