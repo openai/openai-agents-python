@@ -61,7 +61,7 @@ from ..tool import (
     ensure_tool_choice_supports_backend,
 )
 from .chatcmpl_helpers import ChatCmplHelpers
-from .fake_id import FAKE_RESPONSES_ID
+from .fake_id import FAKE_RESPONSES_ID, normalize_response_id
 from .reasoning_content_replay import (
     _CHAT_COMPLETIONS_REASONING_FIELD_KEY,
     ReasoningContentReplayContext,
@@ -626,6 +626,8 @@ class Converter:
 
         result: list[ChatCompletionMessageParam] = []
         current_assistant_msg: ChatCompletionAssistantMessageParam | None = None
+        current_assistant_response_id: str | None = None
+        reasoning_after_text: ResponseReasoningItemParam | None = None
         file_search_ids_by_message: dict[int, list[str]] = {}
         pending_thinking_blocks: list[dict[str, Any]] | None = None
         pending_thinking_blocks_are_native = False
@@ -634,29 +636,56 @@ class Converter:
         normalized_base_url = base_url.rstrip("/") if base_url is not None else None
 
         def clear_pending_reasoning_state() -> None:
-            nonlocal pending_reasoning, pending_reasoning_content
+            nonlocal pending_reasoning, pending_reasoning_content, reasoning_after_text
             nonlocal pending_thinking_blocks, pending_thinking_blocks_are_native
+            reasoning_after_text = None
             pending_reasoning = None
             pending_reasoning_content = None
             pending_thinking_blocks = None
             pending_thinking_blocks_are_native = False
 
         def flush_assistant_message(*, clear_pending_reasoning: bool = True) -> None:
-            nonlocal current_assistant_msg, pending_reasoning, pending_reasoning_content
+            nonlocal current_assistant_msg, current_assistant_response_id
             if current_assistant_msg is not None:
                 # The API doesn't support empty arrays for tool_calls
                 if not current_assistant_msg.get("tool_calls"):
                     del current_assistant_msg["tool_calls"]
-                    # prevents stale reasoning_content from contaminating later turns
-                    pending_reasoning_content = None
-                    pending_reasoning = None
                 result.append(current_assistant_msg)
                 current_assistant_msg = None
+                current_assistant_response_id = None
             if clear_pending_reasoning:
-                # Thinking blocks belong to the assistant turn that produced them, so a
-                # reasoning item that is not directly followed by that turn's assistant
-                # message must not leak its signed blocks into a later one.
+                # Unconsumed reasoning and signed thinking blocks must not cross turn boundaries.
                 clear_pending_reasoning_state()
+
+        def response_id(item: Mapping[str, Any]) -> str | None:
+            metadata = item.get("provider_data")
+            return (
+                normalize_response_id(metadata.get("response_id"))
+                if isinstance(metadata, dict)
+                else None
+            )
+
+        def resolve_reasoning_after_text(recipient_id: str | None) -> None:
+            nonlocal reasoning_after_text
+            if reasoning_after_text is None:
+                return
+
+            # Reasoning may follow its own text or start a new response. Wait for the
+            # next message or call so an intermediate reasoning item cannot erase the text's ID.
+            reasoning_id = response_id(reasoning_after_text)
+            reasoning_after_text = None
+            if reasoning_id and recipient_id and reasoning_id != recipient_id:
+                # A reasoning-only response ended before this recipient.
+                flush_assistant_message()
+                return
+
+            next_id = reasoning_id or recipient_id
+            if (
+                next_id
+                and current_assistant_response_id
+                and next_id != current_assistant_response_id
+            ):
+                flush_assistant_message(clear_pending_reasoning=False)
 
         def apply_pending_thinking_blocks(
             assistant_msg: ChatCompletionAssistantMessageParam,
@@ -699,8 +728,11 @@ class Converter:
                 assistant_msg["reasoning"] = pending_reasoning  # type: ignore[typeddict-unknown-key]
                 pending_reasoning = None
 
-        def ensure_assistant_message() -> ChatCompletionAssistantMessageParam:
+        def ensure_assistant_message(
+            call: Mapping[str, Any],
+        ) -> ChatCompletionAssistantMessageParam:
             nonlocal current_assistant_msg, pending_thinking_blocks
+            resolve_reasoning_after_text(response_id(call))
             if current_assistant_msg is None:
                 current_assistant_msg = ChatCompletionAssistantMessageParam(role="assistant")
                 current_assistant_msg["content"] = None
@@ -829,6 +861,8 @@ class Converter:
                     apply_pending_thinking_blocks(merged_asst)
                     apply_pending_reasoning_content(merged_asst)
                 else:
+                    message_response_id = response_id(resp_msg)
+                    resolve_reasoning_after_text(message_response_id)
                     # A reasoning item can be followed by an assistant message and then
                     # tool calls in the same turn, so preserve pending reasoning state
                     # across this flush.
@@ -845,10 +879,11 @@ class Converter:
                     new_asst["tool_calls"] = []
                     apply_pending_reasoning_content(new_asst)
                     current_assistant_msg = new_asst
+                    current_assistant_response_id = message_response_id
 
             # 4) function/file-search calls => attach to assistant
             elif file_search := cls.maybe_file_search_call(item):
-                asst = ensure_assistant_message()
+                asst = ensure_assistant_message(file_search)
                 tool_calls = list(asst.get("tool_calls", []))
                 new_tool_call = ChatCompletionMessageFunctionToolCallParam(
                     id=file_search["id"],
@@ -869,7 +904,7 @@ class Converter:
                 file_search_ids_by_message.setdefault(len(result), []).append(file_search["id"])
 
             elif func_call := cls.maybe_function_tool_call(item):
-                asst = ensure_assistant_message()
+                asst = ensure_assistant_message(func_call)
 
                 tool_calls = list(asst.get("tool_calls", []))
                 arguments = func_call["arguments"] if func_call["arguments"] else "{}"
@@ -951,6 +986,12 @@ class Converter:
             # 7) reasoning message => extract thinking blocks if present
             elif reasoning_item := cls.maybe_reasoning_message(item):
                 clear_pending_reasoning_state()
+                # Only disambiguate adjacent assistant responses. Older isolated streams
+                # could record a different ID for every chunk of one response.
+                if current_assistant_msg is not None and not current_assistant_msg.get(
+                    "tool_calls"
+                ):
+                    reasoning_after_text = reasoning_item
                 # Reconstruct thinking blocks from content (text) and encrypted_content (signature)
                 content_items = reasoning_item.get("content")
                 if content_items is None:

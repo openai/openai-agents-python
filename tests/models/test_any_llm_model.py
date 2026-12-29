@@ -1074,6 +1074,35 @@ async def test_any_llm_chat_path_preserves_plaintext_reasoning_for_replay(monkey
 
 
 @pytest.mark.allow_call_model_methods
+async def test_ollama_replays_tool_only_assistant_with_string_content(monkeypatch) -> None:
+    provider = FakeAnyLLMProvider(supports_responses=False, chat_response=_chat_completion("Prior"))
+    module, _ = _import_any_llm_module(monkeypatch, provider)
+    model = module.AnyLLMModel(model="ollama/qwen3")
+    first = await Runner.run(Agent(name="first", model=model), "Check the weather")
+
+    call = _chat_completion_with_tool_call(thought_signature="")
+    call.choices[0].message = call.choices[0].message.model_copy(
+        update={"content": "", "reasoning": {"content": "Check Paris"}}
+    )
+    provider.chat_response = call
+
+    def get_weather(city: str) -> str:
+        provider.chat_response = _chat_completion("Done")
+        return f"Sunny in {city}"
+
+    agent = Agent(name="second", model=model, tools=[function_tool(get_weather)])
+    await Runner.run(agent, first.to_input_list())
+
+    # AnyLLM's Ollama adapter appends serialized calls to the assistant's string content.
+    _, prior, assistant, result = provider.chat_calls[2]["messages"]
+    assert prior == {"role": "assistant", "content": "Prior"}
+    assert assistant["content"] == ""
+    assert assistant["reasoning"] == "Check Paris"
+    assert assistant["tool_calls"][0]["id"] == "call_123"
+    assert result == {"role": "tool", "tool_call_id": "call_123", "content": "Sunny in Paris"}
+
+
+@pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
 async def test_any_llm_chat_path_preserves_gemini_tool_call_metadata(monkeypatch) -> None:
     provider = FakeAnyLLMProvider(

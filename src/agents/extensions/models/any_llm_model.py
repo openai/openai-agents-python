@@ -911,6 +911,16 @@ class AnyLLMModel(Model):
         if any(name in self.model.lower() for name in ["anthropic", "claude", "gemini"]):
             converted_messages = self._fix_tool_message_ordering(converted_messages)
 
+        if self._provider_name.strip().lower() == "ollama":
+            # AnyLLM's Ollama adapter concatenates the content with serialized tool calls.
+            for message in converted_messages:
+                if (
+                    message["role"] == "assistant"
+                    and message.get("tool_calls")
+                    and message.get("content") is None
+                ):
+                    message["content"] = ""
+
         if system_instructions:
             converted_messages.insert(0, {"content": system_instructions, "role": "system"})
         converted_messages = _to_dump_compatible(converted_messages)
