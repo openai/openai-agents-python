@@ -24,6 +24,7 @@ from agents._run_state_agent_identity import (
     _build_agent_map,
     _capability_identity_signature,
 )
+from agents.extensions.handoff_filters import remove_all_tools
 from agents.guardrail import GuardrailFunctionOutput, OutputGuardrail, OutputGuardrailResult
 from agents.items import HandoffOutputItem, ToolCallItem
 from agents.sandbox import Manifest
@@ -123,6 +124,70 @@ class TestRunState:
         assert not resumed.interruptions
         billing_model.assert_complete()
         assert events == (["routed", "acknowledged"] if approve else ["routed"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("distinct", [False, True], ids=["tied", "distinct"])
+    async def test_completed_custom_handoff_on_reordered_targets(self, distinct: bool) -> None:
+        selections: list[str] = []
+
+        def graph(reverse: bool) -> tuple[Agent[Any], Agent[Any], ScriptedModel, ScriptedModel]:
+            selected_model = ScriptedModel([[get_text_message("selected")]])
+            other_model = ScriptedModel([[get_text_message("other")]])
+            selected = Agent(
+                name="support", model=selected_model, instructions="Billing" if distinct else None
+            )
+            other = Agent(name="support", model=other_model)
+            # The unselected targets remain indistinguishable even in the successful case.
+            targets = [other, selected, Agent(name="support", model=ScriptedModel())]
+            if reverse:
+                targets[0], targets[1] = targets[1], targets[0]
+
+            async def choose(_ctx: RunContextWrapper[Any], _args: str) -> Agent[Any]:
+                selections.append("route")
+                return selected
+
+            route = Handoff(
+                tool_name="route",
+                tool_description="Route a ticket.",
+                input_json_schema={"type": "object", "properties": {}},
+                on_invoke_handoff=choose,
+                agent_name="router",
+                input_filter=remove_all_tools,
+                target_agents=targets,
+            )
+            source = Agent(
+                name="desk",
+                model=ScriptedModel([[get_function_tool_call("route", "{}", call_id="route-1")]]),
+                handoffs=[route],
+            )
+            return source, selected, selected_model, other_model
+
+        source, selected, first_model, _ = graph(False)
+        stream = Runner.run_streamed(source, "help")
+        async for event in stream.stream_events():
+            if event.type == "agent_updated_stream_event" and event.new_agent is selected:
+                stream.cancel(mode="after_turn")
+        assert stream.last_agent is selected
+        assert not first_model.calls
+        saved = stream.to_state().to_string()
+
+        rebuilt, destination, selected_model, other_model = graph(True)
+        if distinct:
+            state = await RunState.from_string(rebuilt, saved)
+            payload = state.to_json()
+            # This checkpoint uses only fields already supported by schema 1.25.
+            payload["$schemaVersion"] = "1.25"
+            restored = await RunState.from_json(rebuilt, payload)
+            result = await Runner.run(rebuilt, restored)
+            assert result.last_agent is destination
+            assert result.final_output == "selected"
+            assert len(selected_model.calls) == 1
+        else:
+            with pytest.raises(UserError, match="ambiguous handoff destination"):
+                await RunState.from_string(rebuilt, saved)
+            assert not selected_model.calls
+        assert not other_model.calls
+        assert selections == ["route"]
 
     @pytest.mark.asyncio
     async def test_unique_name_noncopyable_model_survives_pause_save_restore(self) -> None:

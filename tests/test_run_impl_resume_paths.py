@@ -2830,6 +2830,29 @@ async def test_resumed_handoff_session_append_is_recovered_before_next_model(
 
 
 @pytest.mark.asyncio
+async def test_ambiguous_handoff_after_session_append_failure() -> None:
+    def graph(reverse: bool) -> Agent[Any]:
+        first = handoff(Agent(name="support", model=ScriptedModel()), tool_name_override="first")
+        second = handoff(Agent(name="support", model=ScriptedModel()), tool_name_override="second")
+        return Agent(
+            name="desk",
+            model=ScriptedModel([[get_function_tool_call("first", "{}", call_id="first-1")]]),
+            handoffs=[second, first] if reverse else [first, second],
+        )
+
+    session = _FailSecondAddItemsSession()
+    stream = Runner.run_streamed(graph(False), "help", session=session)
+    with pytest.raises(RuntimeError) as error:
+        async for _ in stream.stream_events():
+            pass
+    assert error.value is session.error
+    saved = stream.to_state().to_json()
+    assert saved["current_agent"] == {"name": "support"}
+    with pytest.raises(UserError, match="ambiguous handoff destination"):
+        await RunState.from_json(graph(True), saved)
+
+
+@pytest.mark.asyncio
 async def test_fresh_streamed_handoff_preserves_agent_after_session_append_failure() -> None:
     """A fresh (non-resumed) streamed run's generic-loop handoff branch must publish the new
     agent and next-step state before the fallible session append, mirroring the fix already
