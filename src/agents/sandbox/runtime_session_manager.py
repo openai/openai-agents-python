@@ -13,7 +13,7 @@ from .._run_state_agent_identity import (
     _allocate_unique_agent_identity,
     _build_agent_identity_keys_by_id,
     _get_ambiguous_agent_ids,
-    _iter_agents_with_origin,
+    _iter_agent_graph,
 )
 from ..agent import Agent
 from ..exceptions import UserError, _raise_data_redacted_error
@@ -179,9 +179,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             ambiguous = _get_ambiguous_agent_ids(resume_identity_root, declared_only=True)
             if ambiguous and any(
                 id(agent) in ambiguous and isinstance(agent, SandboxAgent)
-                for agent, _ in _iter_agents_with_origin(
-                    resume_identity_root, include_agent_tools=False
-                )
+                for agent in _iter_agent_graph(resume_identity_root, include_agent_tools=False)
             ):
                 raise UserError(
                     "Cannot assign workspaces to indistinguishable declared handoff destinations. "

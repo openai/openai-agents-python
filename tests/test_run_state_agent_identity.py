@@ -57,6 +57,9 @@ class TestRunState:
             pytest.param(True, True, "unique", id="nested-approve"),
             pytest.param(True, False, "unique", id="nested-reject"),
             pytest.param(False, True, "distinct", id="same-name-distinct-instructions"),
+            pytest.param(False, True, "mixed", id="fixed-and-declared"),
+            pytest.param(False, True, "mixed-tied", id="ambiguous-fixed-and-declared"),
+            pytest.param(False, True, "aliases", id="both-declared-targets-also-fixed"),
             pytest.param(False, True, "tied", id="ambiguous"),
             pytest.param(False, True, "accepted", id="before-approval-classification"),
             pytest.param(True, True, "tied", id="nested-ambiguous"),
@@ -80,7 +83,7 @@ class TestRunState:
 
         support = Agent(
             name="support" if names == "unique" else "billing",
-            instructions="Support" if names == "distinct" else None,
+            instructions="Support" if names in ("distinct", "mixed") else None,
             tools=[acknowledge_support],
             model=ScriptedModel(),
         )
@@ -92,6 +95,8 @@ class TestRunState:
         )
         billing = Agent(name="billing", tools=[acknowledge], model=billing_model)
 
+        if names == "mixed":
+            billing.instructions = "Billing"
         if names == "hooks":
             support.hooks = AgentHooks()
             billing.hooks = AgentHooks()
@@ -115,11 +120,14 @@ class TestRunState:
         )
         desk = Agent(
             name="desk",
-            handoffs=[route],
+            handoffs=[support, route] if names in ("mixed", "mixed-tied") else [route],
             model=ScriptedModel(
                 [[get_function_tool_call("route", '{"billing":true}', call_id="route-1")]]
             ),
         )
+        if names == "aliases":
+            # A fixed path to each owner must not hide an ambiguous declaration.
+            desk.handoffs = [support, handoff(billing, tool_name_override="fixed_billing"), route]
         root = desk
         if nested:
             desk_tool = desk.as_tool(
@@ -130,7 +138,7 @@ class TestRunState:
             call = get_function_tool_call("ask_desk", '{"input":"ticket 42"}', call_id="desk-1")
             root = Agent(
                 name="manager",
-                # A fixed alias distinguishes the owners only in the outer graph.
+                # Only the outer graph also reaches support through a fixed handoff.
                 handoffs=[support] if names in ("tied", "hooks") else [],
                 tools=[desk_tool],
                 model=ScriptedModel([[call], [get_text_message("done")]]),
@@ -193,7 +201,7 @@ class TestRunState:
         route.target_agents = [billing, support]
         override = RunContextWrapper(context={})
         override.reject_tool(paused.interruptions[0], rejection_message="Keep prior denial")
-        if names == "tied":
+        if names in ("tied", "mixed-tied", "aliases"):
             with pytest.raises(UserError, match="indistinguishable declared handoff"):
                 await RunState.from_string(root, saved, context_override=override)
             assert override.get_rejection_message("acknowledge", "ticket-42") == "Keep prior denial"
@@ -211,6 +219,16 @@ class TestRunState:
             restored.approve(pending)
         else:
             restored.reject(pending)
+        if names == "mixed":
+            # Earlier checkpoints used the bare name for Billing even though Support was fixed.
+            reference = {"name": "billing"}
+            assert (
+                json.loads(saved)["current_step"]["data"]["interruptions"][0]["agent"] == reference
+            )
+            approved = restored.to_json()
+            assert approved["current_agent"] == reference
+            assert approved["context"]["function_tool_approvals"][0]["agent"] == reference
+            restored = await RunState.from_json(root, approved)
         resumed = await Runner.run(root, restored)
         assert resumed.final_output == "done"
         assert not resumed.interruptions
@@ -280,6 +298,106 @@ class TestRunState:
             assert not selected_model.calls
         assert not other_model.calls
         assert selections == ["route"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("tied", [True, False])
+    async def test_legacy_nested_approval_with_unique_leaf(
+        self, tied: bool, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        calls: list[str] = []
+
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            calls.append("leaf")
+            return "confirmed"
+
+        def caller(name: str) -> ScriptedModel:
+            return ScriptedModel(
+                [
+                    [get_function_tool_call(name, '{"input":"go"}', call_id=name)],
+                    [get_text_message("done")],
+                ]
+            )
+
+        leaf = Agent(
+            name="leaf",
+            tools=[confirm],
+            model=ScriptedModel(
+                [
+                    [get_function_tool_call("confirm", "{}", call_id="leaf-1")],
+                    [get_text_message("ok")],
+                ]
+            ),
+        )
+        leaf_tool = leaf.as_tool("ask_leaf", "Ask the leaf.")
+        first = Agent(name="worker", model=ScriptedModel(), tools=[leaf_tool])
+        second = Agent(
+            name="worker",
+            instructions=None if tied else "Second",
+            model=caller("ask_leaf"),
+            tools=[leaf_tool],
+        )
+
+        async def choose(_ctx: RunContextWrapper[Any], _args: str) -> Agent[Any]:
+            return second
+
+        route = Handoff(
+            tool_name="route",
+            tool_description="Choose a worker.",
+            input_json_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            on_invoke_handoff=choose,
+            agent_name="route",
+            target_agents=[first, second],
+        )
+        desk = Agent(
+            name="desk",
+            handoffs=[route],
+            model=ScriptedModel([[get_function_tool_call("route", "{}")]]),
+        )
+        desk_tool = desk.as_tool("ask_desk", "Ask the desk.")
+        root = Agent(name="manager", tools=[desk_tool], model=caller("ask_desk"))
+        paused = await Runner.run(root, "confirm", context={})
+        assert paused.interruptions[0].agent is leaf
+        with monkeypatch.context() as writer:
+            # Reproduce the earlier 1.26 writer, which did not check nested owners on save.
+            writer.setattr("agents.run_state._has_ambiguous_declared_owner", lambda *_: False)
+            saved = paused.to_state().to_string()
+        assert json.loads(saved)["$schemaVersion"] == "1.26"
+
+        wrapper: RunContextWrapper[Any] = RunContextWrapper(context={})
+        wrapper.reject_tool(paused.interruptions[0], rejection_message="prior denial")
+        if tied:
+            with pytest.raises(UserError, match="indistinguishable declared handoff"):
+                await RunState.from_string(root, saved, context_override=wrapper)
+            with pytest.raises(UserError, match="indistinguishable declared handoff"):
+                await RunState.from_string(root, saved, context_deserializer=lambda _: wrapper)
+            assert wrapper.get_rejection_message("confirm", "leaf-1") == "prior denial"
+            assert "Failed to deserialize nested agent" not in caplog.text
+            assert not calls
+            return
+
+        # A restore that finishes during discovery must keep the shared wrapper it claimed.
+        completed: list[RunState[Any, Any]] = []
+        restoring = False
+
+        async def enabled(_ctx: RunContextWrapper[Any], _agent: Any) -> bool:
+            nonlocal restoring
+            if not restoring:
+                restoring = True
+                completed.append(
+                    await RunState.from_string(root, saved, context_deserializer=lambda _: wrapper)
+                )
+            return True
+
+        desk_tool.is_enabled = enabled
+        earlier = await RunState.from_string(root, saved, context_override=wrapper)
+        (restored,) = completed
+        assert earlier._context is not wrapper
+        assert restored._context is wrapper
+        assert wrapper.get_rejection_message("confirm", "leaf-1") is None
+        restored.approve(restored.get_interruptions()[0])
+        assert (await Runner.run(root, restored)).final_output == "done"
+        assert calls == ["leaf"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("disabled", [True, False])
@@ -411,15 +529,15 @@ class TestRunState:
         )
         state = make_state(root, context=RunContextWrapper(context={}), original_input="ask")
         state._current_agent = existing
+        route.target_agents = [extra]
         before = state.to_string()
         route.target_agents = [existing, extra]
         assert (await RunState.from_string(root, before))._current_agent is existing
 
-        state._current_agent = extra
         saved = state.to_json()
         assert saved["current_agent"] == {"name": "Worker", "identity": "Worker#2"}
         route.target_agents = [extra, existing]
-        assert (await RunState.from_json(root, saved))._current_agent is extra
+        assert (await RunState.from_json(root, saved))._current_agent is existing
         route.target_agents = []
         with pytest.raises(UserError, match="agent identity"):
             await RunState.from_json(root, saved)

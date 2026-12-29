@@ -5701,9 +5701,9 @@ async def test_session_manager_uses_run_state_starting_agent_for_duplicate_resum
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize("routes", ["fixed", "declared", "mixed"])
 async def test_session_manager_restores_duplicate_name_sessions_when_only_sandbox_config_differs(
-    declared: bool,
+    routes: str,
 ) -> None:
     client = _FakeClient(_FakeSession(Manifest()))
 
@@ -5716,12 +5716,17 @@ async def test_session_manager_restores_duplicate_name_sessions_when_only_sandbo
             capabilities=[_RecordingCapability(instruction_text=capability_text)],
         )
 
+    def _root(first: Agent[Any], second: Agent[Any], *, reverse: bool) -> Agent[Any]:
+        targets = [second, first] if reverse else [first, second]
+        if routes == "fixed":
+            return Agent(name="triage", handoffs=[*targets])
+        route = _declared_worker_route(*targets)
+        # The old workspace keys put the declared first agent ahead of the fixed second agent.
+        return Agent(name="triage", handoffs=[second, route] if routes == "mixed" else [route])
+
     first = _make_agent(b"first", "First capability.")
     second = _make_agent(b"second", "Second capability.")
-    root: Agent[Any] = Agent(
-        name="triage",
-        handoffs=[_declared_worker_route(second, first)] if declared else [second, first],
-    )
+    root = _root(first, second, reverse=True)
     first.handoffs = [root]
     second.handoffs = [root]
 
@@ -5754,12 +5759,7 @@ async def test_session_manager_restores_duplicate_name_sessions_when_only_sandbo
 
     restored_first = _make_agent(b"first", "First capability.")
     restored_second = _make_agent(b"second", "Second capability.")
-    restored_root: Agent[Any] = Agent(
-        name="triage",
-        handoffs=[_declared_worker_route(restored_first, restored_second)]
-        if declared
-        else [restored_first, restored_second],
-    )
+    restored_root = _root(restored_first, restored_second, reverse=False)
     restored_first.handoffs = [restored_root]
     restored_second.handoffs = [restored_root]
 

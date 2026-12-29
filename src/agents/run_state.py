@@ -3807,6 +3807,7 @@ async def _restore_pending_nested_agent_tool_runs(
     scope_id: str | None = None,
     context_deserializer: ContextDeserializer | None = None,
     strict_context: bool = False,
+    context_updates: list[Callable[[], None]] | None = None,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
 ) -> None:
     """Rehydrate nested agent-as-tool run state into the ephemeral tool-call cache."""
@@ -3830,16 +3831,23 @@ async def _restore_pending_nested_agent_tool_runs(
         if not isinstance(nested_root_agent, Agent):
             nested_root_agent = current_agent
 
+        child_updates: list[Callable[[], None]] | None = [] if context_updates is not None else None
         try:
             nested_state = await _build_run_state_from_json(
                 initial_agent=nested_root_agent,
                 state_json=dict(nested_state_data),
                 context_deserializer=context_deserializer,
                 strict_context=strict_context,
+                context_updates=child_updates,
                 validation_error_factory=validation_error_factory,
             )
-        except Exception:
-            if strict_context or any(_protected_run_states(nested_state_data)):
+        except Exception as error:
+            # Losing a selected child would leave its forwarded approval on the parent.
+            if (
+                strict_context
+                or _known_run_state_error_message(error) == _AMBIGUOUS_DECLARED_APPROVAL
+                or any(_protected_run_states(nested_state_data))
+            ):
                 raise
             logger.warning(
                 "Failed to deserialize nested agent run state for tool call %s.",
@@ -3850,6 +3858,8 @@ async def _restore_pending_nested_agent_tool_runs(
         pending_result = _SerializedAgentToolRunResult(nested_state)
         if not pending_result.interruptions:
             continue
+        if context_updates is not None and child_updates:
+            context_updates.extend(child_updates)
 
         # Replace any stale cache entry with the same signature so resumed runs do not read
         # older pending interruptions after consuming this restored entry.
@@ -3867,6 +3877,7 @@ async def _deserialize_processed_response(
     scope_id: str | None = None,
     context_deserializer: ContextDeserializer | None = None,
     strict_context: bool = False,
+    context_updates: list[Callable[[], None]] | None = None,
     program_call_ids: Collection[str] = (),
     completed_program_call_ids: Collection[str] = (),
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
@@ -4211,6 +4222,7 @@ async def _deserialize_processed_response(
         current_agent=current_agent,
         function_actions=function_actions,
         scope_id=scope_id,
+        context_updates=context_updates,
         context_deserializer=context_deserializer,
         strict_context=strict_context,
         validation_error_factory=validation_error_factory,
@@ -5098,6 +5110,7 @@ async def _build_run_state_from_json(
     context_override: ContextOverride | None = None,
     context_deserializer: ContextDeserializer | None = None,
     strict_context: bool = False,
+    context_updates: list[Callable[[], None]] | None = None,
     validation_error_factory: RunStateValidationErrorFactory = _default_run_state_validation_error,
 ) -> RunState[Any, Agent[Any]]:
     """Shared helper to rebuild RunState from JSON payload.
@@ -5223,6 +5236,20 @@ async def _build_run_state_from_json(
             raise validation_error_factory(warning_message, UserError)
         logger.warning(warning_message)
 
+    # Only a nested restore with declared destinations can discover a tied owner later.
+    publish_contexts = (
+        context_updates is None
+        and (isinstance(context_override, RunContextWrapper) or context_deserializer is not None)
+        and any(_nested_run_states(state_json))
+        and any(
+            isinstance(route, Handoff) and route.target_agents
+            for agent in agent_identity_map.values()
+            for route in agent.handoffs
+        )
+    )
+    if publish_contexts:
+        context_updates = []
+    supplied: RunContextWrapper[Any] | None = None
     if isinstance(context_override, RunContextWrapper):
         if type(context_override) is not RunContextWrapper:
             raise validation_error_factory(
@@ -5230,7 +5257,7 @@ async def _build_run_state_from_json(
                 "provide the custom context value directly or wrap it in RunContextWrapper.",
                 UserError,
             )
-        context = context_override
+        supplied = context = context_override
     elif context_override is not None:
         context = RunContextWrapper(context=context_override)
     elif serialized_context is None:
@@ -5255,7 +5282,7 @@ async def _build_run_state_from_json(
                     "provide the custom context value directly or wrap it in RunContextWrapper.",
                     UserError,
                 )
-            context = rebuilt_context
+            supplied = context = rebuilt_context
         else:
             context = RunContextWrapper(context=rebuilt_context)
     elif isinstance(serialized_context, Mapping):
@@ -5265,15 +5292,38 @@ async def _build_run_state_from_json(
             "Serialized run state context must be a mapping. Please provide one.",
             UserError,
         )
-    if any(
-        not record.completed
-        and (record.mcp_request_id is not None or "mcp_approval_agents" in state_json)
-        for record in context._tool_invocations.values()
-    ):
+
+    def has_live_request(wrapper: RunContextWrapper[Any]) -> bool:
+        return any(
+            not record.completed
+            and (record.mcp_request_id is not None or "mcp_approval_agents" in state_json)
+            for record in wrapper._tool_invocations.values()
+        )
+
+    if has_live_request(context):
         # Restoring must not overwrite a live request on a shared wrapper.
         context = RunContextWrapper(
             context=context.context, turn_input=context.turn_input, tool_input=context.tool_input
         )
+    elif supplied is not None and context_updates is not None:
+        # Tool discovery needs restored decisions, but a later child can still refuse ownership.
+        # Rebuilding below replaces the SDK ledgers without copying application objects.
+        context = copy.copy(supplied)
+        original_invocations = supplied._tool_invocations
+
+        def publish(target: RunContextWrapper[Any] = supplied) -> None:
+            # A concurrent restore or another level sharing this wrapper may have claimed it.
+            if target._tool_invocations is not original_invocations or has_live_request(target):
+                return
+            context._share_tool_state_with(target)
+            target.context = context.context
+            target.turn_input = context.turn_input
+            target.usage = context.usage
+            target.tool_input = context.tool_input
+            set_agent_tool_state_scope(target, state._agent_tool_state_scope_id)
+            state._context = target
+
+        context_updates.append(publish)
     context.usage = usage
     context._restored_unbound_approval_call_ids = set()
     context._allow_legacy_approval_binding_reconstruction = (schema_major, schema_minor) < (1, 15)
@@ -5421,6 +5471,7 @@ async def _build_run_state_from_json(
             agent_map,
             agent_identity_map=agent_identity_map,
             scope_id=state._agent_tool_state_scope_id,
+            context_updates=context_updates,
             context_deserializer=context_deserializer,
             strict_context=strict_context,
             program_call_ids=program_call_ids,
@@ -5820,6 +5871,9 @@ async def _build_run_state_from_json(
         validation_error_factory=validation_error_factory,
     )
 
+    if publish_contexts and context_updates:
+        for update in context_updates:
+            update()
     return state
 
 
