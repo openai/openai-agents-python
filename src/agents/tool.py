@@ -94,7 +94,7 @@ from .function_schema import (
     function_schema as function_schema,
     generate_func_documentation,
 )
-from .logger import log_tool_action_warning, logger
+from .logger import log_model_and_tool_action_warning, log_tool_action_warning, logger
 from .run_context import RunContextWrapper
 from .run_internal.run_cancellation import (
     _await_timed_tool,
@@ -2135,7 +2135,10 @@ def _build_handled_function_tool_error_handler(
                 if include_tool_name_in_log_messages
                 else log_label
             )
-            if include_input_json_in_logs:
+            # Any tool can run an agent and propagate a provider error containing model data.
+            if _debug.DONT_LOG_MODEL_DATA:
+                logger.error("%s failed", log_prefix)
+            elif include_input_json_in_logs:
                 logger.error("%s failed: %s %s", log_prefix, input_json, error, exc_info=error)
             else:
                 logger.error("%s failed: %s", log_prefix, error, exc_info=error)
@@ -2330,7 +2333,7 @@ async def maybe_invoke_function_tool_failure_error_function(
                 )
                 message = await message if inspect.isawaitable(message) else message
             except Exception as exc:
-                log_tool_action_warning(logger, "Tool error formatter failed", exc)
+                log_model_and_tool_action_warning(logger, "Tool error formatter failed", exc)
             else:
                 if isinstance(message, str):
                     return message

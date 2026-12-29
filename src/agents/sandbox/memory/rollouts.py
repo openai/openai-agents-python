@@ -10,6 +10,7 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from ...items import ItemHelpers, RunItem, ToolApprovalItem, TResponseInputItem
+from ...logger import contains_thinking_blocks_dump
 from ...result import RunResultBase, RunResultStreaming
 from ...run_internal.items import run_items_to_input_items
 from ...run_internal.run_cancellation import _raise_if_stopped
@@ -193,10 +194,12 @@ def terminal_metadata_for_exception(exc: BaseException) -> RolloutTerminalMetada
         terminal_state = "cancelled"
     else:
         terminal_state = "failed"
+    # Provider failures can echo the reasoning omitted from the rollout items.
+    message = str(exc)
     return RolloutTerminalMetadata(
         terminal_state=terminal_state,
         exception_type=exc_name,
-        exception_message=str(exc) or None,
+        exception_message=None if contains_thinking_blocks_dump(message) else message or None,
         has_final_output=False,
     )
 

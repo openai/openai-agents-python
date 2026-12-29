@@ -76,7 +76,11 @@ from ..items import (
     ToolApprovalItem,
     ToolCallOutputItem,
 )
-from ..logger import log_tool_action_error as _log_tool_action_error, logger
+from ..logger import (
+    contains_thinking_blocks_dump,
+    log_tool_action_error as _log_tool_action_error,
+    logger,
+)
 from ..model_settings import ModelSettings
 from ..models._persistent_reasoning import validate_agent_tool
 from ..run_config import RunConfig, ToolErrorFormatterArgs
@@ -117,7 +121,7 @@ from ..util import _coro, _error_tracing
 from ..util._approvals import evaluate_function_tool_approval
 from ..util._asyncio_tasks import _consume_future_exception, gather_with_cancel
 from ..util._custom_data import maybe_extract_custom_data, merge_custom_data
-from ..util._tool_errors import get_trace_tool_error
+from ..util._tool_errors import REDACTED_TOOL_ERROR_MESSAGE, get_trace_tool_error
 from ..util._types import MaybeAwaitable
 from ._asyncio_progress import get_function_tool_task_progress_deadline
 from .agent_bindings import AgentBindings, bind_public_agent
@@ -1161,9 +1165,11 @@ def normalize_max_output_length(value: int | None) -> int | None:
 
 
 def format_shell_error(error: Exception | BaseException | Any) -> str:
-    """Best-effort stringify of shell errors to keep tool failures readable."""
+    """Keep tool failures readable without returning nested model requests as feedback."""
     if isinstance(error, Exception):
         message = str(error)
+        if contains_thinking_blocks_dump(message):
+            return REDACTED_TOOL_ERROR_MESSAGE
         return message or error.__class__.__name__
     try:
         return str(error)

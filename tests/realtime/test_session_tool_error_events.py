@@ -131,7 +131,8 @@ async def test_async_tool_failure_events_are_safe(
             record = records[0]
             if send_failure:
                 assert "Check what ran and whether the result arrived" in record.getMessage()
-            if redact_tool:
+            # Chained tool errors can include model data. Delivery failures use a separate log.
+            if redact_tool or (redact_model and not send_failure):
                 assert record.exc_info is None
                 assert record.exc_text is None
                 assert not any(

@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Callable, Mapping
 from types import TracebackType
+from typing import Any, cast
 
 from . import _debug
 
@@ -9,6 +10,11 @@ logger = logging.getLogger("openai.agents")
 _DiagnosticExtra = Callable[[], Mapping[str, object]]
 _DiagnosticArgs = Callable[[], tuple[object, ...]]
 _DIAGNOSTIC_CONTEXT_FIELD = "openai_agents_diagnostic_context"
+
+
+def contains_thinking_blocks_dump(message: str) -> bool:
+    """Recognize the quoted field in provider errors that echo Python or JSON requests."""
+    return "'thinking_blocks':" in message or '"thinking_blocks":' in message
 
 
 def _exception_info(
@@ -63,6 +69,13 @@ def _log_action_at_level(
     """Log an action failure at a caller-selected level."""
     if redact:
         log_method("%s", message, stacklevel=stacklevel)
+    elif _debug.DONT_LOG_MODEL_DATA and (
+        cast(Any, BaseException.__context__).__get__(exc, type(exc)) is not None
+        or cast(Any, BaseException.__cause__).__get__(exc, type(exc)) is not None
+    ):
+        # Only tool diagnostics can be enabled here. A cleanup failure can inherit a model
+        # request even when the traceback hides it. Keep tool metadata without the chain.
+        log_method("%s", message, extra=_log_record_extra(diagnostic_extra), stacklevel=stacklevel)
     else:
         log_method(
             "%s: %s",
@@ -140,8 +153,8 @@ def log_tool_action_error(
     diagnostic_extra: _DiagnosticExtra | None = None,
 ) -> None:
     """Log a tool-data failure according to the tool logging policy."""
-    _log_action_error(
-        target_logger,
+    _log_action_at_level(
+        target_logger.error,
         message,
         exc,
         redact=_debug.DONT_LOG_TOOL_DATA,
