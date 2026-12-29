@@ -2,7 +2,7 @@ import asyncio
 import gc
 import json
 import time
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from openai.types.responses import ResponseCompletedEvent
@@ -12,8 +12,11 @@ from agents import (
     ComputerProvider,
     ComputerTool,
     GuardrailFunctionOutput,
+    ModelResponse,
+    RunHooks,
     Runner,
     RunState,
+    TResponseInputItem,
     UserError,
 )
 from agents.decorators import tool
@@ -22,7 +25,7 @@ from agents.models.multi_provider import MultiProvider
 from agents.result import RunResultStreaming
 from agents.run_internal import run_loop
 from agents.stream_events import RawResponsesStreamEvent
-from agents.testing import ScriptedModel
+from agents.testing import ModelStep, ScriptedModel
 
 from .test_computer_tool_lifecycle import FakeComputer
 from .test_responses import get_function_tool, get_function_tool_call, get_text_message
@@ -117,6 +120,82 @@ async def test_cancel_during_server_tool_batch(
             item.get("call_id") for item in sent if item.get("type") == "function_call_output"
         ] == ["a", "b"]
     assert sorted(calls) == ["lookup", "record"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["immediate", "after_turn"])
+@pytest.mark.parametrize("hook, conversation_id", [("agent", "conv_test"), ("llm", None)])
+async def test_cancel_after_server_received_function_output(
+    hook: str, conversation_id: str | None, mode: Literal["immediate", "after_turn"]
+) -> None:
+    cancelled = False
+
+    class CancelOnAnswer(RunHooks[Any]):
+        async def on_llm_start(
+            self,
+            context: Any,
+            agent: Any,
+            system_prompt: str | None,
+            input_items: list[TResponseInputItem],
+        ) -> None:
+            self.items = input_items
+
+        async def on_llm_end(self, context: Any, agent: Any, response: ModelResponse) -> None:
+            nonlocal cancelled
+            if hook == "llm" and response.response_id == "resp_answer":
+                # Releasing retained hook input must not erase evidence of delivery.
+                self.items.clear()
+                result.cancel(mode=mode)
+                cancelled = True
+
+        async def on_agent_end(self, context: Any, agent: Any, output: Any) -> None:
+            nonlocal cancelled
+            if hook == "agent":
+                result.cancel(mode=mode)
+                cancelled = True
+
+    model = ScriptedModel(
+        [
+            ModelStep(
+                output=[get_function_tool_call("lookup", "{}", call_id="call_a")],
+                response_id="resp_call",
+            ),
+            ModelStep(output=[get_text_message("done")], response_id="resp_answer"),
+        ]
+    )
+    agent = Agent(name="Worker", model=model, tools=[get_function_tool("lookup")])
+    result = Runner.run_streamed(
+        agent,
+        "start",
+        hooks=CancelOnAnswer(),
+        conversation_id=conversation_id,
+        auto_previous_response_id=conversation_id is None,
+    )
+    async for _ in result.stream_events():
+        pass
+
+    assert cancelled
+    assert len(model.calls) == 2
+    sent = model.calls[1].input
+    assert isinstance(sent, list)
+    assert [item.get("call_id") for item in sent if item.get("type") == "function_call_output"] == [
+        "call_a"
+    ]
+    if mode == "after_turn":
+        assert result.final_output == "done"
+        assert result.last_response_id == "resp_answer"
+        return
+
+    state = result.to_state()
+    restored = await RunState.from_string(agent, state.to_string())
+    with pytest.raises(UserError, match="terminal RunState"):
+        restored.add_input("follow up")
+    with pytest.raises(UserError, match="cannot be resumed"):
+        await Runner.run(agent, state)
+    with pytest.raises(UserError, match="cannot be resumed"):
+        async for _ in Runner.run_streamed(agent, restored).stream_events():
+            pass
+    assert len(model.calls) == 2
 
 
 class SlowCompleteScriptedModel(ScriptedModel):
