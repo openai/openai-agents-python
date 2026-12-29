@@ -17,6 +17,7 @@ from agents.models.chatcmpl_converter import Converter
 from agents.models.interface import ModelTracing
 from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
 from agents.models.reasoning_content_replay import ReasoningContentReplayContext
+from tests.model_test_helpers import litellm_message_warnings
 
 REASONING_CONTENT_MODEL_A = "reasoning-content-model-a"
 REASONING_CONTENT_MODEL_B = "reasoning-content-model-b"
@@ -368,6 +369,7 @@ async def test_openai_chatcompletions_hook_can_enable_reasoning_content_replay()
 
 @pytest.mark.allow_call_model_methods
 @pytest.mark.asyncio
+@litellm_message_warnings
 async def test_litellm_hook_can_enable_reasoning_content_replay(monkeypatch) -> None:
     captured: dict[str, Any] = {}
     contexts: list[ReasoningContentReplayContext] = []

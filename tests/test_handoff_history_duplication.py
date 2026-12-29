@@ -21,7 +21,6 @@ from openai.types.responses import (
     ResponseToolSearchOutputItem,
 )
 from openai.types.responses.response_reasoning_item import ResponseReasoningItem, Summary
-from openai.types.responses.tool import Mcp
 
 from agents import (
     Agent,
@@ -3046,7 +3045,13 @@ async def test_resumed_handoff_selects_the_original_anonymous_search_pair(mode: 
     if collision:
         output.tools = [FunctionTool(name="private_tool", type="function")]
     if mode == "intact_mcp":
-        output.tools = [Mcp(type="mcp", server_label="catalog", defer_loading=True)]
+        # Let the installed OpenAI client select the MCP type for replayed tools.
+        output = ResponseToolSearchOutputItem.model_validate(
+            {
+                **output.model_dump(exclude_unset=True),
+                "tools": [{"type": "mcp", "server_label": "catalog", "defer_loading": True}],
+            }
+        )
     if mode == "intact_partial_collision":
         second_output.tools = [FunctionTool(name="shared", type="function")]
         output.tools.extend(second_output.tools)

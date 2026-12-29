@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,9 +17,9 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-@pytest.fixture
-def release_repo(tmp_path: Path) -> tuple[Path, str]:
-    repo = tmp_path / "candidate"
+@pytest.fixture(scope="module")
+def _release_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    repo = tmp_path_factory.mktemp("release_template") / "candidate"
     repo.mkdir()
     _git(repo, "init", "--initial-branch=main")
     _git(repo, "config", "user.name", "Release test")
@@ -33,6 +34,15 @@ def release_repo(tmp_path: Path) -> tuple[Path, str]:
     sha = _git(repo, "rev-parse", "HEAD")
     _git(repo, "update-ref", "refs/remotes/origin/main", sha)
     _git(repo, "tag", "-a", "v0.23.0", "-m", "Release v0.23.0", sha)
+    return repo, sha
+
+
+@pytest.fixture
+def release_repo(tmp_path: Path, _release_template: tuple[Path, str]) -> tuple[Path, str]:
+    # Each test mutates its own checkout, refs and tags.
+    template, sha = _release_template
+    repo = tmp_path / "candidate"
+    shutil.copytree(template, repo)
     return repo, sha
 
 

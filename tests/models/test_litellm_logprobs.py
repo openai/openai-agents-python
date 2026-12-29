@@ -14,6 +14,9 @@ from openai.types.responses import ResponseOutputMessage, ResponseOutputText
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.model_settings import ModelSettings
 from agents.models.interface import ModelTracing
+from tests.model_test_helpers import litellm_message_warnings
+
+pytestmark = litellm_message_warnings
 
 
 async def _capture_litellm_kwargs(monkeypatch, settings: ModelSettings) -> dict[str, object]:

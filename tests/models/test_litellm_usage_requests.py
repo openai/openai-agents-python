@@ -11,6 +11,9 @@ from agents import Agent, Runner
 from agents.extensions.models.litellm_model import LitellmModel
 from agents.model_settings import ModelSettings
 from agents.models.interface import ModelTracing
+from tests.model_test_helpers import litellm_message_warnings
+
+pytestmark = litellm_message_warnings
 
 
 async def _get_response(monkeypatch, *, response: ModelResponse):
