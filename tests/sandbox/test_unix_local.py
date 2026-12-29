@@ -27,22 +27,24 @@ from agents.editor import ApplyPatchOperation
 from agents.sandbox import (
     LocalSnapshotSpec,
     SandboxAgent,
+    SandboxConcurrencyLimits,
     SandboxPathGrant,
     SandboxRunConfig,
 )
 from agents.sandbox.apply_patch import WorkspaceEditor
 from agents.sandbox.capabilities import Shell
-from agents.sandbox.entries import LocalDir
+from agents.sandbox.entries import File, LocalDir
 from agents.sandbox.errors import (
     ApplyPatchDiffError,
     ExecNonZeroError,
     ExecTimeoutError,
     ExecTransportError,
+    LocalDirReadError,
     PtySessionNotFoundError,
     WorkspaceArchiveWriteError,
 )
 from agents.sandbox.manifest import Environment, Manifest
-from agents.sandbox.sandboxes import unix_local as unix_local_module
+from agents.sandbox.sandboxes import _unix_local_files, unix_local as unix_local_module
 from agents.sandbox.sandboxes.unix_local import (
     UnixLocalSandboxClient,
     UnixLocalSandboxSession,
@@ -51,8 +53,14 @@ from agents.sandbox.sandboxes.unix_local import (
 )
 from agents.sandbox.session import BaseSandboxSession, CallbackSink, Instrumentation
 from agents.sandbox.session.runtime_helpers import WORKSPACE_FINGERPRINT_HELPER, RuntimeHelperScript
-from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot, SnapshotBase, SnapshotSpec
-from agents.sandbox.types import ExecResult, User
+from agents.sandbox.snapshot import (
+    LocalSnapshot,
+    NoopSnapshot,
+    NoopSnapshotSpec,
+    SnapshotBase,
+    SnapshotSpec,
+)
+from agents.sandbox.types import ExecResult, Permissions, User
 from agents.testing import ScriptedModel, assistant_message, function_call
 from tests.sandbox._filesystem_test_session import FilesystemTestSandboxSession
 
@@ -815,6 +823,368 @@ def test_unix_local_rejects_invalid_host_environment_allowlist_configuration() -
             inherit_host_environment=False,
             host_environment_allowlist="PATH",
         )
+
+
+@pytest.fixture
+def local_dir_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "note").write_bytes(b"private")
+
+    if sys.platform == "darwin" and os.getenv("OPENAI_AGENTS_TEST_IN_CODEX_SANDBOX") == "1":
+        # Nested sandbox-exec is unavailable under Codex. Apply the real metadata locally.
+        async def apply_mode(
+            self: UnixLocalSandboxSession, *command: str, timeout: float | None = None
+        ) -> ExecResult:
+            assert command[0] == "chmod"
+            Path(command[2]).chmod(int(command[1], 8))
+            return ExecResult(stdout=b"", stderr=b"", exit_code=0)
+
+        monkeypatch.setattr(UnixLocalSandboxSession, "_exec_internal", apply_mode)
+    return source
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory write permissions")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,deny",
+    [(0o555, False), (0o444, False), (0o755, False), (0o555, True)],
+    ids=["read-only", "no-search", "writable", "chmod-failed"],
+)
+async def test_runner_removes_populated_local_dir_after_failed_start(
+    tmp_path: Path, local_dir_source: Path, mode: int, deny: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if deny:
+        (local_dir_source / "nested").mkdir()
+        (local_dir_source / "nested/private").write_bytes(b"removable")
+
+        def refuse_chmod(fd: int, mode: int) -> None:
+            raise PermissionError("cannot restore access")
+
+        monkeypatch.setattr(os, "fchmod", refuse_chmod)
+
+    config = SandboxRunConfig(
+        client=UnixLocalSandboxClient(inherit_host_environment=False),
+        snapshot=NoopSnapshotSpec(),
+        concurrency_limits=SandboxConcurrencyLimits(manifest_entries=1),
+        manifest=Manifest(
+            entries={
+                # A staged sibling receives its own chmod after the write and before sealing.
+                "data/locked/extra": File(
+                    content=b"extra", permissions=Permissions.from_mode(0o600)
+                ),
+                # On case-insensitive volumes LocalDir overwrites this same file as note.
+                "data/locked/Note": File(content=b"old"),
+                "data/locked": LocalDir(
+                    src=Path("source"), permissions=Permissions.from_mode(mode)
+                ),
+                "later": LocalDir(src=Path("missing")),
+            }
+        ),
+    )
+    agent = SandboxAgent(name="worker", model=ScriptedModel([]))
+    with pytest.raises(LocalDirReadError) as caught:
+        await Runner.run(agent, "go", run_config=RunConfig(sandbox=config, tracing_disabled=True))
+    assert caught.value.context["reason"] == "path_not_found"
+    assert Path(str(caught.value.context["src"])).name == "missing"
+    assert (local_dir_source / "note").read_bytes() == b"private"
+    if deny:
+        (locked,) = tmp_path.glob("sandbox-local-*/data/locked")
+        assert stat.S_IMODE(locked.stat().st_mode) == mode
+        locked.chmod(0o755)
+        assert (locked / "note").read_bytes() == b"private"
+        assert list((locked / "nested").iterdir()) == []
+    else:
+        assert list(tmp_path.iterdir()) == [local_dir_source]
+
+
+@pytest.mark.asyncio
+async def test_failed_start_preserves_same_inode_bind_mount(
+    local_dir_source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    session = await client.create(manifest=_failing_local_dir_manifest())
+    locked = Path(session.state.manifest.root) / "locked"
+    with pytest.raises(LocalDirReadError):
+        await session.start()
+    await session.shutdown()
+    mounted = locked.stat()
+
+    # Simulate the kernel's mount IDs without requiring a privileged bind mount.
+    def mount_id(fd: int) -> bytes:
+        return b"external" if os.path.samestat(os.fstat(fd), mounted) else b"workspace"
+
+    monkeypatch.setattr(_unix_local_files, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(
+        _unix_local_files._WorkspaceRollback, "_linux_mount_id", staticmethod(mount_id)
+    )
+    try:
+        await client.delete(session)
+        assert stat.S_IMODE(locked.stat().st_mode) == 0o555
+        assert (locked / "note").read_bytes() == b"private"
+    finally:
+        if locked.is_dir():
+            locked.chmod(0o755)
+
+
+@pytest.mark.asyncio
+async def test_failed_start_preserves_recreated_directory(
+    local_dir_source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Keep track of real directory handles because inode reuse after rmdir is filesystem-specific.
+    opened: set[int] = set()
+    original_open = os.open
+
+    def capture_open(*args: Any, **kwargs: Any) -> int:
+        fd = original_open(*args, **kwargs)
+        opened.add(fd)
+        return fd
+
+    monkeypatch.setattr(os, "open", capture_open)
+    (local_dir_source / "nested").mkdir()
+    (local_dir_source / "note").rename(local_dir_source / "nested/note")
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    session = await client.create(manifest=_failing_local_dir_manifest())
+    locked = Path(session.state.manifest.root) / "locked"
+    with pytest.raises(LocalDirReadError):
+        await session.start()
+    await session.shutdown()
+    nested = locked / "nested"
+    original = nested.stat()
+    locked.chmod(0o755)
+    (nested / "note").unlink()
+    nested.rmdir()
+    nested.mkdir()
+    locked.chmod(0o555)
+
+    def retained() -> bool:
+        for fd in opened:
+            with contextlib.suppress(OSError):
+                if os.path.samestat(original, os.fstat(fd)):
+                    return True
+        return False
+
+    try:
+        # A mount can block the first deletion attempt until the caller detaches it.
+        with monkeypatch.context() as mounts:
+            mounts.setattr(UnixLocalSandboxSession, "_has_attached_workspace_mount", lambda _: True)
+            await client.delete(session)
+        assert retained()
+        await client.delete(session)
+        assert not retained()
+        assert nested.is_dir()
+        assert stat.S_IMODE(locked.stat().st_mode) == 0o555
+    finally:
+        if locked.is_dir():
+            locked.chmod(0o755)
+
+
+@pytest.mark.asyncio
+async def test_failed_start_declines_extra_access_without_a_retained_directory(
+    local_dir_source: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Leave room for the root and locked, but not the nested directory.
+    monkeypatch.setattr(_unix_local_files._WorkspaceRollback, "_MAX_PINS", 2)
+    (local_dir_source / "nested").mkdir()
+    (local_dir_source / "note").rename(local_dir_source / "nested/note")
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    session = await client.create(manifest=_failing_local_dir_manifest(0o444))
+    locked = Path(session.state.manifest.root) / "locked"
+    with pytest.raises(LocalDirReadError):
+        await session.start()
+    await session.shutdown()
+    await client.delete(session)
+    try:
+        assert stat.S_IMODE(locked.stat().st_mode) == 0o444
+    finally:
+        locked.chmod(0o755)
+    assert (locked / "nested/note").read_bytes() == b"private"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["root", "directory", "alias", "symlink", "file"])
+async def test_failed_start_preserves_replacements(
+    tmp_path: Path, local_dir_source: Path, change: str
+) -> None:
+    # The direct lifecycle lets us replace an entry between failed start and delete.
+    if change == "alias" and not (local_dir_source / "Note").exists():
+        pytest.skip("volume is case-sensitive")
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    session = await client.create(manifest=_failing_local_dir_manifest())
+    root = Path(session.state.manifest.root)
+    target = root if change == "root" else root / "locked"
+    original = tmp_path / "original"
+    with pytest.raises(LocalDirReadError):
+        await session.start()
+    await session.shutdown()
+    locked = root / "locked"
+    assert stat.S_IMODE(locked.stat().st_mode) == 0o555
+    assert (locked / "note").read_bytes() == b"private"
+    # Moving a directory to another parent may require write access to update its parent link.
+    locked.chmod(0o755)
+    if change == "file":
+        (locked / "note").rename(original)
+        (locked / "note").write_bytes(b"replacement")
+        locked.chmod(0o555)
+    elif change == "symlink":
+        target.rename(original)
+        target.symlink_to(local_dir_source, target_is_directory=True)
+    else:
+        target.rename(original)
+        if change == "alias":
+            target = root / "Locked"
+            shutil.copytree(local_dir_source, root / "ordinary")
+        target.mkdir()
+        (target / "note").write_bytes(b"replacement")
+        target.chmod(0o755 if change == "alias" else 0o555)
+    try:
+        await client.delete(session)
+        if change == "symlink":
+            assert target.is_symlink()
+            assert (local_dir_source / "note").read_bytes() == b"private"
+        else:
+            assert stat.S_IMODE(target.stat().st_mode) == (0o755 if change == "alias" else 0o555)
+            assert (target / "note").read_bytes() == b"replacement"
+            assert not (root / "ordinary").exists()
+    finally:
+        if not target.is_symlink() and target.is_dir():
+            target.chmod(0o755)
+
+
+def _failing_local_dir_manifest(mode: int = 0o555) -> Manifest:
+    return Manifest(
+        entries={
+            "locked": LocalDir(src=Path("source"), permissions=Permissions.from_mode(mode)),
+            # Overlapping destinations serialize the two entries without a runner.
+            "locked/later": LocalDir(src=Path("missing")),
+        }
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "repo, mode",
+    [("repo", None), ("repo", 0o555), ("locked/repo", 0o555), ("locked/repo", 0o444)],
+    ids=["unreached", "sibling", "searchable-parent", "unsearchable-parent"],
+)
+async def test_failed_start_removes_writable_subtrees_copied_outside_mkdir(
+    local_dir_source: Path, repo: str, mode: int | None
+) -> None:
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    if mode is None:
+        manifest = Manifest(
+            entries={
+                "missing": LocalDir(src=Path("missing"), permissions=Permissions.from_mode(0o555))
+            }
+        )
+    else:
+        manifest = _failing_local_dir_manifest(mode)
+    session = await client.create(manifest=manifest)
+    root = Path(session.state.manifest.root)
+    # Reproduce GitRepo's recursive copy boundary without requiring network or git.
+    await session.mkdir(repo, parents=True)
+    if mode is None:
+        # An in-place copy can update a previous File entry without replacing its inode.
+        await session.write(Path(repo) / "note", io.BytesIO(b"earlier"))
+        note = root / repo / "note"
+        before = note.stat()
+        shutil.copyfile(local_dir_source / "note", note)
+        os.utime(note, (1, 1))
+        assert os.path.samestat(before, note.stat())
+    copied = shutil.copytree(local_dir_source, root / repo / "nested")
+    with pytest.raises(LocalDirReadError) as caught:
+        await session.start()
+    assert caught.value.context["reason"] == "path_not_found"
+    await session.shutdown()
+    await client.delete(session)
+    if mode == 0o444:
+        # Gaining search access must not authorize deletion of unrecorded descendants.
+        locked = root / "locked"
+        try:
+            assert stat.S_IMODE(locked.stat().st_mode) == mode
+        finally:
+            locked.chmod(0o755)
+        assert (copied / "note").read_bytes() == b"private"
+    else:
+        assert not root.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [0o555, 0o444])
+async def test_failed_start_reuses_copied_child_without_authorizing_its_removal(
+    local_dir_source: Path, mode: int
+) -> None:
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    session = await client.create(manifest=_failing_local_dir_manifest(mode))
+    locked = Path(session.state.manifest.root) / "locked"
+    await session.mkdir("locked", parents=True)
+    # An earlier recursive copy creates the directory that LocalDir will reuse.
+    copied = shutil.copytree(local_dir_source, locked / "nested")
+    # The host can preserve the original spelling when LocalDir overwrites this file.
+    original = "Note" if (local_dir_source / "Note").exists() else "note"
+    (locked / original).write_bytes(b"old")
+    (local_dir_source / "nested").mkdir()
+    (local_dir_source / "nested/private").write_bytes(b"private")
+    with pytest.raises(LocalDirReadError):
+        await session.start()
+    await session.shutdown()
+    await client.delete(session)
+    try:
+        assert stat.S_IMODE(locked.stat().st_mode) == mode
+    finally:
+        locked.chmod(0o755)
+    assert not (locked / original).exists()
+    assert {path.name for path in copied.iterdir()} == (
+        set() if mode == 0o555 else {"note", "private"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_failed_start_unlinks_without_changing_external_targets(
+    local_dir_source: Path,
+) -> None:
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    session = await client.create(manifest=_failing_local_dir_manifest())
+    root = Path(session.state.manifest.root)
+    with pytest.raises(LocalDirReadError):
+        await session.start()
+    await session.shutdown()
+    (root / "alias").symlink_to(local_dir_source, target_is_directory=True)
+    note = local_dir_source / "note"
+    (root / "hardlink").hardlink_to(note)
+    note.chmod(0o444)
+    await client.delete(session)
+    assert not root.exists()
+    assert note.read_bytes() == b"private"
+    assert stat.S_IMODE(note.stat().st_mode) == 0o444
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory write permissions")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [False, True], ids=["caller-root", "resumed-temp-root"])
+async def test_failed_start_never_repairs_caller_or_resumed_directories(
+    tmp_path: Path, local_dir_source: Path, resume: bool
+) -> None:
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    manifest = _failing_local_dir_manifest()
+    if not resume:
+        manifest.root = str(tmp_path / "caller")
+    session = await client.create(manifest=manifest)
+    if resume:
+        session = await client.resume(session.state)
+    locked = Path(session.state.manifest.root) / "locked"
+    try:
+        with pytest.raises(LocalDirReadError):
+            await session.start()
+        await session.shutdown()
+        await client.delete(session)
+        assert stat.S_IMODE(locked.stat().st_mode) == 0o555
+        assert (locked / "note").read_bytes() == b"private"
+    finally:
+        if locked.is_dir():
+            locked.chmod(0o755)
 
 
 @pytest.mark.asyncio

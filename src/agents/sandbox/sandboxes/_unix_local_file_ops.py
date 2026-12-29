@@ -37,6 +37,12 @@ class _IncompleteCreateError(OSError):
 class _FileOps:
     """Operate on canonical absolute paths already authorized by the owning session."""
 
+    def _record_directory(self, parent_fd: int, name: str) -> None:
+        """Allow host sessions to retain creation evidence for incomplete workspaces."""
+
+    def _record_write(self, path: Path, stream: io.BufferedWriter) -> None:
+        """Identify the completed file while the write descriptor is still open."""
+
     @contextmanager
     def parent(
         self, path: Path, *, for_write: bool = False, create_parents: bool = False
@@ -51,6 +57,7 @@ class _FileOps:
                         raise
                     try:
                         os.mkdir(part, dir_fd=fd)
+                        self._record_directory(fd, part)
                     except FileExistsError:
                         pass
                     child_fd = os.open(part, _TRAVERSE_FLAGS, dir_fd=fd)
@@ -129,6 +136,7 @@ class _FileOps:
                 # Apply permissions to the file we wrote, even if the path has since changed.
                 out.flush()
                 os.fchmod(fd, (os.fstat(fd).st_mode & 0o777) | execute_bits)
+            self._record_write(path, out)
 
     def write_new(self, path: Path, stream: io.IOBase, *, owner_only: bool = False) -> None:
         """Create a file that must not already exist.
@@ -162,6 +170,7 @@ class _FileOps:
         with self.parent(path, for_write=True, create_parents=parents) as (parent_fd, name):
             try:
                 os.mkdir(name, dir_fd=parent_fd)
+                self._record_directory(parent_fd, name)
             except FileExistsError:
                 # exist_ok only applies to a directory, never to a replacement symlink.
                 if not stat.S_ISDIR(os.stat(name, dir_fd=parent_fd, follow_symlinks=False).st_mode):
