@@ -3715,9 +3715,10 @@ async def run_single_turn_streamed(
     )
 
     updated_effort: str | None = None
+    sent_function_output = False
 
     def get_model_stream() -> AsyncIterator[TResponseStreamEvent]:
-        nonlocal updated_effort
+        nonlocal updated_effort, sent_function_output
         tripwire = streamed_result._triggered_input_guardrail_result
         if tripwire is not None:
             raise _StreamAttemptSkipped(streamed_result._input_guardrail_tripwire(tripwire))
@@ -3736,6 +3737,11 @@ async def run_single_turn_streamed(
         trace_skill_delivery(
             filtered, include_sensitive_data=run_config.trace_include_sensitive_data
         )
+        # End hooks can mutate the input list retained by a start hook.
+        if server_conversation_tracker is not None:
+            sent_function_output = any(
+                _field(item, "type") == "function_call_output" for item in items
+            )
         return model.stream_response(
             filtered.instructions,
             items,
@@ -4023,12 +4029,12 @@ async def run_single_turn_streamed(
         if (
             streamed_result._cancel_mode == "immediate"
             and server_conversation_tracker is not None
-            and has_function_calls
             and not response_accepted
             and run_state is not None
+            and (has_function_calls or sent_function_output)
         ):
-            # The server has the calls, but this checkpoint cannot supply their outputs.
-            # Replaying the turn could repeat side effects from completed siblings.
+            # The checkpoint can lack outputs for new calls or still treat outputs
+            # accepted by the server as unsent. Resuming could repeat either operation.
             # Clear the previous step so it cannot accept new input.
             run_state._current_step = None
             run_state._terminal_unrecoverable = True
