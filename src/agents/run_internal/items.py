@@ -438,8 +438,24 @@ def prepare_model_input_items(
     return normalized_caller_items + filtered_generated_items
 
 
+def reasoning_item_ids(items: str | Sequence[TResponseInputItem]) -> set[str]:
+    """Return stable reasoning IDs from normalized input."""
+    if isinstance(items, str):
+        return set()
+    return {
+        item_id
+        for item in items
+        if isinstance(item, dict)
+        and item.get("type") == "reasoning"
+        and isinstance(item_id := item.get("id"), str)
+    }
+
+
 def normalize_resumed_input(
     raw_input: str | list[TResponseInputItem],
+    *,
+    reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
+    session_reasoning_ids: frozenset[str] = frozenset(),
 ) -> str | list[TResponseInputItem]:
     """Normalize original input from RunState, preserving pending external async calls.
 
@@ -447,6 +463,10 @@ def normalize_resumed_input(
     """
     if isinstance(raw_input, list):
         normalized = normalize_input_items_for_api(raw_input)
+        if session_reasoning_ids and _should_omit_reasoning_item_ids(reasoning_item_id_policy):
+            normalized = [
+                _without_reasoning_item_id(item, session_reasoning_ids) for item in normalized
+            ]
         return drop_orphan_function_calls(normalized, preserve_pending_async_calls=True)
     return raw_input
 
@@ -838,12 +858,14 @@ def _should_omit_reasoning_item_ids(reasoning_item_id_policy: ReasoningItemIdPol
     return reasoning_item_id_policy == "omit"
 
 
-def _without_reasoning_item_id(item: TResponseInputItem) -> TResponseInputItem:
+def _without_reasoning_item_id(
+    item: TResponseInputItem, only_ids: frozenset[str] | None = None
+) -> TResponseInputItem:
     if not isinstance(item, dict):
         return item
     if item.get("type") != "reasoning":
         return item
-    if "id" not in item:
+    if "id" not in item or (only_ids is not None and item.get("id") not in only_ids):
         return item
     sanitized = dict(item)
     sanitized.pop("id", None)

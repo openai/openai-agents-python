@@ -844,6 +844,7 @@ class AgentRunner:
         if run_state is not None:
             run_state._reasoning_item_id_policy = resolved_reasoning_item_id_policy
         starting_input = input if not is_resumed_state else None
+        session_reasoning_ids: set[str] = set()
         original_user_input: str | list[TResponseInputItem] | None = None
         session_input_items_for_persistence: list[TResponseInputItem] | None = (
             [] if (session is not None and is_resumed_state) else None
@@ -872,7 +873,6 @@ class AgentRunner:
             )
             starting_input = run_state._original_input
             original_user_input = copy_input_items(run_state._original_input)
-            prepared_input = normalize_resumed_input(original_user_input)
 
             context_wrapper = resolve_resumed_context(
                 run_state=run_state,
@@ -934,6 +934,7 @@ class AgentRunner:
                     run_config.session_settings,
                     reasoning_item_id_policy=resolved_reasoning_item_id_policy,
                     wrapper=context_wrapper,
+                    session_reasoning_ids=session_reasoning_ids,
                 )
                 original_input_for_state = prepared_input
 
@@ -1011,7 +1012,11 @@ class AgentRunner:
                 run_state.set_trace(get_current_trace())
                 current_turn = run_state._current_turn
                 raw_original_input = run_state._original_input
-                original_input = normalize_resumed_input(raw_original_input)
+                original_input = normalize_resumed_input(
+                    raw_original_input,
+                    reasoning_item_id_policy=resolved_reasoning_item_id_policy,
+                    session_reasoning_ids=run_state._session_reasoning_item_ids,
+                )
                 (
                     original_input,
                     run_state._nested_history_owned_session_item_refs,
@@ -1043,6 +1048,7 @@ class AgentRunner:
                     previous_response_id=previous_response_id,
                     auto_previous_response_id=auto_previous_response_id,
                 )
+                run_state._session_reasoning_item_ids = frozenset(session_reasoning_ids)
                 run_state._reasoning_item_id_policy = resolved_reasoning_item_id_policy
                 run_state.set_trace(get_current_trace())
 
@@ -1109,6 +1115,9 @@ class AgentRunner:
                         )
                     sandbox_runtime.apply_result_metadata(finalized_result)
                     if run_state is not None:
+                        finalized_result._session_reasoning_item_ids = (
+                            run_state._session_reasoning_item_ids
+                        )
                         finalized_result._generated_prompt_cache_key = (
                             run_state._generated_prompt_cache_key
                         )
@@ -3169,8 +3178,8 @@ class AgentRunner:
             # Handle RunState input
             is_resumed_state = isinstance(input, RunState)
             run_state: RunState[TContext] | None = None
+            resolved_reasoning_item_id_policy = run_config.reasoning_item_id_policy
             input_for_result: str | list[TResponseInputItem]
-            starting_input = input if not is_resumed_state else None
 
             if is_resumed_state:
                 run_state = cast(RunState[TContext], input)
@@ -3191,10 +3200,6 @@ class AgentRunner:
                     previous_response_id=previous_response_id,
                     auto_previous_response_id=auto_previous_response_id,
                 )
-                # When resuming, use the original_input from state.
-                # primeFromState will mark items as sent so prepareInput skips them
-                starting_input = run_state._original_input
-
                 logger.debug(
                     "Resuming from RunState in run_streaming()",
                     extra=build_resumed_stream_debug_extra(
@@ -3205,7 +3210,13 @@ class AgentRunner:
                 # When resuming, use the original_input from state.
                 # primeFromState will mark items as sent so prepareInput skips them
                 raw_input_for_result = run_state._original_input
-                input_for_result = normalize_resumed_input(raw_input_for_result)
+                if resolved_reasoning_item_id_policy is None:
+                    resolved_reasoning_item_id_policy = run_state._reasoning_item_id_policy
+                input_for_result = normalize_resumed_input(
+                    raw_input_for_result,
+                    reasoning_item_id_policy=resolved_reasoning_item_id_policy,
+                    session_reasoning_ids=run_state._session_reasoning_item_ids,
+                )
                 (
                     input_for_result,
                     run_state._nested_history_owned_session_item_refs,
@@ -3213,6 +3224,13 @@ class AgentRunner:
                     raw_input_for_result,
                     input_for_result,
                     run_state._nested_history_owned_session_item_refs,
+                )
+                # A stream cancelled before startup still exposes its initial input for replay.
+                streamed_input = (
+                    input_for_result
+                    if resolved_reasoning_item_id_policy == "omit"
+                    and run_state._session_reasoning_item_ids
+                    else raw_input_for_result
                 )
                 run_state._original_input = copy_input_items(input_for_result)
                 # Use context from RunState if not provided, otherwise override it.
@@ -3239,11 +3257,10 @@ class AgentRunner:
                 context_wrapper = ensure_context_wrapper(context)
                 context_wrapper._resolve_function_approval_owners(starting_agent)
                 set_agent_tool_state_scope(context_wrapper, uuid4().hex)
-                # input_for_state is the same as input_for_result here
-                input_for_state = input_for_result
+                streamed_input = input_for_result
                 run_state = RunState(
                     context=context_wrapper,
-                    original_input=copy_input_items(input_for_state),
+                    original_input=copy_input_items(input_for_result),
                     starting_agent=starting_agent,
                     max_turns=max_turns,
                     conversation_id=conversation_id,
@@ -3251,11 +3268,6 @@ class AgentRunner:
                     auto_previous_response_id=auto_previous_response_id,
                 )
 
-            resolved_reasoning_item_id_policy: ReasoningItemIdPolicy | None = (
-                run_config.reasoning_item_id_policy
-                if run_config.reasoning_item_id_policy is not None
-                else (run_state._reasoning_item_id_policy if run_state is not None else None)
-            )
             if run_state is not None:
                 run_state._reasoning_item_id_policy = resolved_reasoning_item_id_policy
                 run_state._requires_handoff_input_guardrails = (
@@ -3327,11 +3339,6 @@ class AgentRunner:
             sandbox_runtime.assert_agent_supported(schema_agent)
             output_schema = get_output_schema(schema_agent)
 
-            streamed_input: str | list[TResponseInputItem] = (
-                starting_input
-                if starting_input is not None and not isinstance(starting_input, RunState)
-                else ""
-            )
             streamed_result = RunResultStreaming(
                 input=copy_input_items(streamed_input),
                 # When resuming from RunState, use session_items from state.

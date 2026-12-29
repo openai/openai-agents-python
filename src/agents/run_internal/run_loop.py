@@ -1675,6 +1675,7 @@ async def start_streaming(
             if isinstance(input_queue, RemoteConsumer):
                 steer = await input_queue.prepare(initial=True)
             server_manages_conversation = server_conversation_tracker is not None
+            session_reasoning_ids: set[str] = set()
             prepared_input, session_items_snapshot = await prepare_input_with_session(
                 starting_input,
                 session,
@@ -1682,9 +1683,11 @@ async def start_streaming(
                 run_config.session_settings,
                 include_history_in_prepared_input=not server_manages_conversation,
                 preserve_dropped_new_items=True,
+                session_reasoning_ids=session_reasoning_ids,
                 reasoning_item_id_policy=resolved_reasoning_item_id_policy,
                 wrapper=context_wrapper,
             )
+            run_state._session_reasoning_item_ids = frozenset(session_reasoning_ids)
             streamed_result.input = prepared_input
             streamed_result._original_input = copy_input_items(prepared_input)
             if server_manages_conversation:
