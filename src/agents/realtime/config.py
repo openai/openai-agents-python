@@ -288,12 +288,15 @@ class _RealtimeAudioLimit(TypedDict, total=False):
     Set a positive integer in the runner's `config`. Omit it or use `None` for no limit.
     The session counts both the base64 text in raw server events and the decoded audio.
     The raw model event and the playback event share the decoded bytes, so they count once.
+    Empty base64 and decoded payloads each count as one byte to bound queued empty chunks.
     This limit excludes other events, history, transport buffers and audio your app has read.
 
     If the next chunk would exceed the limit, the session discards all pending events
     and starts closing. Entering or reading the session raises `BufferError` unless an
     earlier error takes precedence. Let pending sends finish before reusing the model.
-    Custom models must support weak references to enable the limit.
+    Custom models must support weak references and allow the session to manage the connection.
+    If connect() fails or is cancelled, the session starts closing the custom model.
+    Await session.close() to finish cleanup before reusing the model in a new session.
     If a custom model fails to close, retry the original session's close() before reuse.
     If you no longer have that session, use a fresh model instance.
     Check the outcome of any tool calls before retrying them.

@@ -520,12 +520,12 @@ class RealtimeSession(RealtimeModelListener):
                     # Once shutdown starts, cleanup owns the listener.
                     if registration_attempted and not self._closing:
                         connect_started = self._owns_transport is True
-                        # Roll back admission independently of listener removal. Native setup
-                        # can still own a socket if cancellation interrupted its own rollback.
-                        self._owns_transport = (
-                            connect_started
-                            and self._native_model is not None
-                            and _native_connection_active(self._native_model)
+                        # Only the native model can confirm rollback. An exclusive custom
+                        # attempt may have opened a transport before connect failed.
+                        self._owns_transport = connect_started and (
+                            _native_connection_active(self._native_model)
+                            if self._native_model is not None
+                            else self._audio_buffer is not None
                         )
                         if self._audio_buffer is not None:
                             self._audio_buffer.terminal = "closed"
@@ -658,7 +658,6 @@ class RealtimeSession(RealtimeModelListener):
                 # Transport shutdown may still be in progress. Report the error now.
                 if self._stored_exception is None:
                     self = cast(Any, None)
-                    event = cast(Any, None)
                     _raise_audio_stop("overflow")
             elif (
                 self._closing or self._closed or self._model_stream_ended
@@ -674,11 +673,8 @@ class RealtimeSession(RealtimeModelListener):
                     stored_exception
                 ):
                     _detach_data_redacted_error_traceback(stored_exception)
-                    # Do not retain the session or the previously yielded raw event in the
-                    # traceback frame that exposes a redacted error to the caller.
                     overflow = self._audio_overflow
                     self = cast(Any, None)
-                    event = cast(Any, None)
                     if overflow:
                         _raise_data_redacted_error(stored_exception)
                 raise stored_exception
@@ -700,6 +696,8 @@ class RealtimeSession(RealtimeModelListener):
                 self._audio_buffer.queued -= event.size
                 event = event.event
             yield cast(RealtimeSessionEvent, event)
+            # Release the previous event before an error can capture it in this frame.
+            del event
 
     async def close(self) -> None:
         """Close the session.
@@ -1301,7 +1299,9 @@ class RealtimeSession(RealtimeModelListener):
             return False
         budget = self._audio_buffer
         if budget is not None and isinstance(event, (RealtimeRawModelEvent, RealtimeAudio)):
-            size = self._queued_audio_size(event)
+            payload = self._queued_audio_payload(event)
+            # Empty chunks still occupy queue entries. Shared views count only once.
+            size = max(1, len(payload)) if payload is not None else 0
             if budget.queued + size > budget.limit:
                 # Waiting for space here would also block interrupts on the WebSocket.
                 budget.terminal = "overflow"
@@ -1318,21 +1318,23 @@ class RealtimeSession(RealtimeModelListener):
         await self._event_queue.put(event)
         return True
 
-    def _queued_audio_size(self, event: RealtimeRawModelEvent | RealtimeAudio) -> int:
+    def _queued_audio_payload(
+        self, event: RealtimeRawModelEvent | RealtimeAudio
+    ) -> bytes | str | None:
         if isinstance(event, RealtimeAudio):
-            return len(event.audio.data)
+            return event.audio.data
         model_event = event.data
         if model_event.type == "audio":
             # Normally the playback event follows and retains the same bytes.
             if model_event.response_id in self._interrupted_response_ids:
-                return len(model_event.data)
+                return model_event.data
         elif model_event.type == "raw_server_event":
             data = model_event.data
             if isinstance(data, dict) and data.get("type") == "response.output_audio.delta":
                 delta = data.get("delta")
                 if isinstance(delta, str):
-                    return len(delta)
-        return 0
+                    return delta
+        return None
 
     def _put_event_nowait(self, event: RealtimeSessionEvent) -> bool:
         """Put an event into the unbounded queue from a synchronous callback."""
@@ -2894,6 +2896,7 @@ class RealtimeSession(RealtimeModelListener):
             _LISTENER_SCOPES.set(())
             await asyncio.sleep(0)
 
+        listener_error: BaseException | None = None
         if self._listening or (
             self._audio_buffer is None
             and self._owns_transport is None
@@ -2901,12 +2904,16 @@ class RealtimeSession(RealtimeModelListener):
         ):
             try:
                 self._model.remove_listener(self)
-            except (Exception, asyncio.CancelledError):
-                if not self._audio_overflow:
+            except (Exception, asyncio.CancelledError) as error:
+                if self._audio_buffer is None:
                     raise
-                self._warn_on_cleanup(
-                    "Failed to remove Realtime listener after audio buffer overflow."
-                )
+                if self._audio_overflow:
+                    self._warn_on_cleanup(
+                        "Failed to remove Realtime listener after audio buffer overflow."
+                    )
+                else:
+                    # A custom transport may need to close before it can remove the listener.
+                    listener_error = error
             else:
                 self._listening = False
 
@@ -2949,6 +2956,8 @@ class RealtimeSession(RealtimeModelListener):
         # Listener removal can be retried independently once the transport is gone.
         self._closed = not self._listening
         self._wake_event_iterators()
+        if listener_error is not None:
+            raise listener_error
 
     def _dispatch_snapshot_from_settings(
         self,

@@ -149,6 +149,29 @@ async def test_budget_counts_raw_delta_and_one_copy_of_decoded_audio() -> None:
     ]
 
 
+async def test_empty_audio_counts_toward_limit_without_dropping_events() -> None:
+    model = ScriptedRealtimeModel()
+    delta = RealtimeModelRawServerEvent(data={"type": "response.output_audio.delta", "delta": ""})
+    chunk = audio(b"")
+    async with await runner(model, 2).run() as session:
+        events = aiter(session)
+        assert (await anext(events)).type == "history_updated"
+        await model.emit(delta, chunk)
+        raw = await anext(events)
+        assert raw.type == "raw_model_event" and raw.data == delta
+        decoded = await anext(events)
+        assert decoded.type == "raw_model_event" and decoded.data == chunk
+        playback = await anext(events)
+        assert playback.type == "audio" and playback.audio is decoded.data
+
+        # Reading both payloads frees the entire budget for the next frame.
+        await model.emit(delta, chunk)
+        assert (await anext(events)).type == "raw_model_event"
+        await model.emit(delta, chunk)
+        with pytest.raises(BufferError, match="max_buffered_audio_bytes"):
+            await anext(events)
+
+
 async def test_unread_playback_still_counts_after_reading_raw_audio() -> None:
     model = ScriptedRealtimeModel()
     async with await runner(model, 3).run() as session:
@@ -1323,6 +1346,110 @@ async def test_tool_output_resuming_after_overflow_cannot_start_a_response() -> 
     assert not errors
 
 
+@pytest.mark.parametrize("cancel", [False, True], ids=["error", "cancelled"])
+async def test_failed_limited_entry_retains_partial_connection_until_close(cancel: bool) -> None:
+    # The scripted model normally rolls back its connection on setup failure.
+    connected, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Model(ScriptedRealtimeModel):
+        def add_listener(self, listener: RealtimeModelListener) -> None:
+            assert not self.connected, "A replacement could receive the previous conversation."
+            super().add_listener(listener)
+
+        async def connect(self, options: RealtimeModelConfig) -> None:
+            await super().connect(options)
+            if not connected.is_set():
+                connected.set()
+                if cancel:
+                    await asyncio.Event().wait()
+                raise ConnectionError("startup failed")
+
+        async def close(self) -> None:
+            if not closing.is_set():
+                closing.set()
+                await release.wait()
+                raise ConnectionError("close failed")
+            await super().close()
+
+    model = Model(strict=False)
+    old = await runner(model, 3).run()
+    new = await runner(model, None).run()
+    entry = asyncio.create_task(old.enter())
+    try:
+        await asyncio.wait_for(connected.wait(), timeout=2)
+        if cancel:
+            entry.cancel()
+        with pytest.raises(
+            asyncio.CancelledError if cancel else ConnectionError,
+            match=None if cancel else "startup failed",
+        ):
+            await asyncio.wait_for(entry, timeout=2)
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        assert model.connected and not model.listeners
+        with pytest.raises(AssertionError, match="Already connected"):
+            await new.enter()
+        # Join the pending cleanup before allowing the first close to fail.
+        asyncio.get_running_loop().call_soon(release.set)
+        with pytest.raises(ConnectionError, match="close failed"):
+            await old.close()
+    finally:
+        release.set()
+        if not entry.done():
+            entry.cancel()
+        await asyncio.gather(entry, return_exceptions=True)
+
+    with pytest.raises(AssertionError, match="Already connected"):
+        await new.enter()
+    await old.close()
+    assert not model.connected
+    async with new:
+        await old.close()
+        await new.send_audio(b"next")
+        assert model.connected and model.listeners == (new,)
+        assert model.close_calls == 1
+
+
+async def test_failed_entry_closes_transport_even_when_listener_removal_requires_it() -> None:
+    # This transport cannot unregister a listener while its failed connection is live.
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    class Model(ScriptedRealtimeModel):
+        async def connect(self, options: RealtimeModelConfig) -> None:
+            await super().connect(options)
+            if len(self.connect_calls) == 1:
+                raise ConnectionError("setup failed")
+
+        def remove_listener(self, listener: RealtimeModelListener) -> None:
+            if self.connected and len(self.connect_calls) == 1:
+                raise RuntimeError("still connected")
+            super().remove_listener(listener)
+
+        async def close(self) -> None:
+            closing.set()
+            await release.wait()
+            await super().close()
+
+    model = Model(strict=False)
+    run = runner(model, 3)
+    old = await run.run()
+    try:
+        with pytest.raises(ConnectionError, match="setup failed"):
+            await old.enter()
+        await asyncio.wait_for(closing.wait(), timeout=2)
+        asyncio.get_running_loop().call_soon(release.set)
+        with pytest.raises(RuntimeError, match="still connected"):
+            await old.close()
+    finally:
+        release.set()
+
+    assert not model.connected
+    async with await run.run() as new:
+        await old.close()
+        assert model.listeners == (new,)
+        await new.send_audio(b"next")
+        assert model.close_calls == 1
+
+
 @pytest.mark.parametrize("limit", [None, 3])
 async def test_failed_entry_releases_reservation_even_when_unregister_fails(
     limit: int | None,
@@ -1351,14 +1478,17 @@ async def test_failed_entry_releases_reservation_even_when_unregister_fails(
     old = await runner(model, limit).run()
     with pytest.raises(ConnectionError, match="failed setup"):
         await old.enter()
+    await asyncio.wait_for(removed.wait(), timeout=2)
+    # A limited session owns the exclusive attempt even if connect failed before opening.
+    expected_closes = 0 if limit is None else 1
+    assert model.close_calls == expected_closes
     async with await runner(model, 3).run() as new:
-        await asyncio.wait_for(removed.wait(), timeout=2)
         assert model.listeners == (new,)
         await old.close()
         await new.send_audio(b"next")
         assert model.connected
-        assert model.close_calls == 0
-    assert model.close_calls == 1
+        assert model.close_calls == expected_closes
+    assert model.close_calls == expected_closes + 1
 
 
 @pytest.mark.parametrize("first_failure", [0, 1])
