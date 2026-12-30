@@ -140,6 +140,7 @@ from agents.tool_guardrails import (
 )
 from agents.tracing.traces import TraceState
 from agents.usage import Usage
+from integration_tests._contract_state import _redaction_observables
 
 from .test_responses import (
     get_final_output_message,
@@ -11748,6 +11749,136 @@ async def test_resume_recursively_nested_agent_as_tool_decision(
     assert resumed.final_output == f"done-{nesting_edges - 1}"
     assert resumed.interruptions == []
     assert calls == (["one"] if approve else [])
+
+
+def _hosted_mcp_server(label: str) -> HostedMCPTool:
+    return HostedMCPTool(
+        tool_config={
+            "type": "mcp",
+            "server_label": label,
+            "server_url": "https://example.com/mcp",
+            "require_approval": "always",
+        }
+    )
+
+
+def _hosted_mcp_request(label: str, request_id: str) -> McpApprovalRequest:
+    return McpApprovalRequest(
+        id=request_id,
+        type="mcp_approval_request",
+        arguments="{}",
+        name="lookup",
+        server_label=label,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("replacement", "approve"), [(None, True), ("renamed", False)], ids=["removed", "renamed"]
+)
+async def test_pending_hosted_mcp_requires_matching_server_on_restore(
+    replacement: str | None, approve: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    label = "private-server-label"
+    model = ScriptedModel([[_hosted_mcp_request(label, "mcpr_1")], [get_text_message("done")]])
+    agent = Agent(name="test", model=model, tools=[_hosted_mcp_server(label)])
+    paused = await Runner.run(agent, "lookup")
+    saved = paused.to_state().to_string()
+    changed = agent.clone(tools=[] if replacement is None else [_hosted_mcp_server(replacement)])
+
+    caplog.clear()
+    with pytest.raises(UserError, match="pending hosted MCP approval") as exc:
+        await RunState.from_string(changed, saved)
+    assert label not in _redaction_observables(exc.value, caplog.records)
+    assert len(model.calls) == 1
+
+    restored = await RunState.from_string(agent, saved)
+    (pending,) = restored.get_interruptions()
+    if approve:
+        restored.approve(pending)
+    else:
+        restored.reject(pending)
+
+    # Exercise direct JSON restoration with a serialized sandbox without starting a sandbox.
+    decided = restored.to_json()
+    snapshot_id = "private-snapshot-id"
+    session = UnixLocalSandboxSessionState(
+        manifest=Manifest(),
+        snapshot=LocalSnapshot(id=snapshot_id, base_path=Path("/tmp/snapshots")),
+    )
+    decided["sandbox"] = {
+        "backend_id": "unix_local",
+        "session_state": UnixLocalSandboxClient().serialize_session_state(session),
+    }
+    caplog.clear()
+    with pytest.raises(UserError, match="pending hosted MCP approval") as exc:
+        await RunState.from_json(changed, decided)
+    observables = _redaction_observables(exc.value, caplog.records)
+    assert label not in observables
+    assert snapshot_id not in observables
+
+    result = await Runner.run(agent, restored)
+    assert result.final_output == "done"
+    responses = [
+        item for item in model.calls[-1].input if item.get("type") == "mcp_approval_response"
+    ]
+    assert responses == [
+        {"type": "mcp_approval_response", "approval_request_id": "mcpr_1", "approve": approve}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_nested_pending_hosted_mcp_requires_matching_server_on_restore() -> None:
+    inner = Agent(
+        name="inner",
+        model=ScriptedModel([[_hosted_mcp_request("first", "mcpr_1")]]),
+        tools=[_hosted_mcp_server("first")],
+    )
+    outer = Agent(
+        name="outer",
+        model=ScriptedModel([[get_function_tool_call("lookup", '{"input":"query"}')]]),
+        tools=[inner.as_tool(tool_name="lookup", tool_description="Look up a query")],
+    )
+    paused = await Runner.run(outer, "lookup")
+    assert len(paused.interruptions) == 1
+    saved = paused.to_state().to_string()
+    restored = await RunState.from_string(outer, saved)
+    assert len(restored.get_interruptions()) == 1
+
+    inner.tools = []
+    with pytest.raises(UserError, match="pending hosted MCP approval"):
+        await RunState.from_string(outer, saved)
+
+
+@pytest.mark.asyncio
+async def test_completed_hosted_mcp_approval_does_not_require_server_on_restore() -> None:
+    model = ScriptedModel(
+        [
+            [_hosted_mcp_request("first", "mcpr_1"), _hosted_mcp_request("second", "mcpr_2")],
+            [get_text_message("done")],
+        ]
+    )
+    second = _hosted_mcp_server("second")
+    agent = Agent(name="test", model=model, tools=[_hosted_mcp_server("first"), second])
+    paused = await Runner.run(agent, "lookup")
+    state = paused.to_state()
+    state.reject(paused.interruptions[0])
+    partial = await Runner.run(agent, state)
+    saved = partial.to_state().to_json()
+
+    remaining = agent.clone(tools=[second])
+    restored = await RunState.from_json(remaining, saved)
+    (pending,) = restored.get_interruptions()
+    restored.approve(pending)
+    result = await Runner.run(remaining, restored)
+    assert result.final_output == "done"
+    responses = [
+        item for item in model.calls[-1].input if item.get("type") == "mcp_approval_response"
+    ]
+    assert [(i["approval_request_id"], i["approve"]) for i in responses] == [
+        ("mcpr_1", False),
+        ("mcpr_2", True),
+    ]
 
 
 @pytest.mark.asyncio
