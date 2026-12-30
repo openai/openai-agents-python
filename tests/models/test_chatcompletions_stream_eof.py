@@ -3,11 +3,13 @@
 import json
 import sys
 import traceback
+from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx2
 import pytest
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, AsyncStream
+from openai.types.chat import ChatCompletionChunk
 from openai.types.responses import ToolChoiceFunction
 
 from agents import Agent, ModelRetrySettings, ModelSettings, RunConfig, Runner
@@ -197,16 +199,17 @@ async def test_streamed_function_choice_named_like_a_hosted_tool(tool_name: str)
 
 @pytest.mark.parametrize("buffered", [False, True])
 @pytest.mark.parametrize(
-    ("host", "output"),
+    ("host", "output", "retry"),
     [
-        ("api.openai.com", "text"),
-        ("api.openai.com", "tool"),
-        ("api.openai.com", "empty"),
-        ("eu.api.openai.com", "text"),
+        ("api.openai.com", "text", False),
+        ("api.openai.com", "tool", False),
+        ("api.openai.com", "empty", False),
+        ("eu.api.openai.com", "text", False),
+        pytest.param("eu.api.openai.com", "tool", True, id="retry-to-regional-tool"),
     ],
 )
 async def test_official_stream_rejects_eof_before_terminal_choice(
-    host: str, buffered: bool, output: str
+    host: str, buffered: bool, output: str, retry: bool
 ) -> None:
     calls = []
 
@@ -229,12 +232,19 @@ async def test_official_stream_rejects_eof_before_terminal_choice(
         },
         "empty": None,
     }[output]
+    initial_host = "provider.example" if retry else host
+    hosts = []
     http_response = httpx2.Response(
-        200, content=_sse_body(delta, None), headers={"content-type": "text/event-stream"}
+        200,
+        stream=httpx2.ByteStream(_sse_body(delta, None)),
+        headers={"content-type": "text/event-stream"},
     )
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        assert request.url.host == host
+        hosts.append(request.url.host)
+        if retry and len(hosts) == 1:
+            client.base_url = f"https://{host}/v1"
+            return httpx2.Response(429, headers={"retry-after-ms": "1"})
         if host == "eu.api.openai.com":
             # Reconfigure the shared client after dispatch but before headers arrive.
             client.base_url = "https://provider.example/v1"
@@ -242,12 +252,14 @@ async def test_official_stream_rejects_eof_before_terminal_choice(
 
     async with AsyncOpenAI(
         api_key="synthetic",
-        base_url=f"https://{host}/v1",
+        base_url=f"https://{initial_host}/v1",
+        max_retries=1,
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
     ) as client:
         agent = Agent(
             name="Synthetic",
             tools=[lookup],
+            tool_use_behavior="stop_on_first_tool",
             model=OpenAIChatCompletionsModel(
                 "gpt-4o-mini", client, buffer_streamed_tool_calls=buffered
             ),
@@ -261,6 +273,7 @@ async def test_official_stream_rejects_eof_before_terminal_choice(
                 if event.type == "raw_response_event":
                     raw_types.append(event.data.type)
 
+    assert hosts == ([initial_host, host] if retry else [host])
     assert "response.completed" not in raw_types
     assert "response.output_item.done" not in raw_types
     assert result.final_output is None
@@ -364,19 +377,33 @@ async def test_official_stream_accepts_terminal_choice_with_usage_trailer(
     assert result.context_wrapper.usage.total_tokens == 5
 
 
-@pytest.mark.parametrize("buffered", [False, True])
-async def test_third_party_stream_preserves_eof_completion(buffered: bool) -> None:
+@pytest.mark.parametrize(
+    ("route", "buffered"),
+    [("direct", False), ("direct", True), ("retry", False), ("redirect", False)],
+)
+async def test_third_party_stream_preserves_eof_completion(buffered: bool, route: str) -> None:
     body = _sse_body({"content": "Answer"}, None)
+    regional = "https://eu.api.openai.com/v1"
+    compatible = "https://provider.example/v1"
+    hosts = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        assert request.url.host == "provider.example"
-        client.base_url = "https://eu.api.openai.com/v1"
+        hosts.append(request.url.host)
+        if len(hosts) == 1 and route == "retry":
+            client.base_url = compatible
+            return httpx2.Response(429, headers={"retry-after-ms": "1"})
+        if len(hosts) == 1 and route == "redirect":
+            return httpx2.Response(307, headers={"location": f"{compatible}/chat/completions"})
+        client.base_url = regional
         return httpx2.Response(200, content=body, headers={"content-type": "text/event-stream"})
 
     async with AsyncOpenAI(
         api_key="synthetic",
-        base_url="https://provider.example/v1",
-        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler), trust_env=False),
+        base_url=compatible if route == "direct" else regional,
+        max_retries=1,
+        http_client=httpx2.AsyncClient(
+            transport=httpx2.MockTransport(handler), trust_env=False, follow_redirects=True
+        ),
     ) as client:
         result = Runner.run_streamed(
             Agent(
@@ -391,7 +418,50 @@ async def test_third_party_stream_preserves_eof_completion(buffered: bool) -> No
         async for _ in result.stream_events():
             pass
 
+    assert hosts == (
+        ["provider.example"] if route == "direct" else ["eu.api.openai.com", "provider.example"]
+    )
     assert result.final_output == "Answer"
+
+
+@pytest.mark.parametrize("regional", [True, False], ids=["bare-regional", "compatible-no-request"])
+async def test_stream_without_response_url_uses_dispatch_endpoint(
+    regional: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    official = "https://eu.api.openai.com/v1"
+    compatible = "https://provider.example/v1"
+
+    # Custom clients can return a bare iterator or a response without a bound HTTP request.
+    async def create(**kwargs: Any) -> AsyncIterator[ChatCompletionChunk]:
+        client.base_url = compatible if regional else official
+        stream = AsyncStream[ChatCompletionChunk](
+            cast_to=ChatCompletionChunk,
+            response=httpx2.Response(
+                200,
+                content=_sse_body({"content": "Answer"}, None),
+                headers={"content-type": "text/event-stream"},
+            ),
+            client=client,
+        )
+        return aiter(stream) if regional else stream
+
+    async with AsyncOpenAI(
+        api_key="synthetic", base_url=official if regional else compatible
+    ) as client:
+        monkeypatch.setattr(client.chat.completions, "create", create)
+        result = Runner.run_streamed(
+            Agent(name="Synthetic", model=OpenAIChatCompletionsModel("gpt-4o-mini", client)),
+            "Answer",
+            run_config=RunConfig(tracing_disabled=True),
+        )
+        if regional:
+            with pytest.raises(ModelBehaviorError, match="before receiving a finish_reason"):
+                async for _ in result.stream_events():
+                    pass
+        else:
+            async for _ in result.stream_events():
+                pass
+            assert result.final_output == "Answer"
 
 
 @pytest.mark.parametrize("buffered", [False, True])
