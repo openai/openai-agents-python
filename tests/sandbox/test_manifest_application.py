@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -146,6 +147,59 @@ async def test_manifest_applier_only_ephemeral_reapplies_full_ephemeral_director
     assert base_dir == Path("/")
     assert set(entry.children) == {"keep.txt", "nested", "tmp.txt"}
     assert result.files == _materialized(Path("/workspace/tmp"))
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_directory_includes_separate_descendants_once() -> None:
+    apply_entry = AsyncMock(return_value=[])
+    applier = ManifestApplier(
+        mkdir=AsyncMock(), exec_checked_nonzero=AsyncMock(), apply_entry=apply_entry
+    )
+    manifest = Manifest(
+        entries={
+            Manifest._coerce_rel_path(PureWindowsPath("data/tmp/deep/input")): File(content=b"in"),
+            "data": Dir(
+                children={"tmp": Dir(ephemeral=True, children={"nested": File(content=b"n")})}
+            ),
+            "data/tmp/explicit": File(content=b"e", ephemeral=True),
+            r"data\tmp\other": File(content=b"in"),
+            "data/tmp-old/input": File(content=b"out"),
+            "data/TMP/input": File(content=b"out"),
+            "external": GCSMount(
+                bucket="sandbox-bucket",
+                mount_path=Path("mounted"),
+                mount_strategy=InContainerMountStrategy(pattern=MountpointMountPattern()),
+            ),
+            "external/input": File(content=b"out"),
+            "mounted/input": File(content=b"out"),
+        }
+    )
+
+    await applier.apply_manifest(manifest, only_ephemeral=True)
+
+    assert [call.args[1].as_posix() for call in apply_entry.await_args_list] == [
+        "/workspace/data/tmp/deep/input",
+        "/workspace/data/tmp",
+        "/workspace/data/tmp/explicit",
+        "/workspace/data/tmp/other",
+        "/workspace/external",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_workspace_root_includes_separate_entries() -> None:
+    apply_entry = AsyncMock(return_value=[])
+    applier = ManifestApplier(
+        mkdir=AsyncMock(), exec_checked_nonzero=AsyncMock(), apply_entry=apply_entry
+    )
+    manifest = Manifest(entries={".": Dir(ephemeral=True), "input": File(content=b"current")})
+
+    await applier.apply_manifest(manifest, only_ephemeral=True)
+
+    assert [call.args[1] for call in apply_entry.await_args_list] == [
+        Path("/workspace"),
+        Path("/workspace/input"),
+    ]
 
 
 @pytest.mark.asyncio

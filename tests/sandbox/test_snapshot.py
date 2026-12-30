@@ -4,14 +4,17 @@ import asyncio
 import hashlib
 import io
 import subprocess
+import tarfile
 from pathlib import Path
 from typing import Literal
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import PrivateAttr, ValidationError
 
 from agents import RunConfig, Runner
 from agents.sandbox import (
+    LocalSnapshotSpec,
     Manifest,
     RemoteSnapshot,
     RemoteSnapshotSpec,
@@ -19,7 +22,7 @@ from agents.sandbox import (
     SandboxRunConfig,
     resolve_snapshot,
 )
-from agents.sandbox.entries import Dir, File
+from agents.sandbox.entries import BaseEntry, Dir, File
 from agents.sandbox.errors import SnapshotPersistError, SnapshotRestoreError
 from agents.sandbox.materialization import MaterializationResult
 from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient, UnixLocalSandboxSessionState
@@ -900,6 +903,54 @@ async def test_failed_snapshot_resume_preserves_files_for_retry(streamed: bool) 
     finally:
         await client.delete(retry)
     assert len(store.uploads) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["separate", "nested"])
+async def test_snapshot_restores_current_ephemeral_directory_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool
+) -> None:
+    # Keep real UnixLocal writes and archives without launching a nested sandbox for chmod.
+    monkeypatch.setattr(BaseEntry, "_apply_metadata", AsyncMock())
+
+    def manifest(content: bytes) -> Manifest:
+        scratch = Dir(ephemeral=True)
+        entries: dict[str | Path, BaseEntry] = {
+            "scratch": scratch,
+            "scratch-old/note.txt": File(content=b"original"),
+            "removed.txt": File(content=b"remove"),
+        }
+        if nested:
+            scratch.children["input.txt"] = File(content=content)
+        else:
+            entries["scratch/input.txt"] = File(content=content)
+        return Manifest(entries=entries)
+
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    spec = LocalSnapshotSpec(base_path=tmp_path)
+    first = await client.create(manifest=manifest(b"old"), snapshot=spec)
+    try:
+        async with first:
+            saved_id = first.state.snapshot.id
+            root = Path(first.state.manifest.root)
+            assert (root / "scratch/input.txt").read_bytes() == b"old"
+            (root / "scratch-old/note.txt").write_bytes(b"edited")
+            (root / "removed.txt").unlink()
+    finally:
+        await client.delete(first)
+
+    with tarfile.open(tmp_path / f"{saved_id}.tar") as archive:
+        assert not any(Path(name).is_relative_to("scratch") for name in archive.getnames())
+
+    second = await client.create(manifest=manifest(b"current"), snapshot=spec.build(saved_id))
+    try:
+        async with second:
+            root = Path(second.state.manifest.root)
+            assert (root / "scratch/input.txt").read_bytes() == b"current"
+            assert (root / "scratch-old/note.txt").read_bytes() == b"edited"
+            assert not (root / "removed.txt").exists()
+    finally:
+        await client.delete(second)
 
 
 @pytest.mark.asyncio

@@ -905,7 +905,8 @@ class TestDaytonaSandbox:
             session = await client.create(
                 manifest=Manifest(
                     entries={
-                        "original": LocalFile(src=Path("sample.txt")),
+                        "temp": Dir(ephemeral=True),
+                        "temp-old/original": LocalFile(src=Path("sample.txt")),
                         "empty": LocalDir(ephemeral=True),
                         "inline": File(content=b"inline", ephemeral=True),
                     }
@@ -1256,8 +1257,9 @@ class TestDaytonaSandbox:
                     copy.assert_awaited_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [True, False], ids=["nested-file", "separate-directory"])
     async def test_supplied_backend_rejects_saved_ephemeral_input_before_restore(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, nested: bool
     ) -> None:
         daytona = _load_daytona_module(monkeypatch)
         backend = _FakeDaytonaSandbox()
@@ -1269,6 +1271,8 @@ class TestDaytonaSandbox:
                         ephemeral=True, children={"input": LocalFile(src=Path("sample.txt"))}
                     )
                 }
+                if nested
+                else {"temp": Dir(ephemeral=True), "temp/input": LocalDir(src=Path("samples"))}
             ),
             snapshot=RemoteSnapshot(id="snapshot", client_dependency_key="storage"),
         )
@@ -1278,7 +1282,7 @@ class TestDaytonaSandbox:
         storage.exists.return_value = True
         factory = MagicMock(return_value=storage)
         session.set_dependencies(Dependencies().bind_factory("storage", factory, owns_result=True))
-        with patch.object(LocalFile, "apply", return_value=[]) as copy:
+        with patch.object(LocalFile if nested else LocalDir, "apply", return_value=[]) as copy:
             with pytest.raises(ValueError, match="trusted manifest"):
                 async with session:
                     pytest.fail("The ephemeral input cannot be reapplied.")
@@ -1289,8 +1293,9 @@ class TestDaytonaSandbox:
         assert backend.delete_calls == 0
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", [True, False], ids=["nested", "separate"])
     async def test_runner_rechecks_ephemeral_sources_after_serialization(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, nested: bool
     ) -> None:
         daytona = _load_daytona_module(monkeypatch)
 
@@ -1300,10 +1305,11 @@ class TestDaytonaSandbox:
 
         model = ScriptedModel([[get_function_tool_call("confirm", "{}")]])
         agent = SandboxAgent(name="worker", model=model, capabilities=[], tools=[confirm])
+        source = LocalFile(src=Path("sample.txt"))
         manifest = Manifest(
-            entries={
-                "temp": Dir(ephemeral=True, children={"input": LocalFile(src=Path("sample.txt"))})
-            }
+            entries={"temp": Dir(ephemeral=True, children={"input": source})}
+            if nested
+            else {"temp": Dir(ephemeral=True), "temp/input": source}
         )
         async with daytona.DaytonaSandboxClient() as client:
             config = SandboxRunConfig(

@@ -50,6 +50,7 @@ from ....sandbox.session.base_sandbox_session import BaseSandboxSession
 from ....sandbox.session.bounded_read import collect_bounded
 from ....sandbox.session.dependencies import Dependencies
 from ....sandbox.session.manager import Instrumentation
+from ....sandbox.session.manifest_application import _ephemeral_entries
 from ....sandbox.session.pty_output import collect_pty_output
 from ....sandbox.session.pty_types import (
     PTY_PROCESSES_MAX,
@@ -406,17 +407,18 @@ class DaytonaSandboxSessionState(SandboxSessionState):
         self, *, only_ephemeral: bool = False, entries: Iterable[BaseEntry] | None = None
     ) -> bool:
         if entries is None:
-            entries = self.manifest.entries.values()
-        # An ephemeral directory is reapplied with all its children, even persistent ones.
-        pending = [(entry, only_ephemeral) for entry in entries]
+            entries = (
+                (entry for _, entry in _ephemeral_entries(self.manifest))
+                if only_ephemeral
+                else self.manifest.entries.values()
+            )
+        pending = list(entries)
         while pending:
-            entry, ephemeral_only = pending.pop()
-            skip = ephemeral_only and not entry.ephemeral
+            entry = pending.pop()
             if isinstance(entry, Dir):
-                pending.extend((child, skip) for child in entry.children.values())
+                pending.extend(entry.children.values())
             elif (
-                not skip
-                and isinstance(entry, (LocalFile, LocalDir))
+                isinstance(entry, (LocalFile, LocalDir))
                 and entry.src is not None
                 and getattr(entry, _SAVED_LOCAL_SOURCE, False)
             ):
