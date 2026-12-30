@@ -946,9 +946,8 @@ class RunResultStreaming(RunResultBase):
             )
             self._sandbox_cleanup_task = task
 
-        if work is not None:
-            # A cancelled waiter must not cancel deletion, even before it starts.
-            await asyncio.wait((task,))
+        # Cancelling a waiter must not interrupt snapshot persistence or workspace deletion.
+        await asyncio.wait((task,))
         await task
 
     def ensure_sandbox_cleanup_on_completion(self) -> None:
