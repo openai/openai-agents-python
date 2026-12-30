@@ -1054,17 +1054,19 @@ class CloudflareSandboxSession(BaseSandboxSession):
         output_closed: bool,
     ) -> PtyExecUpdate:
         exit_code = entry.exit_code if output_closed else None
-        live_process_id: int | None = process_id
-        if output_closed:
-            async with self._pty_lock:
-                removed = self._pty_processes.pop(process_id, None)
+        # Cleanup can release and reuse the ID while output collection is pending.
+        async with self._pty_lock:
+            registered = self._pty_processes.get(process_id) is entry
+            live = registered and not output_closed
+            if registered and output_closed:
+                del self._pty_processes[process_id]
                 self._reserved_pty_process_ids.discard(process_id)
-            if removed is not None:
-                await self._terminate_pty_entry(removed)
-            live_process_id = None
+
+        if registered and output_closed:
+            await self._terminate_pty_entry(entry)
 
         return PtyExecUpdate(
-            process_id=live_process_id,
+            process_id=process_id if live else None,
             output=output,
             exit_code=exit_code,
             original_token_count=original_token_count,

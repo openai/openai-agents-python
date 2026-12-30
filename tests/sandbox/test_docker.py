@@ -80,6 +80,7 @@ from agents.sandbox.session.workspace_payloads import _LENGTH_FRAMED_STDIN_SCRIP
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
 from agents.sandbox.types import ExecResult, Permissions
 from agents.testing import ScriptedModel
+from tests.sandbox._pty_ownership import hold_pty_update
 
 
 class _FakeDockerContainer:
@@ -4137,6 +4138,7 @@ class _FakePtySocket:
 
 class _FakePtyApi:
     def __init__(self, *, socket: _FakePtySocket | None = None) -> None:
+        self.exec_id = "exec-123"
         self.socket = socket or _FakePtySocket(self)
         self.running = True
         self.exit_code: int | None = None
@@ -4146,7 +4148,7 @@ class _FakePtyApi:
 
     def exec_create(self, container_id: str, cmd: list[str], **kwargs: object) -> dict[str, str]:
         self.exec_create_calls.append({"container_id": container_id, "cmd": cmd, **kwargs})
-        return {"Id": "exec-123"}
+        return {"Id": self.exec_id}
 
     def exec_start(self, exec_id: str, **kwargs: object) -> _FakePtySocket:
         self.exec_start_calls.append({"exec_id": exec_id, **kwargs})
@@ -5449,6 +5451,51 @@ async def test_docker_pty_exec_write_and_poll(monkeypatch: pytest.MonkeyPatch) -
 
     with pytest.raises(PtySessionNotFoundError):
         await session.pty_write_stdin(session_id=started.process_id, chars="")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [False, True])
+async def test_docker_late_pty_output(monkeypatch: pytest.MonkeyPatch, closed: bool) -> None:
+    api = _FakePtyApi()
+    api.socket._chunks.put(b"old")
+    if closed:
+        api.running = False
+        api.exit_code = 7
+        api.socket._chunks.put(None)
+    container = _FakePtyContainer(api)
+    session = DockerSandboxSession(
+        docker_client=object(),
+        container=container,
+        state=DockerSandboxSessionState(
+            manifest=Manifest(root="/workspace"),
+            snapshot=NoopSnapshot(id="snapshot"),
+            image=DEFAULT_PYTHON_SANDBOX_IMAGE,
+            container_id="container",
+            workspace_root_ready=True,
+        ),
+    )
+    monkeypatch.setattr(docker_sandbox.docker_socket, "frames_iter", _fake_frames_iter)
+    try:
+        old = session.pty_exec_start("old", tty=True, yield_time_s=0)
+        async with hold_pty_update(monkeypatch, docker_sandbox, session, old) as pending:
+            replacement = _FakePtyApi()
+            replacement.exec_id = "exec-new"
+            container.client.api = replacement
+            current = await session.pty_exec_start("sh", tty=True, yield_time_s=0)
+            assert current.process_id == 1234
+
+        update = await pending
+        assert update.output == b"old"
+        assert update.exit_code == (7 if closed else None)
+        assert update.process_id is None
+        assert not replacement.socket.closed
+        assert 1234 in session._reserved_pty_process_ids
+        fresh = await session.pty_write_stdin(session_id=1234, chars="fresh\n", yield_time_s=2)
+        assert replacement.socket.sent == [b"fresh\n"]
+        assert fresh.output == b"fresh\n"
+        assert fresh.exit_code == 0
+    finally:
+        await session.pty_terminate_all()
 
 
 @pytest.mark.asyncio
