@@ -3673,6 +3673,11 @@ def test_repository_release_policy_declares_v020_contract_surfaces() -> None:
         }
     ) == (
         {
+            "class_name": "ToolApprovalItem",
+            "module": "agents.items",
+            "names": ["effective_arguments"],
+        },
+        {
             "class_name": "RunResultBase",
             "module": "agents.result",
             "names": ["checkpoint_reason"],

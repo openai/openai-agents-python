@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MethodType
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -24,6 +24,16 @@ class PreparedFunctionArguments:
     args: list[Any]
     kwargs: dict[str, Any]
     unchanged: bool = False
+    parameters: dict[str, Any] | None = field(default=None, repr=False)
+
+    def preview(self) -> dict[str, Any] | None:
+        """Copy validated parameter values without calling application serializers."""
+        if self.parameters is None:
+            return None
+        try:
+            return {name: _project_json(value, set()) for name, value in self.parameters.items()}
+        except (_UninspectableArguments, RecursionError):
+            return None
 
 
 @dataclass

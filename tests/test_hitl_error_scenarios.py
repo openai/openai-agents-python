@@ -755,6 +755,7 @@ async def test_deserialize_interruptions_preserve_mcp_tools(
     deserialized_state = await RunStateClass.from_json(agent, state_json)
     interruptions = deserialized_state.get_interruptions()
     assert len(interruptions) > 0, "Interruptions should be preserved after deserialization"
+    assert interruptions[0].effective_arguments is None
     assert interruptions[0].tool_name == "test_mcp_tool", (
         "MCP tool approval should be preserved, not converted to function"
     )
@@ -959,6 +960,7 @@ async def test_callable_function_approval_fails_closed_for_invalid_arguments(
 
     assert len(result.interruptions) == 1
     assert result.interruptions[0].tool_name == tool.name
+    assert result.interruptions[0].effective_arguments is None
     assert approval_inputs == []
     assert tool_inputs == []
 
