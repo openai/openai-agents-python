@@ -53,6 +53,7 @@ from agents.sandbox.snapshot import NoopSnapshot, RemoteSnapshot, SnapshotBase
 from agents.sandbox.types import ExecResult, ExposedPortEndpoint, User
 from agents.testing import ScriptedModel
 from tests._fake_workspace_paths import resolve_fake_workspace_path
+from tests.sandbox._pty_ownership import hold_pty_update
 from tests.test_responses import get_final_output_message, get_function_tool_call
 from tests.utils.factories import TestSessionState
 
@@ -1837,6 +1838,44 @@ class TestDaytonaSandbox:
         )
         assert finished.process_id is None
         assert finished.exit_code == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("closed", [False, True])
+    async def test_daytona_late_pty_output(
+        self, monkeypatch: pytest.MonkeyPatch, closed: bool
+    ) -> None:
+        provider = _load_daytona_module(monkeypatch)
+        sandbox = _FakeDaytonaSandbox()
+        state = provider.DaytonaSandboxSessionState(
+            manifest=Manifest(root=provider.DEFAULT_DAYTONA_WORKSPACE_ROOT),
+            snapshot=NoopSnapshot(id="snapshot"),
+            sandbox_id=sandbox.id,
+        )
+        session = provider.DaytonaSandboxSession.from_state(state, sandbox=sandbox)
+        try:
+            started = await session.pty_exec_start("python3", tty=True, yield_time_s=0)
+            pid = started.process_id
+            assert pid is not None
+            old = session.pty_write_stdin(
+                session_id=pid, chars="exit\n" if closed else "5 + 5\n", yield_time_s=0
+            )
+            async with hold_pty_update(
+                monkeypatch, provider, session, old, process_id=pid
+            ) as pending:
+                current = await session.pty_exec_start("python3", tty=True, yield_time_s=0)
+                assert current.process_id == pid
+
+            update = await pending
+            assert update.output == (b"" if closed else b"10\n")
+            assert update.exit_code == (0 if closed else None)
+            assert update.process_id is None
+            assert len(sandbox.process.kill_pty_session_calls) == 1
+            assert pid in session._reserved_pty_process_ids
+            fresh = await session.pty_write_stdin(session_id=pid, chars="5 + 5\n", yield_time_s=0)
+            assert fresh.process_id == pid
+            assert fresh.output == b"10\n"
+        finally:
+            await session.pty_terminate_all()
 
     @pytest.mark.asyncio
     async def test_stop_terminates_live_pty_sessions(self, monkeypatch: pytest.MonkeyPatch) -> None:

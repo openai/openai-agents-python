@@ -47,6 +47,7 @@ from agents.sandbox.session.runtime_helpers import (
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
 from agents.sandbox.snapshot import LocalSnapshot, LocalSnapshotSpec
 from agents.sandbox.types import ExecResult
+from tests.sandbox._pty_ownership import hold_pty_update
 
 
 def _with_aio(fn: Callable[..., object]) -> Callable[..., object]:
@@ -4825,6 +4826,55 @@ async def test_modal_pty_start_and_write_stdin(
     assert sandbox.process.stdin.writes == [b"5 + 5\n"]
 
     await session.pty_terminate_all()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [False, True])
+async def test_modal_late_pty_output(monkeypatch: pytest.MonkeyPatch, closed: bool) -> None:
+    provider, _, _ = _load_modal_module(monkeypatch)
+    writes: list[bytes] = []
+    terminated = asyncio.Event()
+    old_process = types.SimpleNamespace(
+        stdout=types.SimpleNamespace(read=_with_aio(io.BytesIO(b"old").read)),
+        stderr=None,
+        poll=_with_aio(lambda: 7 if closed else None),
+        terminate=_with_aio(lambda: None),
+    )
+    replacement = types.SimpleNamespace(
+        stdout=None,
+        stderr=None,
+        stdin=types.SimpleNamespace(write=_with_aio(writes.append)),
+        poll=_with_aio(lambda: None),
+        terminate=_with_aio(terminated.set),
+    )
+    processes = iter([old_process, replacement])
+    sandbox = types.SimpleNamespace(
+        object_id="sb-pty", exec=_with_aio(lambda *args, **kwargs: next(processes))
+    )
+    state = provider.ModalSandboxSessionState(
+        manifest=Manifest(root="/workspace"),
+        snapshot=provider.resolve_snapshot(None, "snapshot"),
+        app_name="sandbox-tests",
+        sandbox_id=sandbox.object_id,
+    )
+    session = provider.ModalSandboxSession.from_state(state, sandbox=sandbox)
+    try:
+        old = session.pty_exec_start("old", tty=True, yield_time_s=0)
+        async with hold_pty_update(monkeypatch, provider, session, old) as pending:
+            current = await session.pty_exec_start("sh", tty=True, yield_time_s=0)
+            assert current.process_id == 1234
+
+        update = await pending
+        assert update.output == b"old"
+        assert update.exit_code == (7 if closed else None)
+        assert update.process_id is None
+        assert not terminated.is_set()
+        assert 1234 in session._reserved_pty_process_ids
+        fresh = await session.pty_write_stdin(session_id=1234, chars="fresh\n", yield_time_s=0)
+        assert fresh.process_id == 1234
+        assert writes == [b"fresh\n"]
+    finally:
+        await session.pty_terminate_all()
 
 
 @pytest.mark.asyncio

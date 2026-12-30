@@ -47,6 +47,7 @@ from agents.sandbox.session.pty_types import PTY_PROCESSES_MAX, allocate_pty_pro
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot, SnapshotBase
 from agents.sandbox.types import ExecResult
 from agents.sandbox.workspace_paths import SandboxPathGrant, WorkspacePathPolicy
+from tests.sandbox._pty_ownership import hold_pty_update
 
 _WORKER_URL = "https://sandbox-cf.example.workers.dev"
 
@@ -1893,6 +1894,39 @@ async def test_cloudflare_pty_write_stdin_sends_input_and_collects_output() -> N
     assert updated.exit_code is None
     assert updated.output == b"10\n"
     assert fake_ws.sent_bytes == [b"5 + 5\n"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", [False, True])
+async def test_cloudflare_late_pty_output(monkeypatch: pytest.MonkeyPatch, closed: bool) -> None:
+    from agents.extensions.sandbox.cloudflare import sandbox as provider
+
+    http = _FakeHttp()
+    ready = _ws_text_frame({"type": "ready"})
+    frames = [ready, _ws_binary_frame(b"old")]
+    if closed:
+        frames.append(_ws_text_frame({"type": "exit", "code": 7}))
+    http.fake_ws = _BlockingFakeWebSocket(frames)
+    session = _make_session(fake_http=http)
+    try:
+        old = session.pty_exec_start("old", tty=True, yield_time_s=0)
+        async with hold_pty_update(monkeypatch, provider, session, old) as pending:
+            ws = _BlockingFakeWebSocket([ready])
+            http.fake_ws = ws
+            current = await session.pty_exec_start("sh", tty=True, yield_time_s=0)
+            assert current.process_id == 1234
+
+        update = await pending
+        assert update.output == b"old"
+        assert update.exit_code == (7 if closed else None)
+        assert update.process_id is None
+        assert not ws.closed
+        assert 1234 in session._reserved_pty_process_ids
+        fresh = await session.pty_write_stdin(session_id=1234, chars="fresh\n", yield_time_s=0)
+        assert fresh.process_id == 1234
+        assert ws.sent_bytes[-1] == b"fresh\n"
+    finally:
+        await session.pty_terminate_all()
 
 
 @pytest.mark.asyncio

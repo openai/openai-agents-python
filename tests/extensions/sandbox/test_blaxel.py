@@ -38,6 +38,7 @@ from agents.sandbox.snapshot import NoopSnapshot
 from agents.sandbox.types import ExposedPortEndpoint
 from agents.sandbox.util.tar_utils import validate_tar_bytes
 from tests._fake_workspace_paths import resolve_fake_workspace_path
+from tests.sandbox._pty_ownership import hold_pty_update
 
 # ---------------------------------------------------------------------------
 # Package re-export test
@@ -2086,6 +2087,40 @@ class TestPtyExec:
         with patch.object(mod, "_import_aiohttp", return_value=fake_aiohttp):
             update = await session.pty_exec_start("echo", "hello", yield_time_s=0.5)
             assert expected_output in update.output
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("closed", [False, True])
+    async def test_blaxel_late_pty_output(
+        self, monkeypatch: pytest.MonkeyPatch, fake_sandbox: _FakeSandboxInstance, closed: bool
+    ) -> None:
+        from agents.extensions.sandbox.blaxel import sandbox as provider
+
+        session = _make_session(fake_sandbox)
+        data = json.dumps({"type": "output", "data": "old"})
+        messages = [_FakeWSMessage(_FakeAiohttp.WSMsgType.TEXT, data)]
+        if closed:
+            messages.append(_FakeWSMessage(_FakeAiohttp.WSMsgType.CLOSE, ""))
+        http = _FakeAiohttp(ws=_FakeWS(messages))
+        monkeypatch.setattr(provider, "_import_aiohttp", lambda: http)
+        try:
+            old = session.pty_exec_start("old", tty=True, yield_time_s=0)
+            async with hold_pty_update(monkeypatch, provider, session, old) as pending:
+                ws = _FakeWS()
+                http = _FakeAiohttp(ws=ws)
+                current = await session.pty_exec_start("sh", tty=True, yield_time_s=0)
+                assert current.process_id == 1234
+
+            update = await pending
+            assert update.output == b"old"
+            assert update.exit_code is None
+            assert update.process_id is None
+            assert not ws._closed
+            assert 1234 in session._reserved_pty_process_ids
+            fresh = await session.pty_write_stdin(session_id=1234, chars="fresh\n", yield_time_s=0)
+            assert fresh.process_id == 1234
+            assert json.loads(ws._sent[-1]) == {"type": "input", "data": "fresh\n"}
+        finally:
+            await session.pty_terminate_all()
 
     @pytest.mark.asyncio
     async def test_pty_exec_start_preserves_active_session(
