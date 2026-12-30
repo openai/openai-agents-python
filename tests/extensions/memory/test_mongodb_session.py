@@ -1,9 +1,6 @@
 """Tests for MongoDBSession using in-process mock objects.
 
-All tests run without a real MongoDB server — or even the ``pymongo``
-package — by injecting lightweight fake classes into ``sys.modules``
-before the module under test is imported.  This keeps the suite fast and
-dependency-free while exercising the full session logic.
+Temporary import stubs let these tests run even when pymongo is unavailable.
 """
 
 from __future__ import annotations
@@ -15,6 +12,7 @@ import sys
 import types
 from collections import defaultdict
 from datetime import datetime, timezone
+from importlib.util import find_spec
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
@@ -281,14 +279,9 @@ class FakeAsyncMongoClient:
         self.admin._closed = True
 
 
-# ---------------------------------------------------------------------------
-# Inject fake pymongo into sys.modules before importing the module under test
-# ---------------------------------------------------------------------------
-
-
-def _make_fake_pymongo_modules() -> None:
+def _make_fake_pymongo_modules(monkeypatch: pytest.MonkeyPatch) -> None:
     """Populate sys.modules with stub pymongo async modules."""
-    pymongo_mod = sys.modules.get("pymongo") or types.ModuleType("pymongo")
+    pymongo_mod = types.ModuleType("pymongo")
 
     async_pkg = types.ModuleType("pymongo.asynchronous")
     collection_mod = types.ModuleType("pymongo.asynchronous.collection")
@@ -301,18 +294,22 @@ def _make_fake_pymongo_modules() -> None:
     driver_info_mod.DriverInfo = FakeDriverInfo  # type: ignore[attr-defined]
     read_preferences_mod.ReadPreference = FakeReadPreference  # type: ignore[attr-defined]
 
-    sys.modules["pymongo"] = pymongo_mod
-    sys.modules["pymongo.asynchronous"] = async_pkg
-    sys.modules["pymongo.asynchronous.collection"] = collection_mod
-    sys.modules["pymongo.asynchronous.mongo_client"] = client_mod
-    sys.modules["pymongo.driver_info"] = driver_info_mod
-    sys.modules["pymongo.read_preferences"] = read_preferences_mod
+    monkeypatch.setitem(sys.modules, "pymongo", pymongo_mod)
+    monkeypatch.setitem(sys.modules, "pymongo.asynchronous", async_pkg)
+    monkeypatch.setitem(sys.modules, "pymongo.asynchronous.collection", collection_mod)
+    monkeypatch.setitem(sys.modules, "pymongo.asynchronous.mongo_client", client_mod)
+    monkeypatch.setitem(sys.modules, "pymongo.driver_info", driver_info_mod)
+    monkeypatch.setitem(sys.modules, "pymongo.read_preferences", read_preferences_mod)
 
 
-_make_fake_pymongo_modules()
+# Other tests in the same worker need the real driver, including pymongo.errors.
+with pytest.MonkeyPatch.context() as patch_modules:
+    if find_spec("pymongo") is None:
+        _make_fake_pymongo_modules(patch_modules)
 
-# Now it's safe to import the module under test.
-from agents.extensions.memory.mongodb_session import MongoDBSession  # noqa: E402
+    from pymongo.read_preferences import ReadPreference
+
+    from agents.extensions.memory.mongodb_session import MongoDBSession
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -516,7 +513,7 @@ async def test_generation_reads_use_primary_after_failed_clear_cleanup(
             return primary_find(query)
 
     def with_options(**kwargs: Any) -> PrimaryCollectionView:
-        assert kwargs == {"read_preference": FakeReadPreference.PRIMARY}
+        assert kwargs == {"read_preference": ReadPreference.PRIMARY}
         return PrimaryCollectionView()
 
     monkeypatch.setattr(sessions, "find", stale_secondary_find)

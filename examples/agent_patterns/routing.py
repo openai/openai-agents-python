@@ -55,6 +55,8 @@ async def main():
                 input=inputs,
             )
             async for event in result.stream_events():
+                if event.type == "agent_updated_stream_event":
+                    print(f"Active agent: {event.new_agent.name}")
                 if not isinstance(event, RawResponsesStreamEvent):
                     continue
                 data = event.data

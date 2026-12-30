@@ -47,6 +47,7 @@ from agents import (
     trace,
 )
 from agents.exceptions import ModelBehaviorError, UserError
+from agents.extensions.handoff_filters import remove_all_tools
 from agents.models._retry_runtime import (
     provider_managed_retries_disabled,
     websocket_pre_event_retries_disabled,
@@ -72,7 +73,12 @@ from agents.retry import (
 from agents.testing import ScriptedModel
 from agents.usage import Usage
 from tests.model_test_helpers import get_response_obj
-from tests.test_responses import get_function_tool, get_function_tool_call, get_text_message
+from tests.test_responses import (
+    get_function_tool,
+    get_function_tool_call,
+    get_handoff_tool_call,
+    get_text_message,
+)
 from tests.testing_processor import fetch_ordered_spans
 
 
@@ -1808,6 +1814,57 @@ async def recording_responses_provider() -> AsyncIterator[
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
     ) as client:
         yield OpenAIProvider(openai_client=client), bodies
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_handoff_without_tools_replays_messages_without_orphaned_ids(
+    recording_responses_provider: tuple[OpenAIProvider, list[dict[str, Any]]],
+) -> None:
+    from openai.types.responses import ResponseReasoningItem
+
+    from agents import TResponseInputItem
+
+    provider, bodies = recording_responses_provider
+    delegate = Agent(name="delegate")
+    model = ScriptedModel()
+    model.enqueue(
+        [
+            ResponseReasoningItem(type="reasoning", id="rs_current", summary=[]),
+            get_text_message("Transferring"),
+            get_handoff_tool_call(delegate),
+        ]
+    )
+    agent = Agent(
+        name="triage", model=model, handoffs=[handoff(delegate, input_filter=remove_all_tools)]
+    )
+    prior: TResponseInputItem = {
+        "role": "assistant",
+        "type": "message",
+        "id": "msg_prior",
+        "status": "completed",
+        "phase": "final_answer",
+        "content": [{"type": "output_text", "text": "Prior reply", "annotations": []}],
+    }
+    await Runner.run(
+        agent,
+        [
+            {**prior, "id": "msg_standalone"},
+            {"type": "reasoning", "id": "rs_prior", "summary": []},
+            prior,
+            {"role": "user", "content": "Help"},
+        ],
+        run_config=RunConfig(model_provider=provider, tracing_disabled=True),
+    )
+
+    (body,) = bodies
+    standalone, retained, user, transfer = body["input"]
+    assert standalone["id"] == "msg_standalone"
+    assert retained == {k: v for k, v in prior.items() if k != "id"}
+    assert prior["id"] == "msg_prior"
+    assert user == {"role": "user", "content": "Help"}
+    assert transfer["content"][0]["text"] == "Transferring"
+    assert "id" not in transfer
 
 
 @pytest.mark.allow_call_model_methods

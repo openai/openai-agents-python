@@ -2085,17 +2085,31 @@ def held_session_items_for_save(
         filtered_requests = {
             key: item for item in view if (key := _held_pair_identity(item)) is not None
         }
-        retained = Counter(_held_view_fingerprint(item) for item in view)
+
+        def match_key(item: TResponseInputItem) -> tuple[str, object]:
+            message_id = item.get("id") if item.get("type") == "message" else None
+            return _held_view_fingerprint(item), message_id
+
+        # Reserve matching message IDs before matching by content alone. Filters can reorder
+        # equal messages, and a provider can reuse the same ID for multiple occurrences.
+        current_keys = [match_key(item) for item in current]
+        retained = Counter(match_key(item) for item in view)
+        exact = Counter(current_keys) & retained
+        remaining = Counter(fingerprint for fingerprint, _ in (retained - exact).elements())
         kept = []
-        for item in current:
+        for item, match in zip(current, current_keys, strict=True):
             if (key := _held_pair_identity(item)) is not None:
                 # Keep the filtered payload when a call retains its pairing identity.
                 kept.append(filtered_requests.get(key, item))
-                continue
-            fingerprint = _held_view_fingerprint(item)
-            if retained[fingerprint]:
+            elif exact[match]:
                 kept.append(item)
-                retained[fingerprint] -= 1
+                exact[match] -= 1
+            elif item.get("type") == "message" and remaining[match[0]]:
+                # A parked message may already lack an ID. Never restore one removed by the filter.
+                if "id" in item:
+                    item = cast(TResponseInputItem, {k: v for k, v in item.items() if k != "id"})
+                kept.append(item)
+                remaining[match[0]] -= 1
         current = kept
     return [*prior, *current]
 

@@ -707,3 +707,58 @@ async def test_handoff_filter_distinguishes_equal_preambles(
         sum("SAME PREAMBLE" in json.dumps(item) for item in await session.get_items())
         == expected_count
     )
+
+
+@pytest.mark.parametrize(
+    ("streamed", "reverse", "shared_id"),
+    [(False, False, False), (True, True, False), (False, False, True)],
+)
+async def test_filtered_approval_retains_replayable_messages(
+    streamed: bool, reverse: bool, shared_id: bool
+) -> None:
+    from openai.types.responses import ResponseReasoningItem
+
+    from agents.extensions.handoff_filters import remove_all_tools
+
+    def filter_messages(data: HandoffInputData) -> HandoffInputData:
+        filtered = remove_all_tools(data)
+        if reverse:
+            return filtered.clone(pre_handoff_items=filtered.pre_handoff_items[::-1])
+        return filtered
+
+    receiver = ScriptedModel([[assistant_message("done")], [assistant_message("next")]])
+    target = Agent(name="target", model=receiver)
+    agent = Agent(
+        name="source",
+        model=ScriptedModel(
+            [
+                [
+                    assistant_message("Sending")
+                    if shared_id
+                    else assistant_message("Sending", item_id="msg_independent"),
+                    ResponseReasoningItem(type="reasoning", id="rs_test", summary=[]),
+                    assistant_message("Sending")
+                    if shared_id
+                    else assistant_message("Sending", item_id="msg_linked"),
+                    function_call("write_thing", {"query": "x"}, call_id="write"),
+                    function_call("transfer_to_target", {}, call_id="handoff"),
+                ]
+            ]
+        ),
+        tools=[write_thing],
+        handoffs=[handoff(target, input_filter=filter_messages)],
+        tool_use_behavior=_DEFERRING_BEHAVIOR,
+        output_guardrails=[always_fine],
+    )
+    session = SimpleListSession()
+    state = await _parked_and_approved(agent, session, streamed=streamed)
+    await _run(agent, state, session, streamed=streamed)
+    await _run(target, "continue", session, streamed=streamed)
+    assert len(receiver.calls) == 2
+    for call in receiver.calls:
+        messages = [item for item in call.input if "Sending" in json.dumps(item)]
+        assert len(messages) == 2
+        ids = [message.get("id") for message in messages]
+        assert ids.count("scripted-message" if shared_id else "msg_independent") == 1
+        assert "msg_linked" not in ids
+        assert all(item.get("type") in (None, "message") for item in call.input)

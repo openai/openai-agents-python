@@ -3,6 +3,7 @@ import asyncio
 from pydantic import BaseModel, Field
 
 from agents import Agent, Runner
+from agents.agent_tool_input import StructuredToolInputBuilderOptions, default_tool_input_builder
 
 """
 This example shows structured input for agent-as-tool calls.
@@ -13,6 +14,12 @@ class TranslationInput(BaseModel):
     text: str = Field(description="Text to translate.")
     source: str = Field(description="Source language code or name.")
     target: str = Field(description="Target language code or name.")
+
+
+def build_translation_input(options: StructuredToolInputBuilderOptions) -> str:
+    # Show which fields passed validation without printing the user's text.
+    print(f"Validated translation fields: {', '.join(options['params'])}")
+    return default_tool_input_builder(options)
 
 
 translator = Agent(
@@ -37,14 +44,10 @@ orchestrator = Agent(
                 "and target language."
             ),
             parameters=TranslationInput,
+            input_builder=build_translation_input,
             # By default, the input schema will be included in a simpler format.
             # Set include_input_schema to true to include the full JSON Schema:
             # include_input_schema=True,
-            # Build a custom prompt from structured input data:
-            # input_builder=lambda options: (
-            #     f'Translate the text "{options["params"]["text"]}" '
-            #     f'from {options["params"]["source"]} to {options["params"]["target"]}.'
-            # ),
         )
     ],
 )

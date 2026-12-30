@@ -62,9 +62,10 @@ async def main():
     # print(latest_items)
     print("Latest 2 items:")
     for i, msg in enumerate(latest_items, 1):
-        role = msg.get("role", "unknown")
-        content = msg.get("content", "")
-        print(f"  {i}. {role}: {content}")
+        if "role" in msg:
+            print(f"  {i}. {msg['role']}: {msg.get('content', '')}")
+        else:
+            print(f"  {i}. {msg.get('type', 'unknown')}")
 
     print(f"\nFetched {len(latest_items)} out of total conversation history.")
 

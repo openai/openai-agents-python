@@ -24,3 +24,13 @@ def report_skill_read(result: RunResult, skill: Skill) -> None:
         print(f"  Skill LOADED - read_skill returned the full {skill.name} procedure.")
     else:
         print(f"  Skill NOT LOADED - no tool returned the {skill.name} procedure.")
+
+
+def report_refund(result: RunResult, *, recorded: bool) -> None:
+    """Report the ledger outcome separately from any further approval requests."""
+    if recorded:
+        print("Simulated refund approved and recorded.")
+    else:
+        print("No simulated refund recorded.")
+    if result.interruptions:
+        print("Still waiting for approval.")

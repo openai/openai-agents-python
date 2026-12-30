@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from agents import Agent, Runner, Skill, trace
 from agents.decorators import tool
 from examples.skills import ASSETS
-from examples.skills._report import AuditHooks, report_skill_read
+from examples.skills._report import AuditHooks, report_refund, report_skill_read
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -26,7 +26,7 @@ def record_refund(
     if any(entry.operation == current.operation for entry in ledger):
         return "Refund already recorded."
     ledger.append(current)
-    return "Recorded"
+    return "Simulated refund approved and recorded."
 
 
 async def simulate(*, observe: bool, approve: bool) -> None:
@@ -48,7 +48,7 @@ async def simulate(*, observe: bool, approve: bool) -> None:
         name="Returns",
         instructions=(
             "Read the returns policy. If the customer requested an eligible refund, "
-            "call issue_refund to request approval. Respect the decision and do not retry."
+            "call issue_refund to request approval. Report its result and do not retry."
         ),
         tools=[issue_refund],
         skills=[policy],
@@ -70,11 +70,7 @@ async def simulate(*, observe: bool, approve: bool) -> None:
         print("  The model did not request an approval.")
     report_skill_read(result, policy)
     print(f"  Simulated refunds recorded for this run - {len(ledger)}")
-    print(
-        "  Still waiting for approval."
-        if result.interruptions
-        else f"  Model answer - {result.final_output}"
-    )
+    report_refund(result, recorded=current in ledger)
 
 
 async def main() -> None:

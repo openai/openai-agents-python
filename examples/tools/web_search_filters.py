@@ -131,7 +131,8 @@ async def main():
         print("### Cited sources ###")
         print()
         for url in cited_urls:
-            print(f"- {url}")
+            note = "" if url in retrieved_urls else " (not listed in retrieved sources)"
+            print(f"- {url}{note}")
         print()
         print("### Retrieved model documentation ###")
         print()
