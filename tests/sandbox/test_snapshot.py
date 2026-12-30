@@ -787,6 +787,70 @@ class _UploadDownloadOnlyRemoteSnapshotClient:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_reader_preserves_snapshot_for_next_run() -> None:
+    uploading = asyncio.Event()
+    release = asyncio.Event()
+    workspaces: list[Path] = []
+    restored: list[bytes] = []
+
+    # Keep real UnixLocal archive creation and restoration, blocking only the upload.
+    class Store(_FakeRemoteSnapshotClient):
+        async def upload(self, snapshot_id: str, data: io.IOBase) -> None:
+            uploading.set()
+            await release.wait()
+            await super().upload(snapshot_id, data)
+
+    def use_workspace(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "finish":
+            root = Path(session.state.manifest.root)
+            workspaces.append(root)
+            report = root / "report.txt"
+            if len(workspaces) == 1:
+                report.write_bytes(b"nine rows")
+            else:
+                restored.append(report.read_bytes())
+
+    store = Store()
+    client = UnixLocalSandboxClient(
+        dependencies=Dependencies().bind_value("store", store),
+        instrumentation=Instrumentation(sinks=[CallbackSink(use_workspace)]),
+        inherit_host_environment=False,
+    )
+    config = RunConfig(
+        sandbox=SandboxRunConfig(
+            client=client, snapshot=RemoteSnapshot(id="chat", client_dependency_key="store")
+        ),
+        tracing_disabled=True,
+    )
+    model = ScriptedModel([[assistant_message("done")], [assistant_message("again")]])
+    agent = SandboxAgent(name="dev", model=model)
+    result = Runner.run_streamed(agent, "write", run_config=config)
+
+    async def consume() -> None:
+        async for _ in result.stream_events():
+            pass
+
+    reader = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(uploading.wait(), timeout=5)
+        reader.cancel()
+        # Let cancellation reach the run wrapper before allowing the upload to finish.
+        assert result.run_loop_task is not None
+        await asyncio.wait_for(asyncio.wait((result.run_loop_task,)), timeout=5)
+        assert workspaces[0].exists()
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(reader, return_exceptions=True), timeout=5)
+
+    assert reader.cancelled()
+    assert not workspaces[0].exists()
+    assert len(store.uploads) == 1
+    await Runner.run(agent, "read", run_config=config)
+    assert store.downloads == ["chat"]
+    assert restored == [b"nine rows"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True], ids=["run", "run_streamed"])
 async def test_failed_snapshot_resume_preserves_files_for_retry(streamed: bool) -> None:
     # Use real UnixLocal archives and inject only a transient storage failure.
