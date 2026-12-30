@@ -3648,12 +3648,16 @@ async def test_failed_session_stop_does_not_log_a_redacted_model_error(
 
     assert exc.value is failure
     record = next(record for record in caplog.records if message in record.getMessage())
-    if sink_failure:
-        assert record.__dict__["openai_agents_diagnostic_context"] == {"sink_type": "CallbackSink"}
     if hide_model:
+        if sink_failure:
+            # Inline sink failures during model error cleanup use the mixed-data logging policy.
+            assert "openai_agents_diagnostic_context" not in vars(record)
         assert record.exc_info is None
+        assert "PRIVATE_MODEL_REQUEST" not in repr(vars(record))
         assert "PRIVATE_MODEL_REQUEST" not in caplog.text
     else:
+        if sink_failure:
+            assert vars(record)["openai_agents_diagnostic_context"] == {"sink_type": "CallbackSink"}
         assert record.exc_info and record.exc_info[1] is not None
         assert record.exc_info[1].__context__ is failure
         assert ("sink failed" if sink_failure else "stop failed") in record.getMessage()
