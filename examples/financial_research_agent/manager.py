@@ -73,9 +73,9 @@ class FinancialResearchManager:
     def __init__(self) -> None:
         self.console = Console()
         self.printer = Printer(self.console)
-        self.research_cutoff = datetime.now(timezone.utc).date().isoformat()
 
     async def run(self, query: str) -> None:
+        research_cutoff = datetime.now(timezone.utc).date().isoformat()
         trace_id = gen_trace_id()
         try:
             with trace("Financial research trace", trace_id=trace_id):
@@ -86,9 +86,11 @@ class FinancialResearchManager:
                     hide_checkmark=True,
                 )
                 self.printer.update_item("start", "Starting financial research...", is_done=True)
-                search_plan = await self._plan_searches(query)
-                search_results = await self._perform_searches(search_plan)
-                report, verification = await self._produce_verified_report(query, search_results)
+                search_plan = await self._plan_searches(query, research_cutoff)
+                search_results = await self._perform_searches(search_plan, research_cutoff)
+                report, verification = await self._produce_verified_report(
+                    query, search_results, research_cutoff
+                )
 
                 final_report = f"Report summary\n\n{report.short_summary}"
                 self.printer.update_item("final_report", final_report, is_done=True)
@@ -107,14 +109,17 @@ class FinancialResearchManager:
         self,
         query: str,
         search_results: Sequence[FinancialSearchEvidence],
+        research_cutoff: str,
     ) -> tuple[FinancialReportData, VerificationResult]:
-        report = await self._write_report(query, search_results)
-        verification = await self._verify_report(query, report, search_results)
+        report = await self._write_report(query, search_results, research_cutoff)
+        verification = await self._verify_report(query, report, search_results, research_cutoff)
         if verification.verified:
             return report, verification
 
-        report = await self._revise_report(query, report, search_results, verification)
-        verification = await self._verify_report(query, report, search_results)
+        report = await self._revise_report(
+            query, report, search_results, research_cutoff, verification
+        )
+        verification = await self._verify_report(query, report, search_results, research_cutoff)
         if not verification.verified:
             raise RuntimeError(
                 "Financial report failed evidence verification after one revision: "
@@ -122,9 +127,11 @@ class FinancialResearchManager:
             )
         return report, verification
 
-    async def _plan_searches(self, query: str) -> FinancialSearchPlan:
+    async def _plan_searches(self, query: str, research_cutoff: str) -> FinancialSearchPlan:
         self.printer.update_item("planning", "Planning searches...")
-        result = await Runner.run(planner_agent, f"Query: {query}")
+        result = await Runner.run(
+            planner_agent, f"Research cutoff (UTC): {research_cutoff}\nQuery: {query}"
+        )
         self.printer.update_item(
             "planning",
             f"Will perform {min(len(result.final_output.searches), MAX_SEARCHES)} searches",
@@ -133,13 +140,13 @@ class FinancialResearchManager:
         return result.final_output_as(FinancialSearchPlan)
 
     async def _perform_searches(
-        self, search_plan: FinancialSearchPlan
+        self, search_plan: FinancialSearchPlan, research_cutoff: str
     ) -> Sequence[FinancialSearchEvidence]:
         with custom_span("Search the web"):
             self.printer.update_item("searching", "Searching...")
             # Enforce the host's search budget before scheduling model-generated work.
             tasks = [
-                asyncio.create_task(self._search(item))
+                asyncio.create_task(self._search(item, research_cutoff))
                 for item in search_plan.searches[:MAX_SEARCHES]
             ]
             results: list[FinancialSearchEvidence] = []
@@ -167,8 +174,13 @@ class FinancialResearchManager:
             self.printer.update_item("searching", summary, is_done=True)
             return results
 
-    async def _search(self, item: FinancialSearchItem) -> FinancialSearchEvidence | None:
-        input_data = f"Search term: {item.query}\nReason: {item.reason}"
+    async def _search(
+        self, item: FinancialSearchItem, research_cutoff: str
+    ) -> FinancialSearchEvidence | None:
+        input_data = (
+            f"Research cutoff (UTC): {research_cutoff}\n"
+            f"Search term: {item.query}\nReason: {item.reason}"
+        )
         try:
             result = await Runner.run(search_agent, input_data)
             search_summary = result.final_output_as(FinancialSearchSummary)
@@ -180,7 +192,7 @@ class FinancialResearchManager:
                 reason=item.reason,
                 summary=search_summary.summary,
                 sources=sources,
-                retrieved_at=self.research_cutoff,
+                retrieved_at=datetime.now(timezone.utc).date().isoformat(),
             )
         except Exception:
             return None
@@ -189,6 +201,7 @@ class FinancialResearchManager:
         self,
         query: str,
         search_results: Sequence[FinancialSearchEvidence],
+        research_cutoff: str,
     ) -> FinancialReportData:
         # Expose the specialist analysts as tools so the writer can invoke them inline
         # and still produce the final FinancialReportData output.
@@ -204,7 +217,7 @@ class FinancialResearchManager:
         )
         writer_with_tools = writer_agent.clone(tools=[fundamentals_tool, risk_tool])
         self.printer.update_item("writing", "Thinking about report...")
-        input_data = self._report_input(query, search_results)
+        input_data = self._report_input(query, search_results, research_cutoff)
         result = Runner.run_streamed(writer_with_tools, input_data)
         update_messages = [
             "Planning report structure...",
@@ -226,12 +239,13 @@ class FinancialResearchManager:
         query: str,
         report: FinancialReportData,
         search_results: Sequence[FinancialSearchEvidence],
+        research_cutoff: str,
         verification: VerificationResult,
     ) -> FinancialReportData:
         self.printer.update_item("revising", "Revising report from verification feedback...")
         revision_agent = writer_agent.clone(instructions=REVISION_PROMPT)
         input_data = (
-            f"{self._report_input(query, search_results)}\n"
+            f"{self._report_input(query, search_results, research_cutoff)}\n"
             f"Existing report:\n{report.model_dump_json()}\n"
             f"Verification feedback:\n{verification.model_dump_json()}"
         )
@@ -244,11 +258,12 @@ class FinancialResearchManager:
         query: str,
         report: FinancialReportData,
         search_results: Sequence[FinancialSearchEvidence],
+        research_cutoff: str,
     ) -> VerificationResult:
         self.printer.update_item("verifying", "Verifying report...")
         result = await Runner.run(
             verifier_agent,
-            self._verification_input(query, report, search_results),
+            self._verification_input(query, report, search_results, research_cutoff),
         )
         self.printer.mark_item_done("verifying")
         return result.final_output_as(VerificationResult)
@@ -258,11 +273,12 @@ class FinancialResearchManager:
         query: str,
         report: FinancialReportData,
         search_results: Sequence[FinancialSearchEvidence],
+        research_cutoff: str,
     ) -> str:
         return json.dumps(
             {
                 "original_query": query,
-                "research_cutoff": self.research_cutoff,
+                "research_cutoff": research_cutoff,
                 "report": report.model_dump(mode="json"),
                 "evidence": [item.model_dump(mode="json") for item in search_results],
                 "allowed_source_urls": sorted(
@@ -276,11 +292,12 @@ class FinancialResearchManager:
         self,
         query: str,
         search_results: Sequence[FinancialSearchEvidence],
+        research_cutoff: str,
     ) -> str:
         return json.dumps(
             {
                 "original_query": query,
-                "research_cutoff": self.research_cutoff,
+                "research_cutoff": research_cutoff,
                 "evidence": [item.model_dump(mode="json") for item in search_results],
             },
             ensure_ascii=False,

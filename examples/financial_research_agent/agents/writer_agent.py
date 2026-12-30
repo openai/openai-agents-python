@@ -11,7 +11,11 @@ WRITER_PROMPT = (
     "questions. If needed, you can call the available analysis tools (e.g. fundamentals_analysis, "
     "risk_analysis) to get short specialist write‑ups to incorporate. Every material numeric or "
     "time-sensitive claim must include an inline Markdown citation using a URL supplied in the "
-    "research evidence. Never invent or alter a source URL."
+    "research evidence. Never invent or alter a source URL. Use only information published "
+    "by the UTC research cutoff. The retrieval date does not establish when a source was "
+    "published. For requests about the latest results, identify the reporting period. If the "
+    "evidence cannot confirm it was the latest as of the cutoff, explicitly say so in both "
+    "the short summary and the full report."
 )
 
 REVISION_PROMPT = (

@@ -1,8 +1,10 @@
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from agents import Runner
+from examples.financial_research_agent import manager as research
 from examples.financial_research_agent.agents.planner_agent import (
     FinancialSearchItem,
     FinancialSearchPlan,
@@ -44,7 +46,9 @@ async def test_financial_research_bounds_planned_searches(
     monkeypatch.setattr(Runner, "run", run_agent)
     manager = object.__new__(FinancialResearchManager)
     manager.printer = Mock()
-    manager.research_cutoff = "2026-09-21"
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 9, 21, tzinfo=timezone.utc)
+    monkeypatch.setattr(research, "datetime", clock)
     produce_report = AsyncMock(
         return_value=(
             FinancialReportData(
@@ -58,11 +62,15 @@ async def test_financial_research_bounds_planned_searches(
     await manager.run("Analyze a company")
 
     assert run_agent.await_count == 1 + expected_count
-    assert run_agent.await_args_list[0].args == (planner_agent, "Query: Analyze a company")
+    assert run_agent.await_args_list[0].args == (
+        planner_agent,
+        "Research cutoff (UTC): 2026-09-21\nQuery: Analyze a company",
+    )
     searches = run_agent.await_args_list[1:]
     assert all(call.args[0] is search_agent for call in searches)
     assert {call.args[1] for call in searches} == {
-        f"Search term: query {index}\nReason: reason {index}" for index in range(expected_count)
+        f"Research cutoff (UTC): 2026-09-21\nSearch term: query {index}\nReason: reason {index}"
+        for index in range(expected_count)
     }
     produce_report.assert_awaited_once()
     assert produce_report.await_args is not None
