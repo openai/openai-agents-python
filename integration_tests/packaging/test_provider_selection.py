@@ -139,9 +139,10 @@ def test_configured_provider_models_require_their_own_credentials(
 
 def test_configured_openai_provider_rejects_placeholder_api_keys(
     monkeypatch: pytest.MonkeyPatch,
+    openai_chat_model: str,
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test_key")
-    monkeypatch.setenv("OPENAI_AGENTS_INTEGRATION_LITELLM_MODELS", "openai/gpt-4.1-mini")
+    monkeypatch.setenv("OPENAI_AGENTS_INTEGRATION_LITELLM_MODELS", openai_chat_model)
     monkeypatch.setenv("OPENAI_AGENTS_INTEGRATION_STRICT", "1")
     item = SimpleNamespace(
         fixturenames=["litellm_models"],

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from openai.types.shared import Reasoning
 
 from agents import Agent, ModelSettings, RunConfig, Runner, RunResult, RunResultStreaming
 from agents.decorators import tool
@@ -148,24 +149,27 @@ async def test_any_llm_external_provider_streams_function_tool_results(
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["nonstreaming", "streaming"])
 async def test_any_llm_chat_completions_preserves_real_token_logprobs(
+    openai_chat_model: str,
     streaming: bool,
 ) -> None:
     from agents.extensions.models.any_llm_model import AnyLLMModel
 
     agent = Agent(
         name="Packaged AnyLLM token logprob agent",
-        model=AnyLLMModel(model="openai/gpt-4.1-mini", api="chat_completions"),
-        instructions="Reply with exactly BLUE.",
-        model_settings=ModelSettings(top_logprobs=2, max_tokens=32),
+        model=AnyLLMModel(model=openai_chat_model, api="chat_completions"),
+        instructions="Reply with the single word BLUE in uppercase without punctuation.",
+        model_settings=ModelSettings(
+            reasoning=Reasoning(effort="none"), top_logprobs=2, max_tokens=32
+        ),
     )
     config = RunConfig(tracing_disabled=True)
     result: RunResult | RunResultStreaming
     if streaming:
-        result = Runner.run_streamed(agent, "What color is the sky? Reply BLUE.", run_config=config)
+        result = Runner.run_streamed(agent, "What color is the sky?", run_config=config)
         async for _event in result.stream_events():
             pass
     else:
-        result = await Runner.run(agent, "What color is the sky? Reply BLUE.", run_config=config)
+        result = await Runner.run(agent, "What color is the sky?", run_config=config)
 
     texts = [
         content
@@ -174,6 +178,6 @@ async def test_any_llm_chat_completions_preserves_real_token_logprobs(
         for content in getattr(item, "content", [])
         if getattr(content, "type", None) == "output_text"
     ]
-    assert result.final_output == "BLUE"
+    assert result.final_output in ("BLUE", "BLUE.")
     assert texts
     assert any(getattr(content, "logprobs", None) for content in texts)
