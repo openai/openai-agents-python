@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import traceback
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,6 +12,7 @@ from openai.types.responses import ResponseReasoningItem
 from openai.types.responses.response_output_item import McpApprovalRequest
 
 from agents import Agent, HostedMCPTool, ModelSettings, RunConfig, Runner, RunState, handoff
+from agents.extensions.memory.async_sqlite_session import AsyncSQLiteSession
 from agents.handoffs import HandoffInputData
 from agents.items import TResponseInputItem
 from agents.memory import OpenAIResponsesCompactionSession, Session, SessionSettings, SQLiteSession
@@ -18,7 +20,7 @@ from agents.memory.session import SessionABC
 from agents.result import RunResult, RunResultStreaming
 from agents.run_config import CallModelData, ModelInputData
 from agents.run_context import RunContextWrapper
-from agents.testing import ScriptedModel
+from agents.testing import ModelStep, ScriptedModel
 from tests.model_test_helpers import get_exact_output_stream_step
 from tests.test_responses import (
     get_function_tool,
@@ -119,6 +121,113 @@ async def test_automatic_compaction_retains_hidden_tool_output_until_full_replay
     client.responses.compact.assert_awaited_once()
     assert LOCAL_OUTPUT in str(client.responses.compact.call_args.kwargs["input"])
     assert await session.get_items() == [summary]
+
+
+@pytest.mark.parametrize("async_store", [False, True], ids=["sqlite", "async-sqlite"])
+async def test_manual_auto_compaction_preserves_another_writers_input(
+    tmp_path: Path, async_store: bool
+) -> None:
+    client = MagicMock()
+    summary = {"type": "compaction", "id": "cmp-test", "encrypted_content": "summary"}
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[summary]))
+    factory = AsyncSQLiteSession if async_store else SQLiteSession
+    first = factory("shared", tmp_path / "chat.db")
+    second = factory("shared", tmp_path / "chat.db")
+
+    def wrap(store: Session) -> OpenAIResponsesCompactionSession:
+        return OpenAIResponsesCompactionSession(
+            "shared", store, client=client, should_trigger_compaction=lambda _: False
+        )
+
+    session, other = wrap(first), wrap(second)
+    note: TResponseInputItem = {"role": "user", "content": "No nuts, please."}
+
+    async def prepare(
+        history: list[TResponseInputItem], new: list[TResponseInputItem]
+    ) -> list[TResponseInputItem]:
+        # The async store confirms contiguous appends, so interleave before the first save.
+        await other.add_items([note])
+        return history + new
+
+    async def reply(_: Any) -> ModelStep:
+        if not async_store:
+            # Reproduce the write during the model request with native SQLite.
+            await other.add_items([note])
+        return ModelStep(output=[get_text_message("Booked.")], response_id="resp-first")
+
+    agent = Agent(
+        name="worker",
+        model=ScriptedModel(
+            steps=[
+                ModelStep.respond(reply),
+                ModelStep(output=[get_text_message("Updated.")], response_id="resp-next"),
+            ]
+        ),
+    )
+    try:
+        config = RunConfig(session_input_callback=prepare) if async_store else None
+        await Runner.run(agent, "Dinner for two.", session=session, run_config=config)
+        before = await other.get_items()
+        assert before[0 if async_store else 1] == note
+        await session.run_compaction({"force": True})
+        assert await other.get_items() == before
+        client.responses.compact.assert_not_awaited()
+
+        # A policy-driven retry must not cache the partial turn again.
+        await session.run_compaction()
+        await other.add_items([{"role": "assistant", "content": "Noted."}])
+
+        # A later turn sees the whole conversation and can compact by response ID again.
+        await Runner.run(agent, "Confirm.", session=session)
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_awaited_once_with(
+            model=session.model, previous_response_id="resp-next"
+        )
+        assert await other.get_items() == [summary]
+    finally:
+        for store in (first, second):
+            if isinstance(store, AsyncSQLiteSession):
+                await store.close()
+            else:
+                store.close()
+
+
+@pytest.mark.parametrize("removal", ["clear", "pop"])
+async def test_manual_auto_retry_cannot_restore_removed_history(
+    tmp_path: Path, removal: str
+) -> None:
+    client = MagicMock()
+    client.responses.compact = AsyncMock(
+        return_value=SimpleNamespace(output=[{"type": "compaction", "encrypted_content": "old"}])
+    )
+    first = SQLiteSession("shared", tmp_path / "chat.db")
+    second = SQLiteSession("shared", tmp_path / "chat.db")
+    session = OpenAIResponsesCompactionSession(
+        "shared", first, client=client, should_trigger_compaction=lambda _: False
+    )
+    other = OpenAIResponsesCompactionSession("shared", second, client=client)
+    model = ScriptedModel(
+        steps=[ModelStep(output=[get_text_message("Booked.")], response_id="resp-old")]
+    )
+    try:
+        await Runner.run(Agent(name="worker", model=model), "Dinner for two.", session=session)
+        original = await other.get_items()
+        await other.add_items([{"role": "user", "content": "Change the booking."}])
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_not_awaited()
+
+        if removal == "clear":
+            await other.clear_session()
+        else:
+            # Remove the extra message and the old answer, leaving a matching prefix.
+            await other.pop_item()
+            await other.pop_item()
+        await session.run_compaction({"force": True})
+        assert await other.get_items() == ([] if removal == "clear" else original[:1])
+        client.responses.compact.assert_not_awaited()
+    finally:
+        first.close()
+        second.close()
 
 
 @pytest.mark.parametrize("mode", ["input", "previous_response_id"])
