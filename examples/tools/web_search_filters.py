@@ -4,7 +4,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from openai.types.responses.web_search_tool import Filters
 from openai.types.shared.reasoning import Reasoning
 
-from agents import Agent, ModelSettings, Runner, WebSearchTool, trace
+from agents import Agent, MessageOutputItem, ModelSettings, Runner, WebSearchTool, trace
 from examples.web_search_utils import extract_url_citations, extract_web_search_source_urls
 
 ALLOWED_DOMAINS = ["developers.openai.com"]
@@ -113,7 +113,8 @@ async def main():
         )
         result = await Runner.run(agent, query)
 
-        citations = extract_url_citations(result.new_items)
+        messages = [item for item in result.new_items if isinstance(item, MessageOutputItem)]
+        citations = extract_url_citations(messages[-1:])
         cited_urls = _normalized_source_urls([citation.url for citation in citations])
         retrieved_urls = _normalized_source_urls(extract_web_search_source_urls(result.new_items))
         model_documentation_urls = [
