@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import traceback
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -192,42 +194,154 @@ async def test_manual_auto_compaction_preserves_another_writers_input(
                 store.close()
 
 
-@pytest.mark.parametrize("removal", ["clear", "pop"])
+@contextmanager
+def _shared_compaction_sessions(
+    tmp_path: Path, client: MagicMock, *, budget: int | None = 2, limit: int | None = None
+) -> Iterator[tuple[OpenAIResponsesCompactionSession, OpenAIResponsesCompactionSession]]:
+    db = tmp_path / "chat.db"
+    with (
+        closing(
+            SQLiteSession("shared", db, session_settings=SessionSettings(limit=limit))
+        ) as first,
+        closing(SQLiteSession("shared", db)) as second,
+    ):
+        yield (
+            OpenAIResponsesCompactionSession(
+                "shared",
+                first,
+                client=client,
+                should_trigger_compaction=lambda _: False,
+                max_rollback_items=budget,
+            ),
+            OpenAIResponsesCompactionSession("shared", second, client=client),
+        )
+
+
+@pytest.mark.parametrize(
+    "removal, budget, limit",
+    [
+        ("clear", None, None),
+        ("pop", None, None),
+        ("undo", 2, None),
+        ("pop", 2, None),
+        ("pop", 2, 0),
+    ],
+)
 async def test_manual_auto_retry_cannot_restore_removed_history(
-    tmp_path: Path, removal: str
+    tmp_path: Path, removal: str, budget: int | None, limit: int | None
 ) -> None:
     client = MagicMock()
     client.responses.compact = AsyncMock(
         return_value=SimpleNamespace(output=[{"type": "compaction", "encrypted_content": "old"}])
     )
-    first = SQLiteSession("shared", tmp_path / "chat.db")
-    second = SQLiteSession("shared", tmp_path / "chat.db")
-    session = OpenAIResponsesCompactionSession(
-        "shared", first, client=client, should_trigger_compaction=lambda _: False
-    )
-    other = OpenAIResponsesCompactionSession("shared", second, client=client)
     model = ScriptedModel(
         steps=[ModelStep(output=[get_text_message("Booked.")], response_id="resp-old")]
     )
-    try:
+    with _shared_compaction_sessions(tmp_path, client, budget=budget, limit=limit) as (
+        session,
+        other,
+    ):
         await Runner.run(Agent(name="worker", model=model), "Dinner for two.", session=session)
         original = await other.get_items()
-        await other.add_items([{"role": "user", "content": "Change the booking."}])
-        await session.run_compaction({"force": True})
+        assert len(original) == 2
+        note: TResponseInputItem = {"role": "user", "content": "Change the booking."}
+        await other.add_items([note])
+        if budget is None:
+            await session.run_compaction({"force": True})
+        else:
+            with pytest.raises(ValueError, match="exceeds max_rollback_items"):
+                await session.run_compaction({"force": True})
+        assert await other.get_items() == [*original, note]
         client.responses.compact.assert_not_awaited()
 
         if removal == "clear":
             await other.clear_session()
+            remaining: list[TResponseInputItem] = []
         else:
-            # Remove the extra message and the old answer, leaving a matching prefix.
-            await other.pop_item()
-            await other.pop_item()
+            assert await other.pop_item() == note
+            remaining = original
+            if removal == "pop":
+                # Removing the old answer leaves a matching prefix.
+                assert await other.pop_item() == original[-1]
+                remaining = original[:1]
         await session.run_compaction({"force": True})
-        assert await other.get_items() == ([] if removal == "clear" else original[:1])
         client.responses.compact.assert_not_awaited()
-    finally:
-        first.close()
-        second.close()
+        assert await other.get_items() == remaining
+
+        if removal == "undo":
+            await session.run_compaction({"force": True, "compaction_mode": "previous_response_id"})
+            client.responses.compact.assert_awaited_once_with(
+                model=session.model, previous_response_id="resp-old"
+            )
+        elif budget is not None:
+            await session.run_compaction({"force": True, "response_id": "resp-supplied"})
+            client.responses.compact.assert_awaited_once_with(
+                model=session.model, previous_response_id="resp-supplied"
+            )
+
+
+async def test_manual_auto_retry_after_rollback_overflow_during_request(tmp_path: Path) -> None:
+    client = MagicMock()
+    note: TResponseInputItem = {"role": "user", "content": "Correction."}
+
+    async def compact(**kwargs: Any) -> SimpleNamespace:
+        # Commit the other writer's append after preflight but before rollback refresh.
+        await other.add_items([note])
+        return SimpleNamespace(output=[])
+
+    client.responses.compact = AsyncMock(side_effect=compact)
+    model = ScriptedModel(
+        steps=[ModelStep(output=[get_text_message("Done.")], response_id="resp-old")]
+    )
+    with _shared_compaction_sessions(tmp_path, client) as (session, other):
+        await Runner.run(Agent(name="worker", model=model), "Hello.", session=session)
+        original = await other.get_items()
+        with pytest.raises(ValueError, match="exceeds max_rollback_items"):
+            await session.run_compaction({"force": True})
+        assert await other.get_items() == [*original, note]
+        assert await other.pop_item() == note
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_awaited_once_with(
+            model=session.model, previous_response_id="resp-old"
+        )
+        assert await other.get_items() == original
+
+
+async def test_manual_auto_overflow_preserves_a_covered_exchange(tmp_path: Path) -> None:
+    client = MagicMock()
+    client.responses.compact = AsyncMock(return_value=SimpleNamespace(output=[]))
+    model = ScriptedModel(
+        steps=[ModelStep(output=[get_text_message("Done.")], response_id="resp-covered")]
+    )
+
+    def add_context(data: CallModelData[Any]) -> ModelInputData:
+        return ModelInputData(
+            input=[{"role": "user", "content": "Model only."}, *data.model_data.input],
+            instructions=data.model_data.instructions,
+        )
+
+    with _shared_compaction_sessions(tmp_path, client, limit=2) as (session, other):
+        await other.add_items([{"role": "user", "content": "Earlier."}])
+        await Runner.run(
+            Agent(name="worker", model=model),
+            "Hello.",
+            session=session,
+            run_config=RunConfig(call_model_input_filter=add_context),
+        )
+        history = await other.get_items()
+        assert len(history) == 3
+        with pytest.raises(ValueError, match="exceeds max_rollback_items"):
+            await session.run_compaction({"force": True})
+        client.responses.compact.assert_not_awaited()
+
+        # Keep only the last turn, which still fits within the model exchange.
+        await other.clear_session()
+        await other.add_items(history[-2:])
+        await session.run_compaction({"force": True})
+        client.responses.compact.assert_awaited_once_with(
+            model=session.model, previous_response_id="resp-covered"
+        )
+        assert await other.get_items() == []
 
 
 @pytest.mark.parametrize("mode", ["input", "previous_response_id"])

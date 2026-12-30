@@ -391,6 +391,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             and self._retained_response
             else None
         )
+        # Outer encryption exposes raw envelopes here. Only compare logical history.
+        rollback_exchange = retained_exchange if read_items is None else None
         snapshot: _CompactionSnapshot | None = None
         if read_snapshot is None:
             read_snapshot = getattr(self.underlying_session, "_get_compaction_snapshot", None)
@@ -417,7 +419,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         elif not is_automatic and self.max_rollback_items is not None:
             # Check all rows that would be replaced without retaining hidden
             # history across the policy callback. Outer encryption verifies below.
-            rollback, _ = await self._read_rollback_items(observe_tail=read_items is None)
+            rollback, _ = await self._read_rollback_items(
+                observe_tail=read_items is None,
+                retained_exchange=rollback_exchange,
+            )
             if read_items is None and not self._check_manual_history(rollback, retained_exchange):
                 return
             del rollback
@@ -666,7 +671,8 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             # Refresh after the API request so rollback cannot revive items that
             # expired while awaiting compaction. This read still honors the budget.
             previous_items, matches = await self._read_rollback_items(
-                observe_tail=read_items is None
+                observe_tail=read_items is None,
+                retained_exchange=rollback_exchange,
             )
             # Expiry can shorten the read or leave the selected envelopes in place.
             # Keep the confirmed tail because a short read can also be a lagging replica.
@@ -680,7 +686,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 return
             # A pending call may become visible only after the provider returns.
             if not is_automatic and not self._check_manual_history(
-                previous_items, retained_exchange if read_items is None else None
+                previous_items, rollback_exchange
             ):
                 return
             stored_output_items = (
@@ -793,6 +799,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         items = _normalize_compaction_session_items(history)
         if exchange[0] and len(self._match_model_suffix(items, exchange)) == len(items):
             return True
+        self._revoke_implicit_response()
+        return False
+
+    def _revoke_implicit_response(self) -> None:
         # Keep the ID for explicit mode, but revoke its evidence for auto retries.
         # A later clear or pop could otherwise make the remaining prefix match.
         assert self._retained_response is not None
@@ -801,10 +811,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         # append its answer before then. Preserve any pending append evidence.
         if isinstance(self._compaction_window, list):
             self._compaction_window = None
-        return False
 
     async def _read_rollback_items(
-        self, *, observe_tail: bool
+        self, *, observe_tail: bool, retained_exchange: _ModelExchange | None = None
     ) -> tuple[list[TResponseInputItem], bool]:
         """Return rollback history and whether it still matches the compaction decision."""
         limit = (
@@ -816,6 +825,9 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         # Even an overflowing read can reveal a retained item that a lagging retry misses.
         matches = not observe_tail or self._observe_compaction_tail(items)
         if self.max_rollback_items is not None and len(items) > self.max_rollback_items:
+            # Even a partial read can prove the exchange has too few occurrences.
+            if retained_exchange is not None and len(items) > len(retained_exchange[0]):
+                self._revoke_implicit_response()
             raise ValueError("Compaction history exceeds max_rollback_items; history was retained")
         return items, matches
 
