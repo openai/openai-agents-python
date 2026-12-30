@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -10,7 +11,9 @@ from agents.run import RunConfig
 from agents.sandbox import Manifest, MemoryLayoutConfig, SandboxAgent, SandboxRunConfig
 from agents.sandbox.capabilities import Filesystem, Memory, Shell
 from agents.sandbox.entries import Dir, File
+from agents.sandbox.errors import ExecNonZeroError
 from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient
+from agents.sandbox.session import BaseSandboxSession
 
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -143,24 +146,27 @@ def _build_engineering_agent(*, model: str, manifest: Manifest) -> SandboxAgent:
     )
 
 
-def _print_tree(
-    root: Path, label: str, relative_path: str, *, print_file_contents: bool = False
+async def _verify_conversation(
+    sandbox: BaseSandboxSession, team: str, session_id: str, prompts: list[str]
 ) -> None:
-    print(f"\n[{label}]")
-    base = root / relative_path
-    if not base.exists():
-        print(f"{relative_path} (missing)")
-        return
-    for path in sorted(base.rglob("*")):
-        if path.is_file():
-            print(path.relative_to(root))
-            if print_file_contents:
-                contents = path.read_text().rstrip()
-                if not contents:
-                    print("    (empty)")
-                else:
-                    for line in contents.splitlines():
-                        print(f"    {line}")
+    path = Path("sessions") / team / f"{session_id}.jsonl"
+    with await sandbox.read(path) as transcript:
+        for turn, prompt in enumerate(prompts, start=1):
+            try:
+                segment = json.loads(transcript.readline())
+            except ValueError:
+                segment = None
+            if (
+                not isinstance(segment, dict)
+                or segment.get("rollout_id") != session_id
+                or segment.get("input") != [{"role": "user", "content": prompt}]
+            ):
+                raise RuntimeError(f"Expected {team} turn {turn} in {path}.")
+        if transcript.readline():
+            raise RuntimeError(f"Unexpected extra turn in {path}.")
+    print(f"\n[{team} sessions]\n{path}")
+    for turn, prompt in enumerate(prompts, start=1):
+        print(f"    Turn {turn}: {prompt}")
 
 
 async def main(*, model: str) -> None:
@@ -169,7 +175,6 @@ async def main(*, model: str) -> None:
     engineering_agent = _build_engineering_agent(model=model, manifest=manifest)
     client = UnixLocalSandboxClient()
     sandbox = await client.create(manifest=manifest)
-    workspace_root = Path(sandbox.state.manifest.root)
 
     try:
         async with sandbox:
@@ -212,15 +217,27 @@ async def main(*, model: str) -> None:
             print("\n[engineering]")
             print(engineering.final_output)
 
-        _print_tree(workspace_root, "gtm memory", "memories/gtm")
-        _print_tree(workspace_root, "engineering memory", "memories/engineering")
-        _print_tree(workspace_root, "gtm sessions", "sessions/gtm", print_file_contents=True)
-        _print_tree(
-            workspace_root,
-            "engineering sessions",
-            "sessions/engineering",
-            print_file_contents=True,
-        )
+            with await sandbox.read(Path("gtm_hypothesis.md")) as hypothesis:
+                if not hypothesis.read().decode("utf-8").strip():
+                    raise RuntimeError("Expected a nonempty gtm_hypothesis.md.")
+
+            # Runs append transcripts immediately. Memory extraction happens during session close.
+            await _verify_conversation(sandbox, "gtm", GTM_SESSION_ID, [GTM_TURN_1, GTM_TURN_2])
+            await _verify_conversation(
+                sandbox, "engineering", ENGINEERING_SESSION_ID, [ENGINEERING_TURN]
+            )
+
+        # The Unix-local workspace remains available until the client deletes it.
+        for team in ("gtm", "engineering"):
+            print(f"\n[{team} memory]")
+            directory = Path("memories") / team
+            try:
+                entries = await sandbox.ls(directory)
+            except ExecNonZeroError:
+                print(f"{directory} (unavailable)")
+                continue
+            for entry in sorted(entries, key=lambda item: item.path):
+                print(directory / Path(entry.path).name)
     finally:
         await client.delete(sandbox)
 
