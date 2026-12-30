@@ -37,6 +37,8 @@ print(result.final_output)  # "Approximately 39 million"
 
 If a run pauses for approval or reaches a [reasoning deadline](../running_agents.md#persistent-reasoning), save `result.to_state()`. Resume with the same session instance or a new instance that uses the same session ID and storage backend. The session keeps the conversation history. The saved run state tells the runner where to continue.
 
+When using `AdvancedSQLiteSession`, each new instance starts on the `main` branch. To continue a conversation on another branch, save its branch ID and call `await session.switch_to_branch(branch_id)` before starting or resuming a run.
+
 For a tool approval, resolve the pending calls before resuming.
 
 ```python
