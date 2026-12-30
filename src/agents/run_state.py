@@ -291,6 +291,10 @@ _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
     "Use unique agent names before starting a persistable run."
 )
+_MISSING_HOSTED_MCP_SERVER = (
+    "Cannot restore a pending hosted MCP approval. "
+    "Provide a HostedMCPTool with the original server_label."
+)
 _PROGRAMMATIC_TOOL_CALLING_MIN_SCHEMA_VERSION = "1.13"
 _HOSTED_MCP_APPROVALS_MIN_SCHEMA_VERSION = "1.14"
 _CURRENT_RESPONSE_OWNERSHIP_MIN_SCHEMA_VERSION = "1.17"
@@ -3055,14 +3059,14 @@ class RunState(Generic[TContext, TAgent]):
                         "RunState sandbox resume state has an invalid envelope",
                         ValueError,
                     )
-                sanitized_sandbox, _redacted = sanitize_run_state_sandbox_mount_authority(
+                # Avoid retaining the payload in traceback locals after clearing state_json.
+                state_json["sandbox"], _redacted = sanitize_run_state_sandbox_mount_authority(
                     state_json["sandbox"],
                     validation_error_factory=lambda message: cast(
                         ValueError,
                         validation_error_factory(message, ValueError),
                     ),
                 )
-                state_json["sandbox"] = sanitized_sandbox
 
             return await _build_run_state_from_json(
                 initial_agent=initial_agent,
@@ -3825,8 +3829,13 @@ async def _restore_pending_nested_agent_tool_runs(
                 strict_context=strict_context,
                 validation_error_factory=validation_error_factory,
             )
-        except Exception:
-            if strict_context or any(_protected_run_states(nested_state_data)):
+        except Exception as error:
+            # A lost child approval cannot be recovered by resuming the parent alone.
+            if (
+                strict_context
+                or _known_run_state_error_message(error) == _MISSING_HOSTED_MCP_SERVER
+                or any(_protected_run_states(nested_state_data))
+            ):
                 raise
             logger.warning(
                 "Failed to deserialize nested agent run state for tool call %s.",
@@ -5820,6 +5829,18 @@ async def _build_run_state_from_json(
         validation_error_factory=validation_error_factory,
     )
 
+    # A partially resolved turn retains completed requests alongside pending ones.
+    # Check bindings only after validating completion records and reconstructing legacy ones.
+    response = state._last_processed_response
+    if response is not None and state._retry_step_open():
+        bound_ids = {run.request_item.id for run in response.mcp_approval_requests}
+        for item in response.new_items:
+            if not isinstance(item, MCPApprovalRequestItem) or item.raw_item.id in bound_ids:
+                continue
+            record = context._tool_invocations.get(item.raw_item.id)
+            if record is None or not record.completed:
+                raise validation_error_factory(_MISSING_HOSTED_MCP_SERVER, UserError)
+
     return state
 
 
@@ -6671,6 +6692,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
         _AMBIGUOUS_HANDOFF_DESTINATION,
         _AMBIGUOUS_MCP_REJECTION,
+        _MISSING_HOSTED_MCP_SERVER,
         "Invalid skill catalog schema version.",
         "RunState cannot distinguish routes to skill owners. Use unique agent names.",
         "Restore the original pinned skill catalog.",
