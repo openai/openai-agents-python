@@ -11,12 +11,13 @@ from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from openai.types.responses import ResponseTextDeltaEvent
+from openai.types.responses import ResponseOutputMessage, ResponseOutputText, ResponseTextDeltaEvent
 from openai.types.responses.response_function_web_search import (
     ActionSearch,
     ActionSearchSource,
     ResponseFunctionWebSearch,
 )
+from openai.types.responses.response_output_text import AnnotationURLCitation
 from pydantic import BaseModel
 
 from agents import (
@@ -62,6 +63,7 @@ from examples.sandbox.sandbox_agents_as_tools import (
     RolloutRiskReview,
     _structured_tool_output_extractor,
 )
+from examples.tools import web_search_filters
 from examples.tools.web_search_filters import _normalized_source_urls
 from examples.web_search_utils import extract_url_citations, extract_web_search_source_urls
 
@@ -151,6 +153,66 @@ def test_web_search_metadata_distinguishes_citations_from_retrieved_sources() ->
             "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
         )
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cite_final", [False, True], ids=["intermediate-only", "both"])
+async def test_web_search_filters_uses_only_final_answer_citations(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], cite_final: bool
+) -> None:
+    sol = "https://developers.openai.com/api/docs/models/gpt-5.6-sol"
+    terra = "https://developers.openai.com/api/docs/models/gpt-5.6-terra"
+
+    def search(query: str, url: str) -> ResponseFunctionWebSearch:
+        return ResponseFunctionWebSearch(
+            id=f"ws_{query}",
+            type="web_search_call",
+            status="completed",
+            action=ActionSearch(
+                type="search", query=query, sources=[ActionSearchSource(type="url", url=url)]
+            ),
+        )
+
+    def message(text: str, url: str | None) -> ResponseOutputMessage:
+        part = ResponseOutputText(type="output_text", text=text, annotations=[])
+        if url:
+            part.annotations.append(
+                AnnotationURLCitation(
+                    type="url_citation", start_index=0, end_index=len(text), title=text, url=url
+                )
+            )
+        return ResponseOutputMessage(
+            id=f"msg_{text}", type="message", role="assistant", status="completed", content=[part]
+        )
+
+    model = ScriptedModel()
+    model.enqueue(
+        [
+            search("sol", sol),
+            message("Sol", sol),
+            search("terra", terra),
+            message("Terra", terra if cite_final else None),
+        ]
+    )
+    real_run = Runner.run
+
+    async def run(agent: Agent, input: str) -> RunResult:
+        return await real_run(agent.clone(model=model), input)
+
+    monkeypatch.setattr(Runner, "run", run)
+    if not cite_final:
+        with pytest.raises(RuntimeError, match="Expected at least one official inline citation"):
+            await web_search_filters.main()
+        assert not capsys.readouterr().out
+    else:
+        await web_search_filters.main()
+        output = capsys.readouterr().out.split("### Cited sources ###")[1]
+        cited, rest = output.split("### Retrieved model documentation ###")
+        retrieved, answer = rest.split("### Final output ###")
+        assert cited.strip() == f"- {terra}"
+        assert retrieved.strip() == f"- {sol}\n- {terra}"
+        assert answer.strip() == "Terra"
+    model.assert_complete()
 
 
 def test_financial_search_evidence_preserves_citations_and_retrieved_sources() -> None:
