@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
 
 from ...run_config import DEFAULT_MAX_MANIFEST_ENTRY_CONCURRENCY
@@ -9,6 +9,33 @@ from ..manifest import Manifest
 from ..materialization import MaterializationResult, MaterializedFile, gather_in_order
 from ..types import ExecResult, User
 from ..workspace_paths import coerce_posix_path, posix_path_as_path
+
+
+def _ephemeral_entries(manifest: Manifest) -> Iterator[tuple[Path, BaseEntry]]:
+    """Select reapplication roots for both materialization and local source checks."""
+    # A separately declared child can precede its parent in the manifest.
+    directories = {
+        coerce_posix_path(path)
+        for path, entry in manifest.iter_entries()
+        if isinstance(entry, Dir) and entry.ephemeral
+    }
+
+    def select(
+        entries: dict[str | Path, BaseEntry], parent: Path
+    ) -> Iterator[tuple[Path, BaseEntry]]:
+        for key, entry in entries.items():
+            path = parent / Manifest._coerce_rel_path(key)
+            if (
+                entry.ephemeral
+                or isinstance(entry, Mount)
+                or any(ancestor in directories for ancestor in coerce_posix_path(path).parents)
+            ):
+                # Dir.apply already handles all children declared inside a selected directory.
+                yield path, entry
+            elif isinstance(entry, Dir):
+                yield from select(entry.children, path)
+
+    yield from select(manifest.entries, Path())
 
 
 class ManifestApplier:
@@ -45,7 +72,9 @@ class ManifestApplier:
 
         entries_to_apply: list[tuple[Path, BaseEntry]] = []
         if only_ephemeral:
-            for rel_dest, artifact in self._ephemeral_entries(manifest):
+            for rel_dest, artifact in _ephemeral_entries(manifest):
+                if isinstance(artifact, Dir):
+                    artifact = artifact.model_copy(deep=True)
                 dest = resolve_workspace_path(root, rel_dest)
                 entries_to_apply.append((dest, artifact))
         else:
@@ -79,39 +108,6 @@ class ManifestApplier:
         for group in manifest.groups:
             for user in group.users:
                 await self._exec_checked_nonzero("usermod", "-aG", group.name, user.name)
-
-    def _ephemeral_entries(self, manifest: Manifest) -> list[tuple[Path, BaseEntry]]:
-        entries: list[tuple[Path, BaseEntry]] = []
-        for rel_dest, artifact in manifest.entries.items():
-            self._collect_ephemeral_entries(
-                rel_dest=Manifest._coerce_rel_path(rel_dest),
-                artifact=artifact,
-                out=entries,
-            )
-        return entries
-
-    def _collect_ephemeral_entries(
-        self,
-        *,
-        rel_dest: Path,
-        artifact: BaseEntry,
-        out: list[tuple[Path, BaseEntry]],
-    ) -> None:
-        manifest_rel = Manifest._coerce_rel_path(rel_dest)
-        Manifest._validate_rel_path(manifest_rel)
-        if artifact.ephemeral or isinstance(artifact, Mount):
-            # Ephemeral directories are reapplied in full, including their durable children.
-            if isinstance(artifact, Dir):
-                artifact = artifact.model_copy(deep=True)
-            out.append((manifest_rel, artifact))
-            return
-        if isinstance(artifact, Dir):
-            for child_name, child_artifact in artifact.children.items():
-                self._collect_ephemeral_entries(
-                    rel_dest=manifest_rel / Manifest._coerce_rel_path(child_name),
-                    artifact=child_artifact,
-                    out=out,
-                )
 
     @staticmethod
     def _paths_overlap(left: Path, right: Path) -> bool:
