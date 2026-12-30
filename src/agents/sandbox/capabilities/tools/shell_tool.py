@@ -132,10 +132,7 @@ class ExecCommandArgs(BaseModel):
     )
     tty: bool = Field(
         default=False,
-        description=(
-            "Whether to allocate a TTY for the command. Defaults to false (plain pipes); set to "
-            "true to open a PTY and access TTY process."
-        ),
+        description="Whether to request a PTY for the command. Defaults to false.",
     )
     yield_time_ms: int = Field(
         default=_DEFAULT_EXEC_YIELD_TIME_MS,
@@ -169,7 +166,8 @@ class ExecCommandTool(FunctionTool):
     tool_name: ClassVar[str] = "exec_command"
     args_model: ClassVar[type[ExecCommandArgs]] = ExecCommandArgs
     tool_description: ClassVar[str] = (
-        "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
+        "Runs a shell command with `tty=false` by default and returns output or a session ID "
+        "for ongoing interaction."
     )
     session: BaseSandboxSession = field(init=False, repr=False, compare=False)
     user: str | User | None = field(default=None, init=False, repr=False, compare=False)
