@@ -137,7 +137,7 @@ from tests.testing_processor import fetch_events, fetch_normalized_spans, fetch_
 from tests.utils.factories import TestSessionState
 from tests.utils.simple_session import SimpleListSession
 
-from ._runtime_fakes import _FakeClient, _FakeSession, _sandbox_run_config
+from ._runtime_fakes import _BlockingClient, _FakeClient, _FakeSession, _sandbox_run_config
 
 
 def test_process_manifest_rejects_custom_pattern_before_deepcopy() -> None:
@@ -3878,7 +3878,9 @@ async def test_session_retry_restores_new_handoff_workspace(tmp_path: Path, stre
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streamed", [False, True])
-@pytest.mark.parametrize("failure", ["stop", "writer_cancelled", "append_and_stop", "append"])
+@pytest.mark.parametrize(
+    "failure", ["stop", "writer_cancelled", "stop_then_cancel", "append_and_stop", "append"]
+)
 async def test_sandbox_save_controls_approval_retry(streamed: bool, failure: str) -> None:
     calls: list[str] = []
 
@@ -3915,6 +3917,11 @@ async def test_sandbox_save_controls_approval_retry(streamed: bool, failure: str
         async def stop(self) -> None:
             raise asyncio.CancelledError()
 
+    class CancelledShutdown(_FailingStopSession):
+        async def shutdown(self) -> None:
+            await super().shutdown()
+            raise asyncio.CancelledError()
+
     history = History()
     healthy = _sandbox_run_config(_FakeClient(_FakeSession(Manifest())))
     first = await Runner.run(agent, "publish", session=history, run_config=healthy)
@@ -3924,8 +3931,12 @@ async def test_sandbox_save_controls_approval_retry(streamed: bool, failure: str
     history.fail = failure in ("append", "append_and_stop")
     session: _FakeSession
     error: type[BaseException]
-    if failure == "writer_cancelled":
-        session = CancelledWriter(Manifest())
+    if failure in ("writer_cancelled", "stop_then_cancel"):
+        session = (
+            CancelledWriter(Manifest())
+            if failure == "writer_cancelled"
+            else CancelledShutdown(Manifest())
+        )
         error = asyncio.CancelledError
     elif failure == "append":
         session = _FakeSession(Manifest())
@@ -3958,6 +3969,66 @@ async def test_sandbox_save_controls_approval_retry(streamed: bool, failure: str
             with pytest.raises(UserError, match="unrecoverable"):
                 await Runner.run(agent, restored, session=history, run_config=healthy)
     assert calls == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_delete_cancellation_survives_an_earlier_shutdown_error() -> None:
+    # Suspend deletion after a successful save and an ordinary release failure.
+    class FailedShutdown(_FakeSession):
+        async def shutdown(self) -> None:
+            raise RuntimeError("shutdown failed")
+
+    session = FailedShutdown(Manifest())
+    client = _BlockingClient(session)
+    agent = SandboxAgent(name="reports", model=ScriptedModel([[get_final_output_message("done")]]))
+    run = asyncio.create_task(Runner.run(agent, "go", run_config=_sandbox_run_config(client)))
+    try:
+        await asyncio.wait_for(client.deleting.wait(), 3)
+    finally:
+        run.cancel()
+        client.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    assert session.stop_calls == session.close_dependency_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_handoff_cleanup_preserves_system_exit_and_releases_remaining_sessions() -> None:
+    # Each handoff owns a session. A failed save must not hide a later process exit.
+    class ExitingSession(_FakeSession):
+        async def stop(self) -> None:
+            raise SystemExit(42)
+
+    sessions = [
+        _FailingStopSession(Manifest()),
+        ExitingSession(Manifest()),
+        _FakeSession(Manifest()),
+    ]
+    remaining = iter(sessions)
+
+    class Client(_ManifestSessionClient):
+        async def create(
+            self,
+            *,
+            snapshot: object | None = None,
+            manifest: Manifest | None = None,
+            options: None = None,
+        ) -> SandboxSession:
+            return self._wrap_session(next(remaining))
+
+    last = SandboxAgent(name="last", model=ScriptedModel([[get_final_output_message("done")]]))
+    middle = SandboxAgent(
+        name="middle", handoffs=[last], model=ScriptedModel([[get_handoff_tool_call(last)]])
+    )
+    first = SandboxAgent(
+        name="first", handoffs=[middle], model=ScriptedModel([[get_handoff_tool_call(middle)]])
+    )
+    with pytest.raises(SystemExit) as caught:
+        await Runner.run(
+            first, "go", run_config=RunConfig(sandbox=SandboxRunConfig(client=Client()))
+        )
+    assert caught.value.code == 42
+    assert all(s.shutdown_calls == s.close_dependency_calls == 1 for s in sessions)
 
 
 @pytest.mark.asyncio

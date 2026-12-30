@@ -54,6 +54,22 @@ def _supports_trace_spans() -> bool:
     return current_trace is not None and current_trace.export() is not None
 
 
+def _select_cleanup_error(previous: BaseException | None, error: BaseException) -> BaseException:
+    """Keep the first failure of each priority while finishing all owned cleanup."""
+    if previous is None:
+        return error
+    if isinstance(error, Exception):
+        return previous
+    if isinstance(previous, Exception):
+        return error
+    # A process exit or interrupt takes precedence even over a pending task cancellation.
+    if isinstance(previous, asyncio.CancelledError) and not isinstance(
+        error, asyncio.CancelledError
+    ):
+        return error
+    return previous
+
+
 class _SandboxSessionResources:
     def __init__(
         self,
@@ -124,8 +140,7 @@ class _SandboxSessionResources:
                 try:
                     await close()
                 except BaseException as exc:
-                    if cleanup_error is None:
-                        cleanup_error = exc
+                    cleanup_error = _select_cleanup_error(cleanup_error, exc)
 
             async def release() -> None:
                 await attempt(self._session.shutdown)
@@ -302,13 +317,16 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 for resources in list(self._resources_by_agent.values()):
                     try:
                         await resources.cleanup()
-                    except BaseException as exc:
+                    except Exception as exc:
                         # Release errors cannot undo a successful stop or mask a later save failure.
-                        if resources.stop_completed and isinstance(exc, Exception):
+                        if resources.stop_completed:
                             if release_error is None:
                                 release_error = exc
                         elif cleanup_error is None:
                             cleanup_error = exc
+                    except BaseException as exc:
+                        # Defer control flow only until the remaining agents have been released.
+                        cleanup_error = _select_cleanup_error(cleanup_error, exc)
                 if cleanup_error is not None:
                     raise cleanup_error
                 if release_error is not None:
