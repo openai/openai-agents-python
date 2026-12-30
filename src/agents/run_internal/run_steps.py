@@ -359,17 +359,16 @@ class SingleStepResult:
     """Whether this step delivers items checkpointed before a failed callback."""
 
     def continuation_step(
-        self, *, resuming: bool, with_session: bool
+        self, *, resuming: bool, with_session: bool, fresh_stream: bool = False
     ) -> NextStepRunAgain | NextStepInterruption | None:
         """Keep the step a caller must resume if saving this turn fails."""
-        if (
-            resuming
-            and with_session
-            and isinstance(self.next_step, NextStepInterruption)
-            and any(isinstance(item, ToolCallOutputItem) for item in self.new_step_items)
-        ):
-            # Keep the original pause for publication only after the save succeeds.
-            return dataclasses.replace(self.next_step, awaiting_session_write=True)
+        if with_session and isinstance(self.next_step, NextStepInterruption):
+            # A fresh stream can export a checkpoint even if only the approval call failed to save.
+            if fresh_stream or (
+                resuming
+                and any(isinstance(item, ToolCallOutputItem) for item in self.new_step_items)
+            ):
+                return dataclasses.replace(self.next_step, awaiting_session_write=True)
         if isinstance(self.next_step, NextStepRunAgain):
             return self.next_step if resuming or self.next_step.checkpoint_reason else None
         if resuming and isinstance(self.next_step, NextStepHandoff):

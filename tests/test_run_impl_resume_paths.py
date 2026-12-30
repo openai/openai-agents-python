@@ -60,7 +60,7 @@ from agents.run_internal.run_loop import (
 )
 from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
 from agents.sandbox.runtime import SandboxRuntime
-from agents.testing import ModelStep, ScriptedModel
+from agents.testing import ModelCall, ModelStep, ScriptedModel
 from agents.tool import Tool
 from agents.tool_guardrails import (
     ToolGuardrailFunctionOutput,
@@ -1319,6 +1319,174 @@ def _charge_pair(items: list[TResponseInputItem]) -> list[str]:
         for item in items
         if isinstance(item, dict) and item.get("call_id") == "charge-1"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["before", "after"])
+@pytest.mark.parametrize("sibling", [False, True], ids=["approval-only", "completed-sibling"])
+async def test_fresh_streamed_approval_recovers_session_append(failure: str, sibling: bool) -> None:
+    session = _FailingResumeSession()
+    effects: list[str] = []
+
+    @tool(needs_approval=True)
+    def notify(order: int) -> str:
+        effects.append(f"notify-{order}")
+        return "sent"
+
+    @tool
+    def charge() -> str:
+        effects.append("charge")
+        return "receipt"
+
+    def request_tools(_call: ModelCall) -> ModelStep:
+        # Arm the failure after the runner has persisted the initial input.
+        session.failure = failure
+        calls = [get_function_tool_call("notify", '{"order":7}', call_id="notify-1")]
+        if sibling:
+            calls.append(get_function_tool_call("charge", "{}", call_id="charge-1"))
+        return ModelStep(output=calls)
+
+    model = ScriptedModel(
+        [ModelStep.respond(request_tools), [get_text_message("done")], [get_text_message("yes")]]
+    )
+    agent = Agent(name="orders", model=model, tools=[charge, notify])
+    failed = Runner.run_streamed(
+        agent, "ship", session=session, run_config=RunConfig(tracing_disabled=True)
+    )
+    with pytest.raises(RuntimeError) as error:
+        async for _ in failed.stream_events():
+            pass
+    assert error.value is session.error
+    assert not failed.interruptions
+    state = failed.to_state()
+    assert not state.get_interruptions()
+    if failure == "after":
+        state = await RunState.from_string(agent, state.to_string())
+        assert not state.get_interruptions()
+
+    recovered = await _run_session_resume(agent, state, session, streamed=True)
+    assert len(model.calls) == 1
+    assert effects == (["charge"] if sibling else [])
+    (approval,) = recovered.interruptions
+    assert approval.raw_item.call_id == "notify-1"
+    assert json.loads(approval.raw_item.arguments) == {"order": 7}
+    saved = await session.get_items()
+    assert saved[0] == {"role": "user", "content": "ship"}
+    assert saved[1].get("type") == "function_call"
+    assert saved[1].get("call_id") == "notify-1"
+    assert len(saved) == (4 if sibling else 2)
+    if sibling:
+        assert _charge_pair(saved) == ["function_call", "function_call_output"]
+        assert saved[-1].get("output") == "receipt"
+
+    state = recovered.to_state()
+    state.approve(approval)
+    result = await _run_session_resume(agent, state, session, streamed=False)
+    assert result.final_output == "done"
+    assert effects == (["charge", "notify-7"] if sibling else ["notify-7"])
+    history = await session.get_items()
+    assert history[:-2] == saved
+    assert history[-2].get("type") == "function_call_output"
+    assert history[-2].get("call_id") == "notify-1"
+    await _run_session_resume(agent, "shipped?", session, streamed=False)
+    assert model.calls[-1].input[:-1] == history
+
+
+@pytest.mark.asyncio
+async def test_fresh_streamed_approval_rejects_partial_session_append() -> None:
+    session = _FailingResumeSession()
+    effects: list[str] = []
+
+    @tool(needs_approval=True)
+    def notify() -> str:
+        effects.append("sent")
+        return "sent"
+
+    @tool
+    def charge() -> str:
+        effects.append("charged")
+        session.failure = "partial"
+        return "receipt"
+
+    model = ScriptedModel(
+        [
+            [
+                get_function_tool_call("charge", "{}", "charge-1"),
+                get_function_tool_call("notify", "{}", "notify-1"),
+            ]
+        ]
+    )
+    agent = Agent(name="orders", model=model, tools=[charge, notify])
+    failed = Runner.run_streamed(
+        agent, "ship", session=session, run_config=RunConfig(tracing_disabled=True)
+    )
+    with pytest.raises(RuntimeError, match="session append failed"):
+        async for _ in failed.stream_events():
+            pass
+    state = await RunState.from_json(agent, failed.to_state().to_json())
+    saved = await session.get_items()
+    assert _charge_pair(saved) == ["function_call"]
+    with pytest.raises(UserError, match="original Session"):
+        await _run_session_resume(agent, state, SimpleListSession("other"), streamed=False)
+    with pytest.raises(UserError, match="ambiguous"):
+        await _run_session_resume(agent, state, session, streamed=True)
+    assert not state.get_interruptions()
+    assert await session.get_items() == saved
+    assert effects == ["charged"]
+    assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancel-append", "compaction-error"])
+async def test_fresh_streamed_approval_recovers_interrupted_save(cancel: bool) -> None:
+    class SessionWithCompaction(_FailingResumeSession):
+        # Fail after acknowledgement through the Session compaction hook.
+        fail_compaction = not cancel
+
+        async def run_compaction(self, args: Any = None) -> None:
+            if self.fail_compaction:
+                self.fail_compaction = False
+                raise RuntimeError("compaction failed")
+
+    session = SessionWithCompaction()
+
+    @tool(needs_approval=True)
+    def notify() -> str:
+        raise AssertionError("The rejected call must never execute.")
+
+    def request_tool(_call: ModelCall) -> ModelStep:
+        session.block_next_add = cancel
+        return ModelStep(output=[get_function_tool_call("notify", "{}", "notify-1")])
+
+    model = ScriptedModel([ModelStep.respond(request_tool), [get_text_message("done")]])
+    agent = Agent(name="orders", model=model, tools=[notify])
+    failed = Runner.run_streamed(
+        agent, "ship", session=session, run_config=RunConfig(tracing_disabled=True)
+    )
+    if cancel:
+        try:
+            await asyncio.wait_for(session.add_started.wait(), timeout=5)
+            failed.cancel()
+            async for _ in failed.stream_events():
+                pass
+        finally:
+            session.release_add.set()
+    else:
+        with pytest.raises(RuntimeError, match="compaction failed"):
+            async for _ in failed.stream_events():
+                pass
+    assert not failed.interruptions
+    state = failed.to_state()
+    assert not state.get_interruptions()
+    recovered = await _run_session_resume(agent, state, session, streamed=False)
+    assert len(model.calls) == 1
+    (approval,) = recovered.interruptions
+    assert approval.raw_item.call_id == "notify-1"
+    assert len(await session.get_items()) == 2
+    state = recovered.to_state()
+    state.reject(approval, rejection_message="declined")
+    await _run_session_resume(agent, state, session, streamed=False)
+    assert model.calls[-1].input[-1]["output"] == "declined"
 
 
 @pytest.mark.asyncio

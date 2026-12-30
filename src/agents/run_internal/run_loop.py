@@ -2741,15 +2741,13 @@ async def start_streaming(
                     run_state._current_step = NextStepRunAgain()
                 # A cooperative agent tool still owns its approval and any unsettled outputs.
                 owner = _current_owner()
+                owns_turn = owner is None or owner.delegation is None
                 continuation = turn_result.continuation_step(
-                    resuming=resuming_continuation and (owner is None or owner.delegation is None),
+                    resuming=resuming_continuation and owns_turn,
                     with_session=session is not None and server_conversation_tracker is None,
+                    fresh_stream=not is_resumed_state and owns_turn,
                 )
-                publish_history = (
-                    continuation is None
-                    and (owner is None or owner.delegation is None)
-                    and (input_queue is not None)
-                )
+                publish_history = continuation is None and owns_turn and input_queue is not None
                 # Publish final answers only after output guardrails and persistence succeed.
                 if publish_history and not isinstance(turn_result.next_step, NextStepFinalOutput):
                     _record_streamed_turn(streamed_result, turn_result.processed_response)
