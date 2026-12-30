@@ -94,7 +94,7 @@ def route_to_human_queue(
     reason: str,
     summary: str,
 ) -> dict[str, Any]:
-    """Route a synthetic case to a human queue after explicit approval."""
+    """Request a handoff to a human queue. The program asks a person to approve it before anything is queued."""
     payload = {
         "queue": queue,
         "priority": priority,
