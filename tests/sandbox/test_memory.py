@@ -6,8 +6,10 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Any, cast, get_type_hints
+from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
@@ -54,6 +56,7 @@ from agents.sandbox import (
     MemoryReadConfig,
     SandboxAgent,
     SandboxRunConfig,
+    WorkspaceReadNotFoundError,
 )
 from agents.sandbox.capabilities import Memory
 from agents.sandbox.memory.manager import (
@@ -82,6 +85,7 @@ from agents.sandbox.runtime import _stream_memory_input_override
 from agents.sandbox.workspace_paths import SandboxWorkspaceScope
 from agents.testing import ModelStep, ScriptedModel, scripted_sandbox_session
 from agents.tracing import custom_span, get_current_span, get_current_trace, trace
+from examples.sandbox import memory_multi_agent_multiturn as memory_example
 from tests.model_test_helpers import get_response_obj
 from tests.sandbox._filesystem_test_session import FilesystemTestSandboxClient
 from tests.test_responses import get_final_output_message, get_text_message
@@ -1446,6 +1450,105 @@ async def test_sandbox_memory_uses_custom_layout() -> None:
         assert (root / "agent_memory" / "memory_summary.md").read_text() == "summary entry\n"
     finally:
         await _cleanup_session(client, session, close=not closed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "hypothesis", ["Contact healthcare teams.", "  ", None], ids=["saved", "blank", "missing"]
+)
+async def test_multi_agent_memory_example(
+    monkeypatch: pytest.MonkeyPatch, hypothesis: str | None
+) -> None:
+    # The memory manager needs persistent files across runs and extraction during session close.
+    client = _DeleteTrackingFilesystemTestSandboxClient()
+    monkeypatch.setattr(memory_example, "UnixLocalSandboxClient", lambda: client)
+    model = ScriptedModel(steps=[[get_final_output_message("Focus on healthcare.")]])
+    if hypothesis is not None:
+        model.enqueue(
+            [
+                ResponseCustomToolCall(
+                    type="custom_tool_call",
+                    name="apply_patch",
+                    call_id="hypothesis",
+                    input=json.dumps(
+                        {
+                            "type": "create_file",
+                            "path": "gtm_hypothesis.md",
+                            "diff": f"+{hypothesis}\n",
+                        }
+                    ),
+                )
+            ]
+        )
+    model.enqueue([get_final_output_message("Saved the hypothesis.")])
+    model.enqueue([get_final_output_message("Fixed the invoice.")])
+    monkeypatch.setattr(memory_example, "RunConfig", partial(RunConfig, model=model))
+    extraction = ScriptedModel(
+        steps=[[_phase_one_message(slug="", summary="", raw_memory="")] for _ in range(2)]
+    )
+    generate = MemoryGenerateConfig(phase_one_model=extraction, phase_two_model=ScriptedModel())
+    monkeypatch.setattr(memory_example, "Memory", partial(Memory, generate=generate))
+
+    if hypothesis and hypothesis.strip():
+        await memory_example.main(model="offline")
+    else:
+        error = WorkspaceReadNotFoundError if hypothesis is None else RuntimeError
+        with pytest.raises(error, match="gtm_hypothesis"):
+            await memory_example.main(model="offline")
+
+    assert len(extraction.calls) == 2
+    assert len(client.deleted_roots) == 1
+    assert not client.deleted_roots[0].exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    ["empty", "malformed", "missing-turn", "duplicate", "mixed", "extra", "missing-engineering"],
+)
+async def test_multi_agent_memory_example_rejects_bad_transcripts(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    def segment(prompt: str, session_id: str = memory_example.GTM_SESSION_ID) -> bytes:
+        return (
+            json.dumps({"rollout_id": session_id, "input": [{"role": "user", "content": prompt}]})
+            + "\n"
+        ).encode()
+
+    first = segment(memory_example.GTM_TURN_1)
+    second = segment(memory_example.GTM_TURN_2)
+    transcripts = {
+        "empty": b"",
+        "malformed": first + b"invalid\n",
+        "missing-turn": first,
+        "duplicate": first + first,
+        "mixed": first + segment(memory_example.GTM_TURN_2, memory_example.ENGINEERING_SESSION_ID),
+        "extra": first + second + segment(memory_example.ENGINEERING_TURN),
+        "missing-engineering": first + second,
+    }
+    missing = WorkspaceReadNotFoundError(
+        path=Path("sessions/engineering/eng-invoice-test-fix.jsonl")
+    )
+    sandbox = scripted_sandbox_session(
+        [
+            {"method": "read", "result": io.BytesIO(b"Outreach plan")},
+            {"method": "read", "result": io.BytesIO(transcripts[case])},
+            {"method": "read", "error": missing},
+        ]
+    )
+    client = AsyncMock()
+    client.create.return_value = sandbox
+    monkeypatch.setattr(memory_example, "UnixLocalSandboxClient", lambda: client)
+    monkeypatch.setattr(memory_example, "Runner", AsyncMock())
+
+    if case == "missing-engineering":
+        with pytest.raises(WorkspaceReadNotFoundError, match="sessions/engineering"):
+            await memory_example.main(model="offline")
+    else:
+        with pytest.raises(RuntimeError, match="sessions/gtm"):
+            await memory_example.main(model="offline")
+    assert not await sandbox.running()
+    client.delete.assert_awaited_once_with(sandbox)
 
 
 @pytest.mark.asyncio
