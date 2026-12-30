@@ -2684,6 +2684,7 @@ async def test_e2b_delete_after_failed_context_entry(monkeypatch: pytest.MonkeyP
         ("start", "stop"),
         ("start", "shutdown"),
         ("persist_workspace", "shutdown"),
+        ("hydrate_workspace", "shutdown"),
         ("stop", "shutdown"),
     ],
 )
@@ -2726,6 +2727,8 @@ async def test_e2b_start_callback_rejects_reentrant_cleanup(
                 await session.start()
             elif operation == "stop":
                 await session.stop()
+            elif operation == "hydrate_workspace":
+                await session.hydrate_workspace(io.BytesIO(_tar_bytes()))
             else:
                 await session.persist_workspace()
         cause = raised.value.__context__
@@ -3122,6 +3125,176 @@ async def test_e2b_delete_waits_for_direct_workspace_export(
     assert events[1].data["bytes"] == len(payload)
     assert releases_during_export == 0
     assert (sandbox.pause_calls, sandbox.kill_calls) == ((1, 0) if pause else (0, 1))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "cleanup, pause, block_event",
+    [("delete", False, False), ("aclose", True, False), ("both", False, True)],
+)
+async def test_e2b_cleanup_waits_for_direct_native_restore(
+    monkeypatch: pytest.MonkeyPatch, cleanup: str, pause: bool, block_event: bool
+) -> None:
+    original = _FakeE2BSandbox()
+    replacement = _FakeE2BSandbox()
+    replacement.sandbox_id = "sb-replacement"
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+    events: list[SandboxSessionEvent] = []
+
+    async def block() -> None:
+        blocked.set()
+        await release.wait()
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.op == "hydrate_workspace":
+            events.append(event)
+            if block_event and event.phase == "start":
+                await block()
+
+    client, session = await _create_e2b_session(
+        monkeypatch,
+        original,
+        pause_on_exit=pause,
+        workspace_persistence="snapshot",
+        instrumentation=Instrumentation(sinks=[CallbackSink(observe)]),
+    )
+    await session.start()
+    archive = await session.persist_workspace()
+
+    # Suspend provider creation after the old sandbox has already been retired.
+    class Factory:
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            if not block_event:
+                await block()
+            return replacement
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    started = asyncio.Event()
+
+    async def close(operation: str) -> None:
+        started.set()
+        if operation == "delete":
+            await client.delete(session)
+        else:
+            await session.aclose()
+
+    closing: list[asyncio.Task[None]] = []
+    with archive:
+        restoring = asyncio.create_task(session.hydrate_workspace(archive))
+        try:
+            await asyncio.wait_for(blocked.wait(), timeout=5)
+            for operation in ["aclose", "delete"] if cleanup == "both" else [cleanup]:
+                started.clear()
+                closing.append(asyncio.create_task(close(operation)))
+                await started.wait()
+            early = (original.kill_calls, original.pause_calls, any(t.done() for t in closing))
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(restoring, *closing), timeout=5)
+
+    assert early == (0 if block_event else 1, 0, False)
+    assert [event.phase for event in events] == ["start", "finish"]
+    assert events[0].data["untar_dir"] == str(session.state.manifest.root)
+    assert isinstance(session.state, E2BSandboxSessionState)
+    assert session.state.sandbox_id == replacement.sandbox_id
+    assert (original.kill_calls, original.pause_calls) == (1, 0)
+    assert (replacement.kill_calls, replacement.pause_calls) == ((0, 1) if pause else (1, 0))
+    await client.delete(session)
+    assert replacement.kill_calls + replacement.pause_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["extract", "remove", "failure", "cancel"])
+async def test_e2b_cleanup_waits_for_direct_tar_restore(
+    monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    sandbox = _FakeE2BSandbox()
+    client, session = await _create_e2b_session(monkeypatch, sandbox)
+    await session.start()
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+    closing = asyncio.Event()
+    order: list[str] = []
+
+    # Observe the actual extraction and temporary file removal requests.
+    async def run(command: str, **kwargs: object) -> _FakeE2BResult:
+        step = "remove" if command.startswith("rm -f --") else "extract"
+        order.append(step)
+        if step == "extract" and phase == "failure":
+            return _FakeE2BResult(exit_code=2)
+        if step == ("extract" if phase in ("extract", "cancel") else "remove"):
+            blocked.set()
+            await release.wait()
+        if step == "remove":
+            order.append("removed")
+        return _FakeE2BResult()
+
+    async def close() -> None:
+        closing.set()
+        if phase == "extract":
+            await client.delete(session)
+        else:
+            await session.aclose()
+        order.append("closed")
+
+    monkeypatch.setattr(sandbox.commands, "run", run)
+    restoring = asyncio.create_task(session.hydrate_workspace(io.BytesIO(_tar_bytes())))
+    try:
+        await asyncio.wait_for(blocked.wait(), timeout=5)
+        cleanup = asyncio.create_task(close())
+        await closing.wait()
+        early_kills = sandbox.kill_calls
+        if phase == "cancel":
+            restoring.cancel()
+    finally:
+        release.set()
+    if phase == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(restoring, timeout=5)
+    elif phase == "failure":
+        with pytest.raises(WorkspaceArchiveWriteError) as exc:
+            await asyncio.wait_for(restoring, timeout=5)
+        assert exc.value.context["reason"] == "hydrate_nonzero_exit"
+    else:
+        await asyncio.wait_for(restoring, timeout=5)
+    await asyncio.wait_for(cleanup, timeout=5)
+    assert early_kills == 0
+    assert order == ["extract", "remove", "removed", "closed"]
+    assert sandbox.kill_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_e2b_restore_finish_can_shutdown_after_failed_native_creation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = _FakeE2BSandbox()
+    finished = asyncio.Event()
+
+    async def observe(event: SandboxSessionEvent, inner: BaseSandboxSession) -> None:
+        if event.op == "hydrate_workspace" and event.phase == "finish":
+            await asyncio.gather(inner.shutdown())
+            finished.set()
+
+    client, session = await _create_e2b_session(
+        monkeypatch, sandbox, instrumentation=Instrumentation(sinks=[CallbackSink(observe)])
+    )
+
+    class Factory:
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            raise RuntimeError("creation failed")
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    archive = io.BytesIO(e2b_module._encode_e2b_snapshot_ref(snapshot_id="snap-123"))
+    with pytest.raises(WorkspaceArchiveWriteError) as exc:
+        await asyncio.wait_for(session.hydrate_workspace(archive), timeout=5)
+    assert exc.value.context["reason"] == "native_snapshot_restore_failed"
+    assert finished.is_set()
+    await client.delete(session)
+    assert isinstance(session.state, E2BSandboxSessionState)
+    assert session.state.sandbox_id == sandbox.sandbox_id
 
 
 @pytest.mark.asyncio

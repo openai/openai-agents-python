@@ -755,6 +755,7 @@ class _E2BCloseLock(asyncio.Lock):
     def __init__(self, lifecycle_lock: asyncio.Lock, session_id: uuid.UUID) -> None:
         super().__init__()
         self._lifecycle_lock = lifecycle_lock
+        self.restore_lock = asyncio.Lock()
         self.session_id = session_id
         self._reservations: dict[asyncio.Lock, object] = {}
         self._cleanup_steps: dict[object, _CleanupPhase] = {}
@@ -808,17 +809,22 @@ class _E2BCloseLock(asyncio.Lock):
     def owns_close(self, *, shutdown: bool = False) -> bool:
         return self.owner is asyncio.current_task() or (shutdown and self.in_cleanup())
 
-    def target(self, *, shutdown: bool = False) -> _CleanupTarget:
+    async def target(self, *, shutdown: bool = False) -> _CleanupTarget:
         self.check_reentry()
         # Stop and shutdown inside aclose belong to the original close request.
         if self.owns_close(shutdown=shutdown):
             return self._owner_target
-        return _CleanupTarget(self, self.requested_start, self.restore_generation)
+        requested_start = self.requested_start
+        # Queue behind earlier direct restores only. Later replacements must remain free
+        # to supersede this target during PTY cleanup or a pending provider pause.
+        async with self.restore_lock:
+            return _CleanupTarget(self, requested_start, self.restore_generation)
 
-    async def acquire(self) -> Literal[True]:
+    async def acquire(self, target: _CleanupTarget | None = None) -> Literal[True]:
         if self._inherited_close():
             raise RuntimeError("Cannot wait for E2B cleanup from its own callback.")
-        target = self.target()
+        if target is None:
+            target = await self.target()
         await super().acquire()
         try:
             # Let an earlier shutdown finish pausing before any pre-stop hook can wake it.
@@ -832,6 +838,15 @@ class _E2BCloseLock(asyncio.Lock):
             super().release()
             raise
         return True
+
+    @asynccontextmanager
+    async def join(self, target: _CleanupTarget) -> AsyncIterator[None]:
+        # Joining another close must not queue behind restores requested after this cleanup.
+        await self.acquire(target)
+        try:
+            yield
+        finally:
+            self.release()
 
     def release(self) -> None:
         _cleanup_source.reset(self._source_token)
@@ -1196,7 +1211,7 @@ class E2BSandboxSession(BaseSandboxSession):
 
     async def stop(self) -> None:
         # Repeating snapshot commands after a successful pause can wake the sandbox again.
-        target = self._close_lock.target()
+        target = await self._close_lock.target()
         async with self._lifecycle_lock:
             # Each handle must still stop its own PTYs after a reconnect.
             if self._can_stop(target):
@@ -1239,13 +1254,13 @@ class E2BSandboxSession(BaseSandboxSession):
     @redact_mount_error_data
     async def _shutdown(self, *, deleting: bool) -> None:
         close_lock = self._close_lock
-        target = close_lock.target(shutdown=not deleting)
+        target = await close_lock.target(shutdown=not deleting)
         deadline: float | None = None
         while True:
             owns_close = close_lock.owns_close(shutdown=not deleting)
             active_close = close_lock if close_lock.locked() and not owns_close else None
             async with (
-                active_close or nullcontext(),
+                active_close.join(target) if active_close else nullcontext(),
                 self._lifecycle_lock,
                 self._export_lock,
                 self._release_state.pty_lifecycle_lock,
@@ -2162,8 +2177,22 @@ class E2BSandboxSession(BaseSandboxSession):
         assert raw is not None
         return io.BytesIO(raw)
 
+    @asynccontextmanager
+    async def _restore_request(self) -> AsyncIterator[None]:
+        lock = self._close_lock
+        # Restore callbacks can export, so an export callback must not wait for a restore.
+        lock.check_reentry(lock.restore_lock)
+        lock.check_reentry(self._export_lock)
+        async with lock.reserve(lock.restore_lock):
+            yield
+
     async def hydrate_workspace(self, data: io.IOBase) -> None:
-        await self._hydrate_workspace(data, clear_before_extract=False)
+        if asyncio.current_task() is self._startup_task:
+            # Startup already owns its target through the lifecycle reservation.
+            await self._hydrate_workspace(data, clear_before_extract=False)
+            return
+        async with self._restore_request():
+            await self._hydrate_workspace(data, clear_before_extract=False)
 
     async def _hydrate_workspace(self, data: io.IOBase, *, clear_before_extract: bool) -> None:
         root = self._workspace_root_path()
@@ -2320,6 +2349,19 @@ class _E2BSandboxSessionWrapper(SandboxSession):
                     return await self._export_workspace(inner._persist_workspace_locked)
 
             return await self._annotate_workspace_export(run)
+
+    async def hydrate_workspace(self, data: io.IOBase) -> None:
+        inner = cast(E2BSandboxSession, self._inner)
+        async with AsyncExitStack() as pending:
+            await pending.enter_async_context(inner._restore_request())
+
+            async def run() -> None:
+                async with pending.pop_all():
+                    await self._import_workspace(
+                        lambda: inner._hydrate_workspace(data, clear_before_extract=False)
+                    )
+
+            await self._annotate_workspace_hydration(data, run)
 
     @redact_mount_error_data
     async def aclose(self) -> None:
