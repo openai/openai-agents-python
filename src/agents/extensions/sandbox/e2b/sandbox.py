@@ -46,6 +46,7 @@ from ....sandbox.errors import (
     ExecTimeoutError,
     ExecTransportError,
     ExposedPortUnavailableError,
+    PtySessionNotFoundError,
     WorkspaceArchiveReadError,
     WorkspaceArchiveWriteError,
     WorkspaceReadNotFoundError,
@@ -716,6 +717,7 @@ class E2BSandboxSessionState(SandboxSessionState):
 class _E2BPtyProcessEntry:
     handle: object
     tty: bool
+    sandbox: object = field(repr=False)
     output_chunks: deque[bytes] = field(default_factory=deque)
     output_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     output_notify: asyncio.Event = field(default_factory=asyncio.Event)
@@ -1465,7 +1467,7 @@ class E2BSandboxSession(BaseSandboxSession):
         exec_timeout = self._coerce_exec_timeout(timeout)
         timeout_error_types = _e2b_timeout_error_types()
 
-        entry = _E2BPtyProcessEntry(handle=None, tty=tty)
+        entry = _E2BPtyProcessEntry(handle=None, tty=tty, sandbox=sandbox)
 
         async def _append_output(payload: bytes | bytearray | str | object) -> None:
             if isinstance(payload, bytes):
@@ -1573,7 +1575,10 @@ class E2BSandboxSession(BaseSandboxSession):
             if chars:
                 if not entry.tty:
                     raise RuntimeError("stdin is not available for this process")
-                await self._sandbox.pty.send_stdin(
+                sandbox = self._sandbox
+                if entry.sandbox is not sandbox:
+                    raise PtySessionNotFoundError(session_id=session_id)
+                await sandbox.pty.send_stdin(
                     cast(Any, entry.handle).pid,
                     chars.encode("utf-8"),
                     request_timeout=self.state.timeouts.fast_op_s,
@@ -1838,18 +1843,19 @@ class E2BSandboxSession(BaseSandboxSession):
         output_closed: bool,
     ) -> PtyExecUpdate:
         exit_code = self._entry_exit_code(entry) if output_closed else None
-        live_process_id: int | None = process_id
-
-        if exit_code is not None:
-            async with self._pty_lock:
-                removed = self._pty_processes.pop(process_id, None)
+        # Output collection can outlive a restore, cleanup, or reuse of the same ID.
+        async with self._pty_lock:
+            registered = self._pty_processes.get(process_id) is entry
+            live = registered and entry.sandbox is self._sandbox and exit_code is None
+            if registered and exit_code is not None:
+                del self._pty_processes[process_id]
                 self._reserved_pty_process_ids.discard(process_id)
-            if removed is not None:
-                await self._terminate_pty_entry(removed)
-            live_process_id = None
+
+        if registered and exit_code is not None:
+            await self._terminate_pty_entry(entry)
 
         return PtyExecUpdate(
-            process_id=live_process_id,
+            process_id=process_id if live else None,
             output=output,
             exit_code=exit_code,
             original_token_count=original_token_count,

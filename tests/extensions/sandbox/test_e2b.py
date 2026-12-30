@@ -10,8 +10,8 @@ import shlex
 import sys
 import tarfile
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator, Coroutine
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -54,6 +54,7 @@ from agents.sandbox.errors import (
     ExecTransportError,
     InvalidManifestPathError,
     MountConfigError,
+    PtySessionNotFoundError,
     WorkspaceArchiveReadError,
     WorkspaceArchiveWriteError,
     WorkspaceStartError,
@@ -69,6 +70,7 @@ from agents.sandbox.session import (
 )
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.dependencies import Dependencies
+from agents.sandbox.session.pty_types import PtyExecUpdate
 from agents.sandbox.session.runtime_helpers import (
     RESOLVE_WORKSPACE_PATH_COMMAND,
     WORKSPACE_FINGERPRINT_HELPER,
@@ -2445,7 +2447,8 @@ async def test_e2b_pty_start_non_tty_keeps_session_until_waiter_closes_output() 
 
 @pytest.mark.asyncio
 async def test_e2b_waiter_closes_output_after_pending_callback_append() -> None:
-    entry = _E2BPtyProcessEntry(handle=_FakeE2BAsyncCommandHandle(), tty=False)
+    sandbox = _FakeE2BSandbox()
+    entry = _E2BPtyProcessEntry(handle=_FakeE2BAsyncCommandHandle(), tty=False, sandbox=sandbox)
     await entry.output_lock.acquire()
 
     async def append_terminal_tail() -> None:
@@ -2462,7 +2465,7 @@ async def test_e2b_waiter_closes_output_after_pending_callback_append() -> None:
             sandbox_id="sandbox-id",
             workspace_root_ready=True,
         ),
-        sandbox=_FakeE2BSandbox(),
+        sandbox=sandbox,
     )
     waiter_task = asyncio.create_task(session._run_pty_waiter(entry))  # noqa: SLF001
     await asyncio.sleep(0)
@@ -2492,11 +2495,13 @@ def test_e2b_prune_prefers_settled_output_over_exit_visible_entry() -> None:
         sandbox=sandbox,
     )
     exit_visible = _E2BPtyProcessEntry(
+        sandbox=sandbox,
         handle=_FakeE2BAsyncCommandHandle(initial_exit_code=0),
         tty=False,
         last_used=0,
     )
     settled = _E2BPtyProcessEntry(
+        sandbox=sandbox,
         handle=_FakeE2BAsyncCommandHandle(initial_exit_code=0),
         tty=False,
         last_used=1,
@@ -2505,6 +2510,7 @@ def test_e2b_prune_prefers_settled_output_over_exit_visible_entry() -> None:
     session._pty_processes = {1: exit_visible, 2: settled}  # noqa: SLF001
     for process_id in range(3, PTY_PROCESSES_MAX + 1):
         session._pty_processes[process_id] = _E2BPtyProcessEntry(  # noqa: SLF001
+            sandbox=sandbox,
             handle=_FakeE2BAsyncCommandHandle(),
             tty=False,
             last_used=float(process_id),
@@ -5031,6 +5037,151 @@ async def test_e2b_delete_does_not_release_replacement_during_pty_cleanup(
     assert replacement.kill_calls == 1
 
 
+async def _restore_e2b_snapshot(
+    monkeypatch: pytest.MonkeyPatch, session: SandboxSession, snapshot: io.IOBase
+) -> _FakeE2BSandbox:
+    replacement = _FakeE2BSandbox()
+    replacement.sandbox_id = "sb-restored"
+
+    class Factory:
+        @staticmethod
+        async def create(**kwargs: object) -> _FakeE2BSandbox:
+            return replacement
+
+    monkeypatch.setattr(e2b_module, "_import_sandbox_class", lambda _: Factory)
+    await session.hydrate_workspace(snapshot)
+    return replacement
+
+
+@asynccontextmanager
+async def _hold_pty_output(
+    monkeypatch: pytest.MonkeyPatch, operation: Coroutine[Any, Any, PtyExecUpdate]
+) -> AsyncIterator[asyncio.Task[PtyExecUpdate]]:
+    # Provider callbacks cannot suspend the caller between output collection and finalization.
+    collected = asyncio.Event()
+    release = asyncio.Event()
+    collect = e2b_module.collect_pty_output
+
+    async def delayed_collect(**kwargs: Any) -> tuple[bytes, int | None, bool]:
+        result = await collect(**kwargs)
+        collected.set()
+        await release.wait()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(e2b_module, "collect_pty_output", delayed_collect)
+        pending = asyncio.create_task(operation)
+        try:
+            await asyncio.wait_for(collected.wait(), timeout=5)
+        except BaseException:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+            raise
+    try:
+        yield pending
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["start", "write", "restore"])
+async def test_e2b_late_pty_output_omits_stale_id(
+    monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    sandbox = _FakeE2BSandbox()
+    client, session = await _create_e2b_session(
+        monkeypatch, sandbox, pause_on_exit=True, workspace_persistence="snapshot"
+    )
+    try:
+        await session.start()
+        if phase == "write":
+            started = await session.pty_exec_start("sh", shell=False, tty=True, yield_time_s=0)
+            assert started.process_id is not None
+            operation = session.pty_write_stdin(
+                session_id=started.process_id, chars="next\n", yield_time_s=0
+            )
+        else:
+            operation = session.pty_exec_start("sh", shell=False, tty=True, yield_time_s=0)
+
+        sandbox.pty.stdin_output_chunks = [b"old output"]
+        async with _hold_pty_output(monkeypatch, operation) as pending:
+            if phase == "restore":
+                await _restore_e2b_snapshot(monkeypatch, session, await session.persist_workspace())
+            else:
+                await asyncio.wait_for(client.delete(session), timeout=5)
+                assert sandbox.pty.handle.wait_cancelled
+                assert sandbox.pause_calls == 1
+
+        update = await pending
+        assert update.process_id is None
+        assert update.output == b"old output"
+        assert update.exit_code is None
+    finally:
+        await client.delete(session)
+
+
+@pytest.mark.asyncio
+async def test_e2b_late_pty_output_cannot_terminate_reused_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sandbox = _FakeE2BSandbox()
+    client, session = await _create_e2b_session(monkeypatch, sandbox)
+    monkeypatch.setattr(e2b_module, "allocate_pty_process_id", lambda used: 1234)
+    try:
+        await session.start()
+        sandbox.pty.handle = _FakeE2BPtyHandle(result_exit_code=7, wait_never=False)
+        operation = session.pty_exec_start("exit 7", tty=True, yield_time_s=5)
+        async with _hold_pty_output(monkeypatch, operation) as pending:
+            await session.pty_terminate_all()
+            sandbox.pty.handle = _FakeE2BPtyHandle()
+            current = await session.pty_exec_start("sh", shell=False, tty=True, yield_time_s=0)
+            assert current.process_id == 1234
+
+        update = await pending
+        assert update.process_id is None
+        assert update.exit_code == 7
+        assert sandbox.pty.handle.kill_calls == 0
+        fresh = await session.pty_write_stdin(session_id=1234, chars="fresh\n", yield_time_s=0)
+        assert fresh.process_id == 1234
+        assert sandbox.pty.handle.stdin_payloads == [b"sh\n", b"fresh\n"]
+    finally:
+        await client.delete(session)
+
+
+@pytest.mark.asyncio
+async def test_e2b_native_restore_rejects_input_to_registered_pty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = _FakeE2BSandbox()
+    client, session = await _create_e2b_session(
+        monkeypatch, original, workspace_persistence="snapshot"
+    )
+    try:
+        await session.start()
+        snapshot = await session.persist_workspace()
+        old = await session.pty_exec_start("sh", shell=False, tty=True, yield_time_s=0)
+        assert old.process_id is not None
+        replacement = await _restore_e2b_snapshot(monkeypatch, session, snapshot)
+
+        with pytest.raises(PtySessionNotFoundError):
+            await session.pty_write_stdin(
+                session_id=old.process_id, chars="stale\n", yield_time_s=0
+            )
+        assert original.pty.handle.stdin_payloads == [b"sh\n"]
+        assert replacement.pty.handle.stdin_payloads == []
+
+        current = await session.pty_exec_start("sh", shell=False, tty=True, yield_time_s=0)
+        assert current.process_id is not None
+        update = await session.pty_write_stdin(
+            session_id=current.process_id, chars="fresh\n", yield_time_s=0
+        )
+        assert update.process_id == current.process_id
+        assert replacement.pty.handle.stdin_payloads == [b"sh\n", b"fresh\n"]
+    finally:
+        await client.delete(session)
+
+
 @pytest.mark.asyncio
 async def test_e2b_native_restore_rolls_back_unregistered_pty(
     monkeypatch: pytest.MonkeyPatch,
@@ -5906,7 +6057,8 @@ async def test_e2b_indeterminate_wait_does_not_close_surviving_output(
     wait_error: BaseException,
 ) -> None:
     handle = _FakeE2BAsyncCommandHandle(wait_error=wait_error)
-    entry = _E2BPtyProcessEntry(handle=handle, tty=False)
+    sandbox = _FakeE2BSandbox()
+    entry = _E2BPtyProcessEntry(handle=handle, tty=False, sandbox=sandbox)
     session = E2BSandboxSession.from_state(
         E2BSandboxSessionState(
             session_id=uuid.uuid4(),
@@ -5915,7 +6067,7 @@ async def test_e2b_indeterminate_wait_does_not_close_surviving_output(
             sandbox_id="sandbox-id",
             workspace_root_ready=True,
         ),
-        sandbox=_FakeE2BSandbox(),
+        sandbox=sandbox,
     )
     session._pty_processes[1] = entry  # noqa: SLF001
     if isinstance(wait_error, asyncio.CancelledError):
