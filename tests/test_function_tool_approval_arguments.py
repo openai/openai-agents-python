@@ -17,13 +17,14 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     Field,
+    StringConstraints,
     ValidationInfo,
     field_serializer,
     field_validator,
     model_validator,
 )
 
-from agents import Agent, RunConfig, RunHooks, Runner, RunState
+from agents import Agent, RunConfig, RunHooks, Runner, RunState, tool_namespace
 from agents.decorators import tool
 from agents.exceptions import ModelBehaviorError
 from agents.items import ToolCallOutputItem
@@ -52,6 +53,112 @@ def scripted_agent(function_tool, arguments):
         ]
     )
     return Agent(name="test", model=model, tools=[function_tool])
+
+
+@pytest.mark.parametrize("arguments", ['{"to":"A","dryRun":true}', '{"to":"A"}'])
+async def test_approval_previews_default_without_changing_the_queued_call(arguments):
+    effects = []
+
+    def policy(_ctx, _params, _id):
+        pytest.fail("Changed inputs must bypass the policy.")
+
+    @tool(strict_mode=False, needs_approval=policy)
+    async def pay(to: str, dry_run: bool = False) -> str:
+        effects.append((to, dry_run))
+        return "ok"
+
+    agent = scripted_agent(pay, arguments)
+    result = await run_agent(agent, "go")
+    item = result.interruptions[0]
+    assert item.arguments == arguments
+    assert item.effective_arguments == {"to": "A", "dry_run": False}
+    snapshot = result.to_state().to_string()
+    assert "effective_arguments" not in snapshot
+    state = await RunState.from_string(agent, snapshot)
+    pending = state.get_interruptions()[0]
+    assert pending.arguments == arguments
+    assert pending.effective_arguments == {"to": "A", "dry_run": False}
+    assert not effects
+    state.approve(pending)
+    await run_agent(agent, state)
+    assert effects == [("A", False)]
+
+
+async def test_streamed_approval_previews_python_names_and_detaches_nested_values():
+    effects = []
+
+    @tool(needs_approval=True)
+    async def inspect_paths(
+        paths: Annotated[
+            list[Annotated[str, StringConstraints(to_lower=True)]], Field(alias="files")
+        ],
+    ) -> str:
+        effects.append(paths)
+        return "ok"
+
+    arguments = '{"files":["Report.csv"]}'
+    agent = scripted_agent(inspect_paths, arguments)
+    result = await run_agent(agent, "go", streamed=True)
+    item = result.interruptions[0]
+    preview = item.effective_arguments
+    assert preview is not None
+    assert preview == {"paths": ["report.csv"]}
+    preview["paths"].append("changed")
+    assert item.arguments == arguments
+    assert item.effective_arguments == {"paths": ["report.csv"]}
+    assert not effects
+    state = result.to_state()
+    state.approve(item)
+    await run_agent(agent, state, streamed=True)
+    assert effects == [["report.csv"]]
+
+
+async def test_approval_preview_does_not_guess_from_a_dynamic_catalog():
+    effects = []
+
+    @tool(name_override="pay", needs_approval=True, strict_mode=False)
+    def configured(dry_run: bool = True) -> str:
+        pytest.fail("The configured tool is not in the active catalog.")
+
+    @tool(needs_approval=True, strict_mode=False)
+    def pay(dry_run: bool = False) -> str:
+        effects.append(dry_run)
+        return "ok"
+
+    class CatalogAgent(Agent):
+        async def get_all_tools(self, run_context):
+            return [pay]
+
+    agent = CatalogAgent(name="test", tools=[configured], model=scripted_agent(pay, "{}").model)
+    result = await run_agent(agent, "go")
+    assert result.interruptions[0].effective_arguments is None
+    state = await RunState.from_string(agent, result.to_state().to_string())
+    pending = state.get_interruptions()[0]
+    assert pending.effective_arguments is None
+    assert not effects
+    state.approve(pending)
+    await run_agent(agent, state)
+    assert effects == [False]
+
+
+async def test_approval_preview_respects_namespace_and_distinguishes_empty_parameters():
+    @tool(needs_approval=True)
+    def lookup() -> str:
+        return "ok"
+
+    @tool(name_override="lookup", needs_approval=True)
+    def other(value: int = 42) -> str:
+        return str(value)
+
+    model = ScriptedModel()
+    model.enqueue([get_function_tool_call("lookup", "{}", call_id="one", namespace="local")])
+    tools = tool_namespace(name="local", description="Local tools", tools=[lookup])
+    agent = Agent(name="test", tools=[other, *tools], model=model)
+    result = await run_agent(agent, "go")
+    item = result.interruptions[0]
+    assert item.effective_arguments == {}
+    agent.tools = [other]
+    assert item.effective_arguments is None
 
 
 @pytest.mark.parametrize("streamed", [False, True])
@@ -406,6 +513,8 @@ async def test_defaults_and_alias_keep_existing_policy(
 
     result = await run_agent(scripted_agent(operation, arguments), "go", streamed)
     assert bool(result.interruptions) is interrupted
+    if interrupted:
+        assert result.interruptions[0].effective_arguments == {"target": "protected"}
     assert len(seen) == expected_calls
     assert executed == ([] if interrupted else ["safe"])
 
@@ -589,6 +698,7 @@ async def test_invalid_typed_input_requires_approval_before_failure_policy(failu
         agent = scripted_agent(operation, arguments)
         paused = await run_agent(agent, "go", mode == "streamed", hooks=Hooks())
         assert paused.interruptions
+        assert paused.interruptions[0].effective_arguments is None
         assert not seen and not formatted and not callbacks and not effects
         state = await RunState.from_string(agent, paused.to_state().to_string())
         if not approve:
@@ -1055,7 +1165,10 @@ async def test_application_validation_waits_for_explicit_approval(kind, approve,
     agent = scripted_agent(decorated, arguments)
     paused = await run_agent(agent, "go", streamed)
     assert paused.interruptions and events == []
+    assert paused.interruptions[0].effective_arguments is None
     state = await RunState.from_string(agent, paused.to_state().to_string())
+    assert state.get_interruptions()[0].effective_arguments is None
+    assert events == []
     if approve:
         state.approve(state.get_interruptions()[0])
     else:
@@ -1130,6 +1243,8 @@ async def test_plugin_validation_waits_for_approval(pydantic_plugin_events, mode
         agent = scripted_agent(operation, '{"value":1}')
         paused = await run_agent(agent, "go", mode == "streamed")
         assert paused.interruptions and events == []
+        assert paused.interruptions[0].effective_arguments is None
+        assert events == []
         state = await RunState.from_string(agent, paused.to_state().to_string())
         if approve:
             state.approve(state.get_interruptions()[0])

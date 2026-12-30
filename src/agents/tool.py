@@ -3041,6 +3041,9 @@ def function_tool(
                 args=args,
                 kwargs=kwargs_dict,
                 unchanged=inspect_approval and arguments_unchanged(parsed, json_data),
+                parameters=object.__getattribute__(parsed, "__dict__")
+                if inspect_approval
+                else None,
             )
 
         async def _on_invoke_tool_impl(ctx: ToolContext[Any], input: str) -> Any:

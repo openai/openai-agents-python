@@ -4016,10 +4016,15 @@ async def test_sandbox_top_level_guarded_resume_allows_capability_tools() -> Non
         calls.append("read")
         return "ticket"
 
+    @function_tool(name_override="read_ticket", is_enabled=False)
+    def unavailable(ticket: int = 42) -> str:
+        pytest.fail("The capability provides the active tool.")
+
     agent = SandboxAgent(
         name="Outer",
         default_manifest=Manifest(),
         capabilities=[_RecordingCapability(provided_tools=[read_ticket])],
+        tools=[unavailable],
         model=ScriptedModel(
             [
                 [get_function_tool_call("read_ticket", "{}", call_id="read")],
@@ -4030,6 +4035,7 @@ async def test_sandbox_top_level_guarded_resume_allows_capability_tools() -> Non
     config = _sandbox_run_config(_FakeClient(_FakeSession(Manifest())))
     config.run_handoff_input_guardrails = True
     paused = await Runner.run(agent, "go", run_config=config)
+    assert paused.interruptions[0].effective_arguments is None
     state = paused.to_state()
     state.approve(state.get_interruptions()[0])
     resumed = await Runner.run(agent, state, run_config=config)

@@ -574,6 +574,13 @@
   ],
   "public_properties": [
     {
+      "class_name": "ToolApprovalItem",
+      "module": "agents.items",
+      "names": [
+        "effective_arguments"
+      ]
+    },
+    {
       "class_name": "RunResultBase",
       "module": "agents.result",
       "names": [

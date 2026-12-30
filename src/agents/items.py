@@ -62,21 +62,27 @@ from ._tool_identity import (
     FunctionToolLookupKey,
     MCPOmissions,
     get_function_tool_lookup_key,
+    get_function_tool_lookup_keys,
+    get_mapping_or_attr,
     tool_trace_name,
 )
 from .exceptions import AgentsException, ModelBehaviorError, UserError, _mark_error_data_redacted
 from .logger import logger
 from .models._response_output import ModelOutputItem, configuration_update
 from .tool import (
+    FunctionTool,
     ToolOrigin,
+    ToolOriginType,
     ToolOutputFileContent,
     ToolOutputImage,
     ToolOutputText,
     ValidToolOutputPydanticModels,
     ValidToolOutputPydanticModelsTypeAdapter,
+    _FailureHandlingFunctionToolInvoker,
     _is_programmatic_tool_call,
 )
 from .usage import Usage
+from .util._approvals import parse_function_tool_arguments
 from .util._json import _to_dump_compatible
 
 if TYPE_CHECKING:
@@ -719,6 +725,50 @@ class ToolApprovalItem(RunItemBase[Any]):
             return json.dumps(candidate)
         except (TypeError, ValueError):
             return str(candidate)
+
+    @property
+    def effective_arguments(self) -> dict[str, Any] | None:
+        """Preview JSON-compatible Python parameter values for a decorated function tool.
+
+        The result is a fresh dictionary keyed by parameter name, including defaults and
+        conversions. Compare it with `arguments` to see what changed. Only show authorized
+        reviewers these values, which can include sensitive defaults.
+
+        This uses the current tool definition on a standard `Agent`. It does not freeze
+        the invocation or change approval decisions. Returns `None` for agent subclasses,
+        tools without a unique, always-enabled definition, validation failures and
+        schemas that cannot be inspected safely.
+        """
+        from .agent import Agent
+
+        if get_mapping_or_attr(self.raw_item, "type") != "function_call":
+            return None
+        if self.tool_origin is not None and self.tool_origin.type != ToolOriginType.FUNCTION:
+            return None
+        key = self.tool_lookup_key
+        agent = self.agent
+        # Subclasses can dispatch from a different catalog, including session-bound tools.
+        if key is None or type(agent) is not Agent:
+            return None
+        matches = [
+            tool
+            for tool in agent.tools
+            if isinstance(tool, FunctionTool) and key in get_function_tool_lookup_keys(tool)
+        ]
+        if len(matches) != 1 or matches[0].is_enabled is not True:
+            return None
+        tool = matches[0]
+        invoker = tool.on_invoke_tool
+        if not isinstance(invoker, _FailureHandlingFunctionToolInvoker):
+            return None
+        arguments = get_mapping_or_attr(self.raw_item, "arguments")
+        try:
+            if not isinstance(arguments, str) or parse_function_tool_arguments(arguments) is None:
+                return None
+            prepared = invoker.prepare_arguments(arguments, tool.name)
+        except RecursionError:
+            return None
+        return prepared.preview() if prepared is not None else None
 
     def _extract_call_id(self) -> str | None:
         """Return call identifier from the raw item."""
