@@ -6127,6 +6127,7 @@
 </span></code></pre></div>
 <h2 id="resuming-interrupted-runs-with-the-same-session">Resuming interrupted runs with the same session</h2>
 <p>If a run pauses for approval or reaches a <a href="../running_agents/#persistent-reasoning">reasoning deadline</a>, save <code>result.to_state()</code>. Resume with the same session instance or a new instance that uses the same session ID and storage backend. The session keeps the conversation history. The saved run state tells the runner where to continue.</p>
+<p>When using <code>AdvancedSQLiteSession</code>, each new instance starts on the <code>main</code> branch. To continue a conversation on another branch, save its branch ID and call <code>await session.switch_to_branch(branch_id)</code> before starting or resuming a run.</p>
 <p>For a tool approval, resolve the pending calls before resuming.</p>
 <div class="language-python highlight"><pre><span></span><code><span id="__span-1-1"><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">result</span> <span class="o">=</span> <span class="k">await</span> <span class="n">Runner</span><span class="o">.</span><span class="n">run</span><span class="p">(</span>
 </span><span id="__span-1-2"><a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>    <span class="n">agent</span><span class="p">,</span> <span class="s2">&quot;Delete temporary files that are no longer needed.&quot;</span><span class="p">,</span> <span class="n">session</span><span class="o">=</span><span class="n">session</span>

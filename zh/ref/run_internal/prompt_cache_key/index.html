@@ -2137,7 +2137,7 @@ a user-supplied key through ModelSettings.</p>
 </span><span id="__span-0-103"><a id="__codelineno-0-103" name="__codelineno-0-103"></a>        <span class="k">return</span> <span class="n">model_settings</span>
 </span><span id="__span-0-104"><a id="__codelineno-0-104" name="__codelineno-0-104"></a>
 </span><span id="__span-0-105"><a id="__codelineno-0-105" name="__codelineno-0-105"></a>    <span class="n">extra_args</span> <span class="o">=</span> <span class="nb">dict</span><span class="p">(</span><span class="n">model_settings</span><span class="o">.</span><span class="n">extra_args</span> <span class="ow">or</span> <span class="p">{})</span>
-</span><span id="__span-0-106"><a id="__codelineno-0-106" name="__codelineno-0-106"></a>    <span class="n">extra_args</span><span class="p">[</span><span class="n">PROMPT_CACHE_KEY_FIELD</span><span class="p">]</span> <span class="o">=</span> <span class="n">prompt_cache_key</span>
+</span><span id="__span-0-106"><a id="__codelineno-0-106" name="__codelineno-0-106"></a>    <span class="n">extra_args</span><span class="p">[</span><span class="n">PROMPT_CACHE_KEY_FIELD</span><span class="p">]</span> <span class="o">=</span> <span class="n">_GeneratedPromptCacheKey</span><span class="p">(</span><span class="n">prompt_cache_key</span><span class="p">)</span>
 </span><span id="__span-0-107"><a id="__codelineno-0-107" name="__codelineno-0-107"></a>    <span class="k">return</span> <span class="n">dataclass_replace</span><span class="p">(</span><span class="n">model_settings</span><span class="p">,</span> <span class="n">extra_args</span><span class="o">=</span><span class="n">extra_args</span><span class="p">)</span>
 </span></code></pre></div></td></tr></table></div>
             </details>
