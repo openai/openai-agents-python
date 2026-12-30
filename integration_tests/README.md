@@ -21,7 +21,7 @@ Default profiles use only `OPENAI_API_KEY` for live calls. External-provider cas
 
 Run `make integration-tests-providers-external` with `OPENROUTER_API_KEY` to exercise current OpenAI, Anthropic, and Google models through one provider gateway. This target passes `--external-providers` to the runner; setting an environment enable flag alone does not enable external coverage. To extend the matrix with separately configured direct-provider credentials, use `make integration-tests-providers-external -- --all` or `make integration-tests-providers-all`. Set `ANTHROPIC_API_KEY` and `GEMINI_API_KEY` or `GOOGLE_API_KEY` for the direct providers you want to include. Override `OPENAI_AGENTS_INTEGRATION_ANTHROPIC_MODEL`, `OPENAI_AGENTS_INTEGRATION_GEMINI_MODEL`, or the comma-separated `OPENAI_AGENTS_INTEGRATION_OPENROUTER_MODELS` to select provider models.
 
-The default general model is `gpt-5.6`, while LiteLLM function-tool cases use the Chat Completions-native `openai/gpt-4.1-mini`. This avoids LiteLLM's separate Responses API bridge and keeps the adapter regression focused on its actual Chat Completions contract.
+The default general model is `gpt-5.6`. LiteLLM function-tool tests default to `openai/gpt-6-luna` unless you set `OPENAI_AGENTS_INTEGRATION_LITELLM_MODELS`. The AnyLLM and LiteLLM token logprob tests always use `openai/gpt-6-luna` to exercise Chat Completions in both streaming and non-streaming runs.
 
 When the host requires a SOCKS proxy, the runner installs `httpx[socks]` as a test-harness dependency without changing the SDK's published requirements. Set `OPENAI_AGENTS_INTEGRATION_DISABLE_PROXY=1` when the selected environment should connect without inherited proxy settings.
 

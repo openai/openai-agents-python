@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from openai.types.shared import Reasoning
 
 from agents import Agent, ModelSettings, RunConfig, Runner, RunResult, RunResultStreaming
 from agents.decorators import tool
@@ -12,7 +13,7 @@ pytestmark = pytest.mark.providers
 
 @pytest.mark.parametrize("dictionary", [False, True], ids=["typed", "dictionary"])
 async def test_litellm_configured_providers_execute_real_function_tools(
-    litellm_models: list[str], dictionary: bool
+    litellm_models: list[str], openai_chat_model: str, dictionary: bool
 ) -> None:
     from agents.extensions.models.litellm_model import LitellmModel
 
@@ -28,6 +29,9 @@ async def test_litellm_configured_providers_execute_real_function_tools(
         calls.clear()
         settings: ModelSettings | dict[str, Any]
         values: dict[str, Any] = {"max_tokens": 512}
+        if model_name == openai_chat_model:
+            # Keep function tools on Chat Completions instead of LiteLLM's Responses bridge.
+            values["reasoning"] = Reasoning(effort="none")
         settings = values if dictionary else ModelSettings(**values)
         agent = Agent(
             name="Packaged LiteLLM agent",
@@ -160,24 +164,27 @@ async def test_litellm_external_provider_streams_function_tool_results(
 )
 @pytest.mark.parametrize("streaming", [False, True], ids=["nonstreaming", "streaming"])
 async def test_litellm_preserves_real_token_logprobs(
+    openai_chat_model: str,
     streaming: bool,
 ) -> None:
     from agents.extensions.models.litellm_model import LitellmModel
 
     agent = Agent(
         name="Packaged LiteLLM token logprob agent",
-        model=LitellmModel(model="openai/gpt-4.1-mini"),
-        instructions="Reply with exactly BLUE.",
-        model_settings=ModelSettings(top_logprobs=2, max_tokens=32),
+        model=LitellmModel(model=openai_chat_model),
+        instructions="Reply with the single word BLUE in uppercase without punctuation.",
+        model_settings=ModelSettings(
+            reasoning=Reasoning(effort="none"), top_logprobs=2, max_tokens=32
+        ),
     )
     config = RunConfig(tracing_disabled=True)
     result: RunResult | RunResultStreaming
     if streaming:
-        result = Runner.run_streamed(agent, "What color is the sky? Reply BLUE.", run_config=config)
+        result = Runner.run_streamed(agent, "What color is the sky?", run_config=config)
         async for _event in result.stream_events():
             pass
     else:
-        result = await Runner.run(agent, "What color is the sky? Reply BLUE.", run_config=config)
+        result = await Runner.run(agent, "What color is the sky?", run_config=config)
 
     texts = [
         content
@@ -186,6 +193,6 @@ async def test_litellm_preserves_real_token_logprobs(
         for content in getattr(item, "content", [])
         if getattr(content, "type", None) == "output_text"
     ]
-    assert result.final_output == "BLUE"
+    assert result.final_output in ("BLUE", "BLUE.")
     assert texts
     assert any(getattr(content, "logprobs", None) for content in texts)

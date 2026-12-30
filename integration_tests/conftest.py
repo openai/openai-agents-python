@@ -232,10 +232,15 @@ def any_llm_models(integration_model: str) -> list[str]:
 
 
 @pytest.fixture(scope="session")
-def litellm_models() -> list[str]:
+def openai_chat_model() -> str:
+    return "openai/gpt-6-luna"
+
+
+@pytest.fixture(scope="session")
+def litellm_models(openai_chat_model: str) -> list[str]:
     configured = os.environ.get("OPENAI_AGENTS_INTEGRATION_LITELLM_MODELS", "")
     return [model.strip() for model in configured.split(",") if model.strip()] or [
-        "openai/gpt-4.1-mini"
+        openai_chat_model
     ]
 
 
