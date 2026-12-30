@@ -102,6 +102,7 @@ class SandboxRuntime(Generic[TContext]):
         # The runner resolves this before constructing the runtime. It can be None only when
         # sandbox is disabled or tests instantiate the runtime directly.
         self._rollout_id = rollout_id
+        self._run_state = run_state
         self._active_memory_capability: Memory | None = None
         self._session_manager = SandboxRuntimeSessionManager(
             starting_agent=starting_agent,
@@ -154,7 +155,7 @@ class SandboxRuntime(Generic[TContext]):
                             )
 
                     async def release() -> None:
-                        result._sandbox_resume_state = await self.cleanup()
+                        await self.cleanup(result)
 
                     try:
                         if _in_run_scope():
@@ -353,18 +354,38 @@ class SandboxRuntime(Generic[TContext]):
                 input=prepared_input,
             )
 
-    async def cleanup(self) -> dict[str, object] | None:
+    async def cleanup(
+        self, result: RunResult | RunResultStreaming | None = None
+    ) -> dict[str, object] | None:
         should_trace_cleanup = self.current_session is not None or bool(self._prepared_agents)
         span_cm = (
             custom_span("sandbox.cleanup", data={})
             if should_trace_cleanup and _supports_trace_spans()
             else nullcontext(None)
         )
+        # A failed Session append can leave only the live continuation. A parent can
+        # also retain a child's approval result before the child's cleanup finishes.
+        # A graceful stop can also leave a workspace before the first model step exists.
+        checkpoint = self._run_state
+        stopped_after_turn = isinstance(result, RunResultStreaming) and result._stopped_after_turn
+        if checkpoint is not None and checkpoint._current_step is None and not stopped_after_turn:
+            checkpoint = None
         with span_cm:
             try:
-                return await self._session_manager.cleanup()
+                saved = await self._session_manager.cleanup()
+            except BaseException:
+                if checkpoint is not None:
+                    checkpoint._terminal_unrecoverable = True
+                if result is not None and result.interruptions:
+                    result._lost_child_result = True
+                raise
             finally:
                 self._prepared_agents.clear()
+        if checkpoint is not None and saved is not None:
+            checkpoint._sandbox = saved
+        if result is not None:
+            result._sandbox_resume_state = saved
+        return saved
 
 
 def _get_memory_capability(agent: Agent[TContext]) -> Memory | None:

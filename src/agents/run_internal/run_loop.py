@@ -451,6 +451,8 @@ async def _wait_for_streamed_turn_events_and_stop_if_cancelled(
 
 def _stop_before_next_turn(streamed_result: RunResultStreaming) -> bool:
     if not streamed_result.is_complete and streamed_result._cancel_mode == "after_turn":
+        # A cancellation request can also arrive during a successful final answer.
+        streamed_result._stopped_after_turn = True
         streamed_result.is_complete = True
         streamed_result._event_queue.put_nowait(QueueCompleteSentinel())
     return streamed_result.is_complete

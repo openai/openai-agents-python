@@ -15,6 +15,7 @@ from .._run_state_agent_identity import (
 )
 from ..agent import Agent
 from ..exceptions import _raise_data_redacted_error
+from ..logger import log_tool_action_warning, logger
 from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
 from ..run_context import TContext
 from ..run_internal.run_cancellation import (
@@ -67,6 +68,7 @@ class _SandboxSessionResources:
         self._cleanup_lock = asyncio.Lock()
         self._cleaned = False
         self._started = False
+        self.stop_completed = False
 
     @property
     def session(self) -> BaseSandboxSession:
@@ -115,6 +117,7 @@ class _SandboxSessionResources:
                     and not _owner_cancelled()
                 ):
                     await self._session.stop()
+                    self.stop_completed = True
 
             async def attempt(close: Callable[[], Awaitable[object]]) -> None:
                 nonlocal cleanup_error
@@ -294,23 +297,29 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         )
         with span_cm:
             cleanup_error: BaseException | None = None
-            resume_state: dict[str, object] | None = None
+            release_error: Exception | None = None
             try:
                 for resources in list(self._resources_by_agent.values()):
                     try:
                         await resources.cleanup()
-                    except BaseException as exc:  # pragma: no cover
-                        if cleanup_error is None:
+                    except BaseException as exc:
+                        # Release errors cannot undo a successful stop or mask a later save failure.
+                        if resources.stop_completed and isinstance(exc, Exception):
+                            if release_error is None:
+                                release_error = exc
+                        elif cleanup_error is None:
                             cleanup_error = exc
-                if cleanup_error is None:
-                    resume_state = self.serialize_resume_state()
+                if cleanup_error is not None:
+                    raise cleanup_error
+                if release_error is not None:
+                    log_tool_action_warning(
+                        logger, "Failed to release sandbox resources after stop", release_error
+                    )
+                return self.serialize_resume_state()
             finally:
                 self._resources_by_agent.clear()
                 self._current_agent_id = None
                 self._release_agents()
-            if cleanup_error is not None:
-                raise cleanup_error
-            return resume_state
 
     async def _create_resources(
         self,

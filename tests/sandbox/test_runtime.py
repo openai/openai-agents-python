@@ -42,6 +42,7 @@ from agents.prompts import GenerateDynamicPromptData, Prompt
 from agents.result import RunResult, RunResultStreaming
 from agents.run import CallModelData, ModelInputData, RunConfig
 from agents.run_context import AgentHookContext, RunContextWrapper
+from agents.run_internal.run_cancellation import _run_with_cancellation
 from agents.run_state import RunState
 from agents.sandbox import (
     FileMode,
@@ -3661,6 +3662,404 @@ async def test_failed_session_stop_does_not_log_a_redacted_model_error(
         assert record.exc_info and record.exc_info[1] is not None
         assert record.exc_info[1].__context__ is failure
         assert ("sink failed" if sink_failure else "stop failed") in record.getMessage()
+
+
+# Use real snapshot storage with a one-file backend that loses its live bytes on deletion.
+class _ReportSession(_FakeSession):
+    report: bytes = b""
+
+    async def start(self) -> None:
+        await super().start()
+        if await self.state.snapshot.restorable():
+            with await self.state.snapshot.restore() as data:
+                self.report = data.read()
+
+    async def stop(self) -> None:
+        await self.state.snapshot.persist(io.BytesIO(self.report))
+        await super().stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_approved_tool_reads_saved_workspace_after_delete_error(
+    tmp_path: Path,
+    streamed: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_debug, "DONT_LOG_TOOL_DATA", True)
+
+    report_session = _ReportSession(Manifest())
+    report_session.state.snapshot = LocalSnapshotSpec(base_path=tmp_path).build("report")
+
+    class DeleteErrorClient(_FakeClient):
+        async def delete(self, session: SandboxSession) -> SandboxSession:
+            report_session.report = b""
+            raise RuntimeError("delete failed")
+
+    @function_tool
+    def prepare_report() -> str:
+        report_session.report = b"January,February"
+        return "prepared"
+
+    @function_tool(needs_approval=True)
+    def send_report() -> str:
+        return report_session.report.decode()
+
+    agent = SandboxAgent(
+        name="reports",
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("prepare_report", "{}", call_id="prepare")],
+                [get_function_tool_call("send_report", "{}", call_id="send")],
+                [get_final_output_message("done")],
+            ]
+        ),
+        tools=[prepare_report, send_report],
+    )
+    config = _sandbox_run_config(DeleteErrorClient(report_session))
+    paused: RunResult | RunResultStreaming
+    if streamed:
+        paused = Runner.run_streamed(agent, "prepare", run_config=config)
+        async for _ in paused.stream_events():
+            pass
+    else:
+        paused = await Runner.run(agent, "prepare", run_config=config)
+
+    assert report_session.report == b""
+    report_session = _ReportSession(Manifest())
+    config = _sandbox_run_config(_FakeClient(report_session))
+    state = await RunState.from_string(agent, paused.to_state().to_string())
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(agent, state, run_config=config)
+    assert any(
+        isinstance(item, ToolCallOutputItem) and item.output == "January,February"
+        for item in result.new_items
+    )
+    warning = next(r for r in caplog.records if "Failed to release sandbox resources" in r.message)
+    assert warning.exc_info is None
+    assert "delete failed" not in repr(vars(warning))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_parent_retries_only_saved_child_approval(tmp_path: Path, fail: bool) -> None:
+    sent: list[bytes] = []
+    session = _ReportSession(Manifest())
+    session.state.snapshot = LocalSnapshotSpec(base_path=tmp_path).build("child")
+
+    @function_tool
+    def prepare() -> str:
+        session.report = b"ready"
+        return "prepared"
+
+    @function_tool(needs_approval=True)
+    def send() -> str:
+        sent.append(session.report)
+        return "sent"
+
+    child = SandboxAgent(
+        name="child",
+        tools=[prepare, send],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("prepare", "{}", call_id="prepare")],
+                [get_function_tool_call("send", "{}", call_id="send")],
+                [get_final_output_message("done")],
+            ]
+        ),
+    )
+    parent = Agent(
+        name="parent",
+        tools=[child.as_tool("ask", "Ask.", needs_approval=True, failure_error_function=None)],
+        tool_use_behavior="stop_on_first_tool",
+        model=ScriptedModel([[get_function_tool_call("ask", '{"input":"go"}', call_id="ask")]]),
+    )
+    state = (await Runner.run(parent, "go")).to_state()
+    state.approve(state.get_interruptions()[0])
+    config = _sandbox_run_config(_FakeClient(_FailingStopSession(Manifest()) if fail else session))
+
+    # A scoped parent retains the child's question even if its run raises during cleanup.
+    attempt = _run_with_cancellation(lambda: Runner.run(parent, state, run_config=config))
+    if fail:
+        with pytest.raises(UserError, match="stop failed"):
+            await attempt
+    else:
+        state = (await attempt).to_state()
+    session = _ReportSession(Manifest())
+    config = _sandbox_run_config(_FakeClient(session))
+    (question,) = state.get_interruptions()
+    assert question.tool_name == "send"
+    state.approve(question)
+    if fail:
+        with pytest.raises(UserError, match="unrecoverable"):
+            await Runner.run(parent, state, run_config=config)
+        assert sent == []
+    else:
+        await Runner.run(parent, state, run_config=config)
+        assert sent == [b"ready"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_session_retry_restores_new_handoff_workspace(tmp_path: Path, streamed: bool) -> None:
+    writes: list[str] = []
+    session = _ReportSession(Manifest())
+    session.state.snapshot = LocalSnapshotSpec(base_path=tmp_path).build("worker")
+
+    # Fail after the new agent writes its file, before it can request the next turn.
+    class History(SimpleListSession):
+        failed = False
+
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            if writes and not self.failed:
+                self.failed = True
+                raise ValueError("append failed")
+            await super().add_items(items)
+
+    @function_tool(needs_approval=True)
+    def authorize() -> str:
+        return "approved"
+
+    @function_tool
+    def write() -> str:
+        writes.append("report")
+        session.report = b"saved"
+        return "prepared"
+
+    @function_tool
+    def read() -> str:
+        return session.report.decode()
+
+    worker = SandboxAgent(
+        name="worker",
+        tools=[write, read],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("write", "{}", call_id="write")],
+                [get_function_tool_call("read", "{}", call_id="read")],
+                [get_final_output_message("done")],
+            ]
+        ),
+    )
+    agent = Agent(
+        name="triage",
+        tools=[authorize],
+        handoffs=[worker],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("authorize", "{}", call_id="authorize")],
+                [get_handoff_tool_call(worker)],
+            ]
+        ),
+    )
+    history = History()
+    config = _sandbox_run_config(_FakeClient(session))
+    state = (await Runner.run(agent, "go", session=history, run_config=config)).to_state()
+    state.approve(state.get_interruptions()[0])
+    with pytest.raises(ValueError, match="append failed"):
+        if streamed:
+            async for _ in Runner.run_streamed(
+                agent, state, session=history, run_config=config
+            ).stream_events():
+                pass
+        else:
+            await Runner.run(agent, state, session=history, run_config=config)
+    session = _ReportSession(Manifest())
+    restored = await RunState.from_string(agent, state.to_string())
+    result = await Runner.run(
+        agent, restored, session=history, run_config=_sandbox_run_config(_FakeClient(session))
+    )
+    assert writes == ["report"]
+    assert any(
+        isinstance(item, ToolCallOutputItem) and item.output == "saved" for item in result.new_items
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("failure", ["stop", "writer_cancelled", "append_and_stop", "append"])
+async def test_sandbox_save_controls_approval_retry(streamed: bool, failure: str) -> None:
+    calls: list[str] = []
+
+    @function_tool(needs_approval=True)
+    def publish(report: str) -> str:
+        calls.append(report)
+        return "published"
+
+    agent = SandboxAgent(
+        name="reports",
+        tools=[publish],
+        model=ScriptedModel(
+            [
+                [
+                    get_function_tool_call("publish", json.dumps({"report": name}), call_id=name)
+                    for name in ("first", "second")
+                ],
+                [get_final_output_message("done")],
+            ]
+        ),
+    )
+
+    # Control the resumed Session append independently of the sandbox writer.
+    class History(SimpleListSession):
+        fail = False
+
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            if self.fail:
+                self.fail = False
+                raise ValueError("append failed")
+            await super().add_items(items)
+
+    class CancelledWriter(_FakeSession):
+        async def stop(self) -> None:
+            raise asyncio.CancelledError()
+
+    history = History()
+    healthy = _sandbox_run_config(_FakeClient(_FakeSession(Manifest())))
+    first = await Runner.run(agent, "publish", session=history, run_config=healthy)
+    state = first.to_state()
+    state.approve(state.get_interruptions()[0])
+
+    history.fail = failure in ("append", "append_and_stop")
+    session: _FakeSession
+    error: type[BaseException]
+    if failure == "writer_cancelled":
+        session = CancelledWriter(Manifest())
+        error = asyncio.CancelledError
+    elif failure == "append":
+        session = _FakeSession(Manifest())
+        error = ValueError
+    else:
+        session = _FailingStopSession(Manifest())
+        error = ValueError if history.fail else RuntimeError
+    client = _FakeClient(session)
+    config = _sandbox_run_config(client)
+    checkpoints = [state]
+    if streamed:
+        stream = Runner.run_streamed(agent, state, session=history, run_config=config)
+        with pytest.raises(error):
+            async for _ in stream.stream_events():
+                pass
+        checkpoints.append(stream.to_state())
+    else:
+        with pytest.raises(error):
+            await Runner.run(agent, state, session=history, run_config=config)
+    assert session.shutdown_calls == client.delete_calls == session.close_dependency_calls == 1
+
+    if failure == "append":
+        restored = await RunState.from_string(agent, state.to_string())
+        pending = await Runner.run(agent, restored, session=history, run_config=healthy)
+        assert [item.call_id for item in pending.interruptions] == ["second"]
+    else:
+        for checkpoint in checkpoints:
+            restored = await RunState.from_string(agent, checkpoint.to_string())
+            restored.approve(restored.get_interruptions()[0])
+            with pytest.raises(UserError, match="unrecoverable"):
+                await Runner.run(agent, restored, session=history, run_config=healthy)
+    assert calls == ["first"]
+
+
+@pytest.mark.asyncio
+async def test_failed_sandbox_save_preserves_cancellation_during_pause_cleanup() -> None:
+    entered = asyncio.Event()
+
+    # Suspend the run-end hook after the approval result is built and before stop fails.
+    class CleanupModel(ScriptedModel):
+        async def _cleanup_on_run_end(self, owner: object) -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+    @function_tool(needs_approval=True)
+    def publish() -> str:
+        return "sent"
+
+    model = CleanupModel([[get_function_tool_call("publish", "{}")]])
+    agent = SandboxAgent(name="reports", model=model, tools=[publish])
+    client = _FakeClient(_FailingStopSession(Manifest()))
+    run = asyncio.create_task(Runner.run(agent, "publish", run_config=_sandbox_run_config(client)))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+    finally:
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    assert client.delete_calls == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail", [False, True])
+async def test_after_turn_before_first_request_requires_saved_workspace(
+    tmp_path: Path, fail: bool
+) -> None:
+    # The sandbox already has data when the runner checks for a stop before the first turn.
+    class Session(_ReportSession):
+        async def stop(self) -> None:
+            if fail:
+                raise OSError("save failed")
+            await super().stop()
+
+    session = Session(Manifest())
+    session.report = b"prepared"
+    session.state.snapshot = LocalSnapshotSpec(base_path=tmp_path).build("first")
+    client = _FakeClient(session)
+    model = ScriptedModel([[get_final_output_message("done")]])
+    agent = SandboxAgent(name="reports", model=model)
+    stream = Runner.run_streamed(agent, "read", run_config=_sandbox_run_config(client))
+    stream.cancel(mode="after_turn")
+    if fail:
+        with pytest.raises(OSError, match="save failed"):
+            async for _ in stream.stream_events():
+                pass
+    else:
+        async for _ in stream.stream_events():
+            pass
+    assert not model.calls
+    assert session.start_calls == client.delete_calls == 1
+
+    restored = await RunState.from_string(agent, stream.to_state().to_string())
+    fresh = _ReportSession(Manifest())
+    config = _sandbox_run_config(_FakeClient(fresh))
+    if fail:
+        with pytest.raises(UserError, match="unrecoverable"):
+            await Runner.run(agent, restored, run_config=config)
+        assert not model.calls
+        assert fresh.start_calls == 0
+    else:
+        await Runner.run(agent, restored, run_config=config)
+        assert fresh.report == b"prepared"
+        assert len(model.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", ["checkpoint", "streamed_checkpoint", "after_turn"])
+async def test_failed_sandbox_save_rejects_unfinished_run(pause: str) -> None:
+    @function_tool
+    def prepare() -> str:
+        return "ready"
+
+    # Fail at stop, after the run has settled its tool turn or model checkpoint.
+    config = _sandbox_run_config(_FakeClient(_FailingStopSession(Manifest())))
+    model = ScriptedModel(
+        [[get_function_tool_call("prepare", "{}")]]
+        if pause == "after_turn"
+        else [ModelStep(checkpoint_reason="reasoning_deadline_exceeded")]
+    )
+    agent = SandboxAgent(name="reports", model=model, tools=[prepare])
+    if pause == "checkpoint":
+        with pytest.raises(RuntimeError, match="stop failed"):
+            await Runner.run(agent, "prepare", run_config=config)
+        return
+
+    stream = Runner.run_streamed(agent, "prepare", run_config=config)
+    with pytest.raises(RuntimeError, match="stop failed"):
+        async for event in stream.stream_events():
+            if isinstance(event, RunItemStreamEvent) and event.name == "tool_output":
+                stream.cancel(mode="after_turn")
+    restored = await RunState.from_string(agent, stream.to_state().to_string())
+    with pytest.raises(UserError, match="unrecoverable"):
+        await Runner.run(agent, restored, run_config=config)
+    assert len(model.calls) == 1
 
 
 @pytest.mark.asyncio

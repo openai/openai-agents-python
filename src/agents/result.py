@@ -801,6 +801,7 @@ class RunResultStreaming(RunResultBase):
     _tool_error_selected: bool = field(default=False, init=False, repr=False)
     """A selected tool error owns failure reporting while its input verdict settles."""
     _cancel_mode: Literal["none", "immediate", "after_turn"] = field(default="none", repr=False)
+    _stopped_after_turn: bool = field(default=False, init=False, repr=False)
     _last_processed_response: ProcessedResponse | None = field(default=None, repr=False)
     """The last processed model response. This is needed for resuming from interruptions."""
     interruptions: list[ToolApprovalItem] = field(default_factory=list)
@@ -935,6 +936,12 @@ class RunResultStreaming(RunResultBase):
                 try:
                     await sandbox_cleanup()
                 except Exception as error:
+                    if self._stored_exception is None and (
+                        self.interruptions or self.checkpoint_reason or self._stopped_after_turn
+                    ):
+                        self._stored_exception = error
+                        self._stored_failure_stage = None
+                        return
                     log_tool_action_warning(
                         logger,
                         "Failed to clean up sandbox resources after streamed run",
