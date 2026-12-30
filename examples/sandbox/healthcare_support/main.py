@@ -12,7 +12,7 @@ if __package__ is None or __package__ == "":
     sys.path.insert(0, str(_DEMO_DIR.parents[2]))
     sys.path.insert(0, str(_DEMO_DIR))
 
-from examples.auto_mode import confirm_with_fallback, input_with_fallback  # noqa: E402
+from examples.auto_mode import confirm_with_fallback, input_with_fallback, is_auto_mode  # noqa: E402
 from examples.sandbox.healthcare_support.data import (  # noqa: E402
     HealthcareSupportDataStore,
     load_root_env,
@@ -79,7 +79,9 @@ async def _approval_handler(request: dict[str, Any]) -> bool:
     print(f"Agent: {request.get('agent', 'unknown')}")
     print(f"Tool: {request.get('tool', 'route_to_human_queue')}")
     print(json.dumps(request.get("arguments", {}), indent=2))
-    return confirm_with_fallback("Approve handoff to a human queue? [y/N]: ", True)
+    return confirm_with_fallback(
+        "Approve handoff to a human queue? [y/N]: ", default=is_auto_mode()
+    )
 
 
 def _print_run_header(*, scenario: ScenarioCase, context: HealthcareSupportContext) -> None:
