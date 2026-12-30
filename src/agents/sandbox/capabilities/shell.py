@@ -20,7 +20,8 @@ _SHELL_INSTRUCTIONS = dedent(
     - If available, use `write_stdin` to interact with or poll running sessions.
     - To interrupt a long-running process via `write_stdin`, start it with `tty=true` and send \
 Ctrl-C (`\\u0003`).
-    - Prefer `rg` and `rg --files` for text/file discovery when available.
+    - When available, prefer `rg PATTERN .` to search the current directory and `rg --files` \
+to list files.
     - Avoid using Python scripts just to print large file chunks.
     """
 ).strip()

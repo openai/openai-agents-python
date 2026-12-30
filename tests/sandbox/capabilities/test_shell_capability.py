@@ -115,6 +115,10 @@ class TestShellCapability:
         assert isinstance(tools[0], ExecCommandTool)
         assert isinstance(tools[0], FunctionTool)
         assert tools[0].name == "exec_command"
+        assert "`tty=false` by default" in tools[0].description
+        tty = tools[0].params_json_schema["properties"]["tty"]
+        assert tty["default"] is False
+        assert tty["description"] == "Whether to request a PTY for the command. Defaults to false."
 
     def test_tools_exposes_write_stdin_for_pty_sessions(self) -> None:
         capability = Shell()
@@ -231,7 +235,8 @@ class TestShellCapability:
             "- If available, use `write_stdin` to interact with or poll running sessions.\n"
             "- To interrupt a long-running process via `write_stdin`, start it with "
             "`tty=true` and send Ctrl-C (`\\u0003`).\n"
-            "- Prefer `rg` and `rg --files` for text/file discovery when available.\n"
+            "- When available, prefer `rg PATTERN .` to search the current directory and "
+            "`rg --files` to list files.\n"
             "- Avoid using Python scripts just to print large file chunks."
         )
 
