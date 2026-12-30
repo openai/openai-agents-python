@@ -1,6 +1,6 @@
 import asyncio
 
-from agents import Agent, ItemHelpers, MessageOutputItem, Runner, trace
+from agents import Agent, ItemHelpers, MessageOutputItem, Runner, ToolCallItem, trace
 from examples.auto_mode import input_with_fallback
 
 """
@@ -67,7 +67,9 @@ async def main():
         orchestrator_result = await Runner.run(orchestrator_agent, msg)
 
         for item in orchestrator_result.new_items:
-            if isinstance(item, MessageOutputItem):
+            if isinstance(item, ToolCallItem):
+                print(f"  - Translation tool called: {item.tool_name}")
+            elif isinstance(item, MessageOutputItem):
                 text = ItemHelpers.text_message_output(item)
                 if text:
                     print(f"  - Translation step: {text}")

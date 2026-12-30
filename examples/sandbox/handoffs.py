@@ -92,6 +92,7 @@ async def main(model: str, question: str) -> None:
         question,
         run_config=RunConfig(sandbox=SandboxRunConfig(client=UnixLocalSandboxClient())),
     )
+    print(f"Responding agent: {result.last_agent.name}")
     print(result.final_output)
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -30,7 +31,7 @@ from agents import (
     output_guardrail,
 )
 from agents.items import TResponseInputItem
-from agents.testing import ScriptedModel
+from agents.testing import ModelCall, ModelStep, ScriptedModel
 from agents.tool import function_tool
 from examples.agent_patterns import forcing_tool_use, llm_as_a_judge
 from examples.financial_research_agent.agents.verifier_agent import (
@@ -614,6 +615,88 @@ async def test_output_guardrail_blocks_sensitive_data() -> None:
     guardrail_output = excinfo.value.guardrail_result.output.output_info
     assert isinstance(guardrail_output, dict)
     assert guardrail_output["contains_phone"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [True, False])
+async def test_streaming_guardrails_check_each_interval_and_only_unchecked_tail(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], blocked: bool
+) -> None:
+    from examples.agent_patterns import streaming_guardrails as demo
+
+    model = ScriptedModel()
+    chunks = ["a" * 300, "b" * 300, "tail"]
+    model.enqueue([get_text_message(chunk) for chunk in chunks])
+    monkeypatch.setattr(demo.agent, "model", model)
+    checks: list[str] = []
+
+    async def check(text: str) -> demo.GuardrailOutput:
+        checks.append(text)
+        return demo.GuardrailOutput(
+            reasoning="readability", is_readable_by_ten_year_old=not (blocked and len(checks) == 2)
+        )
+
+    monkeypatch.setattr(demo, "check_guardrail", check)
+    await demo.main()
+    output = capsys.readouterr().out
+    expected = [chunks[0], "".join(chunks[:2])]
+    if not blocked:
+        expected.append("".join(chunks))
+    assert checks == expected
+    assert output.count("Guardrail triggered") == int(blocked)
+    assert ("tail" in output) == (not blocked)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("producer_fails", [False, True])
+async def test_streaming_guardrail_failure_stops_active_producer(
+    monkeypatch: pytest.MonkeyPatch,
+    producer_fails: bool,
+) -> None:
+    from examples.agent_patterns import streaming_guardrails as demo
+
+    stopped = asyncio.Event()
+    checking = asyncio.Event()
+
+    async def stream(_: ModelCall) -> AsyncIterator[ResponseTextDeltaEvent]:
+        try:
+            yield ResponseTextDeltaEvent(
+                type="response.output_text.delta",
+                delta="a" * 300,
+                item_id="msg_test",
+                output_index=0,
+                content_index=0,
+                sequence_number=0,
+                logprobs=[],
+            )
+            await checking.wait()
+            if producer_fails:
+                raise ValueError("producer failed")
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(demo.agent, "model", ScriptedModel([ModelStep.stream(stream)]))
+
+    async def check(text: str) -> demo.GuardrailOutput:
+        checking.set()
+        if producer_fails:
+            await asyncio.Event().wait()
+        raise RuntimeError("checker failed")
+
+    monkeypatch.setattr(demo, "check_guardrail", check)
+    if producer_fails:
+        consumer = asyncio.create_task(demo.main())
+        try:
+            await asyncio.wait_for(stopped.wait(), timeout=5)
+        finally:
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await consumer
+    else:
+        with pytest.raises(RuntimeError, match="checker failed"):
+            await asyncio.wait_for(demo.main(), timeout=5)
+    assert stopped.is_set()
 
 
 @pytest.mark.asyncio

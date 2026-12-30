@@ -153,6 +153,8 @@ class ExampleScript:
             command = build_uv_run_command()
         if self.relpath.startswith("examples/a2a/"):
             command.extend(["--extra", "a2a"])
+        if self.relpath == "examples/memory/mongodb_session_example.py":
+            command.extend(["--extra", "mongodb"])
         if self.relpath.startswith("examples/decisions/"):
             # These recipes need the native Decisions resource without changing the lockfile.
             command.extend(["--with", "openai>=3.26.0,<4"])
@@ -522,6 +524,7 @@ def detect_tags(path: Path, source: str) -> set[str]:
     if (
         lower_parts[:3] == ["examples", "a2a", "client"]
         or lower_parts == ["examples", "skills", "github_skill.py"]
+        or lower_parts == ["examples", "memory", "mongodb_session_example.py"]
         or any(keyword in lower_source for keyword in ("redis", "dapr", "twilio", "playwright"))
     ):
         tags.add("external")

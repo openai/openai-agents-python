@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from copy import copy
+from typing import cast
+
 from ..handoffs import (
     HandoffInputData,
     default_handoff_history_mapper,
@@ -14,6 +17,7 @@ from ..items import (
     MCPApprovalRequestItem,
     MCPApprovalResponseItem,
     MCPListToolsItem,
+    MessageOutputItem,
     ProviderItem,
     ReasoningItem,
     RunItem,
@@ -25,6 +29,7 @@ from ..items import (
     TResponseInputItem,
 )
 from ..models._persistent_reasoning import is_timing_record
+from ..models.fake_id import FAKE_RESPONSES_ID
 
 __all__ = [
     "remove_all_tools",
@@ -34,7 +39,10 @@ __all__ = [
 
 
 def remove_all_tools(handoff_input_data: HandoffInputData) -> HandoffInputData:
-    """Remove tool calls and outputs, reasoning items, and persistent reasoning timing records."""
+    """Remove tool calls and outputs, reasoning items, and persistent reasoning timing records.
+
+    Replay assistant messages following removed reasoning without their linked IDs.
+    """
 
     history = handoff_input_data.input_history
     new_items = handoff_input_data.new_items
@@ -61,7 +69,7 @@ def remove_all_tools(handoff_input_data: HandoffInputData) -> HandoffInputData:
 
 def _remove_tools_from_items(items: tuple[RunItem, ...]) -> tuple[RunItem, ...]:
     filtered_items = []
-    for item in items:
+    for index, item in enumerate(items):
         if (
             isinstance(item, HandoffCallItem)
             or isinstance(item, HandoffOutputItem)
@@ -77,6 +85,15 @@ def _remove_tools_from_items(items: tuple[RunItem, ...]) -> tuple[RunItem, ...]:
             or isinstance(item, ToolApprovalItem)
         ):
             continue
+        if (
+            isinstance(item, MessageOutputItem)
+            and index
+            and isinstance(items[index - 1], ReasoningItem)
+        ):
+            # A typed output requires an ID. The Responses adapter omits this placeholder on replay.
+            # Keep the occurrence keys used for stream events and pending session writes.
+            item = copy(item)
+            item.raw_item = item.raw_item.model_copy(update={"id": FAKE_RESPONSES_ID})
         filtered_items.append(item)
     return tuple(filtered_items)
 
@@ -114,9 +131,18 @@ def _remove_tool_types_from_input(
     ]
 
     filtered_items: list[TResponseInputItem] = []
-    for item in items:
+    for index, item in enumerate(items):
         itype = item.get("type")
         if itype in tool_types or is_timing_record(item):
             continue
+        if (
+            itype == "message"
+            and item.get("role") == "assistant"
+            and "id" in item
+            and index
+            and items[index - 1].get("type") == "reasoning"
+        ):
+            # A stored message ID can require the reasoning item we just removed.
+            item = cast(TResponseInputItem, {k: v for k, v in item.items() if k != "id"})
         filtered_items.append(item)
     return tuple(filtered_items)

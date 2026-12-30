@@ -16,7 +16,7 @@ from agents import (
 )
 from agents.decorators import tool
 from agents.run_config import CallModelData, ModelInputData
-from examples.skills._report import AuditHooks
+from examples.skills._report import AuditHooks, report_refund
 
 
 @dataclass(frozen=True)
@@ -64,7 +64,7 @@ async def issue_refund(ctx: RunContextWrapper[ReturnCase]) -> str:
     if case.order in case.ledger:
         return "Refund already recorded."
     case.ledger.append(case.order)
-    return "Recorded"
+    return "Simulated refund approved and recorded."
 
 
 HISTORY: list[TResponseInputItem] = [
@@ -117,11 +117,7 @@ async def process_return(agent: Agent[ReturnCase], case: ReturnCase) -> None:
             print(f"Skill LOADED - read_skill returned the {skill.name} procedure.")
         else:
             print(f"Skill NOT LOADED - no tool returned the {skill.name} procedure.")
-    print(
-        "Still waiting for approval."
-        if result.interruptions
-        else f"Model answer - {result.final_output}"
-    )
+    report_refund(result, recorded=case.order in case.ledger)
     print(f"Simulated refunds recorded - {len(case.ledger)}. No money or messages were sent.")
 
 
@@ -140,7 +136,7 @@ async def main() -> None:
             "Use tool search to find the order lookup. Check the refund policy with keyword "
             "'refund'. An unworn jacket is eligible within 30 days of delivery. "
             "Explain eligibility and call issue_refund to request internal approval. "
-            "Respect the reviewer's decision."
+            "Report the outcome returned by issue_refund and respect the reviewer's decision."
         ),
     )
     agent = Agent[ReturnCase](

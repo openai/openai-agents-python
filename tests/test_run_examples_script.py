@@ -16,6 +16,7 @@ def test_discovery_tags_ignore_checkout_directory(
     root = tmp_path / checkout_name
     expected_tags = {
         "examples/basic.py": set(),
+        "examples/memory/mongodb_session_example.py": {"external"},
         "examples/skills/github_skill.py": {"external"},
         "examples/a2a/basic.py": set(),
         "examples/a2a/client/direct.py": {"external"},
@@ -46,6 +47,8 @@ def test_discovery_tags_ignore_checkout_directory(
         assert example.path == root / example.relpath
         module = ".".join(Path(example.relpath).with_suffix("").parts)
         extras = ["--extra", "a2a"] if module.startswith("examples.a2a.") else []
+        if module == "examples.memory.mongodb_session_example":
+            extras = ["--extra", "mongodb"]
         assert example.command == ["uv", "run", *extras, "python", "-u", "-m", module]
         assert run_examples.should_skip(example.tags, set(), set(), example.relpath, False) == (
             bool(expected_tags[example.relpath]),
@@ -554,3 +557,43 @@ with patch.object(RedisSession, 'from_url', side_effect=fail_construction):
         assert "synthetic-pass" not in output
         assert "query-secret" not in output
         assert "Traceback" not in output
+
+
+@pytest.mark.asyncio
+async def test_unavailable_mongodb_closes_client_and_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("pymongo")
+    from examples.memory import mongodb_session_example as demo
+
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    client.admin.command.side_effect = demo.ServerSelectionTimeoutError("offline")
+    monkeypatch.setattr(demo, "AsyncMongoClient", Mock(return_value=client))
+
+    with pytest.raises(SystemExit, match="MongoDB is unavailable"):
+        await demo.main()
+    client.__aexit__.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mongodb_demo_cleans_up_only_its_own_sessions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("pymongo")
+    from examples.memory import mongodb_session_example as demo
+
+    client = AsyncMock()
+    client.__aenter__.return_value = client
+    monkeypatch.setattr(demo, "AsyncMongoClient", Mock(return_value=client))
+    sessions = [AsyncMock() for _ in range(4)]
+    sessions[1].clear_session.side_effect = ValueError("cleanup failed")
+    factory = Mock(side_effect=sessions)
+    monkeypatch.setattr(demo, "MongoDBSession", factory)
+    monkeypatch.setattr(demo.Runner, "run", AsyncMock(side_effect=RuntimeError("run failed")))
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="run failed"):
+            await demo.main()
+    assert len({call.args[0] for call in factory.call_args_list}) == 4
+    for session in sessions:
+        session.clear_session.assert_awaited_once()
+    assert client.__aexit__.await_count == 2

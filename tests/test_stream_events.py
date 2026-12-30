@@ -579,6 +579,27 @@ async def test_handoff_filter_copy_does_not_duplicate_streamed_model_items() -> 
 
 
 @pytest.mark.asyncio
+async def test_remove_all_tools_emits_linked_message_once_with_original_id() -> None:
+    receiver = ScriptedModel([[get_text_message("Done")]])
+    target = Agent(name="target", model=receiver)
+    model = ScriptedModel(
+        [[get_reasoning_item(), get_text_message("Transferring"), get_handoff_tool_call(target)]]
+    )
+    agent = Agent(
+        name="source", model=model, handoffs=[handoff(target, input_filter=remove_all_tools)]
+    )
+
+    result = Runner.run_streamed(agent, input="Start")
+    messages = [
+        (ItemHelpers.text_message_output(event.item), event.item.raw_item.id)
+        async for event in result.stream_events()
+        if event.type == "run_item_stream_event" and isinstance(event.item, MessageOutputItem)
+    ]
+    assert messages == [("Transferring", "1"), ("Done", "1")]
+    assert receiver.calls[0].input[-1].get("id") != "1"
+
+
+@pytest.mark.asyncio
 async def test_stream_events_emit_tool_search_items() -> None:
     model = ScriptedModel()
     agent = Agent(name="ToolSearchAgent", model=model)

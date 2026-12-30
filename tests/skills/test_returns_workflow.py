@@ -46,7 +46,7 @@ async def test_refund_replay(mode: str, decision: str) -> None:
     @tool(needs_approval=True)
     def refund() -> str:
         result = record_refund(current, approved=original, allowed=granted, ledger=writes)
-        if result == "Recorded":
+        if result == "Simulated refund approved and recorded.":
             memory["A"].append(original.operation)
             # The application has committed the effect before the notification fails.
             raise RuntimeError("Notification failed")
@@ -152,7 +152,7 @@ async def test_refund_replay(mode: str, decision: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("amount", [30, 31])
-async def test_parallel_refund_requests(amount: int) -> None:
+async def test_parallel_refund_requests(amount: int, capsys: pytest.CaptureFixture[str]) -> None:
     import asyncio
 
     from examples.skills.workflows import refund as demo
@@ -170,12 +170,14 @@ async def test_parallel_refund_requests(amount: int) -> None:
     model = ScriptedModel(
         [
             [function_call("issue_refund", {}, call_id=key) for key in ("first", "second")],
-            [assistant_message("done")],
+            [assistant_message("Approval is pending.")],
         ]
     )
     agent = Agent[demo.ReturnCase](name="Finance", model=model, tools=[demo.issue_refund])
     await demo.process_return(agent, case)
 
+    displayed = capsys.readouterr().out
+    assert "Approval is pending." not in displayed
     assert case.ledger == ([order] if amount == 30 else [])
     outputs = {
         item["call_id"]: item["output"]
@@ -184,6 +186,11 @@ async def test_parallel_refund_requests(amount: int) -> None:
     }
     assert set(outputs) == {"first", "second"}
     if amount == 30:
-        assert set(outputs.values()) == {"Recorded", "Refund already recorded."}
+        assert "Simulated refund approved and recorded." in displayed
+        assert set(outputs.values()) == {
+            "Simulated refund approved and recorded.",
+            "Refund already recorded.",
+        }
     else:
+        assert "No simulated refund recorded." in displayed
         assert case.approved is None

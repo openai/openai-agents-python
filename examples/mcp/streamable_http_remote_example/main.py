@@ -1,6 +1,6 @@
 import asyncio
 
-from agents import Agent, Runner, gen_trace_id, trace
+from agents import Agent, Runner, ToolCallOutputItem, gen_trace_id, trace
 from agents.mcp import MCPServerStreamableHttp
 
 
@@ -31,6 +31,8 @@ async def main():
                 agent,
                 "For the repository openai/codex, tell me the primary programming language.",
             )
+            outputs = sum(isinstance(item, ToolCallOutputItem) for item in result.new_items)
+            print(f"MCP tool results: {outputs}")
             print(result.final_output)
 
 
