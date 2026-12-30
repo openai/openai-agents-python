@@ -32,7 +32,7 @@ from agents import (
     trace,
 )
 from agents.decorators import tool
-from examples.auto_mode import confirm_with_fallback
+from examples.auto_mode import confirm_with_fallback, is_auto_mode
 
 
 @tool
@@ -84,7 +84,7 @@ def submit_refund(order_id: str, amount: float, reason: str) -> dict[str, Any]:
 
 def ask_approval(question: str) -> bool:
     """Prompt for approval (or auto-approve in examples auto mode)."""
-    return confirm_with_fallback(f"[approval] {question} [y/N]: ", default=True)
+    return confirm_with_fallback(f"[approval] {question} [y/N]: ", default=is_auto_mode())
 
 
 async def run_streamed_turn(
