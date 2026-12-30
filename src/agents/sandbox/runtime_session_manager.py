@@ -15,6 +15,7 @@ from .._run_state_agent_identity import (
 )
 from ..agent import Agent
 from ..exceptions import _raise_data_redacted_error
+from ..logger import log_tool_action_warning, logger
 from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
 from ..run_context import TContext
 from ..run_internal.run_cancellation import (
@@ -53,6 +54,22 @@ def _supports_trace_spans() -> bool:
     return current_trace is not None and current_trace.export() is not None
 
 
+def _select_cleanup_error(previous: BaseException | None, error: BaseException) -> BaseException:
+    """Keep the first failure of each priority while finishing all owned cleanup."""
+    if previous is None:
+        return error
+    if isinstance(error, Exception):
+        return previous
+    if isinstance(previous, Exception):
+        return error
+    # A process exit or interrupt takes precedence even over a pending task cancellation.
+    if isinstance(previous, asyncio.CancelledError) and not isinstance(
+        error, asyncio.CancelledError
+    ):
+        return error
+    return previous
+
+
 class _SandboxSessionResources:
     def __init__(
         self,
@@ -67,6 +84,7 @@ class _SandboxSessionResources:
         self._cleanup_lock = asyncio.Lock()
         self._cleaned = False
         self._started = False
+        self.stop_completed = False
 
     @property
     def session(self) -> BaseSandboxSession:
@@ -115,14 +133,14 @@ class _SandboxSessionResources:
                     and not _owner_cancelled()
                 ):
                     await self._session.stop()
+                    self.stop_completed = True
 
             async def attempt(close: Callable[[], Awaitable[object]]) -> None:
                 nonlocal cleanup_error
                 try:
                     await close()
                 except BaseException as exc:
-                    if cleanup_error is None:
-                        cleanup_error = exc
+                    cleanup_error = _select_cleanup_error(cleanup_error, exc)
 
             async def release() -> None:
                 await attempt(self._session.shutdown)
@@ -294,23 +312,32 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         )
         with span_cm:
             cleanup_error: BaseException | None = None
-            resume_state: dict[str, object] | None = None
+            release_error: Exception | None = None
             try:
                 for resources in list(self._resources_by_agent.values()):
                     try:
                         await resources.cleanup()
-                    except BaseException as exc:  # pragma: no cover
-                        if cleanup_error is None:
+                    except Exception as exc:
+                        # Release errors cannot undo a successful stop or mask a later save failure.
+                        if resources.stop_completed:
+                            if release_error is None:
+                                release_error = exc
+                        elif cleanup_error is None:
                             cleanup_error = exc
-                if cleanup_error is None:
-                    resume_state = self.serialize_resume_state()
+                    except BaseException as exc:
+                        # Defer control flow only until the remaining agents have been released.
+                        cleanup_error = _select_cleanup_error(cleanup_error, exc)
+                if cleanup_error is not None:
+                    raise cleanup_error
+                if release_error is not None:
+                    log_tool_action_warning(
+                        logger, "Failed to release sandbox resources after stop", release_error
+                    )
+                return self.serialize_resume_state()
             finally:
                 self._resources_by_agent.clear()
                 self._current_agent_id = None
                 self._release_agents()
-            if cleanup_error is not None:
-                raise cleanup_error
-            return resume_state
 
     async def _create_resources(
         self,

@@ -2906,6 +2906,7 @@ class AgentRunner:
                 raise
             finally:
                 with _preserve_run_failure(run_exception is not None):
+                    returning_pause = False
                     try:
                         await _join_owned_work(completed_result, state=run_state)
                         await _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
@@ -2941,17 +2942,20 @@ class AgentRunner:
                             log_model_and_tool_action_warning(
                                 logger, "Failed to enqueue sandbox memory after run", error
                             )
+                        # An earlier teardown failure or cancellation takes precedence.
+                        returning_pause = completed_result is not None and bool(
+                            completed_result.interruptions or completed_result.checkpoint_reason
+                        )
                     finally:
                         # Release the sandbox and agent guard even if earlier cleanup is cancelled.
                         try:
-                            sandbox_resume_state = await sandbox_runtime.cleanup()
+                            await sandbox_runtime.cleanup(completed_result)
                         except Exception as error:
+                            if returning_pause:
+                                raise
                             log_tool_action_warning(
                                 logger, "Failed to clean up sandbox resources after run", error
                             )
-                        else:
-                            if completed_result is not None:
-                                completed_result._sandbox_resume_state = sandbox_resume_state
                         finally:
                             if completed_result is not None:
                                 completed_result._sandbox_session = None
