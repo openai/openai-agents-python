@@ -9,7 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, cast, get_type_hints
 
+import httpx2
 import pytest
+from openai import AsyncOpenAI
 from openai.types.responses import ResponseCustomToolCall, ResponseFunctionToolCall
 from openai.types.responses.response_function_tool_call import CallerProgram
 from openai.types.responses.response_input_item_param import FunctionCallOutput
@@ -24,6 +26,8 @@ import agents.sandbox.memory.phase_one as phase_one_module
 from agents import (
     Agent,
     ModelSettings,
+    ModelTracing,
+    OpenAIResponsesModel,
     ReasoningItem,
     RunConfig,
     Runner,
@@ -77,8 +81,11 @@ from agents.sandbox.memory.storage import (
 from agents.sandbox.runtime import _stream_memory_input_override
 from agents.sandbox.workspace_paths import SandboxWorkspaceScope
 from agents.testing import ModelStep, ScriptedModel, scripted_sandbox_session
+from agents.tracing import custom_span, get_current_span, get_current_trace, trace
+from tests.model_test_helpers import get_response_obj
 from tests.sandbox._filesystem_test_session import FilesystemTestSandboxClient
 from tests.test_responses import get_final_output_message, get_text_message
+from tests.testing_processor import fetch_ordered_spans, fetch_traces
 from tests.utils.hitl import make_shell_call
 
 
@@ -1163,6 +1170,158 @@ async def test_memory_capability_uses_typed_layout_path_with_run_cwd() -> None:
         await client.delete(session)
 
 
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("streamed", "disabled", "include_data", "env_default", "expected"),
+    [
+        (False, False, False, "true", ModelTracing.ENABLED_WITHOUT_DATA),
+        (True, False, True, "false", ModelTracing.ENABLED_WITHOUT_DATA),
+        (True, False, True, "true", ModelTracing.ENABLED),
+        (True, True, True, "true", ModelTracing.DISABLED),
+    ],
+)
+async def test_memory_tracing_respects_run_and_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    streamed: bool,
+    disabled: bool,
+    include_data: bool,
+    env_default: str,
+    expected: ModelTracing,
+) -> None:
+    monkeypatch.setenv("OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", env_default)
+    phase_two = ScriptedModel([[get_final_output_message("consolidated")]])
+
+    # Exercise the Responses adapter because ScriptedModel does not populate span payloads.
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        assert "synthetic-rollout" in request.content.decode()
+        return httpx2.Response(200, json=get_response_obj([_phase_one_message()]).model_dump())
+
+    async with AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://provider.example/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(respond)),
+    ) as client:
+        memory = Memory(
+            read=None,
+            generate=MemoryGenerateConfig(
+                phase_one_model=OpenAIResponsesModel(model="fake", openai_client=client),
+                phase_two_model=phase_two,
+            ),
+        )
+        agent = SandboxAgent(
+            name="worker",
+            model=ScriptedModel([[get_final_output_message("synthetic-rollout")]]),
+            capabilities=[memory],
+        )
+        config = RunConfig(
+            sandbox=SandboxRunConfig(client=FilesystemTestSandboxClient()),
+            tracing_disabled=disabled,
+            trace_include_sensitive_data=include_data,
+        )
+        if streamed:
+            result = Runner.run_streamed(agent, "hello", run_config=config)
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(agent, "hello", run_config=config)
+
+    assert [call.tracing for call in phase_two.calls] == [expected]
+    if disabled:
+        assert not fetch_traces()
+        assert not fetch_ordered_spans()
+        return
+    (data,) = [s.span_data for s in fetch_ordered_spans() if s.span_data.type == "response"]
+    if expected is ModelTracing.ENABLED:
+        assert "synthetic-rollout" in str(data.input)
+        assert data.response is not None
+    else:
+        assert data.input is None
+        assert data.response is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runs", [("failed", "regular"), ("regular", "streamed")])
+async def test_memory_tracing_disabled_for_shared_flush(runs: tuple[str, str]) -> None:
+    client = FilesystemTestSandboxClient()
+    session = await client.create(manifest=Manifest())
+    phase_one = ScriptedModel([[_phase_one_message()], [_phase_one_message()]], emit_traces=True)
+    phase_two = ScriptedModel([[get_final_output_message("consolidated")]], emit_traces=True)
+    memory = _memory_config(phase_one_model=phase_one, phase_two_model=phase_two)
+    closed = False
+    try:
+        for run in runs:
+            config = _run_config_for_session(session)
+            config.tracing_disabled = run != "regular"
+            step = (
+                ModelStep.raise_error(RuntimeError("synthetic failure"))
+                if run == "failed"
+                else ModelStep(output=[get_final_output_message("done")])
+            )
+            agent = SandboxAgent(name="worker", model=ScriptedModel([step]), capabilities=[memory])
+            if run == "failed":
+                with pytest.raises(RuntimeError, match="synthetic failure"):
+                    await Runner.run(agent, "failed run", run_config=config)
+            elif run == "streamed":
+                result = Runner.run_streamed(agent, "streamed", run_config=config)
+                async for _ in result.stream_events():
+                    pass
+            else:
+                await Runner.run(agent, "regular", run_config=config)
+
+        assert not phase_one.calls
+        prior_traces = fetch_traces()
+        with trace("close") as caller, custom_span("parent") as parent:
+            await session.aclose()
+            closed = True
+            assert get_current_trace() is caller
+            assert get_current_span() is parent
+        assert fetch_traces() == [*prior_traces, caller]
+        names = [
+            getattr(span.span_data, "name", None)
+            for span in fetch_ordered_spans()
+            if span.trace_id == caller.trace_id
+        ]
+        assert names == ["parent", "sandbox.stop", "sandbox.shutdown"]
+        assert [call.tracing for call in phase_one.calls] == [ModelTracing.DISABLED] * 2
+        assert [call.tracing for call in phase_two.calls] == [ModelTracing.DISABLED]
+    finally:
+        await _cleanup_session(client, session, close=not closed)
+
+
+@pytest.mark.asyncio
+async def test_memory_tracing_survives_pre_stop_checkpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", "true")
+    client = FilesystemTestSandboxClient()
+    session = await client.create(manifest=Manifest())
+    phase_one = ScriptedModel([[_phase_one_message()], [_phase_one_message()]])
+    phase_two = ScriptedModel(
+        [[get_final_output_message("saved")], [get_final_output_message("done")]]
+    )
+    agent = SandboxAgent(
+        name="worker",
+        model=ScriptedModel([[get_final_output_message("one")], [get_final_output_message("two")]]),
+        capabilities=[_memory_config(phase_one_model=phase_one, phase_two_model=phase_two)],
+    )
+    config = _run_config_for_session(session)
+    config.group_id = "chat"
+    config.trace_include_sensitive_data = False
+    try:
+        await Runner.run(agent, "before-checkpoint", run_config=config)
+        await session.run_pre_stop_hooks()
+        await session.stop()
+        assert len(phase_two.calls) == 1
+        config.trace_include_sensitive_data = True
+        await Runner.run(agent, "after-checkpoint", run_config=config)
+    finally:
+        await _cleanup_session(client, session)
+
+    prompt = _extract_user_text_from_model_input(phase_one.calls[1].input)
+    assert "before-checkpoint" in prompt and "after-checkpoint" in prompt
+    for model in (phase_one, phase_two):
+        assert [call.tracing for call in model.calls] == [ModelTracing.ENABLED_WITHOUT_DATA] * 2
+
+
 @pytest.mark.asyncio
 async def test_sandbox_memory_writes_rollouts_and_memory_files() -> None:
     client = FilesystemTestSandboxClient()
@@ -1290,7 +1449,10 @@ async def test_sandbox_memory_uses_custom_layout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sandbox_memory_supports_multiple_generating_layouts_in_one_session() -> None:
+async def test_sandbox_memory_supports_multiple_generating_layouts_in_one_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", "true")
     client = FilesystemTestSandboxClient()
     session = await client.create(manifest=Manifest())
     phase_two_model_a = ScriptedModel(
@@ -1344,7 +1506,9 @@ async def test_sandbox_memory_supports_multiple_generating_layouts_in_one_sessio
 
     closed = False
     try:
-        await Runner.run(agent_a, "first", run_config=_run_config_for_session(session))
+        config_a = _run_config_for_session(session)
+        config_a.tracing_disabled = True
+        await Runner.run(agent_a, "first", run_config=config_a)
         await Runner.run(agent_b, "second", run_config=_run_config_for_session(session))
 
         root = Path(session.state.manifest.root)
@@ -1354,6 +1518,8 @@ async def test_sandbox_memory_supports_multiple_generating_layouts_in_one_sessio
         await session.aclose()
         closed = True
 
+        assert phase_two_model_a.calls[0].tracing is ModelTracing.DISABLED
+        assert phase_two_model_b.calls[0].tracing is ModelTracing.ENABLED
         assert (root / "agent_a_memory" / "MEMORY.md").read_text() == "agent a entry\n"
         assert (root / "agent_b_memory" / "MEMORY.md").read_text() == "agent b entry\n"
     finally:
@@ -1446,7 +1612,10 @@ async def test_sandbox_memory_rejects_shared_sessions_dir_for_different_memories
 
 
 @pytest.mark.asyncio
-async def test_sandbox_memory_groups_segments_by_sdk_session_until_close() -> None:
+async def test_sandbox_memory_groups_segments_by_sdk_session_until_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_AGENTS_TRACE_INCLUDE_SENSITIVE_DATA", "true")
     client = FilesystemTestSandboxClient()
     session = await client.create(manifest=Manifest())
     phase_one_model = ScriptedModel(steps=[[_phase_one_message(raw_memory="joined raw\n")]])
@@ -1482,12 +1651,14 @@ async def test_sandbox_memory_groups_segments_by_sdk_session_until_close() -> No
     try:
         chat_session = SQLiteSession("chat-session")
         run_config = _run_config_for_session(session)
+        run_config.trace_include_sensitive_data = False
         first = await Runner.run(
             first_agent,
             "first",
             session=chat_session,
             run_config=run_config,
         )
+        run_config.trace_include_sensitive_data = True
         second = await Runner.run(
             second_agent,
             "second",
@@ -1517,6 +1688,8 @@ async def test_sandbox_memory_groups_segments_by_sdk_session_until_close() -> No
         closed = True
 
         prompt = _extract_user_text(phase_one_model)
+        assert phase_one_model.calls[0].tracing is ModelTracing.ENABLED_WITHOUT_DATA
+        assert phase_two_model.calls[0].tracing is ModelTracing.ENABLED_WITHOUT_DATA
         assert "first" in prompt
         assert "second" in prompt
         assert '"segment_count":2' in prompt

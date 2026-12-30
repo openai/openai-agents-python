@@ -6,10 +6,11 @@ import logging
 import posixpath
 import re
 import weakref
+from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import Any
 
 from ...exceptions import UserError
-from ...items import TResponseInputItem
 from ...logger import log_model_and_tool_action_error
 from ...run_config import RunConfig, SandboxRunConfig
 from ...run_internal.run_cancellation import (
@@ -18,6 +19,7 @@ from ...run_internal.run_cancellation import (
     _run_with_cancellation,
     _start_if_active,
 )
+from ...tracing.context import TraceCtxManager
 from ...util._asyncio_tasks import gather_workspace_io
 from ..capabilities.memory import Memory
 from ..config import MemoryGenerateConfig
@@ -31,7 +33,6 @@ from .phase_one import (
 )
 from .phase_two import run_phase_two
 from .rollouts import (
-    build_rollout_payload_from_result,
     dump_rollout_json,
     write_rollout,
 )
@@ -44,6 +45,19 @@ _STOP = object()
 _MemoryLayoutKey = tuple[str, str]
 _MEMORY_GENERATION_MANAGERS: weakref.WeakKeyDictionary[
     BaseSandboxSession, dict[_MemoryLayoutKey, SandboxMemoryGenerationManager]
+] = weakref.WeakKeyDictionary()
+
+
+@dataclass
+class _MemoryTracing:
+    disabled: bool = False
+    include_sensitive_data: bool = True
+
+
+# A pre-stop checkpoint can replace the manager while the same live session still
+# holds its rollouts. Keep only the restrictions, without retaining the session.
+_MEMORY_TRACING: weakref.WeakKeyDictionary[
+    BaseSandboxSession, dict[_MemoryLayoutKey, _MemoryTracing]
 ] = weakref.WeakKeyDictionary()
 
 
@@ -67,6 +81,9 @@ class SandboxMemoryGenerationManager:
         self._flush_lock = asyncio.Lock()
         self._rollout_files_by_rollout_id: dict[str, str] = {}
         self._pending_phase_two_rollout_ids: list[str] = []
+        self._tracing = _MEMORY_TRACING.setdefault(session, {}).setdefault(
+            _memory_layout_key(memory), _MemoryTracing()
+        )
         self._stopped = False
         self._session.register_pre_stop_hook(self.flush)
 
@@ -76,28 +93,13 @@ class SandboxMemoryGenerationManager:
 
         return self._memory
 
-    async def enqueue_result(
-        self,
-        result: Any,
-        *,
-        exception: BaseException | None = None,
-        input_override: str | list[TResponseInputItem] | None = None,
-        rollout_id: str,
-    ) -> None:
-        """Serialize a run result and enqueue it for background memory generation."""
-
-        payload = build_rollout_payload_from_result(
-            result,
-            exception=exception,
-            input_override=input_override,
-        )
-        await self.enqueue_rollout_payload(payload, rollout_id=rollout_id)
-
     async def enqueue_rollout_payload(
         self,
         payload: dict[str, Any],
         *,
         rollout_id: str,
+        tracing_disabled: bool = False,
+        trace_include_sensitive_data: bool = True,
     ) -> None:
         """Append a run segment to the session rollout file for later memory generation."""
 
@@ -115,6 +117,10 @@ class SandboxMemoryGenerationManager:
                 ordered_payload["updated_at"] = updated_at
             ordered_payload["rollout_id"] = rollout_id
             ordered_payload.update(payload)
+            # A single extraction or consolidation can combine data from multiple runs.
+            # Restrict tracing before writing in case a failed append leaves readable data.
+            self._tracing.disabled |= tracing_disabled
+            self._tracing.include_sensitive_data &= trace_include_sensitive_data
             rollout_file = await write_rollout(
                 session=self._session,
                 rollout_contents=dump_rollout_json(ordered_payload),
@@ -136,20 +142,33 @@ class SandboxMemoryGenerationManager:
                 rollout_files = sorted(set(self._rollout_files_by_rollout_id.values()))
                 if not rollout_files:
                     return
-                await self._storage.ensure_layout()
-                self._ensure_worker()
-                for rollout_file in rollout_files:
-                    self._queue.put_nowait(rollout_file)
-                if self._worker_task is not None:
-                    self._queue.put_nowait(_STOP)
-                    worker_task = self._worker_task
-                    try:
-                        # The stop marker follows every rollout, so worker completion implies
-                        # that all preceding rollout files were processed.
-                        await worker_task
-                    finally:
-                        self._worker_task = None
-                await self._run_phase_two()
+                # A caller-owned session can close under an unrelated trace. Mask storage I/O too.
+                with (
+                    TraceCtxManager(
+                        workflow_name="Sandbox memory",
+                        trace_id=None,
+                        group_id=None,
+                        metadata=None,
+                        tracing=None,
+                        disabled=True,
+                    )
+                    if self._tracing.disabled
+                    else nullcontext()
+                ):
+                    await self._storage.ensure_layout()
+                    self._ensure_worker()
+                    for rollout_file in rollout_files:
+                        self._queue.put_nowait(rollout_file)
+                    if self._worker_task is not None:
+                        self._queue.put_nowait(_STOP)
+                        worker_task = self._worker_task
+                        try:
+                            # The stop marker follows every rollout, so worker completion implies
+                            # that all preceding rollout files were processed.
+                            await worker_task
+                        finally:
+                            self._worker_task = None
+                    await self._run_phase_two()
             finally:
                 _unregister_memory_generation_manager(session=self._session, manager=self)
 
@@ -261,7 +280,13 @@ class SandboxMemoryGenerationManager:
         ]
 
     def _memory_run_config(self) -> RunConfig:
-        return RunConfig(sandbox=SandboxRunConfig(session=self._session))
+        config = RunConfig(
+            sandbox=SandboxRunConfig(session=self._session),
+            tracing_disabled=self._tracing.disabled,
+        )
+        # An outer opt-in must not override a more restrictive memory run default.
+        config.trace_include_sensitive_data &= self._tracing.include_sensitive_data
+        return config
 
 
 def get_or_create_memory_generation_manager(

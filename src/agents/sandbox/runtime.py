@@ -35,6 +35,7 @@ from .memory.manager import SandboxMemoryGenerationManager, get_or_create_memory
 from .memory.rollouts import (
     RolloutTerminalMetadata,
     build_rollout_payload,
+    build_rollout_payload_from_result,
 )
 from .runtime_agent_preparation import (
     clone_capabilities,
@@ -91,6 +92,9 @@ class SandboxRuntime(Generic[TContext]):
     ) -> None:
         self._sandbox_config = run_config.sandbox if run_config is not None else None
         self._tracing_disabled = run_config.tracing_disabled if run_config is not None else False
+        self._trace_include_sensitive_data = (
+            run_config.trace_include_sensitive_data if run_config is not None else True
+        )
         self._run_config_model = run_config.model if run_config is not None else None
         self._workspace_scope = SandboxWorkspaceScope.from_cwd(
             self._sandbox_config.cwd if self._sandbox_config is not None else None
@@ -184,11 +188,16 @@ class SandboxRuntime(Generic[TContext]):
         manager = self._memory_generation_manager()
         if manager is None or self._rollout_id is None:
             return
-        await manager.enqueue_result(
+        payload = build_rollout_payload_from_result(
             result,
             exception=exception,
             input_override=input_override,
+        )
+        await manager.enqueue_rollout_payload(
+            payload,
             rollout_id=self._rollout_id,
+            tracing_disabled=self._tracing_disabled,
+            trace_include_sensitive_data=self._trace_include_sensitive_data,
         )
 
     async def enqueue_memory_payload(
@@ -213,6 +222,8 @@ class SandboxRuntime(Generic[TContext]):
         await manager.enqueue_rollout_payload(
             payload,
             rollout_id=self._rollout_id,
+            tracing_disabled=self._tracing_disabled,
+            trace_include_sensitive_data=self._trace_include_sensitive_data,
         )
 
     def _memory_generation_manager(self) -> SandboxMemoryGenerationManager | None:
