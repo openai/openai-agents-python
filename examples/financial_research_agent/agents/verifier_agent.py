@@ -15,9 +15,12 @@ VERIFIER_PROMPT = (
     "and that uncertainty is appropriately caveated. The payload includes allowed_source_urls; "
     "compare citation URL strings exactly against that list. If a citation exactly matches an "
     "allowed URL, accept the URL even when it contains a tracking parameter or another allowed "
-    "variant exists. Treat information published on or before the research cutoff as potentially "
-    "available. Mark unsupported claims separately from claims that the evidence directly "
-    "contradicts."
+    "variant exists. Assess availability by the source's publication date relative to the "
+    "inclusive UTC research cutoff. The retrieval date does not establish publication or "
+    "recency. Flag unsupported claims of recency. For requests about the latest results, if "
+    "the evidence cannot confirm the latest reporting period, require explicit disclosure in "
+    "both the short summary and the full report. Mark unsupported claims separately from "
+    "claims that the evidence directly contradicts."
 )
 
 

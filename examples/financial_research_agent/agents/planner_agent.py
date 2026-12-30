@@ -12,6 +12,9 @@ PROMPT = (
     "You are a financial research planner. Given a request for financial analysis, "
     "produce a set of web searches to gather the context needed. Aim for recent "
     "headlines, earnings calls or 10‑K snippets, analyst commentary, and industry background. "
+    "For requests about the latest results, look for the most recent earnings release and "
+    "check for subsequent announcements through the UTC research cutoff. Prioritize official "
+    "investor relations releases and regulatory filings. "
     f"Output between 5 and {MAX_SEARCHES} search terms to query for."
 )
 

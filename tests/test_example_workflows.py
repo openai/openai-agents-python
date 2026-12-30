@@ -5,12 +5,18 @@ import json
 import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from openai.types.responses import ResponseTextDeltaEvent
+from openai.types.responses.response_function_web_search import (
+    ActionSearch,
+    ActionSearchSource,
+    ResponseFunctionWebSearch,
+)
 from pydantic import BaseModel
 
 from agents import (
@@ -34,6 +40,7 @@ from agents.items import TResponseInputItem
 from agents.testing import ModelCall, ModelStep, ScriptedModel
 from agents.tool import function_tool
 from examples.agent_patterns import forcing_tool_use, llm_as_a_judge
+from examples.financial_research_agent import manager as research
 from examples.financial_research_agent.agents.verifier_agent import (
     VerificationIssue,
     VerificationResult,
@@ -190,46 +197,104 @@ def test_financial_search_evidence_preserves_citations_and_retrieved_sources() -
 
 
 @pytest.mark.asyncio
-async def test_financial_report_revises_once_after_failed_verification(
+async def test_financial_research_keeps_run_cutoff_through_revision_across_midnight(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    manager = object.__new__(FinancialResearchManager)
+    clock = Mock()
+    clock.now.return_value = datetime(2026, 4, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(research, "datetime", clock)
+    printer = Mock()
+    monkeypatch.setattr(research, "Printer", Mock(return_value=printer))
+    manager = FinancialResearchManager()
+    query = "Analyze the most recent quarter."
+    url = "https://example.com/earnings?lang=en"
+    summary = "Q1 results published on April 28. No confirmation of the latest period."
+
+    def finish_planning(_call: ModelCall) -> ModelStep:
+        clock.now.return_value = datetime(2026, 5, 2, 0, 0, 1, tzinfo=timezone.utc)
+        plan = {"searches": [{"query": "earnings", "reason": "Check the period"}]}
+        return ModelStep(output=[get_final_output_message(json.dumps(plan))])
+
+    search = ResponseFunctionWebSearch(
+        id="ws_1",
+        type="web_search_call",
+        status="completed",
+        action=ActionSearch(
+            type="search", query="earnings", sources=[ActionSearchSource(type="url", url=url)]
+        ),
+    )
     original_report = FinancialReportData(
-        short_summary="Original",
-        markdown_report="Unsupported claim",
+        short_summary="Q1 is the latest.",
+        markdown_report=f"Q1 is the latest ([results]({url})).",
         follow_up_questions=[],
     )
     revised_report = FinancialReportData(
-        short_summary="Revised",
-        markdown_report="Supported claim",
+        short_summary="The latest period is unconfirmed.",
+        markdown_report=f"Q1 is documented ([results]({url})). The latest period is unconfirmed.",
         follow_up_questions=[],
     )
     rejected = VerificationResult(
         verified=False,
         issues=[
             VerificationIssue(
-                claim="Unsupported claim",
+                claim="Q1 is the latest.",
                 category="unsupported",
-                explanation="No supplied evidence supports it.",
-                source_urls=[],
+                explanation="Disclose the uncertainty in both the summary and report.",
+                source_urls=[url],
             )
         ],
     )
     accepted = VerificationResult(verified=True, issues=[])
-    write_report = AsyncMock(return_value=original_report)
-    verify_report = AsyncMock(side_effect=[rejected, accepted])
-    revise_report = AsyncMock(return_value=revised_report)
-    monkeypatch.setattr(manager, "_write_report", write_report)
-    monkeypatch.setattr(manager, "_verify_report", verify_report)
-    monkeypatch.setattr(manager, "_revise_report", revise_report)
+    model = ScriptedModel(
+        [
+            ModelStep.respond(finish_planning),
+            [search, get_final_output_message(json.dumps({"summary": summary}))],
+            [get_final_output_message(original_report.model_dump_json())],
+            [get_final_output_message(rejected.model_dump_json())],
+            [get_final_output_message(revised_report.model_dump_json())],
+            [get_final_output_message(accepted.model_dump_json())],
+        ]
+    )
+    for agent in (
+        research.planner_agent,
+        research.search_agent,
+        research.writer_agent,
+        research.verifier_agent,
+    ):
+        monkeypatch.setattr(agent, "model", model)
 
-    report, verification = await manager._produce_verified_report("query", [])
+    clock.now.return_value = datetime(2026, 5, 1, 23, 59, 59, tzinfo=timezone.utc)
+    await manager.run(query)
+    assert all(call.args == (timezone.utc,) for call in clock.now.call_args_list)
+    model.assert_complete()
+    plan, search_input, draft, first_check, revision, recheck = [
+        call.input[0]["content"] for call in model.calls
+    ]
+    for prompt in (plan, search_input):
+        assert "Research cutoff (UTC): 2026-05-01" in prompt
 
-    assert report == revised_report
-    assert verification == accepted
-    write_report.assert_awaited_once_with("query", [])
-    revise_report.assert_awaited_once_with("query", original_report, [], rejected)
-    assert verify_report.await_count == 2
+    report_input = json.loads(draft)
+    assert report_input["original_query"] == query
+    assert report_input["research_cutoff"] == "2026-05-01"
+    (evidence,) = report_input["evidence"]
+    assert evidence["retrieved_at"] == "2026-05-02"
+    assert evidence["summary"] == summary
+    assert json.loads(revision.splitlines()[0]) == report_input
+    assert original_report.model_dump_json() in revision
+    assert rejected.model_dump_json() in revision
+    for prompt, report in ((first_check, original_report), (recheck, revised_report)):
+        assert json.loads(prompt) == {
+            **report_input,
+            "report": report.model_dump(mode="json"),
+            "allowed_source_urls": [url],
+        }
+    printer.update_item.assert_any_call(
+        "final_report", f"Report summary\n\n{revised_report.short_summary}", is_done=True
+    )
+    output = capsys.readouterr().out
+    assert revised_report.markdown_report in output
+    assert str(accepted) in output
 
 
 @pytest.mark.asyncio
@@ -258,12 +323,11 @@ async def test_financial_report_fails_after_second_rejected_verification(
     monkeypatch.setattr(manager, "_revise_report", AsyncMock(return_value=report))
 
     with pytest.raises(RuntimeError, match="failed evidence verification after one revision"):
-        await manager._produce_verified_report("query", [])
+        await manager._produce_verified_report("query", [], "2026-07-11")
 
 
 def test_financial_report_input_includes_cutoff_and_evidence() -> None:
     manager = object.__new__(FinancialResearchManager)
-    manager.research_cutoff = "2026-07-11"
     evidence = FinancialSearchEvidence(
         query="company annual report",
         reason="Ground annual metrics",
@@ -272,7 +336,7 @@ def test_financial_report_input_includes_cutoff_and_evidence() -> None:
         retrieved_at="2026-07-11",
     )
 
-    payload = json.loads(manager._report_input("Analyze the company", [evidence]))
+    payload = json.loads(manager._report_input("Analyze the company", [evidence], "2026-07-11"))
 
     assert payload == {
         "original_query": "Analyze the company",
@@ -283,7 +347,6 @@ def test_financial_report_input_includes_cutoff_and_evidence() -> None:
 
 def test_financial_verification_input_lists_exact_allowed_source_urls() -> None:
     manager = object.__new__(FinancialResearchManager)
-    manager.research_cutoff = "2026-07-11"
     source_url = "https://example.com/report?utm_source=openai"
     evidence = FinancialSearchEvidence(
         query="company annual report",
@@ -298,7 +361,9 @@ def test_financial_verification_input_lists_exact_allowed_source_urls() -> None:
         follow_up_questions=[],
     )
 
-    payload = json.loads(manager._verification_input("Analyze the company", report, [evidence]))
+    payload = json.loads(
+        manager._verification_input("Analyze the company", report, [evidence], "2026-07-11")
+    )
 
     assert payload["allowed_source_urls"] == [source_url]
     assert payload["report"] == report.model_dump(mode="json")
