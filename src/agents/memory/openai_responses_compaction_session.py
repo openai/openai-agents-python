@@ -46,6 +46,7 @@ _ALL_SESSION_ITEMS_LIMIT = 2_147_483_647
 OpenAIResponsesCompactionMode = Literal["previous_response_id", "input", "auto"]
 
 
+_ModelExchange = tuple[tuple[str, ...], ReasoningItemIdPolicy | None]
 _CompactionRead = tuple[list[TResponseInputItem], bool, Callable[[int], bool] | None]
 _CompactionReader = Callable[[int | None], Awaitable[_CompactionRead]]
 
@@ -207,7 +208,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
 
         # Retain only matching evidence while the store's post-append view is unconfirmed.
         self._compaction_window: list[TResponseInputItem] | _PendingCompactionWindow | None = None
-        self._response_id: str | None = None
+        self._retained_response: tuple[str, _ModelExchange | None] | None = None
         self._deferred_response_id: str | None = None
         self._last_unstored_response_id: str | None = None
         # Serialize wrapper mutations against compaction snapshot/replace/restore so a
@@ -219,6 +220,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
         self._mutation_generation = 0
         self._tail_id: int | None = None
         self._generation_scope = self._compaction_scope
+
+    @property
+    def _response_id(self) -> str | None:
+        return self._retained_response[0] if self._retained_response else None
 
     @property
     def _compaction_scope(self) -> object | None:
@@ -267,6 +272,10 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
 
         If the store cannot confirm an acknowledged append, compaction skips the
         request even with force=True. A later call retries the read.
+
+        In auto mode, manual calls skip compaction when the retained Runner
+        response cannot be verified against the full stored history. After a
+        mismatch, a retry cannot reuse that ID implicitly, even if history shrinks.
 
         Manual calls skip compaction if a synchronous function call lacks its
         output or a hosted MCP approval request lacks its response, even with
@@ -336,11 +345,20 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
     ) -> None:
         scope = self._compaction_scope
         requires_snapshot = scope is not None
+        is_automatic = _is_automatic_compaction(wrapper)
+        model_exchange: _ModelExchange = getattr(
+            wrapper, "_session_compaction_model_exchange", ((), None)
+        )
+        model_items, _ = model_exchange
         if args and args.get("response_id"):
-            self._response_id = args["response_id"]
+            # Bind the Runner's evidence to its ID even when the decision hook declines.
+            self._retained_response = (
+                args["response_id"],
+                model_exchange if is_automatic else None,
+            )
         elif requires_snapshot:
             # A retained response may belong to a different branch.
-            self._response_id = None
+            self._retained_response = None
         requested_mode = args.get("compaction_mode") if args else None
         if args and "store" in args:
             store = args["store"]
@@ -362,14 +380,17 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 "when using previous_response_id compaction."
             )
 
-        is_automatic = _is_automatic_compaction(wrapper)
-        model_exchange: tuple[tuple[str, ...], ReasoningItemIdPolicy | None] = getattr(
-            wrapper, "_session_compaction_model_exchange", ((), None)
-        )
-        model_items, reasoning_item_id_policy = model_exchange
         # Keep the saved response ID and store setting even if the run stops.
         if is_automatic and (not model_items or _stop_requested()):
             return
+        retained_exchange = (
+            self._retained_response[1]
+            if not is_automatic
+            and (requested_mode or self.compaction_mode) == "auto"
+            and resolved_mode == "previous_response_id"
+            and self._retained_response
+            else None
+        )
         snapshot: _CompactionSnapshot | None = None
         if read_snapshot is None:
             read_snapshot = getattr(self.underlying_session, "_get_compaction_snapshot", None)
@@ -397,9 +418,14 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             # Check all rows that would be replaced without retaining hidden
             # history across the policy callback. Outer encryption verifies below.
             rollback, _ = await self._read_rollback_items(observe_tail=read_items is None)
-            if read_items is None and _has_incomplete_tool_groups(rollback, automatic=False):
+            if read_items is None and not self._check_manual_history(rollback, retained_exchange):
                 return
             del rollback
+
+        # A revoked ID cannot authorize a retry. Do not cache an incomplete turn
+        # again, even when the decision hook would decline the request.
+        if retained_exchange is not None and not retained_exchange[0]:
+            return
 
         decision = await self._ensure_compaction_candidates(
             read_items, budget=None if is_automatic else self.max_rollback_items
@@ -486,33 +512,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 if coverage is None or _stop_requested():
                     return
                 session_items, complete, input_is_current = coverage
-            # Consume model occurrences in order, allowing additional model-only items
-            # between stored items while rejecting reordered or missing occurrences.
-            # Replay may omit an old reasoning ID, but new caller input and filters can
-            # retain it. Select only the representation present in the actual exchange.
-            remaining = reversed(model_items)
-            matched_items: list[TResponseInputItem] = []
-            for item in reversed(session_items):
-                digest = digest_input_item(
-                    item, ignore_ids_for_matching=self._ignore_ids_for_matching
-                )
-                normalized_item = apply_reasoning_item_id_policy([item], reasoning_item_id_policy)[
-                    0
-                ]
-                normalized_digest = digest_input_item(
-                    normalized_item, ignore_ids_for_matching=self._ignore_ids_for_matching
-                )
-                matched_digest = next(
-                    (
-                        candidate
-                        for candidate in remaining
-                        if candidate in (digest, normalized_digest)
-                    ),
-                    None,
-                )
-                if matched_digest is None:
-                    break
-                matched_items.append(item if matched_digest == digest else normalized_item)
+            matched_items = self._match_model_suffix(session_items, model_exchange)
             suffix_start = len(session_items) - len(matched_items)
             if not matched_items or (snapshot is None and (not complete or suffix_start > 0)):
                 logger.warning(
@@ -566,7 +566,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 verified, complete, input_is_current = await check_history(rollback_limit)
                 if not complete or not _matches_manual_window(session_items, verified):
                     return
-                if _has_incomplete_tool_groups(verified, automatic=False):
+                if not self._check_manual_history(verified, retained_exchange):
                     return
                 # Keep decrypted items outside the approved window out of provider tracebacks.
                 del verified
@@ -577,7 +577,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                     return
                 if self.max_rollback_items is None:
                     history, _ = await self._read_rollback_items(observe_tail=False)
-                    if _has_incomplete_tool_groups(history, automatic=False):
+                    if not self._check_manual_history(history, retained_exchange):
                         return
                     del history
 
@@ -618,7 +618,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 and snapshot.input_is_current is not None
                 and not snapshot.input_is_current(len(session_items))
             ):
-                self._response_id = None
+                self._retained_response = None
                 return
             committed_tail: _CompactionTail | None = None
 
@@ -674,12 +674,14 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 len(previous_items) < len(session_items)
                 or (input_is_current is not None and not input_is_current(len(session_items)))
             ):
-                self._response_id = None
+                self._retained_response = None
                 return
             if not matches:
                 return
             # A pending call may become visible only after the provider returns.
-            if not is_automatic and _has_incomplete_tool_groups(previous_items, automatic=False):
+            if not is_automatic and not self._check_manual_history(
+                previous_items, retained_exchange if read_items is None else None
+            ):
                 return
             stored_output_items = (
                 prepare_items(output_items) if prepare_items is not None else output_items
@@ -752,6 +754,54 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
                 self._mutation_generation += 1
                 self._tail_id = tail.row_id
             return items, self._mutation_generation
+
+    def _match_model_suffix(
+        self, session_items: list[TResponseInputItem], exchange: _ModelExchange
+    ) -> list[TResponseInputItem]:
+        """Return the model-visible suffix in reverse chronological order."""
+        model_items, reasoning_item_id_policy = exchange
+        # Consume model occurrences in order, allowing additional model-only items
+        # between stored items while rejecting reordered or missing occurrences.
+        # Replay may omit an old reasoning ID, but new caller input and filters can
+        # retain it. Select only the representation present in the actual exchange.
+        remaining = reversed(model_items)
+        matched_items: list[TResponseInputItem] = []
+        for item in reversed(session_items):
+            digest = digest_input_item(item, ignore_ids_for_matching=self._ignore_ids_for_matching)
+            normalized_item = apply_reasoning_item_id_policy([item], reasoning_item_id_policy)[0]
+            normalized_digest = digest_input_item(
+                normalized_item, ignore_ids_for_matching=self._ignore_ids_for_matching
+            )
+            matched_digest = next(
+                (candidate for candidate in remaining if candidate in (digest, normalized_digest)),
+                None,
+            )
+            if matched_digest is None:
+                break
+            matched_items.append(item if matched_digest == digest else normalized_item)
+        return matched_items
+
+    def _check_manual_history(
+        self, history: list[TResponseInputItem], exchange: _ModelExchange | None
+    ) -> bool:
+        if _has_incomplete_tool_groups(history, automatic=False):
+            return False
+        if exchange is None:
+            return True
+        # Another wrapper may have saved messages before our decision window was read.
+        # Never send uncovered history as an implicit input fallback.
+        items = _normalize_compaction_session_items(history)
+        if exchange[0] and len(self._match_model_suffix(items, exchange)) == len(items):
+            return True
+        # Keep the ID for explicit mode, but revoke its evidence for auto retries.
+        # A later clear or pop could otherwise make the remaining prefix match.
+        assert self._retained_response is not None
+        self._retained_response = (self._retained_response[0], ((), None))
+        # Reload the decision window on the next turn. The other writer may still
+        # append its answer before then. Preserve any pending append evidence.
+        if isinstance(self._compaction_window, list):
+            self._compaction_window = None
+        return False
 
     async def _read_rollback_items(
         self, *, observe_tail: bool
@@ -1031,7 +1081,7 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             items = deepcopy(items)
             window = self._window_after_append(window, items)
             # An older response cannot cover this batch, even if the write commits before raising.
-            self._response_id = None
+            self._retained_response = None
         try:
             await self.underlying_session.add_items(items)
         except (Exception, asyncio.CancelledError):
@@ -1050,14 +1100,14 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             except (Exception, asyncio.CancelledError):
                 # The deletion may have committed before acknowledgement failed.
                 self._compaction_window = None
-                self._response_id = None
+                self._retained_response = None
                 self._deferred_response_id = None
                 self._last_unstored_response_id = None
                 self._mutation_generation += 1
                 raise
             if popped:
                 self._compaction_window = None
-                self._response_id = None
+                self._retained_response = None
                 self._deferred_response_id = None
                 self._last_unstored_response_id = None
                 self._mutation_generation += 1
@@ -1070,13 +1120,13 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             except (Exception, asyncio.CancelledError):
                 # The deletion may have committed before acknowledgement failed.
                 self._compaction_window = None
-                self._response_id = None
+                self._retained_response = None
                 self._deferred_response_id = None
                 self._last_unstored_response_id = None
                 self._mutation_generation += 1
                 raise
             self._compaction_window = []
-            self._response_id = None
+            self._retained_response = None
             self._deferred_response_id = None
             self._last_unstored_response_id = None
             self._mutation_generation += 1
