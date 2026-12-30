@@ -53,6 +53,77 @@ from tests.utils.simple_session import SimpleListSession
 
 @pytest.mark.asyncio
 @pytest.mark.allow_call_model_methods
+async def test_input_compaction_omits_filtered_handoff_placeholder() -> None:
+    from openai.types.responses import ResponseReasoningItem
+
+    from agents import handoff
+    from agents.extensions.handoff_filters import remove_all_tools
+    from agents.models.fake_id import FAKE_RESPONSES_ID
+    from agents.testing import function_call
+
+    # Capture the compact request because it bypasses the model's response creation path.
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path.endswith("/responses/compact")
+        requests.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                "id": "cmp_response",
+                "object": "response.compaction",
+                "created_at": 1,
+                "output": [],
+            },
+        )
+
+    message = assistant_message("sending", item_id="msg_linked").model_copy(
+        update={"phase": "commentary"}
+    )
+    target = Agent(
+        name="target", model=ScriptedModel([[assistant_message("done", item_id="msg_done")]])
+    )
+    source = Agent(
+        name="source",
+        model=ScriptedModel(
+            [
+                [
+                    ResponseReasoningItem(id="rs_1", type="reasoning", summary=[]),
+                    message,
+                    function_call("transfer_to_target", {}, call_id="transfer"),
+                ]
+            ]
+        ),
+        handoffs=[handoff(target, input_filter=remove_all_tools)],
+    )
+    async with AsyncOpenAI(
+        api_key="test-key",
+        base_url="https://example.invalid/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        session = OpenAIResponsesCompactionSession(
+            session_id="test",
+            underlying_session=SimpleListSession(),
+            client=client,
+            compaction_mode="input",
+            should_trigger_compaction=lambda _: False,
+        )
+        await Runner.run(
+            source, "start", session=session, run_config=RunConfig(tracing_disabled=True)
+        )
+        saved = await session.get_items()
+        await session.run_compaction({"force": True})
+
+    (body,) = requests
+    _, linked, independent = body["input"]
+    assert linked == message.model_dump(exclude={"id"}, exclude_unset=True)
+    assert saved[1].get("id") == FAKE_RESPONSES_ID
+    assert message.id == "msg_linked"
+    assert independent["id"] == "msg_done"
+
+
+@pytest.mark.asyncio
+@pytest.mark.allow_call_model_methods
 @pytest.mark.parametrize("history_source", ["automatic", "manual", "stored"])
 async def test_compaction_replay_strips_created_by(history_source: str) -> None:
     compacted_item = {

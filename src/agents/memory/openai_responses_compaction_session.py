@@ -14,6 +14,7 @@ from ..items import TResponseInputItem
 from ..logger import log_model_and_tool_action_warning
 from ..models._openai_shared import get_default_openai_client
 from ..models._response_output import reject_reasoning_update
+from ..models.fake_id import FAKE_RESPONSES_ID
 from ..run_internal.items import (
     ReasoningItemIdPolicy,
     apply_reasoning_item_id_policy,
@@ -603,7 +604,12 @@ class OpenAIResponsesCompactionSession(SessionABC, OpenAIResponsesCompactionAwar
             compact_kwargs["previous_response_id"] = self._response_id
         else:
             # Manual compaction may reuse cached raw output from the preceding compaction.
-            compact_kwargs["input"] = normalize_input_items_for_api(session_items)
+            compact_input = normalize_input_items_for_api(session_items)
+            # Direct compaction bypasses Responses model request cleanup.
+            for item in compact_input:
+                if item.get("role") == "assistant" and item.get("id") == FAKE_RESPONSES_ID:
+                    cast(dict[str, Any], item).pop("id")
+            compact_kwargs["input"] = compact_input
 
         compacted = await self.client.responses.compact(**compact_kwargs)
 
