@@ -4241,7 +4241,8 @@ async def test_cancelled_stream_cleanup_preserves_the_published_read(
 async def test_terminal_usage_on_interrupted_close(live: bool, pause: bool, cancel: bool) -> None:
     from openai.types.responses import ResponseCompletedEvent, ResponseIncompleteEvent
 
-    closing = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    close_wait: asyncio.Future[None] = loop.create_future()
     usage = Usage(requests=1, input_tokens=2, output_tokens=3, total_tokens=5)
     response = get_response_obj([get_text_message("Answer")], usage=usage)
 
@@ -4262,24 +4263,26 @@ async def test_terminal_usage_on_interrupted_close(live: bool, pause: bool, canc
             )
 
         async def aclose(self) -> None:
-            closing.set()
-            await asyncio.Event().wait()
+            if cancel:
+                # Deliver cancellation once close is blocked, regardless of run startup time.
+                loop.call_soon(result.cancel)
+            await close_wait
 
-    settings = ModelSettings(timeout=2 if cancel else 0.1)
+    # Keep the timed stream owner even without a live input queue.
+    settings = ModelSettings(timeout=10 if cancel else 0.1)
     result = Runner.run_streamed(
         Agent(name="Worker", model=Adapter(), model_settings=settings),
         "Start",
         run_config=RunConfig(input_queue=RunInputQueue() if live else None),
     )
     if cancel:
-        await asyncio.wait_for(closing.wait(), timeout=1)
-        result.cancel()
         async for _ in result.stream_events():
             pass
     else:
         with pytest.raises(ModelTimeoutError):
             async for _ in result.stream_events():
                 pass
+    assert close_wait.cancelled()
     assert result.final_output is None and result.checkpoint_reason is None
     actual = result.context_wrapper.usage
     assert actual.requests == 1 and actual.total_tokens == 5
