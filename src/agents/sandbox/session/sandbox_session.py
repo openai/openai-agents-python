@@ -806,17 +806,27 @@ class SandboxSession(BaseSandboxSession):
         )
         return await export()
 
-    @instrumented_op(
-        "hydrate_workspace",
-        data=_hydrate_start_data,
-    )
-    @redact_mount_error_data
     async def hydrate_workspace(self, data: io.IOBase) -> None:
+        await self._annotate_workspace_hydration(
+            data, lambda: self._import_workspace(lambda: self._inner.hydrate_workspace(data))
+        )
+
+    async def _annotate_workspace_hydration(
+        self, data: io.IOBase, run: Callable[[], Coroutine[object, object, None]]
+    ) -> None:
+        await self._annotate(
+            op="hydrate_workspace", start_data=_hydrate_start_data(self, data), run=run
+        )
+
+    @redact_mount_error_data
+    async def _import_workspace(
+        self, hydrate: Callable[[], Coroutine[object, object, None]]
+    ) -> None:
         validate_manifest_mount_credential_boundaries(
             self._inner.state.manifest,
             provider_backend_id=self._inner.state.type,
         )
-        await self._inner.hydrate_workspace(data)
+        await hydrate()
 
 
 async def _read_with_expected_span_errors(
