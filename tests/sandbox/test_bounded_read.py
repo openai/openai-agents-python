@@ -83,17 +83,30 @@ CLASSES = {
 def _session(provider: str, content: _Content, *, status: int = 200) -> Any:
     module = pytest.importorskip(f"agents.extensions.sandbox.{provider}.sandbox")
     cls = getattr(module, CLASSES[provider])
-    session = object.__new__(cls)
-    session._validate_path_access = AsyncMock(return_value=Path("/workspace/out.jsonl"))
+    validate_path = AsyncMock(return_value=Path("/workspace/out.jsonl"))
     # The same response object supports the documented provider streaming shapes.
     content.content = content  # type: ignore[attr-defined]
     content.status = status  # type: ignore[attr-defined]
     content.status_code = status  # type: ignore[attr-defined]
     if provider == "e2b":
-        session._sandbox = SimpleNamespace(
-            files=SimpleNamespace(read=AsyncMock(return_value=content))
+        from agents.sandbox.manifest import Manifest
+        from agents.sandbox.snapshot import NoopSnapshot
+
+        # E2B tracks workspace requests from session construction through shutdown.
+        state = module.E2BSandboxSessionState(
+            sandbox_id="test",
+            manifest=Manifest(root="/workspace"),
+            snapshot=NoopSnapshot(id="test"),
         )
-    elif provider == "vercel":
+        session = cls.from_state(
+            state,
+            sandbox=SimpleNamespace(files=SimpleNamespace(read=AsyncMock(return_value=content))),
+        )
+        session._validate_path_access = validate_path
+        return session
+    session = object.__new__(cls)
+    session._validate_path_access = validate_path
+    if provider == "vercel":
 
         @asynccontextmanager
         async def mount() -> AsyncIterator[None]:
@@ -370,9 +383,10 @@ async def test_bounded_provider_read_preserves_retry_policy(
         inner._sandbox = SimpleNamespace(open=SimpleNamespace(aio=AsyncMock(return_value=stream)))
     else:
         inner = _session(provider, content, status=503 if retryable else 403)
-    inner.state = SandboxSessionState(
-        type="test", manifest=Manifest(), snapshot=NoopSnapshot(id="test")
-    )
+    if provider != "e2b":
+        inner.state = SandboxSessionState(
+            type="test", manifest=Manifest(), snapshot=NoopSnapshot(id="test")
+        )
     if provider == "e2b":
         from e2b import exceptions as sdk_errors
 
@@ -673,9 +687,12 @@ async def test_declared_skill_availability_bounds_provider_read_and_caches(
         )
     )
     manifest = capability.process_manifest(Manifest(root="/workspace"))
-    inner.state = SandboxSessionState(
-        type="test", manifest=manifest, snapshot=NoopSnapshot(id="availability")
-    )
+    if provider == "e2b":
+        inner.state.manifest = manifest
+    else:
+        inner.state = SandboxSessionState(
+            type="test", manifest=manifest, snapshot=NoopSnapshot(id="availability")
+        )
     inner.ls = AsyncMock(return_value=[])
     inner._validate_path_access = AsyncMock(side_effect=lambda path: path)
     inner.exec = AsyncMock(side_effect=AssertionError("Availability must not add an exec"))
