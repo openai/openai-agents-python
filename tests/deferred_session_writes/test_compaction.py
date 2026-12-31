@@ -125,25 +125,29 @@ async def test_inline_compaction_after_live_approval(overlap: bool, failed_strea
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("overlap", [False, True])
-async def test_inline_compaction_retries_failed_predecessor_read(overlap: bool) -> None:
-    # Only the Session can suspend the predecessor read after the model returns.
+@pytest.mark.parametrize(("overlap", "fail_on_read"), [(False, 1), (True, 1), (True, 2)])
+async def test_inline_compaction_retries_failed_predecessor_read(
+    overlap: bool, fail_on_read: int
+) -> None:
+    # Only the Session can fail the first predecessor read or its refresh after B commits.
     class History(SimpleListSession):
-        fail_read = False
+        read_number: int | None = None
 
         async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
-            if self.fail_read and limit is not None:
-                self.fail_read = False
-                if overlap:
+            items = await super().get_items(limit)
+            if self.read_number is not None and limit is not None:
+                self.read_number += 1
+                if overlap and self.read_number == 1:
                     other = Agent(name="B", model=ScriptedModel([[assistant_message("answer B")]]))
                     await Runner.run(other, "input B", session=self)
-                raise RuntimeError("predecessor read failed")
-            return await super().get_items(limit)
+                if self.read_number == fail_on_read:
+                    raise RuntimeError("predecessor read failed")
+            return items
 
     history = History()
 
     def respond(_: Any) -> ModelStep:
-        history.fail_read = True
+        history.read_number = 0
         return get_exact_output_stream_step(
             [
                 ResponseCompactionItem(id="first", type="compaction", encrypted_content="summary"),

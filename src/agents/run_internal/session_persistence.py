@@ -615,6 +615,14 @@ def _session_history_stale() -> bool:
         return not history.is_current()
 
 
+def _session_write_revision() -> int | None:
+    history = _history.get()
+    if history is None:
+        return None
+    with _writes_lock:
+        return history.writes.revision
+
+
 @asynccontextmanager
 async def _session_append(has_marker: bool) -> AsyncIterator[bool]:
     """Allow concurrent appends except while publishing a current inline marker."""
@@ -2516,6 +2524,10 @@ async def resume_pending_session_write(
             for item in items
         ]
 
+    async def read_predecessor() -> list[str]:
+        tail = await _session_get_items(session, limit=len(pending["items"]) + 1, wrapper=wrapper)
+        return digests(tail)
+
     def omit_stale_markers() -> None:
         # Keep the logical cursor even if the entire storage batch was a marker.
         pending["items"] = [
@@ -2530,12 +2542,11 @@ async def resume_pending_session_write(
         acknowledged = pending.get("append_acknowledged", False)
         before = pending["before"]
         committed = False
+        read_revision = None
         if before is None and not acknowledged:
-            # No append has started. Retain the batch even if this first read fails.
-            tail = await _session_get_items(
-                session, limit=len(pending["items"]) + 1, wrapper=wrapper
-            )
-            before = digests(tail)
+            # Keep the initial read outside the marker reservation.
+            read_revision = _session_write_revision()
+            before = await read_predecessor()
             append = True
         else:
             batch = digests(pending["items"])
@@ -2607,11 +2618,16 @@ async def resume_pending_session_write(
             async with _session_append(bool(generated_markers)) as current:
                 if generated_markers and not current:
                     omit_stale_markers()
+                    # Cleanup after a failed refresh must not reuse the original positions.
+                    generated_markers = ()
                     if not pending["items"]:
                         return
-                # Only publish the predecessor once the batch is final. An attempted
-                # append must retain its exact items for acknowledgement recovery.
-                pending["before"] = before
+                # A peer can commit during the read or while we wait for its marker.
+                # Never replace the original evidence of a previously attempted append.
+                if pending["before"] is None:
+                    if read_revision != _session_write_revision():
+                        before = await read_predecessor()
+                    pending["before"] = before
                 tail_id = await _append_session_batch(
                     session, copy.deepcopy(pending["items"]), wrapper
                 )

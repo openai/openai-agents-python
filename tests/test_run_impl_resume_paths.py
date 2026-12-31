@@ -9,7 +9,11 @@ from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 import pytest
-from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage
+from openai.types.responses import (
+    ResponseCompactionItem,
+    ResponseFunctionToolCall,
+    ResponseOutputMessage,
+)
 
 import agents.run as run_module
 from agents import (
@@ -1597,6 +1601,65 @@ async def test_resumed_session_append_is_recovered_before_next_model(
     assert _charge_pair(result.to_input_list()) == expected_pair
     await _run_session_resume(agent, "What was the receipt?", session, retry_streamed)
     assert _charge_pair(model.calls[-1].input) == expected_pair
+    assert "pending_session_write" not in result.to_state().to_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["before", "after"])
+async def test_resumed_session_append_recovers_after_waiting_for_inline_marker(
+    failure: str,
+) -> None:
+    # Release the suspended publisher only after the resume has read the old tail.
+    class History(_FailingResumeSession):
+        async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
+            items = await super().get_items(limit)
+            if limit is not None and self.add_started.is_set() and not self.release_add.is_set():
+                self.failure = failure
+                self.release_add.set()
+            return items
+
+    history = History()
+    agent, model, _, state, effects = await _approved_session_state(True, history)
+
+    def compact(_: ModelCall) -> ModelStep:
+        history.block_next_add = True
+        return ModelStep(
+            output=[
+                ResponseCompactionItem(id="peer", type="compaction", encrypted_content="summary"),
+                get_text_message("peer answer"),
+            ]
+        )
+
+    peer = Agent(name="peer", model=ScriptedModel([ModelStep.respond(compact)]))
+    publisher = asyncio.create_task(Runner.run(peer, "peer input", session=history))
+    try:
+        await asyncio.wait_for(history.add_started.wait(), timeout=5)
+        failed = Runner.run_streamed(agent, state, session=history)
+
+        async def drain() -> None:
+            async for _ in failed.stream_events():
+                pass
+
+        with pytest.raises(RuntimeError, match="session append failed"):
+            await asyncio.wait_for(drain(), timeout=5)
+    finally:
+        history.release_add.set()
+        await asyncio.wait_for(publisher, timeout=5)
+
+    assert effects == [7]
+    assert len(model.calls) == 1
+    expected = ["function_call", "function_call_output"]
+    assert _charge_pair(await history.get_items()) == (
+        expected[:1] if failure == "before" else expected
+    )
+    checkpoint = await RunState.from_json(agent, failed.to_state().to_json())
+    result = await Runner.run(agent, checkpoint, session=history)
+    assert result.final_output == "done"
+    assert effects == [7]
+    assert len(model.calls) == 2
+    stored = await history.get_items()
+    assert [item.get("id") for item in stored if item.get("type") == "compaction"] == ["peer"]
+    assert _charge_pair(stored) == expected
     assert "pending_session_write" not in result.to_state().to_json()
 
 
