@@ -1061,6 +1061,9 @@ class RunState(Generic[TContext, TAgent]):
     _schema_version: str = field(default=CURRENT_SCHEMA_VERSION, repr=False)
     """Schema version the snapshot was loaded from for schema-gated resume compatibility."""
 
+    # A live resume must not publish a summary after the run lost its history.
+    # This process-local observation is not part of the serialized checkpoint.
+    _session_history_stale: bool = field(default=False, init=False, repr=False, compare=False)
     _pending_session_write: _PendingSessionWrite | None = field(default=None, repr=False)
     """Canonical Session append that must settle before another model call."""
 

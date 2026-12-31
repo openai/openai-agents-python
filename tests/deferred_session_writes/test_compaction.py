@@ -3,22 +3,170 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from openai.types.responses import ResponseCompactionItem
 
-from agents import Agent, ModelSettings, Runner, RunState
+from agents import Agent, ModelSettings, RunConfig, Runner, RunState
 from agents.items import TResponseInputItem
-from agents.testing import ModelStep, ScriptedModel, assistant_message
+from agents.sandbox import SandboxAgent, SandboxRunConfig
+from agents.testing import (
+    ModelStep,
+    ScriptedModel,
+    assistant_message,
+    function_call,
+    scripted_sandbox_session,
+)
+from tests.model_test_helpers import get_exact_output_stream_step
 from tests.utils.simple_session import SimpleListSession
 
 from .helpers import (
     _EXPECTED_PAIR,
     _call_ids,
+    _FailingResumeSession,
     _held_write,
     _make_deferring_agent,
     _make_multi_approval_agent,
+    _make_terminal_tool_agent,
+    _make_two_park_agent,
     _parked_pair,
     _run,
     _serialized_round_trip,
 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("serialize", [False, True])
+async def test_inline_compaction_held_until_approval(overlap: bool, serialize: bool) -> None:
+    history = SimpleListSession()
+
+    async def respond(_: Any) -> ModelStep:
+        # Complete B during A's model wait, before the approval is even published.
+        if overlap:
+            other = Agent(name="B", model=ScriptedModel([[assistant_message("answer B")]]))
+            await Runner.run(other, "input B", session=history)
+        return get_exact_output_stream_step(
+            [
+                ResponseCompactionItem(id="held", type="compaction", encrypted_content="summary"),
+                function_call("write_thing", {"query": "x"}, call_id="write"),
+            ]
+        )
+
+    agent = _make_terminal_tool_agent()
+    agent.model = ScriptedModel([ModelStep.respond(respond)])
+    paused = await _run(agent, "input A", history, streamed=True)
+    assert any(item.type == "compaction_item" for item in paused.new_items)
+    state = await _serialized_round_trip(paused, agent) if serialize else paused.to_state()
+    state.approve(state.get_interruptions()[0])
+    result = await Runner.run(agent, state, session=history)
+    assert result.final_output == "wrote:x"
+
+    await _assert_inline_replay(history, overlap, "held")
+
+
+async def _assert_inline_replay(history: SimpleListSession, overlap: bool, marker_id: str) -> None:
+    stored = await history.get_items()
+    assert [item.get("type") for item in stored if item.get("call_id") == "write"] == _EXPECTED_PAIR
+    follow_up = ScriptedModel([[assistant_message("done")]])
+    await Runner.run(
+        SandboxAgent(name="C", model=follow_up),
+        "next",
+        session=history,
+        run_config=RunConfig(sandbox=SandboxRunConfig(session=scripted_sandbox_session())),
+    )
+    replay = follow_up.calls[0].input
+    if overlap:
+        assert not any(item.get("type") == "compaction" for item in stored)
+        assert replay[1]["content"] == "input B"
+        assert replay[2]["content"][0]["text"] == "answer B"
+    else:
+        assert replay[0]["id"] == marker_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("failed_stream", [False, True])
+async def test_inline_compaction_after_live_approval(overlap: bool, failed_stream: bool) -> None:
+    history = _FailingResumeSession()
+
+    async def respond(_: Any) -> ModelStep:
+        if overlap:
+            other = Agent(name="B", model=ScriptedModel([[assistant_message("answer B")]]))
+            await Runner.run(other, "input B", session=history)
+        if failed_stream:
+            history.failure = "before"
+        return ModelStep(output=[function_call("write_thing", {"query": "x"}, call_id="write")])
+
+    # No marker exists at the first pause. The resumed model still lacks B's turn.
+    agent = _make_two_park_agent()
+    marker = ResponseCompactionItem(id="late", type="compaction", encrypted_content="summary")
+    answer = assistant_message("answer A", item_id="msg_a")
+    if failed_stream:
+        # Recover the first approval through the failed stream's backing state.
+        agent.output_guardrails = []
+        agent.model = ScriptedModel([ModelStep.respond(respond), [marker, answer]])
+        failed = Runner.run_streamed(agent, "input A", session=history)
+        with pytest.raises(RuntimeError, match="session append failed"):
+            async for _ in failed.stream_events():
+                pass
+        first = await Runner.run(agent, failed.to_state(), session=history)
+    else:
+        # Park another response while detached and settle both on reattachment.
+        second = function_call("write_other", {"query": "b"}, call_id="other")
+        agent.model = ScriptedModel([ModelStep.respond(respond), [marker, second], [answer]])
+        first = await Runner.run(agent, "input A", session=history)
+    state = first.to_state()
+    state.approve(state.get_interruptions()[0])
+    if not failed_stream:
+        detached = await Runner.run(agent, state, session=None)
+        state = detached.to_state()
+        state.approve(state.get_interruptions()[0])
+    await Runner.run(agent, state, session=history)
+    await _assert_inline_replay(history, overlap, "late")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overlap", "fail_on_read"), [(False, 1), (True, 1), (True, 2)])
+async def test_inline_compaction_retries_failed_predecessor_read(
+    overlap: bool, fail_on_read: int
+) -> None:
+    # Only the Session can fail the first predecessor read or its refresh after B commits.
+    class History(SimpleListSession):
+        read_number: int | None = None
+
+        async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
+            items = await super().get_items(limit)
+            if self.read_number is not None and limit is not None:
+                self.read_number += 1
+                if overlap and self.read_number == 1:
+                    other = Agent(name="B", model=ScriptedModel([[assistant_message("answer B")]]))
+                    await Runner.run(other, "input B", session=self)
+                if self.read_number == fail_on_read:
+                    raise RuntimeError("predecessor read failed")
+            return items
+
+    history = History()
+
+    def respond(_: Any) -> ModelStep:
+        history.read_number = 0
+        return get_exact_output_stream_step(
+            [
+                ResponseCompactionItem(id="first", type="compaction", encrypted_content="summary"),
+                function_call("write_thing", {"query": "x"}, call_id="write"),
+            ]
+        )
+
+    agent = _make_deferring_agent()
+    agent.output_guardrails = []
+    agent.model = ScriptedModel([ModelStep.respond(respond), [assistant_message("answer A")]])
+    failed = Runner.run_streamed(agent, "input A", session=history)
+    with pytest.raises(RuntimeError, match="predecessor read failed"):
+        async for _ in failed.stream_events():
+            pass
+    recovered = await Runner.run(agent, failed.to_state(), session=history)
+    state = recovered.to_state()
+    state.approve(state.get_interruptions()[0])
+    await Runner.run(agent, state, session=history)
+    await _assert_inline_replay(history, overlap, "first")
 
 
 class _CompactionRecordingSession(SimpleListSession):
