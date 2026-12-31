@@ -190,6 +190,8 @@ from .run_internal.script_sessions import ScriptSessions
 from .run_internal.session_persistence import (
     _is_plain_function_batch,
     _session_get_items,
+    _session_history_scope,
+    _session_history_stale,
     _withhold_recovered_live_answer,
     admit_pending_input,
     commit_server_response,
@@ -759,6 +761,9 @@ class AgentRunner:
                             )
 
                     with (
+                        _session_history_scope(
+                            kwargs.get("session"), input if isinstance(input, RunState) else None
+                        ),
                         agent_tool_configuration_run(configuration_agent),
                         input_guardrail_tool_gate_scope(
                             should_cancel_parallel_model_task_on_input_guardrail_trip,
@@ -770,6 +775,7 @@ class AgentRunner:
                             input if isinstance(input, RunState) else None,
                             run_body,
                         )
+                        result._session_history_stale = _session_history_stale()
                         failed = False
                         return result
                 finally:
@@ -3439,6 +3445,7 @@ class AgentRunner:
                 custom_span(name="Agent run", disabled=True)
                 if run_config.tracing_disabled
                 else contextlib.nullcontext(),
+                _session_history_scope(session, run_state),
                 agent_tool_configuration_run(configuration_agent),
                 input_guardrail_tool_gate_scope(
                     settings_check=settings_check, run_state=run_state, stream=streamed_result

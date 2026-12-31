@@ -18,6 +18,7 @@ from typing import Any, ClassVar, Literal, cast
 from unittest.mock import AsyncMock
 
 import pytest
+from openai.types.responses import ResponseCompactionItem
 from openai.types.responses.response_output_item import LocalShellCall, LocalShellCallAction
 from openai.types.responses.response_reasoning_item import ResponseReasoningItem, Summary
 
@@ -36,7 +37,7 @@ from agents import (
 from agents._run_state_agent_identity import _build_agent_identity_map
 from agents.exceptions import InputGuardrailTripwireTriggered, UserError
 from agents.guardrail import GuardrailFunctionOutput, InputGuardrail, OutputGuardrail
-from agents.items import ModelResponse, ToolCallOutputItem, TResponseInputItem
+from agents.items import ModelResponse, ToolCallOutputItem, TResponseInputItem, TResponseOutputItem
 from agents.model_settings import ModelSettings
 from agents.prompts import GenerateDynamicPromptData, Prompt
 from agents.result import RunResult, RunResultStreaming
@@ -122,10 +123,11 @@ from agents.sandbox.session.sandbox_session_state import SandboxSessionState
 from agents.sandbox.snapshot import LocalSnapshotSpec, NoopSnapshot, SnapshotBase
 from agents.sandbox.types import ExecResult
 from agents.stream_events import RunItemStreamEvent
-from agents.testing import ModelStep, ScriptedModel, scripted_sandbox_session
+from agents.testing import ModelStep, ScriptedModel, assistant_message, scripted_sandbox_session
 from agents.tool import FunctionTool, Tool
 from agents.tool_context import ToolContext
 from agents.tracing import custom_span, get_current_span, get_current_trace, trace
+from tests.model_test_helpers import get_exact_output_stream_step
 from tests.test_computer_tool_lifecycle import FakeComputer
 from tests.test_responses import (
     get_final_output_message,
@@ -1832,6 +1834,182 @@ async def test_runner_adds_remote_mount_policy_for_non_ephemeral_mounts() -> Non
     system_instructions = model.calls[0].system_instructions
     assert isinstance(system_instructions, str)
     assert "- /workspace/remote (mounted in read-only mode)" in system_instructions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+@pytest.mark.parametrize("overlap", [False, True])
+async def test_inline_compaction_preserves_overlapping_turns(streamed: bool, overlap: bool) -> None:
+    previous = ResponseCompactionItem(id="old", type="compaction", encrypted_content="prior")
+    history = SimpleListSession(
+        history=[cast(TResponseInputItem, previous.model_dump(exclude_unset=True))]
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def respond(_: Any) -> ModelStep:
+        entered.set()
+        await release.wait()
+        output: list[TResponseOutputItem] = [
+            ResponseCompactionItem(id="new", type="compaction", encrypted_content="summary"),
+            assistant_message("answer A", item_id="msg_a"),
+        ]
+        return get_exact_output_stream_step(output) if streamed else ModelStep(output=output)
+
+    model = ScriptedModel(steps=[ModelStep.respond(respond)])
+    agent = SandboxAgent(name="A", model=model)
+    config = RunConfig(sandbox=SandboxRunConfig(session=scripted_sandbox_session()))
+
+    async def run_a() -> RunResult | RunResultStreaming:
+        if streamed:
+            stream = Runner.run_streamed(agent, "input A", session=history, run_config=config)
+            async for _ in stream.stream_events():
+                pass
+            return stream
+        return await Runner.run(agent, "input A", session=history, run_config=config)
+
+    task = asyncio.create_task(run_a())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        if overlap:
+            other = Agent(
+                name="B",
+                model=ScriptedModel(steps=[[assistant_message("answer B", item_id="msg_b")]]),
+            )
+            await asyncio.wait_for(Runner.run(other, "input B", session=history), timeout=5)
+    finally:
+        release.set()
+        result = await asyncio.wait_for(task, timeout=5)
+
+    assert [item.type for item in result.new_items] == ["compaction_item", "message_output_item"]
+    stored = await history.get_items()
+    follow_up = ScriptedModel(steps=[[assistant_message("done")]])
+    await Runner.run(
+        SandboxAgent(name="C", model=follow_up),
+        "next",
+        session=history,
+        run_config=RunConfig(sandbox=SandboxRunConfig(session=scripted_sandbox_session())),
+    )
+
+    def labels(items: Any) -> list[str]:
+        result = []
+        for item in items:
+            if item.get("type") == "compaction":
+                result.append(item["id"])
+            elif item["role"] == "assistant":
+                result.append(item["content"][0]["text"])
+            else:
+                result.append(item["content"])
+        return result
+
+    assert labels(model.calls[0].input) == ["old", "input A"]
+    if overlap:
+        expected = ["old", "input A", "input B", "answer B", "answer A"]
+        assert labels(follow_up.calls[0].input) == [*expected, "next"]
+        assert labels(stored) == expected
+    else:
+        assert labels(follow_up.calls[0].input) == ["new", "answer A", "next"]
+        assert labels(stored) == ["old", "input A", "new", "answer A"]
+
+
+@pytest.mark.asyncio
+async def test_inline_compaction_cannot_regain_history_after_tool_call() -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    # Suspend the first snapshot after copying the rows but before returning them.
+    class History(SimpleListSession):
+        async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
+            items = await super().get_items(limit)
+            if not entered.is_set():
+                entered.set()
+                await release.wait()
+            return items
+
+    history = History()
+    marker = ResponseCompactionItem(id="late", type="compaction", encrypted_content="summary")
+    model = ScriptedModel(
+        steps=[
+            [get_function_tool_call("lookup", "{}")],
+            [marker, assistant_message("answer A", item_id="msg_a")],
+        ]
+    )
+    agent = Agent(name="A", model=model, tools=[get_function_tool("lookup")])
+    # The caller's own marker must survive even when the later model marker is stale.
+    supplied: list[TResponseInputItem] = [
+        cast(
+            TResponseInputItem,
+            {"type": "compaction", "id": "supplied", "encrypted_content": "prior"},
+        ),
+        {"role": "user", "content": "same"},
+    ]
+    task = asyncio.create_task(Runner.run(agent, supplied, session=history))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        other = Agent(name="B", model=ScriptedModel(steps=[[assistant_message("answer B")]]))
+        await asyncio.wait_for(Runner.run(other, "same", session=history), timeout=5)
+    finally:
+        release.set()
+        await asyncio.wait_for(task, timeout=5)
+
+    items = await history.get_items()
+    assert [item.get("role") or item.get("type") for item in items] == [
+        "user",
+        "assistant",
+        "compaction",
+        "user",
+        "function_call",
+        "function_call_output",
+        "assistant",
+    ]
+    assert items[2].get("id") == "supplied"
+    assert items[4].get("call_id") == items[5].get("call_id") == "2"
+
+
+@pytest.mark.asyncio
+async def test_inline_compaction_publishes_marker_before_later_append() -> None:
+    writing = asyncio.Event()
+    release = asyncio.Event()
+    read = asyncio.Event()
+
+    # Hold the marker before the backend commits it. A second run can still read.
+    class History(SimpleListSession):
+        async def add_items(self, items: list[TResponseInputItem]) -> None:
+            if any(item.get("type") == "compaction" for item in items):
+                writing.set()
+                await release.wait()
+            await super().add_items(items)
+
+        async def get_items(self, limit: int | None = None) -> list[TResponseInputItem]:
+            if writing.is_set():
+                read.set()
+            return await super().get_items(limit)
+
+    history = History()
+    marker = ResponseCompactionItem(id="first", type="compaction", encrypted_content="summary")
+    model = ScriptedModel(steps=[[marker, assistant_message("answer A", item_id="msg_a")]])
+    first = asyncio.create_task(
+        Runner.run(Agent(name="A", model=model), "input A", session=history)
+    )
+    second = None
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=5)
+        other = Agent(name="B", model=ScriptedModel(steps=[[assistant_message("answer B")]]))
+        second = asyncio.create_task(Runner.run(other, "input B", session=history))
+        await asyncio.wait_for(read.wait(), timeout=5)
+    finally:
+        release.set()
+        await asyncio.wait_for(first, timeout=5)
+        if second is not None:
+            await asyncio.wait_for(second, timeout=5)
+
+    assert [item.get("role") or item.get("type") for item in await history.get_items()] == [
+        "user",
+        "compaction",
+        "assistant",
+        "user",
+        "assistant",
+    ]
 
 
 @pytest.mark.asyncio

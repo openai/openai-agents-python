@@ -11,10 +11,15 @@ import hashlib
 import inspect
 import json
 from collections import Counter, deque
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from itertools import chain
+from threading import Lock
 from typing import Any, cast
+from weakref import WeakValueDictionary
 
 from openai.types.responses.response_function_tool_call import ResponseFunctionToolCall
 
@@ -541,6 +546,112 @@ def commit_server_response(
     return True
 
 
+@dataclass
+class _SessionWrites:
+    revision: int = 0
+    pending: int = 0
+    marker: Future[None] | None = None
+
+
+@dataclass
+class _SessionHistory:
+    writes: _SessionWrites
+    revision: int | None
+
+    def is_current(self) -> bool:
+        return self.revision == self.writes.revision and not self.writes.pending
+
+
+# Session implementations need not be hashable, weak-referenceable or mutable.
+# Only active runs retain the coordination state. No conversation items are retained.
+_session_writes: WeakValueDictionary[int, _SessionWrites] = WeakValueDictionary()
+_writes_lock = Lock()
+_history: ContextVar[_SessionHistory | None] = ContextVar("session_history", default=None)
+
+
+def _held_marker_was_omitted(state: RunState) -> bool:
+    """A guarded final sweep can rebuild the parked response from public items."""
+    pending = state._pending_session_write
+    response = state._last_processed_response
+    if not pending or not pending.get("held") or response is None:
+        return False
+    boundary = pending.get("current_response")
+    if not boundary or boundary["turn"] != state._current_turn:
+        return False
+    return any(isinstance(item, CompactionItem) for item in response.new_items) and not any(
+        item.get("type") == "compaction" for item in pending["items"][boundary["start"] :]
+    )
+
+
+@contextmanager
+def _session_history_scope(session: Session | None, resumed: RunState | None) -> Iterator[None]:
+    """Give each Runner invocation its own view, even when it shares a context wrapper."""
+    history = None
+    stale = resumed is not None and (
+        resumed._session_history_stale or _held_marker_was_omitted(resumed)
+    )
+    if session is not None:
+        with _writes_lock:
+            writes = _session_writes.setdefault(id(session), _SessionWrites())
+            revision = None if stale else writes.revision
+            history = _SessionHistory(writes, revision)
+    elif stale:
+        # Detached approvals can extend a held batch before reattaching.
+        history = _SessionHistory(_SessionWrites(), None)
+    token = _history.set(history)
+    try:
+        yield
+    finally:
+        if resumed is not None and _session_history_stale():
+            resumed._session_history_stale = True
+        _history.reset(token)
+
+
+def _session_history_stale() -> bool:
+    history = _history.get()
+    if history is None:
+        return False
+    with _writes_lock:
+        return not history.is_current()
+
+
+@asynccontextmanager
+async def _session_append(has_marker: bool) -> AsyncIterator[bool]:
+    """Allow concurrent appends except while publishing a current inline marker."""
+    history = _history.get()
+    if history is None:
+        yield True
+        return
+
+    writes = history.writes
+    while True:
+        with _writes_lock:
+            barrier = writes.marker
+            if barrier is None:
+                current = history.is_current()
+                marker = Future[None]() if has_marker and current else None
+                writes.marker = marker
+                writes.pending += 1
+                break
+        # A cancelled waiter must not release other writers into the marker append.
+        await asyncio.shield(asyncio.wrap_future(barrier))
+
+    try:
+        yield current
+    finally:
+        with _writes_lock:
+            writes.pending -= 1
+            # An exception or cancellation can follow a committed append. Never let
+            # a later write by a stale run reclaim ownership of unseen history.
+            if current and history.revision == writes.revision:
+                history.revision = writes.revision + 1
+            writes.revision += 1
+            if marker is not None:
+                writes.marker = None
+        if marker is not None:
+            marker.set_result(None)
+
+
 async def _session_get_items(
     session: Session,
     limit: int | None | object = _SESSION_LIMIT_UNSET,
@@ -575,6 +686,9 @@ async def _session_get_items(
             )
         return cast(list[TResponseInputItem], result)
 
+    if for_run_input and (history := _history.get()) is not None:
+        with _writes_lock:
+            history.revision = history.writes.revision
     get_with_generation = getattr(session, "_get_items_with_generation", None)
     if for_run_input and wrapper is not None and callable(get_with_generation):
         result, generation = await _call_session_method(get_with_generation, read_items)
@@ -588,8 +702,22 @@ async def _session_add_items(
     items: list[TResponseInputItem],
     *,
     wrapper: RunContextWrapper[Any] | None = None,
+    generated_markers: tuple[int, ...] = (),
 ) -> int | None:
     """Append session items and return the verified branch tail, when available."""
+    async with _session_append(bool(generated_markers)) as current:
+        if generated_markers and not current:
+            items = [item for index, item in enumerate(items) if index not in generated_markers]
+            if not items:
+                return None
+        return await _append_session_batch(session, items, wrapper)
+
+
+async def _append_session_batch(
+    session: Session,
+    items: list[TResponseInputItem],
+    wrapper: RunContextWrapper[Any] | None,
+) -> int | None:
     session_wrapper = _get_session_wrapper(session, wrapper)
 
     async def write_items() -> None:
@@ -1646,12 +1774,19 @@ async def save_result_to_session(
     persistence_reasoning_item_id_policy = (
         None if is_openai_conversation_session else resolved_reasoning_item_id_policy
     )
+    # Identify model markers before conversion loses their origin. A held batch
+    # carries generated output in the slot otherwise used for caller input.
+    marker_sources = {
+        id(item) for item in input_list if settling_held_batch and item.get("type") == "compaction"
+    }
     new_items_as_input: list[TResponseInputItem] = []
     for run_item in new_run_items:
         converted = run_item_to_input_item(run_item, persistence_reasoning_item_id_policy)
         if converted is None:
             continue
         new_items_as_input.append(ensure_input_item_format(converted))
+        if isinstance(run_item, CompactionItem):
+            marker_sources.add(id(new_items_as_input[-1]))
 
     ignore_ids_for_matching = _ignore_ids_for_matching(session)
 
@@ -1668,7 +1803,14 @@ async def save_result_to_session(
     items_to_save = deduplicate_input_items_preferring_latest(input_list + new_items_as_input)
 
     if is_openai_conversation_session and items_to_save:
-        items_to_save = [_sanitize_openai_conversation_item(item) for item in items_to_save]
+        sanitized = [_sanitize_openai_conversation_item(item) for item in items_to_save]
+        if marker_sources:
+            marker_sources = {
+                id(clean)
+                for item, clean in zip(items_to_save, sanitized, strict=True)
+                if id(item) in marker_sources
+            }
+        items_to_save = sanitized
 
     serialized_to_save: list[str] = [
         _fingerprint_or_repr(item, ignore_ids_for_matching=ignore_ids_for_matching)
@@ -1703,6 +1845,12 @@ async def save_result_to_session(
     )
     settled_batch_items = len(items_to_save) - saved_run_items_count if settling_held_batch else 0
 
+    # Positions survive the detached copies used for pending writes.
+    generated_markers = (
+        tuple(i for i, item in enumerate(items_to_save) if id(item) in marker_sources)
+        if marker_sources
+        else ()
+    )
     if resumed_write_state is not None:
         if resumed_write_state._pending_session_write is not None:
             raise UserError("Resolve the pending Session write before saving another batch")
@@ -1742,9 +1890,15 @@ async def save_result_to_session(
             resumed_write_state,
             session,
             wrapper=compaction_wrapper,
+            generated_markers=generated_markers,
         )
     else:
-        await _session_add_items(session, items_to_save, wrapper=compaction_wrapper)
+        await _session_add_items(
+            session,
+            items_to_save,
+            wrapper=compaction_wrapper,
+            generated_markers=generated_markers,
+        )
 
     if run_state is not None:
         run_state._current_turn_persisted_item_count = already_persisted + saved_run_items_count
@@ -2161,6 +2315,8 @@ def defer_interrupted_session_write(
         reasoning_item_id_policy = pending["reasoning_item_id_policy"]
     converted_run_items: list[TResponseInputItem] = []
     for run_item in run_items:
+        if isinstance(run_item, CompactionItem) and _session_history_stale():
+            continue
         as_input = run_item_to_input_item(run_item, reasoning_item_id_policy)
         if as_input is None:
             continue
@@ -2290,6 +2446,7 @@ async def resume_pending_session_write(
     *,
     wrapper: RunContextWrapper[Any] | None = None,
     defer_held: bool = False,
+    generated_markers: tuple[int, ...] = (),
     checked_input: list[TResponseInputItem] | None = None,
 ) -> None:
     """Settle a resumed output batch before allowing further model work.
@@ -2359,6 +2516,15 @@ async def resume_pending_session_write(
             for item in items
         ]
 
+    def omit_stale_markers() -> None:
+        # Keep the logical cursor even if the entire storage batch was a marker.
+        pending["items"] = [
+            item for i, item in enumerate(pending["items"]) if i not in generated_markers
+        ]
+        if not pending["items"]:
+            run_state._current_turn_persisted_item_count = pending["persisted_count"]
+            run_state._pending_session_write = None
+
     run_state._session_write_in_progress = True
     try:
         acknowledged = pending.get("append_acknowledged", False)
@@ -2369,7 +2535,7 @@ async def resume_pending_session_write(
             tail = await _session_get_items(
                 session, limit=len(pending["items"]) + 1, wrapper=wrapper
             )
-            pending["before"] = digests(tail)
+            before = digests(tail)
             append = True
         else:
             batch = digests(pending["items"])
@@ -2438,10 +2604,17 @@ async def resume_pending_session_write(
                         wrapper._session_compaction_usage_target = None  # type: ignore[attr-defined]
                 wrapper._session_compaction_generation = observed_generation  # type: ignore[attr-defined]
         if append:
-            # Keep the checkpoint detached from backend input retention or transformation.
-            tail_id = await _session_add_items(
-                session, copy.deepcopy(pending["items"]), wrapper=wrapper
-            )
+            async with _session_append(bool(generated_markers)) as current:
+                if generated_markers and not current:
+                    omit_stale_markers()
+                    if not pending["items"]:
+                        return
+                # Only publish the predecessor once the batch is final. An attempted
+                # append must retain its exact items for acknowledgement recovery.
+                pending["before"] = before
+                tail_id = await _append_session_batch(
+                    session, copy.deepcopy(pending["items"]), wrapper
+                )
             # Once acknowledged, the appended row replaces the predecessor as proof.
             if tail_id is None:
                 pending.pop("compaction_tail_id", None)
@@ -2476,6 +2649,10 @@ async def resume_pending_session_write(
         run_state._pending_session_write = None
     finally:
         run_state._session_write_in_progress = False
+        # A failed read or cancelled wait can leave a batch for another invocation.
+        # Its generated positions are still known here, but not on retry.
+        if generated_markers and pending["before"] is None and _session_history_stale():
+            omit_stale_markers()
 
 
 async def rewind_session_items(
