@@ -432,4 +432,6 @@ def _is_file_operation_header(line: str) -> bool:
 
 
 def _join_diff(lines: list[str]) -> str:
-    return "\n".join(lines) + "\n"
+    # Use CRLF after a literal CR so apply_diff consumes only the delimiter.
+    diff = "\n".join(lines) + "\n"
+    return diff.replace("\r\n", "\r\r\n")

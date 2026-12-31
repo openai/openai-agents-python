@@ -553,6 +553,24 @@ def test_apply_diff_preserves_literal_carriage_returns_at_block_edges() -> None:
     assert apply_diff(source, "@@\n-old\rvalue\n+new") == prefix + "\r\r\nnew\nlast\r"
 
 
+def test_apply_diff_matches_literal_cr_before_crlf_exactly() -> None:
+    source = "old\r\nold\r\r\nfooter\r\n"
+    assert apply_diff(source, "@@\r\n-old\r\r\n+new\r\n") == "old\r\nnew\r\nfooter\r\n"
+
+
+def test_apply_diff_preserves_literal_cr_in_replacement() -> None:
+    assert apply_diff("old\r\nfooter\r\n", "@@\n-old\n+new\r\r\n") == "new\r\r\nfooter\r\n"
+
+
+@pytest.mark.parametrize(
+    ("diff", "expected"),
+    [("+value\r\r\n+", "value\r\r\n"), ("+value\r", "value\r")],
+    ids=["crlf", "unterminated"],
+)
+def test_apply_diff_preserves_literal_cr_in_created_file(diff: str, expected: str) -> None:
+    assert apply_diff("", diff, mode="create") == expected
+
+
 def test_reused_anchor_does_not_repeatedly_split_competing_blocks() -> None:
     keys = [f"k{i}" for i in range(64)]
     head = "group\nsetup\n" + "".join(f"{key}\nend\n" for key in keys)

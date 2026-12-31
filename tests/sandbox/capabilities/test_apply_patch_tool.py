@@ -801,6 +801,27 @@ class TestSandboxApplyPatchTool:
         assert updated.output == "Updated text.txt"
         assert session.files[path] == f"{context}\n{replacement}".encode()
 
+    @pytest.mark.asyncio
+    async def test_custom_tool_preserves_literal_cr_before_crlf(self) -> None:
+        session = ApplyPatchSession()
+        tool = SandboxApplyPatchTool(session=session)
+        session.files[Path("/workspace/existing.txt")] = b"old\r\nold\r\r\nfooter\r\n"
+
+        result = await _execute_custom_tool_call(
+            tool,
+            context_wrapper=make_context_wrapper(),
+            raw_input=(
+                "*** Begin Patch\r\n"
+                "*** Update File: existing.txt\r\n@@\r\n-old\r\r\n+new\r\r\n"
+                "*** Add File: created.txt\r\n+value\r\r\n+\r\n"
+                "*** End Patch\r\n"
+            ),
+        )
+
+        assert result.output == "Updated existing.txt\nCreated created.txt"
+        assert session.files[Path("/workspace/existing.txt")] == b"old\r\nnew\r\r\nfooter\r\n"
+        assert session.files[Path("/workspace/created.txt")] == b"value\r\r\n"
+
     @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
     @pytest.mark.parametrize("final_newline", [False, True])
     @pytest.mark.asyncio
