@@ -285,8 +285,8 @@ PROVIDER_ITEMS_SCHEMA_VERSION = "1.29"
 SKILL_CATALOG_SCHEMA_VERSION = "1.30"
 RENEWAL_SCHEMA_VERSION = "1.31"
 _AMBIGUOUS_AGENT_OWNERS = (
-    "RunState cannot distinguish same-name agents with hooks, skills, or matching implicit "
-    "and explicit model settings. Use unique agent names before starting a persistable run."
+    "RunState cannot distinguish same-name agents with hooks, skills, or ambiguous model "
+    "defaults. Use unique agent names before starting a persistable run."
 )
 _AMBIGUOUS_HANDOFF_DESTINATION = (
     "Cannot resume an ambiguous handoff destination. "

@@ -83,14 +83,17 @@ def _resolve_default_model() -> tuple[str, bool]:
 
 def get_default_model_settings(model: str | None = None) -> ModelSettings:
     """Return low verbosity and any known reasoning effort for GPT-5 and newer reasoning models."""
-    model_name = model if model is not None else get_default_model()
+    model_name, builtin = _resolve_default_model() if model is None else (model, False)
     if model_name in _GPT_5_CHAT_MODELS or not _GPT_5_OR_NEWER_MODEL_PATTERN.match(model_name):
         return ModelSettings()
     effort = _get_default_reasoning_effort(model_name)
-    return ModelSettings(
+    settings = ModelSettings(
         reasoning=Reasoning(effort=effort) if effort is not None else None,
         verbosity="low",
     )
+    if builtin:
+        settings._mark_builtin_model_defaults()
+    return settings
 
 
 def _has_sampling(fields: Mapping[str, object], *, responses: bool | None = None) -> bool:

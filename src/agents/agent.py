@@ -43,10 +43,7 @@ from .handoffs import Handoff
 from .logger import log_model_and_tool_action_error, logger
 from .mcp import MCPToolApprovalPolicy, MCPUtil
 from .model_settings import ModelSettings, _coerce_model_settings, _declared_model_settings_type
-from .models.default_models import (
-    _resolve_default_model,
-    get_default_model_settings,
-)
+from .models.default_models import get_default_model_settings
 from .models.interface import Model
 from .plugins import Plugin
 from .prompts import DynamicPromptFunction, Prompt, PromptUtil
@@ -196,13 +193,7 @@ class MCPConfig(TypedDict):
 
 
 def _initial_model_settings_for_model(model: str | Model | None) -> ModelSettings:
-    if model is None:
-        name, sdk_default = _resolve_default_model()
-        settings = get_default_model_settings(name)
-        if sdk_default:
-            settings.__dict__["_agent_builtin_model_defaults"] = True
-        return settings
-    if isinstance(model, str):
+    if model is None or isinstance(model, str):
         return get_default_model_settings(model)
     return ModelSettings()
 
@@ -962,7 +953,7 @@ class Agent(AgentBase, Generic[TContext]):
 
             def child_settings() -> ModelSettings:
                 overrides = resolved_run_config.model_settings if resolved_run_config else None
-                return self.model_settings.resolve(overrides)
+                return self.model_settings._resolve_for_run(overrides)
 
             validate_agent_tool(child_settings())
             params_data = _normalize_tool_input(parsed_params, tool_name)

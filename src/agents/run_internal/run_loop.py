@@ -906,7 +906,7 @@ async def check_pending_input(
         if isinstance(turn.model, openai_responses.OpenAIResponsesModel):
             turn.renewal = _DeadlineRenewal(step)
         elif reject := getattr(type(turn.model), "_reject_persistent_reasoning", None):
-            reject(agent.model_settings.resolve(run_config.model_settings), checked_input)
+            reject(agent.model_settings._resolve_for_run(run_config.model_settings), checked_input)
     if queue is not None and messages:
         _raise_if_stopped()
         if require_live_input:
@@ -1927,7 +1927,7 @@ async def start_streaming(
                                 session_input_items_for_persistence,
                                 starting_input,
                                 run_state,
-                                store=current_agent.model_settings.resolve(
+                                store=current_agent.model_settings._resolve_for_run(
                                     run_config.model_settings
                                 ).store,
                                 wrapper=context_wrapper,
@@ -2130,7 +2130,9 @@ async def start_streaming(
                     store_setting = resumed_response_store(
                         run_state,
                         turn_result.model_response.response_id,
-                        current_agent.model_settings.resolve(run_config.model_settings).store,
+                        current_agent.model_settings._resolve_for_run(
+                            run_config.model_settings
+                        ).store,
                     )
 
                     _accumulate_tool_guardrail_results(
@@ -2286,7 +2288,7 @@ async def start_streaming(
                     run_state, session, wrapper=context_wrapper, checked_input=checked_input
                 )
             if run_state is not None and admit_input and (checked_input or renewal is not None):
-                store_setting = current_agent.model_settings.resolve(
+                store_setting = current_agent.model_settings._resolve_for_run(
                     run_config.model_settings
                 ).store
                 pending_input_admission_items = await admit_pending_input(
@@ -2361,7 +2363,7 @@ async def start_streaming(
                 output_text = format_final_output_text(current_agent, validated_output)
                 synthesized_item = create_message_output_item(current_agent, output_text)
                 include_in_history = handler_result.include_in_history
-                store_setting = current_agent.model_settings.resolve(
+                store_setting = current_agent.model_settings._resolve_for_run(
                     run_config.model_settings
                 ).store
 
@@ -2458,7 +2460,7 @@ async def start_streaming(
                                     session_input_items_for_persistence,
                                     starting_input,
                                     run_state,
-                                    store=current_agent.model_settings.resolve(
+                                    store=current_agent.model_settings._resolve_for_run(
                                         run_config.model_settings
                                     ).store,
                                     wrapper=context_wrapper,
@@ -2696,7 +2698,7 @@ async def start_streaming(
                             await _save_stream_items_without_count(
                                 partial_result.new_step_items,
                                 partial_result.model_response.response_id,
-                                current_agent.model_settings.resolve(
+                                current_agent.model_settings._resolve_for_run(
                                     run_config.model_settings
                                 ).store,
                             )
@@ -2808,7 +2810,7 @@ async def start_streaming(
                 streamed_result._replay_from_model_input_items = list(
                     streamed_result._model_input_items
                 ) != list(streamed_result.new_items)
-                store_setting = current_agent.model_settings.resolve(
+                store_setting = current_agent.model_settings._resolve_for_run(
                     run_config.model_settings
                 ).store
                 if server_conversation_tracker is not None:

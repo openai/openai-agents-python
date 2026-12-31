@@ -236,7 +236,7 @@ def get_model_settings(
     implicit_fields = agent._implicit_request_fields()
     for override in (prepared_overrides, run_config.model_settings):
         if override is not None:
-            settings = settings.resolve(override)
+            settings = settings._resolve_for_run(override)
             implicit_fields = {name for name in implicit_fields if getattr(override, name) is None}
     if get_model_selection(agent, run_config) is not None:
         implicit_fields = {name for name in implicit_fields if getattr(settings, name) is not None}

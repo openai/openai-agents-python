@@ -120,7 +120,7 @@ def validate_run_settings(
         # Before an action, check what is staged now. Requests supply their filtered input.
         items = gate.run_state._pending_input if gate.run_state is not None else ()
     if settings is not None and (prepared_overrides is not None or overrides is not None):
-        settings = settings.resolve(prepared_overrides).resolve(overrides)
+        settings = settings._resolve_for_run(prepared_overrides)._resolve_for_run(overrides)
     for check in gate.settings_checks:
         check(settings, items, model)
     if (

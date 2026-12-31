@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping
 from dataclasses import fields, replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast
@@ -20,6 +21,12 @@ from .retry import (
     ModelRetrySettings,
     _coerce_backoff_settings,
 )
+
+
+class _BuiltinReasoning:
+    """Represent one reasoning object shared by the v0.30.0 helper and its overlays."""
+
+    uncertain = False
 
 
 class _GeneratedPromptCacheKey(str):
@@ -262,6 +269,25 @@ class ModelSettings:
         if assigned is not None and name in self.__dataclass_fields__:
             self.__dict__["_agent_assigned_fields"] = assigned | {name}
 
+    def _mark_builtin_model_defaults(self, source: _BuiltinReasoning | None = None) -> None:
+        # Checkpoint identity tracks the source independently of implicit request settings.
+        self.__dict__["_agent_builtin_model_defaults"] = (
+            source if source is not None else _BuiltinReasoning()
+        )
+        self.__dict__["_agent_assigned_fields"] = frozenset()
+
+    def _builtin_reasoning_source(self) -> _BuiltinReasoning | None:
+        if "reasoning" in self.__dict__.get("_agent_assigned_fields", ()):
+            return None
+        return self.__dict__.get("_agent_builtin_model_defaults")
+
+    def _resolve_for_run(self, override: ModelSettings | dict[str, Any] | None) -> ModelSettings:
+        # A temporary request overlay cannot change the ownership of the configured agents.
+        if isinstance(override, ModelSettings) and override._builtin_reasoning_source() is not None:
+            override = copy.copy(override)
+            override.__dict__.pop("_agent_builtin_model_defaults")
+        return self.resolve(override)
+
     def resolve(self, override: ModelSettings | dict[str, Any] | None) -> ModelSettings:
         """Produce a new ModelSettings by overlaying any non-None values from the
         override on top of this instance."""
@@ -297,7 +323,20 @@ class ModelSettings:
         ):
             changes["retry"] = _merge_retry_settings(self.retry, override.retry)
 
-        return replace(self, **changes)
+        resolved = replace(self, **changes)
+        # The v0.30.0 helper supplied a non-None effort even when today's override omits it.
+        source = override._builtin_reasoning_source()
+        if "reasoning" not in changes:
+            if source is None:
+                source = self._builtin_reasoning_source()
+            elif resolved.reasoning is not None:
+                # Keep today's values and the v0.30.0 separation from the mutable base.
+                resolved.reasoning = resolved.reasoning.model_copy(deep=True)
+                # A nested edit could have changed every alias of the old override.
+                source.uncertain = True
+        if source is not None:
+            resolved._mark_builtin_model_defaults(source)
+        return resolved
 
     def to_json_dict(self) -> dict[str, Any]:
         adapter: TypeAdapter[ModelSettings] = TypeAdapter(ModelSettings)
