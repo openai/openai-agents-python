@@ -159,6 +159,7 @@ def _same_archive_entry(a: Path, b: Path) -> bool:
                     if not names:
                         return False
         except (OSError, RuntimeError):
+            # Treat the names as conflicting if lookup fails before we can prove they are distinct.
             pass
     return True
 
@@ -519,6 +520,7 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
                 try:
                     self._check_snapshot_destinations()
                 except BaseException as exc:
+                    # Defer cancellation and process exits to run cleanup for every session.
                     cleanup_error = exc
                 save = cleanup_error is None
                 for resources in list(self._resources_by_agent.values()):
