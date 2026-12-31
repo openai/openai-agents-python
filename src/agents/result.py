@@ -24,6 +24,7 @@ from .exceptions import (
     _detach_data_redacted_error_traceback,
     _is_error_data_redacted,
     _raise_data_redacted_error,
+    _SandboxSnapshotConflictError,
     _should_drain_stream_events_before_raising,
 )
 from .guardrail import InputGuardrailResult, OutputGuardrailResult
@@ -939,9 +940,21 @@ class RunResultStreaming(RunResultBase):
                 try:
                     await sandbox_cleanup()
                 except Exception as error:
-                    if self._stored_exception is None and (
-                        self.interruptions or self.checkpoint_reason or self._stopped_after_turn
-                    ):
+                    if isinstance(error, _SandboxSnapshotConflictError):
+                        # Even a paused worker can be cancelled during final disposal.
+                        worker = self._sandbox_wrapped_run_loop_task
+                        report = (
+                            self._cancel_mode != "immediate"
+                            and worker is not None
+                            and worker.done()
+                            and not worker.cancelled()
+                            and worker.exception() is None
+                        )
+                    else:
+                        report = bool(
+                            self.interruptions or self.checkpoint_reason or self._stopped_after_turn
+                        )
+                    if report and self._stored_exception is None:
                         self._stored_exception = error
                         self._stored_failure_stage = None
                         return

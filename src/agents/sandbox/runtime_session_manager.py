@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import os
+import stat
+import sys
 import threading
-from collections.abc import Awaitable, Callable
+import unicodedata
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -17,7 +21,7 @@ from .._run_state_agent_identity import (
     _iter_agent_graph,
 )
 from ..agent import Agent
-from ..exceptions import UserError, _raise_data_redacted_error
+from ..exceptions import UserError, _raise_data_redacted_error, _SandboxSnapshotConflictError
 from ..logger import log_tool_action_warning, logger
 from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
 from ..run_context import TContext
@@ -46,10 +50,119 @@ from .session.base_sandbox_session import BaseSandboxSession
 from .session.sandbox_client import BaseSandboxClient
 from .session.sandbox_session import SandboxSession
 from .session.sandbox_session_state import SandboxSessionState
-from .snapshot import NoopSnapshotSpec, SnapshotBase, SnapshotSpec
+from .snapshot import LocalSnapshot, NoopSnapshotSpec, RemoteSnapshot, SnapshotBase, SnapshotSpec
 from .snapshot_defaults import resolve_default_local_snapshot_spec
 from .types import User
 from .workspace_paths import linux_mount_path_identity
+
+
+def _archive_name_key(name: str) -> str:
+    return unicodedata.normalize("NFD", name).casefold()
+
+
+def _archive_lookup_path(path: Path) -> Path:
+    # A missing directory before '..' will exist by the time persist replaces the leaf.
+    return path.parent.resolve() / path.name if ".." in path.parts else path
+
+
+def _archive_candidate_keys(path: Path) -> Iterator[str | tuple[int, int]]:
+    # New entries have only a name. Existing aliases such as Windows 8.3 names
+    # can have different spellings, but share identity without following the leaf.
+    yield _archive_name_key(path.name)
+    try:
+        entry = _archive_lookup_path(path).lstat()
+    except (OSError, RuntimeError):
+        return
+    yield entry.st_dev, entry.st_ino
+
+
+def _archive_read_entries(paths: Iterable[Path]) -> Iterator[Path]:
+    # Replacing any component of a restore path can break the read. Visit parents of
+    # link targets too, without resolving away an intermediate directory symlink.
+    pending = list(paths)
+    seen: set[tuple[str, ...]] = set()
+    while pending:
+        path = pending.pop()
+        if path.parts in seen:
+            continue
+        seen.add(path.parts)
+        yield path
+        if path.parent != path:
+            pending.append(path.parent)
+        try:
+            path = _archive_lookup_path(path)
+            if path.is_symlink():
+                pending.append(path.parent.resolve() / path.readlink())
+        except (OSError, RuntimeError):
+            # An inactive archive may be unavailable on this worker.
+            continue
+
+
+def _archive_entry(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _archive_parent_key(parent: Path) -> tuple[int, int, tuple[str, ...]]:
+    # Two mount paths can share an existing ancestor even before persist creates its children.
+    missing: list[str] = []
+    while True:
+        try:
+            directory = parent.stat()
+            return directory.st_dev, directory.st_ino, tuple(missing)
+        except (FileNotFoundError, NotADirectoryError):
+            # A retained path may sit below a non-directory on the current worker.
+            if parent == parent.parent:
+                raise
+            missing.append(_archive_name_key(parent.name))
+            parent = parent.parent
+
+
+def _same_archive_entry(a: Path, b: Path) -> bool:
+    # Persist creates missing parents and replaces the final entry without following it.
+    if a.parts == b.parts:
+        return True
+    try:
+        left, right = a.parent.resolve(), b.parent.resolve()
+        if left.parts != right.parts and _archive_parent_key(left) != _archive_parent_key(right):
+            return False
+        if a.name == b.name:
+            return True
+        a, b = left / a.name, right / b.name
+        # One missing spelling proves the names differ. Two missing spellings cannot
+        # establish that without a probe write, so reject the ambiguous pair.
+        entry, other = _archive_entry(a), _archive_entry(b)
+        if entry is None or other is None:
+            return entry is other
+        if not os.path.samestat(entry, other):
+            return False
+    except (OSError, RuntimeError):
+        return True
+
+    if entry.st_nlink > 1:
+        try:
+            # Windows lists the long names. Expand short aliases only for regular files
+            # so a symlink's target cannot be mistaken for the entry being replaced.
+            if stat.S_ISREG(entry.st_mode):
+                a, b = a.resolve(strict=True), b.resolve(strict=True)
+                if a.name == b.name:
+                    return True
+            # Only distinct names listed together prove these are independent hard links.
+            names = {_archive_name_key(a.name), _archive_name_key(b.name)}
+            exact = len(names) == 1
+            if exact:
+                names = {a.name, b.name}
+            with os.scandir(a.parent) as entries:
+                for item in entries:
+                    names.discard(item.name if exact else _archive_name_key(item.name))
+                    if not names:
+                        return False
+        except (OSError, RuntimeError):
+            # Treat the names as conflicting if lookup fails before we can prove they are distinct.
+            pass
+    return True
 
 
 def _supports_trace_spans() -> bool:
@@ -102,6 +215,14 @@ class _SandboxSessionResources:
         # Scoped cleanup may release an acquired session that never finished starting.
         return self._started or not _in_run_scope()
 
+    @property
+    def snapshot_for_save(self) -> SnapshotBase | None:
+        session = self._session
+        inner = session._inner if isinstance(session, SandboxSession) else session
+        if not self._owns_session or not self.can_persist or inner._workspace_incomplete:
+            return None
+        return self.state.snapshot
+
     async def ensure_started(self) -> None:
         if self._started and await self._session.running():
             return
@@ -116,7 +237,7 @@ class _SandboxSessionResources:
         self._started = True
 
     @redact_mount_error_data
-    async def cleanup(self) -> None:
+    async def cleanup(self, *, save: bool = True) -> None:
         if not self._owns_session:
             return
         async with self._cleanup_lock:
@@ -125,7 +246,7 @@ class _SandboxSessionResources:
             self._cleaned = True
 
             # Check startup before independent cleanup masks the scope during pre-stop hooks.
-            can_snapshot = self.can_persist
+            can_snapshot = save and self.can_persist
             cleanup_error: BaseException | None = None
 
             async def persist() -> None:
@@ -317,6 +438,98 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             "sessions_by_agent": sessions_by_agent,
         }
 
+    def _check_snapshot_destinations(self) -> None:
+        snapshots = {
+            agent_id: snapshot
+            for agent_id, resources in self._resources_by_agent.items()
+            if (snapshot := resources.snapshot_for_save) is not None
+        }
+        if not snapshots:
+            return
+
+        # A resumed session replaces its own entry. Untouched agents still need their archives.
+        retained = self._retained_session_entries(snapshots)
+        if not retained and len(snapshots) == 1:
+            return
+
+        # UnixLocal sessions with the same custom root archive one host workspace.
+        # Deduplicate only the destination checks, keeping each agent's stop and resume state.
+        shared: set[tuple[str, SnapshotBase]] = set()
+        if sys.platform != "win32" and self._resolve_client().backend_id == "unix_local":
+            from .sandboxes.unix_local import UnixLocalSandboxSessionState
+
+            for agent_id, snapshot in list(snapshots.items()):
+                state = self._resources_by_agent[agent_id].state
+                if (
+                    not isinstance(state, UnixLocalSandboxSessionState)
+                    or state.workspace_root_owned
+                ):
+                    continue
+                if isinstance(snapshot, (LocalSnapshot, RemoteSnapshot)):
+                    key = state.manifest.root, snapshot
+                    if key in shared:
+                        del snapshots[agent_id]
+                    shared.add(key)
+
+        local: dict[str | tuple[int, int], list[Path]] = {}
+        remote: set[tuple[str, str]] = set()
+        # Writers replace their leaf but still need every parent. Idle sessions read the leaf.
+        reads = [s._path().parent for s in snapshots.values() if isinstance(s, LocalSnapshot)]
+
+        def register_local(path: Path, *, writing: bool) -> bool:
+            for key in _archive_candidate_keys(path):
+                paths = local.setdefault(key, [])
+                if writing and any(_same_archive_entry(path, other) for other in paths):
+                    return True
+                paths.append(path)
+            return False
+
+        def register(snapshot: SnapshotBase, *, writing: bool) -> None:
+            if isinstance(snapshot, LocalSnapshot):
+                path = snapshot._path()
+                if not writing:
+                    reads.append(path)
+                    return
+                conflict = register_local(path, writing=True)
+            elif isinstance(snapshot, RemoteSnapshot):
+                destination = snapshot.client_dependency_key, snapshot.id
+                conflict = writing and destination in remote
+                remote.add(destination)
+            else:
+                return
+            if conflict:
+                raise _SandboxSnapshotConflictError(
+                    "Separate sandbox workspaces cannot save to the same snapshot. "
+                    "Use LocalSnapshotSpec or RemoteSnapshotSpec for distinct snapshots, "
+                    "or provide a shared live sandbox session."
+                )
+
+        writer_types = {
+            s.type for s in snapshots.values() if isinstance(s, (LocalSnapshot, RemoteSnapshot))
+        }
+        for entry in retained.values():
+            payload = self._session_payload_from_entry(entry)
+            if payload is None:
+                continue
+            raw = payload.get("snapshot")
+            if isinstance(raw, dict) and raw.get("type") in writer_types:
+                snapshot = SnapshotBase.parse(raw)
+                manifest = payload.get("manifest")
+                root = manifest.get("root") if isinstance(manifest, dict) else None
+                if (
+                    payload.get("type") == "unix_local"
+                    and payload.get("workspace_root_owned") is False
+                    and isinstance(root, str)
+                    and (root, snapshot) in shared
+                ):
+                    continue
+                register(snapshot, writing=False)
+
+        for path in _archive_read_entries(reads):
+            register_local(path, writing=False)
+        for writer in snapshots.values():
+            register(writer, writing=True)
+
     async def cleanup(self) -> dict[str, object] | None:
         should_trace_cleanup = bool(self._resources_by_agent)
         span_cm = (
@@ -331,9 +544,16 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             cleanup_error: BaseException | None = None
             release_error: Exception | None = None
             try:
+                # Validate the whole save before the first stop, but always release every session.
+                try:
+                    self._check_snapshot_destinations()
+                except BaseException as exc:
+                    # Defer cancellation and process exits to run cleanup for every session.
+                    cleanup_error = exc
+                save = cleanup_error is None
                 for resources in list(self._resources_by_agent.values()):
                     try:
-                        await resources.cleanup()
+                        await resources.cleanup(save=save)
                     except Exception as exc:
                         # Release errors cannot undo a successful stop or mask a later save failure.
                         if resources.stop_completed:
@@ -551,7 +771,15 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         if isinstance(current_agent_name, str):
             if current_agent_name != self._resume_agent_base_key(agent):
                 return None
-            self._remember_resume_source_key(agent_id, current_agent_name)
+            # A legacy checkpoint can still index this session by the original object's ID.
+            source_key = current_agent_name
+            if (
+                current_agent_id is not None
+                and isinstance(sessions_by_agent, dict)
+                and sessions_by_agent.get(str(current_agent_id)) == payload
+            ):
+                source_key = str(current_agent_id)
+            self._remember_resume_source_key(agent_id, source_key)
             return payload
         if current_agent_id is None or current_agent_id == agent_id:
             if current_agent_id is not None:
@@ -1137,19 +1365,51 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             return {str(current_agent_id): copy.deepcopy(payload)}
         return {}
 
+    def _retained_session_entries(self, agent_ids: Iterable[int]) -> dict[str, object]:
+        retained = self._legacy_session_entries()
+        consumed: list[dict[str, object]] = []
+        for agent_id in agent_ids:
+            source_key = self._resume_source_key_by_agent_id.get(agent_id)
+            if source_key is not None:
+                source = self._session_payload_from_entry(retained.pop(source_key, None))
+                if source is not None:
+                    consumed.append(source)
+            if agent_id in self._resume_keys_by_agent_id:
+                retained.pop(self._resume_keys_by_agent_id[agent_id], None)
+
+        # Earlier resumes could leave a raw object-ID entry beside the named session.
+        # Use the saved identities because provider resume can replace a live resource.
+        for key, entry in list(retained.items()):
+            if not key.isdecimal() or not isinstance(entry, dict) or "session_state" in entry:
+                continue
+            manifest = entry.get("manifest")
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("root"), str):
+                continue
+            if not entry.get("session_id") or not isinstance(entry.get("snapshot"), dict):
+                continue
+            for source in consumed:
+                current = source.get("manifest")
+                if (
+                    isinstance(current, dict)
+                    and current.get("root") == manifest.get("root")
+                    and source.get("type") == entry.get("type")
+                    and source.get("session_id") == entry["session_id"]
+                    and source.get("snapshot") == entry.get("snapshot")
+                ):
+                    del retained[key]
+                    break
+        return retained
+
     def _serialize_sessions_by_agent(
         self,
         client: BaseSandboxClient[Any],
     ) -> dict[str, object]:
-        sessions_by_agent = self._legacy_session_entries()
+        sessions_by_agent = self._retained_session_entries(self._resources_by_agent)
         for agent_id, agent_resources in self._resources_by_agent.items():
             agent = self._acquired_agents.get(agent_id)
             if agent is None:
                 continue
             resume_key = self._ensure_resume_key(agent)
-            source_key = self._resume_source_key_by_agent_id.get(agent_id)
-            if source_key is not None and source_key != resume_key:
-                sessions_by_agent.pop(source_key, None)
             sessions_by_agent[resume_key] = self._serialize_session_entry(
                 agent=agent,
                 session_state=client.serialize_session_state(agent_resources.state),
