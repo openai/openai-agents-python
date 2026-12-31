@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, cast
 from uuid import uuid4
@@ -206,14 +206,19 @@ def copy_input_items(value: str | list[TResponseInputItem]) -> str | list[TRespo
     return value if isinstance(value, str) else value.copy()
 
 
+GuardrailInput = str | list[TResponseInputItem] | Callable[[], list[TResponseInputItem]]
+
+
 def prepare_initial_guardrail_input(
     value: str | list[TResponseInputItem], run_config: RunConfig, *, streamed: bool
-) -> str | list[TResponseInputItem]:
-    """Apply the requested string format while retaining each runner's list-copy behavior."""
-    as_items = streamed
-    if isinstance(value, str) and run_config.input_guardrail_input_format is not None:
-        as_items = run_config.input_guardrail_input_format == "input_items"
-    return ItemHelpers.input_to_new_input_list(value) if as_items else copy_input_items(value)
+) -> GuardrailInput:
+    """Convert text separately for each check while retaining each runner's list-copy behavior."""
+    if isinstance(value, str):
+        mode = run_config.input_guardrail_input_format
+        if mode == "input_items" or (mode is None and streamed):
+            return lambda: ItemHelpers.input_to_new_input_list(value)
+        return value
+    return ItemHelpers.input_to_new_input_list(value) if streamed else copy_input_items(value)
 
 
 def run_item_to_input_item(

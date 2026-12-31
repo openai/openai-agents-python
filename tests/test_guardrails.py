@@ -462,6 +462,68 @@ async def test_initial_guardrail_input_format(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("streamed", "input_format", "parallel", "text"),
+    [
+        (False, "input_items", False, "restricted"),
+        (False, "input_items", True, "restricted"),
+        (True, "input_items", False, "restricted"),
+        (True, None, True, "restricted"),
+        (True, None, False, "allowed"),
+    ],
+)
+async def test_converted_text_is_private_to_each_guardrail(
+    streamed: bool, input_format: Literal["input_items"] | None, parallel: bool, text: str
+) -> None:
+    edited = asyncio.Event()
+    context = object()
+
+    @input_guardrail(run_in_parallel=parallel)
+    def redact(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        assert ctx.context is context
+        value[0]["content"] = "redacted"
+        edited.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    @input_guardrail(run_in_parallel=parallel)
+    async def check(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        await edited.wait()
+        assert ctx.context is context
+        content = value[0]["content"]
+        return GuardrailFunctionOutput(
+            output_info=content, tripwire_triggered=content == "restricted"
+        )
+
+    model = ScriptedModel([[get_text_message("done")]])
+    agent = Agent(name="test", model=model, input_guardrails=[redact])
+    config = RunConfig(input_guardrails=[check], input_guardrail_input_format=input_format)
+
+    async def run() -> RunResultBase:
+        if not streamed:
+            return await Runner.run(agent, text, context=context, run_config=config)
+        result = Runner.run_streamed(agent, text, context=context, run_config=config)
+        async for _ in result.stream_events():
+            pass
+        return result
+
+    if text == "restricted":
+        with pytest.raises(InputGuardrailTripwireTriggered) as exc:
+            await run()
+        assert exc.value.guardrail_result.output.output_info == text
+        if not parallel:
+            assert not model.calls
+    else:
+        result = await run()
+        assert result.input == text
+        assert {r.output.output_info for r in result.input_guardrail_results} == {None, text}
+        assert model.calls[0].input == [{"role": "user", "content": text}]
+
+
+@pytest.mark.asyncio
 async def test_initial_guardrail_input_format_preserves_session_history() -> None:
     session = SimpleListSession(history=[{"role": "user", "content": "previous"}])
 

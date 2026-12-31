@@ -148,11 +148,21 @@ async def test_guarded_approval_handoff_fails_closed(streamed: bool, failure: st
 async def test_guard_sees_final_filtered_destination_input(streamed: bool, nested: bool) -> None:
     checked: list[Any] = []
     filtered_agents: list[str] = []
+    edited = asyncio.Event()
+
+    @input_guardrail
+    def redact(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        value[-1]["content"][0]["text"] = "redacted"
+        edited.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
 
     @input_guardrail
     async def check(
         ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
     ) -> GuardrailFunctionOutput:
+        await edited.wait()
         checked.append(value)
         return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
 
@@ -177,7 +187,7 @@ async def test_guard_sees_final_filtered_destination_input(streamed: bool, neste
         return data.model_data
 
     model = ScriptedModel([[get_text_message("done")]])
-    dest = Agent(name="Dest", input_guardrails=[check], model=model)
+    dest = Agent(name="Dest", input_guardrails=[redact, check], model=model)
     route = handoff(
         dest, input_filter=None if nested else filter_history, nest_handoff_history=nested
     )

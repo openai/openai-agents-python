@@ -175,6 +175,7 @@ from .guardrails import (
 )
 from .items import (
     REJECTION_MESSAGE,
+    GuardrailInput,
     copy_input_items,
     deduplicate_input_items_preferring_latest,
     digest_input_item,
@@ -725,6 +726,30 @@ def _get_turn_model(agent: Agent[Any], config: RunConfig) -> Model:
     return get_model(agent, config)
 
 
+def _pending_guardrail_input(
+    staged: list[TResponseInputItem],
+    checked_input: list[TResponseInputItem],
+    queue: _RunInputBuffer | None,
+    messages: list[str],
+) -> GuardrailInput:
+    # A filter can leave queued messages pending for the next agent. Match the original
+    # occurrences so identical text staged by the caller keeps its usual semantics.
+    live = {id(raw) for _, raw in queue._in_flight} if queue is not None else set()
+    withheld = [i for i, raw in enumerate(checked_input) if id(raw) in live]
+    if not messages and not withheld:
+        return staged
+
+    def prepare() -> list[TResponseInputItem]:
+        batch = staged.copy()
+        for index in withheld:
+            batch[index] = staged[index].copy()
+        for text in messages:
+            batch.extend(ItemHelpers.input_to_new_input_list(text))
+        return batch
+
+    return prepare
+
+
 async def check_pending_input(
     bindings: AgentBindings[TContext],
     run_config: RunConfig,
@@ -815,9 +840,7 @@ async def check_pending_input(
             break
         if not require_live_input and run_state._current_step is None:
             run_state._current_step = NextStepRunAgain()
-        pending = run_state.pending_input
-        for text in messages:
-            pending.extend(ItemHelpers.input_to_new_input_list(text))
+        pending = _pending_guardrail_input(run_state.pending_input, checked_input, queue, messages)
         guardrails = agent.input_guardrails + (run_config.input_guardrails or [])
         try:
             if isinstance(guardrail_sink, list):
@@ -3354,7 +3377,11 @@ def handoff_input_check(
         )
         try:
             await run_input_guardrails(
-                agent, agent.input_guardrails, copy.deepcopy(guard_input), context_wrapper, results
+                agent,
+                agent.input_guardrails,
+                lambda: copy.deepcopy(guard_input),
+                context_wrapper,
+                results,
             )
         finally:
             run_state._input_guardrail_results = list(results)
