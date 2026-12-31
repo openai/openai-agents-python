@@ -19,6 +19,7 @@ from openai.types.responses.response_reasoning_item_param import (
     Summary,
 )
 from sqlalchemy import event, insert, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.sql import Select
 
@@ -252,6 +253,113 @@ async def test_pop_from_empty_session(cleanup: AsyncExitStack):
     cleanup.push_async_callback(session.engine.dispose)
     popped = await session.pop_item()
     assert popped is None
+
+
+@pytest.mark.parametrize(
+    ("failure", "encrypted"),
+    [
+        pytest.param(RuntimeError("codec unavailable"), False, id="unavailable"),
+        pytest.param(TypeError("unsupported version"), False, id="version"),
+        pytest.param(
+            OperationalError("SELECT version", {}, Exception("database is locked")),
+            False,
+            id="codec-lock",
+        ),
+        pytest.param(json.JSONDecodeError("invalid payload", "", 0), False, id="nested-json"),
+        pytest.param(UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid"), True, id="wrapped"),
+    ],
+)
+async def test_pop_preserves_history_on_custom_decoder_failure(
+    cleanup: AsyncExitStack, failure: Exception, encrypted: bool
+) -> None:
+    class CustomSession(SQLAlchemySession):
+        unavailable = True
+
+        async def _deserialize_item(self, item: str) -> TResponseInputItem:
+            if self.unavailable:
+                self.unavailable = False
+                raise failure
+            return await super()._deserialize_item(item)
+
+    backend = SQLAlchemySession.from_url("history", url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(backend.engine.dispose)
+    reader = CustomSession("history", engine=backend.engine)
+    if encrypted:
+        pytest.importorskip("cryptography")
+        from agents.extensions.memory.encrypt_session import EncryptedSession
+
+        writer = EncryptedSession("history", backend, "test-key")
+        pop = EncryptedSession("history", reader, "test-key").pop_item
+    else:
+        writer = backend
+        pop = reader.pop_item
+
+    async def stored_rows() -> list[tuple[int, str]]:
+        async with backend.engine.connect() as connection:
+            rows = await connection.execute(
+                text("SELECT id, message_data FROM agent_messages ORDER BY id")
+            )
+            return [(row.id, row.message_data) for row in rows]
+
+    items: list[TResponseInputItem] = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "second"},
+    ]
+    await writer.add_items(items)
+    before = await stored_rows()
+    with pytest.raises(type(failure)) as caught:
+        await pop()
+    assert caught.value is failure
+    assert await stored_rows() == before
+    assert await writer.get_items() == items
+    assert await pop() == items[-1]
+    assert await writer.get_items() == items[:-1]
+
+
+async def test_pop_rechecks_tail_after_custom_decoder_appends(cleanup: AsyncExitStack) -> None:
+    writer = SQLAlchemySession.from_url("history", url=DB_URL, create_tables=True)
+    cleanup.push_async_callback(writer.engine.dispose)
+    original: TResponseInputItem = {"role": "user", "content": "first"}
+    appended: TResponseInputItem = {"role": "assistant", "content": "second"}
+
+    class AppendingSession(SQLAlchemySession):
+        pending = True
+
+        async def _deserialize_item(self, item: str) -> TResponseInputItem:
+            if self.pending:
+                self.pending = False
+                # Bound the cancellable read before starting a shielded write on the same engine.
+                assert await asyncio.wait_for(writer.get_items(), timeout=2) == [original]
+                await writer.add_items([appended])
+            return await super()._deserialize_item(item)
+
+    await writer.add_items([original])
+    reader = AppendingSession("history", engine=writer.engine)
+    assert await reader.pop_item() == appended
+    assert await writer.get_items() == [original]
+
+
+async def test_custom_pop_stops_when_session_parent_is_gone(cleanup: AsyncExitStack) -> None:
+    class CustomSession(SQLAlchemySession):
+        decoded = False
+
+        async def _deserialize_item(self, item: str) -> TResponseInputItem:
+            assert not self.decoded, "A missing session must not retry the same row."
+            self.decoded = True
+            return await super()._deserialize_item(item)
+
+    session = CustomSession.from_url(
+        "history", url=DB_URL, engine_kwargs={"isolation_level": "AUTOCOMMIT"}, create_tables=True
+    )
+    cleanup.push_async_callback(session.engine.dispose)
+    item: TResponseInputItem = {"role": "user", "content": "retained"}
+    await session.add_items([item])
+    # Recreate the state left by an autocommit clear that deletes the parent after an append.
+    async with session.engine.begin() as connection:
+        await connection.execute(text("PRAGMA foreign_keys = OFF"))
+        await connection.execute(text("DELETE FROM agent_sessions"))
+    assert await session.pop_item() is None
+    assert await SQLAlchemySession("history", engine=session.engine).get_items() == [item]
 
 
 async def test_concurrent_pop_item_returns_each_row_once(tmp_path):

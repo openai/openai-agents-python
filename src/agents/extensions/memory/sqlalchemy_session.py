@@ -288,7 +288,11 @@ class SQLAlchemySession(SessionABC):
         return json.dumps(item, ensure_ascii=self._ensure_ascii, separators=(",", ":"))
 
     async def _deserialize_item(self, item: str) -> TResponseInputItem:
-        """Deserialize a JSON string to an item. Can be overridden by subclasses."""
+        """Deserialize a JSON string to an item. Can be overridden by subclasses.
+
+        During pop, an override runs before deletion and may run again on a storage
+        retry or a changed tail. If it raises, the pop does not remove the candidate.
+        """
         return json.loads(item)  # type: ignore[no-any-return]
 
     # ------------------------------------------------------------------
@@ -595,29 +599,29 @@ class SQLAlchemySession(SessionABC):
         self, validate: Callable[[TResponseInputItem], None] | None = None
     ) -> TResponseInputItem | None:
         await self._ensure_tables()
-        return await _await_mutation(
+        result = await _await_mutation(
             self._run_sqlite_write_with_retry(lambda: self._pop_item(validate))
         )
+        if isinstance(result, OperationalError):
+            raise result
+        return result
 
     async def _pop_item(
         self, validate: Callable[[TResponseInputItem], None] | None = None
-    ) -> TResponseInputItem | None:
-        """Remove and return the most recent item from the session.
-
-        Returns:
-            The most recent item if it exists, None if the session is empty
-        """
+    ) -> TResponseInputItem | None | OperationalError:
+        """Claim the tail, passing decoder database errors through the SQLite retry boundary."""
         tail = (
             select(self._messages.c.id, self._messages.c.message_data)
             .where(self._messages.c.session_id == self.session_id)
             .order_by(self._messages.c.id.desc())
             .limit(1)
         )
+        custom_decoder = type(self)._deserialize_item is not SQLAlchemySession._deserialize_item
         while True:
             retry_claim = False
             candidate = None
             item = None
-            if validate is not None:
+            if custom_decoder or validate is not None:
                 async with self._session() as sess:
                     candidate = (await sess.execute(tail)).one_or_none()
                 if candidate is None:
@@ -627,16 +631,23 @@ class SQLAlchemySession(SessionABC):
                 # its StaticPool guard before calling it, then recheck the tail.
                 try:
                     item = await self._deserialize_item(candidate[1])
+                except OperationalError as exc:
+                    # A decoder can access another database. Its errors must not retry the pop.
+                    return exc
                 except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+                    # Only the built-in decoder can identify a disposable corrupt row.
+                    if custom_decoder:
+                        raise
                     retry_claim = True
                 else:
-                    validate(item)
+                    if validate is not None:
+                        validate(item)
 
             async with self._session() as sess:
                 async with sess.begin():
                     if not await self._lock_session(sess):
                         return None
-                    if validate is None and self._engine.dialect.delete_returning:
+                    if candidate is None and self._engine.dialect.delete_returning:
                         # DELETE ... RETURNING is the claim: only the transaction that
                         # removes the current tail receives its payload. This avoids relying
                         # on DBAPI rowcount, which some dialects report as unknown.
@@ -686,7 +697,7 @@ class SQLAlchemySession(SessionABC):
                             deleted = await sess.execute(remove)
                             if getattr(deleted, "rowcount", None) == 0:
                                 continue
-                        if validate is not None and not retry_claim:
+                        if candidate is not None and not retry_claim:
                             return item
 
             if retry_claim:
