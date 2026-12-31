@@ -231,6 +231,9 @@ class Handoff(Generic[TContext, TAgent]):
 
     Include the agents that `on_invoke_handoff` can return, for example
     `target_agents=[billing, support]`. Supply the same agent graph when restoring.
+    To persist interruptions or resume runner-managed workspaces, give newly reachable
+    agents (including descendants) unique names and preserve existing agent IDs.
+    This also applies within each agent used as a tool.
     The callback still selects the destination. This list does not restrict routing or
     expose additional handoff tools to the model.
     """

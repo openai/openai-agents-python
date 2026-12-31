@@ -47,6 +47,7 @@ from ._run_state_agent_identity import (
     _get_ambiguous_agent_ids,
     _has_ambiguous_agent_owners,
     _has_legacy_hook_identity_ambiguity,
+    _has_unsafe_declared_handoffs,
     _iter_agent_graph,
     _skill_owner_routes,
     _unresolved_skill_owner,
@@ -286,6 +287,10 @@ RENEWAL_SCHEMA_VERSION = "1.31"
 _AMBIGUOUS_HANDOFF_DESTINATION = (
     "Cannot resume an ambiguous handoff destination. "
     "Use unique agent names before starting a persistable run."
+)
+_AMBIGUOUS_DECLARED_HANDOFF = (
+    "Cannot identify the owner of an interrupted run with declared handoff targets. "
+    "Use unique names for newly reachable agents and preserve existing agent IDs."
 )
 _AMBIGUOUS_MCP_REJECTION = (
     "Cannot preserve a local MCP rejection for indistinguishable agents. "
@@ -2421,6 +2426,20 @@ class RunState(Generic[TContext, TAgent]):
                 "Use unique agent names before starting a persistable run."
             )
 
+        from .run_internal.run_steps import NextStepInterruption
+
+        agents = (
+            _build_agent_identity_map(cast(Agent[Any], self._starting_agent))
+            if self._starting_agent is not None
+            else {}
+        )
+        if (
+            self._starting_agent is not None
+            and isinstance(self._current_step, NextStepInterruption)
+            and _has_unsafe_declared_handoffs(self._starting_agent, agents)
+        ):
+            raise _UnresolvedComponentOwner(_AMBIGUOUS_DECLARED_HANDOFF)
+
         approvals_dict = self._serialize_approvals()
         tool_invocations = self._serialize_tool_invocations()
         hosted_mcp_approvals = self._serialize_hosted_mcp_approvals()
@@ -2445,11 +2464,6 @@ class RunState(Generic[TContext, TAgent]):
         if hosted_mcp_approvals:
             context_entry["hosted_mcp_approvals"] = hosted_mcp_approvals
 
-        agents = (
-            _build_agent_identity_map(cast(Agent[Any], self._starting_agent))
-            if self._starting_agent is not None
-            else {}
-        )
         agent_identity_keys_by_id = {id(agent): key for key, agent in agents.items()}
         if self._starting_agent is not None and _unresolved_skill_owner(
             self._starting_agent, self._current_agent, agents
@@ -5155,6 +5169,12 @@ async def _build_run_state_from_json(
         )
 
     agent_identity_map = _build_agent_identity_map(initial_agent)
+    if any(
+        isinstance(step := saved.get("current_step"), Mapping)
+        and step.get("type") == "next_step_interruption"
+        for saved in _saved_run_states(state_json)
+    ) and _has_unsafe_declared_handoffs(initial_agent, agent_identity_map):
+        raise validation_error_factory(_AMBIGUOUS_DECLARED_HANDOFF, UserError)
     if _skill_pin(
         agent_identity_map, validation_error_factory=validation_error_factory
     ) != state_json.get("skill_catalog_digest"):
@@ -6696,6 +6716,7 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
         _AMBIGUOUS_HANDOFF_DESTINATION,
         _AMBIGUOUS_MCP_REJECTION,
         _MISSING_HOSTED_MCP_SERVER,
+        _AMBIGUOUS_DECLARED_HANDOFF,
         "Invalid skill catalog schema version.",
         "RunState cannot distinguish routes to skill owners. Use unique agent names.",
         "Restore the original pinned skill catalog.",

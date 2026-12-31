@@ -11,10 +11,13 @@ from typing import Any, Generic, cast
 
 from .._run_state_agent_identity import (
     _allocate_unique_agent_identity,
-    _build_agent_identity_keys_by_id,
+    _build_agent_identity_map,
+    _declared_handoff_conflicts,
+    _has_declared_targets,
+    _iter_agent_graph,
 )
 from ..agent import Agent
-from ..exceptions import _raise_data_redacted_error
+from ..exceptions import UserError, _raise_data_redacted_error
 from ..logger import log_tool_action_warning, logger
 from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, SandboxRunConfig
 from ..run_context import TContext
@@ -185,11 +188,25 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             and run_state._starting_agent is not run_state._current_agent
         ):
             resume_identity_root = run_state._starting_agent
-        self._stable_resume_keys_by_agent_id = (
-            _build_agent_identity_keys_by_id(resume_identity_root)
-            if sandbox_config is not None
-            else {}
+        agents = (
+            _build_agent_identity_map(resume_identity_root) if sandbox_config is not None else {}
         )
+        if (
+            sandbox_config is not None
+            and sandbox_config.session is None
+            and _has_declared_targets(agents)
+        ):
+            conflicts = _declared_handoff_conflicts(resume_identity_root, agents)
+            # Agent tools run with their own workspace manager.
+            if conflicts and any(
+                isinstance(agent, SandboxAgent) and id(agent) in conflicts
+                for agent in _iter_agent_graph(resume_identity_root, include_agent_tools=False)
+            ):
+                raise UserError(
+                    "Cannot identify sandbox workspace owners with declared handoff targets. "
+                    "Use unique names for newly reachable agents and preserve existing agent IDs."
+                )
+        self._stable_resume_keys_by_agent_id = {id(agent): key for key, agent in agents.items()}
         self._resources_by_agent: dict[int, _SandboxSessionResources] = {}
         self._current_agent_id: int | None = None
         self._acquired_agents: dict[int, SandboxAgent[TContext]] = {}

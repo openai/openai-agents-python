@@ -29,6 +29,7 @@ from agents import (
     AgentHooks,
     ComputerProvider,
     ComputerTool,
+    Handoff,
     LocalShellTool,
     RunHooks,
     Runner,
@@ -6315,6 +6316,40 @@ async def test_session_manager_uses_run_state_starting_agent_for_duplicate_resum
         manager._resume_state_payload_for_agent(client=client, agent=second, agent_id=id(second))
         == second_session_state
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_declared_workspace_conflict_precedes_provider_calls(streamed: bool) -> None:
+    # The fake client records creation and resume attempts before returning a session.
+    client = _FakeClient(_FakeSession(Manifest()))
+    left = SandboxAgent(name="Worker", capabilities=[], model=ScriptedModel())
+    right = SandboxAgent(name="Worker", capabilities=[], model=ScriptedModel())
+
+    async def choose(_ctx: RunContextWrapper[Any], _args: str) -> Agent[Any]:
+        return left
+
+    route = Handoff(
+        tool_name="route",
+        tool_description="Choose workspace.",
+        input_json_schema={"type": "object", "properties": {}},
+        on_invoke_handoff=choose,
+        agent_name="router",
+        target_agents=[left, right],
+    )
+    model = ScriptedModel([[get_function_tool_call("route", "{}")]])
+    root = Agent(name="Desk", handoffs=[route], model=model)
+    config = _sandbox_run_config(client)
+    with pytest.raises(UserError, match="sandbox workspace owners"):
+        if streamed:
+            stream = Runner.run_streamed(root, "go", run_config=config)
+            async for _ in stream.stream_events():
+                pass
+        else:
+            await Runner.run(root, "go", run_config=config)
+    assert not model.calls
+    assert client.create_kwargs is None
+    assert client.resume_state is None
 
 
 @pytest.mark.asyncio
