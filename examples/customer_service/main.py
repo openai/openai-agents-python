@@ -159,7 +159,7 @@ async def main():
     while True:
         user_input = input_with_fallback(
             "Enter your message: ",
-            "What are your store hours?",
+            "How many carry-on bags can I bring on my flight, and what are the size limits?",
         )
         with trace("Customer service", group_id=conversation_id):
             input_items.append({"content": user_input, "role": "user"})
