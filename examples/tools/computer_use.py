@@ -18,6 +18,7 @@ from agents import (
     Button,
     ComputerProvider,
     ComputerTool,
+    ModelRetrySettings,
     ModelSettings,
     RunContextWrapper,
     Runner,
@@ -30,6 +31,7 @@ from agents import (
 # logging.getLogger("openai.agents").addHandler(logging.StreamHandler())
 
 HEADLESS = os.environ.get("COMPUTER_USE_HEADLESS") != "0"
+# If you change the task, update both WEATHER_PROMPT and the click target check below.
 START_URL = os.environ.get("COMPUTER_USE_START_URL")
 BROWSER_CHANNEL = os.environ.get("COMPUTER_USE_BROWSER_CHANNEL", "chromium")
 DEMO_PAGE_HTML = """<!doctype html>
@@ -202,6 +204,16 @@ class LocalPlaywrightComputer(AsyncComputer):
             for key in reversed(mapped_keys):
                 await self.page.keyboard.up(key)
 
+    async def _check_forecast_target(self, x: int, y: int) -> None:
+        # The page may have changed since the model saw the screenshot.
+        target = self.page.get_by_role("button", name="Refresh forecast", exact=True)
+        if not await target.evaluate_all(
+            """(buttons, [x, y]) => buttons.length === 1 &&
+                buttons[0].contains(document.elementFromPoint(x, y))""",
+            [x, y],
+        ):
+            raise RuntimeError("The click does not target the Refresh forecast button.")
+
     async def click(
         self, x: int, y: int, button: Button = "left", *, keys: list[str] | None = None
     ) -> None:
@@ -212,10 +224,12 @@ class LocalPlaywrightComputer(AsyncComputer):
             playwright_button = button  # type: ignore
 
         async with self._hold_keys(keys):
+            await self._check_forecast_target(x, y)
             await self.page.mouse.click(x, y, button=playwright_button)
 
     async def double_click(self, x: int, y: int, *, keys: list[str] | None = None) -> None:
         async with self._hold_keys(keys):
+            await self._check_forecast_target(x, y)
             await self.page.mouse.dblclick(x, y)
 
     async def scroll(
@@ -268,7 +282,12 @@ async def run_agent(
             instructions=AGENT_INSTRUCTIONS,
             tools=[ComputerTool(computer=computer_config)],
             model="gpt-6.1-terra",
-            model_settings=ModelSettings(tool_choice="required"),
+            model_settings=ModelSettings(
+                tool_choice="required",
+                timeout=30,
+                # A retry would send the same screenshot even if the page had changed.
+                retry=ModelRetrySettings(max_retries=0),
+            ),
         )
         result = await Runner.run(agent, WEATHER_PROMPT)
         print(result.final_output)
