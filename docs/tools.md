@@ -295,6 +295,10 @@ This distinction matters when `ComputerTool` is backed by a [`ComputerProvider`]
 
 At runtime, both paths still use the same local harness. Preview responses emit `computer_call` items with a single `action`; GA responses can emit batched `actions[]`, and the SDK executes them in order before producing a `computer_call_output` screenshot item. See `examples/tools/computer_use.py` for a runnable Playwright-based harness.
 
+The screen can change while the model is deciding what to do. A retry can resend the same screenshot. The Playwright example sets `ModelSettings(timeout=30, retry=ModelRetrySettings(max_retries=0))` to [limit each model-call attempt](models/index.md#model-call-timeouts) and disable retries. Even a fast response can point to the wrong target.
+
+Before a consequential action, check the current target in your `Computer` or `AsyncComputer` implementation. The example stops if the requested click coordinates no longer point to the unique "Refresh forecast" button. If you change the task or set `COMPUTER_USE_START_URL`, adapt the check to your page. For example, if rows can change order, verify the record ID as well as the button label.
+
 ```python
 from agents import Agent, ApplyPatchTool, ComputerTool, ShellTool
 from agents.computer import AsyncComputer
