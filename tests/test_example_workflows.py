@@ -11,7 +11,12 @@ from typing import Any, Literal, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from openai.types.responses import ResponseOutputMessage, ResponseOutputText, ResponseTextDeltaEvent
+from openai.types.responses import (
+    ResponseOutputItem,
+    ResponseOutputMessage,
+    ResponseOutputText,
+    ResponseTextDeltaEvent,
+)
 from openai.types.responses.response_function_web_search import (
     ActionSearch,
     ActionSearchSource,
@@ -39,7 +44,8 @@ from agents import (
     output_guardrail,
 )
 from agents.items import TResponseInputItem
-from agents.testing import ModelCall, ModelStep, ScriptedModel
+from agents.sandbox.session import SandboxSession
+from agents.testing import ModelCall, ModelStep, ScriptedModel, scripted_sandbox_session
 from agents.tool import function_tool
 from examples.agent_patterns import forcing_tool_use, llm_as_a_judge
 from examples.financial_research_agent import manager as research
@@ -54,15 +60,11 @@ from examples.financial_research_agent.manager import (
     FinancialSource,
     _extract_financial_sources,
 )
+from examples.sandbox import sandbox_agents_as_tools as renewal
 from examples.sandbox.basic import _import_docker_from_env
 from examples.sandbox.docker.docker_runner import (
     _format_tool_call,
     _format_tool_output,
-)
-from examples.sandbox.sandbox_agents_as_tools import (
-    PricingPacketReview,
-    RolloutRiskReview,
-    _structured_tool_output_extractor,
 )
 from examples.tools import web_search_filters
 from examples.tools.web_search_filters import _normalized_source_urls
@@ -962,154 +964,149 @@ async def test_agent_as_tool_streaming_example_collects_events() -> None:
     )
 
 
+_PRICING = "review_pricing_packet"
+_ROLLOUT = "review_rollout_risk"
+_DISCOUNT = "get_discount_approval_rule"
+_PRICING_REVIEW = {
+    "requested_discount_percent": 15,
+    "requested_term_months": 24,
+    "pricing_risk": "medium",
+    "summary": "Discount ask is above target band.",
+    "recommended_next_step": "Request approval.",
+    "evidence_files": ["pricing_summary.md", "commercial_notes.md"],
+}
+_ROLLOUT_REVIEW = {
+    "rollout_risk": "medium",
+    "summary": "Launch timing is compressed.",
+    "blockers": ["Regional admin training is incomplete.", "SSO migration lands in week 2."],
+    "recommended_next_step": "Require a phased rollout plan.",
+    "evidence_files": ["rollout_plan.md", "support_history.md"],
+}
+
+
+@pytest.fixture
+def renewal_clients(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Mock, Mock]:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    clients = (Mock(spec=renewal.UnixLocalSandboxClient), Mock(spec=renewal.UnixLocalSandboxClient))
+    for client in clients:
+        # The runner deletes client-owned sessions through the public session wrapper.
+        session = SandboxSession(scripted_sandbox_session())
+        client.serialize_session_state.return_value = {}
+        client.create.return_value = session
+        monkeypatch.setattr(session, "stop", AsyncMock(wraps=session.stop))
+        monkeypatch.setattr(session, "shutdown", AsyncMock(wraps=session.shutdown))
+    monkeypatch.setattr(renewal, "UnixLocalSandboxClient", Mock(side_effect=clients))
+    return clients
+
+
+def _assert_renewal_cleanup(client: Mock) -> None:
+    client.create.assert_awaited_once()
+    session = client.create.return_value
+    session.stop.assert_awaited_once()
+    session.shutdown.assert_awaited_once()
+    client.delete.assert_awaited_once_with(session)
+
+
+def _review_call(name: str) -> ResponseOutputItem:
+    return get_function_tool_call(name, '{"input":"Review this packet"}', call_id=name)
+
+
+def _discount_call() -> ResponseOutputItem:
+    return get_function_tool_call(_DISCOUNT, '{"discount_percent":15}', call_id=_DISCOUNT)
+
+
 @pytest.mark.asyncio
-async def test_sandbox_agents_as_tools_example_serializes_structured_reviews() -> None:
-    pricing_model = ScriptedModel()
-    pricing_model.enqueue(
+async def test_sandbox_agents_as_tools_example_serializes_structured_reviews(
+    renewal_clients: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel(
         [
-            get_final_output_message(
-                json.dumps(
-                    {
-                        "requested_discount_percent": 15,
-                        "requested_term_months": 24,
-                        "pricing_risk": "medium",
-                        "summary": "Discount ask is above target band.",
-                        "recommended_next_step": "Trade discount for a stronger give-get.",
-                        "evidence_files": ["pricing_summary.md", "commercial_notes.md"],
-                    }
-                )
-            )
-        ]
-    )
-    rollout_model = ScriptedModel()
-    rollout_model.enqueue(
-        [
-            get_final_output_message(
-                json.dumps(
-                    {
-                        "rollout_risk": "medium",
-                        "summary": "Launch timing is compressed.",
-                        "blockers": [
-                            "Regional admin training is incomplete.",
-                            "SSO migration lands in week 2.",
-                        ],
-                        "recommended_next_step": "Require a phased rollout plan.",
-                        "evidence_files": ["rollout_plan.md", "support_history.md"],
-                    }
-                )
-            )
-        ]
-    )
-    orchestrator_model = ScriptedModel()
-    orchestrator_model.extend(
-        [
-            [
-                get_function_tool_call(
-                    "review_pricing_packet",
-                    json.dumps({"input": "Review pricing"}),
-                    call_id="outer_pricing",
-                ),
-                get_function_tool_call(
-                    "review_rollout_risk",
-                    json.dumps({"input": "Review rollout"}),
-                    call_id="outer_rollout",
-                ),
-                get_function_tool_call(
-                    "get_discount_approval_rule",
-                    json.dumps({"discount_percent": 15}),
-                    call_id="outer_approval",
-                ),
-            ],
+            [_review_call(_PRICING)],
+            [get_final_output_message(json.dumps(_PRICING_REVIEW))],
+            [_review_call(_ROLLOUT), _discount_call()],
+            [get_final_output_message(json.dumps(_ROLLOUT_REVIEW))],
             [get_text_message("Recommendation complete")],
         ]
     )
+    await renewal.main(model, renewal.DEFAULT_QUESTION)
 
-    @function_tool
-    def get_discount_approval_rule(discount_percent: int) -> str:
-        if discount_percent <= 10:
-            return "AE"
-        if discount_percent <= 15:
-            return "RSD"
-        return "Finance + RSD"
-
-    pricing_agent = Agent(
-        name="pricing",
-        model=pricing_model,
-        output_type=PricingPacketReview,
-    )
-    rollout_agent = Agent(
-        name="rollout",
-        model=rollout_model,
-        output_type=RolloutRiskReview,
-    )
-    orchestrator = Agent(
-        name="orchestrator",
-        model=orchestrator_model,
-        tools=[
-            pricing_agent.as_tool(
-                "review_pricing_packet",
-                "Pricing review",
-                custom_output_extractor=_structured_tool_output_extractor,
-            ),
-            rollout_agent.as_tool(
-                "review_rollout_risk",
-                "Rollout review",
-                custom_output_extractor=_structured_tool_output_extractor,
-            ),
-            get_discount_approval_rule,
-        ],
-        model_settings=ModelSettings(tool_choice="required"),
-    )
-
-    result = await Runner.run(orchestrator, "Review the renewal")
-
-    assert result.final_output == "Recommendation complete"
-    outer_second_turn_input = cast(
-        list[dict[str, Any]],
-        orchestrator_model.calls[-1].input,
-    )
-    outer_tool_outputs = [
-        item for item in outer_second_turn_input if item.get("type") == "function_call_output"
+    model.assert_complete()
+    outputs = {
+        item["call_id"]: item["output"]
+        for item in model.calls[-1].input
+        if item.get("type") == "function_call_output"
+    }
+    assert outputs == {
+        _PRICING: json.dumps(_PRICING_REVIEW, sort_keys=True),
+        _ROLLOUT: json.dumps(_ROLLOUT_REVIEW, sort_keys=True),
+        _DISCOUNT: "Discounts from 11 to 15 percent require regional sales director approval.",
+    }
+    assert capsys.readouterr().out.splitlines() == [
+        f"[tools used] {_PRICING}, {_ROLLOUT}, {_DISCOUNT}",
+        "Recommendation complete",
     ]
-    assert outer_tool_outputs == [
-        {
-            "call_id": "outer_pricing",
-            "output": json.dumps(
-                {
-                    "evidence_files": ["pricing_summary.md", "commercial_notes.md"],
-                    "pricing_risk": "medium",
-                    "recommended_next_step": "Trade discount for a stronger give-get.",
-                    "requested_discount_percent": 15,
-                    "requested_term_months": 24,
-                    "summary": "Discount ask is above target band.",
-                },
-                sort_keys=True,
-            ),
-            "type": "function_call_output",
-        },
-        {
-            "call_id": "outer_rollout",
-            "output": json.dumps(
-                {
-                    "blockers": [
-                        "Regional admin training is incomplete.",
-                        "SSO migration lands in week 2.",
-                    ],
-                    "evidence_files": ["rollout_plan.md", "support_history.md"],
-                    "recommended_next_step": "Require a phased rollout plan.",
-                    "rollout_risk": "medium",
-                    "summary": "Launch timing is compressed.",
-                },
-                sort_keys=True,
-            ),
-            "type": "function_call_output",
-        },
-        {
-            "call_id": "outer_approval",
-            "output": "RSD",
-            "type": "function_call_output",
-        },
-    ]
+    for client in renewal_clients:
+        _assert_renewal_cleanup(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [_PRICING, _ROLLOUT])
+async def test_sandbox_agents_as_tools_stops_on_failed_review(
+    failed: str, renewal_clients: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel()
+    if failed == _ROLLOUT:
+        model.enqueue([_review_call(_PRICING)])
+        model.enqueue([get_final_output_message(json.dumps(_PRICING_REVIEW))])
+        model.enqueue([_review_call(_ROLLOUT), _discount_call()])
+    else:
+        model.enqueue([_review_call(_PRICING)])
+    model.enqueue(RuntimeError("Private review details"))
+    model.enqueue([get_text_message("Incomplete recommendation")])
+
+    with pytest.raises(RuntimeError) as exc:
+        await renewal.main(model, renewal.DEFAULT_QUESTION)
+
+    assert str(exc.value) == f"Required review failed: {failed}"
+    assert exc.value.__cause__ is None
+    assert exc.value.__context__ is None
+    assert model.remaining_steps == 1
+    assert capsys.readouterr() == ("", "")
+    pricing, rollout = renewal_clients
+    _assert_renewal_cleanup(pricing)
+    if failed == _ROLLOUT:
+        _assert_renewal_cleanup(rollout)
+    else:
+        rollout.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [_PRICING, _ROLLOUT, _DISCOUNT])
+async def test_sandbox_agents_as_tools_rejects_missing_tool(
+    missing: str, renewal_clients: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel()
+    if missing != _PRICING:
+        model.enqueue([_review_call(_PRICING)])
+        model.enqueue([get_final_output_message(json.dumps(_PRICING_REVIEW))])
+    if missing != _ROLLOUT:
+        model.enqueue([_review_call(_ROLLOUT)])
+        model.enqueue([get_final_output_message(json.dumps(_ROLLOUT_REVIEW))])
+    if missing != _DISCOUNT:
+        model.enqueue([_discount_call()])
+    model.enqueue([get_text_message("Incomplete recommendation")])
+
+    with pytest.raises(RuntimeError, match=missing):
+        await renewal.main(model, renewal.DEFAULT_QUESTION)
+
+    model.assert_complete()
+    assert capsys.readouterr().out == ""
+    for name, client in zip((_PRICING, _ROLLOUT), renewal_clients, strict=True):
+        if name == missing:
+            client.create.assert_not_awaited()
+        else:
+            _assert_renewal_cleanup(client)
 
 
 def test_docker_runner_formats_tool_calls_without_dumping_run_item() -> None:
