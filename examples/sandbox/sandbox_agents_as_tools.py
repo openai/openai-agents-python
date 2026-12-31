@@ -82,7 +82,7 @@ async def _structured_tool_output_extractor(result) -> str:
     return str(final_output)
 
 
-@tool
+@tool(failure_error_function=None)
 def get_discount_approval_rule(discount_percent: int) -> str:
     """Return the internal approver required for a proposed discount."""
     if discount_percent <= 10:

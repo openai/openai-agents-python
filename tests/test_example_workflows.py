@@ -33,6 +33,7 @@ from agents import (
     GuardrailFunctionOutput,
     InputGuardrailTripwireTriggered,
     ItemHelpers,
+    ModelBehaviorError,
     ModelSettings,
     OutputGuardrailTripwireTriggered,
     RawResponsesStreamEvent,
@@ -1079,6 +1080,30 @@ async def test_sandbox_agents_as_tools_stops_on_failed_review(
         _assert_renewal_cleanup(rollout)
     else:
         rollout.create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_agents_as_tools_stops_on_invalid_discount_lookup(
+    renewal_clients: tuple[Mock, Mock], capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel(
+        [
+            [_review_call(_PRICING)],
+            [get_final_output_message(json.dumps(_PRICING_REVIEW))],
+            [_review_call(_ROLLOUT)],
+            [get_final_output_message(json.dumps(_ROLLOUT_REVIEW))],
+            [get_function_tool_call(_DISCOUNT, "{}", call_id=_DISCOUNT)],
+            [get_text_message("Incomplete recommendation")],
+        ]
+    )
+
+    with pytest.raises(ModelBehaviorError, match=_DISCOUNT):
+        await renewal.main(model, renewal.DEFAULT_QUESTION)
+
+    assert model.remaining_steps == 1
+    assert capsys.readouterr().out == ""
+    for client in renewal_clients:
+        _assert_renewal_cleanup(client)
 
 
 @pytest.mark.asyncio
