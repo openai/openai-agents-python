@@ -35,6 +35,7 @@ from .run_steps import NextStepInterruption, QueueCompleteSentinel
 
 if TYPE_CHECKING:
     from ..run_state import RunState
+    from .items import GuardrailInput
     from .turn_preparation import RenewalWorker
 
 __all__ = [
@@ -305,21 +306,26 @@ def _unreported_guardrail_results(
 def _input_guardrail_tasks(
     agent: Agent[Any],
     guardrails: list[InputGuardrail[TContext]],
-    input: str | list[TResponseInputItem],
+    input: GuardrailInput,
     context: RunContextWrapper[TContext],
 ) -> list[asyncio.Task[InputGuardrailResult]]:
+    # Finish copying before starting any tasks so a failed copy cannot leave siblings running.
+    checks = [
+        (guardrail, input if isinstance(input, (str, list)) else input())
+        for guardrail in guardrails
+    ]
     return [
         _create_callback_task(
-            _start_if_active(run_single_input_guardrail, agent, guardrail, input, context)
+            _start_if_active(run_single_input_guardrail, agent, guardrail, value, context)
         )
-        for guardrail in guardrails
+        for guardrail, value in checks
     ]
 
 
 async def run_input_guardrails_with_queue(
     agent: Agent[Any],
     guardrails: list[InputGuardrail[TContext]],
-    input: str | list[TResponseInputItem],
+    input: GuardrailInput,
     context: RunContextWrapper[TContext],
     streamed_result: RunResultStreaming,
     parent_span: Span[Any] | None,
@@ -399,7 +405,7 @@ async def run_input_guardrails_with_queue(
 async def run_input_guardrails(
     agent: Agent[Any],
     guardrails: list[InputGuardrail[TContext]],
-    input: str | list[TResponseInputItem],
+    input: GuardrailInput,
     context: RunContextWrapper[TContext],
     results_sink: list[InputGuardrailResult] | None = None,
 ) -> list[InputGuardrailResult]:

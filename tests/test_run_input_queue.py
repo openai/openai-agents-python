@@ -1928,6 +1928,71 @@ async def test_live_followup_uses_the_model_selected_during_turn_setup(stream: b
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("withheld", [False, True])
+async def test_receiving_guardrails_get_independent_queue_messages(
+    stream: bool, withheld: bool
+) -> None:
+    from agents.run import CallModelData, ModelInputData
+
+    updates = RunInputQueue()
+    updates.add_input("allowed")
+    updates.add_input("restricted")
+    edited = asyncio.Event()
+
+    @input_guardrail
+    def redact(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        value[-1]["content"] = "redacted"
+        edited.set()
+        return GuardrailFunctionOutput(output_info=None, tripwire_triggered=False)
+
+    @input_guardrail(run_in_parallel=False)
+    async def check(
+        ctx: RunContextWrapper[Any], agent: Agent[Any], value: Any
+    ) -> GuardrailFunctionOutput:
+        await edited.wait()
+        return GuardrailFunctionOutput(
+            output_info=value, tripwire_triggered=value[-1]["content"] == "restricted"
+        )
+
+    target_model = ScriptedModel([[get_text_message("unexpected")]])
+    target = Agent(name="Target", model=target_model, input_guardrails=[redact, check])
+    source_model = ScriptedModel()
+    if withheld:
+        source_model.enqueue(ModelStep(output=[get_text_message("first")], response_id="first"))
+    source_model.enqueue(ModelStep(output=[get_handoff_tool_call(target)], response_id="handoff"))
+    source = Agent(name="Source", model=source_model, handoffs=[target])
+
+    def omit_updates(data: CallModelData[Any]) -> ModelInputData:
+        if data.agent is source and source_model.calls:
+            return ModelInputData(input=[], instructions=data.model_data.instructions)
+        return data.model_data
+
+    config = RunConfig(input_queue=updates, call_model_input_filter=omit_updates)
+    expected = [{"role": "user", "content": text} for text in ("allowed", "restricted")]
+    with pytest.raises(InputGuardrailTripwireTriggered) as exc:
+        if stream:
+            result = Runner.run_streamed(
+                source, "route", run_config=config, auto_previous_response_id=True
+            )
+            async for _ in result.stream_events():
+                pass
+        else:
+            await Runner.run(source, "route", run_config=config, auto_previous_response_id=True)
+    assert exc.value.guardrail_result.output.output_info == expected
+    assert not target_model.calls
+    if withheld:
+        assert source_model.calls[-1].input == []
+    if stream and withheld:
+        assert result.to_state().pending_input == expected
+        assert not updates.pending_input
+    else:
+        assert updates.take_pending_input() == ["allowed", "restricted"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("named", [False, True])
 async def test_handoff_uses_receiving_model_to_admit_live_input(stream: bool, named: bool) -> None:
     updates = RunInputQueue()
