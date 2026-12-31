@@ -17,6 +17,10 @@ We will increment `Z` for non-breaking changes:
 -   Changes to private interfaces
 -   Updates to beta features
 
+## Default model updates
+
+The SDK may update the [built-in default model for agents](models/index.md#default-model) to a newer model with equivalent capabilities in a patch or minor release. This change alone is compatible. Model outputs, latency, and cost can vary. To control when your application switches models, set `Agent.model` explicitly or set `OPENAI_DEFAULT_MODEL` before creating your agents.
+
 ## Breaking change changelog
 
 ### 0.28.0

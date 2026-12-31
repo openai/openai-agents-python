@@ -44,6 +44,7 @@ from .logger import log_model_and_tool_action_error, logger
 from .mcp import MCPToolApprovalPolicy, MCPUtil
 from .model_settings import ModelSettings, _coerce_model_settings, _declared_model_settings_type
 from .models.default_models import (
+    _resolve_default_model,
     get_default_model_settings,
 )
 from .models.interface import Model
@@ -196,7 +197,11 @@ class MCPConfig(TypedDict):
 
 def _initial_model_settings_for_model(model: str | Model | None) -> ModelSettings:
     if model is None:
-        return get_default_model_settings()
+        name, sdk_default = _resolve_default_model()
+        settings = get_default_model_settings(name)
+        if sdk_default:
+            settings.__dict__["_agent_builtin_model_defaults"] = True
+        return settings
     if isinstance(model, str):
         return get_default_model_settings(model)
     return ModelSettings()

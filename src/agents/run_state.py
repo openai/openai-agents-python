@@ -284,6 +284,10 @@ RESPONSE_METADATA_SCHEMA_VERSION = "1.28"
 PROVIDER_ITEMS_SCHEMA_VERSION = "1.29"
 SKILL_CATALOG_SCHEMA_VERSION = "1.30"
 RENEWAL_SCHEMA_VERSION = "1.31"
+_AMBIGUOUS_AGENT_OWNERS = (
+    "RunState cannot distinguish same-name agents with hooks, skills, or matching implicit "
+    "and explicit model settings. Use unique agent names before starting a persistable run."
+)
 _AMBIGUOUS_HANDOFF_DESTINATION = (
     "Cannot resume an ambiguous handoff destination. "
     "Use unique agent names before starting a persistable run."
@@ -2421,10 +2425,7 @@ class RunState(Generic[TContext, TAgent]):
             raise UserError("Cannot serialize RunState: No context")
 
         if self._starting_agent is not None and _has_ambiguous_agent_owners(self._starting_agent):
-            raise UserError(
-                "RunState cannot distinguish same-name agents with hooks or skills. "
-                "Use unique agent names before starting a persistable run."
-            )
+            raise UserError(_AMBIGUOUS_AGENT_OWNERS)
 
         from .run_internal.run_steps import NextStepInterruption
 
@@ -5162,11 +5163,7 @@ async def _build_run_state_from_json(
         )
 
     if _has_ambiguous_agent_owners(initial_agent):
-        raise validation_error_factory(
-            "RunState cannot distinguish same-name agents with hooks or skills. "
-            "Use unique agent names before starting a persistable run.",
-            UserError,
-        )
+        raise validation_error_factory(_AMBIGUOUS_AGENT_OWNERS, UserError)
 
     agent_identity_map = _build_agent_identity_map(initial_agent)
     if any(
@@ -6713,6 +6710,7 @@ def _clone_original_input(original_input: str | list[Any]) -> str | list[Any]:
 
 _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
     {
+        _AMBIGUOUS_AGENT_OWNERS,
         _AMBIGUOUS_HANDOFF_DESTINATION,
         _AMBIGUOUS_MCP_REJECTION,
         _MISSING_HOSTED_MCP_SERVER,
@@ -6740,10 +6738,6 @@ _TRUSTED_RUN_STATE_ERROR_MESSAGES = frozenset(
             f"The latest supported version is {RENEWAL_SCHEMA_VERSION}."
         ),
         "Run state agent not found in agent map",
-        (
-            "RunState cannot distinguish same-name agents with hooks or skills. "
-            "Use unique agent names before starting a persistable run."
-        ),
         (
             "Cannot safely restore legacy duplicate-agent identities with hooks. "
             "Start a new run with unique agent names; the saved hook ordering is unavailable."
