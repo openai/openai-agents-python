@@ -14,6 +14,7 @@ from agents import (
     ModelSettings,
     RunConfig,
     RunContextWrapper,
+    RunHooks,
     Runner,
     RunState,
     UserError,
@@ -24,9 +25,10 @@ from agents._run_state_agent_identity import (
     _build_agent_map,
     _capability_identity_signature,
 )
+from agents.decorators import tool
 from agents.extensions.handoff_filters import remove_all_tools
 from agents.guardrail import GuardrailFunctionOutput, OutputGuardrail, OutputGuardrailResult
-from agents.items import HandoffOutputItem, ToolCallItem
+from agents.items import HandoffOutputItem, ModelResponse, ToolCallItem
 from agents.sandbox import Manifest
 from agents.sandbox.capabilities.capability import Capability
 from agents.testing import ScriptedModel, scripted_sandbox_session
@@ -109,7 +111,9 @@ class TestRunState:
             )
 
         paused = await Runner.run(root, "Route ticket 42 to billing.")
-        restored = await RunState.from_string(root, paused.to_state().to_string())
+        saved = paused.to_state().to_string()
+        route.target_agents = [billing, support]
+        restored = await RunState.from_string(root, saved)
         (pending,) = restored.get_interruptions()
         assert pending.agent is billing
         assert pending.call_id == "ticket-42"
@@ -124,6 +128,148 @@ class TestRunState:
         assert not resumed.interruptions
         billing_model.assert_complete()
         assert events == (["routed", "acknowledged"] if approve else ["routed"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["direct", "child-only-conflict", "accepted-response"])
+    async def test_declared_handoff_owner_rejected_before_context_restore(
+        self, case: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        events: list[str] = []
+
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            events.append("confirmed")
+            return "ok"
+
+        first = Agent(
+            name="Worker",
+            tools=[confirm],
+            model=ScriptedModel([[get_function_tool_call("confirm", "{}", call_id="ticket")]]),
+        )
+        second = Agent(name="Worker", tools=[confirm], model=ScriptedModel())
+
+        async def choose(_ctx: RunContextWrapper[Any], _args: str) -> Agent[Any]:
+            events.append("routed")
+            return first
+
+        route = Handoff(
+            tool_name="route",
+            tool_description="Route a ticket.",
+            input_json_schema={"type": "object", "properties": {}},
+            on_invoke_handoff=choose,
+            agent_name="routing",
+            target_agents=[first, second],
+        )
+        desk = Agent(
+            name="Desk",
+            handoffs=[route],
+            model=ScriptedModel([[get_function_tool_call("route", "{}")]]),
+        )
+        root = desk
+        if case == "child-only-conflict":
+            # Fixed routes pin both IDs in the parent, but the child's IDs depend on the list.
+            async def enabled(_ctx: RunContextWrapper[Any], _agent: Agent[Any]) -> bool:
+                events.append("discovery")
+                return True
+
+            root = Agent(
+                name="Manager",
+                handoffs=[
+                    handoff(first, tool_name_override="one"),
+                    handoff(second, tool_name_override="two"),
+                ],
+                tools=[desk.as_tool("ask", "Ask desk.", is_enabled=enabled)],
+                model=ScriptedModel([[get_function_tool_call("ask", '{"input":"go"}')]]),
+            )
+        if case == "accepted-response":
+
+            class FailAfterResponse(RunHooks[Any]):
+                async def on_llm_end(
+                    self,
+                    context: RunContextWrapper[Any],
+                    agent: Agent[Any],
+                    response: ModelResponse,
+                ) -> None:
+                    raise RuntimeError("after response")
+
+            stream = Runner.run_streamed(root, "Route.", auto_previous_response_id=True)
+            async for event in stream.stream_events():
+                if event.type == "agent_updated_stream_event" and event.new_agent is first:
+                    stream.cancel(mode="after_turn")
+            interrupted = stream.to_state()
+            interrupted.add_input("Confirm.")
+            with pytest.raises(RuntimeError, match="after response"):
+                await Runner.run(root, interrupted, hooks=FailAfterResponse())
+            assert not interrupted.get_interruptions()
+            with pytest.raises(UserError, match="declared handoff"):
+                interrupted.to_string()
+            return
+
+        state = (await Runner.run(root, "Confirm.", context={})).to_state()
+        (question,) = state.get_interruptions()
+        assert question.agent is first
+        with pytest.raises(UserError, match="declared handoff"):
+            state.to_string()
+        # Reproduce the original writer with the real allocator and nested serialization.
+        with monkeypatch.context() as writer:
+            writer.setattr("agents.run_state._has_unsafe_declared_handoffs", lambda *_: False)
+            saved = state.to_string()
+        events.clear()
+        route.target_agents = [second, first]
+        wrapper: RunContextWrapper[Any] = RunContextWrapper(context={})
+        wrapper.reject_tool(question, rejection_message="keep")
+        usage = wrapper.usage
+
+        def deserialize(_data: Any) -> RunContextWrapper[Any]:
+            events.append("deserialize")
+            return wrapper
+
+        with pytest.raises(UserError, match="declared handoff"):
+            await RunState.from_string(root, saved, context_override=wrapper)
+        with pytest.raises(UserError, match="declared handoff"):
+            await RunState.from_json(root, json.loads(saved), context_deserializer=deserialize)
+        assert wrapper.get_rejection_message("confirm", "ticket") == "keep"
+        assert wrapper.usage is usage
+        assert events == []
+
+    @pytest.mark.asyncio
+    async def test_declared_targets_preserve_fixed_tool_and_handoff_keys(self) -> None:
+        @tool(needs_approval=True)
+        def confirm() -> str:
+            return "ok"
+
+        first = Agent(name="Worker", model=ScriptedModel())
+        second = Agent(name="Worker", model=ScriptedModel())
+
+        async def choose(_ctx: RunContextWrapper[Any], _args: str) -> Agent[Any]:
+            return first
+
+        route = Handoff(
+            tool_name="route",
+            tool_description="Route a ticket.",
+            input_json_schema={"type": "object", "properties": {}},
+            on_invoke_handoff=choose,
+            agent_name="routing",
+            target_agents=[first, first],
+        )
+        root = Agent(
+            name="Desk",
+            handoffs=[route, first],
+            tools=[confirm, second.as_tool("ask", "Ask.")],
+            model=ScriptedModel([[get_function_tool_call("confirm", "{}")]]),
+        )
+        state = (await Runner.run(root, "Confirm.")).to_state()
+        saved = state.to_string()
+        restored = await RunState.from_string(root, saved)
+        assert restored.get_interruptions()[0].agent is root
+        for target in (
+            second,
+            Agent(name="Worker#2"),
+            Agent(name="Branch", handoffs=[Agent(name="Worker", instructions="Different")]),
+        ):
+            route.target_agents = [target]
+            with pytest.raises(UserError, match="declared handoff"):
+                state.to_json()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("distinct", [False, True], ids=["tied", "distinct"])

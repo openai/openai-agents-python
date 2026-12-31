@@ -31,7 +31,9 @@ from .tool import (
 )
 
 
-def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
+def _iter_agent_graph(
+    initial_agent: Agent[Any], *, include_declared: bool = True, include_agent_tools: bool = True
+) -> Iterator[Agent[Any]]:
     """Yield agents reachable from the starting agent in breadth-first order."""
     queue: deque[Agent[Any]] = deque([initial_agent])
     seen_agent_ids: set[int] = set()
@@ -44,10 +46,16 @@ def _iter_agent_graph(initial_agent: Agent[Any]) -> Iterator[Agent[Any]]:
         seen_agent_ids.add(current_id)
         yield current
 
-        queue.extend(target for _, target in _agent_links(current))
+        queue.extend(
+            target
+            for link, target in _agent_links(current, include_declared=include_declared)
+            if include_agent_tools or not isinstance(link, FunctionTool)
+        )
 
 
-def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
+def _agent_links(
+    current: Agent[Any], *, include_declared: bool = True
+) -> Iterator[tuple[Any, Agent[Any]]]:
     """Use the same targets for traversal and checkpoint ownership checks."""
     for handoff_item in current.handoffs:
         handoff_agent: Any | None = None
@@ -55,8 +63,9 @@ def _agent_links(current: Agent[Any]) -> Iterator[tuple[Any, Agent[Any]]]:
 
         if isinstance(handoff_item, Handoff):
             # Custom callbacks can select a target only known at invocation time.
-            for target in handoff_item.target_agents:
-                yield handoff_item, target
+            if include_declared:
+                for target in handoff_item.target_agents:
+                    yield handoff_item, target
             # Some custom/mocked Handoff subclasses bypass dataclass initialization.
             # Prefer agent_name, then legacy name fallback used in tests.
             candidate_name = getattr(handoff_item, "agent_name", None) or getattr(
@@ -602,9 +611,11 @@ def _has_ambiguous_agent_owners(initial_agent: Agent[Any]) -> bool:
     )
 
 
-def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]]:
+def _build_agent_identity_map(
+    initial_agent: Agent[Any], *, include_declared: bool = True
+) -> dict[str, Agent[Any]]:
     """Build a stable identity map that preserves duplicate agent names."""
-    ordered_agents = list(_iter_agent_graph(initial_agent))
+    ordered_agents = list(_iter_agent_graph(initial_agent, include_declared=include_declared))
     original_indices = {id(agent): index for index, agent in enumerate(ordered_agents)}
     literal_names = {agent.name for agent in ordered_agents}
     agents_by_name: dict[str, list[Agent[Any]]] = {}
@@ -639,6 +650,55 @@ def _build_agent_identity_map(initial_agent: Agent[Any]) -> dict[str, Agent[Any]
             next_index += 1
 
     return agent_identity_map
+
+
+def _has_declared_targets(agents: Mapping[str, Agent[Any]]) -> bool:
+    return any(
+        isinstance(route, Handoff) and route.target_agents
+        for agent in agents.values()
+        for route in agent.handoffs
+    )
+
+
+def _declared_handoff_conflicts(root: Agent[Any], agents: Mapping[str, Agent[Any]]) -> set[int]:
+    """Identify new namesakes and owners whose existing keys a declaration displaces."""
+    fixed = _build_agent_identity_map(root, include_declared=False)
+    fixed_ids = {id(agent) for agent in fixed.values()}
+    counts = Counter(agent.name for agent in agents.values())
+    conflicts = {
+        id(agent)
+        for agent in agents.values()
+        if id(agent) not in fixed_ids and counts[agent.name] > 1
+    }
+    # Even an alias can change traversal order, and a literal name can claim a suffix.
+    for key, owner in fixed.items():
+        if agents.get(key) is not owner:
+            conflicts.add(id(owner))
+            if key in agents:
+                conflicts.add(id(agents[key]))
+    return conflicts
+
+
+def _has_unsafe_declared_handoffs(root: Agent[Any], agents: Mapping[str, Agent[Any]]) -> bool:
+    """Check each possible run root before discovery can modify a caller's context."""
+    if not _has_declared_targets(agents):
+        return False
+    if _declared_handoff_conflicts(root, agents):
+        return True
+    # A parent can reach both destinations through fixed links absent from a child's graph.
+    children = {
+        id(child): child
+        for agent in agents.values()
+        for link, child in _agent_links(agent)
+        if isinstance(link, FunctionTool)
+    }
+    for child in children.values():
+        if child is root:
+            continue
+        child_agents = _build_agent_identity_map(child)
+        if _has_declared_targets(child_agents) and _declared_handoff_conflicts(child, child_agents):
+            return True
+    return False
 
 
 def _build_agent_identity_keys_by_id(initial_agent: Agent[Any]) -> dict[int, str]:
