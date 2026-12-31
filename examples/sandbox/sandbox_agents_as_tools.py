@@ -13,16 +13,21 @@ import argparse
 import asyncio
 import json
 import sys
+from contextlib import suppress
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from openai.types.shared import Reasoning
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from agents import (
     Agent,
+    FunctionToolResult,
+    Model,
     ModelSettings,
+    RunContextWrapper,
     Runner,
+    ToolsToFinalOutputResult,
 )
 from agents.decorators import tool
 from agents.run import RunConfig
@@ -77,7 +82,7 @@ async def _structured_tool_output_extractor(result) -> str:
     return str(final_output)
 
 
-@tool
+@tool(failure_error_function=None)
 def get_discount_approval_rule(discount_percent: int) -> str:
     """Return the internal approver required for a proposed discount."""
     if discount_percent <= 10:
@@ -87,7 +92,30 @@ def get_discount_approval_rule(discount_percent: int) -> str:
     return "Discounts above 15 percent require finance and regional sales director approval."
 
 
-async def main(model: str, question: str) -> None:
+_PRICING_TOOL = "review_pricing_packet"
+_ROLLOUT_TOOL = "review_rollout_risk"
+_REVIEW_TYPES: dict[str, type[BaseModel]] = {
+    _PRICING_TOOL: PricingPacketReview,
+    _ROLLOUT_TOOL: RolloutRiskReview,
+}
+
+
+def _require_reviews(
+    _context: RunContextWrapper[Any], results: list[FunctionToolResult]
+) -> ToolsToFinalOutputResult:
+    for result in results:
+        review_type = _REVIEW_TYPES.get(result.tool.name)
+        if review_type is None:
+            continue
+        # A failed agent tool can return a fallback message instead of a structured review.
+        with suppress(ValidationError):
+            review_type.model_validate_json(result.output)
+            continue
+        raise RuntimeError(f"Required review failed: {result.tool.name}")
+    return ToolsToFinalOutputResult(is_final_output=False)
+
+
+async def main(model: str | Model, question: str) -> None:
     # This manifest is visible only to the pricing reviewer.
     pricing_manifest = text_manifest(
         {
@@ -140,7 +168,7 @@ async def main(model: str, question: str) -> None:
         default_manifest=pricing_manifest,
         capabilities=[WorkspaceShellCapability()],
         model_settings=ModelSettings(tool_choice="required", reasoning=Reasoning(effort="low")),
-        output_type=PricingPacketReview,
+        output_type=_REVIEW_TYPES[_PRICING_TOOL],
     )
     rollout_agent = SandboxAgent(
         name="Rollout Risk Reviewer",
@@ -156,7 +184,7 @@ async def main(model: str, question: str) -> None:
         default_manifest=rollout_manifest,
         capabilities=[WorkspaceShellCapability()],
         model_settings=ModelSettings(tool_choice="required", reasoning=Reasoning(effort="low")),
-        output_type=RolloutRiskReview,
+        output_type=_REVIEW_TYPES[_ROLLOUT_TOOL],
     )
 
     # Each sandbox-backed tool gets its own run configuration and a separate workspace.
@@ -175,16 +203,17 @@ async def main(model: str, question: str) -> None:
             "not add any extra incidents, price points, or contract terms."
         ),
         model_settings=ModelSettings(tool_choice="required", reasoning=Reasoning(effort="low")),
+        tool_use_behavior=_require_reviews,
         tools=[
             pricing_agent.as_tool(
-                tool_name="review_pricing_packet",
+                tool_name=_PRICING_TOOL,
                 tool_description="Inspect the pricing packet and summarize commercial risk.",
                 custom_output_extractor=_structured_tool_output_extractor,
                 run_config=pricing_run_config,
                 max_turns=6,
             ),
             rollout_agent.as_tool(
-                tool_name="review_rollout_risk",
+                tool_name=_ROLLOUT_TOOL,
                 tool_description="Inspect the rollout packet and summarize implementation risk.",
                 custom_output_extractor=_structured_tool_output_extractor,
                 run_config=rollout_run_config,
@@ -200,8 +229,10 @@ async def main(model: str, question: str) -> None:
         for item in result.new_items
         if getattr(item, "type", None) == "tool_call_item"
     ]
-    if tool_names:
-        print(f"[tools used] {', '.join(tool_names)}")
+    for expected in (*_REVIEW_TYPES, get_discount_approval_rule.name):
+        if expected not in tool_names:
+            raise RuntimeError(f"Expected {expected} to run before recommending a renewal.")
+    print(f"[tools used] {', '.join(tool_names)}")
     print(result.final_output)
 
 
