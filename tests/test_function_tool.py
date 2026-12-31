@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from types import MethodType
 from typing import Annotated, Any, cast
 
 import pytest
@@ -22,6 +23,7 @@ from agents import (
     HostedMCPTool,
     ModelBehaviorError,
     RunContextWrapper,
+    Runner,
     ToolGuardrailFunctionOutput,
     ToolInputGuardrailData,
     ToolOutputGuardrailData,
@@ -33,6 +35,7 @@ from agents import (
     tool_namespace,
     tool_output_guardrail,
 )
+from agents.testing import ScriptedModel, assistant_message, function_call
 from agents.tool import default_tool_error_function
 from agents.tool_context import ToolContext
 
@@ -1106,6 +1109,89 @@ def test_tool_namespace_supports_function_tool_subclass_constructors() -> None:
     assert isinstance(namespaced_tool, _CustomConstructorFunctionTool)
     assert namespaced_tool.qualified_name == "workspace.custom_constructor_tool"
     assert original_tool.qualified_name == "custom_constructor_tool"
+
+
+class _NamespacePolicyTool(FunctionTool):
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        super().__init__(
+            name="delete_item",
+            description="Delete an item.",
+            params_json_schema={"type": "object", "properties": {}},
+            on_invoke_tool=self._invoke,
+            needs_approval=self._requires_review,
+            is_enabled=self._enabled,
+        )
+
+    async def _invoke(self, ctx: ToolContext[Any], raw_input: str) -> str:
+        self.calls.append(self.qualified_name)
+        return "deleted"
+
+    async def _requires_review(
+        self, ctx: RunContextWrapper[Any], params: dict[str, Any], call_id: str
+    ) -> bool:
+        return self.qualified_name == "production.delete_item"
+
+    def _enabled(self, ctx: RunContextWrapper[Any], agent: AgentBase[Any]) -> bool:
+        return self.qualified_name != "readonly.delete_item"
+
+
+@pytest.mark.asyncio
+async def test_tool_namespace_uses_copied_tool_for_approval() -> None:
+    original = _NamespacePolicyTool()
+    tool = tool_namespace(name="production", description="Production", tools=[original])[0]
+    call = function_call("delete_item", {}, call_id="delete", namespace="production")
+    model = ScriptedModel([[call], [assistant_message("done")]])
+    agent = Agent(name="test", tools=[tool, ToolSearchTool()], model=model)
+
+    result = await Runner.run(agent, "Delete an item")
+
+    assert original.calls == []
+    assert len(result.interruptions) == 1
+    assert result.interruptions[0].tool_namespace == "production"
+
+
+@pytest.mark.asyncio
+async def test_tool_namespace_uses_copied_tool_for_enablement() -> None:
+    original = _NamespacePolicyTool()
+    tool = tool_namespace(name="readonly", description="Read only", tools=[original])[0]
+    agent = Agent(name="test", tools=[original, tool])
+
+    assert await agent.get_all_tools(RunContextWrapper(None)) == [original]
+
+
+def test_tool_namespace_preserves_external_policy_methods() -> None:
+    owner = _NamespacePolicyTool()
+    original = function_tool(argless_function)
+    original.needs_approval = owner._requires_review
+    original.is_enabled = owner._enabled
+
+    tool = tool_namespace(name="production", description="Production", tools=[original])[0]
+
+    assert tool.needs_approval is original.needs_approval
+    assert tool.is_enabled is original.is_enabled
+
+
+@pytest.mark.asyncio
+async def test_tool_namespace_preserves_wrapped_approval_policy() -> None:
+    original = _NamespacePolicyTool()
+
+    class ReviewRequired:
+        # Transparent decorators can forward all three attributes from a bound method.
+        __class__ = property(lambda self: MethodType)
+        __self__ = original
+        __func__ = staticmethod(_NamespacePolicyTool._requires_review)
+
+        async def __call__(
+            self, ctx: RunContextWrapper[Any], params: dict[str, Any], call_id: str
+        ) -> bool:
+            return True
+
+    original.needs_approval = ReviewRequired()
+    tool = tool_namespace(name="staging", description="Staging", tools=[original])[0]
+
+    assert callable(tool.needs_approval)
+    assert await tool.needs_approval(RunContextWrapper(None), {}, "delete")
 
 
 @pytest.mark.asyncio
