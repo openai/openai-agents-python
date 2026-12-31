@@ -15,7 +15,7 @@ from contextlib import AbstractContextManager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
-from types import FunctionType, UnionType
+from types import FunctionType, MethodType, UnionType
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -684,12 +684,12 @@ class FunctionTool:
         # FunctionTool subclasses that define their own __init__ signature stay copyable.
         copied_tool = object.__new__(type(self))
         copied_tool.__dict__.update(self.__dict__)
-        # A subclass may pass one of its own bound methods as the invoker, e.g.
-        # on_invoke_tool=self._invoke. Copying the __dict__ carries that binding over
-        # unchanged, so the copy would run against the original instance's state.
-        invoker = copied_tool.__dict__.get("on_invoke_tool")
-        if inspect.ismethod(invoker) and getattr(invoker, "__self__", None) is self:
-            copied_tool.on_invoke_tool = invoker.__func__.__get__(copied_tool, type(copied_tool))
+        # Subclass policies and the invoker must read the same tool instance's state.
+        for name in ("on_invoke_tool", "needs_approval", "is_enabled"):
+            callback = copied_tool.__dict__.get(name)
+            # Transparent proxies can report a method's __class__ but own their call behavior.
+            if type(callback) is MethodType and callback.__self__ is self:
+                setattr(copied_tool, name, MethodType(callback.__func__, copied_tool))
         # Reapply FunctionTool normalization without rerunning subclass lifecycle hooks.
         FunctionTool.__post_init__(copied_tool)
         return copied_tool
