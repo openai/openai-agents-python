@@ -6,6 +6,7 @@ import io
 import os
 import subprocess
 import tarfile
+import uuid
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Literal
@@ -1217,6 +1218,135 @@ async def test_handoff_protects_directory_link_after_parent_creation(tmp_path: P
     assert not missing.exists() and not (real / "first.tar").exists()
     assert alias.is_symlink() and redirect.is_symlink() and alias.is_dir()
     assert len(set(roots)) == 2 and all(not root.exists() for root in roots)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", ["original", "mixed", "other_session"])
+async def test_legacy_resume_replaces_original_agent_id_on_next_pause(
+    tmp_path: Path, legacy: str
+) -> None:
+    @tool(needs_approval=True)
+    def publish() -> str:
+        return "approved"
+
+    def make_agent(call_id: str) -> SandboxAgent:
+        return SandboxAgent(
+            name="worker",
+            tools=[publish],
+            model=ScriptedModel([[get_function_tool_call("publish", "{}", call_id=call_id)]]),
+        )
+
+    config = RunConfig(
+        sandbox=SandboxRunConfig(
+            client=UnixLocalSandboxClient(inherit_host_environment=False),
+            snapshot=LocalSnapshotSpec(base_path=tmp_path),
+        ),
+        tracing_disabled=True,
+    )
+    original = make_agent("first")
+    pause = await Runner.run(original, "go", run_config=config)
+    state = pause.to_state()
+    assert state._sandbox is not None
+    payload = state._sandbox["session_state"]
+    assert isinstance(payload, dict)
+    old_id = str(id(original))
+    if legacy == "original":
+        state._sandbox = {
+            "backend_id": "unix_local",
+            "current_agent_id": id(original),
+            "session_state": payload,
+            "sessions_by_agent": {old_id: payload},
+        }
+    else:
+        # A prior resume could leave a stale raw entry alongside the updated named session.
+        entries = state._sandbox["sessions_by_agent"]
+        assert isinstance(entries, dict)
+        old = {**payload, "snapshot_fingerprint": None, "snapshot_fingerprint_version": None}
+        if legacy == "other_session":
+            old["session_id"] = str(uuid.uuid4())
+        entries[old_id] = old
+    worker = make_agent("second")
+    restored = await RunState.from_string(worker, state.to_string())
+    restored.approve(restored.get_interruptions()[0])
+    if legacy == "other_session":
+        archive = next(tmp_path.glob("*.tar"))
+        before = archive.stat()
+        with pytest.raises(UserError, match="same snapshot"):
+            await Runner.run(worker, restored, run_config=config)
+        assert os.path.samestat(before, archive.stat())
+        return
+    resumed = await Runner.run(worker, restored, run_config=config)
+    assert len(resumed.interruptions) == 1
+    saved = resumed.to_state()._sandbox
+    assert saved is not None
+    entries = saved["sessions_by_agent"]
+    assert isinstance(entries, dict) and set(entries) == {"worker"}
+    assert isinstance(saved["session_state"], dict)
+    assert saved["session_state"]["snapshot"] == payload["snapshot"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [True, False], ids=["shared", "distinct"])
+async def test_handoff_snapshot_with_custom_unix_roots(tmp_path: Path, shared: bool) -> None:
+    @tool(needs_approval=True)
+    def publish() -> str:
+        return "approved"
+
+    starts = 0
+
+    def write_marker(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        nonlocal starts
+        if event.op == "start" and event.phase == "finish":
+            starts += 1
+            (Path(session.state.manifest.root) / f"marker-{starts}").touch()
+
+    client = UnixLocalSandboxClient(
+        instrumentation=Instrumentation(sinks=[CallbackSink(write_marker, on_error="raise")]),
+        inherit_host_environment=False,
+    )
+    root = tmp_path / "project"
+    worker = SandboxAgent(
+        name="worker",
+        default_manifest=Manifest(root=str(root if shared else tmp_path / "other")),
+        tools=[publish],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("publish", "{}", call_id="approve")],
+                [assistant_message("done")],
+            ]
+        ),
+    )
+    router = SandboxAgent(
+        name="router",
+        default_manifest=Manifest(root=str(root)),
+        handoffs=[worker],
+        model=ScriptedModel([[get_handoff_tool_call(worker)]]),
+    )
+    config = RunConfig(
+        sandbox=SandboxRunConfig(
+            client=client, snapshot=LocalSnapshot(base_path=tmp_path, id="save")
+        ),
+        tracing_disabled=True,
+    )
+    archive = tmp_path / "save.tar"
+    if not shared:
+        with pytest.raises(UserError, match="same snapshot"):
+            await Runner.run(router, "go", run_config=config)
+        assert not archive.exists()
+        return
+
+    pause = await Runner.run(router, "go", run_config=config)
+    with tarfile.open(archive) as saved:
+        assert {"marker-1", "marker-2"} <= {Path(name).name for name in saved.getnames()}
+    state = await RunState.from_string(router, pause.to_state().to_string())
+    state.approve(state.get_interruptions()[0])
+    # Only the worker resumes, but the idle router still refers to the shared archive.
+    result = await Runner.run(router, state, run_config=config)
+    assert result.final_output == "done"
+    with tarfile.open(archive) as saved:
+        assert {"marker-1", "marker-2", "marker-3"} <= {
+            Path(name).name for name in saved.getnames()
+        }
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import asyncio
 import copy
 import os
 import stat
+import sys
 import threading
 import unicodedata
 from collections.abc import Awaitable, Callable, Iterable, Iterator
@@ -447,13 +448,28 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             return
 
         # A resumed session replaces its own entry. Untouched agents still need their archives.
-        retained = self._legacy_session_entries()
-        for agent_id in snapshots:
-            for keys in (self._resume_source_key_by_agent_id, self._resume_keys_by_agent_id):
-                if agent_id in keys:
-                    retained.pop(keys[agent_id], None)
+        retained = self._retained_session_entries(snapshots)
         if not retained and len(snapshots) == 1:
             return
+
+        # UnixLocal sessions with the same custom root archive one host workspace.
+        # Deduplicate only the destination checks, keeping each agent's stop and resume state.
+        shared: set[tuple[str, SnapshotBase]] = set()
+        if sys.platform != "win32" and self._resolve_client().backend_id == "unix_local":
+            from .sandboxes.unix_local import UnixLocalSandboxSessionState
+
+            for agent_id, snapshot in list(snapshots.items()):
+                state = self._resources_by_agent[agent_id].state
+                if (
+                    not isinstance(state, UnixLocalSandboxSessionState)
+                    or state.workspace_root_owned
+                ):
+                    continue
+                if isinstance(snapshot, (LocalSnapshot, RemoteSnapshot)):
+                    key = state.manifest.root, snapshot
+                    if key in shared:
+                        del snapshots[agent_id]
+                    shared.add(key)
 
         local: dict[str | tuple[int, int], list[Path]] = {}
         remote: set[tuple[str, str]] = set()
@@ -493,9 +509,21 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         }
         for entry in retained.values():
             payload = self._session_payload_from_entry(entry)
-            raw = payload.get("snapshot") if payload is not None else None
+            if payload is None:
+                continue
+            raw = payload.get("snapshot")
             if isinstance(raw, dict) and raw.get("type") in writer_types:
-                register(SnapshotBase.parse(raw), writing=False)
+                snapshot = SnapshotBase.parse(raw)
+                manifest = payload.get("manifest")
+                root = manifest.get("root") if isinstance(manifest, dict) else None
+                if (
+                    payload.get("type") == "unix_local"
+                    and payload.get("workspace_root_owned") is False
+                    and isinstance(root, str)
+                    and (root, snapshot) in shared
+                ):
+                    continue
+                register(snapshot, writing=False)
 
         for path in _archive_read_entries(reads):
             register_local(path, writing=False)
@@ -743,7 +771,15 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
         if isinstance(current_agent_name, str):
             if current_agent_name != self._resume_agent_base_key(agent):
                 return None
-            self._remember_resume_source_key(agent_id, current_agent_name)
+            # A legacy checkpoint can still index this session by the original object's ID.
+            source_key = current_agent_name
+            if (
+                current_agent_id is not None
+                and isinstance(sessions_by_agent, dict)
+                and sessions_by_agent.get(str(current_agent_id)) == payload
+            ):
+                source_key = str(current_agent_id)
+            self._remember_resume_source_key(agent_id, source_key)
             return payload
         if current_agent_id is None or current_agent_id == agent_id:
             if current_agent_id is not None:
@@ -1329,19 +1365,51 @@ class SandboxRuntimeSessionManager(Generic[TContext]):
             return {str(current_agent_id): copy.deepcopy(payload)}
         return {}
 
+    def _retained_session_entries(self, agent_ids: Iterable[int]) -> dict[str, object]:
+        retained = self._legacy_session_entries()
+        consumed: list[dict[str, object]] = []
+        for agent_id in agent_ids:
+            source_key = self._resume_source_key_by_agent_id.get(agent_id)
+            if source_key is not None:
+                source = self._session_payload_from_entry(retained.pop(source_key, None))
+                if source is not None:
+                    consumed.append(source)
+            if agent_id in self._resume_keys_by_agent_id:
+                retained.pop(self._resume_keys_by_agent_id[agent_id], None)
+
+        # Earlier resumes could leave a raw object-ID entry beside the named session.
+        # Use the saved identities because provider resume can replace a live resource.
+        for key, entry in list(retained.items()):
+            if not key.isdecimal() or not isinstance(entry, dict) or "session_state" in entry:
+                continue
+            manifest = entry.get("manifest")
+            if not isinstance(manifest, dict) or not isinstance(manifest.get("root"), str):
+                continue
+            if not entry.get("session_id") or not isinstance(entry.get("snapshot"), dict):
+                continue
+            for source in consumed:
+                current = source.get("manifest")
+                if (
+                    isinstance(current, dict)
+                    and current.get("root") == manifest.get("root")
+                    and source.get("type") == entry.get("type")
+                    and source.get("session_id") == entry["session_id"]
+                    and source.get("snapshot") == entry.get("snapshot")
+                ):
+                    del retained[key]
+                    break
+        return retained
+
     def _serialize_sessions_by_agent(
         self,
         client: BaseSandboxClient[Any],
     ) -> dict[str, object]:
-        sessions_by_agent = self._legacy_session_entries()
+        sessions_by_agent = self._retained_session_entries(self._resources_by_agent)
         for agent_id, agent_resources in self._resources_by_agent.items():
             agent = self._acquired_agents.get(agent_id)
             if agent is None:
                 continue
             resume_key = self._ensure_resume_key(agent)
-            source_key = self._resume_source_key_by_agent_id.get(agent_id)
-            if source_key is not None and source_key != resume_key:
-                sessions_by_agent.pop(source_key, None)
             sessions_by_agent[resume_key] = self._serialize_session_entry(
                 agent=agent,
                 session_state=client.serialize_session_state(agent_resources.state),

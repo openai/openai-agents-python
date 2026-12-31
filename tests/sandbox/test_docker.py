@@ -2239,9 +2239,9 @@ async def test_docker_hydrate_workspace_reads_archive_in_bounded_chunks(tmp_path
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("vary_case", [False, True])
+@pytest.mark.parametrize("second_parent", [None, "Reports", "other"])
 async def test_docker_handoff_checks_snapshot_before_checkpoint(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, vary_case: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, second_parent: str | None
 ) -> None:
     # Stub Docker I/O while keeping real session creation, snapshot resolution and release.
     containers = {"first": _StartedContainer(), "second": _StartedContainer()}
@@ -2252,16 +2252,17 @@ async def test_docker_handoff_checks_snapshot_before_checkpoint(
     client = DockerSandboxClient(docker_client=docker)
     monkeypatch.setattr(client, "_create_container", AsyncMock(side_effect=containers.values()))
     monkeypatch.setattr(DockerSandboxSession, "start", AsyncMock())
-    persist = AsyncMock()
+    persist = AsyncMock(side_effect=(io.BytesIO(_tar_bytes(name)) for name in containers))
     monkeypatch.setattr(DockerSandboxSession, "persist_workspace", persist)
     # Docker can run on a Windows host where Path equality ignores directory case.
-    lower, upper = tmp_path / "reports", tmp_path / "Reports"
-    lower.mkdir()
-    independent = vary_case and not upper.exists()
-    upper.mkdir(exist_ok=True)
-    parents = iter((lower, upper))
+    first = tmp_path / "reports"
+    second = tmp_path / (second_parent or "reports")
+    first.mkdir()
+    independent = not second.exists()
+    second.mkdir(exist_ok=True)
+    parents = iter((first, second))
 
-    class CaseSpec(LocalSnapshotSpec):
+    class ParentSpec(LocalSnapshotSpec):
         def build(self, snapshot_id: str) -> LocalSnapshot:
             return LocalSnapshot(base_path=next(parents), id="project")
 
@@ -2269,8 +2270,8 @@ async def test_docker_handoff_checks_snapshot_before_checkpoint(
         sandbox=SandboxRunConfig(
             client=client,
             options=DockerSandboxClientOptions(image=DEFAULT_PYTHON_SANDBOX_IMAGE),
-            snapshot=CaseSpec(base_path=tmp_path)
-            if vary_case
+            snapshot=ParentSpec(base_path=tmp_path)
+            if second_parent is not None
             else LocalSnapshot(base_path=tmp_path, id="project"),
         ),
         tracing_disabled=True,
@@ -2286,6 +2287,8 @@ async def test_docker_handoff_checks_snapshot_before_checkpoint(
         result = await Runner.run(router, "go", run_config=config)
         assert result.checkpoint_reason == "reasoning_deadline_exceeded"
         assert persist.await_count == 2
+        assert (first / "project.tar").read_bytes() == _tar_bytes("first")
+        assert (second / "project.tar").read_bytes() == _tar_bytes("second")
     else:
         with pytest.raises(UserError, match="same snapshot"):
             await Runner.run(router, "go", run_config=config)
