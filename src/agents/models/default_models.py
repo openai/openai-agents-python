@@ -70,7 +70,15 @@ def get_default_model() -> str:
     """
     Returns the default model name.
     """
-    return os.getenv(OPENAI_DEFAULT_MODEL_ENV_VARIABLE_NAME, "gpt-6-luna").lower()
+    return _resolve_default_model()[0]
+
+
+def _resolve_default_model() -> tuple[str, bool]:
+    """Return the model name and whether the SDK supplied it."""
+    configured = os.getenv(OPENAI_DEFAULT_MODEL_ENV_VARIABLE_NAME)
+    if configured is None:
+        return "gpt-6-luna", True
+    return configured.lower(), False
 
 
 def get_default_model_settings(model: str | None = None) -> ModelSettings:

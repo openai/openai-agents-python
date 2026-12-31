@@ -100,6 +100,7 @@ For a final candidate reviewed as `TARGET=HEAD`, also require `HEAD` to be the e
 
 - Treat routine compatible releases as `patch`.
 - Require `minor` for a breaking change to a non-beta public contract or for a major feature addition. Reserve major versions until 1.0.
+- Apply the [default model policy](../../../docs/release.md#default-model-updates). A newer built-in agent model with equivalent capabilities alone requires no minor bump and is not a blocker. Note the old and new defaults and how to pin the model. Assess lost capabilities, ignored overrides, and changes to checkpoint ownership separately under the normal release gate.
 - Determine the **minimum required release type** from the diff independently of the declared intent.
 - Classify versioning as follows:
 
