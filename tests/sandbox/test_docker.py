@@ -22,14 +22,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import docker.errors  # type: ignore[import-untyped]
 import pytest
 from pydantic import Field, PrivateAttr
 
 import agents.sandbox.sandboxes.docker as docker_sandbox
-from agents import Agent, RunConfig, Runner
+from agents import Agent, RunConfig, Runner, UserError
 from agents.run_context import RunContextWrapper
 from agents.run_state import CURRENT_SCHEMA_VERSION, RunState
 from agents.sandbox import SandboxAgent, SandboxPathGrant, SandboxRunConfig
@@ -77,10 +77,11 @@ from agents.sandbox.session import SandboxSession
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_COMMAND
 from agents.sandbox.session.workspace_payloads import _LENGTH_FRAMED_STDIN_SCRIPT
-from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot
+from agents.sandbox.snapshot import LocalSnapshot, LocalSnapshotSpec, NoopSnapshot
 from agents.sandbox.types import ExecResult, Permissions
-from agents.testing import ScriptedModel
+from agents.testing import ModelStep, ScriptedModel
 from tests.sandbox._pty_ownership import hold_pty_update
+from tests.test_responses import get_handoff_tool_call
 
 
 class _FakeDockerContainer:
@@ -2235,6 +2236,61 @@ async def test_docker_hydrate_workspace_reads_archive_in_bounded_chunks(tmp_path
 
     assert bytes(streamed) == _tar_bytes("hello.txt")
     assert stream_cmd == ["tar", "-x", "-C", "/workspace"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vary_case", [False, True])
+async def test_docker_handoff_checks_snapshot_before_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, vary_case: bool
+) -> None:
+    # Stub Docker I/O while keeping real session creation, snapshot resolution and release.
+    containers = {"first": _StartedContainer(), "second": _StartedContainer()}
+    for name, container in containers.items():
+        container.id = name
+    docker = Mock()
+    docker.containers.get.side_effect = containers.__getitem__
+    client = DockerSandboxClient(docker_client=docker)
+    monkeypatch.setattr(client, "_create_container", AsyncMock(side_effect=containers.values()))
+    monkeypatch.setattr(DockerSandboxSession, "start", AsyncMock())
+    persist = AsyncMock()
+    monkeypatch.setattr(DockerSandboxSession, "persist_workspace", persist)
+    # Docker can run on a Windows host where Path equality ignores directory case.
+    lower, upper = tmp_path / "reports", tmp_path / "Reports"
+    lower.mkdir()
+    independent = vary_case and not upper.exists()
+    upper.mkdir(exist_ok=True)
+    parents = iter((lower, upper))
+
+    class CaseSpec(LocalSnapshotSpec):
+        def build(self, snapshot_id: str) -> LocalSnapshot:
+            return LocalSnapshot(base_path=next(parents), id="project")
+
+    config = RunConfig(
+        sandbox=SandboxRunConfig(
+            client=client,
+            options=DockerSandboxClientOptions(image=DEFAULT_PYTHON_SANDBOX_IMAGE),
+            snapshot=CaseSpec(base_path=tmp_path)
+            if vary_case
+            else LocalSnapshot(base_path=tmp_path, id="project"),
+        ),
+        tracing_disabled=True,
+    )
+    worker = SandboxAgent(
+        name="worker",
+        model=ScriptedModel([ModelStep(checkpoint_reason="reasoning_deadline_exceeded")]),
+    )
+    router = SandboxAgent(
+        name="router", handoffs=[worker], model=ScriptedModel([[get_handoff_tool_call(worker)]])
+    )
+    if independent:
+        result = await Runner.run(router, "go", run_config=config)
+        assert result.checkpoint_reason == "reasoning_deadline_exceeded"
+        assert persist.await_count == 2
+    else:
+        with pytest.raises(UserError, match="same snapshot"):
+            await Runner.run(router, "go", run_config=config)
+        persist.assert_not_awaited()
+    assert all(len(container.remove_calls) == 1 for container in containers.values())
 
 
 @pytest.mark.asyncio

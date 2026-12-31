@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import os
 import subprocess
 import tarfile
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Literal
 from unittest.mock import AsyncMock
@@ -12,7 +14,8 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import PrivateAttr, ValidationError
 
-from agents import RunConfig, Runner
+from agents import Agent, ComputerProvider, ComputerTool, RunConfig, Runner, RunState, UserError
+from agents.decorators import tool
 from agents.sandbox import (
     LocalSnapshotSpec,
     Manifest,
@@ -25,6 +28,7 @@ from agents.sandbox import (
 from agents.sandbox.entries import BaseEntry, Dir, File
 from agents.sandbox.errors import SnapshotPersistError, SnapshotRestoreError
 from agents.sandbox.materialization import MaterializationResult
+from agents.sandbox.runtime import SandboxRuntime
 from agents.sandbox.sandboxes.unix_local import UnixLocalSandboxClient, UnixLocalSandboxSessionState
 from agents.sandbox.session import (
     CallbackSink,
@@ -37,7 +41,9 @@ from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.sandbox_session import SandboxSession
 from agents.sandbox.snapshot import LocalSnapshot, NoopSnapshot, SnapshotBase
 from agents.sandbox.types import ExecResult, User
-from agents.testing import ScriptedModel, assistant_message
+from agents.testing import ModelStep, ScriptedModel, assistant_message
+from tests.test_computer_tool_lifecycle import FakeComputer
+from tests.test_responses import get_function_tool_call, get_handoff_tool_call
 from tests.utils.factories import TestSessionState
 
 
@@ -787,6 +793,452 @@ class _UploadDownloadOnlyRemoteSnapshotClient:
 
     async def download(self, snapshot_id: str) -> io.IOBase:
         return io.BytesIO(b"downloaded")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "streamed,outcome",
+    [(s, o) for s in (False, True) for o in ("local", "remote", "model_error")]
+    + [(True, "cancelled")],
+)
+async def test_handoff_rejects_conflicting_snapshots_before_saving(
+    tmp_path: Path, streamed: bool, outcome: str
+) -> None:
+    roots: list[Path] = []
+
+    def write_note(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "finish":
+            root = Path(session.state.manifest.root)
+            roots.append(root)
+            (root / "note.txt").write_text(str(len(roots)))
+
+    store = _FakeRemoteSnapshotClient()
+    client = UnixLocalSandboxClient(
+        dependencies=Dependencies().bind_value("store", store),
+        instrumentation=Instrumentation(sinks=[CallbackSink(write_note)]),
+        inherit_host_environment=False,
+    )
+    snapshot = (
+        LocalSnapshotSpec(base_path=tmp_path).build("project")
+        if outcome == "local"
+        else RemoteSnapshotSpec(client_dependency_key="store").build("project")
+    )
+    config = RunConfig(
+        sandbox=SandboxRunConfig(client=client, snapshot=snapshot), tracing_disabled=True
+    )
+    model = ScriptedModel()
+    worker = SandboxAgent(name="worker", model=model)
+    router = SandboxAgent(
+        name="router", handoffs=[worker], model=ScriptedModel([[get_handoff_tool_call(worker)]])
+    )
+    if outcome == "model_error":
+        model.enqueue(ModelStep.raise_error(ValueError("model failed")))
+    elif outcome == "cancelled":
+
+        async def cancelled_dependency(_: object) -> ModelStep:
+            dependency: asyncio.Future[ModelStep] = asyncio.get_running_loop().create_future()
+            dependency.cancel()
+            return await dependency
+
+        model.enqueue(ModelStep.respond(cancelled_dependency))
+    else:
+        model.enqueue([assistant_message("done")])
+    expected = (
+        (ValueError, "model failed") if outcome == "model_error" else (UserError, "same snapshot")
+    )
+    with nullcontext() if outcome == "cancelled" else pytest.raises(expected[0], match=expected[1]):
+        if streamed:
+            result = Runner.run_streamed(router, "go", run_config=config)
+            async for _ in result.stream_events():
+                pass
+            if outcome == "cancelled":
+                assert result.final_output is None
+                assert result.run_loop_task is not None and result.run_loop_task.cancelled()
+        else:
+            await Runner.run(router, "go", run_config=config)
+    assert len(set(roots)) == 2
+    assert all(not root.exists() for root in roots)
+    assert store.uploads == []
+    assert not (tmp_path / "project.tar").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["pause", "dispose", "memory", "memory_control"])
+async def test_streamed_handoff_preserves_teardown_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    roots: list[Path] = []
+
+    def record(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "finish":
+            roots.append(Path(session.state.manifest.root))
+
+    client = UnixLocalSandboxClient(
+        instrumentation=Instrumentation(sinks=[CallbackSink(record)]),
+        inherit_host_environment=False,
+    )
+    spec = LocalSnapshotSpec(base_path=tmp_path)
+    config = RunConfig(
+        sandbox=SandboxRunConfig(
+            client=client, snapshot=spec if stage == "memory_control" else spec.build("project")
+        ),
+        tracing_disabled=True,
+    )
+    worker = SandboxAgent(name="worker", model=ScriptedModel([[assistant_message("done")]]))
+    if stage in {"pause", "dispose"}:
+        dispose = AsyncMock(side_effect=asyncio.CancelledError if stage == "dispose" else None)
+        provider = ComputerProvider[FakeComputer](
+            create=AsyncMock(return_value=FakeComputer()), dispose=dispose
+        )
+        worker.tools = [ComputerTool(computer=provider)]
+        worker.model = ScriptedModel([ModelStep(checkpoint_reason="reasoning_deadline_exceeded")])
+    else:
+        # Cancel the inline writer after worker success without starting memory generation.
+        save = AsyncMock(side_effect=asyncio.CancelledError)
+        monkeypatch.setattr(SandboxRuntime, "enqueue_memory_result", save)
+    router = SandboxAgent(
+        name="router", handoffs=[worker], model=ScriptedModel([[get_handoff_tool_call(worker)]])
+    )
+    result = Runner.run_streamed(router, "go", run_config=config)
+
+    async def drain() -> None:
+        async for _ in result.stream_events():
+            pass
+
+    if stage == "pause":
+        with pytest.raises(UserError, match="same snapshot"):
+            await drain()
+    elif stage == "dispose":
+        await drain()
+        assert result.checkpoint_reason == "reasoning_deadline_exceeded"
+        assert result.run_loop_task is not None and result.run_loop_task.cancelled()
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await drain()
+    assert len(set(roots)) == 2 and all(not root.exists() for root in roots)
+    assert len(list(tmp_path.glob("*.tar"))) == (2 if stage == "memory_control" else 0)
+
+
+@pytest.mark.asyncio
+async def test_failed_handoff_start_leaves_one_snapshot_writer(tmp_path: Path) -> None:
+    started = False
+
+    def fail_second_start(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        nonlocal started
+        if event.op == "start" and event.phase == "start" and started:
+            raise ValueError("start failed")
+        if event.op == "start" and event.phase == "finish":
+            started = True
+            (Path(session.state.manifest.root) / "note.txt").write_bytes(b"router")
+
+    client = UnixLocalSandboxClient(
+        instrumentation=Instrumentation(sinks=[CallbackSink(fail_second_start, on_error="raise")]),
+        inherit_host_environment=False,
+    )
+    snapshot = LocalSnapshot(base_path=tmp_path, id="project")
+    config = RunConfig(
+        sandbox=SandboxRunConfig(client=client, snapshot=snapshot), tracing_disabled=True
+    )
+    worker = SandboxAgent(name="worker", model=ScriptedModel())
+    router = SandboxAgent(
+        name="router", handoffs=[worker], model=ScriptedModel([[get_handoff_tool_call(worker)]])
+    )
+    with pytest.raises(RuntimeError, match="sandbox event sink failed"):
+        await Runner.run(router, "go", run_config=config)
+    with tarfile.open(tmp_path / "project.tar") as archive:
+        assert any(Path(name).name == "note.txt" for name in archive.getnames())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target",
+    [
+        "same",
+        "case",
+        "other",
+        "remote",
+        "offline_local",
+        "new_case",
+        "new_parent",
+        "alias",
+        "distinct",
+        "symlink",
+        "intermediate",
+        "directory_link",
+        "short_name",
+        "short_backup",
+        "backup",
+    ],
+)
+async def test_handoff_protects_snapshots_on_resume(
+    tmp_path: Path, target: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    @tool(needs_approval=True)
+    def publish() -> str:
+        return "approved"
+
+    last = SandboxAgent(name="last", model=ScriptedModel([[assistant_message("done")]]))
+    offline = target in {"remote", "offline_local"}
+    worker_type = Agent if offline else SandboxAgent
+    worker = worker_type(
+        name="worker",
+        tools=[publish],
+        handoffs=[last],
+        model=ScriptedModel(
+            [
+                [get_function_tool_call("publish", "{}", call_id="approve")],
+                [get_handoff_tool_call(last, call_id="last")],
+            ]
+        ),
+    )
+    router = SandboxAgent(
+        name="router",
+        handoffs=[worker],
+        model=ScriptedModel([[get_handoff_tool_call(worker)]]),
+    )
+    started: list[str] = []
+    workspaces: list[Path] = []
+
+    def write_marker(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "finish":
+            started.append(session.state.snapshot.id)
+            root = Path(session.state.manifest.root)
+            workspaces.append(root)
+            (root / "note.txt").write_text(str(len(started)))
+
+    store = _FakeRemoteSnapshotClient()
+    client = UnixLocalSandboxClient(
+        dependencies=Dependencies().bind_value("store", store),
+        instrumentation=Instrumentation(sinks=[CallbackSink(write_marker)]),
+        inherit_host_environment=False,
+    )
+    directory = tmp_path / "old" / "snapshots" if offline else tmp_path / "snapshots"
+    spec = LocalSnapshotSpec(base_path=directory)
+    config = RunConfig(
+        sandbox=SandboxRunConfig(client=client, snapshot=spec), tracing_disabled=True
+    )
+    pause = await Runner.run(router, "go", run_config=config)
+    state = await RunState.from_string(router, pause.to_state().to_string())
+    router_id = started[0]
+    if not offline:
+        assert len(started) == 2 and router_id != started[1]
+    archive = directory / f"{router_id}.tar"
+    original = archive.read_bytes()
+
+    state.approve(state.get_interruptions()[0])
+    # Only the last agent is fresh. The router stays idle throughout the resumed run.
+    if offline:
+        # The resumed worker has a file where the original worker had a directory.
+        directory.parent.rename(tmp_path / "offline")
+        directory.parent.touch()
+        new = tmp_path / "new" / "snapshots"
+        snapshot = (
+            RemoteSnapshot(id=router_id, client_dependency_key="store")
+            if target == "remote"
+            else LocalSnapshot(base_path=new, id=router_id)
+        )
+        config = RunConfig(
+            sandbox=SandboxRunConfig(client=client, snapshot=snapshot),
+            tracing_disabled=True,
+        )
+        result = await Runner.run(router, state, run_config=config)
+        assert result.final_output == "done"
+        if target == "remote":
+            assert [key for key, _ in store.uploads] == [router_id]
+        else:
+            with tarfile.open(new / archive.name) as saved:
+                note = next(item for item in saved if Path(item.name).name == "note.txt")
+                data = saved.extractfile(note)
+                assert data is not None and data.read() == b"2"
+        assert (tmp_path / "offline" / "snapshots" / archive.name).read_bytes() == original
+        assert all(not root.exists() for root in workspaces)
+        return
+
+    worker_id = started[1]
+    worker_archive = directory / f"{worker_id}.tar"
+    worker_original = worker_archive.read_bytes()
+    target_dir = directory
+    target_id = router_id.upper() if target == "case" else router_id
+    # Replacing the backup is independent. Its existence must not hide a case alias.
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / archive.name).hardlink_to(archive)
+    if target == "other":
+        target_dir = other
+    elif target == "backup":
+        (directory / "backup.tar").hardlink_to(archive)
+        target_id = "BACKUP"
+    elif target in {"short_name", "short_backup"}:
+        # Model the host lookup for an existing Windows 8.3 alias on a POSIX test host.
+        target_dir = other
+        report = other / "quarterly-report.tar"
+        backup = other / "backup-copy.tar"
+        (other / archive.name).rename(report)
+        backup.hardlink_to(report)
+        archive.unlink()
+        archive.symlink_to(report)
+        target_id = "QUARTE~1" if target == "short_name" else "BACKUP~1"
+        short = other / f"{target_id}.tar"
+        primary = report if target == "short_name" else backup
+        lstat, resolve_alias, replace = Path.lstat, Path.resolve, Path.replace
+
+        def lookup(path: Path) -> os.stat_result:
+            return lstat(primary if path == short else path)
+
+        def expand(path: Path, strict: bool = False) -> Path:
+            return resolve_alias(primary if path == short else path, strict=strict)
+
+        def replace_alias(path: Path, destination: Path) -> Path:
+            return replace(path, primary if destination == short else destination)
+
+        monkeypatch.setattr(Path, "lstat", lookup)
+        monkeypatch.setattr(Path, "resolve", expand)
+        monkeypatch.setattr(Path, "replace", replace_alias)
+    elif target in {"symlink", "intermediate", "directory_link"}:
+        # Restore follows both links. Replacing either entry would change the idle workspace.
+        target_dir = other
+        link = other / "redirect.tar"
+        archive.unlink()
+        if target == "directory_link":
+            link.symlink_to(".", target_is_directory=True)
+            archive.symlink_to(link / archive.name)
+        else:
+            link.symlink_to(archive.name)
+            archive.symlink_to(link)
+        if target != "symlink":
+            target_id = "redirect"
+    elif target == "new_parent":
+        target_dir = directory / "missing" / ".."
+    elif target == "new_case":
+        # Both active writers start without an archive on this worker.
+        worker_archive.unlink()
+        target_id = worker_id.upper()
+    elif target in {"alias", "distinct"}:
+        directory.rename(tmp_path / "offline")
+        target_id = worker_id
+        target_dir = other / directory.name
+        if target == "alias":
+            # Model a bind mount without host privileges. The directories share identity
+            # but resolving either path preserves its spelling.
+            mount = tmp_path / "mount"
+            mount.symlink_to(tmp_path, target_is_directory=True)
+            target_dir = mount / directory.name
+            resolve = Path.resolve
+
+            def resolve_mount(path: Path, strict: bool = False) -> Path:
+                return path if path == target_dir else resolve(path, strict=strict)
+
+            monkeypatch.setattr(Path, "resolve", resolve_mount)
+    destination = LocalSnapshotSpec(base_path=target_dir).build(target_id)
+    path = target_dir / f"{target_id}.tar"
+    conflict = target in {
+        "same",
+        "new_case",
+        "new_parent",
+        "alias",
+        "symlink",
+        "intermediate",
+        "directory_link",
+        "short_name",
+    } or (target == "case" and path.exists())
+    resume = RunConfig(
+        sandbox=SandboxRunConfig(client=client, snapshot=destination),
+        tracing_disabled=True,
+    )
+    if conflict:
+        with pytest.raises(UserError, match="same snapshot"):
+            await Runner.run(router, state, run_config=resume)
+        if target in {"new_case", "alias"}:
+            assert not worker_archive.exists() and not path.exists()
+        else:
+            assert worker_archive.read_bytes() == worker_original
+        assert not (directory / "missing").exists()
+        if target == "short_name":
+            assert not path.exists()
+    else:
+        result = await Runner.run(router, state, run_config=resume)
+        assert result.final_output == "done"
+        saved = other / "backup-copy.tar" if target == "short_backup" else path
+        assert saved.read_bytes() != original
+    assert started == [router_id, worker_id, worker_id, destination.id]
+    assert all(not root.exists() for root in workspaces)
+    if target == "directory_link":
+        assert path.is_symlink() and path.is_dir()
+    if target == "distinct":
+        assert worker_archive.read_bytes() != path.read_bytes()
+    if target in {"alias", "distinct"}:
+        archive = tmp_path / "offline" / archive.name
+    assert archive.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_handoff_protects_directory_link_after_parent_creation(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    redirect = tmp_path / "redirect.tar"
+    redirect.symlink_to(real, target_is_directory=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(redirect.name, target_is_directory=True)
+    missing = tmp_path / "new"
+    destinations = iter(
+        [
+            LocalSnapshot(base_path=missing / ".." / "alias", id="first"),
+            LocalSnapshot(base_path=tmp_path, id="redirect"),
+        ]
+    )
+
+    class LinkedSpec(LocalSnapshotSpec):
+        def build(self, snapshot_id: str) -> LocalSnapshot:
+            return next(destinations)
+
+    roots: list[Path] = []
+
+    def record(event: SandboxSessionEvent, session: BaseSandboxSession) -> None:
+        if event.op == "start" and event.phase == "finish":
+            roots.append(Path(session.state.manifest.root))
+
+    client = UnixLocalSandboxClient(
+        instrumentation=Instrumentation(sinks=[CallbackSink(record)]),
+        inherit_host_environment=False,
+    )
+    worker = SandboxAgent(
+        name="worker",
+        model=ScriptedModel([ModelStep(checkpoint_reason="reasoning_deadline_exceeded")]),
+    )
+    router = SandboxAgent(
+        name="router", handoffs=[worker], model=ScriptedModel([[get_handoff_tool_call(worker)]])
+    )
+    config = RunConfig(
+        sandbox=SandboxRunConfig(client=client, snapshot=LinkedSpec(base_path=tmp_path)),
+        tracing_disabled=True,
+    )
+    with pytest.raises(UserError, match="same snapshot"):
+        await Runner.run(router, "go", run_config=config)
+    assert not missing.exists() and not (real / "first.tar").exists()
+    assert alias.is_symlink() and redirect.is_symlink() and alias.is_dir()
+    assert len(set(roots)) == 2 and all(not root.exists() for root in roots)
+
+
+@pytest.mark.asyncio
+async def test_handoff_shares_one_caller_owned_snapshot(tmp_path: Path) -> None:
+    client = UnixLocalSandboxClient(inherit_host_environment=False)
+    snapshot = LocalSnapshotSpec(base_path=tmp_path).build("project")
+    session = await client.create(snapshot=snapshot)
+    try:
+        async with session:
+            worker = SandboxAgent(name="worker", model=ScriptedModel([[assistant_message("done")]]))
+            router = SandboxAgent(
+                name="router",
+                handoffs=[worker],
+                model=ScriptedModel([[get_handoff_tool_call(worker)]]),
+            )
+            config = RunConfig(sandbox=SandboxRunConfig(session=session), tracing_disabled=True)
+            assert (await Runner.run(router, "go", run_config=config)).final_output == "done"
+            assert await session.running()
+            assert not (tmp_path / "project.tar").exists()
+        assert (tmp_path / "project.tar").is_file()
+    finally:
+        await client.delete(session)
 
 
 @pytest.mark.asyncio

@@ -30,6 +30,7 @@ from .exceptions import (
     _mark_error_data_redacted,
     _prepare_data_redacted_error,
     _raise_data_redacted_error,
+    _SandboxSnapshotConflictError,
 )
 from .guardrail import (
     InputGuardrailResult,
@@ -2912,7 +2913,7 @@ class AgentRunner:
                 raise
             finally:
                 with _preserve_run_failure(run_exception is not None):
-                    returning_pause = False
+                    returning_result: RunResult | None = None
                     try:
                         await _join_owned_work(completed_result, state=run_state)
                         await _run_cleanup("protected", cleanup_models_after_run, tool_use_tracker)
@@ -2949,15 +2950,17 @@ class AgentRunner:
                                 logger, "Failed to enqueue sandbox memory after run", error
                             )
                         # An earlier teardown failure or cancellation takes precedence.
-                        returning_pause = completed_result is not None and bool(
-                            completed_result.interruptions or completed_result.checkpoint_reason
-                        )
+                        returning_result = completed_result if run_exception is None else None
                     finally:
                         # Release the sandbox and agent guard even if earlier cleanup is cancelled.
                         try:
                             await sandbox_runtime.cleanup(completed_result)
                         except Exception as error:
-                            if returning_pause:
+                            if returning_result is not None and (
+                                returning_result.interruptions
+                                or returning_result.checkpoint_reason
+                                or isinstance(error, _SandboxSnapshotConflictError)
+                            ):
                                 raise
                             log_tool_action_warning(
                                 logger, "Failed to clean up sandbox resources after run", error

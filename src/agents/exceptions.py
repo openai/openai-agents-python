@@ -427,6 +427,10 @@ class UserError(AgentsException):
         super().__init__(message)
 
 
+class _SandboxSnapshotConflictError(UserError):
+    """Separate workspaces would overwrite the same snapshot."""
+
+
 class _AgentToolCheckpointError(UserError):
     """A child run needs a checkpoint the parent tool cannot represent."""
 

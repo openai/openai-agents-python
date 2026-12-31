@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Generic, cast
 
 from ..agent import Agent
-from ..exceptions import UserError
+from ..exceptions import UserError, _SandboxSnapshotConflictError
 from ..items import TResponseInputItem
 from ..logger import log_model_and_tool_action_warning
 from ..model_settings import ModelSettings
@@ -157,21 +157,28 @@ class SandboxRuntime(Generic[TContext]):
                     async def release() -> None:
                         await self.cleanup(result)
 
+                    scoped = _in_run_scope()
+                    memory_finished = False
                     try:
-                        if _in_run_scope():
-                            try:
-                                await result._await_stream_release(
-                                    _run_cleanup("persisting", save_memory), saving=True
-                                )
-                            finally:
-                                await result._await_stream_release(release())
+                        if scoped:
+                            await result._await_stream_release(
+                                _run_cleanup("persisting", save_memory), saving=True
+                            )
                         else:
-                            try:
-                                await save_memory()
-                            finally:
-                                await release()
+                            await save_memory()
+                        memory_finished = True
                     finally:
-                        result._sandbox_session = None
+                        try:
+                            if scoped:
+                                await result._await_stream_release(release())
+                            else:
+                                await release()
+                        except _SandboxSnapshotConflictError:
+                            # Preserve cancellation from the inline memory writer.
+                            if memory_finished:
+                                raise
+                        finally:
+                            result._sandbox_session = None
 
             result._sandbox_cleanup = _cleanup_and_store
 
